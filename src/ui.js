@@ -1062,6 +1062,8 @@ export const page = `<!doctype html>
   .poster.gen.v3::before { right: -22%; top: -12%; width: 92%; aspect-ratio: 1; border: 16px solid hsl(calc(var(--h, 258) + 200) 82% 72% / .5); border-radius: 50%; }
   .poster.gen.wide { aspect-ratio: 16 / 9; padding: 12px 14px; }
   .poster.gen.thumb { width: 48px; height: 72px; padding: 4px; border-radius: 8px; }
+  .cand .poster.gen { width: 32px; height: 48px; padding: 4px; border-radius: 6px; }
+  .cand .poster.gen > * { display: none; }
   .poster.gen.thumb .poster-kind { display: none; }
   .poster.gen.thumb .poster-title { font-size: 9px; -webkit-line-clamp: 3; }
   .poster-kind { font-size: max(9px, 6cqi); font-weight: 700; letter-spacing: .16em; text-transform: uppercase; opacity: .86; }
@@ -1713,7 +1715,7 @@ export const page = `<!doctype html>
       <form id="preview" class="panel" hidden></form>
       <div class="msg" id="addMsg" role="status"></div>
     </div>
-    <div id="jobsWrap" hidden><h2>Adding <span class="count" id="jobCount"></span></h2><div class="list" id="jobs"></div></div>
+    <div id="jobsWrap" hidden><h2>Adding <span class="count" id="jobCount"></span></h2><div id="jobsDead"></div><div class="list" id="jobs"></div></div>
   </section>
 
   <section id="tab-channels" data-panel="channels" hidden>
@@ -2325,7 +2327,8 @@ function showTab () {
   // stops the asking: nothing polls a page nobody is looking at.
   if (DETAIL_ROOM[tab]) { if (!infoTimer) infoTimer = setInterval(pollInfo, 3000) }
   else { clearInterval(infoTimer); infoTimer = 0; infoShown.clear(); infoWatched.clear(); detailRenderSig = ''; detailPlaceKey = '' }
-  if (tab === 'settings') renderSettings()
+  // Edits that were not saved end when the person leaves the page, so coming back always shows what is in force.
+  if (tab === 'settings') renderSettings(cameFrom !== 'settings')
   if (tab === 'shelf') showShelf(place.arg)
   if (tab === 'similar') showSimilarPage(place.arg)
   else stopSimilarPage()
@@ -2546,7 +2549,7 @@ async function refresh () {
       extCfg = ext
       extCfgLoaded = true
       const card = $('externalSettingsCard')
-      if (tab === 'settings' && card && !card.contains(document.activeElement)) paintExternalSettings()
+      if (tab === 'settings' && card && !dirtyCards.has(EXTERNAL_CARD) && !card.contains(document.activeElement)) paintExternalSettings()
     }
     noticeJobs(!S.loaded)
     S.loaded = true
@@ -2738,7 +2741,7 @@ function renderPreview (url, r) {
   const artistInput = isPage ? h('input', { id: 'addArtist', type: 'text', value: (r.music && r.music.artist) || link.uploader || '', placeholder: 'Artist' }) : null
   const artistField = isPage ? h('div', { class: 'field', hidden: !audioOnly }, h('label', { for: 'addArtist' }, 'Artist'), artistInput) : null
   const audioToggle = isPage ? h('label', { class: 'switch' },
-    h('input', { id: 'addAudioOnly', type: 'checkbox', role: 'switch', checked: audioOnly, onchange: ev => { audioOnly = ev.target.checked; artistField.hidden = !audioOnly } }),
+    h('input', { id: 'addAudioOnly', type: 'checkbox', role: 'switch', checked: audioOnly, onchange: ev => { audioOnly = ev.target.checked; artistField.hidden = !audioOnly; if (episode) episode.sync() } }),
     h('span', null, 'Audio only')) : null
   let privOnly = false
   const privToggle = h('label', { class: 'switch' },
@@ -2748,22 +2751,31 @@ function renderPreview (url, r) {
     h('input', { type: 'radio', name: 'cand', value: c.id, checked: c.id === chosen, onchange: () => { titleInput.value = c.title } }),
     c.poster !== undefined ? posterBox(c.poster, c.label) : null,
     h('span', { class: 'grow' }, h('div', null, c.label), h('div', { class: 'meta' }, c.sub))))
+  const candidates = r.candidates.length ? h('fieldset', { class: 'cands' }, h('legend', null, 'Is this one of these?'), radios) : null
+  // A name that already says its season and episode needs no question.
+  const episode = r.parsed.season == null
+    ? episodeFields(r.parsed.title, titleInput, () => audioOnly, on => {
+      if (candidates) candidates.hidden = on
+      if (!on) titleInput.value = (choices.find(c => c.id === (p.querySelector('input[name=cand]:checked') || {}).value) || choices.find(c => c.id === r.plain.id)).title
+    })
+    : null
   p.replaceChildren(
     h('div', { class: 'row', style: 'flex-wrap:nowrap;align-items:flex-start' },
       link.thumbnail ? posterBox(link.thumbnail, link.name, 'thumb') : null,
       h('div', { class: 'grow' }, h('h3', null, link.name || r.parsed.title), h('div', { class: 'meta' }, facts.join(' · ')))),
-    r.candidates.length ? h('fieldset', { class: 'cands' }, h('legend', null, 'Is this one of these?'), radios) : null,
+    ...[candidates, episode && episode.toggle, episode && episode.fields].filter(Boolean),
     h('div', { class: 'field' }, h('label', { for: 'addTitle' }, 'Title in your library'), titleInput),
-    artistField,
-    audioToggle,
+    ...[artistField, audioToggle].filter(Boolean),
     privToggle,
     h('div', { class: 'row' },
       h('button', { class: 'btn primary', type: 'submit', id: 'confirmAdd' }, 'Add to library'),
       h('button', { class: 'btn quiet', onclick: () => { p.hidden = true } }, 'Cancel')))
   p.onsubmit = async ev => {
     ev.preventDefault()
+    const isEpisode = Boolean(episode && episode.on())
+    if (isEpisode && (!await episode.ready() || p.hidden || !titleInput.isConnected)) return
     const picked = p.querySelector('input[name=cand]:checked')
-    let id = picked ? picked.value : r.plain.id
+    let id = isEpisode ? episode.id() || r.plain.id : picked ? picked.value : r.plain.id
     const rawTitle = titleInput.value.trim() || r.plain.title
     let finalTitle = rawTitle
     let music = null
@@ -2784,6 +2796,98 @@ function renderPreview (url, r) {
     }, 'addMsg')
   }
   p.hidden = false
+}
+
+// The season and episode of a file whose name does not say them. The show comes from the same catalog as Discover. With
+// no show picked the file keeps its own id, and only its title carries the episode.
+function episodeFields (name, titleInput, isAudio, onToggle) {
+  let wanted = false
+  let shows = []
+  let lookedUp = null
+  const showInput = h('input', { id: 'epShow', type: 'text', value: name, placeholder: 'Planet Earth', required: true })
+  const seasonInput = h('input', { id: 'epSeason', type: 'number', min: '0', max: '99', step: '1', placeholder: '1', required: true })
+  const numberInput = h('input', { id: 'epNumber', type: 'number', min: '0', max: '999', step: '1', placeholder: '1', required: true })
+  const list = h('div', { class: 'cands', role: 'radiogroup', 'aria-label': 'Which show is it?', hidden: true })
+  const note = h('div', { class: 'hint', role: 'status' })
+  const find = h('button', { class: 'btn', id: 'epFind' }, 'Find show')
+  const picked = () => shows.find(s => s.imdbId === (list.querySelector('input:checked') || {}).value)
+  const code = () => seasonInput.value === '' || numberInput.value === '' ? '' : 's' + String(Number(seasonInput.value)).padStart(2, '0') + 'e' + String(Number(numberInput.value)).padStart(2, '0')
+  const retitle = () => { titleInput.value = ((picked() || {}).title || showInput.value.trim()) + (code() ? ' ' + code().toUpperCase() : '') }
+  const forget = () => {
+    shows = []
+    lookedUp = null
+    list.replaceChildren()
+    list.hidden = true
+    note.textContent = ''
+  }
+  async function lookUp () {
+    const words = showInput.value.trim()
+    if (!words) return
+    forget()
+    note.textContent = 'Looking for the show…'
+    let found = []
+    let failed = false
+    try {
+      const r = await api('/v1/catalog/browse?type=series&q=' + encodeURIComponent(words))
+      found = r.items || []
+      failed = Boolean(r.error)
+    } catch (err) {
+      void err
+      failed = true
+    }
+    // Typed on, or asked again, while this answer was on its way.
+    if (showInput.value.trim() !== words) return
+    lookedUp = words
+    shows = found.slice(0, 6)
+    note.textContent = shows.length ? '' : failed ? 'The list of shows cannot be reached. The title below is used.' : 'No show has that name. The title below is used.'
+    if (shows.length) {
+      const same = shows.find(s => s.title.toLowerCase() === words.toLowerCase())
+      const row = (value, label, sub, poster) => h('label', { class: 'cand' },
+        h('input', { type: 'radio', name: 'epShowPick', value, required: true, checked: Boolean(same) && same.imdbId === value, onchange: retitle }),
+        poster !== undefined ? posterBox(poster, label) : null,
+        h('span', { class: 'grow' }, h('div', null, label), sub ? h('div', { class: 'meta' }, sub) : null))
+      list.replaceChildren(...shows.map(s => row(s.imdbId, s.title, s.year ? String(s.year) : 'Show', s.poster)), row('', 'None of these'))
+      list.hidden = false
+    }
+    retitle()
+  }
+  find.onclick = () => act(find, lookUp)
+  showInput.oninput = () => { forget(); retitle() }
+  showInput.onkeydown = ev => { if (ev.key === 'Enter') { ev.preventDefault(); find.click() } }
+  seasonInput.oninput = numberInput.oninput = retitle
+  const fields = h('fieldset', { class: 'cands', id: 'epFields', hidden: true, disabled: true },
+    h('legend', null, 'Which episode is it?'),
+    h('div', { class: 'field' }, h('label', { for: 'epShow' }, 'Show'), h('div', { class: 'row' }, h('span', { class: 'grow' }, showInput), find)),
+    note,
+    list,
+    h('div', { class: 'row' },
+      h('div', { class: 'field grow' }, h('label', { for: 'epSeason' }, 'Season'), seasonInput),
+      h('div', { class: 'field grow' }, h('label', { for: 'epNumber' }, 'Episode'), numberInput)))
+  const toggle = h('label', { class: 'switch', hidden: isAudio() },
+    h('input', { id: 'addEpisode', type: 'checkbox', role: 'switch', onchange: ev => { wanted = ev.target.checked; sync() } }),
+    h('span', null, 'This is an episode of a show'))
+  const on = () => wanted && !isAudio()
+  function sync () {
+    toggle.hidden = isAudio()
+    fields.hidden = fields.disabled = !on()
+    onToggle(on())
+    if (!on()) return
+    retitle()
+    if (lookedUp === null) find.click()
+  }
+  return {
+    toggle,
+    fields,
+    on,
+    sync,
+    // The show must be looked up before the upload starts; a list the person has not seen yet waits for their choice.
+    async ready () {
+      if (lookedUp === showInput.value.trim()) return true
+      await act(find, lookUp)
+      return lookedUp !== null && !shows.length
+    },
+    id: () => picked() ? 'imdb:' + picked().imdbId + ':' + code() : ''
+  }
 }
 
 // The import folder is the relay host's (PEARTUBE_WATCH_DIR); the page only asks for a scan and never sees its path.
@@ -2826,6 +2930,29 @@ $('copyForm').onsubmit = async ev => {
 // Copying: the file is already in a followed channel, so the relay takes that copy from peers instead of downloading.
 // Albums from music sources have their own card under Find music (srcJobItem); this list is everything else.
 const JOB_TEXT = { queued: 'Waiting', copying: 'Copying from peers', running: 'Downloading', announcing: 'Publishing', done: 'Added', failed: 'Failed', cancelled: 'Cancelled' }
+// Failed jobs the relay never runs again. YouTube, SoundCloud and Rumble saves have no second run. The other downloads
+// stop after 4 attempts or a refusal from the source (src/acquire.js); before that the relay tries again by itself.
+const isDead = j => j.status === 'failed' &&
+  (isPageSource(j) || (!SOURCE_NAMES.has(j.plugin) && (j.attempts >= 4 || /^Source answered (400|401|403|404|410|451)$/.test(j.error))))
+// Clears every failed download that cannot run again, in both lists. It takes them off the list and touches no saved file.
+async function clearDeadJobs () {
+  try {
+    for (const j of S.jobs.filter(isDead)) {
+      await api('/v1/jobs/' + j.jobId, { method: 'DELETE' }).catch(err => { if (err.status !== 404) throw err })
+    }
+  } finally {
+    refresh()
+  }
+}
+function deadNotice () {
+  const n = S.jobs.filter(isDead).length
+  if (!n) return []
+  return [h('div', { class: 'banner dead-jobs' },
+    h('div', { class: 'label' }, n === 1 ? '1 failed download cannot run again.' : n + ' failed downloads cannot run again.'),
+    h('div', { class: 'row', style: 'margin-top:8px' },
+      h('span', { class: 'grow hint' }, 'Clearing only empties this list. Your saved videos and music stay.'),
+      h('button', { class: 'btn', 'data-fk': 'clear-dead', onclick: e => act(e.currentTarget, clearDeadJobs) }, n === 1 ? 'Clear it' : 'Clear all ' + n)))]
+}
 function jobItem (j) {
   const active = j.status === 'queued' || j.status === 'copying' || j.status === 'running' || j.status === 'announcing'
   const moving = j.status === 'running' || j.status === 'copying'
@@ -2840,6 +2967,7 @@ function jobItem (j) {
       h('div', { class: 'name' }, j.title || 'Untitled'),
       h('div', { class: 'meta' }, h('span', { class: tagClass }, status), j.status === 'done' && j.size ? ' ' + size(j.size) : ''),
       j.error && (j.status === 'failed' || j.status === 'announcing') ? h('div', { class: 'meta err wrap' }, j.error) : null,
+      isDead(j) ? h('div', { class: 'meta wrap' }, 'This download cannot run again. To get it, add it again.') : null,
       moving ? h('div', { class: 'bar-track' }, h('div', { style: 'width:' + (pct == null ? 100 : pct) + '%' })) : null),
     h('div', { class: 'acts' }, h('button', { class: 'btn quiet', onclick: e => act(e.currentTarget, async () => { await api('/v1/jobs/' + j.jobId, { method: 'DELETE' }); refresh() }) }, active ? 'Cancel' : 'Dismiss')))
 }
@@ -2848,6 +2976,7 @@ function renderJobs () {
   const jobs = S.jobs.filter(j => !SOURCE_NAMES.has(j.plugin) && (j.status !== 'done' || j.created > recent)).sort((a, b) => b.created - a.created).slice(0, 20)
   $('jobsWrap').hidden = !jobs.length
   $('jobCount').textContent = jobs.length ? String(jobs.length) : ''
+  redrawKeepingFocus($('jobsDead'), deadNotice())
   $('jobs').replaceChildren(...jobs.map(jobItem))
 }
 
@@ -7238,6 +7367,7 @@ function srcJobItem (j) {
       hinted.length ? ytWhy(hinted.map(s => s.title + ': ' + s.error), j.jobId + ':why') : null,
       j.status === 'done' && j.note && !skipped.length ? h('div', { class: 'meta wrap' }, j.note) : null,
       j.status === 'failed' && j.error ? h('div', { class: 'meta err wrap slsk-error' }, failHint || j.error) : null,
+      isDead(j) ? h('div', { class: 'meta wrap' }, 'This save cannot run again. To get it, find it and save it again.') : null,
       failHint ? ytWhy([j.error], j.jobId + ':why') : null,
       j.status === 'failed' && unreachable ? h('div', { class: 'meta wrap slsk-fix' }, ...slskPortFix(p.listenPort || p.listenPortSetting || j.listenPort)) : null),
     h('div', { class: 'acts' },
@@ -7277,7 +7407,7 @@ function renderSrcJobs () {
   box.hidden = !jobs.length
   // Opened details stay open too.
   const opened = new Set([...box.querySelectorAll('details[open]')].map(d => d.closest('[data-job]').dataset.job))
-  box.replaceChildren(...jobs.map(srcJobItem))
+  box.replaceChildren(...(jobs.length ? deadNotice() : []), ...jobs.map(srcJobItem))
   for (const d of box.querySelectorAll('details')) d.open = opened.has(d.closest('[data-job]').dataset.job)
   const again = fk && (fk.startsWith('name:') ? box.querySelector('[data-job="' + fk.slice(5) + '"] .name') : [...box.querySelectorAll('[data-fk]')].find(b => b.dataset.fk === fk))
   if (again) again.focus({ preventScroll: true })
@@ -10465,6 +10595,30 @@ const GROUPS = [
 const INPUT_TYPE = { host: 'text', hostport: 'text', text: 'text', port: 'number', number: 'number', key: 'text', path: 'text', url: 'url', secret: 'password' }
 // Settings cards with unsaved edits, by title: redraws leave them alone, and saving one card redraws only that card.
 const dirtyCards = new Set()
+const META_CARD = 'Metadata & artwork'
+const EXTERNAL_CARD = 'Streaming providers & indexers'
+function markDirty (card) {
+  dirtyCards.add(card.dataset.group)
+  const save = card.querySelector('.save')
+  save.disabled = false
+  save.removeAttribute('title')
+  card.querySelector('.cancel').disabled = false
+}
+// Draws a card again from what is in force: after its save, and to drop its edits.
+function redrawCard (card) {
+  const name = card.dataset.group
+  dirtyCards.delete(name)
+  if (dirtyCards.size) card.replaceWith(name === META_CARD ? metaSettingsCard() : name === EXTERNAL_CARD ? externalSettingsCard() : settingsCard(GROUPS.find(g => g.title === name)))
+  else renderSettings(true)
+}
+// The two buttons every settings card ends with. \`onsave\` is for a card that is not a form itself.
+function saveRow (onsave) {
+  const save = h('button', { class: 'btn primary save', disabled: true, title: 'Change a setting first.' }, 'Save changes')
+  if (onsave) save.onclick = onsave
+  else save.type = 'submit'
+  return h('div', { class: 'row', style: 'margin-top:12px' }, save,
+    h('button', { class: 'btn quiet cancel', disabled: true, onclick: e => redrawCard(e.currentTarget.closest('.card')) }, 'Cancel'))
+}
 
 async function saveSettings (patch, card = null) {
   const reopens = Object.keys(patch).some(k => { const s = setting(k); return s && !s.live })
@@ -10482,12 +10636,8 @@ async function saveSettings (patch, card = null) {
   S.settings = r
   if (r.warning) toast(r.warning)
   else toast(reopens && r.changed.length ? 'Saved and applied' : 'Saved')
-  if (card) {
-    dirtyCards.delete(card.dataset.group)
-    const group = GROUPS.find(g => g.title === card.dataset.group)
-    if (dirtyCards.size) card.replaceWith(settingsCard(group))
-    else renderSettings(true)
-  } else if (tab === 'settings') renderSettings()
+  if (card) redrawCard(card)
+  else if (tab === 'settings') renderSettings()
   refresh()
   return r
 }
@@ -10510,13 +10660,7 @@ function settingRow (item, draft) {
   const s = setting(item.key)
   if (!s) return null
   const id = 'set-' + item.key
-  const changed = el => {
-    const card = el.closest('.card')
-    dirtyCards.add(card.dataset.group)
-    const save = card.querySelector('.save')
-    save.disabled = false
-    save.removeAttribute('title')
-  }
+  const changed = el => markDirty(el.closest('.card'))
   const tags = [h('span', { class: 'tag ok' }, s.live ? 'Applies on save' : 'Applies on save, reconnects peers')]
   // A pending "Use PEARTUBE_…" is undone by any later edit of the same setting: the newest edit is what Save sends.
   let cancelReset = () => {}
@@ -10600,7 +10744,8 @@ function settingsCard (g) {
   const draft = new Map()
   const card = h('form', { class: 'card', novalidate: true }, h('h3', null, g.title), g.hint ? h('div', { class: 'hint', style: 'margin:-2px 0 6px' }, g.hint) : null, g.items.filter(item => !item.when || item.when()).map(item => settingRow(item, draft)))
   card.dataset.group = g.title
-  const save = h('button', { class: 'btn primary save', type: 'submit', disabled: true, title: 'Change a setting first.' }, 'Save changes')
+  const buttons = saveRow()
+  const save = buttons.querySelector('.save')
   card.onsubmit = ev => {
     ev.preventDefault()
     if (save.disabled) return
@@ -10613,7 +10758,7 @@ function settingsCard (g) {
     }
     if (Object.keys(patch).length) act(save, () => saveSettings(patch, card))
   }
-  card.append(h('div', { class: 'row', style: 'margin-top:12px' }, save), h('div', { class: 'msg err save-msg', role: 'alert', hidden: true }))
+  card.append(buttons, h('div', { class: 'msg err save-msg', role: 'alert', hidden: true }))
   return card
 }
 
@@ -10643,6 +10788,18 @@ function metaSourceLabel (src) {
   return src.uri || ('peartube://meta/' + short)
 }
 
+// The metadata card's edits until Save: switch values by setting, links to add, keys to remove.
+let metaDraft = { set: {}, add: [], remove: new Set() }
+function metaSwitch (key, value, now, opts) {
+  return h('div', { style: 'margin-top:8px' }, switchRow(META_LABELS[key], value, on => {
+    if (on === now) delete metaDraft.set[key]
+    else metaDraft.set[key] = on
+    renderMetaCard()
+    markDirty($('metaSettingsCard'))
+  }, { ...opts, fk: key }))
+}
+const META_LABELS = { p2pOnlyMetadata: 'P2P-only metadata', seedFullMetadata: 'Seed full metadata catalog', autoMirrorMetadata: 'Auto-mirror library metadata' }
+
 function fillMetaCard (box) {
   const st = S.status || {}
   const ms = S.metaSources
@@ -10650,33 +10807,28 @@ function fillMetaCard (box) {
   const peers = Number(pm && (pm.peers ?? pm.connectedPeers)) || 0
   const peerHits = Number(pm && (pm.peerHits ?? pm.hits)) || 0
   const priv = Boolean(st.privateRouting)
-  const p2pOnly = Boolean(setting('p2pOnlyMetadata') ? sval('p2pOnlyMetadata') : (ms && ms.p2pOnlyMetadata))
-  const seedFull = Boolean(setting('seedFullMetadata') ? sval('seedFullMetadata') : (ms && ms.seedFullMetadata))
-  const autoMirror = Boolean(sval('autoMirrorMetadata'))
-  const list = (ms && ms.sources) || []
+  const p2pNow = Boolean(setting('p2pOnlyMetadata') ? sval('p2pOnlyMetadata') : (ms && ms.p2pOnlyMetadata))
+  const seedNow = Boolean(setting('seedFullMetadata') ? sval('seedFullMetadata') : (ms && ms.seedFullMetadata))
+  const mirrorNow = Boolean(sval('autoMirrorMetadata'))
+  const p2pOnly = metaDraft.set.p2pOnlyMetadata ?? p2pNow
+  const list = ((ms && ms.sources) || []).filter(src => !metaDraft.remove.has(src.key))
+  const row = (label, fk, remove) => h('div', { class: 'entry' }, h('span', null, label),
+    h('button', { class: 'btn quiet', 'data-fk': fk, onclick: () => { remove(); renderMetaCard(); markDirty($('metaSettingsCard')) } }, 'Remove'))
+  const entries = [
+    ...list.map(src => row([metaSourceLabel(src), src.writable ? [' ', h('span', { class: 'tag ok' }, 'Yours')] : null].flat(), 'meta-rm-' + src.key, () => metaDraft.remove.add(src.key))),
+    ...metaDraft.add.map(spec => row([spec, ' ', h('span', { class: 'tag warn' }, 'Added after saving')], 'meta-rm-' + spec, () => { metaDraft.add = metaDraft.add.filter(x => x !== spec) }))
+  ]
   const p2pNote = envNote('p2pOnlyMetadata') || (priv ? 'Independent of private routing; enable to block clearnet metadata and IntroDB lookups' : '')
   let mirrorNote = envNote('autoMirrorMetadata')
   if (priv) mirrorNote = 'Off with private routing'
   else if (p2pOnly) mirrorNote = 'Off in P2P-only mode'
   const rows = [
     h('div', { class: 'meta wrap', style: 'margin:8px 0 10px' }, 'Peer metadata mesh: ' + peers + ' connected peers · ' + peerHits + ' peer hits'),
-    h('div', { style: 'margin-top:8px' }, switchRow('P2P-only metadata', p2pOnly, on => saveSettings({ p2pOnlyMetadata: on }).then(() => { if (S.metaSources) S.metaSources.p2pOnlyMetadata = on; return loadMetaSources(true) }).catch(err => { renderMetaCard(); throw err }), { note: p2pNote, fk: 'p2pOnlyMetadata' })),
-    h('div', { style: 'margin-top:8px' }, switchRow('Seed full metadata catalog', seedFull, on => saveSettings({ seedFullMetadata: on }).then(() => { if (S.metaSources) S.metaSources.seedFullMetadata = on; return loadMetaSources(true) }).catch(err => { renderMetaCard(); throw err }), { note: envNote('seedFullMetadata'), fk: 'seedFullMetadata' })),
-    h('div', { style: 'margin-top:8px' }, switchRow('Auto-mirror library metadata', autoMirror, on => saveSettings({ autoMirrorMetadata: on }).catch(err => { renderMetaCard(); throw err }), { disabled: priv || p2pOnly, note: mirrorNote, fk: 'autoMirrorMetadata' })),
-    list.length
-      ? h('div', { class: 'listedit', style: 'margin-top:12px' }, list.map(src => h('div', { class: 'entry' },
-        h('span', null, metaSourceLabel(src), src.writable ? [' ', h('span', { class: 'tag ok' }, 'Yours')] : null),
-        h('button', {
-          class: 'btn quiet',
-          'data-fk': 'meta-rm-' + src.key,
-          onclick: e => act(e.currentTarget, async () => {
-            const r = await api('/v1/meta/sources/' + encodeURIComponent(src.key), { method: 'DELETE' })
-            S.metaSources = { ...(S.metaSources || {}), ...r, sources: r.sources || [] }
-            renderMetaCard()
-            toast('Removed metadata channel')
-            refresh()
-          })
-        }, 'Remove'))))
+    metaSwitch('p2pOnlyMetadata', p2pOnly, p2pNow, { note: p2pNote }),
+    metaSwitch('seedFullMetadata', metaDraft.set.seedFullMetadata ?? seedNow, seedNow, { note: envNote('seedFullMetadata') }),
+    metaSwitch('autoMirrorMetadata', metaDraft.set.autoMirrorMetadata ?? mirrorNow, mirrorNow, { disabled: priv || p2pOnly, note: mirrorNote }),
+    entries.length
+      ? h('div', { class: 'listedit', style: 'margin-top:12px' }, entries)
       : h('div', { class: 'hint', style: 'margin-top:10px' }, ms ? 'No metadata channels yet. Add a link or use connected peers.' : 'Loading metadata sources…')
   ]
   redrawKeepingFocus(box, rows)
@@ -10688,33 +10840,63 @@ function renderMetaCard () {
 }
 
 function metaSettingsCard () {
+  metaDraft = { set: {}, add: [], remove: new Set() }
   const dyn = h('div', { id: 'metaSettingsDynamic' })
   fillMetaCard(dyn)
   const addInput = h('input', { id: 'metaSourceInput', type: 'text', spellcheck: 'false', placeholder: 'peartube://meta/… or 64-hex key', 'aria-label': 'Metadata channel link or key' })
   const addBtn = h('button', { class: 'btn', type: 'submit', 'data-fk': 'meta-add' }, 'Add')
   const addMsg = h('div', { class: 'msg', id: 'metaSourceMsg', role: 'status' })
   const addForm = h('form', { class: 'row', style: 'margin-top:10px', novalidate: true }, h('span', { class: 'grow' }, addInput), addBtn)
-  addForm.onsubmit = async ev => {
-    ev.preventDefault()
+  // Puts the typed link in the list; false when it is not one.
+  const stage = () => {
     const spec = addInput.value.trim()
-    if (!spec) { say('metaSourceMsg', 'Paste a peartube://meta/ link or 64-hex key first.', true); addInput.focus(); return }
+    if (!/^(peartube:.+|[0-9a-f]{64})$/i.test(spec)) { say('metaSourceMsg', 'Paste a peartube://meta/ link or 64-hex key first.', true); addInput.focus(); return false }
     say('metaSourceMsg', '')
-    await act(addBtn, async () => {
-      const body = /^peartube:/i.test(spec) ? { uri: spec } : { key: spec }
-      const r = await api('/v1/meta/sources', { body })
-      S.metaSources = r
-      addInput.value = ''
-      renderMetaCard()
-      toast('Metadata channel added')
-      refresh()
+    if (!metaDraft.add.includes(spec)) metaDraft.add.push(spec)
+    addInput.value = ''
+    renderMetaCard()
+    markDirty(card)
+    return true
+  }
+  addInput.oninput = () => markDirty(card)
+  addForm.onsubmit = ev => {
+    ev.preventDefault()
+    stage()
+  }
+  const save = ev => {
+    if (addInput.value.trim() && !stage()) return
+    act(ev.currentTarget, async () => {
+      try {
+        if (Object.keys(metaDraft.set).length) {
+          await saveSettings(metaDraft.set)
+          metaDraft.set = {}
+        }
+        for (const key of [...metaDraft.remove]) {
+          await api('/v1/meta/sources/' + encodeURIComponent(key), { method: 'DELETE' })
+          metaDraft.remove.delete(key)
+        }
+        while (metaDraft.add.length) {
+          const spec = metaDraft.add[0]
+          await api('/v1/meta/sources', { body: /^peartube:/i.test(spec) ? { uri: spec } : { key: spec } })
+          metaDraft.add.shift()
+        }
+        toast('Saved')
+        redrawCard(card)
+      } finally {
+        // A save that stopped half way shows what did apply, and keeps the rest to try again.
+        await loadMetaSources(true)
+        refresh()
+      }
     }, 'metaSourceMsg')
   }
-  return h('div', { class: 'card', id: 'metaSettingsCard' },
-    h('h3', null, 'Metadata & artwork'),
+  const card = h('div', { class: 'card', id: 'metaSettingsCard', 'data-group': META_CARD },
+    h('h3', null, META_CARD),
     h('div', { class: 'hint', style: 'margin:-2px 0 6px' }, 'Connected peers share verified metadata and artwork directly, with no central server.'),
     dyn,
     addForm,
+    saveRow(save),
     addMsg)
+  return card
 }
 
 // ==== External Streaming Providers, Indexers & Unified Play Cascade ====
@@ -10753,7 +10935,7 @@ async function loadExternalConfig () {
     extCfg = cfg
     extCfgLoaded = true
     const card = $('externalSettingsCard')
-    if (card && !card.contains(document.activeElement)) paintExternalSettings()
+    if (card && !dirtyCards.has(EXTERNAL_CARD) && !card.contains(document.activeElement)) paintExternalSettings()
     return extCfg
   }).catch(err => {
     void err
@@ -11469,8 +11651,38 @@ function torrentEngineLabel (t) {
   return 'BitTorrent unavailable'
 }
 
-function paintExternalSettings () {
-  const host = $('extSettingsDyn')
+// The external card's edits until Save: whole new lists of debrid providers and indexers (null: unchanged), and which
+// of the BitTorrent and home relay fields were touched.
+let extDraft = { debrid: null, indexers: null, torrent: false, homeRelay: false }
+function fillExtLists (box) {
+  const draw = (kind, items, name, meta) => items.map(x => h('div', { class: 'item' },
+    h('div', { class: 'info' },
+      h('div', { class: 'name' }, name(x)),
+      h('div', { class: 'meta' }, meta(x))),
+    h('div', { class: 'acts' },
+      x.id
+        ? h('button', { class: 'btn', onclick: ev => act(ev.currentTarget, async () => {
+          const res = await api('/v1/external/test', { body: { kind: kind === 'debrid' ? 'debrid' : 'indexer', id: x.id } })
+          toast(res.detail || (kind === 'debrid' ? 'Connected' : 'Indexer reachable'))
+        }, 'extCfgMsg') }, 'Test')
+        : h('span', { class: 'tag warn' }, 'Added after saving'),
+      h('button', { class: 'btn quiet', onclick: () => editExtList(kind, list => list.filter(y => y !== x)) }, 'Remove'))))
+  const debrid = draw('debrid', extDraft.debrid || extCfg.debrid || [], d => d.name + ' (' + (DEBRID_LABELS[d.type] || d.type) + ')', d => d.hasApiKey ? 'Key ' + d.apiKeyPreview : d.apiKey ? 'New key' : 'No API key')
+  const indexers = draw('indexers', extDraft.indexers || extCfg.indexers || [], ix => ix.name + ' (' + ix.type + ')', ix => ix.url)
+  box.replaceChildren(
+    h('div', { class: 'field' }, h('label', null, 'Debrid providers'),
+      debrid.length ? h('div', { class: 'list' }, debrid) : h('div', { class: 'hint' }, 'None configured yet.')),
+    h('div', { class: 'field' }, h('label', null, 'Magnet & NZB indexers'),
+      indexers.length ? h('div', { class: 'list' }, indexers) : h('div', { class: 'hint' }, 'None configured yet.')))
+}
+function editExtList (kind, change) {
+  extDraft[kind] = change(extDraft[kind] || (extCfg && extCfg[kind]) || [])
+  const box = $('extLists')
+  if (box) fillExtLists(box)
+  markDirty($('externalSettingsCard'))
+}
+
+function paintExternalSettings (host = $('extSettingsDyn')) {
   if (!host) return
   if (!extCfgLoaded) { host.replaceChildren(h('div', { class: 'hint' }, 'Loading providers…')); return }
   if (!extCfg) { host.replaceChildren(h('div', { class: 'hint' }, 'External providers unavailable.')); return }
@@ -11520,60 +11732,14 @@ function paintExternalSettings () {
     btNumRow('extTorrentRatio', 'Seed ratio limit', btRatio),
     btSwitchRow('Enable BitTorrent DHT' + (priv ? ' (off with private routing)' : ''), btDht),
     btSwitchRow('Share P2P magnet index with PearTube peers' + (priv ? ' (off with private routing)' : ''), shareMagnet),
-    allowClearnet ? btSwitchRow('Allow external providers while private routing is on', allowClearnet) : null,
-    h('div', { class: 'row', style: 'margin-top:12px' }, h('button', { class: 'btn primary', type: 'submit' }, 'Save BitTorrent & P2P settings')))
-  btForm.onsubmit = ev => {
-    ev.preventDefault()
-    act(btForm.querySelector('button[type=submit]'), async () => {
-      const torrentPatch = {
-        enabled: btEnabled.checked,
-        cacheMaxMb: Number(btCacheMb.value) || 2048,
-        seedingEnabled: btSeeding.checked,
-        maxUploadKbps: Number(btUploadKbps.value) || 0,
-        seedRatioLimit: Number(btRatio.value) || 0
-      }
-      if (!priv) torrentPatch.dhtEnabled = btDht.checked
-      const patch = { torrent: torrentPatch }
-      if (!priv) patch.shareMagnetIndex = shareMagnet.checked
-      if (allowClearnet) patch.allowExternalOverClearnet = allowClearnet.checked
-      extCfg = await api('/v1/external/config', { method: 'PUT', body: patch })
-      paintExternalSettings()
-      say('extCfgMsg', 'BitTorrent & P2P settings saved.')
-    }, 'extCfgMsg')
-  }
+    allowClearnet ? btSwitchRow('Allow external providers while private routing is on', allowClearnet) : null)
+  btForm.onsubmit = ev => ev.preventDefault()
+  btForm.oninput = () => { extDraft.torrent = true }
   parts.push(btForm)
 
-  const debridRows = (extCfg.debrid || []).map(d => h('div', { class: 'item' },
-    h('div', { class: 'info' },
-      h('div', { class: 'name' }, d.name + ' (' + (DEBRID_LABELS[d.type] || d.type) + ')'),
-      h('div', { class: 'meta' }, d.hasApiKey ? 'Key ' + d.apiKeyPreview : 'No API key')),
-    h('div', { class: 'acts' },
-      h('button', { class: 'btn', onclick: ev => act(ev.currentTarget, async () => {
-        const res = await api('/v1/external/test', { body: { kind: 'debrid', id: d.id } })
-        toast(res.detail || 'Connected')
-      }, 'extCfgMsg') }, 'Test'),
-      h('button', { class: 'btn quiet', onclick: ev => act(ev.currentTarget, async () => {
-        extCfg = await api('/v1/external/config', { method: 'PUT', body: { debrid: extCfg.debrid.filter(x => x.id !== d.id) } })
-        paintExternalSettings()
-      }, 'extCfgMsg') }, 'Remove'))))
-  parts.push(h('div', { class: 'field' }, h('label', null, 'Debrid providers'),
-    debridRows.length ? h('div', { class: 'list' }, debridRows) : h('div', { class: 'hint' }, 'None configured yet.')))
-
-  const ixRows = (extCfg.indexers || []).map(ix => h('div', { class: 'item' },
-    h('div', { class: 'info' },
-      h('div', { class: 'name' }, ix.name + ' (' + ix.type + ')'),
-      h('div', { class: 'meta' }, ix.url)),
-    h('div', { class: 'acts' },
-      h('button', { class: 'btn', onclick: ev => act(ev.currentTarget, async () => {
-        const res = await api('/v1/external/test', { body: { kind: 'indexer', id: ix.id } })
-        toast(res.detail || 'Indexer reachable')
-      }, 'extCfgMsg') }, 'Test'),
-      h('button', { class: 'btn quiet', onclick: ev => act(ev.currentTarget, async () => {
-        extCfg = await api('/v1/external/config', { method: 'PUT', body: { indexers: extCfg.indexers.filter(x => x.id !== ix.id) } })
-        paintExternalSettings()
-      }, 'extCfgMsg') }, 'Remove'))))
-  parts.push(h('div', { class: 'field' }, h('label', null, 'Magnet & NZB indexers'),
-    ixRows.length ? h('div', { class: 'list' }, ixRows) : h('div', { class: 'hint' }, 'None configured yet.')))
+  const lists = h('div', { id: 'extLists' })
+  fillExtLists(lists)
+  parts.push(lists)
 
   const summary = [
     plural(caps.debridCount || 0, 'debrid', 'debrid'),
@@ -11583,9 +11749,33 @@ function paintExternalSettings () {
   ].filter(Boolean).join(' · ')
   parts.push(h('div', { class: 'meta wrap', style: 'margin-bottom:8px' }, summary || 'Not configured'))
   host.replaceChildren(...parts)
+  // The card can be drawn before its settings arrive.
+  const relayUrl = $('extHomeRelayUrl')
+  if (relayUrl && !extDraft.homeRelay) relayUrl.value = (extCfg.homeRelay && extCfg.homeRelay.url) || ''
+}
+
+// What the BitTorrent fields say. A switch that private routing holds off is not sent.
+function torrentSettings () {
+  const btDht = $('extTorrentDht')
+  const shareMagnet = $('extShareMagnetIndex')
+  // As the switches were drawn, not as the relay is now: a switch drawn off by private routing is no choice.
+  const priv = btDht.disabled
+  const torrentPatch = {
+    enabled: $('extTorrentEnabled').checked,
+    cacheMaxMb: Number($('extTorrentCacheMb').value) || 2048,
+    seedingEnabled: $('extTorrentSeeding').checked,
+    maxUploadKbps: Number($('extTorrentUploadKbps').value) || 0,
+    seedRatioLimit: Number($('extTorrentRatio').value) || 0
+  }
+  const patch = { torrent: torrentPatch }
+  if (!priv) torrentPatch.dhtEnabled = btDht.checked
+  if (!priv) patch.shareMagnetIndex = shareMagnet.checked
+  if ($('extAllowClearnet')) patch.allowExternalOverClearnet = $('extAllowClearnet').checked
+  return patch
 }
 
 function externalSettingsCard () {
+  extDraft = { debrid: null, indexers: null, torrent: false, homeRelay: false }
   const dyn = h('div', { id: 'extSettingsDyn' })
   const msg = h('div', { class: 'msg', id: 'extCfgMsg', role: 'status' })
 
@@ -11596,71 +11786,91 @@ function externalSettingsCard () {
     h('div', { class: 'field' }, h('label', { for: 'extDebridType' }, 'Add debrid provider'), dType),
     h('div', { class: 'field' }, h('label', { for: 'extDebridKey' }, 'Debrid API key'),
       h('div', { class: 'row' }, dKey, h('button', { class: 'btn primary', type: 'submit' }, 'Add'))))
+  // Add puts the typed entry in the list; it returns false when a field is missing or wrong.
+  const addDebrid = () => {
+    const key = dKey.value.trim()
+    if (!key) { say('extCfgMsg', 'Paste an API key first.', true); return false }
+    editExtList('debrid', list => [...list, { type: dType.value, name: DEBRID_LABELS[dType.value] || dType.value, apiKey: key }])
+    dKey.value = ''
+    say('extCfgMsg', '')
+    return true
+  }
   addDebridForm.onsubmit = ev => {
     ev.preventDefault()
-    const key = dKey.value.trim()
-    if (!key) { say('extCfgMsg', 'Paste an API key first.', true); return }
-    act(addDebridForm.querySelector('button[type=submit]'), async () => {
-      const next = [...((extCfg && extCfg.debrid) || []), { type: dType.value, name: DEBRID_LABELS[dType.value] || dType.value, apiKey: key }]
-      extCfg = await api('/v1/external/config', { method: 'PUT', body: { debrid: next } })
-      dKey.value = ''
-      paintExternalSettings()
-      say('extCfgMsg', 'Debrid provider saved.')
-    }, 'extCfgMsg')
+    addDebrid()
   }
 
   const iType = h('select', { id: 'extIxType' },
     ...Object.entries(INDEXER_LABELS).map(([k, v]) => h('option', { value: k }, v)))
   const iUrl = h('input', { id: 'extIxUrl', type: 'url', spellcheck: 'false', placeholder: 'https://torrentio.strem.fun' })
   const iKey = h('input', { id: 'extIxKey', type: 'password', autocomplete: 'off', placeholder: 'Optional API key for Torznab/Newznab' })
-  const addIxForm = h('form', { class: 'panel', style: 'margin-top:8px' },
+  const addIxForm = h('form', { class: 'panel', style: 'margin-top:8px', novalidate: true },
     h('div', { class: 'field' }, h('label', { for: 'extIxType' }, 'Add indexer'), iType),
     h('div', { class: 'field' }, h('label', { for: 'extIxUrl' }, 'Indexer URL'), iUrl),
     h('div', { class: 'field' }, h('label', { for: 'extIxKey' }, 'Indexer API key'),
       h('div', { class: 'row' }, iKey, h('button', { class: 'btn primary', type: 'submit' }, 'Add'))))
+  const addIndexer = () => {
+    const url = iUrl.value.trim()
+    if (!url) { say('extCfgMsg', 'Enter an indexer URL first.', true); return false }
+    if (!/^https?:[/][/][^/]/i.test(url)) { say('extCfgMsg', 'An indexer URL starts with http:// or https://', true); return false }
+    editExtList('indexers', list => [...list, { type: iType.value, name: iType.value, url, apiKey: iKey.value.trim() }])
+    iUrl.value = ''
+    iKey.value = ''
+    say('extCfgMsg', '')
+    return true
+  }
   addIxForm.onsubmit = ev => {
     ev.preventDefault()
-    const url = iUrl.value.trim()
-    if (!url) { say('extCfgMsg', 'Enter an indexer URL first.', true); return }
-    act(addIxForm.querySelector('button[type=submit]'), async () => {
-      const next = [...((extCfg && extCfg.indexers) || []), { type: iType.value, name: iType.value, url, apiKey: iKey.value.trim() }]
-      extCfg = await api('/v1/external/config', { method: 'PUT', body: { indexers: next } })
-      iUrl.value = ''
-      iKey.value = ''
-      paintExternalSettings()
-      say('extCfgMsg', 'Indexer saved.')
-    }, 'extCfgMsg')
+    addIndexer()
   }
 
   const hrUrl = h('input', { id: 'extHomeRelayUrl', type: 'url', spellcheck: 'false', placeholder: 'http://192.168.1.50:8174', value: (extCfg && extCfg.homeRelay && extCfg.homeRelay.url) || '' })
   const hrTok = h('input', { id: 'extHomeRelayToken', type: 'password', autocomplete: 'off', placeholder: 'Optional relay access token' })
-  const hrForm = h('form', { class: 'panel', style: 'margin-top:8px' },
+  const hrForm = h('form', { id: 'extHomeRelayForm', class: 'panel', style: 'margin-top:8px' },
     h('div', { class: 'field' }, h('label', { for: 'extHomeRelayUrl' }, 'Home relay for Save to PearTube'), hrUrl,
       h('div', { class: 'hint' }, 'With a URL set, this device also connects directly to that relay when both are at home.')),
     h('div', { class: 'field' }, h('label', { for: 'extHomeRelayToken' }, 'Home relay token'),
-      h('div', { class: 'row' }, hrTok, h('button', { class: 'btn', type: 'submit' }, 'Save relay'))))
-  hrForm.onsubmit = ev => {
-    ev.preventDefault()
-    const url = hrUrl.value.trim()
-    act(hrForm.querySelector('button[type=submit]'), async () => {
-      // This page has no switch for where saves go: the same URL keeps what another page set.
-      const cur = (extCfg && extCfg.homeRelay) || {}
-      const enabled = url === cur.url ? Boolean(cur.enabled) : Boolean(url)
-      extCfg = await api('/v1/external/config', { method: 'PUT', body: { homeRelay: { enabled, url, apiToken: hrTok.value.trim() } } })
-      hrTok.value = ''
-      paintExternalSettings()
-      say('extCfgMsg', url ? 'Home relay saved.' : 'Home relay cleared.')
+      hrTok))
+  hrForm.onsubmit = ev => ev.preventDefault()
+  hrForm.oninput = () => { extDraft.homeRelay = true }
+
+  const save = ev => {
+    // A key or address that was typed but not added is part of what the person wants to save.
+    if (dKey.value.trim() && !addDebrid()) return
+    if ((iUrl.value.trim() || iKey.value.trim()) && !addIndexer()) return
+    act(ev.currentTarget, async () => {
+      const patch = extDraft.torrent ? torrentSettings() : {}
+      if (extDraft.debrid) patch.debrid = extDraft.debrid
+      if (extDraft.indexers) patch.indexers = extDraft.indexers
+      if (extDraft.homeRelay) {
+        // This page has no switch for where saves go: the same URL keeps what another page set.
+        const url = hrUrl.value.trim()
+        const cur = (extCfg && extCfg.homeRelay) || {}
+        patch.homeRelay = { enabled: url === cur.url ? Boolean(cur.enabled) : Boolean(url), url, apiToken: hrTok.value.trim() }
+      }
+      if (Object.keys(patch).length) extCfg = await api('/v1/external/config', { method: 'PUT', body: patch })
+      redrawCard(card)
+      toast('Saved')
     }, 'extCfgMsg')
   }
 
-  return h('div', { class: 'card', id: 'externalSettingsCard' },
-    h('h3', null, 'Streaming providers & indexers'),
+  const card = h('div', { class: 'card', id: 'externalSettingsCard', 'data-group': EXTERNAL_CARD, oninput: () => markDirty(card) },
+    h('h3', null, EXTERNAL_CARD),
     h('div', { class: 'hint', style: 'margin:-2px 0 6px' }, 'Play titles not yet seeded on PearTube, then save if desired.'),
     dyn,
     addDebridForm,
     addIxForm,
     hrForm,
+    saveRow(save),
     msg)
+  // Enter in a plain field saves the card, as it does in the other settings cards.
+  card.onkeydown = ev => {
+    if (ev.key !== 'Enter' || !ev.target.matches('#extTorrentForm input, #extHomeRelayForm input')) return
+    ev.preventDefault()
+    card.querySelector('.save').click()
+  }
+  paintExternalSettings(dyn)
+  return card
 }
 
 if ($('extBrowseMovies')) $('extBrowseMovies').onclick = ev => loadExtBrowse('movie', ev.currentTarget)

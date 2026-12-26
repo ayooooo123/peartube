@@ -234,7 +234,10 @@ impl PearTube {
                         .when(!first_run || self.vault.configured, |this| {
                             let vault = &self.vault;
                             let busy = self.vault_busy;
-                            let status_text = if !vault.configured {
+                            let unknown = self.vault_unknown && !vault.configured;
+                            let status_text = if unknown {
+                                "PearTube cannot tell if your vault was saved. Quit PearTube and open it again.".to_string()
+                            } else if !vault.configured {
                                 "Not enabled — account keys are stored unencrypted on this Mac.".to_string()
                             } else if vault.locked {
                                 if vault.pending_count > 0 {
@@ -276,7 +279,7 @@ impl PearTube {
                                     .child(
                                         h_flex()
                                             .gap_2()
-                                            .when(!vault.configured, |t| {
+                                            .when(!vault.configured && !unknown, |t| {
                                                 t.child(
                                                     Button::new("vault-enable-keychain")
                                                         .small()
@@ -459,6 +462,19 @@ impl PearTube {
                                     ),
                             ))
                         })
+                        .when(self.settings.history_stays_here, |this| {
+                            this.child(card_section(
+                                "History on this Mac",
+                                "The history and follows from before the link stay on this device and are not added to the linked account.",
+                                h_flex().child(
+                                    Button::new("add-history-before-link")
+                                        .small()
+                                        .disabled(self.pair_busy)
+                                        .label("Add history and follows from before the link")
+                                        .on_click(cx.listener(|this, _, _, cx| this.add_history_from_before_link(cx))),
+                                ),
+                            ))
+                        })
                         .when(!first_run, |this| this.child(self.render_meta_card(form, cx)))
                         .when(!first_run, |this| this.child(self.render_external_settings_card(form, cx)))
                         .child(card_section(
@@ -607,8 +623,12 @@ impl PearTube {
             };
             let _ = this.update(cx, |this, cx| {
                 let vaulted = this.vault.configured;
+                let (from_before_link, history_stays_here) =
+                    (this.settings.from_before_link, this.settings.history_stays_here);
                 let saved = normalized.and_then(|mut new| {
                     new.onboarding_completed = true;
+                    new.from_before_link = from_before_link;
+                    new.history_stays_here = history_stays_here;
                     new.save_for_vault(vaulted).map(|()| new)
                 });
                 match saved {
@@ -620,12 +640,13 @@ impl PearTube {
                     }
                     Ok(new) => {
                         this.push_settings_to_account(&prev_sources, &prev_meta, &new, cx);
+                        let new_channel = !new.tracker.is_empty() && new.tracker != this.settings.tracker;
                         this.settings = new.clone();
                         this.status = None;
                         this.entries.clear();
                         this.catalog = crate::catalog::Catalog::default();
                         this.show_list(cx);
-                        this.start(new, cx);
+                        this.start_on(new, new_channel, cx);
                     }
                 }
             });

@@ -150,9 +150,9 @@ export function readStoreStamp(dir) {
 }
 
 // What the copy of an old folder into the channel `to` has done, saved in that folder. `finished` is true only when
-// the folder needs no scan on this start: v3 with `unmigrated === 0` and a matching post-close corestore stamp, or a
-// released v2 marker with `unmigrated === 0` whose store files are no newer than `at`. `titles` is kept in every v3
-// state so a rescan never copies back a title the user deleted. `follows`: its Discover follows were imported.
+// the folder needs no scan on this start: v3 with `unmigrated === 0` and a matching post-close corestore stamp.
+// Every v3 marker keeps `titles` so a rescan never copies back a title the user deleted.
+// `follows` records whether the folder's Discover follows were imported.
 export function readMarker(dir, to) {
   const marker = {
     path: join(dir, `.migrated-to-${to.slice(0, 16)}`),
@@ -195,14 +195,8 @@ export function readMarker(dir, to) {
       }
     }
   } else if (version === 2 && unmigrated === 0) {
-    const stamp = readStoreStamp(dir)
-    const at = Number.isSafeInteger(saved.at) && saved.at >= 0 ? saved.at : null
-    if (stamp && at !== null && stamp.maxMtimeMs <= at) {
-      marker.result = { copied, locked, unmigrated: 0, missing: [] }
-      marker.finished = true
-    } else {
-      marker.legacyV2 = true
-    }
+    // A late save can have an mtime at or before `at`. Check the local log once before upgrading.
+    marker.legacyV2 = true
   }
   return marker
 }

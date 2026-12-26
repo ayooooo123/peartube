@@ -29,7 +29,7 @@ import { logger } from '#logger'
 
 // Space a copy leaves free: the store still needs room for its log and its compaction.
 const COPY_FREE_MARGIN = 512 * 1024 * 1024
-// Bound on total writer-log blocks scanned when checking a released v2 marker whose old store changed.
+// Bound on total writer-log blocks scanned when upgrading a released v2 marker.
 const MAX_V2_LOG_BLOCKS = 20_000
 
 // `own`: this device made the channel. An older build also kept the channel of another person under `tracker`.
@@ -243,7 +243,7 @@ async function copyEntryFromLegacyStore(ctx, oldStore, op) {
 }
 
 // Reads every announce ever written to the active channel's writer logs, strictly locally and bounded.
-// Used only when a released version-2 marker (which has no title list) sees a store changed after `at`:
+// Used only when upgrading a released version-2 marker (which has no title list):
 // a fingerprint found in the log was here and deleted; absent with a complete local log means late.
 async function readPrimaryAnnounceHistory(ctx) {
   const ch = ctx.channel?.channel
@@ -252,8 +252,12 @@ async function readPrimaryAnnounceHistory(ctx) {
   const sysCore = ch.system.bee?.core
   const viewCore = ch.view?.core
   if (
-    (sysCore && sysCore.length > 0 && (!sysCore.writable || !(await sysCore.has(0, sysCore.length)))) ||
-    (viewCore && viewCore.length > 0 && (!viewCore.writable || !(await viewCore.has(0, viewCore.length))))
+    (sysCore &&
+      sysCore.length > 0 &&
+      (!sysCore.writable || !(await sysCore.has(0, sysCore.length)))) ||
+    (viewCore &&
+      viewCore.length > 0 &&
+      (!viewCore.writable || !(await viewCore.has(0, viewCore.length))))
   ) {
     return { complete: false, fingerprints: new Set() }
   }

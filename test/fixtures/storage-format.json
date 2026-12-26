@@ -491,7 +491,7 @@
     },
     "markers": [
       {
-        "name": "finished, version 2, store unchanged",
+        "name": "version 2, rescan even when no file is newer than the marker",
         "marker": {
           "version": 2,
           "to": "$to",
@@ -501,8 +501,8 @@
           "holdsActive": false,
           "unmigrated": 0
         },
-        "migrated": 0,
-        "finished": true
+        "migrated": 1,
+        "finished": false
       },
       {
         "name": "version 2, store changed after marker",

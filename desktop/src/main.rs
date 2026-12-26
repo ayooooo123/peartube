@@ -25,6 +25,7 @@ mod sleeves;
 #[cfg(test)]
 mod test_files;
 mod theme;
+mod ui_trace;
 mod video;
 mod watch;
 

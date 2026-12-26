@@ -265,8 +265,11 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
   let locked = 0
   let holdsActive = false
   const marker = join(legacyDir, `.migrated-to-${ctx.channel.primaryKey.slice(0, 16)}`)
-  // Only trust versioned markers that record `unmigrated: 0`. Unversioned markers and older native v2
-  // markers could be written after incomplete copies, so they trigger a fresh scan and get rewritten.
+  const csDir = join(legacyDir, 'corestore')
+  // Only trust versioned markers that record `unmigrated: 0` and whose folder has nothing left in its corestore.
+  // A marker written before a save landed in the old store would otherwise delete that save: it is not in the
+  // current store yet. Unversioned markers, older native v2 markers, and folders that still hold a corestore
+  // trigger a fresh scan and get rewritten.
   let prev = null
   if (!force) {
     try {
@@ -281,7 +284,8 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
     typeof prev.holdsActive === 'boolean' &&
     Number.isSafeInteger(prev.locked) &&
     prev.locked >= 0 &&
-    prev.unmigrated === 0
+    prev.unmigrated === 0 &&
+    dirBytes(csDir) === 0
   ) {
     return {
       copied,
@@ -293,7 +297,6 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
     }
   }
 
-  const csDir = join(legacyDir, 'corestore')
   if (!existsSync(csDir)) {
     return { copied, skipped, locked, complete: false, hadFailure: false, errors: [] }
   }

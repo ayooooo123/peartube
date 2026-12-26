@@ -3,6 +3,7 @@
 // or streams locally held blobs from legacy separate storage folders (e.g. pre-unification installs)
 // into the active linked channel, then removes dead "Previous local channel" ghost sources.
 import Autobee from 'autobee'
+import { decodeOplog } from 'autobee/lib/encoding.js'
 import Corestore from 'corestore'
 import CoreStorage from 'hypercore-storage'
 import b4a from 'b4a'
@@ -19,6 +20,7 @@ import {
   readLegacyIdentity,
   readMarker,
   readReclaimHistory,
+  readStoreStamp,
   saveMarkerOrHistory,
   streamCoreRange
 } from './migrate-helpers.js'
@@ -27,6 +29,8 @@ import { logger } from '#logger'
 
 // Space a copy leaves free: the store still needs room for its log and its compaction.
 const COPY_FREE_MARGIN = 512 * 1024 * 1024
+// Bound on total writer-log blocks scanned when checking a released v2 marker whose old store changed.
+const MAX_V2_LOG_BLOCKS = 20_000
 
 // `own`: this device made the channel. An older build also kept the channel of another person under `tracker`.
 async function discoverCandidateChannels(store, foundedKeys, primaryKey) {
@@ -238,12 +242,75 @@ async function copyEntryFromLegacyStore(ctx, oldStore, op) {
   }
 }
 
-// Sorts the titles of one old channel: already known here, private, not whole, or to copy.
+// Reads every announce ever written to the active channel's writer logs, strictly locally and bounded.
+// Used only when a released version-2 marker (which has no title list) sees a store changed after `at`:
+// a fingerprint found in the log was here and deleted; absent with a complete local log means late.
+async function readPrimaryAnnounceHistory(ctx) {
+  const ch = ctx.channel?.channel
+  if (!ch?.system || !ch.local) return { complete: false, fingerprints: new Set() }
+  if (ch.fastForwardTo) return { complete: false, fingerprints: new Set() }
+  const sysCore = ch.system.bee?.core
+  const viewCore = ch.view?.core
+  if (
+    (sysCore && sysCore.length > 0 && (!sysCore.writable || !(await sysCore.has(0, sysCore.length)))) ||
+    (viewCore && viewCore.length > 0 && (!viewCore.writable || !(await viewCore.has(0, viewCore.length))))
+  ) {
+    return { complete: false, fingerprints: new Set() }
+  }
+  const writers = new Map()
+  const localHex = b4a.toString(ch.local.key, 'hex')
+  writers.set(localHex, { key: ch.local.key, length: ch.local.length || 0, core: ch.local })
+  try {
+    for await (const info of ch.system.list()) {
+      if (!info?.key) continue
+      const hex = b4a.toString(info.key, 'hex')
+      const prev = writers.get(hex)
+      const length = Math.max(prev?.length || 0, Number(info.length) || 0)
+      writers.set(hex, { key: info.key, length, core: prev?.core || null })
+    }
+  } catch {
+    return { complete: false, fingerprints: new Set() }
+  }
+  const fingerprints = new Set()
+  let scanned = 0
+  for (const { key, length, core: existingCore } of writers.values()) {
+    let core = existingCore
+    let opened = false
+    try {
+      if (!core) {
+        core = ch.store.get({ key, active: false })
+        opened = true
+        await core.ready()
+      }
+      const target = Math.max(core.length || 0, length)
+      if ((core.length || 0) < target) return { complete: false, fingerprints }
+      if (scanned + target > MAX_V2_LOG_BLOCKS) return { complete: false, fingerprints }
+      if (target > 0 && !(await core.has(0, target))) return { complete: false, fingerprints }
+      for (let i = 0; i < target; i++) {
+        const buf = await core.get(i, { wait: false })
+        if (!buf) return { complete: false, fingerprints }
+        const oplog = decodeOplog(buf)
+        if (oplog?.value) {
+          const op = decodeOp(oplog.value)
+          if (op?.type === 'announce') fingerprints.add(entryFingerprint(op))
+        }
+        scanned++
+      }
+    } catch {
+      return { complete: false, fingerprints }
+    } finally {
+      if (opened && core) await core.close().catch(() => {})
+    }
+  }
+  return { complete: true, fingerprints }
+}
+
+// Sorts the titles of one old channel: already known here, private, not whole, unknown (v2 incomplete log), or to copy.
 async function sortTitles(oldStore, keyHex, ops, existing, work) {
-  const { titles, missing, unclean, plan } = work
+  const { titles, missing, unknown, unclean, plan, knownHistory, v2Unknown } = work
   for (const op of ops) {
     const fp = entryFingerprint(op)
-    if (existing.has(fp) || titles.has(fp)) {
+    if (existing.has(fp) || titles.has(fp) || knownHistory?.has(fp)) {
       if (!titles.has(fp)) work.unsaved = true
       titles.add(fp)
       work.skipped++
@@ -252,12 +319,17 @@ async function sortTitles(oldStore, keyHex, ops, existing, work) {
       work.locked++
       work.skipped++
       unclean.add(keyHex)
-    } else if (await holdsWhole(oldStore, op)) {
-      plan.push({ fp, op, keyHex })
-    } else {
+    } else if (!(await holdsWhole(oldStore, op))) {
       missing.set(fp, { id: op.id, title: op.title, reason: 'incomplete' })
       work.skipped++
       unclean.add(keyHex)
+    } else if (v2Unknown) {
+      unknown.set(fp, { id: op.id, title: op.title, reason: 'unknown' })
+      if (!titles.has(fp)) work.unsaved = true
+      titles.add(fp)
+      work.skipped++
+    } else {
+      plan.push({ fp, op, keyHex })
     }
   }
 }
@@ -269,10 +341,13 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
   if (!readsStorageFormat(legacyDir)) return report
   const marker = readMarker(legacyDir, ctx.channel.primaryKey)
   if (force) {
+    marker.finished = false
     marker.result = null
+    marker.store = null
+    marker.legacyV2 = false
     marker.titles.clear()
   }
-  if (marker.result) return { ...report, complete: true }
+  if (marker.finished) return { ...report, complete: true }
 
   const csDir = join(legacyDir, 'corestore')
   if (!existsSync(csDir)) return report
@@ -282,6 +357,8 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
     report.errors.push('not enough free space to open an old folder')
     return report
   }
+
+  const v2Log = marker.legacyV2 ? await readPrimaryAnnounceHistory(ctx) : null
 
   const { founded, formerFounded, errors } = readLegacyIdentity(legacyDir)
   report.errors.push(...errors)
@@ -293,6 +370,9 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
         : { columnFamilies: [LOCAL_DB_CF] }
     )
   )
+  // Clear prior result/store before any mid-copy checkpoint write so an interrupted rescan stays unfinished.
+  marker.result = null
+  marker.store = null
   const { titles } = marker
   // A marker write that failed before this start left the same history beside the active store. Take it in: its
   // titles were in the library, so one that the user deleted is not copied back.
@@ -300,9 +380,22 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
   for (const fp of history.titles) titles.add(fp)
   const channels = new Set() // the channels of this device, whose follow can go
   const unclean = new Set() // channels with a title that stays only in the old folder
-  const missing = new Map() // fingerprint -> the title that cannot be copied, and why
+  const missing = new Map() // fingerprint -> retryable title that cannot be copied yet, and why
+  const unknown = new Map() // fingerprint -> v2 title whose deleted-vs-late status could not be proven
   const plan = []
-  const work = { titles, missing, unclean, plan, locked: 0, skipped: 0, unsaved: false }
+  const work = {
+    titles,
+    missing,
+    unknown,
+    unclean,
+    plan,
+    knownHistory: v2Log?.complete ? v2Log.fingerprints : null,
+    v2Unknown: Boolean(v2Log && !v2Log.complete),
+    locked: 0,
+    skipped: 0,
+    unsaved: false
+  }
+  let finish = null
   try {
     await oldStore.ready()
     const candidates = await discoverCandidateChannels(
@@ -369,20 +462,14 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
 
     if (!ctx.life.closing && report.errors.length === 0) {
       const lost = [...missing].filter(([fp]) => !titles.has(fp)).map(([, title]) => title)
-      marker.result = {
+      const unknownList = [...unknown.values()]
+      finish = {
         copied: report.copied,
         locked: work.locked,
         unmigrated: lost.length,
-        missing: lost
-      }
-      const err = saveMarkerOrHistory(marker, ctx.opts.storage, { titles: [...titles] })
-      if (err) throw err
-      report.complete = true
-      for (const keyHex of channels) if (!unclean.has(keyHex)) migratedChannels.add(keyHex)
-      if (lost.length > 0) {
-        logger.warn(
-          `an old folder holds ${lost.length} titles that cannot be copied; its marker names them and says why`
-        )
+        missing: [...lost, ...unknownList],
+        lostCount: lost.length,
+        unknownList
       }
     }
   } catch (err) {
@@ -391,6 +478,34 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
     await oldStore.close().catch((err) => {
       logger.debug('legacy corestore close failed:', err?.message || err)
     })
+  }
+  if (finish && !ctx.life.closing) {
+    // Take the store stamp only after oldStore.close() finishes: opening/closing a store writes inside corestore/.
+    const stamp = finish.unmigrated === 0 ? readStoreStamp(legacyDir) : null
+    marker.result = {
+      copied: finish.copied,
+      locked: finish.locked,
+      unmigrated: finish.unmigrated,
+      missing: finish.missing
+    }
+    marker.store = stamp?.hash || null
+    const err = saveMarkerOrHistory(marker, ctx.opts.storage, { titles: [...titles] })
+    if (err) {
+      report.errors.push(`legacy dir ${legacyDir}: ${err?.message || err}`)
+    } else {
+      report.complete = finish.unmigrated === 0 && marker.store !== null
+      for (const keyHex of channels) if (!unclean.has(keyHex)) migratedChannels.add(keyHex)
+      if (finish.lostCount > 0) {
+        logger.warn(
+          `an old folder holds ${finish.lostCount} titles that cannot be copied yet; its marker names them and a later start will retry`
+        )
+      }
+      if (finish.unknownList.length > 0) {
+        logger.warn(
+          `a v2 old folder holds ${finish.unknownList.length} titles whose history could not be proven from the local channel log; not listed: ${finish.unknownList.map((t) => t.id).join(', ')}`
+        )
+      }
+    }
   }
   return report
 }

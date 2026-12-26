@@ -1,5 +1,7 @@
+import { createHash } from 'node:crypto'
 import { lstatSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
+import b4a from 'b4a'
 import { Readable } from 'streamx'
 import { HEX48 } from '../crypto-primitives.js'
 import { normalizeMnemonic, validateMnemonic } from '../mnemonic.js'
@@ -9,7 +11,8 @@ import { clearStateFileBlock, readJsonState, writeJsonState } from '../state-fil
 import { logger } from '#logger'
 
 const VAULT_VERSION = 1
-// 3: the marker also exists while a copy is unfinished, and a finished one can name titles it could not copy.
+// 3: keeps copied/known title fingerprints in every state, retries incomplete/checksum titles, and stamps finished
+// folders with a post-close corestore hash so late writes trigger a rescan.
 const MIGRATION_MARKER_VERSION = 3
 
 function isValidOptionalFounded(val) {
@@ -106,18 +109,60 @@ export function readLegacyIdentity(dir) {
   return { founded, formerFounded, channelKey, seed, errors }
 }
 
-// What the copy of an old folder into the channel `to` has done, saved in that folder. `result` is set once the copy
-// has finished: the folder is then never scanned again. Until then `titles` holds the fingerprint of every title that
-// is or was in the library, so one that the user deletes is not copied back. `follows`: its Discover follows were
-// imported. A damaged marker, or one that does not prove a finished copy (unversioned markers and older native
-// version 2 markers were also written after incomplete copies), means a new scan.
+// Deterministic SHA-256 over sorted (rel, size, mtimeMs) file metadata entries.
+// Sorted by raw UTF-8 bytes of `rel` (with `/` separators) so JS and Rust produce identical hashes.
+export function hashStoreEntries(entries) {
+  const sorted = [...entries].sort((a, b) => b4a.compare(b4a.from(a.rel), b4a.from(b.rel)))
+  const hash = createHash('sha256')
+  for (const { rel, size, mtimeMs } of sorted) {
+    hash.update(b4a.from(`${rel}\0${size}\0${mtimeMs}\n`))
+  }
+  return hash.digest('hex')
+}
+
+// Cheap read-only snapshot of `<dir>/corestore`: walks regular files with bare readdirSync/lstatSync (no option
+// objects that bare-fs ignores, whole-millisecond mtimeMs). Returns `{ hash, maxMtimeMs }` or `null` on any I/O error
+// so a failed read never counts as unchanged.
+export function readStoreStamp(dir) {
+  const root = join(dir, 'corestore')
+  const entries = []
+  let maxMtimeMs = 0
+  const walk = (cur, prefix) => {
+    for (const name of readdirSync(cur)) {
+      const full = join(cur, name)
+      const st = lstatSync(full)
+      const rel = prefix ? `${prefix}/${name}` : name
+      if (st.isDirectory()) {
+        walk(full, rel)
+      } else if (st.isFile()) {
+        const mtimeMs = Math.trunc(st.mtimeMs)
+        entries.push({ rel, size: st.size, mtimeMs })
+        if (mtimeMs > maxMtimeMs) maxMtimeMs = mtimeMs
+      }
+    }
+  }
+  try {
+    walk(root, '')
+  } catch {
+    return null
+  }
+  return { hash: hashStoreEntries(entries), maxMtimeMs }
+}
+
+// What the copy of an old folder into the channel `to` has done, saved in that folder. `finished` is true only when
+// the folder needs no scan on this start: v3 with `unmigrated === 0` and a matching post-close corestore stamp, or a
+// released v2 marker with `unmigrated === 0` whose store files are no newer than `at`. `titles` is kept in every v3
+// state so a rescan never copies back a title the user deleted. `follows`: its Discover follows were imported.
 export function readMarker(dir, to) {
   const marker = {
     path: join(dir, `.migrated-to-${to.slice(0, 16)}`),
     to,
     result: null,
+    store: null,
     titles: new Set(),
-    follows: false
+    follows: false,
+    finished: false,
+    legacyV2: false
   }
   let saved = null
   try {
@@ -129,27 +174,49 @@ export function readMarker(dir, to) {
   if (saved?.to !== to) return marker
   const { version, copied = 0, locked = 0, unmigrated, missing = [] } = saved
   const current = version === MIGRATION_MARKER_VERSION
-  if (
-    current
-      ? Number.isSafeInteger(unmigrated) && unmigrated >= 0
-      : version === 2 && unmigrated === 0
-  ) {
-    marker.result = { copied, locked, unmigrated, missing }
-  } else if (current && Array.isArray(saved.titles)) {
-    marker.titles = new Set(saved.titles)
+  if (current) {
+    if (Array.isArray(saved.titles)) {
+      for (const fp of saved.titles) if (typeof fp === 'string') marker.titles.add(fp)
+    }
+    marker.follows = saved.follows === true
+    if (Number.isSafeInteger(unmigrated) && unmigrated >= 0) {
+      marker.result = {
+        copied,
+        locked,
+        unmigrated,
+        missing: Array.isArray(missing) ? missing : []
+      }
+      if (unmigrated === 0 && typeof saved.store === 'string' && saved.store.length > 0) {
+        const stamp = readStoreStamp(dir)
+        if (stamp && stamp.hash === saved.store) {
+          marker.store = saved.store
+          marker.finished = true
+        }
+      }
+    }
+  } else if (version === 2 && unmigrated === 0) {
+    const stamp = readStoreStamp(dir)
+    const at = Number.isSafeInteger(saved.at) && saved.at >= 0 ? saved.at : null
+    if (stamp && at !== null && stamp.maxMtimeMs <= at) {
+      marker.result = { copied, locked, unmigrated: 0, missing: [] }
+      marker.finished = true
+    } else {
+      marker.legacyV2 = true
+    }
   }
-  marker.follows = current && saved.follows === true
   return marker
 }
 
-export function saveMarker({ path, to, result, titles, follows }) {
+export function saveMarker({ path, to, result, store, titles, follows }) {
   writeJsonState(
     path,
     {
       version: MIGRATION_MARKER_VERSION,
       to,
       at: Date.now(),
-      ...(result || { titles: [...titles] }),
+      ...(result || {}),
+      ...(result && result.unmigrated === 0 && store ? { store } : {}),
+      titles: [...titles],
       ...(follows ? { follows } : {})
     },
     { mode: 0o600 }

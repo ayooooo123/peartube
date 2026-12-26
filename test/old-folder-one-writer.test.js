@@ -229,15 +229,14 @@ for (const [layout, guest, titles] of [
     const before = await logs(oldOf(root))
     const first = await run({ root, reclaim: true })
     assert.deepEqual([first.titles, first.reopens], [titles, 0], JSON.stringify(first))
-    assert.deepEqual(await logs(oldOf(root)), before)
-    // An opened database changes its own files.
+    // An opened database changes its own files; check before `logs` opens the old store.
     const closed = hashes(oldOf(root))
     for (let i = 0; i < 2; i++) {
       const later = await run({ root, reclaim: true, add: i ? null : 'imdb:tt3' })
       assert.deepEqual(later.titles, [...titles, 'imdb:tt3'], JSON.stringify(later))
     }
     assert.deepEqual(hashes(oldOf(root)), closed)
-    await logs(oldOf(root))
+    assert.deepEqual(await logs(oldOf(root)), before)
     assert.notDeepEqual(hashes(oldOf(root)), closed, 'control: an open shows')
   })
 }

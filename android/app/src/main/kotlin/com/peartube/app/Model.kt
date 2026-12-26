@@ -266,6 +266,8 @@ data class Status(
     val sources: List<SourceInfo> = emptyList(),
     val discoveredSources: List<DiscoveredSource> = emptyList(),
     val reciprocity: Reciprocity = Reciprocity(),
+    // What the words sent with the settings are to the saved account (see [phraseMayLeave]).
+    val settingsAccount: String = "",
 ) {
     companion object {
         fun from(json: JSONObject): Status {
@@ -298,6 +300,7 @@ data class Status(
                 sources = if (srcArr == null) emptyList() else List(srcArr.length()) { SourceInfo.from(srcArr.getJSONObject(it)) },
                 discoveredSources = if (discArr == null) emptyList() else List(discArr.length()) { DiscoveredSource.from(discArr.getJSONObject(it)) },
                 reciprocity = Reciprocity.from(json.optJSONObject("reciprocity")),
+                settingsAccount = json.optString("settingsAccount"),
             )
         }
     }

@@ -1104,6 +1104,12 @@ class AppModel(private val app: Application) {
     @Volatile private var vaultScrubInFlight = false
     /** Plain files move into the account once per unlock; what the account refused waits for the next unlock. */
     private var vaultMoveTried = false
+    private val settingsFileLock = Any()
+    private var phraseConflictShown = false
+    private var onboardingReplaces = false
+
+    /** "Start a new channel" found a channel on this device: the welcome screen asks before it makes new words. */
+    val onboardingHasChannel = MutableStateFlow(false)
     private val _onboardingPhrase = MutableStateFlow<RecoveryPhraseDraft?>(null)
     val onboardingPhrase: StateFlow<RecoveryPhraseDraft?> = _onboardingPhrase.asStateFlow()
     val onboardingBusy = MutableStateFlow(false)
@@ -1953,24 +1959,40 @@ class AppModel(private val app: Application) {
         }
     }
 
-    fun beginNewChannelOnboarding() {
+    /** [replaceAccount]: the person saw that this device has a channel, and asked for a new one. */
+    fun beginNewChannelOnboarding(replaceAccount: Boolean = false) {
         if (onboardingBusy.value) return
         onboardingBusy.value = true
         onboardingError.value = null
         scope.launch {
             try {
-                val draft = worker.generateRecoveryPhrase(wordCount = 12)
+                val draft = worker.generateRecoveryPhrase(wordCount = 12, replaceAccount = replaceAccount)
                 if (draft.mnemonic.isBlank() || draft.words.size < 12) {
                     onboardingError.value = "Could not generate recovery phrase."
                 } else {
+                    onboardingReplaces = replaceAccount
+                    onboardingHasChannel.value = false
                     _onboardingPhrase.value = draft
                 }
             } catch (e: Exception) {
-                onboardingError.value = e.message ?: "Could not generate recovery phrase."
+                if (e is CancellationException) throw e
+                if (isAccountExists(e.message)) {
+                    onboardingHasChannel.value = true
+                } else {
+                    onboardingError.value = accountErrorText(e.message) ?: "Could not generate recovery phrase."
+                }
             } finally {
                 onboardingBusy.value = false
             }
         }
+    }
+
+    /** The way out when a Create was cut off: the channel on this device is the person's channel. */
+    fun continueWithSavedChannel() {
+        onboardingHasChannel.value = false
+        onboardingError.value = null
+        markOnboardingCompleted()
+        scope.launch { refresh() }
     }
 
     fun cancelNewChannelPhrase() {
@@ -1988,23 +2010,28 @@ class AppModel(private val app: Application) {
         onboardingError.value = null
         scope.launch {
             try {
-                val base = settings.value
+                val base = settings.value.withoutMnemonic()
+                settings.value = base
                 val startSettings = base.copy(tracker = channelKey, mnemonic = phrase)
-                val started = worker.start(startSettings, found = true)
-                val finalChannel = channelKey.ifBlank { started.channel }
-                runCatching { worker.claimDevice(mnemonic = phrase, alias = defaultDeviceName()) }
-                val cleanSettings = base.copy(tracker = finalChannel, mnemonic = "")
+                val started = worker.start(startSettings, found = true, replaceAccount = onboardingReplaces)
+                // The words stay on screen until the engine read them back from its file.
+                check(started.settingsAccount == "same") {
+                    "This device could not save the channel. Write down the words, then try again."
+                }
+                val cleanSettings = base.copy(tracker = channelKey.ifBlank { started.channel })
                 saveSettingsToDisk(cleanSettings)
                 settings.value = cleanSettings
                 _onboardingPhrase.value = null
                 markOnboardingCompleted()
+                runCatching { worker.claimDevice(mnemonic = phrase, alias = defaultDeviceName()) }
                 refresh()
                 if (activity != null && vaultKeychain.canAuthenticate()) {
                     enableBiometricVault(activity)
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                val msg = e.message ?: "Could not create channel."
+                starts.trySend(settings.value)
+                val msg = accountErrorText(e.message) ?: "Could not create channel."
                 onboardingError.value = msg
                 error.value = msg
             } finally {
@@ -2023,8 +2050,24 @@ class AppModel(private val app: Application) {
         vaultConfigured: Boolean = vaultStatus.value.configured,
         moved: Set<String> = emptySet(),
     ) {
-        val clean = next.withoutMnemonic()
-        (if (vaultConfigured) clean.forVaultDisk(Settings.load(dataDir), moved) else clean).save(dataDir)
+        synchronized(settingsFileLock) {
+            val disk = Settings.load(dataDir)
+            val clean = if (vaultConfigured) next.forVaultDisk(disk, moved) else next
+            clean.withPhraseOf(disk).save(dataDir)
+        }
+    }
+
+    /** The words that v0.5.0 kept in settings.json leave it once the engine holds that account; else both stay. */
+    private fun settleSettingsPhrase(settingsAccount: String) {
+        if (settings.value.mnemonic.isEmpty()) return
+        if (phraseMayLeave(settingsAccount)) {
+            runCatching { synchronized(settingsFileLock) { Settings.scrubMnemonic(dataDir) } }
+                .onSuccess { settings.value = settings.value.withoutMnemonic() }
+                .onFailure { android.util.Log.w("PearTube", "removing the old words from settings.json failed", it) }
+        } else if (settingsAccount == "different" && !phraseConflictShown) {
+            phraseConflictShown = true
+            notice.value = PHRASE_CONFLICT_TEXT
+        }
     }
 
     private fun markOnboardingCompleted() {
@@ -7732,7 +7775,8 @@ class AppModel(private val app: Application) {
         if (File(dataDir, "visited-shelves.json").exists()) return true
         if (File(dataDir, "recent-watches.json").exists()) return true
         val onDisk = Settings.load(dataDir)
-        return onDisk != onDisk.forDisk(vaultConfigured = true)
+        // Words in the file do not count: only [settleSettingsPhrase] removes them.
+        return onDisk.withoutMnemonic() != onDisk.forDisk(vaultConfigured = true)
     }
 
     private suspend fun migrateAndScrubPlaintextPersonalFiles() {
@@ -10325,7 +10369,7 @@ class AppModel(private val app: Application) {
                     activity = activity,
                 )
             } catch (e: Exception) {
-                pairError.value = e.message ?: "Could not link to that device."
+                pairError.value = accountErrorText(e.message) ?: "Could not link to that device."
             } finally {
                 pairBusy.value = false
             }
@@ -10371,7 +10415,7 @@ class AppModel(private val app: Application) {
                     activity = activity,
                 )
             } catch (e: Exception) {
-                pairError.value = e.message ?: "Could not link with that recovery phrase."
+                pairError.value = accountErrorText(e.message) ?: "Could not link with that recovery phrase."
             } finally {
                 pairBusy.value = false
             }
@@ -10395,7 +10439,7 @@ class AppModel(private val app: Application) {
                     activity = activity,
                 )
             } catch (e: Exception) {
-                error.value = e.message ?: "Could not complete device linking."
+                error.value = accountErrorText(e.message) ?: "Could not complete device linking."
             } finally {
                 pairBusy.value = false
             }
@@ -10428,48 +10472,35 @@ class AppModel(private val app: Application) {
         val localShelvesSnapshot = visitedShelves.value
         val localSoulseekSnapshot = soulseekSettings.value
 
-        val initialClaim = runCatching {
-            worker.claimDevice(masterSeed = masterSeed, mnemonic = mnemonic, alias = deviceName)
-        }.getOrNull()
-        var resolvedChannel = channelKey.ifBlank { initialClaim?.channel.orEmpty() }
-        val baseSettings = settings.value
-        var updatedSources = if (migrateLocalPersonalState) {
-            baseSettings.sources.filterNot { it.key == resolvedChannel || it.key == importLocalChannelKey }
-        } else {
-            emptyList()
+        // `mnemonic` is never stored in Settings or settings.json: masterSeed/mnemonic pass through to the worker only.
+        val baseSettings = settings.value.withoutMnemonic()
+        settings.value = baseSettings
+        // The engine saves the account inside this start, then the app its settings. The claim comes last: it can wait
+        // for another device of the account.
+        val started = try {
+            worker.start(
+                baseSettings.copy(tracker = channelKey, mnemonic = if (masterSeed.isBlank()) mnemonic else ""),
+                masterSeed = masterSeed,
+                replaceAccount = true,
+            )
+        } catch (e: Exception) {
+            // The refused start closed the engine: open the account that this device still has.
+            if (e !is CancellationException) starts.trySend(baseSettings)
+            throw e
         }
-
-        // Never store `mnemonic` in Settings or settings.json — pass masterSeed/mnemonic transiently to worker only.
-        var nextSettings = baseSettings.copy(
+        val resolvedChannel = channelKey.ifBlank { started.channel }
+        val nextSettings = baseSettings.copy(
             tracker = resolvedChannel,
-            mnemonic = "",
-            sources = updatedSources,
-        )
-
-        val needsReopen = initialClaim == null || initialClaim.reopenNeeded ||
-            (resolvedChannel.isNotBlank() && status.value?.channel != resolvedChannel)
-        if (needsReopen) {
-            if (masterSeed.isNotBlank()) {
-                val started = worker.start(nextSettings, masterSeed = masterSeed)
-                if (resolvedChannel.isBlank() && started.channel.isNotBlank()) {
-                    resolvedChannel = started.channel
-                    nextSettings = nextSettings.copy(tracker = resolvedChannel)
-                    worker.start(nextSettings, masterSeed = masterSeed)
-                }
-                runCatching { worker.claimDevice(masterSeed = masterSeed, alias = deviceName) }
+            sources = if (migrateLocalPersonalState) {
+                baseSettings.sources.filterNot { it.key == resolvedChannel || it.key == importLocalChannelKey }
             } else {
-                val started = worker.start(nextSettings.copy(mnemonic = mnemonic))
-                if (resolvedChannel.isBlank() && started.channel.isNotBlank()) {
-                    resolvedChannel = started.channel
-                    nextSettings = nextSettings.copy(tracker = resolvedChannel)
-                    worker.start(nextSettings.copy(mnemonic = mnemonic))
-                }
-                runCatching { worker.claimDevice(mnemonic = mnemonic, alias = deviceName) }
-            }
-        }
+                emptyList()
+            },
+        )
         saveSettingsToDisk(nextSettings)
         settings.value = nextSettings
         markOnboardingCompleted()
+        runCatching { worker.claimDevice(masterSeed = masterSeed, mnemonic = mnemonic, alias = deviceName) }
 
         if (importLocalChannelKey != null && importLocalChannelKey != resolvedChannel) {
             runCatching { worker.migrateLocalLibrary() }
@@ -13095,6 +13126,7 @@ class AppModel(private val app: Application) {
 
     private fun recordStatus(st: Status) {
         status.value = st
+        settleSettingsPhrase(st.settingsAccount)
         networkHistory.value = networkHistory.value.append(st.downBps, st.upBps, maxSamples = 40)
     }
 

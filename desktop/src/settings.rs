@@ -98,7 +98,8 @@ impl Settings {
         self.save_for_vault(false)
     }
 
-    /// Saves settings to disk, never with the `mnemonic`. When `vault_configured` is true, leaves out the synced fields
+    /// Saves settings to disk, never with a `mnemonic` of its own: words that v0.5.0 left in the file stay there until
+    /// [`Settings::settle_phrase`] removes them. When `vault_configured` is true, leaves out the synced fields
     /// (`sources`, `meta_sources`, `relay_through`, `bootstrap`) that the encrypted private account was read to hold.
     /// The rest stays in the file, as it is the only copy.
     pub fn save_for_vault(&self, vault_configured: bool) -> Result<(), String> {
@@ -106,14 +107,31 @@ impl Settings {
     }
 
     fn save_in(&self, dir: &Path, vault_configured: bool) -> Result<(), String> {
-        let to_write = if vault_configured {
-            personal_files::strip_for_vault(self)
-        } else {
-            let mut clean = self.clone();
-            clean.mnemonic.clear();
-            clean
-        };
+        let mut to_write = if vault_configured { personal_files::strip_for_vault(self) } else { self.clone() };
+        to_write.mnemonic = Self::load_from(dir).mnemonic;
         personal_files::save_file(&dir.join("settings.json"), &to_write)
+    }
+
+    /// The words leave settings.json once the engine holds that account; else both stay. `settings_account` is what the
+    /// engine says of the words in these settings. Returns true when they belong to another account than the saved one.
+    pub fn settle_phrase(&mut self, settings_account: &str) -> Result<bool, String> {
+        self.settle_phrase_in(&DATA_DIR, settings_account)
+    }
+
+    fn settle_phrase_in(&mut self, dir: &Path, settings_account: &str) -> Result<bool, String> {
+        if self.mnemonic.is_empty() {
+            return Ok(false);
+        }
+        if !phrase_may_leave(settings_account) {
+            return Ok(settings_account == "different");
+        }
+        let mut disk = Self::load_from(dir);
+        if !disk.mnemonic.is_empty() {
+            disk.mnemonic.clear();
+            personal_files::save_file(&dir.join("settings.json"), &disk)?;
+        }
+        self.mnemonic.clear();
+        Ok(false)
     }
 
     pub fn format_sources(&self) -> String {
@@ -163,6 +181,33 @@ impl Settings {
     }
 }
 
+pub const DEVICE_HAS_CHANNEL: &str = "This device already has a channel. Link a second device now. If this device still \
+                                      has its 12 words, you find them in Settings.";
+pub const PHRASE_CONFLICT: &str =
+    "The settings hold the 12 words of another channel. PearTube did not use them and kept both.";
+
+/// The engine read that account back from its file, or keeps it as an earlier one.
+fn phrase_may_leave(settings_account: &str) -> bool {
+    matches!(settings_account, "same" | "kept")
+}
+
+pub fn is_account_exists(err: &str) -> bool {
+    err.contains("ACCOUNT_EXISTS")
+}
+
+/// The engine puts a code first in its text; the person reads a sentence.
+pub fn account_error_text(err: String) -> String {
+    if is_account_exists(&err) {
+        "This device already has a channel. Nothing was changed.".into()
+    } else if err.contains("vault_locked") {
+        "Unlock PearTube first, then try again. Nothing was changed.".into()
+    } else if err.contains("IDENTITY_UNREADABLE") {
+        "PearTube cannot read the channel saved on this device. Nothing was changed.".into()
+    } else {
+        err
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,6 +229,47 @@ mod tests {
         assert_eq!(saved.tracker, "cd".repeat(32));
         assert_eq!(saved.sources.len(), 1);
         assert_eq!(saved.sources[0].alias, "Old follow");
+    }
+
+    #[test]
+    fn an_ordinary_save_keeps_the_words_on_disk_and_never_writes_others() {
+        let typed = Settings { mnemonic: "typed words".into(), ..Settings::default() };
+        for (on_disk, vaulted) in [("old words", false), ("old words", true), ("", false), ("", true)] {
+            let dir = settings_with_words(on_disk);
+            typed.save_in(&dir.0, vaulted).expect("save");
+            assert_eq!(Settings::load_from(&dir.0).mnemonic, on_disk);
+        }
+    }
+
+    fn settings_with_words(words: &str) -> crate::test_files::TestDir {
+        let file = serde_json::json!({ "mnemonic": words }).to_string();
+        crate::test_files::TestDir::with("settings.json", file.as_bytes())
+    }
+
+    #[test]
+    fn words_leave_only_when_the_engine_holds_that_account() {
+        for (account, conflict, left) in [
+            ("", false, "old words"),
+            ("different", true, "old words"),
+            ("locked", false, "old words"),
+            ("unsaved", false, "old words"),
+            ("same", false, ""),
+            ("kept", false, ""),
+        ] {
+            let dir = settings_with_words("old words");
+            let mut s = Settings::load_from(&dir.0);
+            assert_eq!(s.settle_phrase_in(&dir.0, account), Ok(conflict), "{account}");
+            assert_eq!(s.mnemonic, left, "{account}");
+            assert_eq!(Settings::load_from(&dir.0).mnemonic, left, "{account}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_reads_as_a_sentence_without_its_code() {
+        for code in ["ACCOUNT_EXISTS", "vault_locked", "IDENTITY_UNREADABLE"] {
+            assert!(!account_error_text(format!("{code}: engine text")).contains(code));
+        }
+        assert_eq!(account_error_text("No network".into()), "No network");
     }
 
     #[test]

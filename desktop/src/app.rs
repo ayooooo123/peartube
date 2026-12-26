@@ -353,6 +353,10 @@ pub struct PearTube {
     pub pending_local_migration: Option<PendingLocalMigration>,
     pub onboarding_phrase: Option<RecoveryPhraseDraft>,
     pub onboarding_phrase_confirmed: bool,
+    /// "Start a new channel" found a channel on this Mac: the welcome screen asks before it makes new words.
+    pub onboarding_has_channel: bool,
+    onboarding_replaces: bool,
+    phrase_conflict_shown: bool,
     pub welcome_mode: WelcomeMode,
     pub settings_link_open: bool,
     pub settings_link_fallback: bool,
@@ -1037,6 +1041,9 @@ impl PearTube {
             pending_local_migration: None,
             onboarding_phrase: None,
             onboarding_phrase_confirmed: false,
+            onboarding_has_channel: false,
+            onboarding_replaces: false,
+            phrase_conflict_shown: false,
             welcome_mode: WelcomeMode::Choice,
             settings_link_open: false,
             settings_link_fallback: false,
@@ -1765,6 +1772,18 @@ impl PearTube {
         }
     }
 
+    fn settle_settings_phrase(&mut self, cx: &mut Context<Self>) {
+        let Some(account) = self.status.as_ref().map(|st| st.settings_account.clone()) else { return };
+        match self.settings.settle_phrase(&account) {
+            Ok(true) if !self.phrase_conflict_shown => {
+                self.phrase_conflict_shown = true;
+                self.show_notice(peartube::settings::PHRASE_CONFLICT.into(), cx);
+            }
+            Ok(_) => {}
+            Err(err) => self.fail(err, cx),
+        }
+    }
+
     pub fn record_status_sample(&mut self, status: Status) {
         const MAX_SAMPLES: usize = 40;
         if self.net_down_hist.len() >= MAX_SAMPLES {
@@ -2352,7 +2371,7 @@ impl PearTube {
     pub fn start_on(&mut self, settings: Settings, new_channel: bool, cx: &mut Context<Self>) {
         self.start = Some(cx.spawn(async move |this, cx| {
             let started = match worker() {
-                Ok(w) if new_channel => w.start_with_seed(&settings, None).await.map(drop),
+                Ok(w) if new_channel => w.start_with_options(&settings, None, false).await.map(drop),
                 Ok(w) => w.start(&settings).await.map(drop),
                 Err(err) => Err(err),
             };
@@ -6484,7 +6503,22 @@ impl PearTube {
 
     // ---- Onboarding, Device Pairing & Live Account Sync ----
 
-    pub fn begin_new_channel_onboarding(&mut self, cx: &mut Context<Self>) {
+    /// The way out when a Create was cut off: the channel on this Mac is the person's channel.
+    pub fn continue_with_saved_channel(&mut self, cx: &mut Context<Self>) {
+        self.settings.onboarding_completed = true;
+        if let Err(err) = self.settings.save_for_vault(self.vault.configured) {
+            self.settings.onboarding_completed = false;
+            self.pair_error = Some(err.into());
+            cx.notify();
+            return;
+        }
+        self.onboarding_has_channel = false;
+        self.show_list(cx);
+        self.start(self.settings.clone(), cx);
+    }
+
+    /// `replace_account`: the person saw that this Mac has a channel, and asked for a new one.
+    pub fn begin_new_channel_onboarding(&mut self, replace_account: bool, cx: &mut Context<Self>) {
         if self.pair_busy {
             return;
         }
@@ -6494,7 +6528,7 @@ impl PearTube {
 
         cx.spawn(async move |this, cx| {
             let res = match worker() {
-                Ok(w) => w.generate_recovery_phrase(12).await,
+                Ok(w) => w.generate_recovery_phrase(12, replace_account).await,
                 Err(err) => Err(err),
             };
             let _ = this.update(cx, |this, cx| {
@@ -6503,13 +6537,18 @@ impl PearTube {
                     Ok(draft) if !draft.mnemonic.is_empty() => {
                         this.onboarding_phrase = Some(draft);
                         this.onboarding_phrase_confirmed = false;
+                        this.onboarding_replaces = replace_account;
+                        this.onboarding_has_channel = false;
                         this.welcome_mode = WelcomeMode::ShowRecoveryPhrase;
                     }
                     Ok(_) => {
                         this.pair_error = Some("Failed to generate a recovery phrase.".into());
                     }
+                    Err(err) if peartube::settings::is_account_exists(&err) => {
+                        this.onboarding_has_channel = true;
+                    }
                     Err(err) => {
-                        this.pair_error = Some(err.into());
+                        this.pair_error = Some(peartube::settings::account_error_text(err).into());
                     }
                 }
                 cx.notify();
@@ -6547,6 +6586,7 @@ impl PearTube {
         boot_settings.tracker = channel_key.clone();
         boot_settings.mnemonic = mnemonic.clone();
         let dev_name = local_device_name();
+        let replace_account = self.onboarding_replaces;
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
@@ -6563,7 +6603,7 @@ impl PearTube {
                     return;
                 }
             };
-            let start_res = w.start_founding(&boot_settings).await;
+            let start_res = w.start_founding(&boot_settings, replace_account).await;
             keychain::zeroize_string(&mut boot_settings.mnemonic);
             if let Ok(st) = &start_res {
                 let _ = w.claim_device("", &mnemonic, &dev_name).await;
@@ -6597,7 +6637,10 @@ impl PearTube {
                 refresh(&this, cx).await;
             } else {
                 keychain::zeroize_string(&mut mnemonic);
-                let err = start_res.err().unwrap_or_else(|| "Failed to start node.".into());
+                let err = start_res.err().map_or_else(
+                    || "Failed to start node.".into(),
+                    peartube::settings::account_error_text,
+                );
                 let _ = this.update(cx, |this, cx| {
                     this.pair_busy = false;
                     this.pair_error = Some(err.into());
@@ -7017,20 +7060,13 @@ impl PearTube {
         if !merge_local_data {
             next_settings.sources.clear();
         }
-        // On a first link, the welcome step is done only once the engine holds the account: a kill before that must
-        // show the welcome screen again, not another account.
+        // The file names the new channel only once the engine holds the account. On a first link, the welcome step is
+        // also done only then: a kill before that must show the welcome screen again, not another account.
         let first_account = !self.settings.is_onboarded();
+        let before = self.settings.clone();
         if first_account {
             cx.notify();
         } else {
-            if let Err(err) = next_settings.save_for_vault(self.vault.configured) {
-                keychain::zeroize_string(&mut master_seed);
-                keychain::zeroize_string(&mut mnemonic);
-                self.pair_busy = false;
-                self.pair_error = Some(err.into());
-                cx.notify();
-                return;
-            }
             self.settings = next_settings.clone();
             self.status = None;
             self.entries.clear();
@@ -7071,25 +7107,22 @@ impl PearTube {
                 boot_settings.mnemonic = mnemonic.clone();
             }
             let start_res = w
-                .start_with_seed(
-                    &boot_settings,
-                    (!master_seed.is_empty()).then_some(master_seed.as_str()),
-                )
+                .start_linking(&boot_settings, &master_seed, None, false)
                 .await;
             keychain::zeroize_string(&mut boot_settings.mnemonic);
 
             match start_res {
                 Ok(st) => {
-                    if first_account {
-                        let linked = next_settings.clone();
-                        let _ = this.update(cx, |this, cx| {
-                            this.settings = linked;
-                            if let Err(err) = this.settings.save_for_vault(this.vault.configured) {
-                                this.fail(err, cx);
-                            }
+                    let linked = next_settings.clone();
+                    let _ = this.update(cx, |this, cx| {
+                        this.settings = linked;
+                        if let Err(err) = this.settings.save_for_vault(this.vault.configured) {
+                            this.fail(err, cx);
+                        }
+                        if first_account {
                             this.show_list(cx);
-                        });
-                    }
+                        }
+                    });
                     let _ = w.claim_device(&master_seed, &mnemonic, &dev_name).await;
                     if keep_local_channel {
                         let _ = w.migrate_local_library().await;
@@ -7217,7 +7250,12 @@ impl PearTube {
                     keychain::zeroize_string(&mut mnemonic);
                     let _ = this.update(cx, |this, cx| {
                         this.pair_busy = false;
-                        this.fail(err, cx);
+                        if !first_account {
+                            // The refused start closed the engine: open the account that this Mac still has.
+                            this.settings = before.clone();
+                            this.start(before, cx);
+                        }
+                        this.fail(peartube::settings::account_error_text(err), cx);
                     });
                 }
             }
@@ -10333,7 +10371,8 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
                         this.error = None;
                     }
                     this.record_status_sample(status);
-                this.refresh_jobs(cx);
+                    this.settle_settings_phrase(cx);
+                    this.refresh_jobs(cx);
                 }
                 Err(err) if err.eq_ignore_ascii_case("Not started") => {}
                 Err(err) => this.fail(err, cx),
@@ -10379,6 +10418,7 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
                     this.error = None;
                 }
                 this.record_status_sample(status);
+                this.settle_settings_phrase(cx);
                 this.refresh_jobs(cx);
                 if this.vault.configured && this.vault.locked {
                     this.clear_personal_memory_on_lock();

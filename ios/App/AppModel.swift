@@ -219,6 +219,10 @@ final class AppModel: ObservableObject {
     @Published var vaultError: String?
     @Published var onboardingCompleted = false
     @Published var onboardingPhrase: RecoveryPhraseDraft?
+    /// "Start a new channel" found a channel on this device: the welcome screen asks before it makes new words.
+    @Published var onboardingHasChannel = false
+    private var onboardingReplaces = false
+    private var phraseConflictShown = false
     @Published var onboardingBusy = false
     @Published var accountSyncStatus = AccountSyncStatus()
     @Published var pairStatus = PairStatus()
@@ -482,9 +486,27 @@ final class AppModel: ObservableObject {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
-    private func saveSettingsToDisk(_ target: Settings? = nil) throws {
-        let value = (target ?? settings).forDisk(vaultConfigured: vault.configured)
-        try storage?.save(value, name: "settings.json")
+    /// An ordinary save keeps the words that v0.5.0 left in the file: only `settleSettingsPhrase` removes them.
+    private func saveSettingsToDisk(_ target: Settings? = nil, dropPhrase: Bool = false) throws {
+        guard let storage else { return }
+        var value = (target ?? settings).forDisk(vaultConfigured: vault.configured)
+        if !dropPhrase { value.mnemonic = storage.load("settings.json", fallback: Settings()).mnemonic }
+        try storage.save(value, name: "settings.json")
+    }
+
+    /// The words that v0.5.0 kept in settings.json leave it once the engine holds that account; else both stay.
+    private func settleSettingsPhrase() {
+        guard !settings.mnemonic.isEmpty else { return }
+        let account = status.string("settingsAccount")
+        if phraseMayLeave(account) {
+            do {
+                try saveSettingsToDisk(settings, dropPhrase: true)
+                settings.mnemonic = ""
+            } catch { self.error = error.localizedDescription }
+        } else if account == "different" && !phraseConflictShown {
+            phraseConflictShown = true
+            notice = phraseConflictText
+        }
     }
 
     private func clearInMemoryPersonalState() {
@@ -697,18 +719,19 @@ final class AppModel: ObservableObject {
         launchArgumentsApplied = true
     }
     /// `found`: the person chose "Create channel", so this device founds the channel of `masterSeed`.
-    func start(masterSeed: String? = nil, transientMnemonic: String? = nil, found: Bool = false) async {
+    /// `replaceAccount`: the person asked for this account; without it the engine keeps the one saved on the device.
+    func start(masterSeed: String? = nil, found: Bool = false, replaceAccount: Bool = false) async {
         while case .starting(let current) = node {
             await current.value
-            if masterSeed == nil && transientMnemonic == nil { return }
+            if masterSeed == nil { return }
         }
         let task = Task {
-            await runStart(masterSeed: masterSeed, transientMnemonic: transientMnemonic, found: found)
+            await runStart(masterSeed: masterSeed, found: found, replaceAccount: replaceAccount)
         }
         node = .starting(task)
         await task.value
     }
-    private func runStart(masterSeed: String?, transientMnemonic: String?, found: Bool) async {
+    private func runStart(masterSeed: String?, found: Bool, replaceAccount: Bool) async {
         defer { writeEvidence(force: true) }
         guard let worker, let storage else { node = .idle; return }
         while true {
@@ -716,24 +739,23 @@ final class AppModel: ObservableObject {
                 try await openWorkerIfClosed(worker)
                 try await applyLaunchArguments()
                 var startSettings = settings.json
-                if let transientMnemonic, !transientMnemonic.isEmpty {
-                    startSettings["mnemonic"] = transientMnemonic
-                }
                 if found { startSettings["found"] = true }
                 status = try await worker.start(
                     storageDir: storage.node.path,
                     settings: startSettings,
-                    masterSeed: masterSeed
+                    masterSeed: masterSeed,
+                    replaceAccount: replaceAccount
                 )
                 if let reason = worker.closeReason { throw WorkerError(message: reason) }
                 break
             } catch {
                 if worker.isClosed && workerRestartsLeft > 0 { continue }
                 node = .idle
-                self.error = worker.closeReason ?? error.localizedDescription
+                self.error = accountErrorText(worker.closeReason ?? error.localizedDescription)
                 return
             }
         }
+        settleSettingsPhrase()
         recordNetworkSample()
         node = .running
         await refreshCast()
@@ -834,6 +856,7 @@ final class AppModel: ObservableObject {
             do {
                 guard let worker else { return }
                 status = try await worker.request("status") as? [String: Any] ?? [:]
+                settleSettingsPhrase()
                 recordNetworkSample()
                 let rows = try await worker.request("search", ["id": NSNull()]) as? [[String: Any]] ?? []
                 if let ident = try? await worker.request("identity", ["revealMnemonic": false]) as? [String: Any] { identity = ident }
@@ -4741,7 +4764,6 @@ final class AppModel: ObservableObject {
         sealPlaintextFurthestIfNeeded()
         storage.remove("visited-shelves.json")
         storage.remove("music-state.json")
-        settings.mnemonic = ""
         try? saveSettingsToDisk(settings)
         vaultMigrationCompleted = true
     }
@@ -4762,18 +4784,41 @@ final class AppModel: ObservableObject {
         UserDefaults.standard.set(true, forKey: Self.onboardingDefaultsKey)
     }
 
-    func beginNewChannelOnboarding() async {
+    /// `replaceAccount`: the person saw that this device has a channel, and asked for a new one.
+    func beginNewChannelOnboarding(replaceAccount: Bool = false) async {
         guard !onboardingBusy, !busy else { return }
         onboardingBusy = true
         error = nil
         defer { onboardingBusy = false }
         do {
-            guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
+            guard let worker, let storage else { throw AppFailure("The embedded worker is unavailable.") }
             try await openWorkerIfClosed(worker)
-            onboardingPhrase = try await worker.generateRecoveryPhrase(wordCount: 12)
+            onboardingPhrase = try await worker.generateRecoveryPhrase(
+                wordCount: 12, storageDir: storage.node.path, replaceAccount: replaceAccount
+            )
+            onboardingReplaces = replaceAccount
+            onboardingHasChannel = false
         } catch {
-            self.error = error.localizedDescription
+            if isAccountExists(error.localizedDescription) {
+                onboardingHasChannel = true
+            } else {
+                self.error = accountErrorText(error.localizedDescription)
+            }
         }
+    }
+
+    /// The way out when a Create was cut off: the channel on this device is the person's channel.
+    func continueWithSavedChannel() async {
+        guard !onboardingBusy, !busy else { return }
+        onboardingBusy = true
+        error = nil
+        defer { onboardingBusy = false }
+        await start()
+        guard running else { return }
+        onboardingHasChannel = false
+        settings.configured = true
+        do { try saveSettingsToDisk(settings) } catch { self.error = error.localizedDescription }
+        markOnboardingCompleted()
     }
 
     func cancelNewChannelPhrase() {
@@ -4791,7 +4836,7 @@ final class AppModel: ObservableObject {
             settings.mnemonic = ""
             // The engine saves the words, reads them back, and only then answers. Until it holds them, the words stay
             // on screen and the next launch shows the welcome screen again: a kill must not leave another account.
-            await start(masterSeed: masterSeed, found: true)
+            await start(masterSeed: masterSeed, found: true, replaceAccount: onboardingReplaces)
             guard running else { return }
             guard status.string("channel").lowercased() == draft.channelKey.lowercased() else {
                 throw AppFailure("Your channel was not created. Your 12 words are still here; try again.")
@@ -5429,6 +5474,7 @@ final class AppModel: ObservableObject {
         let savedSoulseek = soulseekSettings
         let savedMusic = storage?.load("music-state.json", fallback: PersistedMusicState())
 
+        let before = settings
         var next = settings
         next.tracker = channelKey
         next.mnemonic = ""
@@ -5440,9 +5486,6 @@ final class AppModel: ObservableObject {
                 try? storage?.save(history, name: "watch-history.json")
             }
         }
-        // On a first link, the welcome screen is done only once the engine holds the account: see the end of the starts.
-        let firstAccount = !onboardingCompleted
-        if !firstAccount { try saveSettingsToDisk(next) }
         recordProgress(force: true)
         clearVideoQueueState()
         clearActiveExternalPlayback()
@@ -5455,49 +5498,21 @@ final class AppModel: ObservableObject {
         upBpsHistory = []
         sourceFilter = ""
 
-        var resolvedChannelKey = channelKey
-        if !resolvedChannelKey.isEmpty {
-            await start(masterSeed: resolvedSeed)
-        } else if !mnemonic.isEmpty {
-            // Disaster recovery from 12/24-word phrase: open transiently with join semantics
-            // (never persisting `mnemonic` to `settings.json`) to resolve the deterministic channel key,
-            // then reopen cleanly in the canonical `node/` store with `masterSeed` only.
-            await start(masterSeed: resolvedSeed, transientMnemonic: mnemonic)
-            resolvedChannelKey = status.string("channel")
-            // A start that runs but resolves no channel leaves nothing to reopen: fail the restore here, before the
-            // canonical reopen and the completion mark, so the welcome screen stays up and the words can be tried again.
-            guard !resolvedChannelKey.isEmpty else {
-                throw AppFailure(error ?? "The words did not resolve a channel. Try again.")
-            }
-            let previousTracker = settings.tracker
-            settings.tracker = resolvedChannelKey
-            settings.mnemonic = ""
-            await start(masterSeed: resolvedSeed)
-            // The canonical reopen has to hold the channel the words resolved, and nothing is persisted until it
-            // does: settings written before the reopen mark a finished onboarding over an account the engine never
-            // opened, so the next launch shows no welcome screen and asks for no words.
-            let reopenedChannelKey = status.string("channel")
-            guard running, !reopenedChannelKey.isEmpty,
-                reopenedChannelKey.lowercased() == resolvedChannelKey.lowercased()
-            else {
-                settings.tracker = previousTracker
-                settings.mnemonic = mnemonic
-                throw AppFailure(error ?? "The account did not reopen. Try again.")
-            }
-            resolvedChannelKey = reopenedChannelKey
-            try saveSettingsToDisk(settings)
-        } else {
-            await start(masterSeed: resolvedSeed)
-            resolvedChannelKey = status.string("channel")
+        // The engine saves the account inside this start; only then may the settings name its channel. Without a
+        // channel key (typed words) the engine opens the channel of the seed.
+        await start(masterSeed: resolvedSeed, replaceAccount: true)
+        let resolvedChannelKey = channelKey.isEmpty ? status.string("channel") : channelKey
+        // A running worker alone is not a restored account: a start that resolved no channel has to fail before
+        // anything is saved, so the welcome screen stays up for another try.
+        guard running, !resolvedChannelKey.isEmpty else {
+            let reason = error ?? "The account did not open. Try again."
+            settings = before
+            // The refused start closed the engine: open the account that this device still has.
+            if onboardingCompleted { await start() }
+            throw AppFailure(reason)
         }
-        if firstAccount {
-            // A running worker alone is not a restored account: a start that resolved no channel has to fail, so the
-            // welcome screen stays up for another try.
-            guard running, !resolvedChannelKey.isEmpty else {
-                throw AppFailure(error ?? "The account did not open. Try again.")
-            }
-            try saveSettingsToDisk(settings)
-        }
+        settings.tracker = resolvedChannelKey
+        try saveSettingsToDisk(settings)
         markOnboardingCompleted()
 
         if let worker, running {

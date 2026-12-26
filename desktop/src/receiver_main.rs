@@ -443,9 +443,12 @@ impl TvReceiverApp {
         let mut events = w.subscribe();
         let link = tv_link(&settings, engine_account());
         let started = match start_mode(&settings, link) {
-            StartMode::Account => match w.start_with_options(&settings, None, None, true).await {
+            StartMode::Account => match w.start_with_options(&settings, None, true).await {
                 Ok(st) => {
                     let _ = this.update(cx, |this, cx| {
+                        if let Err(err) = this.settings.settle_phrase(&st.settings_account) {
+                            this.set_error(err, cx);
+                        }
                         if this.api_url.is_none() {
                             this.api_url = st.api_url.clone();
                         }
@@ -2148,7 +2151,7 @@ impl TvReceiverApp {
             let started = if !need_node {
                 Ok(())
             } else if linked {
-                w.start_with_options(&boot, None, None, true).await.map(drop)
+                w.start_with_options(&boot, None, true).await.map(drop)
             } else {
                 w.start_guest(&boot).await.map(drop)
             };
@@ -2258,13 +2261,20 @@ impl TvReceiverApp {
                 boot.mnemonic = creds.mnemonic.clone();
             }
             if creds.reopen {
-                let seed_opt = (!creds.master_seed.is_empty()).then_some(creds.master_seed.as_str());
-                if let Err(err) = w.start_with_options(&boot, seed_opt, vault_key.as_deref(), true).await {
-                    let _ = this.update(cx, |this, cx| {
+                if let Err(err) = w.start_linking(&boot, &creds.master_seed, vault_key.as_deref(), true).await {
+                    let before = this.update(cx, |this, cx| {
                         this.pair_busy = false;
-                        this.pair_error = Some(err.into());
+                        this.pair_error = Some(peartube::settings::account_error_text(err).into());
                         cx.notify();
+                        (this.link_on_disk() == TvLink::Linked).then(|| this.settings.clone())
                     });
+                    // The refused start closed the engine: open the account that this TV still has.
+                    if let Ok(Some(before)) = before
+                        && w.start_with_options(&before, vault_key.as_deref(), true).await.is_ok()
+                        && let Ok(rec) = w.receiver_start(&dev_name, open_auth).await
+                    {
+                        let _ = this.update_in(cx, |this, window, cx| this.on_receiver_started(rec, window, cx));
+                    }
                     return;
                 }
             }
@@ -2500,7 +2510,7 @@ impl TvReceiverApp {
         cx.spawn_in(window, async move |this, cx| {
             let Ok(w) = worker() else { return };
             if mode == StartMode::Account {
-                match w.start_with_options(&next, None, vault_key.as_deref(), true).await {
+                match w.start_with_options(&next, vault_key.as_deref(), true).await {
                     Ok(st) => {
                         if vault_key.is_none()
                             && let Some(pass) = vault_pass.as_deref()

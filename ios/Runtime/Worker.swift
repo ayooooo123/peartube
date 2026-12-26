@@ -172,19 +172,23 @@ final class Worker {
         storageDir: String,
         settings: [String: Any],
         vaultKey: String? = nil,
-        masterSeed: String? = nil
+        masterSeed: String? = nil,
+        replaceAccount: Bool = false
     ) async throws -> [String: Any] {
         var params: [String: Any] = [
             "storageDir": storageDir,
             "settings": settings
         ]
+        if replaceAccount { params["replaceAccount"] = true }
         if let vaultKey, !vaultKey.isEmpty { params["vaultKey"] = vaultKey }
         if let masterSeed, !masterSeed.isEmpty { params["masterSeed"] = masterSeed }
         return try await request("start", params) as? [String: Any] ?? [:]
     }
 
-    func generateRecoveryPhrase(wordCount: Int = 12) async throws -> RecoveryPhraseDraft {
-        let raw = try await request("generateRecoveryPhrase", ["wordCount": wordCount]) as? [String: Any] ?? [:]
+    /// Fails with ACCOUNT_EXISTS when `storageDir` holds an account that somebody used, unless `replaceAccount` is set.
+    func generateRecoveryPhrase(wordCount: Int = 12, storageDir: String, replaceAccount: Bool) async throws -> RecoveryPhraseDraft {
+        let params: [String: Any] = ["wordCount": wordCount, "storageDir": storageDir, "replaceAccount": replaceAccount]
+        let raw = try await request("generateRecoveryPhrase", params) as? [String: Any] ?? [:]
         let draft = RecoveryPhraseDraft(raw)
         guard !draft.mnemonic.isEmpty else {
             throw WorkerError(message: "Could not generate a recovery phrase.")

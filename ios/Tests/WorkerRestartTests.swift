@@ -202,7 +202,7 @@ final class WorkerRestartTests: XCTestCase {
         await model.confirmNewChannelPhraseAndStart()
         await model.refresh()
 
-        XCTAssertEqual(starts(of: model).last, ["found": true, "words": true])
+        XCTAssertEqual(starts(of: model).last, ["found": true, "words": true, "replace": false])
         XCTAssertNil(model.error)
         XCTAssertNil(model.onboardingPhrase)
         XCTAssertTrue(model.onboardingCompleted)
@@ -221,28 +221,15 @@ final class WorkerRestartTests: XCTestCase {
         XCTAssertFalse(UserDefaults.standard.bool(forKey: onboardingKey), "The next launch shows the welcome screen")
     }
 
-    /// A reopen that does not hold the channel the words resolved is not a restore: nothing may be persisted, or the
-    /// next launch shows a finished onboarding over an account the engine never opened.
-    func testRestoreWithARecoveryPhraseFailsWhenTheCanonicalReopenHoldsNoChannel() async throws {
-        let model = try await onboardingModel(script: FakeWorker.onboardingReopenFails)
-        let restored = await model.linkWithRecoveryPhrase(FakeWorker.phrase)
-
-        XCTAssertFalse(restored, "A reopen that holds no channel is not a restore")
-        XCTAssertFalse(model.onboardingCompleted, "The welcome screen stays up for another try")
-        XCTAssertFalse(UserDefaults.standard.bool(forKey: onboardingKey), "The next launch shows the welcome screen")
-        let saved = try XCTUnwrap(model.storage).load("settings.json", fallback: Settings())
-        XCTAssertNotEqual(
-            saved.tracker,
-            String(repeating: "c", count: 64),
-            "settings.json must not name the channel the words resolved but the engine never opened"
-        )
-    }
-
-    /// A start that runs but resolves no channel leaves nothing to reopen: the restore fails and the welcome screen stays.
+    /// A start that runs but resolves no channel is not a restore: nothing is saved and the welcome screen stays.
     func testRestoreWithARecoveryPhraseFailsWhenTheEngineResolvesNoChannel() async throws {
         let model = try await onboardingModel(holdsWords: false)
+        let file = try XCTUnwrap(model.storage).privateFiles.appendingPathComponent("settings.json")
+        let before = try? Data(contentsOf: file)
 
         let restored = await model.linkWithRecoveryPhrase(FakeWorker.phrase)
+
+        XCTAssertEqual(try? Data(contentsOf: file), before, "settings.json changes only once the engine holds the account")
 
         XCTAssertFalse(restored, "A start that resolves no channel is not a restore")
         XCTAssertNotNil(model.pairError, "The welcome screen shows why")
@@ -260,18 +247,73 @@ final class WorkerRestartTests: XCTestCase {
         let withWords = starts(of: model).filter { $0["words"] == true }
         XCTAssertFalse(withWords.isEmpty)
         XCTAssertFalse(withWords.contains { $0["found"] == true })
+        XCTAssertTrue(withWords.allSatisfy { $0["replace"] == true }, "The person asked for this account")
         XCTAssertTrue(model.onboardingCompleted)
+    }
+
+    // MARK: The account saved on the device
+
+    func testCreateOverAChannelAsksBeforeItMakesNewWords() async throws {
+        let model = try await onboardingModel(holdsWords: true, hasChannel: true)
+
+        await model.beginNewChannelOnboarding()
+        XCTAssertNil(model.onboardingPhrase)
+        XCTAssertNil(model.error)
+        XCTAssertTrue(model.onboardingHasChannel)
+
+        await model.beginNewChannelOnboarding(replaceAccount: true)
+        XCTAssertNotNil(model.onboardingPhrase)
+        await model.confirmNewChannelPhraseAndStart()
+        await model.refresh()
+        XCTAssertEqual(starts(of: model).last, ["found": true, "words": true, "replace": true])
+    }
+
+    func testContinueWithTheSavedChannelSendsNoWords() async throws {
+        let model = try await onboardingModel(holdsWords: true, hasChannel: true)
+        await model.beginNewChannelOnboarding()
+
+        await model.continueWithSavedChannel()
+        await model.refresh()
+
+        XCTAssertTrue(model.onboardingCompleted)
+        XCTAssertFalse(model.onboardingHasChannel)
+        XCTAssertFalse(starts(of: model).contains { $0["words"] == true || $0["replace"] == true })
+    }
+
+    /// v0.5.0 kept the words in settings.json. They leave the file only when the engine holds that account.
+    func testOldWordsLeaveTheSettingsOnlyWhenTheEngineHoldsThem() async throws {
+        for (account, left) in [("different", FakeWorker.phrase), ("locked", FakeWorker.phrase), ("same", ""), ("kept", "")] {
+            let model = try await onboardingModel(holdsWords: true, settingsAccount: account)
+            let storage = try XCTUnwrap(model.storage)
+            model.settings.mnemonic = FakeWorker.phrase
+            try storage.save(model.settings, name: "settings.json")
+
+            await model.start()
+
+            let onDisk = storage.load("settings.json", fallback: Settings()).mnemonic
+            XCTAssertTrue(onDisk == left, "\(account): wrong words in the file")
+            XCTAssertEqual(model.notice == phraseConflictText, account == "different")
+            model.onboardingCompleted = false
+            WorkerRPCTransport.current?.close()
+        }
+    }
+
+    func testARefusalReadsAsASentenceWithoutItsCode() {
+        for code in ["ACCOUNT_EXISTS", "vault_locked", "IDENTITY_UNREADABLE"] {
+            XCTAssertFalse(accountErrorText("\(code): engine text").contains(code))
+        }
+        XCTAssertEqual(accountErrorText("No network"), "No network")
     }
 
     // MARK: Helpers
 
     /// A running model that has no account yet; the test's settings are removed when it ends.
-    private func onboardingModel(holdsWords: Bool) async throws -> AppModel {
-        try await onboardingModel(script: FakeWorker.onboarding(holdsWords: holdsWords))
-    }
-
-    private func onboardingModel(script: String) async throws -> AppModel {
-        try hooks.use(script: script)
+    private func onboardingModel(
+        holdsWords: Bool, hasChannel: Bool = false, settingsAccount: String = ""
+    ) async throws -> AppModel {
+        try hooks.use(script: FakeWorker.onboarding(
+            holdsWords: holdsWords, hasChannel: hasChannel, settingsAccount: settingsAccount
+        ))
         let model = try await runningModel()
         let storage = try XCTUnwrap(model.storage)
         let saved = storage.load("settings.json", fallback: Settings())
@@ -423,43 +465,29 @@ enum FakeWorker {
 
     static let phrase = "letter advice cage absurd amount doctor acoustic avoid letter advice cage above"
 
-    /// A restore whose transient start resolves the words' channel and whose canonical reopen resolves none: the
-    /// reopen runs with the tracker of the words' channel, the transient start does not.
-    static let onboardingReopenFails = healthy
-        .replacingOccurrences(
-            of: "const results = {",
-            with: """
-            const wordsChannel = 'c'.repeat(64)
-            let channel = ''
-            const starts = []
-            const results = {
-              generateRecoveryPhrase: () => ({ mnemonic: '\(phrase)', channelKey: wordsChannel }),
-              normalizeSettings: ({ settings }) => settings,
-              start: ({ settings, masterSeed }) => {
-                starts.push({ found: settings.found === true, words: Boolean(masterSeed) })
-                channel = masterSeed && settings.tracker !== wordsChannel ? wordsChannel : ''
-                return { channel }
-              },
-            """)
-        .replacingOccurrences(of: "status: () => ({", with: "status: () => ({ channel, starts,")
-
     /// A worker that makes a phrase and records each start. `holdsWords`: it opens the channel of the words.
-    static func onboarding(holdsWords: Bool) -> String {
+    /// `hasChannel`: it makes no words over the account on the device unless the app says so.
+    static func onboarding(holdsWords: Bool, hasChannel: Bool = false, settingsAccount: String = "") -> String {
         healthy
             .replacingOccurrences(of: "const results = {", with: """
             const wordsChannel = 'c'.repeat(64)
             let channel = ''
             const starts = []
             const results = {
-              generateRecoveryPhrase: () => ({ mnemonic: '\(phrase)', channelKey: wordsChannel }),
+              generateRecoveryPhrase: ({ replaceAccount }) => {
+                if (\(hasChannel) && !replaceAccount) throw new Error('ACCOUNT_EXISTS: this device has an account')
+                return { mnemonic: '\(phrase)', channelKey: wordsChannel }
+              },
               normalizeSettings: ({ settings }) => settings,
-              start: ({ settings, masterSeed }) => {
-                starts.push({ found: settings.found === true, words: Boolean(masterSeed) })
+              start: ({ settings, masterSeed, replaceAccount }) => {
+                starts.push({ found: settings.found === true, words: Boolean(masterSeed), replace: replaceAccount === true })
                 if (masterSeed && \(holdsWords)) channel = wordsChannel
-                return { channel }
+                return { channel, settingsAccount: '\(settingsAccount)' }
               },
             """)
-            .replacingOccurrences(of: "status: () => ({", with: "status: () => ({ channel, starts,")
+            .replacingOccurrences(
+                of: "status: () => ({", with: "status: () => ({ channel, starts, settingsAccount: '\(settingsAccount)',"
+            )
     }
 
     /// A worker with these library rows. It answers a play request with the library row of that id if the id is in

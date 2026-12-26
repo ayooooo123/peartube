@@ -125,6 +125,22 @@ struct SourceSpec: Codable, Hashable {
     init(_ json: [String: Any]) { key = json.string("key"); kind = "channel"; alias = json.string("alias") }
 }
 
+let deviceHasChannelText = "This device already has a channel. Link a second device now. If this device still has its 12 words, you find them in Settings."
+let phraseConflictText = "The settings hold the 12 words of another channel. PearTube did not use them and kept both."
+
+/// The words leave settings.json only when the engine read that account back from its file, or keeps it as an earlier one.
+func phraseMayLeave(_ settingsAccount: String) -> Bool { settingsAccount == "same" || settingsAccount == "kept" }
+
+func isAccountExists(_ message: String) -> Bool { message.contains("ACCOUNT_EXISTS") }
+
+/// The engine puts a code first in its text; the person reads a sentence.
+func accountErrorText(_ message: String) -> String {
+    if isAccountExists(message) { return "This device already has a channel. Nothing was changed." }
+    if message.contains("vault_locked") { return "Unlock PearTube first, then try again. Nothing was changed." }
+    if message.contains("IDENTITY_UNREADABLE") { return "PearTube cannot read the channel saved on this device. Nothing was changed." }
+    return message
+}
+
 struct Settings: Codable {
     var tracker = ""
     var mnemonic = ""

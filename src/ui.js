@@ -2520,13 +2520,43 @@ function paintBoot () {
   document.body.classList.toggle('loaded', !!S.loaded)
 }
 const playerBlocking = () => Boolean(player && !$('playerModal').classList.contains('mini'))
+// A slow refresh or poll must not replace a newer job list or an accepted save.
+let jobsRequest = 0, jobsApplied = 0
+let entriesRequest = 0, entriesApplied = 0
+async function refreshEntries () {
+  const request = ++entriesRequest
+  const entries = (await api('/v1/entries')).results || []
+  if (request <= entriesApplied) return
+  entriesApplied = request
+  S.entries = entries
+}
+function applyJobs (request, asked, jobs) {
+  if (request > jobsApplied) {
+    jobsApplied = request
+    S.jobs = jobs
+    S.jobsAsked = asked
+  }
+  if (player?.entry?._discoverWatch) renderPlayerSave(player.entry)
+}
 async function refresh () {
-  if (pressing || playerBlocking()) { refreshQueued = true; return }
+  if (pressing || playerBlocking()) {
+    refreshQueued = true
+    const dw = player?.entry?._discoverWatch
+    // shortcut: the relay reports unmarked backoff as failed; watch for a requeue on the normal refresh tick.
+    if (!pressing && dw && !slskPolling && discItemState(dw) === 'new') {
+      const failed = S.jobs.find(j => j.id === (dw.acquireId || dw.id) && j.status === 'failed')
+      if (failed) {
+        try { await pollJobs(failed) } catch { S.offline = !needsToken }
+      }
+    }
+    return
+  }
   try {
     // A job missing from a list asked for after it started is gone (dismissed or trimmed), not yet to come.
+    const request = ++jobsRequest
     const asked = Date.now()
-    const [st, src, ent, jb, pl, set, ident, vlt, pr, ext] = await Promise.all([
-      api('/v1/status'), api('/v1/sources'), api('/v1/entries'), api('/v1/jobs'),
+    const [st, src, , jb, pl, set, ident, vlt, pr, ext] = await Promise.all([
+      api('/v1/status'), api('/v1/sources'), refreshEntries(), api('/v1/jobs'),
       api('/v1/plugins').catch(() => ({ plugins: [] })),
       // Another tab, a reopen or the relay itself can change settings; reload them once this page may see them.
       S.settings ? api('/v1/settings').catch(() => S.settings) : null,
@@ -2535,7 +2565,8 @@ async function refresh () {
       S.settings ? api('/v1/pair/status').catch(() => S.pair) : null,
       S.settings && !needsToken ? api('/v1/external/config').catch(() => extCfg) : null
     ])
-    Object.assign(S, { status: st, sources: src, entries: ent.results || [], jobs: jb.jobs || [], jobsAsked: asked, plugins: pl.plugins || [], offline: false })
+    Object.assign(S, { status: st, sources: src, plugins: pl.plugins || [], offline: false })
+    applyJobs(request, asked, jb.jobs || [])
     if (videoQueue.length) updateVideoQueueControls()
     if (typeof recordNetSample === 'function') recordNetSample(st)
     if (set) S.settings = set
@@ -6424,7 +6455,7 @@ const hueOf = s => [...String(s)].reduce((n, c) => (n * 31 + c.codePointAt(0)) %
 const DISC_TOPICS = ['Music', 'Tech', 'Science', 'Podcasts', 'Gaming', 'Documentary']
 const DISC_SOURCES = [['', 'All'], ['youtube', 'YouTube'], ['soundcloud', 'SoundCloud'], ['rumble', 'Rumble']]
 const DISC_BROWSE_SOURCES = ['youtube', 'soundcloud', 'rumble']
-const DISC_ACTIVE_JOB = new Set(['queued', 'copying', 'running', 'transferring', 'announcing'])
+const DISC_ACTIVE_JOB = new Set(['queued', 'active', 'copying', 'running', 'transferring', 'announcing', 'retrying'])
 const DISC_THUMBS_MAX = 256
 
 const discState = {
@@ -6545,9 +6576,9 @@ function discEntryInLibrary (item) {
   if (item.inLibrary) return true
   return Boolean(discLibraryEntry(item))
 }
-function discActiveJob (item) {
-  if (!item.acquireId) return null
-  return S.jobs.find(j => j.id === item.acquireId && DISC_ACTIVE_JOB.has(j.status)) || null
+function discActiveJob (item, jobs = S.jobs) {
+  const id = item?.acquireId || item?.id
+  return id && jobs.find(j => j.id === id && DISC_ACTIVE_JOB.has(j.status))
 }
 function discErrorText (err) {
   if (!err) return ''
@@ -6709,19 +6740,46 @@ async function acquireDiscoverItem (item, audioOnly, btn) {
   } else if (item.music) {
     payload.music = item.music
   }
-  discState.pendingAcquire.add(item.acquireId)
-  renderDiscoverV2(true)
+  return saveDiscover(btn, payload, item.source)
+}
+
+async function saveDiscover (btn, payload, source) {
+  if (discItemState(payload) !== 'new') return
+  const update = () => {
+    if (playerEntry?._discoverWatch) renderPlayerSave(playerEntry)
+    if (tab === 'discover') renderDiscoverV2(false)
+  }
+  discState.pendingAcquire.add(payload.id)
   try {
+    update()
     await act(btn, async () => {
+      const failed = j => j.id === payload.id && j.status === 'failed' && !j.private
+      if (S.jobs.some(failed)) {
+        // An automatic retry may already be writing or in the library. Ignore our own pending marker.
+        const request = ++jobsRequest
+        const asked = Date.now()
+        const jobs = (await api('/v1/jobs')).jobs || []
+        applyJobs(request, asked, jobs)
+        if (discActiveJob(payload)) return
+        // Retire retry timers before waiting on the library; a retry can finish during that read.
+        for (const old of S.jobs) {
+          if (!failed(old)) continue
+          try { await api('/v1/jobs/' + encodeURIComponent(old.jobId), { method: 'DELETE' }) }
+          catch (err) { if (err.status !== 404) throw err }
+        }
+        await refreshEntries()
+        if (discEntryInLibrary(payload) || discActiveJob(payload)) return
+      }
       const job = await api('/v1/acquire', { body: payload })
-      if (!useAudio && item.source === 'youtube') rememberEntrySource(item.acquireId, item.url)
-      if (job && job.jobId && !S.jobs.some(j => j.jobId === job.jobId)) S.jobs.unshift(job)
-      toast('Adding “' + item.title + '” to PearTube')
+      jobsApplied = ++jobsRequest
+      if (job?.jobId && !S.jobs.some(j => j.jobId === job.jobId)) S.jobs.unshift(job)
+      if (!payload.source.audio && source === 'youtube') rememberEntrySource(payload.id, payload.source.url)
+      toast('Saving “' + payload.title + '” to PearTube')
       refresh()
     })
   } finally {
-    discState.pendingAcquire.delete(item.acquireId)
-    renderDiscoverV2(true)
+    discState.pendingAcquire.delete(payload.id)
+    update()
   }
 }
 
@@ -6870,7 +6928,7 @@ function discCardEl (item) {
 
 function discItemState (it) {
   if (discEntryInLibrary(it)) return 'lib'
-  if (discActiveJob(it) || discState.pendingAcquire.has(it.acquireId)) return 'add'
+  if (discActiveJob(it) || discState.pendingAcquire.has(it.acquireId || it.id)) return 'add'
   return 'new'
 }
 
@@ -7290,20 +7348,37 @@ function renderMirrors () {
 // Cheap and independent of the full refresh, which holds still while a film plays. When the last mirror ends, one
 // full refresh loads the new album's tracks so its card can open it.
 let slskPolling = false
+async function pollJobs (failed) {
+  const request = ++jobsRequest
+  const asked = Date.now()
+  const jobs = (await api('/v1/jobs')).jobs || []
+  if (request <= jobsApplied) return
+  const dw = playerEntry?._discoverWatch
+  // Fullscreen defers the library refresh. A retry may already have completed between ticks.
+  const retried = failed && jobs.some(j => j.jobId === failed.jobId && j.status === 'done')
+  const ended = dw && !discActiveJob(dw, jobs) && (discActiveJob(dw) || retried)
+  if (ended) await refreshEntries()
+  applyJobs(request, asked, jobs)
+}
 async function pollMirrors () {
   if (slskPolling) return
   slskPolling = true
-  let failed = false
+  const active = () => S.jobs.some(srcActive) || (player && discActiveJob(player.entry?._discoverWatch))
   try {
-    while (S.jobs.some(srcActive)) {
+    do {
       await new Promise(resolve => setTimeout(resolve, 1000))
-      const asked = Date.now()
-      try { S.jobs = (await api('/v1/jobs')).jobs || []; S.jobsAsked = asked } catch { failed = true; break }
+      if (!active()) return
+      try {
+        await pollJobs()
+      } catch {
+        if (player && discActiveJob(player.entry?._discoverWatch)) continue
+        return
+      }
       noticeJobs(false)
       if (!pressing) renderMirrors()
-    }
+    } while (active())
   } finally { slskPolling = false }
-  if (!failed) refresh()
+  refresh()
 }
 
 // The port peers send files to. The relay cannot test its own public port, so the strong warning waits for evidence:
@@ -11665,6 +11740,18 @@ function externalSettingsCard () {
 
 if ($('extBrowseMovies')) $('extBrowseMovies').onclick = ev => loadExtBrowse('movie', ev.currentTarget)
 if ($('extBrowseSeries')) $('extBrowseSeries').onclick = ev => loadExtBrowse('series', ev.currentTarget)
+
+function renderPlayerSave (entry) {
+  const btn = $('pSavePtBtn')
+  if (!btn) return
+  const state = entry._discoverWatch && discItemState(entry._discoverWatch)
+  const external = entry.externalToken && entry.canSaveToPearTube
+  btn.hidden = state ? state === 'lib' : !external
+  btn.disabled = state === 'add'
+  btn.textContent = btn.disabled ? 'Saving to PearTube…' : external && entry.homeRelayConfigured ? 'Save to Home Relay' : 'Save to PearTube'
+  if (btn.disabled && discActiveJob(entry._discoverWatch)) pollMirrors()
+}
+
 if ($('pSavePtBtn')) {
   $('pSavePtBtn').onclick = ev => {
     if (!playerEntry) return
@@ -11678,17 +11765,7 @@ if ($('pSavePtBtn')) {
         source: { url: dw.webpageUrl || playerEntry.id, page: true, audio: useAudio }
       }
       if (useAudio) payload.music = { title: payload.title, artist: dw.creator?.name || 'SoundCloud' }
-      act(btn, async () => {
-        const job = await api('/v1/acquire', { body: payload })
-        if (!useAudio && dw.source === 'youtube' && payload.id && dw.webpageUrl) rememberEntrySource(payload.id, dw.webpageUrl)
-        if (job && job.jobId && !S.jobs.some(j => j.jobId === job.jobId)) S.jobs.unshift(job)
-        dw.inLibrary = true
-        btn.disabled = true
-        btn.textContent = 'Saving to PearTube…'
-        toast('Saving “' + payload.title + '” to PearTube')
-        refresh()
-      })
-      return
+      return saveDiscover(btn, payload, dw.source)
     }
     if (!playerEntry.externalToken) return
     saveExternalStream({
@@ -13949,15 +14026,7 @@ function openPlayer (entry, at = 0, savedOnly = false) {
   $('pBadge').textContent = workerWarm ? 'Opening…' : 'Loading player…'
   $('pRawLink').href = streamUrl
   $('pCastBtn').hidden = (!S.cast && !S.chromecast) || entry.locked
-  const saveBtn = $('pSavePtBtn')
-  if (saveBtn) {
-    const dw = entry._discoverWatch
-    const canSaveExt = Boolean(entry.externalToken && entry.canSaveToPearTube)
-    const canSaveDisc = Boolean(dw && !dw.inLibrary && !discEntryInLibrary({ acquireId: dw.acquireId, id: dw.id, inLibrary: dw.inLibrary }))
-    saveBtn.hidden = !(canSaveExt || canSaveDisc)
-    saveBtn.disabled = false
-    saveBtn.textContent = canSaveExt && entry.homeRelayConfigured ? 'Save to Home Relay' : 'Save to PearTube'
-  }
+  renderPlayerSave(entry)
   cancelVideoAutoAdvance()
   updateVideoQueueControls()
   showStatus(workerWarm ? 'Opening stream…' : 'Loading player…')

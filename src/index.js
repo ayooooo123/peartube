@@ -251,13 +251,11 @@ async function openNode(
     }
   }
 
-  async function claimWithSeed(seedHex, { alias = '' } = {}) {
-    return finalizeClaim(ctx.identity.switchMasterSeed(seedHex), alias)
-  }
+  const claimWithSeed = async (seedHex, { alias = '' } = {}) =>
+    finalizeClaim(ctx.identity.switchMasterSeed(seedHex), alias)
 
-  async function claimWithMnemonic(phrase, { alias = '' } = {}) {
-    return finalizeClaim(ctx.identity.switchMnemonic(phrase), alias)
-  }
+  const claimWithMnemonic = async (phrase, { alias = '' } = {}) =>
+    finalizeClaim(ctx.identity.switchMnemonic(phrase), alias)
 
   const writerChanges = createWriterChanges(ctx)
 
@@ -483,6 +481,7 @@ async function openNode(
     accountPut: ctx.account.put,
     accountDelete: ctx.account.del,
     accountClaimDevice: ctx.account.claimDevice,
+    accountCreatedHere: ctx.account.createdHere,
     accountSyncStatus: ctx.account.status,
     onAccountChange: ctx.account.onChange,
     pairStart: ctx.pairing.start,

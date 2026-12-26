@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.AtomicFile
 import android.util.Log
 import android.view.KeyEvent
 import com.peartube.app.AccountNetworkPrefs
@@ -67,6 +68,10 @@ import com.peartube.shared.IpcByteSource
 import com.peartube.shared.isP2PMediaTarget
 import com.peartube.shared.isPlayableEntryTarget
 import com.peartube.app.browseCatalog
+import com.peartube.app.CATALOG_SEARCH_LIMIT_MS
+import com.peartube.app.CATALOG_SEARCH_READ_TIMEOUT_MS
+import com.peartube.app.CatalogSearchRequests
+import com.peartube.app.searchCatalogProgressively
 import com.peartube.app.buildRelatedDiscoverQueueItems
 import com.peartube.app.fetchSegments
 import com.peartube.app.findIn
@@ -89,6 +94,8 @@ import com.peartube.app.streamRecoveryExhaustedMessage
 import com.peartube.app.testExternalTarget
 import com.peartube.app.updateExternalConfig
 import com.peartube.shared.DiscoverAccountKeyLogic
+import com.peartube.shared.PlainRead
+import com.peartube.shared.SealedFile
 import com.peartube.shared.SealedFurthest
 import com.peartube.shared.SealedFurthestStore
 import com.peartube.shared.SimilarTitlesLogic
@@ -421,6 +428,10 @@ data class TvCatalogSearchState(
     val externalBusy: Boolean = false,
     val homeRelayConfigured: Boolean = false,
     val error: String? = null,
+    /** Why the movies and shows catalog found nothing for [query]; shown beside library matches too. */
+    val catalogError: String? = null,
+    /** The catalog's own note for [query], such as clearnet metadata being off. */
+    val note: String? = null,
 )
 
 data class TvTitleDetailState(
@@ -2253,16 +2264,19 @@ class TvModel(
      * file rules (no plaintext file once a vault is configured; cleared with watch history).
      */
     private val chapterFurthestFile = File(castDir, "chapter-furthest.json")
-    private val _chapterFurthest = MutableStateFlow(loadChapterFurthest())
+    private val _chapterFurthest = MutableStateFlow(readPlainFurthest().value)
     val chapterFurthest: StateFlow<Map<String, Long>> = _chapterFurthest.asStateFlow()
     @Volatile private var chapterFurthestDirty = false
 
     /**
-     * With a vault the map lives sealed on this device ([SealedFurthest]). Its disk work runs on [diskIo] in order;
+     * With a vault the map lives sealed on this device ([SealedFile]). Its disk work runs on [diskIo] in order;
+     * [sealedFurthestWhole] is false while the sealed file does not open, so a save merges and never replaces it.
      * [sealedFurthestLoaded] is true only between the post-unlock load and the next lock.
      */
-    private val sealedFurthestFile = File(castDir, SealedFurthest.FILE_NAME)
-    private val sealedFurthest = SealedFurthestStore(CHAPTER_FURTHEST_MAX, write = ::writeSealedFurthest)
+    private val sealedFurthestFile = SealedFile.furthest(castDir)
+    private var sealedFurthestWhole = false
+    private val sealedFurthest =
+        SealedFurthestStore(CHAPTER_FURTHEST_MAX, write = { sealedFurthestFile.save(it, sealedFurthestWhole) })
     @Volatile private var sealedFurthestLoaded = false
     private var sealedFurthestLoad: Job? = null
 
@@ -2594,6 +2608,13 @@ class TvModel(
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
+    /** How long each half of a catalog search may take; tests shorten it. */
+    internal var catalogSearchLimitMs: Long = CATALOG_SEARCH_LIMIT_MS
+
+    /** The latest catalog search's requests; Retry listens to them again instead of asking twice. */
+    private val catalogSearchRequests = CatalogSearchRequests(scope) { type, query ->
+        loopbackApi.browseCatalog(type = type, list = "top", query = query, readTimeoutMs = CATALOG_SEARCH_READ_TIMEOUT_MS)
+    }
     private val _catalogSearch = MutableStateFlow(TvCatalogSearchState())
     val catalogSearch: StateFlow<TvCatalogSearchState> = _catalogSearch.asStateFlow()
 
@@ -4126,6 +4147,7 @@ class TvModel(
                                 runCatching {
                                     worker.accountPut(
                                         accountKey,
+                                        // Without followedAt: that may be an old follow, and an unfollow since then would win.
                                         DiscoverAccountKeyLogic.buildAccountPayload(
                                             source = srcName,
                                             id = cId,
@@ -4133,7 +4155,6 @@ class TvModel(
                                             url = creator.url,
                                             handle = creator.handle,
                                             channelId = creator.channelId,
-                                            followedAt = creator.followedAt,
                                         ),
                                     )
                                 }
@@ -4393,6 +4414,7 @@ class TvModel(
         val q = rawQuery.trim()
         searchJob?.cancel()
         if (q.length < 2) {
+            catalogSearchRequests.clear()
             _catalogSearch.value = TvCatalogSearchState(query = q)
             _globalSearch.value = GlobalSearch(query = q)
             _searchExternalVideos.value = emptyList()
@@ -4463,12 +4485,37 @@ class TvModel(
             _searchExternalVideos.value = emptyList()
             _searchExternalCreators.value = emptyList()
         }
-        _catalogSearch.value = _catalogSearch.value.copy(query = q, busy = true, externalBusy = includeExternal, error = null)
+        val sameQuery = prevQuery.equals(q, ignoreCase = true)
+        _catalogSearch.value = _catalogSearch.value.copy(
+            query = q,
+            busy = true,
+            // Another query's titles never stand in for this one's while it searches.
+            movies = if (sameQuery) _catalogSearch.value.movies else emptyList(),
+            series = if (sameQuery) _catalogSearch.value.series else emptyList(),
+            externalBusy = includeExternal,
+            error = null,
+            catalogError = null,
+            note = null,
+        )
         _globalSearch.value = GlobalSearch(query = q, busy = true)
         try {
             coroutineScope {
-                val moviesDef = async { loopbackApi.browseCatalog(type = "movie", list = "top", query = q) }
-                val seriesDef = async { loopbackApi.browseCatalog(type = "series", list = "top", query = q) }
+                // Movies and series show as each answers; neither waits for the other past the limit.
+                launch {
+                    searchCatalogProgressively(catalogSearchRequests, q, catalogSearchLimitMs) { outcome, _ ->
+                        val shown = _catalogSearch.value
+                        _catalogSearch.value = shown.copy(
+                            query = q,
+                            busy = outcome.searching,
+                            movies = if (outcome.moviesPending) shown.movies else outcome.movies,
+                            series = if (outcome.seriesPending) shown.series else outcome.series,
+                            homeRelayConfigured = shown.homeRelayConfigured ||
+                                _externalConfig.value?.capabilities?.homeRelayConfigured == true,
+                            catalogError = outcome.error.takeUnless { outcome.searching },
+                            note = outcome.note,
+                        )
+                    }
+                }
                 val globalDef = async { runCatching { worker.searchGlobal(q) } }
                 val extDef = if (includeExternal) {
                     async { loopbackApi.searchExternalStreams(query = q) }
@@ -4482,26 +4529,6 @@ class TvModel(
                         )
                     }
                 } else null
-
-                val moviesRes = moviesDef.await()
-                val seriesRes = seriesDef.await()
-                val movies = moviesRes.getOrNull()?.items.orEmpty()
-                val series = seriesRes.getOrNull()?.items.orEmpty()
-                // Surface fast Cinemeta catalog results (~100 ms) immediately while slower
-                // external video/indexer/P2P fan-outs complete in parallel.
-                _catalogSearch.value = _catalogSearch.value.copy(
-                    query = q,
-                    busy = false,
-                    movies = movies,
-                    series = series,
-                    externalBusy = includeExternal,
-                    homeRelayConfigured = _externalConfig.value?.capabilities?.homeRelayConfigured == true,
-                    error = if (movies.isEmpty() && series.isEmpty() && !includeExternal) {
-                        moviesRes.exceptionOrNull()?.message ?: seriesRes.exceptionOrNull()?.message
-                    } else {
-                        null
-                    },
-                )
 
                 val extVideosJob = launch {
                     val extVideosRes = extVideosDef?.await() ?: return@launch
@@ -4526,34 +4553,28 @@ class TvModel(
                 globalJob.join()
 
                 val extCandidates = extRes?.getOrNull()?.candidates.orEmpty().filterNot { it.rejected }
-                val hasAnyHits = movies.isNotEmpty() ||
-                    series.isNotEmpty() ||
-                    extCandidates.isNotEmpty() ||
-                    _searchExternalVideos.value.isNotEmpty() ||
-                    _searchExternalCreators.value.isNotEmpty()
-                val firstErr = if (hasAnyHits) {
-                    extRes?.exceptionOrNull()?.message
-                } else {
-                    moviesRes.exceptionOrNull()?.message
-                        ?: seriesRes.exceptionOrNull()?.message
-                        ?: extRes?.exceptionOrNull()?.message
-                }
 
-                _catalogSearch.value = TvCatalogSearchState(
+                // The catalog's failure stays in catalogError, shown with the movie and show results; the banner
+                // carries the streams search failure only. The catalog half owns `busy` and may still be listening
+                // past its limit: the streams results do not wait for it.
+                _catalogSearch.value = _catalogSearch.value.copy(
                     query = q,
-                    busy = false,
-                    movies = movies,
-                    series = series,
                     externalCandidates = extCandidates,
                     externalBusy = false,
                     homeRelayConfigured = extRes?.getOrNull()?.homeRelayConfigured
                         ?: (_externalConfig.value?.capabilities?.homeRelayConfigured == true),
-                    error = firstErr,
+                    error = extRes?.exceptionOrNull()?.message,
                 )
             }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            _catalogSearch.value = _catalogSearch.value.copy(busy = false, externalBusy = false, error = e.message)
+            val state = _catalogSearch.value
+            _catalogSearch.value = state.copy(
+                busy = false,
+                externalBusy = false,
+                error = e.message,
+                catalogError = if (state.movies.isEmpty() && state.series.isEmpty()) e.message else state.catalogError,
+            )
             _globalSearch.value = _globalSearch.value.copy(busy = false, error = e.message)
         }
     }
@@ -7621,7 +7642,7 @@ class TvModel(
     fun revokeWriter(writerKey: String) {
         scope.launch {
             runCatching { worker.revokeWriter(writerKey) }.onSuccess {
-                _notice.value = "Removed device"
+                _notice.value = "Removed. If someone else has this device, they may still get back in."
                 refreshCore()
             }.onFailure { err ->
                 _notice.value = err.message ?: "Could not remove device."
@@ -7845,9 +7866,9 @@ class TvModel(
     }
 
     /**
-     * Lock writes what is pending, then drops the map from memory. Unlock loads the sealed file, folds in any
-     * plaintext file, and seals the result; the plaintext file goes only after that write succeeds, so a failure
-     * keeps it for the next unlock.
+     * Lock writes what is pending, then drops the map from memory. Unlock seals any plaintext file and loads the
+     * sealed one; the plaintext file goes only after its own marks are written and read back, so a failure keeps it
+     * for the next unlock.
      */
     private fun followVaultForChapterFurthest(vault: VaultStatus) {
         if (!vault.configured) return
@@ -7863,9 +7884,16 @@ class TvModel(
         sealedFurthestLoad = scope.launch {
             val inMemory = _chapterFurthest.value
             val loaded = withContext(diskIo) {
-                sealedFurthest.load(readSealedFurthest())
-                for ((k, ms) in SealedFurthest.merge(loadChapterFurthest(), inMemory)) sealedFurthest.raise(k, ms)
-                if (sealedFurthest.flush()) runCatching { chapterFurthestFile.delete() }
+                val plain = readPlainFurthest()
+                // Not flush(): it also reports success for marks that only wait in memory after an earlier failure.
+                if (plain.value.isEmpty() || sealedFurthestFile.save(plain.value, whole = false)) {
+                    plain.retire(AtomicFile(chapterFurthestFile))
+                }
+                val disk = sealedFurthestFile.load()
+                sealedFurthestWhole = disk.whole
+                sealedFurthest.load(disk.value.orEmpty())
+                for ((k, ms) in inMemory) sealedFurthest.raise(k, ms)
+                sealedFurthest.flush()
                 sealedFurthest.current()
             }
             if (_vaultStatus.value.locked || loaded == null) return@launch
@@ -7876,22 +7904,9 @@ class TvModel(
         }
     }
 
-    private fun readSealedFurthest(): Map<String, Long> = runCatching {
-        if (!sealedFurthestFile.isFile) return@runCatching emptyMap()
-        SealedFurthest.open(sealedFurthestFile.readBytes(), SealedFurthest.keystoreKey()) ?: emptyMap()
-    }.getOrDefault(emptyMap())
-
-    /** True once [map] is sealed on disk (written to a temporary file, then renamed over the old one). */
-    private fun writeSealedFurthest(map: Map<String, Long>): Boolean = runCatching {
-        castDir.mkdirs()
-        val tmp = File(castDir, SealedFurthest.FILE_NAME + ".tmp")
-        tmp.writeBytes(SealedFurthest.seal(map, SealedFurthest.keystoreKey()))
-        check(tmp.renameTo(sealedFurthestFile)) { "rename failed" }
-    }.isSuccess
-
-    private fun loadChapterFurthest(): Map<String, Long> = runCatching {
-        if (!chapterFurthestFile.isFile) return@runCatching emptyMap()
-        val obj = JSONObject(chapterFurthestFile.readText())
-        buildMap { obj.keys().forEach { k -> obj.optLong(k).takeIf { it > 0L }?.let { put(k, it) } } }
-    }.getOrDefault(emptyMap())
+    private fun readPlainFurthest(): PlainRead<Map<String, Long>> =
+        PlainRead.of(AtomicFile(chapterFurthestFile), emptyMap()) { text, bad ->
+            val obj = JSONObject(text)
+            buildMap { obj.keys().forEach { k -> obj.optLong(k).takeIf { it > 0L }?.let { put(k, it) } ?: bad() } }
+        }
 }

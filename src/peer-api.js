@@ -105,11 +105,13 @@ export async function openPeerApi({
     slskPass: cfg('slskPass'),
     slskServer: cfg('slskServer')
   })
+  // An app is a viewer: its seeder opens `hiverelay-seed` only when it recruits, never on every connection.
   const hiverelayOpt = () => {
     const relays = cfg('hiverelays')
     const discover = Boolean(cfg('hiverelayDiscover'))
-    if (!relays.length && !discover) return null
+    if (!relays.length && !discover) return { wireAtStart: false }
     return {
+      wireAtStart: false,
       relays: relays.join(','),
       apiKey: cfg('hiverelayApiKey') || null,
       discover,

@@ -346,6 +346,9 @@ export function createHiverelaySeeder({
   includeCached = false,
   // The relay's traffic gate (src/traffic.js): HiveRelay connections are bulk, paced while people watch.
   traffic,
+  // A relay opens `hiverelay-seed` on every connection from the start. A viewer app passes false: a relay marks the
+  // peers it shares that channel with bulk, and the app opens it only once it recruits HiveRelays itself.
+  wireAtStart = true,
   onchange = null
 }) {
   const parsed = parseHiverelayConfig(relays, apiKey, discover)
@@ -887,7 +890,7 @@ export function createHiverelaySeeder({
 
   // Wire every relay, not only recruiting ones: HiveRelays pull replicated channels from any seeder, and the
   // busy signal must reach replicas even when the bulk cap is off.
-  ensureSwarmWiring()
+  if (wireAtStart) ensureSwarmWiring()
 
   return {
     name: 'hiverelay-seed',

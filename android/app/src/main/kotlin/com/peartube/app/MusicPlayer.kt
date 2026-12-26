@@ -6,6 +6,8 @@ import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerState
 import com.peartube.shared.ActiveEngineBridge
 import com.peartube.shared.IpcByteSource
+import com.peartube.shared.PlainRead
+import com.peartube.shared.SealedFile
 import com.peartube.shared.isP2PMediaTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -77,6 +79,9 @@ data class TrackItem(
     val monogramText: String get() = monogram(album.ifBlank { title })
     val isExternalStream: Boolean get() = !externalStreamSource.isNullOrBlank()
 
+    /** A private library song: the engine serves its bytes only while the vault is unlocked. */
+    val needsVault: Boolean get() = !isExternalStream && (entry.isPrivate || entry.locked)
+
     /** Returns the webpage, stream, magnet, or PearTube channel link where this track is streamed from. */
     fun copyableSourceLink(): String? {
         externalSaveUrl?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
@@ -102,6 +107,7 @@ data class TrackItem(
         .put("entryDownloadUrl", entry.downloadUrl)
         .put("entrySource", entry.source)
         .put("entrySourceKind", entry.sourceKind)
+        .put("entryPrivate", entry.isPrivate)
         .put("title", title)
         .put("artist", artist)
         .put("album", album)
@@ -162,6 +168,7 @@ data class TrackItem(
                 sha256 = json.optString("entrySha256"),
                 local = json.optBoolean("entryLocal"),
                 cachedBytes = json.optLong("entryCachedBytes"),
+                isPrivate = json.optBoolean("entryPrivate"),
                 streamUrl = sanitizedStreamUrl,
                 magnetUrl = json.optString("entryMagnetUrl"),
                 downloadUrl = json.optString("entryDownloadUrl"),
@@ -1036,33 +1043,75 @@ internal class CoalescingStateWriter<T : Any>(
     }
 }
 
-/** Atomic durable storage for the persisted music queue and playback position. */
-internal class MusicStateStore(file: File) {
-    private val atomicFile = AtomicFile(file)
+/**
+ * Atomic durable storage for the persisted music queue and playback position. With a vault the titles are sealed
+ * under the device key, like watch history; the plaintext file goes only after its sealed replacement is on disk.
+ * A sealed queue that does not open is kept, and a queue made meanwhile is stored beside it ([SealedFile]).
+ */
+internal class MusicStateStore @JvmOverloads constructor(file: File, private val vaultConfigured: () -> Boolean = { false }) {
+    private val plainFile = AtomicFile(file)
     private val directory = file.parentFile
+    private val sealedFile = SealedFile.personal(
+        File(directory, "music-state.sealed"),
+        { MusicQueue.toJson(it).toString() },
+        ::parse,
+        ::newerQueue,
+    )
 
-    fun load(): MusicState = runCatching {
-        val text = atomicFile.openRead().bufferedReader().use { it.readText() }
-        MusicQueue.fromJson(JSONObject(text))
-    }.getOrDefault(MusicState())
+    /** False until the sealed queue was loaded; a save then replaces it, also with an empty queue. */
+    private var sealedLoaded = false
+
+    fun load(): MusicState {
+        val sealed = sealedFile.load().also { sealedLoaded = it.whole }.value
+        val plain = readPlain().value
+        val state = listOfNotNull(sealed, plain).maxByOrNull { it.updatedAt } ?: return MusicState()
+        if (plain != null && vaultConfigured()) save(state)
+        return state
+    }
+
+    private fun parse(text: String): MusicState = MusicQueue.fromJson(JSONObject(text))
+
+    private fun readPlain(): PlainRead<MusicState?> = PlainRead.of(plainFile, null) { text, _ -> parse(text) }
+
+    /** The newer of two queues. An empty one never wins: the app shows it only because the other did not open. */
+    private fun newerQueue(older: MusicState, newer: MusicState): MusicState =
+        if (older.hasQueue && (!newer.hasQueue || newer.updatedAt < older.updatedAt)) older else newer
 
     fun save(state: MusicState) {
+        if (vaultConfigured()) {
+            if (sealedFile.save(state, sealedLoaded) && plainFile.baseFile.exists()) readPlain().retire(plainFile)
+            return
+        }
         var stream: FileOutputStream? = null
         try {
             directory?.mkdirs()
-            stream = atomicFile.startWrite()
-            stream.write(MusicQueue.toJson(state).toString().toByteArray(Charsets.UTF_8))
-            atomicFile.finishWrite(stream)
+            val bytes = MusicQueue.toJson(state).toString().toByteArray(Charsets.UTF_8)
+            stream = plainFile.startWrite()
+            stream.write(bytes)
+            plainFile.finishWrite(stream)
+            stream = null
+            // finishWrite only logs a failed rename, so the sealed file goes once the new one reads back whole.
+            if (sealedLoaded && plainFile.readFully().contentEquals(bytes)) sealedFile.delete()
         } catch (_: Exception) {
-            stream?.let(atomicFile::failWrite)
+            stream?.let(plainFile::failWrite)
         }
     }
+}
+
+/** Why the library song [entry] stopped, in words for the screen. */
+internal fun songFailureText(failure: IpcByteSource.Failure, entry: Entry): String = when {
+    !failure.timedOut -> "Could not read this song: ${failure.reason.ifBlank { "unknown error" }}"
+    entry.local || (entry.size > 0L && entry.cachedBytes >= entry.size) ->
+        "This phone has the song but could not read it in time"
+    isDownloading(entry) -> "Still downloading, and no device that has it answered"
+    entry.cachedBytes > 0L -> "Only partly on this phone, and no device that has the rest answered"
+    else -> "Not on this phone, and no device that has it answered"
 }
 
 /**
  * Manages AAudio-only playback via NativePlayer.openWithOptions (no video Surface needed),
  * 250 ms polling, auto-advance, lookahead prefetching of the next 3 tracks, and AtomicFile
- * persistence in dataDir/music-state.json.
+ * persistence in dataDir/music-state.json (music-state.sealed with a vault).
  */
 class MusicPlayerController(
     private val context: Context,
@@ -1076,13 +1125,18 @@ class MusicPlayerController(
     private val onStatePersisted: (MusicState) -> Unit = {},
     private val onTrackFeedback: (TrackItem, TrackFeedbackKind) -> Unit = { _, _ -> },
     private val audioCache: AudioStreamCache = AudioStreamCache(File(context.cacheDir, "music-queue-cache")),
+    private val vaultConfigured: () -> Boolean = { false },
+    private val vaultLocked: () -> Boolean = { false },
 ) {
-    private val stateStore = MusicStateStore(File(dataDir, "music-state.json"))
+    private val stateStore = MusicStateStore(File(dataDir, "music-state.json"), vaultConfigured)
     private val _state = MutableStateFlow(stateStore.load())
     val state: StateFlow<MusicState> = _state.asStateFlow()
 
     private var handle: Long = 0L
     private var openedKey: String? = null
+
+    /** Where the open library track's bytes come from, and its catalog entry; null for a URL or no track. */
+    private var openedSource: Pair<IpcByteSource, Entry>? = null
     private var openJob: Job? = null
     private var pollJob: Job? = null
     private var autoplayJob: Job? = null
@@ -1093,6 +1147,10 @@ class MusicPlayerController(
     private var pendingSeekMs: Long? = null
     private var pendingRemoteState: AccountMusicState? = null
     private var persistCounter = 0
+
+    /** After a lock (or a locked start) a list may still be loading: see [keptWhileLoading]. */
+    private var provingAfterLock = vaultLocked()
+    private val seenAfterLock = HashSet<String>()
 
     /** Library tracks that failed one after the other while shuffling; [skipFailedTrack] stops at the limit. */
     private var failedInARow = 0
@@ -1205,12 +1263,15 @@ class MusicPlayerController(
     fun play() {
         val cur = _state.value
         val track = cur.currentTrack ?: return
+        if (track.needsVault && vaultLocked()) return
         if (cur.playing && handle != 0L && openedKey == track.key) return
         onStartingMusic()
         pendingRemoteState = null
         val resumed = cur.copy(pausedForVideo = false, finished = false, playing = true, error = null, updatedAt = System.currentTimeMillis())
         _state.value = resumed
         persist(resumed)
+        // A player that failed never reads again, so Play after an error opens the track anew.
+        if (cur.error != null) closeHandle()
         val h = handle
         if (h != 0L && openedKey == track.key) {
             runCatching { NativePlayer.play(h) }
@@ -1508,6 +1569,60 @@ class MusicPlayerController(
         onPlaybackActiveChanged(false)
     }
 
+    /**
+     * The vault locks: a private song stops here, before the engine cuts its bytes. Otherwise the player reports an
+     * error, and the queue moves on or keeps a player that never reads again. Track, queue and position stay, and
+     * the next Play opens the song anew. Other music plays on.
+     */
+    fun onVaultLock() {
+        provingAfterLock = true
+        seenAfterLock.clear()
+        if (_state.value.currentTrack?.needsVault == true) parkForVault()
+    }
+
+    private fun parkForVault() {
+        val cur = _state.value
+        if (!cur.playing && !cur.buffering && handle == 0L) return
+        openJob?.cancel()
+        openJob = null
+        closeHandle()
+        val parked = cur.copy(
+            positionMs = pendingSeekMs ?: cur.positionMs,
+            playing = false,
+            buffering = false,
+            error = null,
+            updatedAt = if (cur.playing) System.currentTimeMillis() else cur.updatedAt,
+        )
+        pendingSeekMs = null
+        _state.value = parked
+        persist(parked, notifyRemote = false)
+        onPlaybackActiveChanged(false)
+    }
+
+    /**
+     * Queued songs that a list after an unlock lacks but may still bring. The engine does not say when its list is
+     * complete, and time proves nothing. So a song counts as deleted only when a list since the unlock had it or the
+     * user removed it; any other stays queued, and Play tells why it cannot open.
+     */
+    private fun keptWhileLoading(queue: List<TrackItem>, entries: List<Entry>): List<Entry> {
+        if (!provingAfterLock) return emptyList()
+        entries.mapTo(seenAfterLock) { it.key }
+        return queue.filter { !it.isExternalStream && it.key !in seenAfterLock }.map { it.entry }
+    }
+
+    /** The reason to show when [track] does not open: [failure], unless no list since the unlock had the song. */
+    private fun openFailure(track: TrackItem, failure: String): String =
+        if (provingAfterLock && !track.isExternalStream && track.key !in seenAfterLock) {
+            "This song is not in your library right now. It may still be loading, or it was removed."
+        } else {
+            failure
+        }
+
+    /** The user removed [key] from the library: the next list without it drops it from the queue. */
+    fun onEntryRemoved(key: String) {
+        seenAfterLock += key
+    }
+
     fun stopMusic() {
         pendingRemoteState = null
         openJob?.cancel()
@@ -1559,7 +1674,12 @@ class MusicPlayerController(
             }
         }
         val updated = if (changed) cur.copy(queue = updatedQueue) else cur
-        val reconciled = MusicQueue.reconcileWithEntries(updated, entries)
+        // A locked vault's list proves nothing about what was deleted.
+        val reconciled = if (vaultLocked()) {
+            updated
+        } else {
+            MusicQueue.reconcileWithEntries(updated, entries + keptWhileLoading(updated.queue, entries))
+        }
         if (reconciled != cur) {
             val currentRemoved = reconciled.currentTrack?.key != updated.currentTrack?.key
             val queueChanged = reconciled != updated || updated.queue.map { it.key } != cur.queue.map { it.key }
@@ -1826,6 +1946,10 @@ class MusicPlayerController(
         pollJob?.cancel()
         closeHandle()
         pendingSeekMs = seekMs.takeIf { it > 0L }
+        if (track.needsVault && vaultLocked()) {
+            parkForVault()
+            return
+        }
         onPlaybackActiveChanged(true)
         openJob = scope.launch {
             var activeTrack = track
@@ -1843,7 +1967,7 @@ class MusicPlayerController(
                     _state.value = _state.value.copy(
                         playing = false,
                         buffering = false,
-                        error = "Track stream is not available yet.",
+                        error = openFailure(track, "Track stream is not available yet."),
                     )
                     onPlaybackActiveChanged(false)
                     return@launch
@@ -1855,11 +1979,11 @@ class MusicPlayerController(
                         LocalStreamProxy.resolvePlayerUrl(rawUrl, activeTrack.streamUserAgent)
                     }
                 }
-                val ipcBridge = if (useIpcSource) bridge else null
+                val ipcSource = if (useIpcSource) bridge?.let { IpcByteSource(it, resolved.key) } else null
                 var failure: String? = null
                 val opened = withContext(Dispatchers.IO + NonCancellable) {
                     try {
-                        if (ipcBridge != null) {
+                        if (ipcSource != null) {
                             NativePlayer.openWithSource(
                                 resolved.size.takeIf { it > 0L } ?: -1L,
                                 null,
@@ -1867,7 +1991,7 @@ class MusicPlayerController(
                                 "auto",
                                 "off",
                                 false,
-                                IpcByteSource(ipcBridge, resolved.key),
+                                ipcSource,
                             )
                         } else {
                             NativePlayer.openWithOptions(playerUrl, soundfont, "auto", "off", false)
@@ -1890,13 +2014,14 @@ class MusicPlayerController(
                         _state.value = _state.value.copy(
                             playing = false,
                             buffering = false,
-                            error = failure ?: "The player did not start.",
+                            error = openFailure(track, failure ?: "The player did not start."),
                         )
                         onPlaybackActiveChanged(false)
                         return@withContext
                     }
                     handle = opened
                     openedKey = track.key
+                    openedSource = ipcSource?.let { it to resolved }
                     ensurePolling(opened, isUserSelectedTrack)
                     schedulePrefetchUpcoming()
                 }
@@ -2215,7 +2340,11 @@ class MusicPlayerController(
                         }
                         break
                     }
-                    if (ps.error == null) {
+                    // The player itself retries a failing read for up to a minute and shows only "buffering" meanwhile.
+                    val readFailure = openedSource?.first?.failure
+                    val gaveUp = ps.error == null && ps.playing && ps.buffering &&
+                        readFailure != null && readFailure.waitedMs() >= SONG_WAIT_MS
+                    if (ps.error == null && !gaveUp) {
                         if (ps.positionMs > 0L) failedInARow = 0
                     } else if (cur.error == null && skipFailedTrack(isUserSelectedTrack)) {
                         break
@@ -2223,13 +2352,27 @@ class MusicPlayerController(
                     val updated = cur.copy(
                         positionMs = ps.positionMs,
                         durationMs = ps.durationMs ?: cur.durationMs,
-                        playing = ps.playing,
-                        buffering = ps.buffering && ps.error == null,
-                        error = ps.error?.let(LocalStreamProxy::playbackError),
+                        playing = ps.playing && !gaveUp,
+                        buffering = ps.buffering && ps.error == null && !gaveUp,
+                        // A failing read names why from the song and its own entry; the player's own error keeps the
+                        // screen's text for the track that failed.
+                        error = when {
+                            readFailure != null && (gaveUp || ps.error != null) ->
+                                openedSource?.let { (_, entry) -> songFailureText(readFailure, entry) }
+                            ps.error != null ->
+                                ps.error?.let(LocalStreamProxy::playbackError)
+                                    ?.let { reason -> cur.currentTrack?.let { openFailure(it, reason) } ?: reason }
+                            else -> null
+                        },
                         audioCodec = activeAudioCodec ?: cur.audioCodec,
                         audioOutput = activeAudioOutput ?: cur.audioOutput,
                     )
                     _state.value = updated
+                    if (gaveUp) {
+                        closeHandle()
+                        onPlaybackActiveChanged(false)
+                        break
+                    }
                     if (++persistCounter % 20 == 0) persist(updated)
                     if (!ps.playing && !ps.buffering) {
                         // Stay attached while paused so togglePlayPause is instant, just poll slower.
@@ -2248,6 +2391,7 @@ class MusicPlayerController(
         val h = handle
         handle = 0L
         openedKey = null
+        openedSource = null
         if (h != 0L) {
             scope.launch(Dispatchers.IO) {
                 runCatching { NativePlayer.close(h) }
@@ -2256,8 +2400,11 @@ class MusicPlayerController(
     }
 
     companion object {
+        /** How long a library song may load while its reads fail before the player stops and says why. */
+        private const val SONG_WAIT_MS = 30_000L
         private const val PREFETCH_LOOKAHEAD = 1
         private const val PREFETCH_DELAY_MS = 4_000L
+
         private const val MAX_SOURCE_FAILOVERS = 3
         private const val MAX_SHUFFLE_SKIPS = 5
     }

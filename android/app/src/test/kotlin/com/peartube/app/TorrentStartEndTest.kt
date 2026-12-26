@@ -54,7 +54,7 @@ class TorrentStartEndTest {
             @Volatile var timeout = false
             @Volatile var opens = 0L
             @JvmStatic @Implementation fun __staticinitialize__() {}
-            @JvmStatic @Implementation fun openWithOptions(url: String, font: String?, audio: String?, rate: String?, fel: Boolean) = ++opens
+            @JvmStatic @Implementation fun openWithOptions(url: String, font: String?, audio: String?, rate: String?, fel: Boolean, isBitTorrent: Boolean = false) = ++opens
             @JvmStatic @Implementation fun state(handle: Long): String {
                 val error = if (handle == 1L && timeout) "\"read timeout\"" else "null"
                 return """{"tracks":[],"positionMs":0,"durationMs":null,"playing":false,"buffering":true,"ended":false,"error":$error}"""
@@ -92,7 +92,7 @@ class TorrentStartEndTest {
         }
         fun bounds(root: View) = listOf(root.translationX, root.translationY, root.layoutParams.width, root.layoutParams.height)
         val mini = mode == VideoDisplayMode.Mini
-        val entry = Entry("t", "t", "Torrent", 100L, "", false, streamUrl = "http://127.0.0.1:8174/v1/external/stream/t", sourceKind = "external")
+        val entry = Entry("t", "t", "Torrent", 100L, "", false, source = "bittorrent", streamUrl = "http://127.0.0.1:8174/v1/external/stream/t", sourceKind = "external")
         val mounted = mutableStateOf(true)
         var provider: (() -> MiniCutoutRect?)? = null
         val publish: ((() -> MiniCutoutRect?)?) -> Unit = { provider = it }

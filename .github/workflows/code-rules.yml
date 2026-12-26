@@ -56,8 +56,20 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          approved=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/reviews" \
-            --jq "[.[] | select(.state == \"APPROVED\") | select(.commit_id == \"${{ github.event.pull_request.head.sha }}\") | .user.login] | unique | map(select(. != \"${{ github.event.pull_request.user.login }}\")) | length")
+          # Read every page of the reviews list, then per reviewer take the latest decisive review
+          # (APPROVED / CHANGES_REQUESTED / DISMISSED) on this exact head. A later COMMENTED reply
+          # is not decisive, so it never withdraws an approval.
+          approved=$(gh api --paginate --slurp \
+            "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/reviews" \
+            | jq --arg head "${{ github.event.pull_request.head.sha }}" --arg author "${{ github.event.pull_request.user.login }}" '
+              (add // [])
+              | map(select(.commit_id == $head))
+              | map(select(.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED"))
+              | sort_by(.submitted_at)
+              | reduce .[] as $r ({}; .[$r.user.login] = $r)
+              | [.[]]
+              | map(select(.state == "APPROVED" and .user.login != $author))
+              | length')
           if [ "$approved" -gt 0 ]; then
             echo "head=${{ github.event.pull_request.head.sha }}" >> "$GITHUB_OUTPUT"
           else

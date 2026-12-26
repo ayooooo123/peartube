@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 struct AppFailure: LocalizedError {
@@ -374,6 +375,10 @@ struct VaultStatus: Equatable {
         slots = j.objects("slots").map(VaultSlotInfo.init)
         pendingCount = Int(j.number("pendingCount"))
     }
+
+    /// Whether a failed vault setup may take back its device key. `status` is what the engine says after the failure.
+    /// Only a clear "no vault" counts: without its key, a vault that was saved cannot be opened again.
+    static func mayDropNewKey(_ status: [String: Any]?) -> Bool { status?["configured"] as? Bool == false }
 }
 
 struct AccountSyncStatus: Equatable {
@@ -398,6 +403,68 @@ struct AccountSyncStatus: Equatable {
         }
         recordCount = Int(j.number("recordCount"))
         lastSyncAt = j.number("lastSyncAt")
+    }
+}
+
+/// The engine's answer to which watched rows are cleared on this device. Only the engine sees the date of a clear and
+/// decides what it means here, because the clock that made it can be wrong.
+struct WatchClear: Codable, Equatable {
+    /// Rows up to this time are cleared.
+    var through: Double = 0
+    /// So are rows with exactly one of these times.
+    var times: Set<Double> = []
+
+    init() {}
+    init(_ j: [String: Any]) {
+        through = j.number("watchClearedAt")
+        times = Set((j["watchClearedTimes"] as? [Any])?.compactMap { ($0 as? NSNumber)?.doubleValue } ?? [])
+    }
+
+    /// The engine keeps whole milliseconds.
+    func keeps(_ watchedAt: Double) -> Bool {
+        let time = watchedAt.rounded(.down)
+        return (through <= 0 || time > through) && !times.contains(time)
+    }
+}
+
+/// A Clear History that the engine has not taken yet.
+struct UnsentWatchClear: Codable, Equatable {
+    var account: String
+    var at: Double
+}
+
+/// What the account holds, read before and after local data moves into it.
+struct AccountRecords {
+    private let raw: [String: Any]
+    private let tombstones: [String: Any]
+    private let clear: WatchClear
+
+    init(_ state: [String: Any]) {
+        raw = state.object("raw")
+        tombstones = state.object("tombstones")
+        clear = WatchClear(state)
+    }
+
+    func value(_ key: String) -> [String: Any]? {
+        (raw[key] as? [String: Any])?["value"] as? [String: Any]
+    }
+
+    /// True if the account has this record at least as new as `updatedAt`, or saw it deleted or cleared after that.
+    /// The engine keeps whole milliseconds.
+    func covers(_ key: String, updatedAt: Double = 0) -> Bool {
+        if key.hasPrefix("watch:"), !clear.keeps(updatedAt) { return true }
+        if let value = value(key) {
+            return max(value.number("updatedAt"), value.number("visitedAt")) >= updatedAt.rounded(.down)
+        }
+        guard let deleted = tombstones[key] as? [String: Any] else { return false }
+        return deleted.number("ts") >= updatedAt.rounded(.down)
+    }
+
+    /// True if the account's network settings name all these relays and bootstrap nodes.
+    func namesNetwork(of settings: Settings) -> Bool {
+        let value = value("prefs:network") ?? [:]
+        return Set(settings.relayThrough.map { $0.lowercased() }).isSubset(of: value["relayThrough"] as? [String] ?? [])
+            && Set(settings.bootstrap).isSubset(of: value["bootstrap"] as? [String] ?? [])
     }
 }
 
@@ -746,9 +813,13 @@ struct AccountMergePlan {
     var visitedShelves = VisitedShelvesPlan()
     var networkPrefs = NetworkPrefsPlan()
     var albumArt: [String: [String: Any]] = [:]
+    var watchClear = WatchClear()
+    var watchClearWaiting = false
 
     init() {}
     init(_ j: [String: Any]) {
+        watchClear = WatchClear(j)
+        watchClearWaiting = j.flag("watchClearWaiting")
         sources = SourcesPlan(j.object("sources"))
         watchHistory = WatchHistoryPlan(j.object("watchHistory"))
         musicState = MusicStatePlan(j.object("musicState"))
@@ -963,6 +1034,53 @@ struct AppStorage {
     func load<T: Decodable>(_ name: String, fallback: T) -> T {
         guard let data = try? Data(contentsOf: privateFiles.appendingPathComponent(name)), let result = try? JSONDecoder().decode(T.self, from: data) else { return fallback }
         return result
+    }
+    func exists(_ name: String) -> Bool {
+        FileManager.default.fileExists(atPath: privateFiles.appendingPathComponent(name).path)
+    }
+    /// `empty` if there is no file, `nil` if there is one that does not read. Such a file is not empty: keep it.
+    func read<T: Decodable>(_ name: String, empty: T) -> T? {
+        guard exists(name) else { return empty }
+        guard let data = try? Data(contentsOf: privateFiles.appendingPathComponent(name)) else { return nil }
+        return try? JSONDecoder().decode(T.self, from: data)
+    }
+    /// Like `read`, for a file sealed under the vault-derived key.
+    func readSealed<T: Decodable>(_ name: String, empty: T, key: SymmetricKey) -> T? {
+        guard exists(name) else { return empty }
+        guard let data = try? Data(contentsOf: privateFiles.appendingPathComponent(name)) else { return nil }
+        return SealedFurthest.open(T.self, data, key: key)
+    }
+    func writeSealed(_ sealed: Data, name: String) throws {
+        try sealed.write(to: privateFiles.appendingPathComponent(name), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+    /// The plain file goes only after its sealed replacement reads back from disk.
+    func writeSealed(_ sealed: Data, name: String, replacing plain: String) throws {
+        try writeSealed(sealed, name: name)
+        guard try Data(contentsOf: privateFiles.appendingPathComponent(name)) == sealed else {
+            throw AppFailure("The sealed copy does not read back.")
+        }
+        remove(plain)
+    }
+    /// Keeps a file under another name, out of the way of a new one.
+    func setAside(_ name: String) {
+        let kept = privateFiles.appendingPathComponent("\(name).\(UUID().uuidString).old")
+        try? FileManager.default.moveItem(at: privateFiles.appendingPathComponent(name), to: kept)
+    }
+    /// Rewrites a plain list without its cleared rows. A file that does not read stays as it is.
+    func drop<T: Codable & Collection>(from name: String, empty: T, _ keep: (T) -> T) {
+        guard exists(name), let all = read(name, empty: empty) else { return }
+        let kept = keep(all)
+        if kept.count != all.count { try? save(kept, name: name) }
+    }
+    /// Removes the set-aside copies of a file that were last written up to `time`. No key opens them again.
+    func removeSetAside(_ name: String, writtenUpTo time: Double) {
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: privateFiles, includingPropertiesForKeys: [.contentModificationDateKey]
+        )) ?? []
+        for url in files where url.lastPathComponent.hasPrefix("\(name).") && url.pathExtension == "old" {
+            let written = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+            if let written, written.timeIntervalSince1970 * 1000 <= time { try? FileManager.default.removeItem(at: url) }
+        }
     }
     func save<T: Encodable>(_ value: T, name: String) throws {
         let data = try JSONEncoder().encode(value)

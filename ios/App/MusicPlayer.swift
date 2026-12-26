@@ -418,7 +418,7 @@ final class MusicController: ObservableObject {
               audioPlayer.entry != nil else { return }
         if audioPlayer.state.positionMs > 0 { parkedPositionMs = audioPlayer.state.positionMs }
         audioPlayer.close(deactivateAudioSession: true)
-        if isPlaying { updatedAt = Date().timeIntervalSince1970 * 1000 }
+        if isPlaying { stampChange() }
         positionMs = parkedPositionMs
         isPlaying = false
         isBuffering = false
@@ -468,7 +468,7 @@ final class MusicController: ObservableObject {
         let count = engine.playNext(tracks, sourceLabel: sourceLabel)
         guard count > 0 else { return }
         syncPublished()
-        persist(force: true)
+        persistChange()
         onNotice?("Added \(plural(count, "track", "tracks")) to Up next")
     }
 
@@ -476,7 +476,7 @@ final class MusicController: ObservableObject {
         let count = engine.playLast(tracks, sourceLabel: sourceLabel)
         guard count > 0 else { return }
         syncPublished()
-        persist(force: true)
+        persistChange()
         onNotice?("Added \(plural(count, "track", "tracks")) to Up next")
     }
 
@@ -508,16 +508,15 @@ final class MusicController: ObservableObject {
             audioPlayer.pause()
             isPlaying = false
             parkedPositionMs = audioPlayer.state.positionMs
-            persist(force: true)
+            persistChange()
         } else {
             onBeforeStartMusic?()
             engine.pausedForVideo = false
             endedHandled = false
             audioPlayer.play()
             isPlaying = true
-            updatedAt = Date().timeIntervalSince1970 * 1000
             syncPublished()
-            persist(force: true)
+            persistChange()
         }
     }
 
@@ -557,35 +556,36 @@ final class MusicController: ObservableObject {
         if audioPlayer.entry?.key == currentTrack?.entry.key {
             audioPlayer.seek(target)
         }
-        persist(force: true)
+        persistChange()
     }
 
     func toggleShuffle() {
         engine.toggleShuffle()
         syncPublished()
-        persist(force: true)
+        persistChange()
     }
 
     func cycleRepeat() {
         engine.cycleRepeat()
         syncPublished()
-        persist(force: true)
+        persistChange()
     }
 
     func removeFromQueue(atOrderIndex orderIndex: Int) {
         engine.removeFromQueue(atOrderIndex: orderIndex)
         syncPublished()
-        persist(force: true)
+        persistChange()
     }
 
     func clearUpNext() {
         engine.clearUpNext()
         syncPublished()
-        persist(force: true)
+        persistChange()
     }
 
     func pause() {
         guard hasQueue else { return }
+        let wasActive = isPlaying || isBuffering
         if audioPlayer.entry != nil {
             parkedPositionMs = max(parkedPositionMs, audioPlayer.state.positionMs)
             audioPlayer.pause()
@@ -593,7 +593,7 @@ final class MusicController: ObservableObject {
         isPlaying = false
         isBuffering = false
         syncPublished()
-        persist(force: true)
+        if wasActive { persistChange() } else { persist(force: true) }
     }
 
     func resume(at positionMs: Double? = nil) {
@@ -608,7 +608,7 @@ final class MusicController: ObservableObject {
             audioPlayer.play()
             isPlaying = true
             syncPublished()
-            persist(force: true)
+            persistChange()
         } else {
             openAndPlay(current, at: target)
         }
@@ -625,12 +625,17 @@ final class MusicController: ObservableObject {
         }
         isPlaying = false
         isBuffering = false
+        // The next video of a series comes here too, with the music already waiting.
+        let alreadyWaits = engine.pausedForVideo
         engine.pausedForVideo = true
         syncPublished()
-        persist(force: true)
+        if alreadyWaits { persist(force: true) } else { persistChange() }
     }
 
-    func stop() {
+    /// `byPerson`: false when the app stops the music to restart its engine. That is no newer queue than the one of
+    /// another device.
+    func stop(byPerson: Bool = true) {
+        let hadQueue = hasQueue
         audioPlayer.close(deactivateAudioSession: false)
         engine.stop()
         parkedPositionMs = 0
@@ -641,7 +646,7 @@ final class MusicController: ObservableObject {
         errorMessage = nil
         endedHandled = false
         syncPublished()
-        persist(force: true)
+        if byPerson, hadQueue { persistChange(emptied: true) } else { persist(force: true) }
     }
 
     func poll() {
@@ -666,7 +671,7 @@ final class MusicController: ObservableObject {
         }
         if st.playing {
             if st.positionMs > 0 { engine.trackPlayed() }
-            updatedAt = Date().timeIntervalSince1970 * 1000
+            stampChange()
             persist(force: false)
         }
         if st.ended && !endedHandled && !engine.pausedForVideo {
@@ -677,7 +682,7 @@ final class MusicController: ObservableObject {
             case .finished:
                 isPlaying = false
                 syncPublished()
-                persist(force: true)
+                persistChange()
             case .restartCurrent, .unchanged:
                 break
             }
@@ -694,14 +699,13 @@ final class MusicController: ObservableObject {
         parkedPositionMs = max(0, position)
         positionMs = parkedPositionMs
         durationMs = 0
-        updatedAt = Date().timeIntervalSince1970 * 1000
         onWarmKey?(track.entry.key)
         audioPlayer.open(track.entry, at: parkedPositionMs, paused: false, soundfont: soundfontPath?())
         isPlaying = true
         isBuffering = true
         onTrackStarted?(track)
         syncPublished()
-        persist(force: true)
+        persistChange()
     }
 
     private func parkWithoutStarting(_ track: TrackRow) {
@@ -714,7 +718,7 @@ final class MusicController: ObservableObject {
         errorMessage = nil
         endedHandled = false
         syncPublished()
-        persist(force: true)
+        persistChange()
     }
 
     private func syncPublished() {
@@ -728,6 +732,19 @@ final class MusicController: ObservableObject {
         finished = engine.finished
     }
 
+    /// Saves a change of the queue with a new time, so that the account does not take it for older than the queue of
+    /// another device. Without a queue (a saved one that is not back yet) only the switches changed: no new time.
+    private func persistChange(emptied: Bool = false) {
+        if hasQueue || emptied { stampChange() }
+        persist(force: true)
+    }
+
+    /// Always later than the last time, also when that one came from a device with its clock ahead.
+    private func stampChange() {
+        updatedAt = max(Date().timeIntervalSince1970 * 1000, updatedAt + 1)
+    }
+
+    /// Saves with the time of the last change.
     private func persist(force: Bool) {
         restored = true
         let now = Date()

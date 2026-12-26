@@ -383,11 +383,8 @@ export function createIdentity({
     const canManageEpoch = primaryKey === foundedKey || idVault.channelKey === primaryKey
     if (!canManageEpoch) return null
     const epochKeyHex = b4a.toString(idVault.epochKey(primaryKey, epoch), 'hex')
-    return {
-      epoch,
-      epochKey: epochKeyHex,
-      accessUri: formatAccessUri(primaryKey, epoch, epochKeyHex)
-    }
+    const accessUri = formatAccessUri(primaryKey, epoch, epochKeyHex)
+    return { epoch, epochKey: epochKeyHex, accessUri }
   }
 
   function beginSeedSwitch() {

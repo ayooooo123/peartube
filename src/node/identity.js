@@ -62,6 +62,7 @@ export function createIdentity({
   // device. Saved, because a guest makes its seed in one start and founds the channel in the next. An engine that does
   // not know the field keeps it when it founds the channel.
   let newChannel = saved.newChannel === foundedKey ? '' : String(saved.newChannel || '')
+  const savedNewChannel = newChannel
   const founderRecord = () => ({
     founded: foundedKey || '',
     formerFounded: [...formerFounded],
@@ -487,6 +488,12 @@ export function createIdentity({
     ensureVault,
     ensureVaultPersisted,
     seedIsNew: () => Boolean(newChannel) && idVault?.channelKey === newChannel,
+    // Also while the vault is locked. `saved`: an earlier start wrote the mark.
+    newChannelMark: () => ({ key: newChannel, saved: newChannel === savedNewChannel }),
+    dropNewChannel: () => {
+      newChannel = ''
+      dirty = true
+    },
     beginSeedSwitch,
     foundedKey: () => foundedKey,
     formerFoundedKeys: () => [...formerFounded],

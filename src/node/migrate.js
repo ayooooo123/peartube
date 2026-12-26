@@ -19,7 +19,6 @@ import {
   readLegacyIdentity,
   readMarker,
   readReclaimHistory,
-  saveMarker,
   saveMarkerOrHistory,
   streamCoreRange
 } from './migrate-helpers.js'
@@ -327,8 +326,9 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
     }
     report.skipped = work.skipped
 
-    // Saved before the first copy, so a title that the user deletes during the copy is known.
-    if (work.unsaved && plan.length > 0) {
+    // Saved before the first copy, so a title that the user deletes during the copy is known. It runs also when
+    // every title is in the library already: that is the same knowledge, and a refused write must keep it.
+    if (work.unsaved) {
       const err = saveMarkerOrHistory(marker, ctx.opts.storage, { titles: [...titles] })
       if (err) throw err
     }
@@ -375,7 +375,8 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
         unmigrated: lost.length,
         missing: lost
       }
-      saveMarker(marker)
+      const err = saveMarkerOrHistory(marker, ctx.opts.storage, { titles: [...titles] })
+      if (err) throw err
       report.complete = true
       for (const keyHex of channels) if (!unclean.has(keyHex)) migratedChannels.add(keyHex)
       if (lost.length > 0) {

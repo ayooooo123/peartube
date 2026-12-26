@@ -16,33 +16,47 @@ export const signsGenesis = (bee) => bee.local.writable && b4a.equals(bee.local.
 // log that refers to this base outranks the record, unless this store founded the base (CREATED). When nothing is
 // proven, the base opens by key with an own log: that can never fork, and it waits until the base admits it.
 //
+// A genesis core that can sign and has no writer record is repaired too: Autobee would make it the local writer.
+//
 // Answers with what this store knows about the base: `signsGenesis` (the base's genesis core is this store's own
-// writer) and `joined` (a log of this store opened the base by key after a join). A bare false cannot tell a channel
-// this store only follows from one it never opened, and a caller that cannot tell them apart founds the channel the
-// person joined, which gives that channel a second history.
+// writer), `joined` (this store opened the base by key after a join) and `founding` (this device made the base, see
+// `recordFounding`). A bare false cannot tell a channel this store only follows from one it never opened, and a caller
+// that cannot tell them apart founds the channel the person joined, which gives that channel a second history.
+// `founding` outranks `joined`: a store that joined first never gets that record.
 //
 // `unproven`: decides for a store that wrote in the genesis core and has neither a log of its own nor a mark.
 export async function storeSignsGenesis(store, namespaces, keyHex, unproven = async () => true) {
   const key = b4a.from(keyHex, 'hex')
-  const unopened = { signsGenesis: false, joined: false }
-  if (!(await store.storage.hasCore(hypercoreCrypto.discoveryKey(key)))) return unopened
+  if (!(await store.storage.hasCore(hypercoreCrypto.discoveryKey(key)))) {
+    const { founding } = await ownLogs(store, namespaces.slice(0, 1), key)
+    return { signsGenesis: false, joined: false, founding }
+  }
   const genesis = store.get({ key, active: false })
   try {
     await genesis.ready()
     const local = await genesis.getUserData('autobee/local')
-    if (!local) return unopened
-    if (!b4a.equals(local, key)) {
-      // The record names a log of this store's own: it opened the base as a joined device, not as its creator.
-      const { joined } = await ownLogs(store, namespaces, key)
-      return { signsGenesis: false, joined: Boolean(joined) }
+    // A base from before Autobee: its open reads this older record and migrates it.
+    if (!local && (await genesis.getUserData('autobase/local'))) {
+      return { signsGenesis: false, joined: false, founding: false }
     }
-    if (await genesis.getUserData(CREATED)) return { signsGenesis: true, joined: false }
-    const { joined, fresh } = await ownLogs(store, namespaces, key)
-    if (!joined && genesis.length > 0 && (await unproven()))
-      return { signsGenesis: true, joined: false }
+    if (await genesis.getUserData(CREATED)) {
+      return { signsGenesis: true, joined: false, founding: false }
+    }
+    const { joined, fresh, founding } = await ownLogs(store, namespaces, key)
+    if (local ? !b4a.equals(local, key) : !genesis.writable) {
+      // The record names a log of this store's own, or a join was killed before any record: only an open by key
+      // makes a genesis core that cannot sign.
+      const follows = Boolean(joined) || !genesis.writable
+      return { signsGenesis: false, joined: follows && !founding, founding }
+    }
+    if (founding) return { signsGenesis: true, joined: false, founding }
+    // Without a record nothing here wrote the blocks of the genesis core: Autobee saves the record first.
+    if (local && !joined && genesis.length > 0 && (await unproven())) {
+      return { signsGenesis: true, joined: false, founding }
+    }
     await genesis.setUserData('autobee/local', joined || fresh)
     logger.event('warn', 'channel', 'own log restored', { joined: Boolean(joined) })
-    return { signsGenesis: false, joined: Boolean(joined) }
+    return { signsGenesis: false, joined: Boolean(joined), founding }
   } finally {
     await genesis.close()
   }
@@ -61,33 +75,21 @@ export async function holdsBlocks(store, keyHex) {
   }
 }
 
-// True when this store holds a writable core of the base that it does not sign: a start opened the base with the
-// creator's key pair and left no record of it (a kill between the open and the record), so the core can sign but the
-// store never recorded itself as the writer. Founding that again gives the creator's log a second history here, so an
-// open must never take it. The store decides this; the words and the settings cannot, because every device of an
-// account can derive the creator's key pair.
-export async function holdsWritableBootstrap(store, keyHex) {
-  const key = b4a.from(keyHex, 'hex')
-  if (!(await store.storage.hasCore(hypercoreCrypto.discoveryKey(key)))) return false
-  const core = store.get({ key, active: false })
-  try {
-    await core.ready()
-    return core.writable
-  } finally {
-    await core.close()
-  }
-}
-
-// True when this start may found the base here: the store holds no block of it and no writable core of it that it does
-// not sign. The caller adds that the words are new to this folder. A store that already took the base once, with the
-// creator's key pair and no record, keeps it read-only instead: the store decides, never the words or the mark.
-export async function canFoundHere(store, keyHex) {
-  if (await holdsBlocks(store, keyHex)) return false
-  return !(await holdsWritableBootstrap(store, keyHex))
-}
-
 // This store founded the base: the seed was made on this device, or the person chose "Create channel".
 export const recordCreator = (bee) => bee.local.setUserData(CREATED, b4a.from([1]))
+
+// This device made the base `keyHex`. Saved in the base's own namespace before its genesis core exists: after a kill
+// between that core and CREATED, only this tells the creator from a linked device that a faulty start opened with the
+// creator's key pair.
+async function recordFounding(ns, keyHex) {
+  const log = ns.get({ name: 'local', active: false })
+  try {
+    await log.ready()
+    await log.setUserData(FOUNDING, b4a.from(keyHex, 'hex'))
+  } finally {
+    await log.close()
+  }
+}
 
 // Hypercore closes a log for good when it meets two signed histories of it, but it does not remember that after a
 // restart: the log then takes blocks again that no other device accepts. So the store remembers it, beside the log.
@@ -112,13 +114,16 @@ export async function watchDamage(store, keyHex, onDamage) {
 }
 
 const CREATED = 'peartube/created'
+const FOUNDING = 'peartube/founding'
 const DAMAGED = 'peartube/damaged'
 
 // `joined`: the log this store used after it opened the base by key, null when there is none or when the named log is
 // the genesis core itself (channels from before the 12 words). `fresh`: the log a first open by key would use.
+// `founding`: `recordFounding` ran for this base.
 async function ownLogs(store, namespaces, key) {
   let joined = null
   let fresh = null
+  let founding = false
   let longest = -1
   for (const name of new Set(namespaces)) {
     const ns = store.namespace(name)
@@ -126,6 +131,8 @@ async function ownLogs(store, namespaces, key) {
     try {
       await log.ready()
       fresh ||= log.key
+      const decided = await log.getUserData(FOUNDING)
+      if (decided && b4a.equals(decided, key)) founding = true
       const referrer = await log.getUserData('referrer')
       const refers = referrer && b4a.equals(referrer, key) && !b4a.equals(log.key, key)
       if (refers && log.length > longest) {
@@ -137,11 +144,51 @@ async function ownLogs(store, namespaces, key) {
       await ns.close()
     }
   }
-  return { joined, fresh }
+  return { joined, fresh, founding }
 }
 
 // The namespaces that hold a channel's own log: today's, v0.5.0's, and that of a first launch.
 export const channelNamespaces = (keyHex) => [`channel:${keyHex}`, 'tracker', 'channel:primary']
+
+// The identity's mark of a channel made here becomes the store's own record, whichever channel this start opens.
+//
+// The words of a channel that this store joined can come back with a mark: a mark of this start is false then, and is
+// dropped before it reaches the disk. A mark that an earlier start saved was checked there, or was written before
+// this folder had a store. So it outranks an own log: a locked start, which cannot sign, opened the channel by key.
+async function recordNewChannel(ctx) {
+  const { key, saved } = ctx.identity.newChannelMark()
+  if (!key) return
+  const { store } = ctx.storage
+  const { joined, founding } = await storeSignsGenesis(store, channelNamespaces(key), key)
+  if (joined && !saved) return ctx.identity.dropNewChannel()
+  if (founding || (await holdsBlocks(store, key))) return
+  const ns = store.namespace(channelNamespaces(key)[0])
+  try {
+    await recordFounding(ns, key)
+  } finally {
+    await ns.close()
+  }
+}
+
+// Before the channel opens: `createdHere` when this store created it or creates it now, and `keyPair` to open it as its
+// founder, null to open it by key. A store that joined the channel must not found it, not even with no blocks: the
+// join is the follower's record, and a second writer forks the channel for everyone.
+export async function decideChannelFounder(ctx, keyHex, joining) {
+  const { store } = ctx.storage
+  await recordNewChannel(ctx)
+  const opened = await storeSignsGenesis(store, channelNamespaces(keyHex), keyHex)
+  const { signsGenesis: createdHere, founding } = opened
+  const { idVault } = ctx.identity
+  if (idVault?.channelKey !== keyHex) return { createdHere, keyPair: null }
+  if (createdHere) {
+    // A Create that was killed goes on, also when its words come back as a join.
+    return { createdHere, keyPair: joining && !founding ? null : idVault.genesisKeyPair }
+  }
+  if (!founding || (await holdsBlocks(store, keyHex))) return { createdHere, keyPair: null }
+  // An empty genesis core that was opened by key never learns its signer, and a locked start could not write in it.
+  await store.purge(b4a.from(keyHex, 'hex'))
+  return { createdHere: true, keyPair: idVault.genesisKeyPair }
+}
 
 // True when this store founded the account of the active identity, or founds it now. Only the device that created the
 // account's channel may found it: every linked device can derive the same key pair.

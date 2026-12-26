@@ -21,7 +21,7 @@ jobs:
   # slower than three at a time (84 s): the runner, not the waiting, was the limit.
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 5
     strategy:
       fail-fast: false
       matrix:

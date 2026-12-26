@@ -1,6 +1,7 @@
 // Unified movie & series catalog discovery and metadata details.
 // Checks PearTube P2P metadata mesh (`node.meta`) first, then Cinemeta (zero-key default)
 // and optional TMDB enrichment, strictly honoring `p2pOnlyMetadata` and `privateRouting`.
+import process from 'node:process'
 import { CINEMETA_URL } from '../art.js'
 import { httpFetch, httpJson } from './http-client.js'
 import { createSimilarEngine } from './similar.js'
@@ -17,11 +18,13 @@ const LIBRARY_INDEX_GRACE_MS = 250
 const MAX_WRITE_THROUGH_ART_BYTES = 256 * 1024
 const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
 // A monotonic clock: a wall-clock correction (NTP, DST, a manual change) must not stretch a grace window or a
-// cache TTL. `performance.now()` never jumps; fall back to `Date.now()` only where it is absent.
-const monotonicNow = () =>
+// cache TTL. `performance.now()` never jumps, but the Bare engine that runs this file has no `performance` at all,
+// so take the reading from `process.hrtime` there. `node:process` maps to bare-process on that runtime, so the one
+// static import works on both and there is nothing to await.
+export const monotonicNow = () =>
   typeof performance !== 'undefined' && typeof performance.now === 'function'
     ? performance.now()
-    : Date.now()
+    : Number(process.hrtime.bigint()) / 1e6
 
 function parseRatingX10(raw) {
   const n = Number(raw)

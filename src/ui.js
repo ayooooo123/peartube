@@ -11454,7 +11454,11 @@ async function searchExternalCatalog (words) {
   const wrap = $('extCatalogWrap')
   const list = $('extCatalogResults')
   if (!wrap || !list) return
+  // The token is taken before the first await: two cold searches can otherwise finish configuration in the reverse
+  // order, and the older one would then own the newer rows.
+  const seq = ++catalogSearchSeq
   await ensureExternalConfig()
+  if (seq !== catalogSearchSeq) return
   if (!words || !extCfg || !extCfg.capabilities || !extCfg.capabilities.ready) {
     wrap.hidden = true
     list.replaceChildren()
@@ -11466,7 +11470,6 @@ async function searchExternalCatalog (words) {
   wrap.hidden = false
   say('extCatalogMsg', 'Searching movies and shows…')
   list.replaceChildren()
-  const seq = ++catalogSearchSeq
   const parsed = parseUnifiedFindQuery(words)
   // The title detail waits for a full library listing, so it must never hold the browse rows back: they render
   // when the catalog answers, and the detail is added if and when it lands, for this search only.

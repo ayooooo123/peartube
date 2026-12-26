@@ -147,7 +147,12 @@ test('a backward wall-clock correction does not stretch the badge grace', async 
     allowPrivate: true
   })
 
-  const first = await timedBrowse(catalog, { type: 'series', query: 'waltons' })
+  // Bounded: an unbounded first browse would hang rather than fail, and a hang on the base proves nothing.
+  const first = await Promise.race([
+    timedBrowse(catalog, { type: 'series', query: 'waltons' }),
+    new Promise((resolve) => setTimeout(() => resolve(null), 2_000))
+  ])
+  assert.ok(first, 'the first browse must return rather than await the listing forever')
   assert.equal(first.res.items[0].title, 'The Waltons')
   assert.equal(listings, 1, 'the first search starts one listing')
 

@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createCatalog } from '../src/node/catalog.js'
+import { entryOwnedBytes, entryOwnedWhole } from '../src/node/blobs.js'
 
 const SIZE = 28_000_000
 const SOURCE_KEY = '1'.repeat(64)
@@ -25,7 +26,12 @@ export function makeAvailabilityCtx(specs) {
   const cachedByHex = new Map()
   for (const s of specs) {
     const hex = s.entry.blobs
-    if (s.owned) ownedBlobs.set(hex, {})
+    const { blockOffset, blockLength, byteOffset, byteLength } = s.entry.blob
+    if (s.owned)
+      ownedBlobs.set(hex, {
+        length: blockOffset + blockLength,
+        byteLength: byteOffset + byteLength
+      })
     if (!s.owned && s.cached > 0) cachedBlobs.set(hex, { blocks: 1, length: 1 })
     health.set(hex, {
       open: s.open,
@@ -71,6 +77,8 @@ export function makeAvailabilityCtx(specs) {
       blobDisc: (hex) => ({ hex, buf: Buffer.from(hex, 'hex') }),
       resolveVideoKey: () => null,
       entryCachedBytes: async (core, entry) => cachedByHex.get(entry.blobs) || 0,
+      isWholeOwned: (entry) => entryOwnedWhole(entry, ownedBlobs.get(entry.blobs)),
+      ownedHeldBytes: (entry) => entryOwnedBytes(entry, ownedBlobs.get(entry.blobs)),
       isHeldBlob: () => false,
       isPinnedKey: () => false,
       setAlternates: () => {},
@@ -383,4 +391,30 @@ test('a film that failed over between two copies owns the bytes held of both', a
     [3_000_000, 1_000_000],
     'the listed copy and the copy it failed over from'
   )
+})
+
+test('catalog availability: an owned copy cut short of the file is not local', async () => {
+  const id = 'imdb:tt0068646'
+  const { ctx } = makeAvailabilityCtx([
+    {
+      id,
+      owned: true,
+      cached: 0,
+      open: false,
+      wholePeers: 0,
+      entry: {
+        type: 'announce',
+        id,
+        title: 'Cut short',
+        size: SIZE,
+        sha256: hexFor(0x300001),
+        blobs: hexFor(0x300002),
+        blob: { blockOffset: 0, blockLength: 55, byteOffset: 0, byteLength: SIZE }
+      }
+    }
+  ])
+  ctx.blobs.ownedBlobs.set(hexFor(0x300002), { length: 54, byteLength: SIZE - 1 })
+  const [cut] = await createCatalog(ctx).search()
+  assert.equal(cut.local, false)
+  assert.ok(cut.cachedBytes < SIZE)
 })

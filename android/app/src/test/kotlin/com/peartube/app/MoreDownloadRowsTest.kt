@@ -48,4 +48,13 @@ class MoreDownloadRowsTest {
             rows(jobs, exports, pins, limit = 4),
         )
     }
+
+    // A copy short of its file is never "On this phone": the row shows what is left to fetch. The node reports the
+    // bytes it holds, so a pin whose localBytes fall short of its size must read as under way, not finished.
+    @Test fun aCopyShortOfItsFileIsNotLabeledOnThisPhone() {
+        val short = listOf(
+            PinnedItem(key = "p1", id = "", title = "Cut short", size = 100, localBytes = 99, at = 1),
+        )
+        assertEquals(listOf("Cut short | 0.99"), rows(emptyList(), emptyMap(), short, limit = 10))
+    }
 }

@@ -280,6 +280,7 @@ async function openReceiverNode(receiverOpts = null) {
     // A TV box has little storage to spare: keep a small rolling window of
     // whatever it is playing instead of the whole film.
     node.setCacheMaxBytes(opts ? opts.cacheMaxGb * 1e9 : 2 * 1e9)
+    await node.enforceCacheCeiling()
     lanWanted = opts ? opts.lan : true
     await moveLan()
     await openNodePeerApi(peerDir)

@@ -17,6 +17,11 @@ import createTestnet from 'hyperdht/testnet.js'
 import Hypercore from 'hypercore'
 import { createNode } from '../src/index.js'
 import { BLOB_BLOCK_SIZE } from '../src/protocol.js'
+import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+import { openReceiverStorage } from '../src/cast.js'
+import { readJsonState } from '../src/state-file.js'
+import { createAcquirer } from '../src/acquire.js'
 
 // Cleanup frees what streaming left behind. It never deletes media this device published or saved, also when the
 // list of saved copies (kept-copies.json) is damaged or gone.
@@ -266,6 +271,152 @@ test('cleanup keeps saved copies when their list is lost', async (t) => {
       phone = null
     })
   }
+
+  for (const reason of ['cancel', 'failure', 'remove']) {
+    await t.test(`shared copy survives ${reason} until its last reference goes`, async () => {
+      const storage = folder()
+      cpSync(original, storage, { recursive: true })
+      phone = await createNode({ storage, bootstrap: [], worklet: true, sources })
+      const id = 'imdb:tt0000020'
+      if (reason === 'remove') {
+        await phone.append({ ...copied, id, title: 'Second entry' })
+        await phone.remove((await find(id)).key)
+      } else {
+        let released
+        const acquirer = createAcquirer(
+          {
+            keepCopy(hex, on) {
+              const result = phone.keepCopy(hex, on)
+              if (on === false) released = result
+              return result
+            },
+            async warm() {
+              throw new Error('copy failed')
+            }
+          },
+          join(storage, 'jobs.json'),
+          { concurrency: reason === 'cancel' ? 0 : 1, maxAttempts: 1 }
+        )
+        try {
+          const job = acquirer.add({
+            id,
+            title: 'Second entry',
+            source: { url: 'https://example.invalid/film' },
+            existing: copied
+          })
+          if (reason === 'cancel') acquirer.cancel(job.jobId)
+          await until(() => released && true, 'release attempt')
+          await released
+        } finally {
+          await acquirer.close()
+        }
+      }
+      await phone.clearCache(null)
+      assert.equal(await heldBlocks(phone, copied.blobs), 3)
+      const own = (await phone.search(copied.id)).find((entry) => entry.local !== false)
+      await phone.remove(own.key)
+      await phone.clearCache(null)
+      assert.equal(await heldBlocks(phone, copied.blobs), 0)
+      await phone.close()
+      phone = null
+    })
+  }
+
+  function lostList() {
+    const storage = folder()
+    cpSync(original, storage, { recursive: true })
+    for (const name of [LIST, `${LIST}.bak`]) rmSync(join(storage, name), { force: true })
+    return storage
+  }
+
+  async function blocked(storage) {
+    phone = await createNode({ storage, bootstrap: [], worklet: true, sources })
+    await assert.rejects(phone.clearCache(null), /deleted nothing/)
+    phone.setCacheMaxBytes(1)
+    assert.equal((await phone.enforceCacheCeiling()).evicted, 0)
+    for (const op of [streamed, copied, unfinished, published]) {
+      assert.equal(await heldBlocks(phone, op.blobs), 3)
+    }
+    await phone.close()
+    phone = null
+  }
+
+  await t.test('a quarantined queue blocks cleanup across a clean replacement', async () => {
+    const storage = lostList()
+    const file = join(storage, 'jobs.json')
+    writeFileSync(file, readFileSync(file, 'utf8').slice(0, -1))
+    assert.throws(() => readJsonState(file), { code: 'STATE_FILE_CORRUPT' })
+    assert.ok(!existsSync(file))
+    await blocked(storage)
+    const next = folder()
+    cpSync(storage, next, { recursive: true })
+    writeFileSync(join(next, 'jobs.json'), '[]')
+    await blocked(next)
+  })
+
+  await t.test('an invalid job record blocks cleanup', async () => {
+    const storage = lostList()
+    writeFileSync(join(storage, 'jobs.json'), '[null]')
+    await blocked(storage)
+  })
+
+  for (const [what, run] of Object.entries(clean)) {
+    await t.test(`${what} keeps a save completed during the scan`, async (t) => {
+      const storage = lostList()
+      const file = join(storage, 'jobs.json')
+      phone = await createNode({ storage, bootstrap: [], worklet: true, sources })
+      const read = Hypercore.prototype.getUserData
+      let finished = false
+      t.mock.method(Hypercore.prototype, 'getUserData', function (name) {
+        if (name === 'referrer' && !finished) {
+          const jobs = JSON.parse(readFileSync(file, 'utf8'))
+          assert.equal(jobs[0].status, 'announcing')
+          Object.assign(jobs[0], { status: 'done', announcedVerified: true, announce: unfinished })
+          writeFileSync(file, JSON.stringify(jobs))
+          finished = true
+        }
+        return read.call(this, name)
+      })
+      await run(phone)
+      t.mock.restoreAll()
+      assert.ok(finished)
+      assert.equal(await heldBlocks(phone, unfinished.blobs), 3)
+      assert.equal(await heldBlocks(phone, streamed.blobs), 0)
+      await phone.close()
+      phone = null
+    })
+  }
+
+  await t.test(
+    'low disk receiver startup preserves saved files and reclaims only cache',
+    async (t) => {
+      const storage = folder()
+      cpSync(original, storage, { recursive: true })
+      const peer = join(storage, 'peer-old')
+      mkdirSync(peer, { recursive: true })
+      writeFileSync(join(peer, 'saved'), 'kept')
+      t.mock.method(fs, 'statfsSync', () => ({ bavail: 1, bsize: 4096 }))
+      syncBuiltinESMExports()
+      try {
+        openReceiverStorage(storage)
+        assert.ok(existsSync(join(peer, 'saved')), 'receiver startup removed the saved peer folder')
+        assert.equal(readFileSync(join(peer, 'saved'), 'utf8'), 'kept')
+        phone = await createNode({ storage, bootstrap: [], worklet: true, sources })
+        await phone.enforceCacheCeiling()
+        assert.equal(await heldBlocks(phone, copied.blobs), 3)
+        assert.equal(await heldBlocks(phone, published.blobs), 3)
+        assert.equal(await heldBlocks(phone, streamed.blobs), 0)
+        assert.equal(phone.cacheRoomBytes(), 0)
+        await phone.close()
+        phone = null
+        writeFileSync(join(storage, 'storage-format.json'), '{"format":2}')
+        assert.throws(() => openReceiverStorage(storage), { code: 'STORAGE_FORMAT_TOO_NEW' })
+      } finally {
+        t.mock.restoreAll()
+        syncBuiltinESMExports()
+      }
+    }
+  )
 
   await t.test('the first cleanup pass makes a missing list, also under the limit', async () => {
     const storage = folder()

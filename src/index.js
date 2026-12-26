@@ -251,13 +251,11 @@ async function openNode(
     }
   }
 
-  async function claimWithSeed(seedHex, { alias = '' } = {}) {
-    return finalizeClaim(ctx.identity.switchMasterSeed(seedHex), alias)
-  }
+  const claimWithSeed = async (seedHex, { alias = '' } = {}) =>
+    finalizeClaim(ctx.identity.switchMasterSeed(seedHex), alias)
 
-  async function claimWithMnemonic(phrase, { alias = '' } = {}) {
-    return finalizeClaim(ctx.identity.switchMnemonic(phrase), alias)
-  }
+  const claimWithMnemonic = async (phrase, { alias = '' } = {}) =>
+    finalizeClaim(ctx.identity.switchMnemonic(phrase), alias)
 
   const writerChanges = createWriterChanges(ctx)
 
@@ -505,6 +503,7 @@ async function openNode(
     clearCache: ctx.blobs.clearCache,
     setCacheMaxBytes: ctx.blobs.setCacheMaxBytes,
     enforceCacheCeiling: ctx.blobs.enforceCacheCeiling,
+    cacheRoomBytes: ctx.blobs.cacheRoomBytes,
     gcStorage: ctx.blobs.gcStorage,
     reclaimBlobGarbage: ctx.blobs.reclaimBlobGarbage,
     compactClearedRange: ctx.blobs.compactClearedRange,

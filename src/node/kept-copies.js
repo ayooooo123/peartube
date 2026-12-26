@@ -30,25 +30,12 @@ async function readOwnLog(core, listed, removed) {
   return true
 }
 
-// Blocks of a channel log hold one small JSON entry each. A core with larger ones is media and is not searched.
-const LOG_MAX_AVG_BLOCK = 64 * 1024
-
-// True when a core without a channel name holds entries of a channel log: a log that lost its name. What it lists is
-// never used, because nothing says which channel it belongs to. A media file or a view does not decode as entries.
-async function isUnnamedLog(core) {
-  if (core.byteLength / core.length > LOG_MAX_AVG_BLOCK) return false
-  for (let seq = 0; seq < core.length; seq++) {
-    const block = await core.get(seq, { wait: false })
-    if (!block) continue
-    let value
-    try {
-      value = decodeOplog(block).value
-    } catch {
-      return false
-    }
-    if (value && decodeOp(value)) return true
-  }
-  return false
+// Only creation metadata identifies a non-writer. Block sizes and undecodable bytes prove nothing.
+function isMediaOrView(name) {
+  return (
+    typeof name === 'string' &&
+    /^(?:blobs(?:-[1-9]\d*)?|video:[^/]+|autobee\/[a-z0-9]{52}\/view\/(?:system|view))$/.test(name)
+  )
 }
 
 // The files of other devices that this device listed in a channel and did not remove. They come from the logs this
@@ -70,7 +57,11 @@ export async function listedByThisDevice(ctx) {
     for (let j = 0; j < batch.length; j++) {
       // The store was not read to the end, so nothing about it is provable.
       if (ctx.life.closing) return { copies: [], complete: false }
-      if (!infos[j]?.auth?.keyPair || !infos[j].head?.length) continue
+      const info = infos[j]
+      if (!info?.auth) return { copies: [], complete: false }
+      if (!info.auth.keyPair || isMediaOrView(info.core?.alias?.name)) continue
+      if (info.head?.fork > 0) return { copies: [], complete: false }
+      if (!info.head?.length) continue
       const core = store.get({ discoveryKey: batch[j], active: false })
       try {
         await core.ready()
@@ -79,7 +70,7 @@ export async function listedByThisDevice(ctx) {
         // very delete this guard exists to prevent. A log that lost its name leaves the answer incomplete.
         if (await core.getUserData('referrer')) {
           complete = (await readOwnLog(core, listed, removed)) && complete
-        } else if (await isUnnamedLog(core)) {
+        } else if (!ctx.channel?.isGuest || !b4a.equals(core.key, ctx.channel.channel.local.key)) {
           complete = false
         }
       } finally {
@@ -144,12 +135,10 @@ export function createKeptCopies(storage, { write = writeJsonState, freshLocked 
 
   const save = (path, list) => write(path, [...list], { mode: 0o600, spaces: 0 })
 
-  // The backup, one change behind, is read whenever the primary did not name anything: missing, unreadable or empty.
-  // An empty primary beside a backup that names a copy, or that cannot be read, is a contradiction and not an empty
-  // answer.
+  // A save during a primary read failure can exist only in the backup.
   const primary = load(file)
   const primaryNames = primary === 'read' && kept.size > 0
-  const second = primaryNames ? null : load(backup)
+  const second = load(backup)
   const named = kept.size > 0
   const readsEmpty = primary === 'read' && !named && second !== 'unreadable'
   const fresh = freshLocked && primary === 'missing' && second === 'missing'
@@ -188,8 +177,7 @@ export function createKeptCopies(storage, { write = writeJsonState, freshLocked 
     has: (hex) => kept.has(hex),
     [Symbol.iterator]: () => kept.values(),
     // True only while the list is unknown. A valid empty ledger, and a store proved empty under its own lock, are
-    // both known answers: only an unknown one holds cleanup off. A channel log cut short looks exactly like one that
-    // was never used, so the logs cannot stand in for this on their own.
+    // both known answers: only an unknown one holds cleanup off.
     isLost: () => lost,
     // True when the list on disk was read as empty and nothing contradicts it.
     readsEmpty: () => readsEmpty,

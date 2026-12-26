@@ -208,21 +208,9 @@ async function sparseLog(fixture) {
     const core = node.store.get({ key: b4a.from(fixture.channel, 'hex') })
     await core.ready()
     const length = core.length
-    // The blocks are gone without the log being shortened: a log cut short and a log that was never used look alike
-    // on disk, and this row is about blocks that are missing, not about a length. Clearing one block was not enough -
-    // an announcement can span more than one, and the row then measured a log that still named its copies.
+    if (!length) throw new Error('expected a populated writer')
     await core.clear(0, length)
-    // Verify the state was actually reached. A probe that claims a condition it did not reach reports artifacts as
-    // evidence, which is the failure this helper exists to avoid.
-    let readable = 0
-    for (let i = 0; i < length; i++) {
-      try {
-        const block = await core.get(i)
-        if (block && block.length) readable++
-      } catch {
-        // A block that cannot be read is a block that is gone, which is the state this helper wants.
-      }
-    }
+    const readable = await core.count(0, length)
     if (readable > 0)
       throw new Error(`sparse log: ${readable} of ${length} blocks are still readable`)
     await core.close().catch(() => {})
@@ -232,8 +220,7 @@ async function sparseLog(fixture) {
   }
 }
 
-// A copy of the fixture whose own channel log has lost every block: a log cut short and a log that was never used look
-// exactly alike on disk, so only the marker beside the list can say the list was written once.
+// Truncation leaves a fork even when no blocks remain.
 async function cutLog(fixture) {
   const storage = folder('cut')
   cpSync(fixture.original, storage, { recursive: true })
@@ -242,7 +229,10 @@ async function cutLog(fixture) {
     const core = node.store.get({ key: b4a.from(fixture.channel, 'hex') })
     await core.ready()
     const length = core.length
+    const fork = core.fork
+    if (!length) throw new Error('expected a populated writer')
     await core.truncate(0)
+    if (core.length || core.fork <= fork) throw new Error('writer did not truncate')
     await core.close().catch(() => {})
     return { ...fixture, original: storage, sparseBlocks: length }
   } finally {
@@ -435,10 +425,7 @@ for (const [pathName, path] of Object.entries(PATHS)) {
   const row = {
     case: 'mkdir winner paused while a second opener saves and loses its list',
     path: pathName,
-    ...(await measureMkdirWinner(
-      { createNode, until, blocks, folder, LIST, BACKUP },
-      { fixture, path }
-    ))
+    ...(await measureMkdirWinner({ createNode, blocks, folder, LIST, BACKUP }, { fixture, path }))
   }
   row.ok = rowOk(row)
   rows.push(row)
@@ -479,14 +466,14 @@ for (const [pathName, path] of Object.entries(PATHS)) {
           await node.close().catch(() => {})
         }
       },
-      path
+      path,
+      { tracker: 'c'.repeat(64), join: true }
     ))
   }
   row.ok = rowOk(row)
   rows.push(row)
 }
-// The same, with the log cut short instead of holed: the rebuild sees nothing at all, and only the marker says the
-// list was written once.
+// A truncated writer must block both paths.
 const cut = await cutLog(fixture)
 for (const [pathName, path] of Object.entries(PATHS)) {
   const row = {
@@ -499,13 +486,10 @@ for (const [pathName, path] of Object.entries(PATHS)) {
         rmSync(join(dir, LIST), { force: true })
         rmSync(join(dir, BACKUP), { force: true })
       },
-      path
+      path,
+      { tracker: 'c'.repeat(64), join: true }
     ))
   }
-  // The cut-short log is a known open gap, not a closed row: a log cut short looks exactly like one that was never
-  // used, so nothing separates it from an ordinary streaming-only store without also freezing cleanup on those. It is
-  // reported and excluded from the exit code, and the PR body lists it as still open.
-  row.open = true
   row.ok = rowOk(row)
   rows.push(row)
 }
@@ -561,10 +545,10 @@ if (asJson) {
       : row.error
         ? ` (${row.error})`
         : ''
-    const mark = row.open ? 'OPEN' : row.ok ? 'OK  ' : 'FAIL'
+    const mark = row.ok ? 'OK  ' : 'FAIL'
     process.stdout.write(
       `${mark} ${row.case.padEnd(width)} | ${row.path.padEnd(17)} | saved ${row.saved}/3 | streamed ${row.controlBefore}->${row.control} (${row.controlBytesBefore}->${row.controlBytes} B)${detail}\n`
     )
   }
 }
-process.exitCode = rows.every((r) => r.open || r.ok) ? 0 : 1
+process.exitCode = rows.every((r) => r.ok) ? 0 : 1

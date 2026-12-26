@@ -22,6 +22,35 @@ function tempRoot() {
   return mkdtempSync(join(tmpdir(), 'peartube-fresh-'))
 }
 
+for (const damage of ['truncated', 'large', 'undecodable', 'sparse']) {
+  test(`a ${damage} writer cannot prove that no saved copies exist`, async (t) => {
+    const dir = tempRoot()
+    const ctx = ctxFor(dir)
+    ctx.storage = await createStorage(ctx)
+    t.after(async () => {
+      await ctx.storage.store.close()
+      rmSync(dir, { recursive: true, force: true })
+    })
+    assert.equal(ctx.storage.freshLocked, true, 'the locked store starts empty')
+    const { listedByThisDevice } = await import('../src/node/kept-copies.js')
+    const writer = ctx.storage.store.get({ name: 'local' })
+    await writer.ready()
+    assert.equal((await listedByThisDevice(ctx)).complete, true)
+    await writer.append(Buffer.alloc(damage === 'large' ? 70000 : 32, 255))
+    if (damage === 'truncated') {
+      await writer.setUserData('referrer', writer.key)
+      await writer.truncate(0)
+      assert.equal(writer.length, 0)
+      assert.ok(writer.fork > 0)
+    }
+    if (damage === 'sparse') await writer.clear(0, 1)
+    await writer.close()
+    await ctx.storage.store.close()
+    ctx.storage = await createStorage(ctx)
+    assert.equal((await listedByThisDevice(ctx)).complete, false)
+  })
+}
+
 test('a store that holds nothing is fresh once the lock is held', async () => {
   const root = tempRoot()
   const dir = join(root, 'storage')

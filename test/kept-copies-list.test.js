@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -16,6 +18,29 @@ function folder(t) {
   return { dir, file: join(dir, 'kept-copies.json'), backup: join(dir, 'kept-copies.json.bak') }
 }
 const read = (path) => JSON.parse(readFileSync(path, 'utf8'))
+
+test('a readable stale primary cannot hide a save made to the backup during a read error', (t) => {
+  const { dir, file, backup } = folder(t)
+  createKeptCopies(dir).settle([A])
+  const open = fs.openSync
+  t.mock.method(fs, 'openSync', (path, ...args) => {
+    if (path === file) throw Object.assign(new Error('read failed'), { code: 'EIO' })
+    return open(path, ...args)
+  })
+  syncBuiltinESMExports()
+  try {
+    const lost = createKeptCopies(dir)
+    assert.ok(lost.isLost())
+    lost.set(B, true)
+  } finally {
+    t.mock.restoreAll()
+    syncBuiltinESMExports()
+  }
+  assert.deepEqual(read(backup), [A, B])
+  assert.deepEqual(read(file), [A])
+  const again = createKeptCopies(dir)
+  assert.ok(again.has(A) && again.has(B))
+})
 
 test('a list that was settled is read back whole', (t) => {
   const { dir, file, backup } = folder(t)

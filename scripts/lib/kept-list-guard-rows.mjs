@@ -12,7 +12,7 @@ const BACKUP = 'kept-copies.json.bak'
 // evidence, which is what the sparse row did when it passed while the streamed film was deleted.
 export const FILM = {
   'both list files are directories (EISDIR)': 'reclaimed',
-  'log without a referrer, both list files missing': 'reclaimed',
+  'log without a referrer, both list files missing': 'kept',
   'empty list, no backup': 'reclaimed',
   'sparse former log': 'reclaimed',
   'sparse former log, both list files missing': 'kept',
@@ -21,7 +21,7 @@ export const FILM = {
   'guest store, both list files missing, one unfinished job': 'absent',
   'empty primary list beside a whole backup, no job record': 'reclaimed',
   'empty primary list beside a whole backup, one unrelated unfinished job': 'reclaimed',
-  'mkdir winner paused while a second opener saves and loses its list': 'absent'
+  'mkdir winner paused while a second opener saves and loses its list': 'reclaimed'
 }
 
 // A fixture precondition that did not hold is a failed row, not a passed one: the row is reported with the reason.

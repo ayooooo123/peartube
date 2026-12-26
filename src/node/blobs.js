@@ -12,7 +12,8 @@ import { readdirSync, readFileSync, statfsSync, statSync, writeFileSync } from '
 import { join } from 'node:path'
 import { unwrapVideoKey, wrapVideoKey } from '../mnemonic.js'
 import { logger } from '#logger'
-import { readJsonState, writeJsonState } from '../state-file.js'
+import { findQuarantineBackup, readJsonState, writeJsonState } from '../state-file.js'
+import { validateJobList } from '../acquire-jobs.js'
 import { createKeptCopies, KEPT_UNKNOWN, listedByThisDevice } from './kept-copies.js'
 import { collectKnownSystemDiscs } from './storage-breakdown.js'
 import { isStreamableAnnounce } from './catalog.js'
@@ -470,15 +471,18 @@ export async function createBlobs(ctx) {
   function jobCopies() {
     let jobs
     try {
-      jobs = JSON.parse(readFileSync(join(storage, 'jobs.json'), 'utf8'))
+      const path = join(storage, 'jobs.json')
+      // A replacement queue cannot account for copies in the quarantined queue.
+      if (findQuarantineBackup(path)) return null
+      jobs = JSON.parse(readFileSync(path, 'utf8'))
     } catch (err) {
       if (err?.code === 'ENOENT') return []
       logger.warn('blobs saved jobs unreadable:', err?.message || err)
       return null
     }
-    if (!Array.isArray(jobs)) return null
+    if (!validateJobList(jobs)) return null
     return jobs
-      .filter((job) => job && job.status !== 'cancelled' && !job.announcedVerified)
+      .filter((job) => job.status !== 'cancelled' && !job.announcedVerified)
       .flatMap((job) => [job.announce?.blobs, job.existing?.blobs])
       .filter((hex) => HEX64.test(hex) && !isOwnedBlob(hex))
   }
@@ -493,6 +497,9 @@ export async function createBlobs(ctx) {
       // A guest store has no logs of its own to put a lost list together from, so its unknown list stays unknown and
       // nothing is deleted. A list that reads as empty is an answer there, and the scan can only add to it.
       if (ctx.channel?.isGuest && !kept.readsEmpty()) return false
+      // A save can finish after we read its writer but before the scan ends.
+      const before = jobCopies()
+      if (!before) return false
       const { copies, complete } = await listedByThisDevice(ctx)
       if (ctx.life.closing) return false
       // Only a provably complete reconstruction settles the list: every log read whole, no log without its channel
@@ -502,7 +509,8 @@ export async function createBlobs(ctx) {
       // authorises a delete.
       const held = jobCopies()
       if (!complete || !held) return false
-      kept.settle([...copies, ...held])
+      // settle adds to the live set, including holds acquired during the scan.
+      kept.settle([...copies, ...before, ...held, ...pendingKeep])
       return true
     })()
       .catch((err) => {
@@ -520,12 +528,17 @@ export async function createBlobs(ctx) {
     keepSeq.set(hex, seq)
     if (!on) {
       pendingKeep.delete(hex)
-      try {
+      return withHexGate(hex, async () => {
+        if (keepSeq.get(hex) !== seq || !kept.has(hex) || kept.isLost()) return
+        // Another job or writer can own a different slice of this same core.
+        const before = jobCopies()
+        if (!before || before.includes(hex)) return
+        const { complete, copies } = await listedByThisDevice(ctx)
+        if (!complete || copies.includes(hex) || (await hasLiveBlobReference(hex))) return
+        const after = jobCopies()
+        if (!after || after.includes(hex) || ctx.life.closing || keepSeq.get(hex) !== seq) return
         commitKeptChange(hex, false)
-      } catch (err) {
-        return Promise.reject(err)
-      }
-      return Promise.resolve()
+      })
     }
     if (!clearingHex.has(hex)) {
       try {
@@ -667,6 +680,7 @@ export async function createBlobs(ctx) {
     let lastProgressAt = Date.now()
     const onDownload = (index, byteLength) => {
       lastProgressAt = Date.now()
+      if (cacheFloorBytes() < BLOB_BLOCK_SIZE) job.range?.destroy()
       // With an unlimited budget the growth trigger never fires, so downloads check the disk themselves.
       if (cacheMaxBytes > 0) return
       pinGrowth += Number.isFinite(byteLength) && byteLength > 0 ? byteLength : BLOB_BLOCK_SIZE
@@ -676,6 +690,10 @@ export async function createBlobs(ctx) {
       }
     }
     core.on('download', onDownload)
+    if (cacheFloorBytes() < BLOB_BLOCK_SIZE) {
+      core.off('download', onDownload)
+      return false
+    }
     const range = core.download({ start: blockOffset, end })
     job.range = range
     const watchdog = setInterval(() => {
@@ -726,8 +744,11 @@ export async function createBlobs(ctx) {
     if (!isOwnedBlob(entry.blobs) && !pins.has(key)) {
       const have = await entryCachedBytes(blobCores.get(entry.blobs), entry)
       const need = Math.max(0, size - have)
-      const room = cacheFloorBytes() + cachedTotalBytes()
-      if (need > room) throw pinError('Not enough free space to keep this on device', 507)
+      if (need > 0 && need > cacheFloorBytes()) {
+        await enforceCacheCeiling({ keepHex: entry.blobs })
+        if (need > cacheFloorBytes())
+          throw pinError('Not enough free space to keep this on device', 507)
+      }
     }
     commitPin(key, {
       key,
@@ -830,6 +851,16 @@ export async function createBlobs(ctx) {
     } catch {
       return Infinity
     }
+  }
+  // A failed eviction makes no room. Only credit observed free space and the remaining cache budget.
+  function cacheRoomBytes() {
+    const budget = cacheMaxBytes > 0 ? cacheMaxBytes - cachedTotalBytes() : Infinity
+    return Math.max(0, Math.min(cacheFloorBytes(), budget))
+  }
+  function requireCacheRoom() {
+    if (cacheRoomBytes() >= BLOB_BLOCK_SIZE) return
+    scheduleCeiling()
+    throw pinError('Not enough free space to download more media', 507)
   }
   const cachedByDiscovery = new Map() // discoveryKeyHex -> blobsHex
   const encryptedBlobs = new Map() // blobsHex -> { source, epoch, wrappedKey }
@@ -1253,7 +1284,8 @@ export async function createBlobs(ctx) {
         ? slot.core
         : ctx.storage.store.get({
             key: b4a.from(hex, 'hex'),
-            inflightRange: ctx.net.inflightRange()
+            inflightRange: ctx.net.inflightRange(),
+            onwait: requireCacheRoom
           })
       blobCores.set(hex, core)
       ctx.replication.registerBlobCore(core, hex)
@@ -1302,6 +1334,11 @@ export async function createBlobs(ctx) {
       }
       const { blockOffset, blockLength, byteLength } = entry.blob
       if (blockLength <= 0) return
+      const room = cacheRoomBytes()
+      if (room < Math.min(byteLength || Infinity, BLOB_BLOCK_SIZE * (full ? blockLength : 30))) {
+        scheduleCeiling()
+        return
+      }
       const wantFull = Boolean(full) && byteLength > 0 && byteLength <= MAX_FULL_WARM_BYTES
       const tag = `${entry.blobs}:${blockOffset}`
       if (warmRanges.has(tag)) {
@@ -2817,6 +2854,8 @@ export async function createBlobs(ctx) {
           port: ctx.opts.streamPort,
           token: null,
           windowBytes: blobWindowBytes,
+          cacheRoomBytes,
+          onwait: requireCacheRoom,
           resolve: resolveBlob
         })
         await next.listen()
@@ -3172,6 +3211,7 @@ export async function createBlobs(ctx) {
     streamProgress: allStreamProgress,
     trackRead,
     cachedTotalBytes,
+    cacheRoomBytes,
     get cacheMaxBytes() {
       return cacheMaxBytes
     },

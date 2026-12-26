@@ -159,6 +159,16 @@ import com.peartube.app.extractImdbId
 import com.peartube.app.SkipPrompt
 import com.peartube.app.VideoControlBridge
 import com.peartube.app.VideoDisplayMode
+import com.peartube.app.VideoMorph
+import com.peartube.app.PixelRect
+import com.peartube.app.morphDragTravelPx
+import com.peartube.app.morphFullChromeAlpha
+import com.peartube.app.morphMiniChromeAlpha
+import com.peartube.app.shouldCollapseOnRelease
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.CompositingStrategy
 import com.peartube.app.VideoQueueItem
 import com.peartube.app.VideoQueueState
 import com.peartube.app.clampMiniPlayerPosition
@@ -222,6 +232,8 @@ data class MiniCutoutRect(
 /**
  * Hoisted video playback host that keeps one NativePlayer & PlayerHost surface alive across
  * Fullscreen <-> Floating Mini-Player <-> Android OS Picture-in-Picture <-> Background Audio transitions.
+ * Between the full page and the mini player the picture travels ([VideoMorphState]): both pages are
+ * composed for the length of the travel and the same surface moves from one's box to the other's.
  */
 @Composable
 fun VideoSessionHost(
@@ -235,6 +247,7 @@ fun VideoSessionHost(
     soundOnlyInBar: Boolean = false,
     onMiniCutoutProviderChanged: ((() -> MiniCutoutRect?)?) -> Unit = {},
     vaultLocked: Boolean = false,
+    morph: VideoMorphState = remember { VideoMorphState(mode) },
 ) {
     val context = LocalContext.current
     val activity = remember(context) { context.activity() }
@@ -373,9 +386,37 @@ fun VideoSessionHost(
     val hostDensity = LocalDensity.current
     val miniCornerRadiusPx = remember(hostDensity) { with(hostDensity) { 18.dp.toPx() } }
 
+    // Both pages are composed while the picture travels between them; at rest only the mode's own page is.
+    val reducedMotion = rememberReducedMotion()
+    val miniVisible by remember(morph, mode) {
+        derivedStateOf { mode == VideoDisplayMode.Mini || (mode == VideoDisplayMode.Fullscreen && morph.fraction(mode) < 1f) }
+    }
+    val fullVisible by remember(morph, mode) {
+        derivedStateOf { mode == VideoDisplayMode.Fullscreen || (mode == VideoDisplayMode.Mini && morph.fraction(mode) > 0f) }
+    }
+    val miniResting = mode == VideoDisplayMode.Mini && !fullVisible
+    val expanded by remember(morph, mode) {
+        derivedStateOf { mode == VideoDisplayMode.Fullscreen && morph.fraction(mode) >= 1f }
+    }
+    DisposableEffect(morph, host) {
+        morph.onPlace = { box -> host.place(box.left, box.top, box.width, box.height) }
+        onDispose { morph.onPlace = null }
+    }
+    // The travel plays on the phone's portrait page; TV, landscape and "Remove animations" switch at once.
+    LaunchedEffect(morph, mode, morph.dragging, reducedMotion, isTv, landscape) {
+        morph.settle(mode, animated = !reducedMotion && !isTv && !landscape)
+    }
+    // At rest the mini player's own hole shows the picture; in flight the hole follows the picture.
+    var miniCutout by remember { mutableStateOf<(() -> MiniCutoutRect?)?>(null) }
+    DisposableEffect(morph, miniCornerRadiusPx) {
+        onMiniCutoutProviderChanged { morph.cutout(latestMode, miniCornerRadiusPx) ?: miniCutout?.invoke() }
+        onDispose { onMiniCutoutProviderChanged(null) }
+    }
+
     // Keep PlayerHost mini-mode chrome and background-audio surface visibility aligned with mode.
-    LaunchedEffect(host, mode, miniCornerRadiusPx) {
-        host.setMiniMode(mode == VideoDisplayMode.Mini, miniCornerRadiusPx)
+    // In flight the surface keeps the mini player's clear backing; the pages' hole gives it its corners.
+    LaunchedEffect(host, mode, miniVisible, miniResting, miniCornerRadiusPx) {
+        host.setMiniMode(miniVisible, if (miniResting) miniCornerRadiusPx else 0f)
         host.setBackgroundAudioHidden(mode == VideoDisplayMode.BackgroundAudio)
     }
 
@@ -739,10 +780,17 @@ fun VideoSessionHost(
             }
         }
     }
-    LaunchedEffect(activity, mode, landscapeMode, isTv, vaultLocked, exitOrientation) {
+    // The system bars stay until the picture has reached the full page, so the page behind does not
+    // shift under it; once hidden they stay hidden while a finger holds the picture.
+    var barsHidden by remember { mutableStateOf(false) }
+    LaunchedEffect(mode, expanded) {
+        barsHidden = mode == VideoDisplayMode.Fullscreen && (barsHidden || expanded)
+    }
+    val immersive = mode == VideoDisplayMode.Fullscreen && (barsHidden || expanded)
+    LaunchedEffect(activity, mode, immersive, landscapeMode, isTv, vaultLocked, exitOrientation) {
         val inSystemPip = activity.isInPictureInPictureMode
         if (shouldApplyImmersivePolicy(mode, inSystemPip)) {
-            val fullscreen = !vaultLocked && mode == VideoDisplayMode.Fullscreen
+            val fullscreen = !vaultLocked && immersive
             activity.setImmersive(fullscreen, view)
         }
         if (shouldApplyOrientationPolicy(mode, inSystemPip, vaultLocked)) {
@@ -921,8 +969,9 @@ fun VideoSessionHost(
         return
     }
 
-    // Mode 2: Refined floating draggable Mini-Player with spring corner snap, double-tap enlarge, and background audio
-    if (mode == VideoDisplayMode.Mini) {
+    // Mode 2: Refined floating draggable Mini-Player with spring corner snap, double-tap enlarge, and background audio.
+    // It is also under the full page while the picture travels to or from it.
+    if (miniVisible) {
         FloatingVideoMiniPlayer(
             model = model,
             host = host,
@@ -936,15 +985,18 @@ fun VideoSessionHost(
             onTogglePlay = ::playPause,
             seekTo = ::seekTo,
             onClose = ::leave,
-            onCutoutProviderChanged = onMiniCutoutProviderChanged,
+            onCutoutProviderChanged = { miniCutout = it },
             onSourceRectChanged = { rect ->
                 if (shouldReportPipSourceRect(latestMode, activity.isInPictureInPictureMode)) {
                     model.updateVideoSourceRect(rect)
                 }
             },
+            morph = morph,
+            mode = mode,
+            resting = miniResting,
         )
-        return
     }
+    if (!fullVisible) return
 
     // The phone's video page and landscape cinema share the same player and sheet stack.
     val cinema = landscape || isTv
@@ -962,7 +1014,7 @@ fun VideoSessionHost(
         landscapeMode = false
         model.enterBackgroundAudioMode()
     }
-    BackHandler {
+    BackHandler(enabled = mode == VideoDisplayMode.Fullscreen) {
         when {
             queueSheetOpen -> queueSheetOpen = false
             panel != null -> panel = panel?.parent
@@ -1020,9 +1072,13 @@ fun VideoSessionHost(
 
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
-    val minimizeSwipeThresholdPx = remember(density) { with(density) { 88.dp.toPx() } }
-    val minimizeMinFlingPx = remember(density) { with(density) { 36.dp.toPx() } }
-    val minimizeFlingVelocityPx = remember(density) { with(density) { 850.dp.toPx() } }
+    val collapseFlingPx = remember(density) { with(density) { VideoMorph.FLING_DP_PER_SEC.dp.toPx() } }
+    val collapseMinFlingDragPx = remember(density) { with(density) { VideoMorph.MIN_FLING_DRAG_DP.dp.toPx() } }
+    val collapseMinTravelPx = remember(density) { with(density) { VideoMorph.MIN_TRAVEL_DP.dp.toPx() } }
+    // The travel where the picture does not follow the finger, and until both boxes are known.
+    val collapseFallbackTravelPx = remember(density) { with(density) { 250.dp.toPx() } }
+    // A drag moves the picture on the phone's portrait page only; elsewhere the release alone decides.
+    val latestDragMoves by rememberUpdatedState(!reducedMotion && !cinema)
     var seekToastSide by remember { mutableIntStateOf(0) }
     var seekToastTick by remember { mutableIntStateOf(0) }
     LaunchedEffect(seekToastTick) {
@@ -1084,37 +1140,47 @@ fun VideoSessionHost(
                         },
                     )
                 }
-                .pointerInput(isTv, minimizeSwipeThresholdPx, minimizeFlingVelocityPx) {
-                    var dragDownPx = 0f
-                    var minimizedThisDrag = false
+                .pointerInput(isTv, morph) {
+                    // The picture follows the finger down toward the mini player; the release decides where it rests.
+                    var dragPx = 0f
+                    var fromFraction = 1f
+                    var held = false
                     val velocityTracker = VelocityTracker()
+                    fun travelPx() = if (latestDragMoves) {
+                        morphDragTravelPx(morph.miniBox, morph.fullBox, collapseMinTravelPx, collapseFallbackTravelPx)
+                    } else {
+                        collapseFallbackTravelPx
+                    }
+                    fun release(velocityY: Float) {
+                        if (!held) return
+                        held = false
+                        val travel = travelPx()
+                        val covered = dragPx + (1f - fromFraction) * travel
+                        morph.endDrag(-velocityY / travel)
+                        if (shouldCollapseOnRelease(covered, travel, velocityY, collapseFlingPx, collapseMinFlingDragPx)) {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            minimize()
+                        }
+                    }
                     detectVerticalDragGestures(
                         onDragStart = {
-                            dragDownPx = 0f
-                            minimizedThisDrag = false
+                            dragPx = 0f
                             velocityTracker.resetTracking()
+                            held = !isTv && !latestScrubbing && !latestPanelOpen && latestMode == VideoDisplayMode.Fullscreen
+                            fromFraction = if (held && latestDragMoves) morph.fraction(latestMode) else 1f
+                            if (held && latestDragMoves) morph.beginDrag()
                         },
-                        onDragEnd = {
-                            if (!isTv && !latestScrubbing && !latestPanelOpen && !minimizedThisDrag) {
-                                val vy = velocityTracker.calculateVelocity().y
-                                if (shouldDismissSwipeDown(dragDownPx, vy, minimizeSwipeThresholdPx, minimizeFlingVelocityPx, minimizeMinFlingPx)) {
-                                    minimizedThisDrag = true
-                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    minimize()
-                                }
-                            }
-                            dragDownPx = 0f
+                        onDragEnd = { release(velocityTracker.calculateVelocity().y) },
+                        onDragCancel = {
+                            dragPx = 0f
+                            fromFraction = 1f
+                            release(0f)
                         },
-                        onDragCancel = { dragDownPx = 0f },
                         onVerticalDrag = { change, dragAmount ->
-                            if (!isTv && !latestScrubbing && !latestPanelOpen && !minimizedThisDrag) {
+                            if (held) {
                                 velocityTracker.addPosition(change.uptimeMillis, change.position)
-                                dragDownPx = (dragDownPx + dragAmount).coerceAtLeast(0f)
-                                if (dragDownPx > minimizeSwipeThresholdPx) {
-                                    minimizedThisDrag = true
-                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    minimize()
-                                }
+                                dragPx = (dragPx + dragAmount).coerceAtLeast(0f)
+                                morph.dragTo(fromFraction - dragPx / travelPx())
                             }
                         },
                     )
@@ -1344,23 +1410,51 @@ fun VideoSessionHost(
             }
         }
     }
-    Box(Modifier.fillMaxSize()) {
+    // System PiP starts from the picture on the full page, once the picture rests there.
+    fun reportFullSourceRect(box: PixelRect) {
+        if (latestMode == VideoDisplayMode.Fullscreen && shouldReportPipSourceRect(latestMode, activity.isInPictureInPictureMode)) {
+            val fitted = fitVideoRectInSlot(
+                slotLeft = box.left,
+                slotTop = box.top,
+                slotWidth = box.width,
+                slotHeight = box.height,
+                aspectRatio = model.videoAspectRatio.value,
+            )
+            model.updateVideoSourceRect(Rect(fitted.left, fitted.top, fitted.right, fitted.bottom))
+        }
+    }
+    LaunchedEffect(expanded) {
+        if (expanded) morph.fullBox?.let(::reportFullSourceRect)
+    }
+    Box(
+        Modifier.fillMaxSize()
+            // In flight the page fades over the page behind it and leaves the picture's hole clear.
+            .graphicsLayer {
+                val fraction = morph.fraction(mode)
+                alpha = morphFullChromeAlpha(fraction)
+                compositingStrategy = if (fraction < 1f) CompositingStrategy.Offscreen else CompositingStrategy.Auto
+            }
+            .drawWithContent {
+                drawContent()
+                morph.cutout(mode, miniCornerRadiusPx)?.let { hole ->
+                    drawRoundRect(
+                        color = Color.Transparent,
+                        topLeft = Offset(hole.left, hole.top),
+                        size = Size(hole.width, hole.height),
+                        cornerRadius = CornerRadius(hole.cornerRadiusPx, hole.cornerRadiusPx),
+                        blendMode = BlendMode.Clear,
+                    )
+                }
+            }
+            .then(if (mode == VideoDisplayMode.Fullscreen) Modifier else Modifier.swallowTouches()),
+    ) {
         Column(if (activePanel != null) Modifier.clearAndSetSemantics {} else Modifier) {
             // The page hides the status bar, but the camera hole stays: keep the picture below whichever is there.
             val slot = if (cinema) Modifier.fillMaxSize()
             else Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)).fillMaxWidth().aspectRatio(16f / 9f)
             Box(slot) {
-                Slot(host, Modifier.fillMaxSize()) { bounds ->
-                    if (shouldReportPipSourceRect(latestMode, activity.isInPictureInPictureMode)) {
-                        val fitted = fitVideoRectInSlot(
-                            slotLeft = bounds.left,
-                            slotTop = bounds.top,
-                            slotWidth = bounds.width(),
-                            slotHeight = bounds.height(),
-                            aspectRatio = model.videoAspectRatio.value,
-                        )
-                        model.updateVideoSourceRect(Rect(fitted.left, fitted.top, fitted.right, fitted.bottom))
-                    }
+                Slot(host, Modifier.fillMaxSize(), report = morph::reportFull) { bounds ->
+                    reportFullSourceRect(PixelRect(bounds.left, bounds.top, bounds.right, bounds.bottom))
                 }
                 androidx.compose.animation.AnimatedVisibility(!hasFirstFrame && error == null, enter = fadeIn(tween(0)), exit = fadeOut(tween(180))) {
                     Box(Modifier.fillMaxSize().background(Color.Black))
@@ -2106,6 +2200,9 @@ private fun FloatingVideoMiniPlayer(
     onClose: () -> Unit,
     onCutoutProviderChanged: ((() -> MiniCutoutRect?)?) -> Unit,
     onSourceRectChanged: (Rect?) -> Unit,
+    morph: VideoMorphState,
+    mode: VideoDisplayMode,
+    resting: Boolean,
 ) {
     val videoAspect by model.videoAspectRatio.collectAsState()
     val length = state.durationMs ?: 0L
@@ -2127,6 +2224,9 @@ private fun FloatingVideoMiniPlayer(
         onClose = onClose,
         onCutoutProviderChanged = onCutoutProviderChanged,
         onSourceRectChanged = onSourceRectChanged,
+        morph = morph,
+        mode = mode,
+        resting = resting,
     )
 }
 
@@ -2150,6 +2250,10 @@ internal fun MiniPlayerContent(
     onClose: () -> Unit,
     onCutoutProviderChanged: ((() -> MiniCutoutRect?)?) -> Unit,
     onSourceRectChanged: (Rect?) -> Unit,
+    // The travel to and from the full page: off its rest the mini player fades and takes no touches.
+    morph: VideoMorphState? = null,
+    mode: VideoDisplayMode = VideoDisplayMode.Mini,
+    resting: Boolean = true,
 ) {
     val density = LocalDensity.current
     val haptics = LocalHapticFeedback.current
@@ -2159,7 +2263,8 @@ internal fun MiniPlayerContent(
     val shape = PanelShape
     val cornerRadiusPx = remember(density) { with(density) { cornerRadius.toPx() } }
 
-    var corner by remember { mutableStateOf(MiniCorner.BottomEnd) }
+    var corner by remember { mutableStateOf(morph?.miniCorner ?: MiniCorner.BottomEnd) }
+    val reportBox = remember(morph) { morph?.let { it::reportMini } }
     var initialized by remember { mutableStateOf(false) }
     var dragging by remember { mutableStateOf(false) }
     var showControls by remember { mutableStateOf(true) }
@@ -2201,7 +2306,8 @@ internal fun MiniPlayerContent(
             .onGloballyPositioned { coords ->
                 containerOriginInRoot = coords.positionInRoot()
                 containerOriginInWindow = coords.positionInWindow()
-            },
+            }
+            .then(if (resting) Modifier else Modifier.swallowTouches()),
     ) {
         val marginX = 14.dp
         val topMargin = 68.dp
@@ -2267,8 +2373,8 @@ internal fun MiniPlayerContent(
         }
 
         // Report PictureInPictureParams sourceRectHint only on settle (never mid-drag or mid-fling).
-        LaunchedEffect(initialized, dragging, posAnim.isRunning, resizing, corner, minX, maxX, minY, maxY, containerOriginInWindow) {
-            if (initialized && shouldReportMiniSourceRect(VideoDisplayMode.Mini, inSystemPip = false, dragging = dragging, animating = posAnim.isRunning || resizing)) {
+        LaunchedEffect(initialized, resting, dragging, posAnim.isRunning, resizing, corner, minX, maxX, minY, maxY, containerOriginInWindow) {
+            if (initialized && resting && shouldReportMiniSourceRect(VideoDisplayMode.Mini, inSystemPip = false, dragging = dragging, animating = posAnim.isRunning || resizing)) {
                 val pos = posAnim.value
                 val left = (containerOriginInWindow.x + pos.x).roundToInt()
                 val top = (containerOriginInWindow.y + pos.y).roundToInt()
@@ -2288,6 +2394,11 @@ internal fun MiniPlayerContent(
                 }
                 .size(miniW, miniH)
                 .testTag("videoMiniPlayer")
+                .graphicsLayer {
+                    alpha = morph?.let { morphMiniChromeAlpha(it.fraction(mode)) } ?: 1f
+                    // The shadow lies outside the box: fade each stroke rather than a clipped copy of the box.
+                    compositingStrategy = CompositingStrategy.ModulateAlpha
+                }
                 .outsideShadow(elevation, cornerRadius)
                 .clip(shape)
                 .pointerInput(Unit) {
@@ -2328,6 +2439,7 @@ internal fun MiniPlayerContent(
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             }
                             corner = snapped
+                            morph?.miniCorner = snapped
                             val (destX, destY) = miniCornerOffset(snapped, minX, maxX, minY, maxY)
                             val dest = Offset(destX, destY)
                             val initialVel = Offset(
@@ -2375,7 +2487,7 @@ internal fun MiniPlayerContent(
                     }
                 },
         ) {
-            Slot(host, Modifier.fillMaxSize(), onBoundsInWindow = null)
+            Slot(host, Modifier.fillMaxSize(), report = reportBox, onBoundsInWindow = null)
             if (!hasFirstFrame && error == null) {
                 Box(Modifier.fillMaxSize().background(Bg))
             }
@@ -2865,11 +2977,16 @@ private val Scrim = Brush.verticalGradient(
     1f to Color.Black.copy(alpha = 0.75f),
 )
 
-/** Where the native picture goes: PlayerHost keeps its views over this box. */
+/**
+ * Where the native picture goes: PlayerHost keeps its views over this box. A page that shares the
+ * picture with another ([VideoMorphState]) reports its box first, and places the picture only when
+ * [report] says the picture rests here.
+ */
 @Composable
 private fun Slot(
     host: PlayerHost,
     modifier: Modifier,
+    report: ((PixelRect, Offset) -> Boolean)? = null,
     onBoundsInWindow: ((Rect) -> Unit)? = null,
 ) {
     Box(
@@ -2879,6 +2996,8 @@ private fun Slot(
             val top = b.top.roundToInt()
             val width = b.width.roundToInt()
             val height = b.height.roundToInt()
+            val rests = report?.invoke(PixelRect(left, top, left + width, top + height), it.positionInWindow() - it.positionInRoot()) ?: true
+            if (!rests) return@onGloballyPositioned
             host.place(left, top, width, height)
             if (width > 0 && height > 0) {
                 onBoundsInWindow?.invoke(Rect(left, top, left + width, top + height))

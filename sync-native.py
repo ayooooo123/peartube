@@ -39,6 +39,16 @@ commit, then name it here. `pin` drops it. A PR that changes any pinned field
 gets the release check first, even if it changes no contract file.
 `check --main` checks `jsRef` against the release the same way, then runs the
 test for every contract file changed since `jsRef`, on each push to main.
+
+A pinned `jsRef` must name a commit on app main (`origin/main`, or `main`): a
+commit off main is served only while the PR ref that carries it lives.
+
+A `pending` port's `JS_REF` is the app PR's own commit until that PR merges,
+which is what pairs a change with its port, so it is not held to main. It must
+still be an app commit (not a native commit and not a branch name), and while it
+is off app main the pull request body must justify it in one line:
+
+    Pending-jsRef: <sha> is an unmerged app commit; it moves to app main when this change lands.
 """
 import hashlib
 import json
@@ -58,6 +68,12 @@ REPO = "https://github.com/ayooooo123/peartube-native"
 NATIVE_RAW = "https://raw.githubusercontent.com/ayooooo123/peartube-native"
 CONTRACT = ("src", "bin", "worklet/worker.js", ":!src/ui.js")
 FULL_HASH = re.compile(r"[0-9a-f]{40}")
+# The `Pending-jsRef:` justification line lives in the pull request description body, not in JS_REF
+# or native.lock. `\r?` before `$` accepts a body whose line ends with CRLF: without it a CRLF body
+# was rejected while the same body with LF endings was accepted.
+JUSTIFICATION = re.compile(r"^[ \t]*(?:[-*][ \t]+)?Pending-jsRef:[ \t]+([^\r\n]+)\r?$", re.MULTILINE)
+SHA_TOKEN = re.compile(r"(?<![0-9a-zA-Z_])[0-9a-fA-F]{9,40}(?![0-9a-zA-Z_])")
+MAIN_WORD = re.compile(r"\bmain\b", re.IGNORECASE)
 PINNED = ("release", "commit", "jsRef", "abiVersion", "assets")
 ASSET_KEYS = ("android-arm64", "android-arm64-dev", "android-armv7", "darwin-arm64", "header")
 OPTIONAL_ASSET_KEYS = frozenset(("android-armv7",))
@@ -267,6 +283,75 @@ def have_commit(ref):
     return git("cat-file", "-e", f"{ref}^{{commit}}").returncode == 0
 
 
+def app_main():
+    """The ref holding app main; a checkout without one gets a fetch, not a silent pass."""
+    refs = ("origin/main", "main")
+    for ref in refs:
+        if git("rev-parse", "--verify", "--quiet", ref).returncode == 0:
+            return ref
+    if git("remote", "get-url", "origin").returncode != 0:
+        fail("no main branch and no origin remote to compare a JS_REF with app main")
+    git("fetch", "-q", "--no-tags", "origin", "main")
+    for ref in (*refs, "FETCH_HEAD"):
+        if git("rev-parse", "--verify", "--quiet", ref).returncode == 0:
+            return ref
+    fail("cannot resolve app main; fetch full history (fetch-depth: 0)")
+
+
+def require_on_main(ref, field):
+    """Fails unless `ref` is a commit on app main: a pin must outlive the PR that set it."""
+    main = app_main()
+    if git("merge-base", "--is-ancestor", ref, main).returncode == 0:
+        return
+    fail(f"{field} {ref[:9]} is not an ancestor of app main ({main}); "
+         "a JS_REF must name a commit on main, not a PR head that only borrows its ref")
+
+
+def pr_body():
+    """The pull request body this run was handed, or None on a push or a local run.
+
+    A pull_request event with body=null returns "" (unjustified), not None.
+    """
+    path = os.environ.get("GITHUB_EVENT_PATH") or ""
+    if not path or not pathlib.Path(path).is_file():
+        return None
+    try:
+        event = json.loads(pathlib.Path(path).read_text())
+    except ValueError:
+        return None
+    pull = event.get("pull_request")
+    if not isinstance(pull, dict):
+        return None
+    body = pull.get("body")
+    return body if isinstance(body, str) else ""
+
+
+def justifies_pending(body, js_ref):
+    """True when `body` has a dedicated Pending-jsRef line naming `js_ref` (full or prefix) and `main`."""
+    for line in JUSTIFICATION.findall(body):
+        if not MAIN_WORD.search(line):
+            continue
+        if any(js_ref.startswith(tok.lower()) for tok in SHA_TOKEN.findall(line)):
+            return True
+    return False
+
+
+def require_pending_justification(js_ref):
+    """Fails unless a pending JS_REF off app main is justified in the pull request body."""
+    if git("merge-base", "--is-ancestor", js_ref, app_main()).returncode == 0:
+        return
+    body = pr_body()
+    if body is None:
+        print("no pull_request body in this run (a push or a local run): a pending JS_REF off app main "
+              "is justified in the pull request that sets it.")
+        return
+    if justifies_pending(body, js_ref):
+        return
+    fail(f"native.lock pending JS_REF {js_ref[:9]} is not on app main and the pull request body does not "
+         f'justify it; add "Pending-jsRef: {js_ref[:9]} is an unmerged app commit; it moves to app main '
+         'when this change lands."')
+
+
 def changed_between(a, b, paths):
     diff = git("diff", "--name-only", a, b, "--", *paths)
     if diff.returncode != 0:
@@ -313,7 +398,10 @@ def check_release(lock, jsref, base_lock=None):
 
 
 def pending_port(lock):
-    """(peartube-native commit, the app commit its JS_REF names), read from GitHub, or None."""
+    """(peartube-native commit, the app commit its JS_REF names), read from GitHub, or None.
+
+    This JS_REF is the app PR's own commit until that PR merges, so app main is not required here.
+    """
     pending = lock.get("pending")
     if pending is None:
         return None
@@ -329,6 +417,7 @@ def require_jsref(jsref):
     if not have_commit(jsref):
         fail(f"native.lock jsRef {jsref} is not in this checkout's history and origin does not serve it; "
              "fetch full history (fetch-depth: 0) or re-pin a release whose JS_REF is an app commit on GitHub")
+    require_on_main(jsref, "native.lock jsRef")
 
 
 def cmd_gate(args):
@@ -358,6 +447,10 @@ def cmd_gate(args):
         if repinned:
             require_jsref(jsref)
             check_release(lock, jsref, base_lock)
+        pending_changed = (base_lock.get("pending") if base_lock else None) != lock.get("pending")
+        if pending_changed and lock.get("pending") is not None:
+            _, pending_js_ref = pending_port(lock)
+            require_pending_justification(pending_js_ref)
         changed = changed_between(merge_base, "HEAD", CONTRACT)
         if not changed:
             print("this PR changes no engine contract file.")
@@ -382,6 +475,7 @@ def cmd_gate(args):
         commit, js_ref = port
         differs = changed_between(js_ref, "HEAD", scope)
         if not differs:
+            require_pending_justification(js_ref)
             print(f"pending peartube-native {commit[:9]} (JS_REF {js_ref[:9]}) ports every changed contract file.")
             return 0
     where = "this PR changes" if base is not None else f"main changed since native.lock's jsRef {jsref[:9]}"
@@ -417,13 +511,8 @@ def cmd_check(args):
     if not jsref:
         print("native.lock has no jsRef.")
         return 1 if rust else 0
-    exists = subprocess.run(
-        ["git", "-C", str(ROOT), "cat-file", "-e", f"{jsref}^{{commit}}"],
-        capture_output=True, text=True,
-    )
-    if exists.returncode != 0:
-        print(f"jsRef {jsref[:9]} is not in this checkout's history; fetch it to check the engine contract.")
-        return 1 if rust else 0
+    # An absent pin fails in every mode: a check must not pass when the pin it checks is missing.
+    require_jsref(jsref)
     diff = subprocess.run(
         ["git", "-C", str(ROOT), "diff", "--name-only", jsref, "HEAD", "--", *CONTRACT],
         capture_output=True, text=True,

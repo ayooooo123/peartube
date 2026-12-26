@@ -72,7 +72,7 @@ export function syncParentDir(dirPath) {
   }
 }
 
-function findQuarantineBackup(filePath) {
+export function findQuarantineBackup(filePath) {
   const dir = dirname(filePath)
   const prefix = `${basename(filePath)}.corrupt-`
   let entries

@@ -985,59 +985,6 @@ export async function createMirrorHost({
     }
   }
 
-  // Purges cached spans in non-writable replica cores that no live catalog entry still points at so fresh Unraid flesh can take their place.
-  async function pruneUnreferencedReplicaBlocks(allItems) {
-    const keepByCore = new Map()
-    for (const item of allItems) {
-      if (!item?.magnetUrl) continue
-      let parsed
-      try {
-        parsed = parseUri(item.magnetUrl)
-      } catch {
-        continue
-      }
-      const b = parsed?.entry?.blob
-      if (!parsed?.entry?.blobs || !b || !(b.blockLength > 0)) continue
-      let list = keepByCore.get(parsed.entry.blobs)
-      if (!list) {
-        list = []
-        keepByCore.set(parsed.entry.blobs, list)
-      }
-      list.push([b.blockOffset, b.blockOffset + b.blockLength])
-    }
-    let clearedAny = false
-    for (const [blobsHex, spans] of keepByCore) {
-      const core = await node.blobCore(blobsHex).catch(() => null)
-      if (!core || core.writable || !core.opened || core.length === 0) continue
-      spans.sort((a, b) => a[0] - b[0])
-      const merged = []
-      for (const [s, e] of spans) {
-        if (!merged.length || s > merged[merged.length - 1][1]) merged.push([s, e])
-        else if (e > merged[merged.length - 1][1]) merged[merged.length - 1][1] = e
-      }
-      let cleared = false
-      let cursor = 0
-      for (const [s, e] of merged) {
-        const gapEnd = Math.min(s, core.length)
-        if (gapEnd > cursor && (await core.count(cursor, gapEnd)) > 0) {
-          await core.clear(cursor, gapEnd)
-          cleared = true
-        }
-        cursor = Math.max(cursor, e)
-      }
-      if (cursor < core.length && (await core.count(cursor, core.length)) > 0) {
-        await core.clear(cursor, core.length)
-        cleared = true
-      }
-      if (cleared) {
-        clearedAny = true
-        await node.refreshBlockCount(core)
-      }
-    }
-    if (clearedAny) await node.gcStorage?.({ full: false }).catch(() => {})
-    return clearedAny
-  }
-
   // One shared pacer for every replica worker: greedy backfill must leave seeders and this disk room for viewers.
   let replicateBytesPerMs = replicateMbps > 0 ? replicateMbps * 125 : 0
   let replicatePaceAt = 0
@@ -1229,7 +1176,6 @@ export async function createMirrorHost({
     let doneBytes = 0
     let skippedFull = 0
     let skippedDead = 0
-    let prunedOnce = false
     let inflightMissingBytes = 0
     const pending = []
     // One core at a time. The node keeps 24 film cores open and closes the oldest (`blobCore`), so a pass
@@ -1292,7 +1238,7 @@ export async function createMirrorHost({
           continue
         }
         // The node may have closed the session that the count used: take the core again.
-        let core = await node.blobCore(s.blobs).catch(() => null)
+        const core = await node.blobCore(s.blobs).catch(() => null)
         if (!core) {
           skippedDead++
           repState.skippedUnavailable = skippedDead
@@ -1308,22 +1254,10 @@ export async function createMirrorHost({
           have > 0 ? Math.min(s.size, Math.round((have / s.blockLength) * s.size)) : 0
         const missingBytes = Math.max(0, s.size - priorPartial)
         if (freeDiskBytes() - inflightMissingBytes - missingBytes < minFreeBytes) {
-          if (!prunedOnce) {
-            prunedOnce = true
-            await pruneUnreferencedReplicaBlocks(allItems)
-            // The prune opens every listed core, so the node may have closed this one.
-            core = await node.blobCore(s.blobs).catch(() => null)
-            if (!core) {
-              skippedDead++
-              repState.skippedUnavailable = skippedDead
-              continue
-            }
-          }
-          if (freeDiskBytes() - inflightMissingBytes - missingBytes < minFreeBytes) {
-            skippedFull++
-            repState.skippedDiskFull = skippedFull
-            continue
-          }
+          // A catalog gap can contain a saved film on the same core.
+          skippedFull++
+          repState.skippedDiskFull = skippedFull
+          continue
         }
         inflightMissingBytes += missingBytes
         const label = `${s.id} · ${s.title}`

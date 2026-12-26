@@ -250,7 +250,7 @@ test('a channel write that never returns ends each attempt with a reason and fin
 
 // One saved job left `announcing` whose channel write the test lands or fails. Cancel did nothing for it: the job sat
 // in the list for good while its write hung (Pixel 9 Pro, four songs).
-function announcingJob(t, { jobId, existing = null }) {
+function announcingJob(t, { jobId, existing = null, hold }) {
   const jobsFile = join(mkdtempSync(join(tmpdir(), 'peartube-announce-cancel-')), 'jobs.json')
   const announce = {
     type: 'announce',
@@ -287,7 +287,10 @@ function announcingJob(t, { jobId, existing = null }) {
         write = { resolve, reject }
       }),
     dropStore: async (name) => calls.push(`drop ${name}`),
-    keepCopy: async (hex, on) => calls.push(`keep ${hex.slice(0, 4)} ${on}`)
+    keepCopy: async (hex, on = true) => {
+      calls.push({ hex, on })
+      await hold
+    }
   }
   const done = []
   const acq = createAcquirer(node, jobsFile, {
@@ -323,11 +326,18 @@ test('Cancel removes an announcing job whose write hangs, and a late landing doe
 // refers to the job's core, so a cancelled announce keeps its file and its kept copy.
 test('Cancel of an announcing job whose write fails keeps its file and kept copy and stays gone', async (t) => {
   const existing = { key: null, size: 1, sha256: '3'.repeat(64), blobs: '4'.repeat(64), blob: {} }
+  const hold = Promise.withResolvers()
   const { acq, calls, done, saved, settle, write } = announcingJob(t, {
     jobId: 'failing',
-    existing
+    existing,
+    hold: hold.promise
   })
   await settle()
+  assert.deepEqual(calls.splice(0), [{ hex: existing.blobs, on: true }])
+  assert.equal(write(), null, 'the write waits for the durable hold')
+  hold.resolve()
+  await settle()
+  assert.ok(write(), 'the write starts after reacquisition')
   assert.equal(acq.cancel('failing')?.status, 'removed')
   write().reject(Object.assign(new Error('refused'), { code: 'CHANNEL_NOT_WRITABLE' }))
   await settle()

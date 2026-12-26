@@ -1,8 +1,9 @@
 import b4a from 'b4a'
 import Hypercore from 'hypercore'
 import { getDiskUsage, getUsage } from 'rocksdb-usage'
+import { existsSync, mkdirSync } from 'node:fs'
 import os from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { logger } from '#logger'
 import { openCorestore } from './corestore-open.js'
 import { LOCAL_DB_CF } from './local-db.js'
@@ -42,10 +43,25 @@ function countBitfieldPageBits(page, pageIndex, totalLength) {
   return count
 }
 
+// True only when the locked store provably holds nothing: no core of its own and no ledger file. Runs while the
+// store's exclusive lock is held, so no second process can write between the check and the answer.
+async function storeIsProvablyEmpty(coreStorage, storage) {
+  if (existsSync(join(storage, 'kept-copies.json'))) return false
+  if (existsSync(join(storage, 'kept-copies.json.bak'))) return false
+  try {
+    for await (const _core of coreStorage.createCoreStream()) return false
+  } catch (err) {
+    logger.warn('storage freshness proof failed:', err?.message || err)
+    return false
+  }
+  return true
+}
+
 // `open` is a seam for tests that check the options the store is opened with.
 export async function createStorage(ctx, { open = openCorestore } = {}) {
   const { storage, worklet: isWorklet } = ctx.opts
   const csDir = join(storage, 'corestore')
+  mkdirSync(dirname(csDir), { recursive: true })
   // The node owns its hypercore-storage so compaction and core lookups go through that instance, not Corestore internals.
   // App worklets keep RocksDB caches and open SST readers small: a 50 GB library rides the OS page cache instead of app RAM.
   const isMobileWorklet = isWorklet && os.platform() !== 'darwin'
@@ -76,6 +92,12 @@ export async function createStorage(ctx, { open = openCorestore } = {}) {
     : { columnFamilies: [LOCAL_DB_CF] }
   const { store, coreStorage } = await open(csDir, storageOpts, { suspend: true })
   ctx.undo.push(() => store.close())
+  // The store's exclusive lock is held from this line on, so nothing can interleave between this proof and the first
+  // core the node creates. Directory-creation evidence could not prove emptiness - a second opener that creates and
+  // closes the store between a check and the open read as fresh - and "fresh" is what would say a missing ledger is
+  // expected. This proof covers the LEDGER: under the lock, a store that holds no core of its own and has no ledger
+  // file is empty. Anything unproven stays not-fresh, and the ledger then stays unknown, which never deletes.
+  const freshLocked = await storeIsProvablyEmpty(coreStorage, storage)
 
   // Throws on failure: a close that could not sync the WAL is not a clean close (see lifecycle.close).
   async function flushWal() {
@@ -188,6 +210,7 @@ export async function createStorage(ctx, { open = openCorestore } = {}) {
   return {
     coreStorage,
     store,
+    freshLocked,
     isMobileWorklet,
     flushWal,
     reclaimBlobGarbage: copiesBlobGarbage ? reclaimBlobGarbage : null,

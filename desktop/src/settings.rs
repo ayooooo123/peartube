@@ -265,6 +265,31 @@ mod tests {
     }
 
     #[test]
+    fn a_save_never_writes_over_words_that_it_could_not_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let good = &br#"{"mnemonic":"old words"}"#[..];
+        for (name, bytes, mode) in
+            [("healthy", good, 0o600), ("damaged", &good[..good.len() - 1], 0o600), ("no permission", good, 0o000)]
+        {
+            for fails_at_start in [true, false] {
+                let dir = settings_with_words("old words");
+                let file = dir.0.join("settings.json");
+                let read_before = Settings::load_from(&dir.0);
+                std::fs::write(&file, bytes).expect("write");
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).expect("mode");
+                let settings = if fails_at_start { Settings::load_from(&dir.0) } else { read_before };
+                let saved = settings.save_in(&dir.0, false);
+                assert_eq!(saved.is_ok(), name != "no permission", "{name}, at start {fails_at_start}");
+                let kept = std::fs::read_dir(&dir.0).expect("list").flatten().any(|entry| {
+                    std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(0o600)).expect("mode");
+                    std::fs::read_to_string(entry.path()).is_ok_and(|text| text.contains("old words"))
+                });
+                assert!(kept, "{name}, at start {fails_at_start}: the words are gone");
+            }
+        }
+    }
+
+    #[test]
     fn a_refusal_reads_as_a_sentence_without_its_code() {
         for code in ["ACCOUNT_EXISTS", "vault_locked", "IDENTITY_UNREADABLE"] {
             assert!(!account_error_text(format!("{code}: engine text")).contains(code));

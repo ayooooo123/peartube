@@ -490,8 +490,15 @@ final class AppModel: ObservableObject {
     private func saveSettingsToDisk(_ target: Settings? = nil, dropPhrase: Bool = false) throws {
         guard let storage else { return }
         var value = (target ?? settings).forDisk(vaultConfigured: vault.configured)
-        if !dropPhrase { value.mnemonic = storage.load("settings.json", fallback: Settings()).mnemonic }
-        try storage.save(value, name: "settings.json")
+        do {
+            let onDisk = try storage.readToReplace("settings.json", empty: Settings())
+            if !dropPhrase { value.mnemonic = onDisk.mnemonic }
+            try storage.save(value, name: "settings.json")
+        } catch {
+            // Here, because some callers go on without the file.
+            self.error = settingsNotSavedText
+            throw AppFailure(settingsNotSavedText)
+        }
     }
 
     /// The words that v0.5.0 kept in settings.json leave it once the engine holds that account; else both stay.

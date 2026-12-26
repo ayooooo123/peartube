@@ -298,6 +298,36 @@ final class WorkerRestartTests: XCTestCase {
         }
     }
 
+    /// The file has the old words but does not read: a save must not be the end of them.
+    func testASaveNeverWritesOverWordsThatItCouldNotRead() async throws {
+        let good = Data(#"{"mnemonic":"\#(FakeWorker.phrase)"}"#.utf8)
+        for (name, bytes, mode) in [("healthy", good, 0o600), ("damaged", good.dropLast(1), 0o600), ("no permission", good, 0o000)] {
+            let model = try await onboardingModel(holdsWords: true, settingsAccount: "different")
+            let folder = try XCTUnwrap(model.storage).privateFiles
+            let file = folder.appendingPathComponent("settings.json")
+            let aside = folder.appendingPathComponent("settings.json.old")
+            try? FileManager.default.removeItem(at: aside)
+            try bytes.write(to: file)
+            try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: file.path)
+
+            await model.save(model.settings)
+
+            XCTAssertEqual(model.error == settingsNotSavedText, name == "no permission", "\(name): what the person reads")
+            XCTAssertEqual(FileManager.default.fileExists(atPath: aside.path), name == "damaged", name)
+            // As after the first unlock of the phone: the file reads again, and so does the next save.
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+            model.error = nil
+            await model.save(model.settings)
+            XCTAssertNil(model.error, name)
+            let holder = name == "damaged" ? aside : file
+            let text = String(decoding: try Data(contentsOf: holder), as: UTF8.self)
+            XCTAssertTrue(text.contains(FakeWorker.phrase), "\(name): the words are gone")
+            try? FileManager.default.removeItem(at: aside)
+            model.onboardingCompleted = false
+            WorkerRPCTransport.current?.close()
+        }
+    }
+
     func testARefusalReadsAsASentenceWithoutItsCode() {
         for code in ["ACCOUNT_EXISTS", "vault_locked", "IDENTITY_UNREADABLE"] {
             XCTAssertFalse(accountErrorText("\(code): engine text").contains(code))

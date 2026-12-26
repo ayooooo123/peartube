@@ -5,6 +5,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import kotlin.io.path.createTempDirectory
 
 class SavedAccountTest {
     // Not a real phrase: the settings file does not check it.
@@ -41,6 +43,37 @@ class SavedAccountTest {
         assertEquals(disk.mnemonic, phraseOf(Settings(cacheMaxGb = 20), disk))
         assertEquals(disk.mnemonic, phraseOf(disk.forVaultDisk(disk, emptySet()), disk))
         assertEquals("", phraseOf(Settings(mnemonic = "typed words"), Settings()))
+    }
+
+    /** The file has the old words but does not read: a save must not be the end of them. */
+    @Test
+    fun aSaveNeverWritesOverWordsThatItCouldNotRead() {
+        val good = disk.toJson().toString()
+        for ((name, text) in listOf("healthy" to good, "damaged" to good.dropLast(1), "no permission" to good)) {
+            val dir = createTempDirectory("settings").toFile()
+            assertEquals(Settings(), call("SavedAccountKt", "settingsToReplace", dir))
+            val file = File(dir, "settings.json")
+            file.writeText(text)
+            if (name == "no permission") file.setReadable(false)
+
+            fun save() = runCatching {
+                val onDisk = call("SavedAccountKt", "settingsToReplace", dir) as Settings
+                (call("SavedAccountKt", "withPhraseOf", Settings(), onDisk) as Settings).save(dir)
+            }.isSuccess
+
+            assertEquals(name, name != "no permission", save())
+            file.setReadable(true)
+            assertTrue("$name: the next save", save())
+            val old = File(dir, "settings.json.old")
+            if (name == "damaged") {
+                file.writeText("{")
+                assertTrue("a second damaged file", save())
+            }
+            assertTrue("$name: the words are gone", disk.mnemonic in (if (old.exists()) old else file).readText())
+            assertEquals(name, name == "damaged", old.exists())
+            assertEquals("$name: more than one copy", if (old.exists()) 2 else 1, dir.list()?.size)
+            dir.deleteRecursively()
+        }
     }
 
     @Test

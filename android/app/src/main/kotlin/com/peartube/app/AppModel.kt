@@ -67,6 +67,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.URL
@@ -2051,9 +2052,15 @@ class AppModel(private val app: Application) {
         moved: Set<String> = emptySet(),
     ) {
         synchronized(settingsFileLock) {
-            val disk = Settings.load(dataDir)
-            val clean = if (vaultConfigured) next.forVaultDisk(disk, moved) else next
-            clean.withPhraseOf(disk).save(dataDir)
+            try {
+                val disk = settingsToReplace(dataDir)
+                val clean = if (vaultConfigured) next.forVaultDisk(disk, moved) else next
+                clean.withPhraseOf(disk).save(dataDir)
+            } catch (err: IOException) {
+                // Here, because some callers go on without the file.
+                error.value = SETTINGS_NOT_SAVED_TEXT
+                throw IOException(SETTINGS_NOT_SAVED_TEXT, err)
+            }
         }
     }
 

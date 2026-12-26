@@ -1,5 +1,7 @@
 // The words of a start reach the disk before any store opens, or the start fails. The app drops the words once the
 // start answers, and after a kill the next start knows only what the disk holds.
+// The two tests that take a read-only folder (chmod 0o500) skip as root: root writes through the mode, so the write
+// that has to fail succeeds and the test would pass for the wrong reason. Every other run takes them.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { fork } from 'node:child_process'

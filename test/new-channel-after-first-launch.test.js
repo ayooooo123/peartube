@@ -145,7 +145,9 @@ test('Create channel keeps the first launch channel as a source for the local li
   assert.deepEqual(readIdentity(storage).formerFounded, [firstChannel])
 })
 
-// The device claim of the first attempt hangs until the app gives up. Then Create runs again with the same phrase.
+// The first attempt is a Create (the mark is on) whose device claim lands in memory: a founder claims its own channel
+// instead of waiting for a peer. The app then gives up and the close cuts the durable write, so the retry has to found
+// and claim again. The claim's outcome is asserted, so a change that stops exercising it fails here.
 // (Without the mark on the first attempt the folder looks like a linked device: create-channel-starts.test.js.)
 async function retryCreate({ firstLaunch }) {
   const storage = mkdtempSync(join(tmpdir(), 'peartube-new-channel-retry-'))
@@ -159,8 +161,20 @@ async function retryCreate({ firstLaunch }) {
     mnemonic: PHRASE,
     found: true
   })
-  const hung = failed.claimWithMnemonic(PHRASE, { alias: 'Phone' }).catch(() => {})
-  await Promise.race([hung, new Promise((resolve) => setTimeout(resolve, 500))])
+  const claim = failed.claimWithMnemonic(PHRASE, { alias: 'Phone' })
+  const settled = await Promise.race([
+    claim.then(
+      (result) => result,
+      () => null
+    ),
+    new Promise((resolve) => setTimeout(() => resolve('pending'), 1_000))
+  ])
+  assert.notEqual(
+    settled,
+    'pending',
+    'the first attempt claims its own channel: a founder waits for no peer'
+  )
+  assert.equal(settled?.writer, channelKey, 'the first attempt writes in the log of the creator')
   await failed.close()
 
   const testnet = await createTestnet(3)

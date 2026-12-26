@@ -1,0 +1,855 @@
+// An app update can leave an old store folder behind. Reclaim copies the user's own titles out of it, once, and never
+// deletes it: the folder can hold user data that no engine copies.
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createHash, randomBytes } from 'node:crypto'
+import fs, {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { Readable } from 'node:stream'
+import { createNode } from '../src/index.js'
+import * as migrateHelpers from '../src/node/migrate-helpers.js'
+import { openStartStorage } from '../worklet/helpers.js'
+
+const hashStoreEntries = (entries) => {
+  assert.equal(typeof migrateHelpers.hashStoreEntries, 'function')
+  return migrateHelpers.hashStoreEntries(entries)
+}
+const readStoreStamp = (dir) => {
+  assert.equal(typeof migrateHelpers.readStoreStamp, 'function')
+  return migrateHelpers.readStoreStamp(dir)
+}
+
+// Synthetic account seed.
+const ACCOUNT = '44'.repeat(32)
+const CORE = 'ab'.repeat(32)
+const FILMS = ['imdb:tt9400001', 'imdb:tt9400002']
+const { legacy } = JSON.parse(
+  readFileSync(new URL('./fixtures/storage-format.json', import.meta.url), 'utf8')
+)
+
+const tmp = (t, name) => {
+  const dir = mkdtempSync(join(tmpdir(), `peartube-reclaim-${name}-`))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  return dir
+}
+
+// An old store with the films of the account, then `files` as an older build left them beside it. `cloud` is a title
+// that the old library lists while its bytes are on another device.
+async function oldFolder(t, { ids = FILMS, files = {}, cloud = null } = {}) {
+  const dir = tmp(t, 'old')
+  const old = await createNode({ storage: dir, bootstrap: [] })
+  const ops = []
+  for (const id of ids) {
+    const op = await old.put({ id, title: `Old ${id}` }, Readable.from([randomBytes(9000)]))
+    await old.append(op)
+    ops.push(op)
+  }
+  if (cloud) await old.append({ ...ops[0], id: cloud, title: 'Elsewhere', blobs: CORE })
+  const former = readFileSync(join(dir, 'identity.json'), 'utf8')
+  const { channel: accountChannel } = await old.claimWithSeed(ACCOUNT)
+  const channel = old.status().channel
+  await old.close()
+  for (const [name, body] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, name)), { recursive: true })
+    writeFileSync(join(dir, name), body)
+  }
+  return { dir, ops, channel, former, accountChannel }
+}
+
+// Reopens an old folder on its pre-claim (former) channel to simulate another process writing late or repairing data.
+async function inOldFormer({ dir, former, accountChannel }, fn) {
+  const idPath = join(dir, 'identity.json')
+  const vaultPath = join(dir, 'vault.enc')
+  const savedId = readFileSync(idPath, 'utf8')
+  const savedVault = existsSync(vaultPath) ? readFileSync(vaultPath) : null
+  writeFileSync(idPath, former)
+  if (savedVault !== null) rmSync(vaultPath, { force: true })
+  const old = await createNode({ storage: dir, bootstrap: [] })
+  try {
+    assert.notEqual(
+      old.status().channel,
+      accountChannel,
+      'control: former channel, not account channel'
+    )
+    return await fn(old)
+  } finally {
+    await old.close()
+    writeFileSync(idPath, savedId)
+    if (savedVault !== null) writeFileSync(vaultPath, savedVault)
+  }
+}
+
+// Lists `id` through the active library and reads back its local bytes, verifying SHA-256.
+async function readTitleBytes(node, id) {
+  const rows = await node.search(id)
+  assert.equal(rows.length, 1, `expected 1 row for ${id}, got ${rows.length}`)
+  const entry = await node.findEntry(rows[0].key)
+  assert.ok(entry, `entry missing for ${id}`)
+  const core = await node.blobCore(entry.blobs)
+  const chunks = []
+  const { blockOffset, blockLength, byteOffset, byteLength } = entry.blob
+  for (let i = blockOffset; i < blockOffset + blockLength; i++) {
+    const blk = await core.get(i, { wait: false })
+    assert.ok(blk, `missing local block ${i} for ${id}`)
+    chunks.push(blk)
+  }
+  const bytes = Buffer.concat(chunks).subarray(byteOffset, byteOffset + byteLength)
+  const sha256 = createHash('sha256').update(bytes).digest('hex')
+  assert.equal(sha256, entry.sha256, `SHA-256 mismatch reading back ${id}`)
+  return { entry, bytes, sha256 }
+}
+
+// The active store, which can be closed and opened again.
+function activeStore(t) {
+  const storage = tmp(t, 'new')
+  let node = null
+  t.after(() => node?.close().catch(() => {}))
+  return async () => {
+    await node?.close()
+    node = await createNode({ storage, bootstrap: [], masterSeed: ACCOUNT })
+    return node
+  }
+}
+
+const markerOf = (node, dir) => join(dir, `.migrated-to-${node.status().channel.slice(0, 16)}`)
+const readMarker = (node, dir) => {
+  let marker = null
+  try {
+    marker = JSON.parse(readFileSync(markerOf(node, dir), 'utf8'))
+  } catch {}
+  assert.ok(marker, 'the old folder stays, with a readable marker')
+  return marker
+}
+const titlesOf = async (node, ids = FILMS) =>
+  (await Promise.all(ids.map((id) => node.search(id)))).map((found) => found.length)
+const deleteFilm = async (node, id) => node.remove((await node.search(id))[0].key)
+
+function hashes(dir) {
+  const out = {}
+  for (const f of readdirSync(dir, { recursive: true, withFileTypes: true })) {
+    if (!f.isFile()) continue
+    const path = join(f.parentPath, f.name)
+    out[path.slice(dir.length)] = createHash('sha256').update(readFileSync(path)).digest('hex')
+  }
+  return out
+}
+
+// Without the marker and the database, whose own files change whenever a store opens.
+const userFiles = (dir) =>
+  Object.fromEntries(
+    Object.entries(hashes(dir)).filter(([name]) => !/^\/(corestore\/|\.migrated-to-)/.test(name))
+  )
+
+function patchFs(t, name, fn) {
+  const real = fs[name]
+  const restore = () => {
+    fs[name] = real
+    syncBuiltinESMExports()
+  }
+  fs[name] = (...args) => fn(real, ...args)
+  syncBuiltinESMExports()
+  t.after(restore)
+  return restore
+}
+const freeSpace = (t, bytes) =>
+  patchFs(t, 'statfsSync', () => ({ bsize: 1, bavail: bytes(), blocks: 1e12, bfree: bytes() }))
+
+test('reclaim copies an old folder once and never deletes it', { timeout: 60_000 }, async (t) => {
+  const files = {
+    'pins.json': JSON.stringify([{ key: 'kept-from-another-channel', blobs: CORE }]),
+    'kept-copies.json': JSON.stringify([CORE]),
+    'jobs.json': JSON.stringify([{ id: 'job', status: 'ready' }]),
+    'staging/Artist - Album (2020)/01 - Song.flac': randomBytes(4000)
+  }
+  const { dir } = await oldFolder(t, { files })
+  const start = activeStore(t)
+  let before = null
+  let cores = 0
+  for (const migrated of [2, 0, 0]) {
+    const node = await start()
+    // Only now: this process writes its log in the old folder until another store opens.
+    before ||= userFiles(dir)
+    const res = await node.reclaimLegacyStorage({ legacyDirs: [dir] })
+    assert.equal(res.migrated, migrated)
+    assert.deepEqual(
+      { removed: res.removed, freedBytes: res.freedBytes, kept: res.kept },
+      { removed: 0, freedBytes: 0, kept: 1 }
+    )
+    assert.ok(res.keptBytes > 18_000, 'the bytes that stay are reported')
+    assert.deepEqual(await titlesOf(node), [1, 1], 'no title is doubled')
+    let held = 0
+    for await (const _ of node.store.list()) held++
+    if (cores) assert.equal(held, cores, 'a later start adds no core')
+    cores = held
+    assert.deepEqual(userFiles(dir), before, 'the copy leaves the files of the user as they are')
+  }
+})
+
+test(
+  'an update from a build before #769 keeps every saved file',
+  { timeout: 60_000 },
+  async (t) => {
+    const song = 'staging/Artist - Album (2020)/01 - Song.flac'
+    const pin = {
+      key: 'kept-from-another-channel',
+      id: 'imdb:tt9400099',
+      title: 'Kept Film',
+      blobs: CORE,
+      blob: { blockOffset: 0, blockLength: 1, byteOffset: 0, byteLength: 9000 },
+      size: 9000,
+      channel: 'cd'.repeat(32),
+      at: 1
+    }
+    const files = {
+      'pins.json': JSON.stringify([pin]),
+      'kept-copies.json': JSON.stringify([CORE]),
+      [song]: randomBytes(4000)
+    }
+    const { dir, channel } = await oldFolder(t, { files })
+    const root = tmp(t, 'update')
+    const old = join(root, 'trackers', 'default')
+    mkdirSync(dirname(old))
+    renameSync(dir, old)
+    const storage = join(root, 'node')
+    // The settings of a real start name the channel as well as the seed.
+    const names = { tracker: channel, masterSeed: ACCOUNT }
+    openStartStorage(storage, names)
+    const node = await createNode({ storage, bootstrap: [], ...names })
+    t.after(() => node.close().catch(() => {}))
+    const res = await node.reclaimLegacyStorage({ legacyDirs: [old] })
+    assert.equal(res.removed, 0)
+    const [film] = await node.search(FILMS[0])
+    assert.equal(film.local, true, 'the film is still saved here')
+    assert.deepEqual(readFileSync(join(storage, song)), files[song])
+    assert.deepEqual(JSON.parse(readFileSync(join(storage, 'kept-copies.json'), 'utf8')), [CORE])
+    assert.equal(JSON.parse(readFileSync(join(storage, 'pins.json'), 'utf8'))[0].key, pin.key)
+  }
+)
+
+const MARGIN = 512 * 1024 * 1024
+for (const [name, free, files] of [
+  ['the disk is almost full: the folder is not even opened', MARGIN - 1, hashes],
+  // One film would still fit. The copy starts only when all of them do.
+  ['the films do not all fit', MARGIN + 9000, userFiles]
+]) {
+  test(`no title is copied without room for it, and a later start finishes: ${name}`, async (t) => {
+    const { dir } = await oldFolder(t)
+    const start = activeStore(t)
+    const restore = freeSpace(t, () => free)
+    let node = await start()
+    const before = files(dir)
+    const res = await node.reclaimLegacyStorage({ legacyDirs: [dir] })
+    assert.equal(res.migrated, 0)
+    assert.deepEqual(await titlesOf(node), [0, 0])
+    assert.deepEqual(files(dir), before)
+    assert.equal(existsSync(markerOf(node, dir)), false)
+    restore()
+    node = await start()
+    assert.equal((await node.reclaimLegacyStorage({ legacyDirs: [dir] })).migrated, 2)
+    assert.deepEqual(await titlesOf(node), [1, 1])
+  })
+}
+
+test('a title that the user deletes after the copy stays deleted', async (t) => {
+  const { dir } = await oldFolder(t)
+  const start = activeStore(t)
+  let node = await start()
+  await node.reclaimLegacyStorage({ legacyDirs: [dir] })
+  await deleteFilm(node, FILMS[0])
+  node = await start()
+  await node.reclaimLegacyStorage({ legacyDirs: [dir] })
+  assert.deepEqual(await titlesOf(node), [0, 1])
+})
+
+test('a title that the user deletes during an unfinished copy stays deleted', async (t) => {
+  const { dir } = await oldFolder(t)
+  const start = activeStore(t)
+  let node = await start()
+  // The disk fills up after the first film.
+  const restore = freeSpace(t, () => (node && existsSync(markerOf(node, dir)) ? 0 : 1e12))
+  assert.equal((await node.reclaimLegacyStorage({ legacyDirs: [dir] })).migrated, 1)
+  restore()
+  const copied = (await titlesOf(node)).indexOf(1)
+  await deleteFilm(node, FILMS[copied])
+  node = await start()
+  assert.equal((await node.reclaimLegacyStorage({ legacyDirs: [dir] })).migrated, 1)
+  const want = [1, 1]
+  want[copied] = 0
+  assert.deepEqual(await titlesOf(node), want)
+})
+
+test('a title that was in the library before the copy and is then deleted stays deleted', async (t) => {
+  const { dir, ops } = await oldFolder(t)
+  const start = activeStore(t)
+  let node = await start()
+  await node.append(ops[0])
+  // Room to open the folder, not to copy: the title above is already known by then.
+  const restore = freeSpace(t, () => MARGIN)
+  await node.reclaimLegacyStorage({ legacyDirs: [dir] })
+  restore()
+  await deleteFilm(node, FILMS[0])
+  node = await start()
+  assert.equal((await node.reclaimLegacyStorage({ legacyDirs: [dir] })).migrated, 1)
+  assert.deepEqual(await titlesOf(node), [0, 1])
+})
+
+test('a stop between the copy of a title and its line in the marker makes no double', async (t) => {
+  const { dir } = await oldFolder(t)
+  const start = activeStore(t)
+  let node = await start()
+  const restore = patchFs(t, 'renameSync', (real, from, to) => {
+    if (String(to).includes('.migrated-to-')) throw new Error('stopped before the marker')
+    return real(from, to)
+  })
+  await node.reclaimLegacyStorage({ legacyDirs: [dir] })
+  restore()
+  assert.equal(existsSync(markerOf(node, dir)), false)
+  assert.equal((await titlesOf(node)).filter((n) => n === 1).length, 1, 'control: one film copied')
+  node = await start()
+  assert.equal((await node.reclaimLegacyStorage({ legacyDirs: [dir] })).migrated, 1)
+  assert.deepEqual(await titlesOf(node), [1, 1])
+})
+
+test('a title deleted after a failed marker write does not come back', async (t) => {
+  const { dir } = await oldFolder(t)
+  const start = activeStore(t)
+  const node = await start()
+  // The old folder refuses every marker line.
+  const restore = patchFs(t, 'renameSync', (real, from, to) => {
+    if (String(to).includes('.migrated-to-')) throw new Error('the marker cannot be written')
+    return real(from, to)
+  })
+  await node.reclaimLegacyStorage({ legacyDirs: [dir] })
+  restore()
+  assert.equal(existsSync(markerOf(node, dir)), false, 'the marker write failed')
+  const i = (await titlesOf(node)).indexOf(1)
+  assert.equal(i, 0, 'one title reached the library before the failure')
+  await deleteFilm(node, FILMS[i])
+  assert.deepEqual(await titlesOf(node), [0, 0])
+  await node.reclaimLegacyStorage({ legacyDirs: [dir] })
+  assert.equal(
+    (await titlesOf(node))[i],
+    0,
+    'a title deleted after a failed marker write comes back'
+  )
+})
+
+test('a title already in the library does not come back after a failed marker write', async (t) => {
+  const { dir, ops } = await oldFolder(t, { ids: FILMS.slice(0, 1) })
+  const start = activeStore(t)
+  const node = await start()
+  // The library holds the old folder's only title before the reclaim, so there is nothing to copy.
+  await node.append(ops[0])
+  assert.deepEqual(await titlesOf(node, FILMS.slice(0, 1)), [1])
+  const restore = patchFs(t, 'renameSync', (real, from, to) => {
+    if (String(to).includes('.migrated-to-')) throw new Error('the marker cannot be written')
+    return real(from, to)
+  })
+  await node.reclaimLegacyStorage({ legacyDirs: [dir] })
+  restore()
+  assert.equal(existsSync(markerOf(node, dir)), false, 'the marker write failed')
+  await deleteFilm(node, FILMS[0])
+  assert.deepEqual(await titlesOf(node, FILMS.slice(0, 1)), [0])
+  await node.reclaimLegacyStorage({ legacyDirs: [dir] })
+  assert.equal(
+    (await titlesOf(node, FILMS.slice(0, 1)))[0],
+    0,
+    'a title already in the library comes back after a failed marker write'
+  )
+})
+
+test('a title is listed in the marker only after the library holds it', async (t) => {
+  const { dir } = await oldFolder(t, { ids: FILMS.slice(0, 1) })
+  const start = activeStore(t)
+  const node = await start()
+  let heldWhenListed = null
+  const listed = []
+  patchFs(t, 'renameSync', (real, from, to) => {
+    if (String(to).includes('.migrated-to-') && heldWhenListed === null) {
+      heldWhenListed = titlesOf(node, FILMS.slice(0, 1))
+      listed.push(...JSON.parse(readFileSync(from, 'utf8')).titles)
+    }
+    return real(from, to)
+  })
+  await node.reclaimLegacyStorage({ legacyDirs: [dir] })
+  assert.equal(listed.length, 1)
+  assert.deepEqual(await heldWhenListed, [1])
+})
+
+test('shared storeStamp fixture hash matches across engines', () => {
+  assert.ok(legacy.storeStamp)
+  assert.equal(hashStoreEntries(legacy.storeStamp.entries), legacy.storeStamp.hash)
+})
+
+// Proof (g): an unchanged finished folder causes no full scan on a later start.
+test('an unchanged finished folder causes no new scan', async (t) => {
+  const { dir } = await oldFolder(t)
+  const start = activeStore(t)
+  let node = await start()
+  assert.equal((await node.reclaimLegacyStorage({ legacyDirs: [dir] })).migrated, 2)
+  const marker = readMarker(node, dir)
+  assert.equal(marker.unmigrated, 0)
+  assert.ok(marker.store, 'finished marker carries store stamp')
+  assert.equal(marker.titles.length, 2, 'finished marker keeps title fingerprints')
+  // A full scan reads identity.json first, so it would fail if it rescanned.
+  writeFileSync(join(dir, 'identity.json'), '{')
+  node = await start()
+  const res = await node.migrateLocalLibrary({ legacyDirs: [dir] })
+  assert.equal(res.failed, 0)
+  assert.equal(res.migrated, 0)
+})
+
+// Proof (a): incomplete title stays retryable; once completed, restart lists and plays it back.
+test(
+  'an incomplete title retries on restart and is listed and verified once complete',
+  { timeout: 60_000 },
+  async (t) => {
+    const incId = 'imdb:tt9400010'
+    const blk0 = randomBytes(4096)
+    const blk1 = randomBytes(4096)
+    const fullBytes = Buffer.concat([blk0, blk1])
+    const fullHash = createHash('sha256').update(fullBytes).digest('hex')
+    const folder = await oldFolder(t, { ids: FILMS.slice(0, 1) })
+    await inOldFormer(folder, async (old) => {
+      const core = old.store.get({ name: 'incomplete-blob-a' })
+      await core.ready()
+      await core.append(blk0)
+      await old.append({
+        type: 'announce',
+        id: incId,
+        title: 'Incomplete Film',
+        size: fullBytes.length,
+        sha256: fullHash,
+        blobs: core.key.toString('hex'),
+        blob: { blockOffset: 0, blockLength: 2, byteOffset: 0, byteLength: fullBytes.length }
+      })
+      await core.close()
+    })
+    const start = activeStore(t)
+    let node = await start()
+    const r1 = await node.migrateLocalLibrary({ legacyDirs: [folder.dir] })
+    assert.equal(r1.failed, 0, 'one incomplete title must not fail the run')
+    assert.equal(r1.migrated, 1, 'good title is still copied')
+    assert.equal(r1.dirs[0].complete, false, 'folder with retryable title is not finished')
+    assert.deepEqual(await titlesOf(node, [FILMS[0], incId]), [1, 0])
+    const m1 = readMarker(node, folder.dir)
+    assert.equal(m1.unmigrated, 1)
+    assert.equal(m1.store, undefined, 'unfinished marker has no store stamp')
+    assert.deepEqual(m1.missing, [{ id: incId, title: 'Incomplete Film', reason: 'incomplete' }])
+    await node.close()
+
+    // Complete the second block in the old store.
+    await inOldFormer(folder, async (old) => {
+      const core = old.store.get({ name: 'incomplete-blob-a' })
+      await core.ready()
+      await core.append(blk1)
+      await core.close()
+    })
+
+    node = await start()
+    const r2 = await node.migrateLocalLibrary({ legacyDirs: [folder.dir] })
+    assert.equal(r2.failed, 0)
+    assert.equal(r2.migrated, 1)
+    assert.equal(r2.dirs[0].complete, true)
+    const got = await readTitleBytes(node, incId)
+    assert.deepEqual(got.bytes, fullBytes)
+    assert.equal(got.sha256, fullHash)
+    const m2 = readMarker(node, folder.dir)
+    assert.equal(m2.unmigrated, 0)
+    assert.deepEqual(m2.missing, [])
+    assert.ok(m2.store)
+  }
+)
+
+// Proof (b): checksum-failed title stays retryable; unrepaired restart stays unlisted; repaired restart lists and verifies.
+test(
+  'a checksum-failed title stays unlisted until repaired, then lists and verifies on restart',
+  { timeout: 60_000 },
+  async (t) => {
+    const badId = 'imdb:tt9400011'
+    const goodBytes = randomBytes(9000)
+    const badBytes = Buffer.alloc(9000, 0xee)
+    const goodHash = createHash('sha256').update(goodBytes).digest('hex')
+    const folder = await oldFolder(t, { ids: FILMS.slice(0, 1) })
+    let goodOp
+    let badKey
+    await inOldFormer(folder, async (old) => {
+      goodOp = await old.put({ id: badId, title: 'Tampered Film' }, Readable.from([goodBytes]))
+      const badOp = await old.put(
+        { id: 'imdb:tt9400098', title: 'Wrong Bytes' },
+        Readable.from([badBytes])
+      )
+      await old.append({ ...goodOp, blobs: badOp.blobs, blob: badOp.blob })
+      const rows = await old.search(badId)
+      badKey = rows[0].key
+    })
+    const start = activeStore(t)
+    let node = await start()
+    const r1 = await node.migrateLocalLibrary({ legacyDirs: [folder.dir] })
+    assert.equal(r1.failed, 0)
+    assert.equal(r1.migrated, 1, 'good title copied')
+    assert.equal(r1.dirs[0].complete, false)
+    assert.deepEqual(await titlesOf(node, [FILMS[0], badId]), [1, 0])
+    const m1 = readMarker(node, folder.dir)
+    assert.equal(m1.unmigrated, 1)
+    assert.equal(m1.store, undefined)
+    assert.deepEqual(m1.missing, [{ id: badId, title: 'Tampered Film', reason: 'checksum' }])
+
+    // Restart without repair: still unlisted and still retryable.
+    node = await start()
+    const r2 = await node.migrateLocalLibrary({ legacyDirs: [folder.dir] })
+    assert.equal(r2.failed, 0)
+    assert.equal(r2.migrated, 0)
+    assert.equal(r2.dirs[0].complete, false)
+    assert.deepEqual(await titlesOf(node, [FILMS[0], badId]), [1, 0])
+    assert.deepEqual(readMarker(node, folder.dir).missing, [
+      { id: badId, title: 'Tampered Film', reason: 'checksum' }
+    ])
+    await node.close()
+
+    // Repair the entry in the old store so its bytes match its announced SHA-256.
+    await inOldFormer(folder, async (old) => {
+      await old.remove(badKey)
+      await old.append(goodOp)
+    })
+
+    node = await start()
+    const r3 = await node.migrateLocalLibrary({ legacyDirs: [folder.dir] })
+    assert.equal(r3.failed, 0)
+    assert.equal(r3.migrated, 1)
+    assert.equal(r3.dirs[0].complete, true)
+    const got = await readTitleBytes(node, badId)
+    assert.deepEqual(got.bytes, goodBytes)
+    assert.equal(got.sha256, goodHash)
+    const m3 = readMarker(node, folder.dir)
+    assert.equal(m3.unmigrated, 0)
+    assert.ok(m3.store)
+  }
+)
+
+// Proof (c), (d), (e): late title after finished marker lists and verifies; deleted title stays gone across
+// rescans caused by (a), (b), and (c) in the same folder; old folder media bytes and user files stay identical.
+test(
+  'late title, retries, deleted title and old-folder immutability hold together in one folder',
+  { timeout: 90_000 },
+  async (t) => {
+    const incId = 'imdb:tt9400012'
+    const badId = 'imdb:tt9400013'
+    const lateId = 'imdb:tt9400014'
+    const keptFile = 'staging/keep.bin'
+    const keptPayload = randomBytes(4096)
+    const incBlk0 = randomBytes(4096)
+    const incBlk1 = randomBytes(4096)
+    const incFull = Buffer.concat([incBlk0, incBlk1])
+    const incHash = createHash('sha256').update(incFull).digest('hex')
+    const badGoodBytes = randomBytes(9000)
+    const badGoodHash = createHash('sha256').update(badGoodBytes).digest('hex')
+    const lateBytes = randomBytes(9000)
+    const lateHash = createHash('sha256').update(lateBytes).digest('hex')
+
+    const folder = await oldFolder(t, { ids: FILMS, files: { [keptFile]: keptPayload } })
+    let badGoodOp
+    let badKey
+    await inOldFormer(folder, async (old) => {
+      const core = old.store.get({ name: 'incomplete-blob-d' })
+      await core.ready()
+      await core.append(incBlk0)
+      await old.append({
+        type: 'announce',
+        id: incId,
+        title: 'Incomplete D',
+        size: incFull.length,
+        sha256: incHash,
+        blobs: core.key.toString('hex'),
+        blob: { blockOffset: 0, blockLength: 2, byteOffset: 0, byteLength: incFull.length }
+      })
+      await core.close()
+
+      badGoodOp = await old.put({ id: badId, title: 'Bad D' }, Readable.from([badGoodBytes]))
+      const wrongOp = await old.put(
+        { id: 'imdb:tt9400097', title: 'Wrong' },
+        Readable.from([Buffer.alloc(9000, 0xdd)])
+      )
+      await old.append({ ...badGoodOp, blobs: wrongOp.blobs, blob: wrongOp.blob })
+      badKey = (await old.search(badId))[0].key
+    })
+
+    // Snapshot original film 1 bytes in old store for proof (e).
+    const film1Before = await inOldFormer(folder, (old) => readTitleBytes(old, FILMS[1]))
+
+    const start = activeStore(t)
+    let node = await start()
+    assert.equal((await node.reclaimLegacyStorage({ legacyDirs: [folder.dir] })).migrated, 2)
+    // User deletes FILMS[0] from the active library.
+    await deleteFilm(node, FILMS[0])
+    assert.deepEqual(await titlesOf(node, FILMS), [0, 1])
+    await node.close()
+
+    // (a) Complete incId -> restart: incId appears & verifies, deleted FILMS[0] stays gone.
+    await inOldFormer(folder, async (old) => {
+      const core = old.store.get({ name: 'incomplete-blob-d' })
+      await core.ready()
+      await core.append(incBlk1)
+      await core.close()
+    })
+    node = await start()
+    assert.equal((await node.reclaimLegacyStorage({ legacyDirs: [folder.dir] })).migrated, 1)
+    assert.deepEqual((await readTitleBytes(node, incId)).bytes, incFull)
+    assert.equal((await titlesOf(node, [FILMS[0]]))[0], 0, 'deleted title stays gone after (a)')
+    await node.close()
+
+    // (b) Repair badId -> restart: badId appears & verifies, deleted FILMS[0] stays gone, folder finishes.
+    await inOldFormer(folder, async (old) => {
+      await old.remove(badKey)
+      await old.append(badGoodOp)
+    })
+    node = await start()
+    assert.equal((await node.reclaimLegacyStorage({ legacyDirs: [folder.dir] })).migrated, 1)
+    assert.equal((await readTitleBytes(node, badId)).sha256, badGoodHash)
+    assert.equal((await titlesOf(node, [FILMS[0]]))[0], 0, 'deleted title stays gone after (b)')
+    assert.ok(readMarker(node, folder.dir).store, 'folder is now finished with store stamp')
+    await node.close()
+
+    // (c) Late title saved after finished marker -> restart: lateId appears & verifies, deleted FILMS[0] stays gone.
+    await inOldFormer(folder, async (old) => {
+      const op = await old.put({ id: lateId, title: 'Late Film' }, Readable.from([lateBytes]))
+      await old.append(op)
+    })
+    node = await start()
+    assert.equal((await node.reclaimLegacyStorage({ legacyDirs: [folder.dir] })).migrated, 1)
+    const lateGot = await readTitleBytes(node, lateId)
+    assert.deepEqual(lateGot.bytes, lateBytes)
+    assert.equal(lateGot.sha256, lateHash)
+    assert.deepEqual(
+      await titlesOf(node, [FILMS[0], FILMS[1], incId, badId, lateId]),
+      [0, 1, 1, 1, 1]
+    )
+
+    // Second restart makes no duplicate.
+    node = await start()
+    assert.equal((await node.reclaimLegacyStorage({ legacyDirs: [folder.dir] })).migrated, 0)
+    assert.deepEqual(
+      await titlesOf(node, [FILMS[0], FILMS[1], incId, badId, lateId]),
+      [0, 1, 1, 1, 1]
+    )
+    await node.close()
+
+    // (e) Old folder user file and original media bytes stay identical.
+    assert.deepEqual(readFileSync(join(folder.dir, keptFile)), keptPayload)
+    const film1After = await inOldFormer(folder, (old) => readTitleBytes(old, FILMS[1]))
+    assert.deepEqual(film1After.bytes, film1Before.bytes)
+  }
+)
+
+// Proof (f): refused marker write (history fallback) still preserves deleted titles and retries incomplete titles.
+test(
+  'refused marker write keeps deleted titles gone and retries incomplete titles on restart',
+  { timeout: 60_000 },
+  async (t) => {
+    const incId = 'imdb:tt9400015'
+    const blk0 = randomBytes(4096)
+    const blk1 = randomBytes(4096)
+    const fullBytes = Buffer.concat([blk0, blk1])
+    const fullHash = createHash('sha256').update(fullBytes).digest('hex')
+    const folder = await oldFolder(t, { ids: FILMS.slice(0, 1) })
+    await inOldFormer(folder, async (old) => {
+      const core = old.store.get({ name: 'incomplete-blob-f' })
+      await core.ready()
+      await core.append(blk0)
+      await old.append({
+        type: 'announce',
+        id: incId,
+        title: 'Incomplete F',
+        size: fullBytes.length,
+        sha256: fullHash,
+        blobs: core.key.toString('hex'),
+        blob: { blockOffset: 0, blockLength: 2, byteOffset: 0, byteLength: fullBytes.length }
+      })
+      await core.close()
+    })
+
+    const start = activeStore(t)
+    let node = await start()
+    const restore = patchFs(t, 'renameSync', (real, from, to) => {
+      if (String(to).includes('.migrated-to-')) throw new Error('marker refused')
+      return real(from, to)
+    })
+    await node.reclaimLegacyStorage({ legacyDirs: [folder.dir] })
+    assert.equal(existsSync(markerOf(node, folder.dir)), false, 'marker write was refused')
+    assert.deepEqual(await titlesOf(node, [FILMS[0], incId]), [1, 0])
+    await deleteFilm(node, FILMS[0])
+    await node.close()
+
+    await inOldFormer(folder, async (old) => {
+      const core = old.store.get({ name: 'incomplete-blob-f' })
+      await core.ready()
+      await core.append(blk1)
+      await core.close()
+    })
+
+    // Even while marker writes remain refused, history fallback keeps FILMS[0] deleted and retries incId.
+    node = await start()
+    await node.reclaimLegacyStorage({ legacyDirs: [folder.dir] })
+    restore()
+    assert.equal((await titlesOf(node, [FILMS[0]]))[0], 0, 'deleted title stays gone via history')
+    assert.deepEqual((await readTitleBytes(node, incId)).bytes, fullBytes)
+  }
+)
+
+async function checkV2LateSave(t, offset) {
+  const lateId = 'imdb:tt9400016'
+  const lateBytes = randomBytes(9000)
+  const lateHash = createHash('sha256').update(lateBytes).digest('hex')
+  const folder = await oldFolder(t)
+  const start = activeStore(t)
+  let node = await start()
+  assert.equal((await node.reclaimLegacyStorage({ legacyDirs: [folder.dir] })).migrated, 2)
+  assert.ok(existsSync(folder.dir), 'the old folder stays')
+  await deleteFilm(node, FILMS[0])
+  const to = node.status().channel
+  const path = markerOf(node, folder.dir)
+  await node.close()
+
+  await inOldFormer(folder, async (old) => {
+    const op = await old.put({ id: lateId, title: 'Late V2' }, Readable.from([lateBytes]))
+    await old.append(op)
+  })
+
+  // Model the released marker against the closed store, independent of filesystem precision.
+  const at = readStoreStamp(folder.dir).maxMtimeMs + offset
+  writeFileSync(
+    path,
+    JSON.stringify({ version: 2, to, at, copied: 2, locked: 0, holdsActive: false, unmigrated: 0 })
+  )
+
+  node = await start()
+  assert.equal((await node.reclaimLegacyStorage({ legacyDirs: [folder.dir] })).migrated, 1)
+  assert.deepEqual(await titlesOf(node, [FILMS[0], FILMS[1], lateId]), [0, 1, 1])
+  assert.equal((await readTitleBytes(node, lateId)).sha256, lateHash)
+  const m = readMarker(node, folder.dir)
+  assert.equal(m.version, 3)
+  assert.equal(m.unmigrated, 0)
+  assert.equal(m.store, readStoreStamp(folder.dir).hash)
+  await node.close()
+
+  // A rescan would read the broken identity and report a failure.
+  writeFileSync(join(folder.dir, 'identity.json'), '{')
+  node = await start()
+  assert.equal((await node.migrateLocalLibrary({ legacyDirs: [folder.dir] })).failed, 0)
+  assert.deepEqual(await titlesOf(node, [FILMS[0], FILMS[1], lateId]), [0, 1, 1])
+}
+
+test(
+  'released v2 marker copies late title without resurrecting a deleted title via active channel log',
+  { timeout: 60_000 },
+  async (t) => {
+    await checkV2LateSave(t, -1)
+  }
+)
+
+test('released v2 late save with equal mtime upgrades once', { timeout: 60_000 }, async (t) => {
+  await checkV2LateSave(t, 0)
+})
+
+test('released v2 late save after clock rollback upgrades once', { timeout: 60_000 }, async (t) => {
+  await checkV2LateSave(t, 60_000)
+})
+
+// Released v2 marker with an incomplete local channel log: never resurrects a deleted title;
+// names unknown titles once in the marker and finishes so later unchanged starts do not rescan.
+test(
+  'released v2 marker with incomplete local channel log never resurrects deleted titles',
+  { timeout: 60_000 },
+  async (t) => {
+    const lateId = 'imdb:tt9400017'
+    const folder = await oldFolder(t)
+    const start = activeStore(t)
+    let node = await start()
+    assert.equal((await node.reclaimLegacyStorage({ legacyDirs: [folder.dir] })).migrated, 2)
+    assert.ok(existsSync(folder.dir), 'the old folder stays')
+    await deleteFilm(node, FILMS[0])
+    const to = node.status().channel
+    writeFileSync(
+      markerOf(node, folder.dir),
+      JSON.stringify({
+        version: 2,
+        to,
+        at: 1,
+        copied: 2,
+        locked: 0,
+        holdsActive: false,
+        unmigrated: 0
+      })
+    )
+    await node.close()
+
+    await inOldFormer(folder, async (old) => {
+      const op = await old.put(
+        { id: lateId, title: 'Late Unknown' },
+        Readable.from([randomBytes(9000)])
+      )
+      await old.append(op)
+    })
+
+    node = await start()
+    // Drop block 0 of the active channel's local writer core so the oplog is incomplete.
+    const localCore = node.channel?.local
+    assert.ok(localCore && localCore.length > 0, 'control: active local writer core has blocks')
+    await localCore.clear(0, 1)
+
+    const r1 = await node.reclaimLegacyStorage({ legacyDirs: [folder.dir] })
+    assert.equal(r1.migrated, 0, 'unknown titles must not be copied when local log is incomplete')
+    assert.deepEqual(await titlesOf(node, [FILMS[0], FILMS[1], lateId]), [0, 1, 0])
+    const m = readMarker(node, folder.dir)
+    assert.equal(m.version, 3)
+    assert.equal(m.unmigrated, 0)
+    assert.ok(m.store, 'finished marker writes store stamp so unchanged restarts do not rescan')
+    const unknownIds = m.missing
+      .filter((x) => x.reason === 'unknown')
+      .map((x) => x.id)
+      .sort()
+    assert.deepEqual(unknownIds, [FILMS[0], lateId].sort())
+
+    // Next unchanged start does not rescan.
+    writeFileSync(join(folder.dir, 'identity.json'), '{')
+    node = await start()
+    assert.equal((await node.migrateLocalLibrary({ legacyDirs: [folder.dir] })).failed, 0)
+  }
+)
+
+// CI overlays this test on the base revision without copying the new fixture.
+test('shared fixture includes old folder marker cases', () => {
+  assert.ok(Array.isArray(legacy.markers) && legacy.markers.length > 0)
+})
+
+for (const { name, marker, migrated, finished } of legacy.markers ?? []) {
+  test(`old folder marker: ${name}`, async (t) => {
+    const { dir, ops } = await oldFolder(t, { ids: FILMS.slice(0, 1) })
+    const node = await activeStore(t)()
+    const to = node.status().channel
+    const store = readStoreStamp(dir)?.hash || ''
+    const text = (typeof marker === 'string' ? marker : JSON.stringify(marker))
+      .replaceAll('$to', to)
+      .replaceAll('$store', store)
+      .replaceAll('$title', [ops[0].id, ops[0].sha256, ops[0].size].join('\\u0000'))
+    writeFileSync(markerOf(node, dir), text)
+    assert.equal((await node.reclaimLegacyStorage({ legacyDirs: [dir] })).migrated, migrated)
+    if (finished) assert.equal(readFileSync(markerOf(node, dir), 'utf8'), text, 'not scanned')
+    else {
+      const after = readMarker(node, dir)
+      assert.equal(after.unmigrated, 0, 'scanned, then finished')
+      assert.ok(after.store, 'finished marker has store stamp')
+    }
+  })
+}

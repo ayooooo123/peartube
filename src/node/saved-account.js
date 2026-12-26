@@ -2,6 +2,7 @@
 // a crash can leave the words or the channel key of the account before. This keeps what tells them apart: the seeds of
 // earlier accounts, so that a change can be undone, and the channels that those accounts had open.
 import { deriveIdentityFromSeed } from '../mnemonic.js'
+import { readJsonState, writeJsonState } from '../state-file.js'
 import { createVaultManager } from '../vault.js'
 import { parseOptionalSeed } from './seed-input.js'
 import { openIdentityFolder } from './storage-format.js'
@@ -32,6 +33,60 @@ export function assertRoomForNewAccount(storage) {
 
 export const accountError = (code, message) =>
   Object.assign(new Error(`${code}: ${message}`), { code })
+
+export function readSavedSeed(identityFile, vault) {
+  const options = { onMissing: () => ({}), quarantine: false }
+  if (!vault.isConfigured()) return readJsonState(identityFile, options).masterSeed
+  const { nonce, ct } = readJsonState(vault.vaultFile, options)
+  return vault.decryptPayload(nonce, ct)?.masterSeed
+}
+
+// Write the replacement immediately so a kill always leaves a usable account. Only a rejected
+// start restores the old records. Never put a backup beside the identity, even temporarily.
+export function startReplacement() {
+  const records = new Map()
+  const read = (file) => readJsonState(file, { onMissing: null, quarantine: false })
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
+
+  function check(file, record) {
+    const current = read(file)
+    if (!same(current, record.expected) && !same(current, record.pending)) {
+      throw accountError('ACCOUNT_CHANGED', 'The saved account changed during startup')
+    }
+    return current
+  }
+
+  return {
+    begin(identityFile, vaultFile) {
+      for (const file of [identityFile, vaultFile]) {
+        const expected = read(file)
+        records.set(file, { before: expected, expected })
+      }
+      // A cut-off vault setup can leave legacy plaintext behind. Never restore those copies.
+      if (records.get(vaultFile).before) {
+        const identity = records.get(identityFile)
+        identity.before = { ...identity.before, masterSeed: '', accessKeys: {} }
+        delete identity.before.mnemonic
+        delete identity.before.previousSeeds
+      }
+    },
+    stage(file, value) {
+      const record = records.get(file)
+      if (!record) return
+      record.expected = check(file, record)
+      record.pending = value
+    },
+    rollback() {
+      // Check both files before changing either. A later writer, including another vault,
+      // owns its state. A failed rename may have landed before its directory sync failed.
+      for (const [file, record] of records) record.current = check(file, record)
+      for (const [file, { before, current, pending }] of records) {
+        if (pending && !same(current, before)) writeJsonState(file, before, { mode: 0o600 })
+      }
+    },
+    clear: () => records.clear()
+  }
+}
 
 // `openChannel`: the channel this account last opened, when it is not its own (a granted writer, a follower).
 // `leftChannels`: the channels of the accounts before it, until the app is seen to have saved newer settings.

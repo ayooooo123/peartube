@@ -382,7 +382,7 @@ const methods = {
       const adopt = !keepCurrentStorage && !guest
       openStartStorage(storageDir, adopt && { ...opts, masterSeed: masterSeed || opts.masterSeed })
       lastSettings = nextSettings
-      const opened = await createNode({
+      const startOptions = {
         storage: storageDir,
         tracker: opts.tracker,
         mnemonic: opts.mnemonic,
@@ -404,23 +404,27 @@ const methods = {
         ...workletNode,
         streamServer: !isHrpcClient(),
         onchange: update
-      })
-      attachNode(opened, 'app')
-      currentStorageDir = storageDir
-      send({ event: 'vault', vault: opened.vaultStatus() })
-      try {
-        // Bound playback caching: one watched 4K remux used to fill the disk.
-        opened.setCacheMaxBytes(opts.cacheMaxGb * 1e9)
-        lanWanted = opts.lan
-        await moveLan()
-        await openNodePeerApi(storageDir)
-        if (node !== opened) return { ...report(), discoveredSources: [] }
-        const discovered = await opened.discoveredSources()
-        return { ...report(), discoveredSources: discovered }
-      } catch (err) {
-        await close().catch(() => {})
-        throw err
       }
+      return createNode(startOptions, async (opened) => {
+        try {
+          attachNode(opened, 'app')
+          currentStorageDir = storageDir
+          send({ event: 'vault', vault: opened.vaultStatus() })
+          // Bound playback caching: one watched 4K remux used to fill the disk.
+          opened.setCacheMaxBytes(opts.cacheMaxGb * 1e9)
+          lanWanted = opts.lan
+          await moveLan()
+          await openNodePeerApi(storageDir)
+          if (node !== opened) return { ...report(), discoveredSources: [] }
+          const discovered = await opened.discoveredSources()
+          return { ...report(), discoveredSources: discovered }
+        } catch (err) {
+          await close().catch((closeError) => {
+            console.error('Failed to close rejected start:', closeError?.message)
+          })
+          throw err
+        }
+      })
     }),
   // A settings form's fields (or a saved settings.json) as complete settings, or the first field error. A channel the
   // running node follows (or, with no node, the last start named) keeps its name when the form lists it without one.

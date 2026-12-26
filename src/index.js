@@ -9,6 +9,7 @@ import { createStorage } from './node/storage.js'
 import { createLocalDb } from './node/local-db.js'
 import { createRuntimeGuards } from './node/runtime-guards.js'
 import { createIdentity } from './node/identity.js'
+import { accountError, startReplacement } from './node/saved-account.js'
 import { createReplication } from './node/replication.js'
 import { createChannel } from './node/channel.js'
 import { createBlobs } from './node/blobs.js'
@@ -65,10 +66,14 @@ export function followedSources(list) {
 }
 
 // A node that fails partway through opening closes what it opened, so the same storage can be opened again.
-export async function createNode(opts) {
+export async function createNode(opts, finishStart = null) {
   const undo = []
+  const replacement = opts.replaceAccount === true ? startReplacement() : null
   try {
-    return await openNode(opts, undo)
+    const node = await openNode(opts, undo, replacement)
+    // Once open, the worklet owns close(). Its peer API and first report can still reject the start.
+    undo.length = 0
+    return finishStart ? await finishStart(node) : node
   } catch (err) {
     for (const fn of undo.reverse()) {
       try {
@@ -77,7 +82,15 @@ export async function createNode(opts) {
         void err
       }
     }
+    try {
+      replacement?.rollback()
+    } catch (failure) {
+      const message = 'Could not restore the previous account'
+      throw Object.assign(accountError('ACCOUNT_ROLLBACK_FAILED', message), { cause: failure })
+    }
     throw err
+  } finally {
+    replacement?.clear()
   }
 }
 
@@ -136,7 +149,8 @@ async function openNode(
     fixture = false,
     onchange = null
   },
-  undo
+  undo,
+  replacement
 ) {
   if (fixture === true && !bootstrap) throw new Error('A fixture node needs a test swarm')
   const life = { closing: false, suspended: false }
@@ -205,6 +219,7 @@ async function openNode(
     ...parsedOpts,
     bestEffortVaultKey,
     replaceAccount: replaceAccount === true,
+    replacement,
     onUpdate: () => ctx.update()
   })
   const { settingsAccount } = ctx.identity.accountStatus()

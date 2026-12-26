@@ -400,7 +400,7 @@ export function createVaultManager(storage) {
     throw new Error('Could not unlock vault with the provided credentials')
   }
 
-  function saveUnlocked(payload, metaPatch = null) {
+  function saveUnlocked(payload, metaPatch = null, beforeWrite = null) {
     if (!envelope || !vmk) throw new Error('Vault is locked')
     const sealed = { ...payload, ...payloadExtras }
     const { nonce, ct } = vmk.read((keyBuf) => encryptVaultPayload(sealed, keyBuf))
@@ -418,6 +418,7 @@ export function createVaultManager(storage) {
       nonce,
       ct
     }
+    beforeWrite?.(vaultFile, next)
     saveEnvelope(next)
     return status()
   }

@@ -261,6 +261,16 @@ function killCase(name, body) {
   })
 }
 
+killCase('a link rejected by the peer API reopens the previous account', async (s) => {
+  // The peer API reads its own settings only after the node and its channel opened.
+  const file = join(dirname(s.device.identityFile), 'settings.json')
+  writeFileSync(file, '{')
+  await assert.rejects(s.app.start(linked(s.next), asked(seedOf)(s.next)), /settings\.json/)
+  writeFileSync(file, '{}')
+  await s.app.close()
+  assert.equal(await restartKeepsAccount(s), 'old')
+})
+
 for (const [order, steps] of Object.entries(ORDERS)) {
   for (const [last, step] of steps.entries()) {
     killCase(`${order}: killed after step ${last + 1}, ${step.name}`, async (s) => {

@@ -4,13 +4,14 @@ import { join } from 'node:path'
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { deriveIdentityFromSeed, formatAccessUri, generateMnemonic } from '../mnemonic.js'
 import { HEX64 } from '../protocol.js'
-import { readJsonState, writeJsonState } from '../state-file.js'
+import { writeJsonState } from '../state-file.js'
 import { createVaultManager, resolveSetupSlot } from '../vault.js'
 import {
   accountError,
   channelOfSeed,
   createSavedAccount,
-  createSettingsAccount
+  createSettingsAccount,
+  readSavedSeed
 } from './saved-account.js'
 import { parseOptionalSeed, seedHexFromMnemonic } from './seed-input.js'
 import {
@@ -30,6 +31,7 @@ export function createIdentity({
   guest = false,
   // The person asked for this account: only then does a start change the saved one.
   replaceAccount = false,
+  replacement = null,
   found = false,
   onUpdate = null
 }) {
@@ -157,8 +159,10 @@ export function createIdentity({
   if (found && wordsUnsaved && wordsChannel !== foundedKey) newChannel = wordsChannel
   markStorageFormat(storage, format)
   // Before any store opens: after a kill, the next start would make another account in silence.
-  if (replaces) switchMasterSeed(words)
-  else if (wordsUnsaved && folder.noAccount) saveIdentity()
+  if (replaces) {
+    replacement?.begin(identityFile, vault.vaultFile)
+    switchMasterSeed(words)
+  } else if (wordsUnsaved && folder.noAccount) saveIdentity()
   else if (wordsUnsaved && folder.storeOnly) {
     logger.warn(
       'storage folder holds a store without an identity; the words are saved once it opens'
@@ -166,25 +170,16 @@ export function createIdentity({
   }
 
   function writePlaintextIdentity(payload) {
-    writeJsonState(identityFile, { ...payload, ...extraFields }, { mode: 0o600 })
-  }
-
-  function readSavedSeed() {
-    if (!vault.isConfigured()) {
-      return readJsonState(identityFile, { onMissing: () => ({}), quarantine: false }).masterSeed
-    }
-    const { nonce, ct } = readJsonState(vault.vaultFile, {
-      onMissing: () => ({}),
-      quarantine: false
-    })
-    return vault.decryptPayload(nonce, ct)?.masterSeed
+    const value = { ...payload, ...extraFields }
+    replacement?.stage(identityFile, value)
+    writeJsonState(identityFile, value, { mode: 0o600 })
   }
 
   // Throws when identity.json or vault.enc cannot be written: a seed or pass the caller believes is saved must be.
   function saveIdentity() {
     writeIdentity()
     if (!wordsUnsaved) return
-    if (readSavedSeed() !== currentSeedHex) {
+    if (readSavedSeed(identityFile, vault) !== currentSeedHex) {
       throw storageError('WORDS_NOT_SAVED', 'the recovery words did not reach the disk')
     }
     wordsUnsaved = false
@@ -195,7 +190,7 @@ export function createIdentity({
       if (vault.isLocked()) throw new Error('Vault is locked')
       // The founder record first: after a kill between the two files, a new seed without its mark founds nothing.
       writePlaintextIdentity({ masterSeed: '', ...founderRecord(), accessKeys: {} })
-      vault.saveUnlocked(sealedFields(), vaultFields())
+      vault.saveUnlocked(sealedFields(), vaultFields(), replacement?.stage)
       dirty = false
       return
     }

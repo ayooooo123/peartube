@@ -161,6 +161,63 @@ test('the old seed moves into the vault and leaves no plain copy', async (t) => 
   assert.deepEqual(plainCopies(store.storage, next.masterSeed), [])
 })
 
+for (const sealed of [false, true]) {
+  const kind = sealed ? 'sealed' : 'plain'
+  test(`a rejected link restores the ${kind} account before retry`, async (t) => {
+    const store = await makeStore(t)
+    const old = madeUpAccount()
+    const next = madeUpAccount()
+    const node = await store.open({ masterSeed: old.masterSeed, found: true })
+    const vaultKey = sealed
+      ? node.setupVault({ passphrase: 'made up pass', iterations: 1000 }).vmkHex
+      : null
+    await store.close(node)
+    const link = { masterSeed: next.masterSeed, replaceAccount: true, vaultKey }
+    await assert.rejects(store.open({ ...link, tracker: 'invalid' }), /Channel key/)
+    const retry = await store.visit({ vaultKey })
+    same(retry.accountChannel, old.channel, 'a retry without words reopens the previous account')
+    same(retry.channel, old.channel)
+    if (sealed) assert.deepEqual(plainCopies(store.storage, old.masterSeed), [])
+    assert.deepEqual(plainCopies(store.storage, next.masterSeed), [])
+
+    await store.visit({ ...link, join: true })
+    const restarted = await store.visit({ vaultKey, mnemonic: old.mnemonic })
+    same(restarted.accountChannel, next.channel, 'a successful link survives stale settings')
+    assert.equal(restarted.settingsAccount, 'kept')
+  })
+}
+
+for (const newer of [false, true]) {
+  const problem = newer ? 'a newer identity' : 'a write failure'
+  test(`rollback reports ${problem} without overwriting`, async (t) => {
+    const store = await makeStore(t)
+    const old = madeUpAccount()
+    const next = madeUpAccount()
+    const latest = madeUpAccount()
+    await store.visit({ masterSeed: old.masterSeed, join: true })
+    const opts = {
+      storage: store.storage,
+      masterSeed: next.masterSeed,
+      replaceAccount: true,
+      bootstrap: [],
+      join: true
+    }
+    const failed = createNode(opts, async (node) => {
+      await node.close()
+      if (newer) {
+        writeFileSync(store.file('identity.json'), JSON.stringify({ masterSeed: latest.masterSeed }))
+      } else {
+        chmodSync(store.storage, 0o500)
+      }
+      throw new Error('start rejected')
+    })
+    await assert.rejects(failed.then((node) => node.close()), { code: 'ACCOUNT_ROLLBACK_FAILED' })
+    chmodSync(store.storage, 0o700)
+    seedIs(store, newer ? latest : next)
+    if (!newer) same(store.identity().previousSeeds.includes(old.masterSeed), true)
+  })
+}
+
 test('the channel key that a linked account left behind does not open', async (t) => {
   const store = await makeStore(t)
   const shared = madeUpAccount().channel

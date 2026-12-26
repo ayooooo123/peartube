@@ -1,12 +1,13 @@
 import { createHash } from 'node:crypto'
 import { lstatSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { decodeOplog } from 'autobee/lib/encoding.js'
 import b4a from 'b4a'
 import { Readable } from 'streamx'
 import { HEX48 } from '../crypto-primitives.js'
 import { normalizeMnemonic, validateMnemonic } from '../mnemonic.js'
 import { seedHexFromMnemonic } from './identity.js'
-import { HEX64, str } from '../protocol.js'
+import { HEX64, decodeOp, str } from '../protocol.js'
 import { clearStateFileBlock, readJsonState, writeJsonState } from '../state-file.js'
 import { logger } from '#logger'
 
@@ -14,6 +15,7 @@ const VAULT_VERSION = 1
 // 3: keeps copied/known title fingerprints in every state, retries incomplete/checksum titles, and stamps finished
 // folders with a post-close corestore hash so late writes trigger a rescan.
 const MIGRATION_MARKER_VERSION = 3
+const MAX_V2_LOG_BLOCKS = 20_000
 
 function isValidOptionalFounded(val) {
   if (val === undefined || val === '') return true
@@ -208,7 +210,7 @@ export function saveMarker({ path, to, result, store, titles, follows }) {
       version: MIGRATION_MARKER_VERSION,
       to,
       at: Date.now(),
-      ...(result || {}),
+      ...result,
       ...(result && result.unmigrated === 0 && store ? { store } : {}),
       titles: [...titles],
       ...(follows ? { follows } : {})
@@ -278,6 +280,101 @@ export async function hasWholeBlob(core, blob) {
   const len = Number(blob?.blockLength) || 0
   if (len <= 0 || start < 0 || start + len > core.length) return false
   return core.has(start, start + len)
+}
+
+async function holdsWhole(oldStore, op) {
+  const core = oldStore.get({ key: b4a.from(op.blobs, 'hex'), active: false })
+  try {
+    await core.ready()
+    return await hasWholeBlob(core, op.blob)
+  } finally {
+    await core.close().catch((err) => logger.warn('legacy blob close failed:', err))
+  }
+}
+
+// A released v2 marker has no title list. Only a complete local log can prove a title is new.
+export async function readPrimaryAnnounceHistory(ctx) {
+  const ch = ctx.channel?.channel
+  const fingerprints = new Set()
+  const incomplete = { complete: false, fingerprints }
+  if (!ch?.system || !ch.local || ch.fastForwardTo) return incomplete
+  for (const core of [ch.system.bee?.core, ch.view?.core]) {
+    if (core && core.length > 0 && (!core.writable || !(await core.has(0, core.length)))) {
+      return incomplete
+    }
+  }
+  const writers = new Map()
+  const localHex = b4a.toString(ch.local.key, 'hex')
+  writers.set(localHex, { key: ch.local.key, length: ch.local.length || 0, core: ch.local })
+  try {
+    for await (const info of ch.system.list()) {
+      if (!info?.key) continue
+      const hex = b4a.toString(info.key, 'hex')
+      const prev = writers.get(hex)
+      const length = Math.max(prev?.length || 0, Number(info.length) || 0)
+      writers.set(hex, { key: info.key, length, core: prev?.core || null })
+    }
+  } catch {
+    return incomplete
+  }
+  let scanned = 0
+  for (const { key, length, core: existingCore } of writers.values()) {
+    let core = existingCore
+    try {
+      if (!core) {
+        core = ch.store.get({ key, active: false })
+        await core.ready()
+      }
+      const target = Math.max(core.length || 0, length)
+      if ((core.length || 0) < target || scanned + target > MAX_V2_LOG_BLOCKS) return incomplete
+      if (target > 0 && !(await core.has(0, target))) return incomplete
+      for (let i = 0; i < target; i++) {
+        const buf = await core.get(i, { wait: false })
+        if (!buf) return incomplete
+        const value = decodeOplog(buf)?.value
+        if (!value) continue
+        const op = decodeOp(value)
+        if (op?.type === 'announce') fingerprints.add(entryFingerprint(op))
+      }
+      scanned += target
+    } catch {
+      return incomplete
+    } finally {
+      if (!existingCore && core) {
+        await core.close().catch((err) => logger.warn('legacy writer close failed:', err))
+      }
+    }
+  }
+  return { complete: true, fingerprints }
+}
+
+// Sorts the titles of one old channel: already known here, private, not whole, unknown (v2 incomplete log), or to copy.
+export async function sortTitles(oldStore, keyHex, ops, existing, work) {
+  const { titles, missing, unknown, unclean, plan, knownHistory, v2Unknown } = work
+  for (const op of ops) {
+    const fp = entryFingerprint(op)
+    if (existing.has(fp) || titles.has(fp) || knownHistory?.has(fp)) {
+      if (!titles.has(fp)) work.unsaved = true
+      titles.add(fp)
+      work.skipped++
+    } else if (op.wrappedKey) {
+      // Private entries are not copied: their key belongs to the old store's vault.
+      work.locked++
+      work.skipped++
+      unclean.add(keyHex)
+    } else if (!(await holdsWhole(oldStore, op))) {
+      missing.set(fp, { id: op.id, title: op.title, reason: 'incomplete' })
+      work.skipped++
+      unclean.add(keyHex)
+    } else if (v2Unknown) {
+      unknown.set(fp, { id: op.id, title: op.title, reason: 'unknown' })
+      if (!titles.has(fp)) work.unsaved = true
+      titles.add(fp)
+      work.skipped++
+    } else {
+      plan.push({ fp, op, keyHex })
+    }
+  }
 }
 
 export function streamCoreRange(core, blob, isClosing) {

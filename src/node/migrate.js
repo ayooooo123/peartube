@@ -3,7 +3,6 @@
 // or streams locally held blobs from legacy separate storage folders (e.g. pre-unification installs)
 // into the active linked channel, then removes dead "Previous local channel" ghost sources.
 import Autobee from 'autobee'
-import { decodeOplog } from 'autobee/lib/encoding.js'
 import Corestore from 'corestore'
 import CoreStorage from 'hypercore-storage'
 import b4a from 'b4a'
@@ -16,12 +15,13 @@ import {
   WORKLET_READ_STORAGE_OPTS,
   dirBytes,
   entryFingerprint,
-  hasWholeBlob,
   readLegacyIdentity,
   readMarker,
+  readPrimaryAnnounceHistory,
   readReclaimHistory,
   readStoreStamp,
   saveMarkerOrHistory,
+  sortTitles,
   streamCoreRange
 } from './migrate-helpers.js'
 import { readsStorageFormat } from './storage-format.js'
@@ -29,8 +29,6 @@ import { logger } from '#logger'
 
 // Space a copy leaves free: the store still needs room for its log and its compaction.
 const COPY_FREE_MARGIN = 512 * 1024 * 1024
-// Bound on total writer-log blocks scanned when upgrading a released v2 marker.
-const MAX_V2_LOG_BLOCKS = 20_000
 
 // `own`: this device made the channel. An older build also kept the channel of another person under `tracker`.
 async function discoverCandidateChannels(store, foundedKeys, primaryKey) {
@@ -201,16 +199,6 @@ function freeDiskBytes(dir) {
   }
 }
 
-async function holdsWhole(oldStore, op) {
-  const core = oldStore.get({ key: b4a.from(op.blobs, 'hex'), active: false })
-  try {
-    await core.ready()
-    return await hasWholeBlob(core, op.blob)
-  } finally {
-    await core.close().catch(() => {})
-  }
-}
-
 // Null when the copy does not match the checksum of the title.
 async function copyEntryFromLegacyStore(ctx, oldStore, op) {
   const core = oldStore.get({ key: b4a.from(op.blobs, 'hex'), active: false })
@@ -239,102 +227,6 @@ async function copyEntryFromLegacyStore(ctx, oldStore, op) {
     return newOp
   } finally {
     await core.close().catch(() => {})
-  }
-}
-
-// Reads every announce ever written to the active channel's writer logs, strictly locally and bounded.
-// Used only when upgrading a released version-2 marker (which has no title list):
-// a fingerprint found in the log was here and deleted; absent with a complete local log means late.
-async function readPrimaryAnnounceHistory(ctx) {
-  const ch = ctx.channel?.channel
-  if (!ch?.system || !ch.local) return { complete: false, fingerprints: new Set() }
-  if (ch.fastForwardTo) return { complete: false, fingerprints: new Set() }
-  const sysCore = ch.system.bee?.core
-  const viewCore = ch.view?.core
-  if (
-    (sysCore &&
-      sysCore.length > 0 &&
-      (!sysCore.writable || !(await sysCore.has(0, sysCore.length)))) ||
-    (viewCore &&
-      viewCore.length > 0 &&
-      (!viewCore.writable || !(await viewCore.has(0, viewCore.length))))
-  ) {
-    return { complete: false, fingerprints: new Set() }
-  }
-  const writers = new Map()
-  const localHex = b4a.toString(ch.local.key, 'hex')
-  writers.set(localHex, { key: ch.local.key, length: ch.local.length || 0, core: ch.local })
-  try {
-    for await (const info of ch.system.list()) {
-      if (!info?.key) continue
-      const hex = b4a.toString(info.key, 'hex')
-      const prev = writers.get(hex)
-      const length = Math.max(prev?.length || 0, Number(info.length) || 0)
-      writers.set(hex, { key: info.key, length, core: prev?.core || null })
-    }
-  } catch {
-    return { complete: false, fingerprints: new Set() }
-  }
-  const fingerprints = new Set()
-  let scanned = 0
-  for (const { key, length, core: existingCore } of writers.values()) {
-    let core = existingCore
-    let opened = false
-    try {
-      if (!core) {
-        core = ch.store.get({ key, active: false })
-        opened = true
-        await core.ready()
-      }
-      const target = Math.max(core.length || 0, length)
-      if ((core.length || 0) < target) return { complete: false, fingerprints }
-      if (scanned + target > MAX_V2_LOG_BLOCKS) return { complete: false, fingerprints }
-      if (target > 0 && !(await core.has(0, target))) return { complete: false, fingerprints }
-      for (let i = 0; i < target; i++) {
-        const buf = await core.get(i, { wait: false })
-        if (!buf) return { complete: false, fingerprints }
-        const oplog = decodeOplog(buf)
-        if (oplog?.value) {
-          const op = decodeOp(oplog.value)
-          if (op?.type === 'announce') fingerprints.add(entryFingerprint(op))
-        }
-        scanned++
-      }
-    } catch {
-      return { complete: false, fingerprints }
-    } finally {
-      if (opened && core) await core.close().catch(() => {})
-    }
-  }
-  return { complete: true, fingerprints }
-}
-
-// Sorts the titles of one old channel: already known here, private, not whole, unknown (v2 incomplete log), or to copy.
-async function sortTitles(oldStore, keyHex, ops, existing, work) {
-  const { titles, missing, unknown, unclean, plan, knownHistory, v2Unknown } = work
-  for (const op of ops) {
-    const fp = entryFingerprint(op)
-    if (existing.has(fp) || titles.has(fp) || knownHistory?.has(fp)) {
-      if (!titles.has(fp)) work.unsaved = true
-      titles.add(fp)
-      work.skipped++
-    } else if (op.wrappedKey) {
-      // Private entries are not copied: their key belongs to the old store's vault.
-      work.locked++
-      work.skipped++
-      unclean.add(keyHex)
-    } else if (!(await holdsWhole(oldStore, op))) {
-      missing.set(fp, { id: op.id, title: op.title, reason: 'incomplete' })
-      work.skipped++
-      unclean.add(keyHex)
-    } else if (v2Unknown) {
-      unknown.set(fp, { id: op.id, title: op.title, reason: 'unknown' })
-      if (!titles.has(fp)) work.unsaved = true
-      titles.add(fp)
-      work.skipped++
-    } else {
-      plan.push({ fp, op, keyHex })
-    }
   }
 }
 

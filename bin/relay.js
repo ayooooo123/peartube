@@ -1,7 +1,6 @@
 #!/usr/bin/env bare
 import 'bare-process/global'
 import { createServer as createHttpsServer } from 'node:https'
-import { unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import os from 'node:os'
 import { createNode, idleStatus, openStorageFolder } from '../src/index.js'
@@ -90,27 +89,27 @@ const state = {
 }
 const {
   jobsFile,
-  metaChannelFile,
   loadSavedSources,
   saveSources,
   syncDirectory,
   fallbackJobs,
-  readSavedMetaChannelKey,
+  readSavedMetaChannel,
   saveMetaChannelKey
 } = createRelayPersistence({ storage, env, cfg, getNode: () => state.node })
 state.onSourcesChanged = saveSources
 state.fallbackJobs = fallbackJobs
-state.onMetaSourcesChanged = (list) => {
-  const savedLocal = readSavedMetaChannelKey()
-  if (savedLocal && !list.some((s) => s.key === savedLocal)) {
-    try {
-      unlinkSync(metaChannelFile)
-    } catch (err) {
-      if (err?.code !== 'ENOENT') {
-        console.error(JSON.stringify({ msg: 'meta-channel unlink failed', error: reasonOf(err) }))
-      }
-    }
+function ownMetaChannel() {
+  try {
+    return readSavedMetaChannel()
+  } catch (err) {
+    console.error(JSON.stringify({ msg: 'meta-channel.json load failed', error: reasonOf(err) }))
+    return null
   }
+}
+// `removed` is the key the owner took off the list. The own channel's key stays saved, for when it is followed again.
+state.onMetaSourcesChanged = (list, { removed } = {}) => {
+  const own = ownMetaChannel()
+  if (own && own.key === removed) saveMetaChannelKey(own.key, { paused: true })
   try {
     settings.update({ metaSources: list.map((s) => s.key) })
   } catch (err) {
@@ -118,6 +117,7 @@ state.onMetaSourcesChanged = (list) => {
       JSON.stringify({ msg: 'metaSources settings update failed', error: reasonOf(err) })
     )
   }
+  if (own?.paused && list.some((s) => s.key === own.key)) triggerAutoMirrorMetadata()
 }
 const api = createApi(state)
 state.discover = createDiscover({
@@ -282,12 +282,12 @@ const searchServe = () =>
 
 const autoMirror = createAutoMirrorController({
   cfg,
-  readSavedMetaChannelKey,
+  readSavedMetaChannel,
   saveMetaChannelKey,
   getStateNode: () => state.node,
   isShuttingDown: () => shuttingDown
 })
-const triggerAutoMirrorMetadata = () => autoMirror.trigger()
+const triggerAutoMirrorMetadata = (resume) => autoMirror.trigger(resume)
 
 // The node, its jobs, plugins and cast stack open from the current settings; a reopen closes them and opens them
 // again in this process, so settings that shape the node apply without restarting the relay. The API stays up.
@@ -295,6 +295,7 @@ async function start() {
   // A reopen whose stop ended after a shutdown signal gets no replacement node.
   assertRunning()
   const using = settings.snapshot()
+  const own = ownMetaChannel()
   const node = await createNode({
     storage,
     keyPair: relayKeyPair(storage),
@@ -307,7 +308,8 @@ async function start() {
     dhtPort: cfg('dhtPort') || undefined,
     privateRouting: cfg('privateRouting'),
     relayThrough: list(cfg('relayThrough')),
-    metaSources: cfg('metaSources'),
+    // The auto-mirror opens the own channel, so that a failure there does not stop the relay from starting.
+    metaSources: cfg('metaSources').filter((key) => key !== own?.key),
     p2pOnlyMetadata: cfg('p2pOnlyMetadata'),
     seedFullMetadata: cfg('seedFullMetadata'),
     lan: lanFactory(),
@@ -335,11 +337,6 @@ async function start() {
   })
   await state.external?.applyNodeState?.().catch(() => {})
   state.external?.syncFromAccount().catch(() => {})
-  const savedLocalMeta = readSavedMetaChannelKey()
-  if (savedLocalMeta)
-    await node.meta?.addSource?.(savedLocalMeta).catch((err) => {
-      void err
-    })
   node.serveSearch(searchServe())
   await syncDirectory(node.listSources()).catch((err) =>
     console.error(JSON.stringify({ msg: 'directory sync failed', error: err.message }))

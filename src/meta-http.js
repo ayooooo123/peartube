@@ -318,7 +318,7 @@ export async function deleteMetaSource(state, key, { requireNode, notify = null 
     .toLowerCase()
   const res = await n.meta.removeSource(cleanKey)
   const sources = n.meta.listSources()
-  await state.onMetaSourcesChanged?.(sources)
+  await state.onMetaSourcesChanged?.(sources, { removed: cleanKey })
   notify?.('update')
   return {
     ...res,

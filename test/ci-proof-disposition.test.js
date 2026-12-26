@@ -318,3 +318,64 @@ test('an androidTest instrumented suite is still demanded', (t) => {
     0
   )
 })
+
+test('a removed test path is named even beside a changed runnable test', (t) => {
+  const passing = `import test from 'node:test'\nimport assert from 'node:assert'\n\ntest('value', () => assert.equal(1, 1))\n`
+  const { root, base } = setup(t, { 'test/old.test.js': passing, 'test/mod.test.js': passing })
+  write(root, { 'test/mod.test.js': `${passing}// touched\n` })
+  git(root, ['rm', '-q', '--', 'test/old.test.js'])
+  const head = commit(root, 'head', ['test/mod.test.js'])
+  // A disposition disposes of exactly the path it names: a proof for test/mod.test.js never stands in for the
+  // deleted test/old.test.js, so the deletion still has to be named.
+  expect(
+    run(
+      root,
+      [],
+      event(
+        root,
+        'Passes-on-main: test/mod.test.js -- guards behaviour that already held',
+        base,
+        head
+      )
+    ),
+    1,
+    'No disposition for test/old.test.js'
+  )
+  expect(
+    run(
+      root,
+      [],
+      event(
+        root,
+        'Passes-on-main: test/mod.test.js -- guards behaviour that already held\n' +
+          'Unrunnable: test/old.test.js -- removed with the fixture it duplicated',
+        base,
+        head
+      )
+    ),
+    0
+  )
+})
+
+test('a Passes-on-main: line names changed test files and a reason', (t) => {
+  const passing = `import test from 'node:test'\nimport assert from 'node:assert'\n\ntest('value', () => assert.equal(1, 1))\n`
+  const { root, base } = setup(t, { 'test/mod.test.js': passing })
+  write(root, { 'test/mod.test.js': `${passing}// touched\n` })
+  const head = commit(root, 'head', ['test/mod.test.js'])
+  // A stray word or a nonexistent path is not the reason: the line names nothing, so the finding stays red.
+  for (const body of [
+    'Passes-on-main: test/mod.test.js x',
+    'Passes-on-main: test/mod.test.js ios/Tests/Typo.swift',
+    'Passes-on-main: test/mod.test.js, ios/Tests/Typo.swift -- a reason'
+  ]) {
+    const r = run(root, [], event(root, body, base, head))
+    expect(r, 1, 'Ignoring invalid exception')
+    assert.ok(r.out.includes('MISMATCH test/mod.test.js'), r.out)
+  }
+  // The positive control: a real path list and a real reason still exempts the test.
+  for (const body of [
+    'Passes-on-main: test/mod.test.js -- guards behaviour that already held',
+    'Passes-on-main: test/mod.test.js — guards behaviour that already held'
+  ])
+    expect(run(root, [], event(root, body, base, head)), 0)
+})

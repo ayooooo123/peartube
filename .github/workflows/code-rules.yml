@@ -67,6 +67,8 @@ jobs:
         if: hashFiles('scripts/ci/test_guard.py') != ''
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
+          # The description can change after this run's event, so the guard reads it live and needs a token.
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 scripts/ci/test_guard.py --base "$BASE" --approved-head "${{ steps.approval.outputs.head }}"
 
   prettier:

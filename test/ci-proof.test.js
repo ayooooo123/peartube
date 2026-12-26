@@ -106,7 +106,8 @@ test('selected files prove on exact head; dirty and filtered files stay out', (t
   const head = commit(root, 'head', Object.keys(headFiles))
   write(root, { 'test/mod.test.js': bad(), 'test/untracked.test.js': bad() })
   const body =
-    'Passes-on-main: test/exempt-one.test.js, test/nested/exempt-two.test.js — green on base'
+    'Passes-on-main: test/exempt-one.test.js, test/nested/exempt-two.test.js — green on base\n' +
+    'Unrunnable: test/old.test.js -- removed with the fixture it duplicated'
   const r = run(root, [], event(root, body, base, head))
   expect(
     r,

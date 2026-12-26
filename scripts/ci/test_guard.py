@@ -3,7 +3,8 @@
 
     python3 scripts/ci/test_guard.py --base <rev> [--head <rev>]
 
-The script reads git and, optionally, the pull request description. It reports a removed test, a removed or
+The script reads git and the pull request description, fetched live and never from the event's copy. It
+reports a removed test, a removed or
 changed assertion, a new skip marker, a longer time limit, a removed `timeout-minutes`, and a change to how the
 tests run. It cannot tell a correct change from a weakening, so every finding fails. A finding can be waived
 only by a declaration the author writes in the description (`Test-weakening: <path>:<line> -- <reason>`) AND a
@@ -20,6 +21,7 @@ import os
 import re
 import subprocess
 import sys
+import urllib.request
 from collections import Counter, namedtuple
 from pathlib import Path
 
@@ -237,18 +239,47 @@ def dispositions(text):
             errors.append(line)
     return named, errors
 
-def read_body(path):
-    """The pull request description: from a file, else from the pull request event the workflow supplies."""
-    if path:
-        return Path(path).read_text(encoding='utf-8')
+def event_number():
+    """The pull request number the event carries, or None. A number is immutable, so the payload may hold it."""
     event_path = os.environ.get('GITHUB_EVENT_PATH')
     if not event_path or not os.path.exists(event_path):
-        return ''
+        return None
     try:
         event = json.loads(Path(event_path).read_text(encoding='utf-8'))
     except (OSError, ValueError):
+        return None
+    return (event.get('pull_request') or {}).get('number')
+
+def live_body(number):
+    """The pull request description, fetched now.
+
+    The description can change after the event that started this run, so the copy inside $GITHUB_EVENT_PATH is a
+    snapshot of the moment the run began and must never decide a declaration. Only the number - immutable - comes
+    from the payload; the body is read live. A run with no credential to fetch it reads no declaration at all, so
+    the findings stay red rather than being judged against a body that may already be stale.
+    """
+    token = os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN')
+    repo = os.environ.get('GITHUB_REPOSITORY')
+    if not (number and token and repo):
+        print('test_guard: no credential to read the live pull request description; no declaration is read',
+              file=sys.stderr)
         return ''
-    return (event.get('pull_request') or {}).get('body') or ''
+    api = os.environ.get('GITHUB_API_URL', 'https://api.github.com')
+    request = urllib.request.Request(
+        f'{api}/repos/{repo}/pulls/{number}',
+        headers={'Authorization': f'Bearer {token}', 'Accept': 'application/vnd.github+json'})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.loads(response.read().decode('utf-8')).get('body') or ''
+    except (OSError, ValueError) as error:
+        print(f'test_guard: cannot read the live pull request description: {error}', file=sys.stderr)
+        return ''
+
+def read_body(path):
+    """The pull request description: from a file, else fetched live - never from the event snapshot."""
+    if path:
+        return Path(path).read_text(encoding='utf-8')
+    return live_body(event_number())
 
 def resolves(ref):
     """The commit a ref names, or None if git cannot resolve it (an empty or unknown --approved-head)."""

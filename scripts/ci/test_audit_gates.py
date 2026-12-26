@@ -1635,6 +1635,100 @@ class TestWeakeningDisposition(unittest.TestCase):
         proc = self._guard("Test-weakening: tests/thing.rs:2 -- unwraps a Result\n", approved=self.base)
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
 
+    def test_the_event_snapshot_is_never_the_description(self):
+        """A declaration in the event payload is a snapshot of the run's first moment. With no credential to
+        fetch the live body it is not read at all, so the finding stays red instead of being waived."""
+        event_file = self.tmp / "event.json"
+        event_file.write_text(
+            json.dumps({"pull_request": {"number": 7, "body": "Test-weakening: tests/thing.rs:2 -- a reason\n"}}),
+            encoding="utf-8",
+        )
+        proc = run_cmd(
+            [
+                sys.executable,
+                str(SCRIPTS_DIR / "test_guard.py"),
+                "--base",
+                self.base,
+                "--head",
+                self.head,
+                "--approved-head",
+                self.head,
+            ],
+            cwd=self.repo,
+            env={
+                "GITHUB_ACTIONS": "false",
+                "GITHUB_TOKEN": "",
+                "GH_TOKEN": "",
+                "GITHUB_EVENT_PATH": str(event_file),
+            },
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("no credential to read the live pull request description", proc.stderr)
+        self.assertIn("assertion-changed", proc.stdout)
+
+    def test_the_description_is_fetched_live_not_read_from_the_event(self):
+        """The body is read from the API, not from the event: a declaration that is only in the payload is
+        ignored, and one that is only live waives the finding for the exact approved head."""
+        import http.server
+        import threading
+
+        declaration = "Test-weakening: tests/thing.rs:2 -- unwraps a Result; intent preserved\n"
+        served = {"body": ""}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                payload = json.dumps({"body": served["body"]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        event_file = self.tmp / "event.json"
+        args = [
+            sys.executable,
+            str(SCRIPTS_DIR / "test_guard.py"),
+            "--base",
+            self.base,
+            "--head",
+            self.head,
+            "--approved-head",
+            self.head,
+        ]
+        env = {
+            "GITHUB_ACTIONS": "false",
+            "GITHUB_TOKEN": "",
+            "GH_TOKEN": "test-token",
+            "GITHUB_REPOSITORY": "owner/repo",
+            "GITHUB_API_URL": f"http://127.0.0.1:{server.server_address[1]}",
+            "GITHUB_EVENT_PATH": str(event_file),
+        }
+
+        def guard():
+            return run_cmd(args, cwd=self.repo, env=env, check=False)
+
+        # The payload carries the declaration and the live body does not: the payload's copy is not the description.
+        event_file.write_text(
+            json.dumps({"pull_request": {"number": 7, "body": declaration}}), encoding="utf-8"
+        )
+        proc = guard()
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("assertion-changed", proc.stdout)
+
+        # The live body carries it: the guard waives the finding for the exact approved head.
+        served["body"] = declaration
+        proc = guard()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("waived by an approved declaration", proc.stdout)
+
     def test_approved_declaration_does_not_waive_a_new_skip_on_the_same_line(self):
         # One line both changes the assertion and adds a skip: the declaration names the assertion, not the skip.
         self._fixture(

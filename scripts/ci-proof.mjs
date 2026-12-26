@@ -269,13 +269,20 @@ function unrunnable(lines, paths) {
 }
 
 // Passes-on-main: test/a.test.js, test/b.test.js -- Both guard existing behaviour.
+// Every path before the delimiter must be a changed test file and the reason after it must say something. A bare
+// list, a stray word, a nonexistent path or a line with no delimiter names nothing: the line is ignored and the
+// finding it would have excused stays red, because a disposition disposes of exactly what it names.
 function passesOnMain(lines, files) {
   const named = new Set()
   const paths = [...files].sort((a, b) => b.length - a.length)
   for (const line of lines) {
     if (!line.startsWith('Passes-on-main:')) continue
-    let rest = line.slice('Passes-on-main:'.length).trim()
+    const body = line.slice('Passes-on-main:'.length).trim()
+    const delimiter = body.match(/\s(?:--|—|–)\s/)
+    const list = delimiter ? body.slice(0, delimiter.index).trim() : ''
+    const reason = delimiter ? body.slice(delimiter.index + delimiter[0].length).trim() : ''
     const group = []
+    let rest = list
     for (;;) {
       const file = paths.find(
         (p) => rest.startsWith(p) && (!rest[p.length] || /[\s,:]/.test(rest[p.length]))
@@ -284,8 +291,8 @@ function passesOnMain(lines, files) {
       group.push(file)
       rest = rest.slice(file.length).replace(/^[\s,:]+/, '')
     }
-    // An unmatched test path left over is a typo, not the reason.
-    if (!group.length || /^(?:test|android)\//.test(rest) || !/[\p{L}\p{N}]/u.test(rest)) {
+    // A leftover after the last path is a typo, not the reason; no delimiter or an empty reason names nothing.
+    if (!group.length || rest || !/[\p{L}\p{N}]/u.test(reason)) {
       console.error(`Ignoring invalid exception: ${line}`)
       continue
     }
@@ -344,6 +351,9 @@ async function proof(base, head, pr) {
   const lines = (await description(pr)).split(/\r?\n/)
   // A path this driver cannot run gets no base/head row, so it has to be named. Validate every disposition before
   // any early return, so a No-proof reason or a test-only change cannot let a test change ride in unnamed.
+  // An Unrunnable: disposition disposes of that named test file and nothing else: it must never satisfy the proof
+  // requirement for a changed src/ file, which still needs a runnable test that fails on base and passes on head,
+  // or its own No-proof: reason.
   const { named, invalid } = unrunnable(lines, [...unproven, ...removed])
   const unnamed = unproven.filter((file) => !named.has(file))
   if (unnamed.length) {
@@ -361,27 +371,31 @@ async function proof(base, head, pr) {
     return 1
   }
   const all = [...files, ...kotlin]
+  // A removed test path is a change, not an absence of one, and every one of them is checked here - before
+  // anything branches on the runnable tests - because a disposition disposes of exactly the path it names: a
+  // proof for one changed test never stands in for another path, so a runnable test that changed beside an
+  // unnamed deletion does not excuse it.
+  const undisposed = removed.filter((file) => !named.has(file))
+  if (undisposed.length) {
+    console.error(
+      `No disposition for ${undisposed.join(', ')}: a removed test path is a change, not an absence of one. ` +
+        'Name each path in the description as "Unrunnable: <path> -- <why it was removed>".'
+    )
+    return 1
+  }
   // A changed test is gated even when no code changed: a test-only change must be a proof or a disposition, never
-  // a silent pass. A removed test path is a change too. Only a change with nothing under code or tests skips.
-  if (!codeChanged && !all.length && !unproven.length && !removed.length) {
+  // a silent pass. Only a change with nothing under code or tests skips.
+  if (!codeChanged && !all.length && !unproven.length) {
     console.log(
       'No changes under src/, bin/, android/, ios/ or desktop/ and no changed test. Skipping proof.'
     )
     return 0
   }
   if (!all.length) {
-    // Only unrunnable or removed tests changed, with no runnable one. A disposition disposes of exactly the path
-    // it names: every removed test path must be named, and an Unrunnable: line disposes of a test file and nothing
-    // else. A code change beside them still needs a runnable proof or its own No-proof: reason.
-    const undisposed = removed.filter((file) => !named.has(file))
-    if (undisposed.length) {
-      console.error(
-        `No disposition for ${undisposed.join(', ')}: a removed test path is a change, not an absence of one. ` +
-          'Name each path in the description as "Unrunnable: <path> -- <why it was removed>".'
-      )
-      return 1
-    }
-    if ((unproven.length || removed.length) && !codeChanged) return 0
+    // Only unrunnable tests changed, with no runnable one. An Unrunnable: disposition disposes of the test file it
+    // names and nothing else: it never satisfies the proof requirement for a changed src/ file, which still needs a
+    // runnable test that fails on base and passes on head, or its own No-proof: reason.
+    if (unproven.length && !codeChanged) return 0
     const reason = lines.find(
       (line) => line.startsWith('No-proof:') && /[\p{L}\p{N}]/u.test(line.slice('No-proof:'.length))
     )

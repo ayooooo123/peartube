@@ -165,7 +165,15 @@ test('Kotlin negative controls never prove; Passes-on-main still applies', (t) =
   write(root, headFiles)
   git(root, ['rm', '-q', '--', 'android/app/src/test/kotlin/fx/OldTest.kt'])
   const head = commit(root, 'head', Object.keys(headFiles))
-  const r = run(root, [before, head])
+  const removed =
+    'Unrunnable: android/app/src/test/kotlin/fx/OldTest.kt -- removed with the fixture it duplicated\n'
+  // The deletion is a change of its own: with no disposition the driver stops before the rows.
+  expect(
+    run(root, [], event(root, '', before, head)),
+    1,
+    'No disposition for android/app/src/test/kotlin/fx/OldTest.kt'
+  )
+  const r = run(root, [], event(root, removed, before, head))
   expect(
     r,
     1,
@@ -186,7 +194,7 @@ test('Kotlin negative controls never prove; Passes-on-main still applies', (t) =
     [],
     event(
       root,
-      'Passes-on-main: android/app/src/test/kotlin/fx/BasePassTest.kt -- guards w',
+      removed + 'Passes-on-main: android/app/src/test/kotlin/fx/BasePassTest.kt -- guards w',
       before,
       head
     )
@@ -202,7 +210,8 @@ test('Kotlin negative controls never prove; Passes-on-main still applies', (t) =
     [],
     event(
       root,
-      'Passes-on-main: android/app/src/test/kotlin/fx/BasePassTest.kt, android/app/src/test/kotlin/fx/TypoTest.kt',
+      removed +
+        'Passes-on-main: android/app/src/test/kotlin/fx/BasePassTest.kt, android/app/src/test/kotlin/fx/TypoTest.kt',
       before,
       head
     )

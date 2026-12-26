@@ -417,17 +417,22 @@ export async function createBlobs(ctx) {
             active: false,
             createIfMissing: false
           })
+          // A close that failed may not have flushed what this core holds, so the answer is no rather than a core
+          // recorded as cached on an unproven read.
+          let adoptable = false
           try {
             await core.ready()
-            if (core.writable || core.length <= 0 || core.byteLength <= 0) return false
-            if (core.byteLength / core.length < ORPHAN_MIN_AVG_BLOCK) return false
-            const blocks = await core.count(0, core.length)
-            if (blocks <= 0) return false
-            recordCached(hex, core.length, core.byteLength, blocks)
-            return true
+            if (!core.writable && core.length > 0 && core.byteLength > 0) {
+              if (core.byteLength / core.length >= ORPHAN_MIN_AVG_BLOCK) {
+                const blocks = await core.count(0, core.length)
+                if (blocks > 0) {
+                  recordCached(hex, core.length, core.byteLength, blocks)
+                  adoptable = true
+                }
+              }
+            }
           } catch (err) {
             logger.debug('blobs legacy orphan probe failed:', hex.slice(0, 12), err?.message || err)
-            return false
           } finally {
             await core.close().catch((err) => {
               logger.debug(
@@ -435,8 +440,10 @@ export async function createBlobs(ctx) {
                 hex.slice(0, 12),
                 err?.message || err
               )
+              adoptable = false
             })
           }
+          return adoptable
         })
         if (didAdopt) adopted++
       }
@@ -447,9 +454,7 @@ export async function createBlobs(ctx) {
   }
   // Copies this node keeps for its own channel (a mirror that took another channel's core instead of downloading
   // the file again): never cleared as cache. Private, beside settings.json.
-  const kept = createKeptCopies(storage, { isNew: ctx.storage.isNew })
-  // A store that this start created holds no files yet, so its empty list is complete.
-  if (ctx.storage.isNew && kept.isLost()) kept.settle([])
+  const kept = createKeptCopies(storage, { freshLocked: ctx.storage.freshLocked })
   function commitKeptChange(hex, on) {
     try {
       kept.set(hex, on)
@@ -460,16 +465,19 @@ export async function createBlobs(ctx) {
     if (on && kept.isLost()) settleKept()
   }
 
-  // Copies that unfinished saves took or were about to list.
+  // Copies that unfinished saves took or were about to list. Null when the saved jobs cannot be read: which copies
+  // they hold is then unknown.
   function jobCopies() {
     let jobs
     try {
       jobs = JSON.parse(readFileSync(join(storage, 'jobs.json'), 'utf8'))
     } catch (err) {
-      if (err?.code !== 'ENOENT') logger.warn('blobs saved jobs unreadable:', err?.message || err)
-      return []
+      if (err?.code === 'ENOENT') return []
+      logger.warn('blobs saved jobs unreadable:', err?.message || err)
+      return null
     }
-    return (Array.isArray(jobs) ? jobs : [])
+    if (!Array.isArray(jobs)) return null
+    return jobs
       .filter((job) => job && job.status !== 'cancelled' && !job.announcedVerified)
       .flatMap((job) => [job.announce?.blobs, job.existing?.blobs])
       .filter((hex) => HEX64.test(hex) && !isOwnedBlob(hex))
@@ -482,16 +490,19 @@ export async function createBlobs(ctx) {
   function settleKept() {
     if (!kept.isLost()) return Promise.resolve(true)
     settlingKept ||= (async () => {
+      // A guest store has no logs of its own to put a lost list together from, so its unknown list stays unknown and
+      // nothing is deleted. A list that reads as empty is an answer there, and the scan can only add to it.
+      if (ctx.channel?.isGuest && !kept.readsEmpty()) return false
       const { copies, complete } = await listedByThisDevice(ctx)
       if (ctx.life.closing) return false
-      const found = [...copies, ...jobCopies()]
-      // A guest store has no channel namespace and no logs of its own, so there is no evidence to put the list
-      // together from: an unknown list stays unknown there, and nothing is deleted. A job on record is not evidence
-      // about the files on disk either. A whole answer that names copies does settle it - that is how a store whose
-      // list was lost gets its list back.
-      if (ctx.channel?.isGuest && kept.isLost()) return false
-      if (!complete || (kept.isLost() && found.length === 0)) return false
-      kept.settle(found)
+      // Only a provably complete reconstruction settles the list: every log read whole, no log without its channel
+      // name, no IO error. A complete scan that names nothing is an empty answer, not an unknown one - empty is
+      // never collapsed into unknown, or a streaming-only store could never free anything. An unfinished save adds
+      // the copies it holds, but never stands in for a complete scan. Anything less stays unknown, and unknown never
+      // authorises a delete.
+      const held = jobCopies()
+      if (!complete || !held) return false
+      kept.settle([...copies, ...held])
       return true
     })()
       .catch((err) => {

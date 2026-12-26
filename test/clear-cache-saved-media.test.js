@@ -236,6 +236,37 @@ test('cleanup keeps saved copies when their list is lost', async (t) => {
     }
   }
 
+  // The device moved to another channel, and the log of the first one lost its channel name. That log still lists the
+  // saved copy, so the rebuilt list would miss it.
+  for (const [what, run] of Object.entries(clean)) {
+    await t.test(`${what} deletes nothing when a former log lost its channel name`, async () => {
+      const storage = folder()
+      cpSync(original, storage, { recursive: true })
+      const former = await createNode({ storage, bootstrap: [], worklet: true, sources })
+      const log = former.store.get({ key: Buffer.from(former.status().channel, 'hex') })
+      await log.ready()
+      await log.setUserData('referrer', null)
+      assert.equal(await log.getUserData('referrer'), null)
+      await log.close()
+      await former.close()
+      for (const name of [LIST, `${LIST}.bak`]) rmSync(join(storage, name), { force: true })
+      phone = await createNode({
+        storage,
+        bootstrap: [],
+        worklet: true,
+        sources,
+        tracker: OTHER,
+        join: true
+      })
+      await Promise.resolve(run(phone)).catch((err) => assert.match(err.message, /deleted nothing/))
+      for (const op of [streamed, copied, unfinished, published]) {
+        assert.equal(await heldBlocks(phone, op.blobs), 3)
+      }
+      await phone.close()
+      phone = null
+    })
+  }
+
   await t.test('the first cleanup pass makes a missing list, also under the limit', async () => {
     const storage = folder()
     cpSync(original, storage, { recursive: true })

@@ -7,8 +7,10 @@ The script reads git and, optionally, the pull request description. It reports a
 changed assertion, a new skip marker, a longer time limit, a removed `timeout-minutes`, and a change to how the
 tests run. It cannot tell a correct change from a weakening, so every finding fails. A finding can be waived
 only by a declaration the author writes in the description (`Test-weakening: <path>:<line> -- <reason>`) AND a
-cross-maker review that approved the exact head: never a silent pass, never a self-approval. A declaration that
-does not parse, or that names no finding, fails the guard instead of being ignored.
+cross-maker review that approved the exact head: never a silent pass, never a self-approval. A declaration
+disposes of exactly what it names — the assertion change at that one path and line, and nothing else — so a
+removed test or a new skip on the same line is never waived by it. A declaration that does not parse, or that
+names no finding it can waive, fails the guard instead of being ignored.
 Exit 0: no finding (or every finding waived by an approved declaration). Exit 1: findings. Exit 2: git failed.
 In CI, check out the full history (`fetch-depth: 0`): the script needs the merge base of --base and --head.
 """
@@ -350,11 +352,15 @@ def scan(base, head):
     return sorted(set(found))
 
 def report(findings, waived=frozenset()):
-    """Print one line for each finding and one summary line; a waived finding is a notice, not an error."""
+    """Print one line for each finding and one summary line; a waived finding is a notice, not an error.
+
+    `waived` holds (path, line, kind) triples. A declaration waives one finding class at one line, so a
+    removed-test or new-skip finding on the same line is still reported and still fails.
+    """
     github = os.environ.get('GITHUB_ACTIONS') == 'true'
     open_findings = 0
     for f in findings:
-        is_waived = (f.path, f.line) in waived
+        is_waived = (f.path, f.line, f.kind) in waived
         open_findings += not is_waived
         if github:
             level = 'notice' if is_waived else 'error'
@@ -380,10 +386,12 @@ def main():
     for line in errors:
         print(f'test_guard: malformed declaration, expected "Test-weakening: <path>:<line> -- <reason>": {line}',
               file=sys.stderr)
-    keys = {(f.path, f.line) for f in findings}
-    for path, line in sorted(key for key in named if key not in keys):
-        print(f'test_guard: declaration names no finding: {path}:{line}', file=sys.stderr)
-    unknown = [key for key in named if key not in keys]
+    # A declaration disposes of exactly the finding class it names, at exactly the line it names, and of nothing
+    # else: it waives the assertion change it describes, never a removed test or a new skip that shares the line.
+    waivable = {(f.path, f.line) for f in findings if f.kind == 'assertion-changed'}
+    for path, line in sorted(key for key in named if key not in waivable):
+        print(f'test_guard: declaration names no finding it can waive: {path}:{line}', file=sys.stderr)
+    unknown = [key for key in named if key not in waivable]
     if errors or unknown:
         report(findings)
         return 1
@@ -391,9 +399,10 @@ def main():
     if named and not approved:
         print('test_guard: a declaration is inert without a cross-maker review that approves this exact head; '
               'the findings below stay red.', file=sys.stderr)
-    waived = {(f.path, f.line) for f in findings if (f.path, f.line) in named and approved}
+    waived = {(f.path, f.line, f.kind) for f in findings
+              if f.kind == 'assertion-changed' and (f.path, f.line) in named and approved}
     report(findings, waived)
-    return 1 if any((f.path, f.line) not in waived for f in findings) else 0
+    return 1 if any((f.path, f.line, f.kind) not in waived for f in findings) else 0
 
 if __name__ == '__main__':
     sys.exit(main())

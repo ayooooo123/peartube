@@ -189,3 +189,132 @@ test('a tests-only change to a runnable test does not exit 0', (t) => {
     0
   )
 })
+
+test('an Unrunnable: disposition for a test never excuses an unrelated src change', (t) => {
+  const { root, base } = setup(t, {})
+  const headFiles = {
+    'src/rate.js': 'export default 2;\n',
+    'test/fixtures/v050-linked.mjs': 'export default 2;\n'
+  }
+  write(root, headFiles)
+  const head = commit(root, 'head', Object.keys(headFiles))
+  // The named test is disposed of; the src change is not, so it still needs its own proof or No-proof reason.
+  expect(
+    run(
+      root,
+      [],
+      event(root, 'Unrunnable: test/fixtures/v050-linked.mjs -- run by node directly', base, head)
+    ),
+    1,
+    'Code changed without a new or modified test'
+  )
+  expect(
+    run(
+      root,
+      [],
+      event(
+        root,
+        'Unrunnable: test/fixtures/v050-linked.mjs -- run by node directly\nNo-proof: fixture only',
+        base,
+        head
+      )
+    ),
+    0
+  )
+})
+
+test('one malformed Unrunnable: line fails the body beside a well-formed one', (t) => {
+  const { root, base } = setup(t, { 'test/fixtures/helper.mjs': 'export const value = 1;\n' })
+  const headFiles = { 'test/fixtures/helper.mjs': 'export const value = 2;\n' }
+  write(root, headFiles)
+  const head = commit(root, 'head', Object.keys(headFiles))
+  expect(
+    run(
+      root,
+      [],
+      event(
+        root,
+        'Unrunnable: test/fixtures/helper.mjs -- run by node directly\n' +
+          'Unrunnable: test/fixtures/ghost.mjs -- names nothing changed',
+        base,
+        head
+      )
+    ),
+    1,
+    'Invalid disposition'
+  )
+})
+
+test('a deleted test path cannot fall into Skipping proof', (t) => {
+  const passing = `import test from 'node:test'\nimport assert from 'node:assert'\n\ntest('value', () => assert.equal(1, 1))\n`
+  const { root, base } = setup(t, { 'test/stream.test.js': passing })
+  git(root, ['rm', '-q', '--', 'test/stream.test.js'])
+  const head = commit(root, 'head', [])
+  const bare = run(root, [], event(root, '', base, head))
+  expect(bare, 1, 'test/stream.test.js')
+  assert.ok(!bare.out.includes('Skipping proof'), bare.out)
+  expect(
+    run(
+      root,
+      [],
+      event(
+        root,
+        'Unrunnable: test/stream.test.js -- removed; coverage moved to test/stream-v2.test.js',
+        base,
+        head
+      )
+    ),
+    0
+  )
+})
+
+test('an androidTest helper is exempt like a src/test helper', (t) => {
+  const { root, base } = setup(t, {})
+  const headFiles = {
+    'android/app/src/androidTest/kotlin/x/Fakes.kt': 'package x\n\nclass Fakes\n'
+  }
+  write(root, headFiles)
+  const head = commit(root, 'head', Object.keys(headFiles))
+  const r = run(root, [], event(root, 'No-proof: docs fixture', base, head))
+  expect(r, 0)
+  assert.ok(!r.out.includes('Fakes.kt'), r.out)
+})
+
+test('an androidTest helper does not excuse a src change beside it', (t) => {
+  const { root, base } = setup(t, {})
+  const headFiles = {
+    'android/app/src/androidTest/kotlin/x/Fakes.kt': 'package x\n\nclass Fakes\n',
+    'src/rate.js': 'export default 2;\n'
+  }
+  write(root, headFiles)
+  const head = commit(root, 'head', Object.keys(headFiles))
+  expect(
+    run(root, [], event(root, '', base, head)),
+    1,
+    'Code changed without a new or modified test'
+  )
+  expect(run(root, [], event(root, 'No-proof: docs fixture', base, head)), 0)
+})
+
+test('an androidTest instrumented suite is still demanded', (t) => {
+  const { root, base } = setup(t, {})
+  const headFiles = {
+    'android/app/src/androidTest/kotlin/x/DeviceTest.kt': 'package x\n\nclass DeviceTest\n'
+  }
+  write(root, headFiles)
+  const head = commit(root, 'head', Object.keys(headFiles))
+  expect(run(root, [], event(root, '', base, head)), 1, 'DeviceTest.kt')
+  expect(
+    run(
+      root,
+      [],
+      event(
+        root,
+        'Unrunnable: android/app/src/androidTest/kotlin/x/DeviceTest.kt -- needs a device\nNo-proof: androidTest only',
+        base,
+        head
+      )
+    ),
+    0
+  )
+})

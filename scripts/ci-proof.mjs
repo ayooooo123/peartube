@@ -73,10 +73,17 @@ function runFile(cwd, file) {
 const KOTLIN_TEST = /^android\/([\w-]+)\/src\/test\/.+Test\.kt$/
 // A changed test path this driver cannot run itself: a node test or e2e script under test/ that is not a runnable
 // *.test.js, an iOS XCTest suite, an Android instrumented suite, or a desktop test. Each one has to be named in the
-// description, so no test change rides in without a proof or an explicit disposition. Only tests are listed: an
-// android helper such as Fakes.kt under src/test is neither runnable nor a test, so it is not demanded.
+// description, so no test change rides in without a proof or an explicit disposition. Only tests are listed: a
+// helper under a test directory (for example Fakes.kt under src/test or src/androidTest) is neither runnable nor a
+// test, so it is not demanded — the same rule for both Kotlin test directories, and never an excuse for a change
+// beside it.
 const UNRUNNABLE_TEST =
-  /^(?:test\/.+\.(?:(?:test|e2e)\.(?:js|mjs|cjs)|mjs|cjs)|ios\/Tests\/.+\.swift|android\/[^/]+\/src\/androidTest\/.+|desktop\/tests\/.+)$/
+  /^(?:test\/.+\.(?:(?:test|e2e)\.(?:js|mjs|cjs)|mjs|cjs)|ios\/Tests\/.+\.swift|android\/[^/]+\/src\/androidTest\/.+Test\.kt|desktop\/tests\/.+)$/
+// A path whose change is a test change: a runnable node test, a Kotlin unit test, or a test this driver cannot run.
+const TEST_PATH = (file) =>
+  (file.startsWith('test/') && file.endsWith('.test.js')) ||
+  KOTLIN_TEST.test(file) ||
+  UNRUNNABLE_TEST.test(file)
 // JUnit and kotlin.test assertions; every other thrown type is not a regression proof.
 const ASSERTION =
   /^(?:java\.lang\.AssertionError|org\.junit\.ComparisonFailure|org\.junit\.internal\.ArrayComparisonFailure|junit\.framework\.(?:AssertionFailedError|ComparisonFailure)|org\.opentest4j\.AssertionFailedError)$/
@@ -241,8 +248,11 @@ function resultsAt(root, tree, revision, { files, kotlin }, overlay) {
 // Unrunnable: ios/Tests/WorkerRestartTests.swift -- The XCTest suite needs Xcode and a simulator, which this driver
 // has none of. The reason names what runs the file instead. The path must be one of the changed unrunnable paths and
 // the line must read "Unrunnable: <path> -- <reason>": a bare path, a typo or a line without " -- " names nothing.
+// Every directive line is validated on its own: one malformed line fails the body, so a well-formed line can never
+// hide a bad one.
 function unrunnable(lines, paths) {
   const named = new Set()
+  const invalid = []
   const sorted = [...paths].sort((a, b) => b.length - a.length)
   for (const line of lines) {
     if (!line.startsWith('Unrunnable:')) continue
@@ -250,12 +260,12 @@ function unrunnable(lines, paths) {
     const file = sorted.find((p) => rest.startsWith(`${p} -- `))
     const reason = file ? rest.slice(file.length + ' -- '.length).trim() : ''
     if (!file || !/[\p{L}\p{N}]/u.test(reason)) {
-      console.error(`Ignoring invalid unrunnable note: ${line}`)
+      invalid.push(line)
       continue
     }
     named.add(file)
   }
-  return named
+  return { named, invalid }
 }
 
 // Passes-on-main: test/a.test.js, test/b.test.js -- Both guard existing behaviour.
@@ -314,12 +324,19 @@ async function proof(base, head, pr) {
   ).split('\0')
   const files = [],
     kotlin = [],
-    unproven = []
+    unproven = [],
+    removed = []
   let codeChanged = false
   for (let i = 0; i + 1 < changes.length; i += 2) {
+    const status = changes[i]
     const file = changes[i + 1]
     codeChanged ||= /^(src|bin|android|ios|desktop)\//.test(file)
-    if (changes[i] === 'D') continue
+    if (status === 'D') {
+      // A deletion is a change, not an absence of one. A removed test path is seen here, so it can never fall
+      // into the "Skipping proof" branch below; it is named like a test this driver cannot run.
+      if (TEST_PATH(file)) removed.push(file)
+      continue
+    }
     if (file.startsWith('test/') && file.endsWith('.test.js')) files.push(file)
     else if (KOTLIN_TEST.test(file)) kotlin.push(file)
     else if (UNRUNNABLE_TEST.test(file)) unproven.push(file)
@@ -327,7 +344,7 @@ async function proof(base, head, pr) {
   const lines = (await description(pr)).split(/\r?\n/)
   // A path this driver cannot run gets no base/head row, so it has to be named. Validate every disposition before
   // any early return, so a No-proof reason or a test-only change cannot let a test change ride in unnamed.
-  const named = unrunnable(lines, unproven)
+  const { named, invalid } = unrunnable(lines, [...unproven, ...removed])
   const unnamed = unproven.filter((file) => !named.has(file))
   if (unnamed.length) {
     console.error(
@@ -336,18 +353,35 @@ async function proof(base, head, pr) {
     )
     return 1
   }
+  // A well-formed line cannot hide a malformed one: every Unrunnable: line must parse on its own.
+  if (invalid.length) {
+    console.error(
+      `Invalid disposition, expected "Unrunnable: <changed path> -- <what runs it instead>": ${invalid.join('; ')}`
+    )
+    return 1
+  }
   const all = [...files, ...kotlin]
   // A changed test is gated even when no code changed: a test-only change must be a proof or a disposition, never
-  // a silent pass. Only a change with nothing under code or tests skips.
-  if (!codeChanged && !all.length && !unproven.length) {
+  // a silent pass. A removed test path is a change too. Only a change with nothing under code or tests skips.
+  if (!codeChanged && !all.length && !unproven.length && !removed.length) {
     console.log(
       'No changes under src/, bin/, android/, ios/ or desktop/ and no changed test. Skipping proof.'
     )
     return 0
   }
   if (!all.length) {
-    // Only unrunnable tests changed: naming each one is its own disposition.
-    if (unproven.length) return 0
+    // Only unrunnable or removed tests changed, with no runnable one. A disposition disposes of exactly the path
+    // it names: every removed test path must be named, and an Unrunnable: line disposes of a test file and nothing
+    // else. A code change beside them still needs a runnable proof or its own No-proof: reason.
+    const undisposed = removed.filter((file) => !named.has(file))
+    if (undisposed.length) {
+      console.error(
+        `No disposition for ${undisposed.join(', ')}: a removed test path is a change, not an absence of one. ` +
+          'Name each path in the description as "Unrunnable: <path> -- <why it was removed>".'
+      )
+      return 1
+    }
+    if ((unproven.length || removed.length) && !codeChanged) return 0
     const reason = lines.find(
       (line) => line.startsWith('No-proof:') && /[\p{L}\p{N}]/u.test(line.slice('No-proof:'.length))
     )

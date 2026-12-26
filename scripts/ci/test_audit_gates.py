@@ -1589,6 +1589,14 @@ class TestWeakeningDisposition(unittest.TestCase):
             args += ["--approved-head", approved]
         return self._run_script("test_guard.py", args, self.repo)
 
+    def _fixture(self, base_files: dict[str, str], head_files: dict[str, str]) -> None:
+        """Point self.base and self.head at a fresh repo holding the given file contents."""
+        repo = self.tmp / "repo2"
+        git_init(repo)
+        self.base = git_commit(repo, base_files, "base", author_date="2026-12-20T00:00:00Z")
+        self.head = git_commit(repo, head_files, "head", author_date="2026-12-20T00:10:00Z")
+        self.repo = repo
+
     def test_finding_without_declaration_fails(self):
         proc = self._guard("")
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
@@ -1626,6 +1634,33 @@ class TestWeakeningDisposition(unittest.TestCase):
     def test_stale_approval_does_not_waive(self):
         proc = self._guard("Test-weakening: tests/thing.rs:2 -- unwraps a Result\n", approved=self.base)
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+
+    def test_approved_declaration_does_not_waive_a_new_skip_on_the_same_line(self):
+        # One line both changes the assertion and adds a skip: the declaration names the assertion, not the skip.
+        self._fixture(
+            {"tests/thing.rs": "fn t() {\n    assert_eq!(value(), 1);\n}\n"},
+            {"tests/thing.rs": "fn t() {\n    #[ignore] assert_eq!(unwrap(value()), 1);\n}\n"},
+        )
+        proc = self._guard("Test-weakening: tests/thing.rs:2 -- unwraps a Result\n", approved=self.head)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("new-skip", proc.stdout)
+        self.assertIn("(waived by an approved declaration)", proc.stdout)
+
+    def test_approved_declaration_does_not_waive_a_removed_test(self):
+        # A one-line test is removed: its removal and its assertion change land on the same head line.
+        self._fixture(
+            {
+                "tests/thing.rs": (
+                    "#[test]\nfn t() {\n    assert_eq!(value(), 1);\n}\n"
+                    "#[test]\nfn gone() { assert_eq!(other(), 2); }\n"
+                )
+            },
+            {"tests/thing.rs": "#[test]\nfn t() {\n    assert_eq!(value(), 1);\n}\n"},
+        )
+        proc = self._guard("Test-weakening: tests/thing.rs:4 -- removes gone()\n", approved=self.head)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("removed-test", proc.stdout)
+        self.assertIn("(waived by an approved declaration)", proc.stdout)
 
 
 if __name__ == "__main__":

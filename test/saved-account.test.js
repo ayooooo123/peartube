@@ -205,13 +205,19 @@ for (const newer of [false, true]) {
     const failed = createNode(opts, async (node) => {
       await node.close()
       if (newer) {
-        writeFileSync(store.file('identity.json'), JSON.stringify({ masterSeed: latest.masterSeed }))
+        writeFileSync(
+          store.file('identity.json'),
+          JSON.stringify({ masterSeed: latest.masterSeed })
+        )
       } else {
         chmodSync(store.storage, 0o500)
       }
       throw new Error('start rejected')
     })
-    await assert.rejects(failed.then((node) => node.close()), { code: 'ACCOUNT_ROLLBACK_FAILED' })
+    await assert.rejects(
+      failed.then((node) => node.close()),
+      { code: 'ACCOUNT_ROLLBACK_FAILED' }
+    )
     chmodSync(store.storage, 0o700)
     seedIs(store, newer ? latest : next)
     if (!newer) same(store.identity().previousSeeds.includes(old.masterSeed), true)

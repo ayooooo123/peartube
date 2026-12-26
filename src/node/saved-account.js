@@ -188,3 +188,32 @@ export function createSettingsAccount({ storage, account, wordsChannel, current,
     }
   }
 }
+
+// A node that fails partway through opening closes what it opened, so the same storage can be opened again.
+export async function runNodeStart(opts, open, finishStart = null) {
+  const undo = []
+  const replacement = opts.replaceAccount === true ? startReplacement() : null
+  try {
+    const node = await open(opts, undo, replacement)
+    // Once open, the worklet owns close(). Its peer API and first report can still reject the start.
+    undo.length = 0
+    return finishStart ? await finishStart(node) : node
+  } catch (err) {
+    for (const fn of undo.reverse()) {
+      try {
+        await fn()
+      } catch (closeErr) {
+        void closeErr
+      }
+    }
+    try {
+      replacement?.rollback()
+    } catch (failure) {
+      const message = 'Could not restore the previous account'
+      throw Object.assign(accountError('ACCOUNT_ROLLBACK_FAILED', message), { cause: failure })
+    }
+    throw err
+  } finally {
+    replacement?.clear()
+  }
+}

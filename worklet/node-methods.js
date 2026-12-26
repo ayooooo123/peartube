@@ -107,6 +107,7 @@ export function createNodeMethods({
     vaultUnlock: async (params) => {
       const n = await current()
       const res = n.unlockVault(params)
+      await n.whenChannelReady?.()
       send({ event: 'vault', vault: res.status })
       update()
       return res

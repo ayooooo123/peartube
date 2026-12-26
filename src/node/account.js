@@ -33,7 +33,8 @@ import {
 import {
   WORKLET_ACCOUNT_STORAGE_OPTS,
   announceAccountWakeup,
-  createAccountFlush
+  createAccountFlush,
+  selectAccountNamespace
 } from './account-flush.js'
 import { applied } from './channel.js'
 import { dryRunAccountOp } from './dry-run.js'
@@ -189,40 +190,14 @@ export async function createAccountSync(ctx) {
     currentAccountKey = targetAccKey
     blindMirror = canBlind
 
-    const legacyNs = accountStore.namespace('account')
-    const probeLocal = legacyNs.get({ name: 'local', active: false })
-    await probeLocal.ready()
-    let localHex = b4a.toString(probeLocal.key, 'hex')
-    let hasLocal = probeLocal.length > 0
-    const legacyRef = await probeLocal.getUserData('referrer')
-    await probeLocal.close()
-    const refHex = legacyRef ? b4a.toString(legacyRef, 'hex') : ''
-
     const founded = ctx.identity.foundedKey() || meta?.founded || ''
-    let ns = legacyNs
-    const legacyHasOtherFounder = Boolean(founded && idVault && founded !== idVault.channelKey)
-    let matchesLegacy =
-      (!hasLocal && !refHex && !legacyHasOtherFounder) ||
-      refHex === targetAccKey ||
-      localHex === targetAccKey
-    if (!matchesLegacy && hasLocal && !refHex) {
-      const tb = legacyNs.get({ key: b4a.from(targetAccKey, 'hex'), active: false })
-      await tb.ready()
-      matchesLegacy = Boolean(
-        (await tb.getUserData('autobee/local')) || (await tb.getUserData('autobase/local'))
-      )
-      await tb.close()
-    }
-    if (!matchesLegacy) {
-      await legacyNs.close()
-      ns = accountStore.namespace(`account:${targetAccKey}`)
-      const probeNs = ns.get({ name: 'local', active: false })
-      await probeNs.ready()
-      localHex = b4a.toString(probeNs.key, 'hex')
-      hasLocal = probeNs.length > 0
-      await probeNs.close()
-    }
+    const { ns, localHex, hasLocal, matchesLegacy } = await selectAccountNamespace(accountStore, {
+      targetAccKey,
+      founded,
+      idVault
+    })
 
+    await ctx.channel.whenReady?.()
     if (cancelled()) return
     const ownName = `account:${targetAccKey}`
     const names = matchesLegacy ? ['account', ownName] : [ownName, 'account']

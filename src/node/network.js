@@ -169,7 +169,7 @@ export async function createNetwork(ctx) {
     trackConn(conn, isPrivate ? traffic.private : traffic.public, peerInfo)
     notePeer(conn, peerInfo)
     conn.once('close', () => notePeer(conn, peerInfo))
-    if (isPrivate) ctx.channel.channel.update().catch(() => {})
+    if (isPrivate) ctx.channel.channel?.update().catch(() => {})
   })
   swarm.on('update', () => {
     for (const [conn, info] of peerInfos) ctx.replication.grantScopeOnPeerTopics(conn, info)

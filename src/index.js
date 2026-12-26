@@ -9,7 +9,7 @@ import { createStorage } from './node/storage.js'
 import { createLocalDb } from './node/local-db.js'
 import { createRuntimeGuards } from './node/runtime-guards.js'
 import { createIdentity } from './node/identity.js'
-import { accountError, startReplacement } from './node/saved-account.js'
+import { runNodeStart } from './node/saved-account.js'
 import { createReplication } from './node/replication.js'
 import { createChannel } from './node/channel.js'
 import { createBlobs } from './node/blobs.js'
@@ -66,32 +66,8 @@ export function followedSources(list) {
 }
 
 // A node that fails partway through opening closes what it opened, so the same storage can be opened again.
-export async function createNode(opts, finishStart = null) {
-  const undo = []
-  const replacement = opts.replaceAccount === true ? startReplacement() : null
-  try {
-    const node = await openNode(opts, undo, replacement)
-    // Once open, the worklet owns close(). Its peer API and first report can still reject the start.
-    undo.length = 0
-    return finishStart ? await finishStart(node) : node
-  } catch (err) {
-    for (const fn of undo.reverse()) {
-      try {
-        await fn()
-      } catch (err) {
-        void err
-      }
-    }
-    try {
-      replacement?.rollback()
-    } catch (failure) {
-      const message = 'Could not restore the previous account'
-      throw Object.assign(accountError('ACCOUNT_ROLLBACK_FAILED', message), { cause: failure })
-    }
-    throw err
-  } finally {
-    replacement?.clear()
-  }
+export function createNode(opts, finishStart = null) {
+  return runNodeStart(opts, openNode, finishStart)
 }
 
 async function openNode(
@@ -287,23 +263,26 @@ async function openNode(
   }
 
   async function identity() {
+    await ctx.channel.whenReady?.()
     const isGuest = Boolean(ctx.channel.isGuest)
     const [ep, role, rawWriters] = await Promise.all([
       ctx.channel.currentChannelEpoch(),
       ctx.channel.localRole(),
       ctx.channel.listWriters()
     ])
+    const ch = ctx.channel.channel
     const access = isGuest ? null : ctx.identity.epochAccess(ep, ctx.channel.primaryKey)
     const writers = isGuest ? [] : await overlayDeviceNames(ctx, rawWriters)
     return {
       channel: isGuest ? '' : ctx.channel.primaryKey,
       founded: ctx.identity.foundedKey() || '',
-      writer: b4a.toString(ctx.channel.channel.local.key, 'hex'),
+      writer: ch ? b4a.toString(ch.local.key, 'hex') : '',
       role,
       writable:
         !isGuest &&
+        !ctx.channel.waitsForUnlock?.() &&
         !ctx.channel.waitsForCopy() &&
-        Boolean(ctx.channel.channel.writable || role === 'owner'),
+        Boolean(ch?.writable || role === 'owner'),
       ...ctx.identity.vaultIdentityFields(),
       guest: isGuest,
       writers,
@@ -482,6 +461,7 @@ async function openNode(
       if (ctx.life.closing) throw new Error('Node closing')
       return ctx.identity.unlockVault(creds)
     },
+    whenChannelReady: () => ctx.channel.whenReady?.() || Promise.resolve(),
     lockVault: ctx.identity.lockVault,
     addVaultSlot: ctx.identity.addVaultSlot,
     removeVaultSlot: ctx.identity.removeVaultSlot,

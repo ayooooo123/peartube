@@ -942,6 +942,7 @@ export async function createBlobs(ctx) {
   async function hydrateOwned() {
     const candidates = new Set()
     const channel = ctx.channel.channel
+    if (!channel) return
     const primaryKey = ctx.channel.primaryKey
     const writer = b4a.toString(channel.local.key, 'hex')
     try {

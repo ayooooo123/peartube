@@ -495,6 +495,7 @@ export function createIdentity({
     ensureVault,
     markAccountUsed,
     ensureVaultPersisted,
+    newChannelKey: () => newChannel,
     seedIsNew: () => Boolean(newChannel) && idVault?.channelKey === newChannel,
     beginSeedSwitch,
     foundedKey: () => foundedKey,

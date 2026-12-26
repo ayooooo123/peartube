@@ -332,3 +332,42 @@ function channelKeyOf(seed) {
   id.zeroize()
   return key
 }
+
+export function buildStartOptions({
+  storageDir,
+  opts,
+  settings,
+  masterSeed,
+  vaultKey,
+  carryVaultKey,
+  replaceAccount,
+  guest,
+  keyPair,
+  workletNode,
+  streamServer,
+  onchange
+}) {
+  return {
+    storage: storageDir,
+    tracker: opts.tracker,
+    mnemonic: opts.mnemonic,
+    masterSeed: masterSeed || opts.masterSeed || null,
+    vaultKey: vaultKey || carryVaultKey || null,
+    bestEffortVaultKey: Boolean(!vaultKey && carryVaultKey),
+    join: opts.join,
+    found: Boolean(settings?.found),
+    replaceAccount: replaceAccount === true,
+    guest: Boolean(guest),
+    sources: opts.sources,
+    relayThrough: opts.relayThrough,
+    bootstrap: opts.bootstrap,
+    privateRouting: opts.privateRouting,
+    metaSources: opts.metaSources,
+    p2pOnlyMetadata: opts.p2pOnlyMetadata,
+    seedFullMetadata: opts.seedFullMetadata,
+    keyPair,
+    ...workletNode,
+    streamServer,
+    onchange
+  }
+}

@@ -31,6 +31,7 @@ import {
   resolvePeerStorage
 } from '../src/cast.js'
 import {
+  buildStartOptions,
   createDebouncedUpdate,
   createQueue,
   ipv4s,
@@ -382,29 +383,20 @@ const methods = {
       const adopt = !keepCurrentStorage && !guest
       openStartStorage(storageDir, adopt && { ...opts, masterSeed: masterSeed || opts.masterSeed })
       lastSettings = nextSettings
-      const startOptions = {
-        storage: storageDir,
-        tracker: opts.tracker,
-        mnemonic: opts.mnemonic,
-        masterSeed: masterSeed || opts.masterSeed || null,
-        vaultKey: vaultKey || carryVaultKey || null,
-        bestEffortVaultKey: Boolean(!vaultKey && carryVaultKey),
-        join: opts.join,
-        found: Boolean(settings?.found),
-        replaceAccount: replaceAccount === true,
-        guest: Boolean(guest),
-        sources: opts.sources,
-        relayThrough: opts.relayThrough,
-        bootstrap: opts.bootstrap,
-        privateRouting: opts.privateRouting,
-        metaSources: opts.metaSources,
-        p2pOnlyMetadata: opts.p2pOnlyMetadata,
-        seedFullMetadata: opts.seedFullMetadata,
+      const startOptions = buildStartOptions({
+        storageDir,
+        opts,
+        settings,
+        masterSeed,
+        vaultKey,
+        carryVaultKey,
+        replaceAccount,
+        guest,
         keyPair: useReceiverKey && castStorage ? receiverKeyPair(castStorage) : null,
-        ...workletNode,
+        workletNode,
         streamServer: !isHrpcClient(),
         onchange: update
-      }
+      })
       return createNode(startOptions, async (opened) => {
         try {
           attachNode(opened, 'app')

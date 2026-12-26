@@ -22,6 +22,8 @@ export async function overlayDeviceNames(ctx, writers) {
 export async function recordSelfDeviceLink(ctx, preferredName = '') {
   if (!ctx.account || ctx.identity.isVaultLocked() || !ctx.identity.idVault) return
   try {
+    await ctx.channel.whenReady?.()
+    if (!ctx.channel.channel) return
     const selfChannel = b4a.toString(ctx.channel.channel.local.key, 'hex')
     const selfAccount = ctx.account.localWriterKey?.() || ''
     if (!HEX64.test(selfChannel) || !HEX64.test(selfAccount)) return
@@ -43,7 +45,8 @@ export async function recordSelfDeviceLink(ctx, preferredName = '') {
 
 // This device joins the channel of `nextVault`, when that is the channel that is open.
 export async function claimChannel(ctx, nextVault, alias) {
-  if (nextVault.channelKey !== ctx.channel.primaryKey) {
+  await ctx.channel.whenReady?.()
+  if (nextVault.channelKey !== ctx.channel.primaryKey || !ctx.channel.channel) {
     return { claimed: false, reopenNeeded: true, channel: nextVault.channelKey }
   }
   const writerHex = b4a.toString(ctx.channel.channel.local.key, 'hex')

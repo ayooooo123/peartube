@@ -425,7 +425,7 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
       if (announced.size >= MAX_ANNOUNCED) break
       announceContent(hex)
     }
-    if (ctx.channel.usePrimary()) {
+    if (ctx.channel.usePrimary() && ctx.channel.channel) {
       joinOverlayTopic(
         `channel:${ctx.channel.primaryKey}`,
         ctx.channel.channel.key,

@@ -1,3 +1,5 @@
+import b4a from 'b4a'
+
 // Drains sealed-pending offline account writes once the vault unlocks and the Account Autobee is writable.
 export const WORKLET_ACCOUNT_STORAGE_OPTS = {
   writeBufferSize: 4 * 1024 * 1024,
@@ -105,4 +107,40 @@ export function announceAccountWakeup(accountWakeup, accountBee) {
       // ast-grep-ignore: js-no-empty-catch -- wakeup broadcast is best-effort
     } catch {}
   }
+}
+
+export async function selectAccountNamespace(accountStore, { targetAccKey, founded, idVault }) {
+  const legacyNs = accountStore.namespace('account')
+  const probeLocal = legacyNs.get({ name: 'local', active: false })
+  await probeLocal.ready()
+  let localHex = b4a.toString(probeLocal.key, 'hex')
+  let hasLocal = probeLocal.length > 0
+  const legacyRef = await probeLocal.getUserData('referrer')
+  await probeLocal.close()
+  const refHex = legacyRef ? b4a.toString(legacyRef, 'hex') : ''
+
+  let ns = legacyNs
+  const legacyHasOtherFounder = Boolean(founded && idVault && founded !== idVault.channelKey)
+  let matchesLegacy =
+    (!hasLocal && !refHex && !legacyHasOtherFounder) ||
+    refHex === targetAccKey ||
+    localHex === targetAccKey
+  if (!matchesLegacy && hasLocal && !refHex) {
+    const tb = legacyNs.get({ key: b4a.from(targetAccKey, 'hex'), active: false })
+    await tb.ready()
+    matchesLegacy = Boolean(
+      (await tb.getUserData('autobee/local')) || (await tb.getUserData('autobase/local'))
+    )
+    await tb.close()
+  }
+  if (!matchesLegacy) {
+    await legacyNs.close()
+    ns = accountStore.namespace(`account:${targetAccKey}`)
+    const probeNs = ns.get({ name: 'local', active: false })
+    await probeNs.ready()
+    localHex = b4a.toString(probeNs.key, 'hex')
+    hasLocal = probeNs.length > 0
+    await probeNs.close()
+  }
+  return { ns, localHex, hasLocal, matchesLegacy }
 }

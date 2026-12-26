@@ -418,10 +418,10 @@ test(
 // A start with a locked vault may open only the channel of the account in vault.enc. `founded` in identity.json can
 // still name the account this device had before the link: the two files then disagree, and `founded` decides nothing.
 // Only the store can say which channel this device holds: blocks of the vault's channel mean the account is here.
-async function linkedOverVault(t, { killed }) {
+async function linkedOverVault(t, { killed, found = false }) {
   const { device, first, app, vaultKey } = await makeVaultDevice(t)
   const theirs = madeUpAccount()
-  const words = { tracker: '', mnemonic: theirs.mnemonic }
+  const words = found ? created(theirs) : { tracker: '', mnemonic: theirs.mnemonic }
   if (killed) {
     await app.killAt({ file: 'vault.enc', when: 'after', nth: 1 })
     const { error } = await app.start(words, { vaultKey, replaceAccount: true })
@@ -509,6 +509,95 @@ test(
       'a linked device never writes the log of the creator'
     )
     await locked.close()
+  }
+)
+
+test(
+  'two locked starts after a killed Create over a vault write nothing and same-process unlock founds the new channel',
+  { timeout: 60_000 },
+  async (t) => {
+    const { device, first, theirs, vaultKey } = await linkedOverVault(t, {
+      killed: true,
+      found: true
+    })
+    const firstLocked = await device.open()
+    const firstStart = await firstLocked.start(NO_SETTINGS)
+    assert.equal(firstStart.error, undefined)
+    assert.notEqual(
+      firstStart.result?.channel,
+      first.channel,
+      'the channel of the account before Create never opens'
+    )
+    assert.equal(
+      firstStart.result?.channel,
+      theirs.channel,
+      'the vault names the channel of the account'
+    )
+    assert.equal(firstStart.result?.writer, '', 'no core or local log is opened while locked')
+    assert.equal(firstStart.result?.writable, false, 'nothing is written while the vault is locked')
+    assert.equal(
+      firstStart.result?.channelProblem,
+      'waits-for-vault-unlock',
+      'the app can say why nothing shows while locked'
+    )
+    await firstLocked.close()
+
+    const afterFirstLocked = await blocksOf(device.dir, [first.channel, theirs.channel])
+    assert.equal(
+      afterFirstLocked[theirs.channel],
+      'no log',
+      'nothing for the new channel is written to the store while locked'
+    )
+    assert.ok(afterFirstLocked[first.channel] > 0, 'the log of the old account stays untouched')
+
+    const secondLocked = await device.open()
+    const secondStart = await secondLocked.start(NO_SETTINGS)
+    assert.equal(secondStart.error, undefined)
+    assert.equal(secondStart.result?.channel, theirs.channel)
+    assert.equal(secondStart.result?.writer, '')
+    assert.equal(secondStart.result?.writable, false)
+    assert.equal(secondStart.result?.channelProblem, 'waits-for-vault-unlock')
+
+    assert.equal((await secondLocked.call('vaultUnlock', { vmkHex: vaultKey })).error, undefined)
+    const afterUnlock = await secondLocked.call('status')
+    assert.equal(afterUnlock.result?.writable, true, 'unlock opens the new channel writable')
+    assert.equal(afterUnlock.result?.channelProblem, '', 'the locked problem clears on unlock')
+    await assertFounded(secondLocked, afterUnlock, theirs.channel)
+    await secondLocked.close()
+
+    const afterPublish = await blocksOf(device.dir, [theirs.channel])
+    assert.ok(afterPublish[theirs.channel] > 0, 'the genesis log holds the published records')
+  }
+)
+
+test(
+  'a locked start after a killed Create over a vault opens no old account and an unlocked restart founds the new one',
+  { timeout: 60_000 },
+  async (t) => {
+    const { device, first, theirs, vaultKey } = await linkedOverVault(t, {
+      killed: true,
+      found: true
+    })
+    const locked = await device.open()
+    const { result, error } = await locked.start(NO_SETTINGS)
+    assert.equal(error, undefined)
+    assert.notEqual(
+      result?.channel,
+      first.channel,
+      'the channel of the account before Create never opens'
+    )
+    assert.equal(result?.channel, theirs.channel, 'the vault names the channel of the account')
+    assert.equal(result?.writer, '', 'no core or local log is opened while locked')
+    assert.equal(result?.writable, false, 'nothing is written while the vault is locked')
+    assert.equal(result?.channelProblem, 'waits-for-vault-unlock')
+    await locked.close()
+
+    const whileLocked = await blocksOf(device.dir, [theirs.channel])
+    assert.equal(whileLocked[theirs.channel], 'no log')
+
+    const unlocked = await device.open()
+    await assertFounded(unlocked, await unlocked.start(NO_SETTINGS, { vaultKey }), theirs.channel)
+    await unlocked.close()
   }
 )
 

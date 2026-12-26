@@ -93,15 +93,18 @@ export function createNodeRuntime(ctx) {
       rxBytes,
       contributingPeers
     )
-    const writerHex = b4a.toString(ctx.channel.channel.local.key, 'hex')
+    const ch = ctx.channel.channel
+    const writerHex = ch ? b4a.toString(ch.local.key, 'hex') : ''
     const isGuest = Boolean(ctx.channel.isGuest)
     const showPrimary = !isGuest && (ctx.channel.usePrimary() || ctx.channel.hasEntries())
+    const waitsForUnlock = Boolean(ctx.channel.waitsForUnlock?.())
     const waitsForCopy = ctx.channel.waitsForCopy()
     const writable =
       !isGuest &&
+      !waitsForUnlock &&
       !waitsForCopy &&
       Boolean(
-        ctx.channel.channel.writable ||
+        ch?.writable ||
         writerHex === ctx.channel.primaryKey ||
         ctx.identity.idVault?.channelKey === ctx.channel.primaryKey
       )
@@ -113,7 +116,11 @@ export function createNodeRuntime(ctx) {
       ...ctx.identity.accountStatus(),
       writable,
       // Why this device cannot publish now, '' when it can or when it only follows the channel.
-      channelProblem: waitsForCopy ? 'waits-for-channel-copy' : '',
+      channelProblem: waitsForUnlock
+        ? 'waits-for-vault-unlock'
+        : waitsForCopy
+          ? 'waits-for-channel-copy'
+          : '',
       blobs: ctx.blobs.blobsKey,
       blobBytes,
       cachedBytes,
@@ -146,8 +153,9 @@ export function createNodeRuntime(ctx) {
       out.push({ key, kind, length, byteLength })
     }
     const ch = ctx.channel.channel
-    const hasChannelData =
-      ch.bootstrap.length > 0 && (ctx.channel.hasEntries() || ctx.blobs.ownedBlobs.size > 0)
+    const hasChannelData = Boolean(
+      ch && ch.bootstrap.length > 0 && (ctx.channel.hasEntries() || ctx.blobs.ownedBlobs.size > 0)
+    )
     if (hasChannelData) {
       pushCore(ctx.channel.primaryKey, 'channel', ch.bootstrap.length, ch.bootstrap.byteLength)
     }

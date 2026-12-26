@@ -68,7 +68,7 @@ REPO = "https://github.com/ayooooo123/peartube-native"
 NATIVE_RAW = "https://raw.githubusercontent.com/ayooooo123/peartube-native"
 CONTRACT = ("src", "bin", "worklet/worker.js", ":!src/ui.js")
 FULL_HASH = re.compile(r"[0-9a-f]{40}")
-JUSTIFICATION = re.compile(r"^[ \t]*(?:[-*][ \t]+)?Pending-jsRef:[ \t]+([^\r\n]+)$", re.MULTILINE)
+JUSTIFICATION = re.compile(r"^[ \t]*(?:[-*][ \t]+)?Pending-jsRef:[ \t]+([^\r\n]+)\r?$", re.MULTILINE)
 SHA_TOKEN = re.compile(r"(?<![0-9a-zA-Z_])[0-9a-fA-F]{9,40}(?![0-9a-zA-Z_])")
 MAIN_WORD = re.compile(r"\bmain\b", re.IGNORECASE)
 PINNED = ("release", "commit", "jsRef", "abiVersion", "assets")
@@ -508,14 +508,8 @@ def cmd_check(args):
     if not jsref:
         print("native.lock has no jsRef.")
         return 1 if rust else 0
-    exists = subprocess.run(
-        ["git", "-C", str(ROOT), "cat-file", "-e", f"{jsref}^{{commit}}"],
-        capture_output=True, text=True,
-    )
-    if exists.returncode != 0:
-        print(f"jsRef {jsref[:9]} is not in this checkout's history; fetch it to check the engine contract.")
-        return 1 if rust else 0
-    require_on_main(jsref, "native.lock jsRef")
+    # An absent pin fails in every mode: a check must not pass when the pin it checks is missing.
+    require_jsref(jsref)
     diff = subprocess.run(
         ["git", "-C", str(ROOT), "diff", "--name-only", jsref, "HEAD", "--", *CONTRACT],
         capture_output=True, text=True,

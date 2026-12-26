@@ -400,6 +400,15 @@ test('a pending JS_REF off app main needs the pull request justification', (t) =
     base
   )
   assert.equal(justified.status, 0, justified.stdout + justified.stderr)
+
+  // The same justification with CRLF line endings is just as valid: a `\r` before the newline is
+  // the line separator, not part of the justification line.
+  const justifiedCrlf = checkJustified(
+    `Pending-jsRef: ${changed.slice(0, 9)} is an unmerged app commit; it moves to app main when this change lands.\r\nDetails\r\n`,
+    '--pr',
+    base
+  )
+  assert.equal(justifiedCrlf.status, 0, justifiedCrlf.stdout + justifiedCrlf.stderr)
 })
 
 test('a lock-only PR that sets an off-main or invalid pending JS_REF fails without justification', (t) => {
@@ -470,7 +479,8 @@ test('a jsRef missing from history is a clear error', (t) => {
     { 'src/a.js': 'a2\n', 'native.lock': lock({ jsRef: missing }) },
     'pin a commit this repo lacks'
   )
-  for (const args of [['--main'], ['--pr', base]]) {
+  // Every mode fails: a check must not pass when the pin it checks is absent, plain mode included.
+  for (const args of [[], ['--strict'], ['--main'], ['--pr', base]]) {
     const res = check(...args)
     assert.equal(res.status, 1, res.stdout + res.stderr)
     assert.match(
@@ -478,4 +488,11 @@ test('a jsRef missing from history is a clear error', (t) => {
       new RegExp(`native\\.lock jsRef ${missing} is not in this checkout's history`)
     )
   }
+})
+
+test('a present jsRef on app main with no contract change passes in plain mode', (t) => {
+  const { check } = fixture(t)
+  const res = check()
+  assert.equal(res.status, 0, res.stdout + res.stderr)
+  assert.match(res.stdout, /engine contract unchanged since jsRef/)
 })

@@ -60,7 +60,9 @@ async function assertCanWrite(node, id) {
   assert.equal(status.writer, channelKey, 'writes in the log of the creator')
   assert.equal(status.writable, true)
   assert.equal(status.channelProblem, '')
-  assert.equal((await node.accountSyncStatus()).problem, '')
+  const account = await node.accountSyncStatus()
+  assert.equal(account.problem, '')
+  assert.equal(account.writable, true, 'the account status agrees: a write lands on this device')
   await node.accountPut(`watch:${id}`, row(id))
   assert.ok(await node.accountGet(`watch:${id}`))
 }
@@ -70,7 +72,9 @@ async function assertWaits(node) {
   assert.notEqual(status.writer, status.channel, 'never writes in the log of the creator')
   assert.equal(status.writable, false)
   assert.equal(status.channelProblem, 'waits-for-channel-copy')
-  assert.equal((await node.accountSyncStatus()).problem, 'waits-for-device')
+  const account = await node.accountSyncStatus()
+  assert.equal(account.problem, 'waits-for-device')
+  assert.equal(account.writable, false, 'a device that waits for its first record cannot save')
 }
 
 for (const [app, { create, later }] of Object.entries(APPS)) {

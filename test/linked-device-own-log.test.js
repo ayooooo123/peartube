@@ -347,10 +347,16 @@ test('an account log with two histories takes no more entries, also after a rest
   for (const storage of stores) {
     nodes.push(await createNode({ bootstrap: testnet.bootstrap, storage }))
   }
-  const refused = (node) =>
-    assert.rejects(node.accountPut('watch:after', position('after')), {
+  const refused = async (node) => {
+    await assert.rejects(node.accountPut('watch:after', position('after')), {
       code: 'ACCOUNT_LOG_DAMAGED'
     })
+    assert.equal(
+      (await node.accountSyncStatus()).writable,
+      false,
+      'a damaged log takes no write, and the status has to say so'
+    )
+  }
   for (const node of nodes) {
     await until('the damage is seen', async () => {
       return (await node.accountSyncStatus()).problem === 'log-damaged'

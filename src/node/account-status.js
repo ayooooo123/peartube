@@ -17,6 +17,22 @@ export const damagedError = () =>
 // Whether a write can be indexed now. A device that holds the account's records admits its own log without a peer.
 export const canIndex = (bee, peers) => bee.writable || peers > 0 || !isEmptyViewHead(bee)
 
+// Whether a write is admitted right now, by the same conditions the write path checks. A damaged log, a device that
+// still waits for its first record with no peer to index it, a locked vault and a closing or suspended life all
+// answer false, so a caller that saves on this flag never meets a rejection.
+function writableNow(ctx, { bee, blindMirror, damaged, peers }) {
+  return Boolean(
+    bee &&
+    !blindMirror &&
+    !damaged &&
+    !ctx.life.closing &&
+    !ctx.life.suspended &&
+    !ctx.identity.isVaultLocked() &&
+    ctx.identity.idVault &&
+    canIndex(bee, peers + ctx.net.peerConns.size)
+  )
+}
+
 async function countRecords(bee) {
   let count = 0
   try {
@@ -43,7 +59,7 @@ export async function accountStatus(ctx, session) {
   return {
     open: Boolean(now.bee),
     problem: accountProblem(now),
-    writable: Boolean(now.bee && !now.blindMirror && (now.bee.writable || ctx.identity.idVault)),
+    writable: writableNow(ctx, now),
     blindMirror: now.blindMirror,
     accountKey: now.accountKey,
     authenticatedPeers: now.peers,

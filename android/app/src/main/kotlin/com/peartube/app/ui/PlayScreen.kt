@@ -146,6 +146,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.peartube.app.AppModel
 import com.peartube.app.BufferingStallTracker
 import com.peartube.app.ResumeSeekController
+import com.peartube.app.TorrentStartStep
+import com.peartube.app.torrentStartStep
 import com.peartube.app.copyableVideoSourceLink
 import com.peartube.app.discoverBufferingStallTracker
 import com.peartube.app.isBitTorrentStream
@@ -253,6 +255,11 @@ fun VideoSessionHost(
     }
     val isBitTorrent = liveEntry.isBitTorrentStream
     var handle by remember { mutableLongStateOf(0L) }
+    // A BitTorrent stream waits for its first piece across the player reopens torrentStartStep asks for, so the
+    // clock and the "Finding peers" label belong to the stream, not to one player.
+    var torrentReopens by remember(playbackId, liveEntry.streamUrl) { mutableIntStateOf(0) }
+    var torrentWaitStartMs by remember(playbackId, liveEntry.streamUrl) { mutableLongStateOf(0L) }
+    var torrentWaitLabel by remember(playbackId, liveEntry.streamUrl) { mutableStateOf<String?>(null) }
     var openError by remember { mutableStateOf<String?>(null) }
     var state by remember { mutableStateOf(PlayerState()) }
     var lastGoodPositionMs by remember(playbackId, entry.key) { mutableLongStateOf(startPositionMs ?: 0L) }
@@ -289,7 +296,13 @@ fun VideoSessionHost(
         }
     }
 
-    DisposableEffect(playbackId, liveEntry.streamUrl, isBitTorrent) {
+    // A stationary slot won't report bounds again. open() retires the old views and reuses
+    // their frame and mini mode; close() forgets both, so only close when the host leaves.
+    DisposableEffect(host) {
+        onDispose { host.close() }
+    }
+
+    DisposableEffect(host, playbackId, liveEntry.streamUrl, isBitTorrent, torrentReopens) {
         model.playStarted = false
         openError = null
         model.setPlayerActive(true)
@@ -361,10 +374,8 @@ fun VideoSessionHost(
                 }
                 model.recordWatchProgress(liveEntry, finalPos, latestState.durationMs, forceSync = true)
             }
-            onMiniCutoutProviderChanged(null)
             val opened = handle
             handle = 0L
-            host.close()
             if (opened != 0L) NativePlayer.close(opened)
         }
     }
@@ -570,6 +581,7 @@ fun VideoSessionHost(
         var waitingSince = SystemClock.uptimeMillis()
         var healthySince = 0L
         var markedHealthy = false
+        // BitTorrent has its own start budget (torrentStartStep); this one is for every other source.
         val startTimeoutMs = if (liveEntry.sourceKind == "external") 35_000L else 90_000L
         val startTimeoutMsg = if (liveEntry.sourceKind == "external") {
             "Upstream stream timed out waiting to start."
@@ -590,6 +602,29 @@ fun VideoSessionHost(
         var stallRecoveryTriggered = false
         while (true) {
             val st = PlayerState.parse(NativePlayer.state(h))
+            if (isBitTorrent && st.positionMs == 0L && st.durationMs == null) {
+                val now = SystemClock.uptimeMillis()
+                if (torrentWaitStartMs == 0L) torrentWaitStartMs = now
+                when (val step = torrentStartStep(st.error, now - torrentWaitStartMs)) {
+                    is TorrentStartStep.Wait -> torrentWaitLabel = step.label
+                    is TorrentStartStep.Reopen -> {
+                        // The error never reaches `state`, so recovery does not tear the stream down and reconnect.
+                        torrentWaitLabel = step.label
+                        Log.i("PearTubePlayer", "BitTorrent first piece is late; reopening the same stream (${step.label})")
+                        torrentReopens++
+                        break
+                    }
+                    is TorrentStartStep.GiveUp -> {
+                        torrentWaitLabel = null
+                        if (openError == null) openError = step.reason
+                        handle = 0L
+                        endTorrentStart(model, h, NativePlayer::close)
+                        break
+                    }
+                }
+            } else {
+                torrentWaitLabel = null
+            }
             st.displayAspect?.let { host.fit(it) }
             st.videoFps?.let { host.matchFrameRate(it) }
             host.shown(st.positionMs)
@@ -1272,7 +1307,7 @@ fun VideoSessionHost(
                     val src = ext?.discoverSource.orEmpty().trim()
                     val prov = ext?.provider.orEmpty().trim()
                     when {
-                        isBitTorrent -> "Connecting to BitTorrent peers…"
+                        prov.equals("bittorrent", ignoreCase = true) -> torrentWaitLabel ?: "Finding BitTorrent peers…"
                         src.isNotEmpty() -> {
                             val nice = src.replaceFirstChar { it.uppercaseChar() }
                             val q = ext?.selectedQualityId.orEmpty().trim()
@@ -2226,6 +2261,7 @@ internal fun MiniPlayerContent(
         // Provide live cutout coordinates read directly in App's draw pass so BlendMode.Clear
         // stays locked to the exact same frame as FloatingVideoMiniPlayer and SurfaceView.
         // Size is read from state too, so the cutout follows every frame of the enlarge animation.
+        // The cutout belongs to the mounted mini player, even while a timeout replaces its native handle.
         DisposableEffect(onCutoutProviderChanged, cornerRadiusPx) {
             onCutoutProviderChanged {
                 val pos = if (initialized) posAnim.value else latestTargetOffset
@@ -2616,6 +2652,16 @@ fun PlayScreen(model: AppModel, host: PlayerHost, entry: Entry, startPositionMs:
     )
 }
 
+
+/**
+ * Ends a BitTorrent stream whose start budget ran out. [close] frees the player, so a piece that lands later
+ * cannot start playback behind the error. The video then reports itself stopped, not buffering, so the media
+ * service drops its wake lock.
+ */
+internal fun endTorrentStart(model: AppModel, handle: Long, close: (Long) -> Unit) {
+    close(handle)
+    model.updateVideoPlaybackState(playing = false, displayAspect = null, buffering = false)
+}
 
 private fun resolutionTier(w: Int?, h: Int?): String? {
     if (w == null || h == null || w <= 0 || h <= 0) return null

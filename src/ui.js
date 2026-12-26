@@ -2831,15 +2831,18 @@ function jobItem (j) {
   const moving = j.status === 'running' || j.status === 'copying'
   const pct = j.total ? Math.min(100, Math.round((j.bytes || 0) / j.total * 100)) : null
   const verb = j.status === 'copying' ? 'Copying from peers' : 'Downloading'
-  const status = moving && j.bytes != null
-    ? (pct != null ? verb + ' ' + pct + '% of ' + size(j.total) : verb + ' · ' + size(j.bytes))
-    : JOB_TEXT[j.status] || j.status
+  // A BitTorrent save that has no byte yet is finding peers, not "Downloading 0%"; its note says how long and how fast.
+  const status = moving && j.phase === 'finding-peers' && !j.bytes ? 'Finding peers'
+    : moving && j.bytes != null
+      ? (pct != null ? verb + ' ' + pct + '% of ' + size(j.total) : verb + ' · ' + size(j.bytes))
+      : JOB_TEXT[j.status] || j.status
   const tagClass = j.status === 'done' ? 'tag ok' : j.status === 'failed' ? 'tag bad' : 'tag'
   return h('div', { class: 'item job' },
     h('div', { class: 'info' },
       h('div', { class: 'name' }, j.title || 'Untitled'),
       h('div', { class: 'meta' }, h('span', { class: tagClass }, status), j.status === 'done' && j.size ? ' ' + size(j.size) : ''),
       j.error && (j.status === 'failed' || j.status === 'announcing') ? h('div', { class: 'meta err wrap' }, j.error) : null,
+      moving && j.note ? h('div', { class: 'meta' }, j.note) : null,
       moving ? h('div', { class: 'bar-track' }, h('div', { style: 'width:' + (pct == null ? 100 : pct) + '%' })) : null),
     h('div', { class: 'acts' }, h('button', { class: 'btn quiet', onclick: e => act(e.currentTarget, async () => { await api('/v1/jobs/' + j.jobId, { method: 'DELETE' }); refresh() }) }, active ? 'Cancel' : 'Dismiss')))
 }

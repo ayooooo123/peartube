@@ -256,6 +256,7 @@ class ReceiverActivity : ComponentActivity() {
         val app = application as ReceiverApp
         app.worker.activityResumed = true
         app.model.remoteKeyInjector = { keyCode -> injectRemoteKey(keyCode) }
+        app.model.recheckStoppedSaves()
         window.decorView.post { ensureComposeFocus() }
     }
 

@@ -21,6 +21,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -230,9 +231,9 @@ class TvPlayerSaveTest {
         }
     }
 
-    // Lets the TV act on a job list that it read. A list that ends a save makes the TV search the library at once, and
-    // the page shows that save as saved until the answer: this returns once the TV has an answer to a search after the
-    // first [searched] searches, or after about 1.5 s when the TV started none. It reads no state of the TV.
+    // Lets the TV act on a job list that it read. A list that ends a save makes the TV search the library at once: this
+    // returns once the TV has an answer to a search after the first [searched] searches, or after about 1.5 s when the
+    // TV started none. It reads no state of the TV.
     private fun letTheTvDecide(searched: Int) {
         letTheTvSettle { searches.get() > searched }
         repeat(20) {
@@ -658,11 +659,10 @@ class TvPlayerSaveTest {
         }
     }
 
-    // Once a job list showed job j1 running, a list without j1 shows that the job ended and the engine forgot it. The
-    // save then waits for a library list from a search that started after that list: until that list, the page shows
-    // the video in the library, and a tap starts no save. That list has no video: the page offers Save again.
+    // Once a job list showed job j1 running, a list without j1 does not tell how the job ended. The page says that the
+    // save stopped, also after a library list without the video, and the TV starts no save by itself.
     @Config(qualifiers = "w1280dp-h720dp-land-tvdpi")
-    @Test fun pageWaitsForAFreshLibraryListWhenTheJobLeftTheJobList() {
+    @Test fun pageSaysThatTheSaveStoppedWhenTheJobLeftTheJobList() {
         jobs = emptyList()
         onSave = { jobs = listOf(job("j1", "downloading")) }
         onThePage {
@@ -674,15 +674,43 @@ class TvPlayerSaveTest {
             val freshList = holdSearches()
             jobs = emptyList()
             readJobs("a job list without j1")
-            waitFor("the page shows the video in the library before the fresh library list") {
-                pageShows("In PearTube Library")
+            waitFor("the page says that the save stopped before the fresh library list") {
+                pageShows("Save stopped. Retry")
             }
-            tapSaveOnThePage()
-            assertEquals("saves after a tap before the fresh library list", 1, saves.get())
-
+            val searched = searches.get()
             freshList.complete(Unit)
-            waitFor("the page offers Save to PearTube") { pageShows("Save to PearTube") }
+            waitFor("the library answered") { searches.get() > searched }
+            assertTrue("after a library list without the video", pageShows("Save stopped. Retry"))
+            assertEquals("the TV starts no save by itself", 1, saves.get())
         }
+    }
+
+    // A stopped save whose job comes back: the TV shows it by itself, or when the page opens again.
+    private fun stopThenBringBack(look: () -> Unit) {
+        jobs = emptyList()
+        onSave = { jobs = listOf(job("j1", "downloading")) }
+        onThePage {
+            tapSaveOnThePage()
+            readJobs("j1 running")
+            jobs = emptyList()
+            readJobs("a job list without j1")
+            waitFor("the page says that the save stopped") { pageShows("Save stopped. Retry") }
+            jobs = listOf(job("j1", "downloading"))
+            look()
+        }
+    }
+
+    @Config(qualifiers = "w1280dp-h720dp-land-tvdpi")
+    @Test fun pageShowsAStoppedSaveThatRunsAgain() = stopThenBringBack {
+        shadowOf(Looper.getMainLooper()).idleFor(31, TimeUnit.SECONDS)
+        waitFor("the page shows the save again") { pageShows("Saving…") }
+        assertEquals("the TV starts no save by itself", 1, saves.get())
+    }
+
+    @Config(qualifiers = "w1280dp-h720dp-land-tvdpi")
+    @Test fun openingThePageLooksForAStoppedSave() {
+        stopThenBringBack {}
+        onThePage { waitFor("the page shows the save again") { pageShows("Saving…") } }
     }
 
     // An audio save of the video is its own item: the audio acquire id of this TV, with music tags. While a job of it
@@ -815,8 +843,8 @@ class TvPlayerSaveTest {
 
             shadowOf(Looper.getMainLooper()).idleFor(2, TimeUnit.SECONDS)
             readJobs("a job list without s1, 61 s after the first one")
-            waitFor("the page offers Save to PearTube a minute after s1 left the job lists") {
-                pageShows("Save to PearTube")
+            waitFor("the page says that the save stopped a minute after s1 left the job lists") {
+                pageShows("Save stopped. Retry")
             }
         }
     }
@@ -841,15 +869,15 @@ class TvPlayerSaveTest {
 
             shadowOf(Looper.getMainLooper()).idleFor(61, TimeUnit.SECONDS)
             readJobs("a job list without s1, 61 s after s1 left the job lists again")
-            waitFor("the page offers Save to PearTube a minute after s1 left the job lists again") {
-                pageShows("Save to PearTube")
+            waitFor("the page says that the save stopped a minute after s1 left the job lists again") {
+                pageShows("Save stopped. Retry")
             }
         }
     }
 
     // A tap saves the video as job j1 of another provider, or of the acquirer: the engine lists such a job from the
     // save on until the user dismisses it. A job list showed j1 running, and the next list leaves j1 out: the save
-    // ends at once, the library list has no video, and the page offers Save again.
+    // ends at once, the library list has no video, and the page says that the save stopped and offers Retry.
     @Config(qualifiers = "w1280dp-h720dp-land-tvdpi")
     @Test fun pageOffersSaveAtOnceWhenAJobListLeavesOutAJobOfAnotherProvider() {
         jobs = emptyList()
@@ -862,10 +890,35 @@ class TvPlayerSaveTest {
 
                 jobs = emptyList()
                 readJobs("a job list without the $plugin job")
-                waitFor("the page offers Save to PearTube after a job list without the $plugin job") {
-                    pageShows("Save to PearTube")
+                waitFor("the page offers Retry after a job list without the $plugin job") {
+                    pageShows("Save stopped. Retry")
                 }
             }
+        }
+    }
+
+    // An engine restart forgets its jobs, and the library search fails too: nothing shows that the video is saved. The
+    // page and the player do not say so. When the library list shows the video after all, the page shows it there.
+    @Config(qualifiers = "w1280dp-h720dp-land-tvdpi")
+    @Test fun aJobThatVanishesIsNotSavedWhileTheLibraryDoesNotAnswer() {
+        jobs = emptyList()
+        onSave = { jobs = listOf(job("j1", "downloading")) }
+        onThePage {
+            tapSaveOnThePage()
+            readJobs("j1 running")
+
+            searchFails = true
+            jobs = emptyList()
+            readJobs("a job list without j1")
+            letTheTvSettle { false }
+            assertFalse("no list shows the video in the library", pageShows("In PearTube Library"))
+            assertTrue("the person can try again", pageShows("Save stopped. Retry"))
+            assertEquals("the TV starts no save by itself", 1, saves.get())
+
+            searchFails = false
+            libraryBefore = listOf(videoItem)
+            showTheLibrary()
+            waitFor("the page shows the video in the library") { pageShows("In PearTube Library") }
         }
     }
 
@@ -881,7 +934,7 @@ class TvPlayerSaveTest {
             readJobs("a job list without s1")
             shadowOf(Looper.getMainLooper()).idleFor(61, TimeUnit.SECONDS)
             readJobs("a job list without s1, a minute later")
-            waitFor("the page offers Save to PearTube") { pageShows("Save to PearTube") }
+            waitFor("the page offers Retry") { pageShows("Save stopped. Retry") }
             // The TV reads the job list every 2 s only while it follows a save or a job runs: one more read, and the
             // reads stop.
             shadowOf(Looper.getMainLooper()).idleFor(2, TimeUnit.SECONDS)
@@ -977,7 +1030,7 @@ class TvPlayerSaveTest {
 
             listReply = JSONObject().put("jobs", JSONArray())
             model.refreshAcquireJobs()
-            waitFor("the page offers Save to PearTube after a job list with no job") { pageShows("Save to PearTube") }
+            waitFor("the page offers Retry after a job list with no job") { pageShows("Save stopped. Retry") }
         }
     }
 
@@ -1011,8 +1064,8 @@ class TvPlayerSaveTest {
             assertEquals("saves after a tap while j1 runs", 1, saves.get())
 
             afterTheSave.countDown()
-            waitFor("the page offers Save to PearTube after the list from after the save") {
-                pageShows("Save to PearTube")
+            waitFor("the page offers Retry after the list from after the save") {
+                pageShows("Save stopped. Retry")
             }
         }
     }

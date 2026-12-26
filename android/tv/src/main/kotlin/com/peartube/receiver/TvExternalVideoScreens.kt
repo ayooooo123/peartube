@@ -371,6 +371,7 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
     val apiUrl by model.apiUrl.collectAsState()
 
     LaunchedEffect(route.url, route.source) {
+        model.recheckStoppedSaves()
         val current = watch
         val matchesRoute = current != null && (
             current.webpageUrl.equals(route.url, ignoreCase = true) ||
@@ -756,7 +757,11 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
                                             )
                                         } else {
                                             TvFocusButton(
-                                                label = if (videoSaving) "Saving…" else "Save to PearTube",
+                                                label = when (videoState) {
+                                                    ExternalSaveState.Saving -> "Saving…"
+                                                    ExternalSaveState.Stopped -> "Save stopped. Retry"
+                                                    else -> "Save to PearTube"
+                                                },
                                                 busy = videoSaving,
                                                 onClick = {
                                                     model.saveExternalVideo(
@@ -776,7 +781,11 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
                                             )
                                         } else {
                                             TvFocusButton(
-                                                label = if (audioSaving) "Saving audio…" else "Save Audio",
+                                                label = when (audioState) {
+                                                    ExternalSaveState.Saving -> "Saving audio…"
+                                                    ExternalSaveState.Stopped -> "Audio save stopped. Retry"
+                                                    else -> "Save Audio"
+                                                },
                                                 busy = audioSaving || videoSaving,
                                                 onClick = {
                                                     model.saveExternalVideo(

@@ -84,6 +84,7 @@ import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerState
 import com.peartube.app.playExternalTitle
 import com.peartube.app.nextStreamRecoveryAction
+import com.peartube.app.recheckWhileStopped
 import com.peartube.app.recordWatchedDiscoverUrl
 import com.peartube.app.refreshExternalStream
 import com.peartube.app.shouldRetryRefreshedStreamUrl
@@ -2250,7 +2251,7 @@ class TvModel(
         },
         // Each list decides the done saves whose job the TV read before its search started, also a list that equals
         // the list on screen.
-        shown = { number -> _saves.value = _saves.value.listed(number) },
+        shown = { number -> _saves.value = _saves.value.listed(number, _entries.value) },
     )
     val libraryLoad: StateFlow<TvLibraryLoad> = library.state
     private val libraryLinking = TvLibraryLinking(library)
@@ -2769,10 +2770,12 @@ class TvModel(
                 val ext = current.external ?: return@collect
                 val watch = ext.discoverWatch ?: return@collect
                 val state = discoverSaveState(watch, ext.discoverUrl, ext.title, audioOnly = false)
-                val saved = state != ExternalSaveState.Unsaved
+                val saved = state.savingOrSaved
                 if (ext.saved != saved) _activePlayback.value = current.copy(external = ext.copy(saved = saved))
             }
         }
+
+        scope.launch { recheckWhileStopped(_saves.map { it.stopped.keys }, ::recheckStoppedSaves) }
 
         scope.launch {
             worker.info.collect { recInfo ->
@@ -3264,6 +3267,14 @@ class TvModel(
         _saves.value = next
         // Undispatched, the search takes its number now: a second done save before it runs needs no second search.
         if (next.needsSearch(library.mark())) scope.launch(start = CoroutineStart.UNDISPATCHED) { library.refresh() }
+    }
+
+    /** Looks again for the end of the stopped saves, in the job list and in the library. */
+    fun recheckStoppedSaves() {
+        if (_saves.value.stopped.isEmpty()) return
+        refreshAcquireJobs()
+        val load = library.state.value
+        if (!load.refreshing && !load.unlinked) scope.launch { library.refresh() }
     }
 
     /**
@@ -3939,8 +3950,7 @@ class TvModel(
             provider = sourceTag,
             canSaveToPearTube = watch.webpageUrl.isNotBlank(),
             homeRelayConfigured = _externalConfig.value?.capabilities?.homeRelayConfigured == true,
-            saved = discoverSaveState(watch, watch.webpageUrl, cleanTitle, audioOnly = false) !=
-                ExternalSaveState.Unsaved,
+            saved = discoverSaveState(watch, watch.webpageUrl, cleanTitle, audioOnly = false).savingOrSaved,
             discoverUrl = watch.webpageUrl,
             discoverSource = sourceTag,
             discoverCreatorName = watch.creator.displayName,
@@ -4010,7 +4020,7 @@ class TvModel(
         }
         // The page, the player and this tap follow one state: a tap starts no save while a save of the item runs,
         // while a done save waits for a fresh library list, or while the library list holds the item.
-        if (discoverSaveState(matchingWatch, cleanUrl, cleanTitle, audioOnly) != ExternalSaveState.Unsaved) return
+        if (discoverSaveState(matchingWatch, cleanUrl, cleanTitle, audioOnly).savingOrSaved) return
         val creatorName = matchingWatch?.creator?.displayName.orEmpty()
         val acquireId = discoverAcquireId(matchingWatch, cleanUrl, cleanTitle, audioOnly)
         val music = if (audioOnly) {

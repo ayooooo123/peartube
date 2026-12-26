@@ -156,15 +156,26 @@ class ExternalSaveStatusTest {
         assertEquals("the audio button stays", "Unsaved", audio(saves, listOf(done)))
     }
 
+    // An engine restart forgets its jobs, so a job that left the list may never have ended. Only the library can show
+    // that its item is saved.
     @Test
-    fun jobThatLeavesTheListAfterRunningCountsAsDone() {
+    fun jobThatLeavesTheListAfterRunningIsNotSaved() {
         val key = Api.key(pageId, audioOnly = true)
         val running = job("j3", "yt:x:s01e01", "downloading")
         val saves = Api.submitted(Api.requested(Api.empty(), key), key, running, after = 1)
 
-        assertEquals("never listed", "Saving", audio(Api.reconcile(saves, emptyList(), snapshot = 1)))
+        assertEquals("never listed", "Stopped", audio(Api.reconcile(saves, emptyList(), snapshot = 1)))
         val listed = Api.reconcile(saves, listOf(running), snapshot = 1)
-        assertEquals("gone after running", "Saved", audio(Api.reconcile(listed, emptyList(), snapshot = 2)))
+        val gone = Api.reconcile(listed, emptyList(), snapshot = 2)
+        assertEquals("gone after running", "Stopped", audio(gone))
+        assertEquals("the video button stays", "Unsaved", video(gone))
+        assertEquals("a retry", "Saving", audio(Api.requested(gone, key)))
+        assertEquals("the job is back", "Saving", audio(Api.reconcile(gone, listOf(running), snapshot = 3)))
+
+        val ids = setOf("yt:x:s01e01")
+        val found = Api.library(gone, ids)
+        assertEquals("the library holds the item", "Saved", audio(found, library = ids))
+        assertEquals("the item left the library", "Unsaved", audio(found))
     }
 
     // A job list request that started before the acquire request returned cannot show the new job. Its late
@@ -216,7 +227,7 @@ class ExternalSaveStatusTest {
         var saves = Api.submitted(Api.requested(Api.empty(), audioKey), audioKey, audioJob, after = 1)
         saves = Api.submitted(Api.requested(saves, videoKey), videoKey, clipJob, after = 1)
         saves = Api.reconcile(saves, listOf(audioJob, clipJob), snapshot = 1)
-        saves = Api.reconcile(saves, listOf(audioJob.copy(status = "done")), snapshot = 2)
+        saves = Api.reconcile(saves, listOf(audioJob, clipJob).map { it.copy(status = "done") }, snapshot = 2)
         assertEquals("audio saved, library not loaded yet", "Saved", audio(saves))
         assertEquals("video saved, library not loaded yet", "Saved", video(saves))
 

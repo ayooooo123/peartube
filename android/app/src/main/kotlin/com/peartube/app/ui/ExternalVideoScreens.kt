@@ -161,6 +161,7 @@ fun ExternalVideoWatchScreen(
     }
 
     LaunchedEffect(url, source) {
+        model.recheckStoppedSaves()
         val alreadyLoaded = matchesRequestedVideo(watch, url)
         if (!alreadyLoaded && !loading) {
             model.loadExternalVideo(url = url, source = source)
@@ -486,9 +487,10 @@ fun ExternalVideoWatchScreen(
                                 when (saveStatus.video) {
                                     ExternalSaveState.Saved -> SaveDonePill("In library")
                                     ExternalSaveState.Saving -> SaveBusyPill("Saving…")
-                                    ExternalSaveState.Unsaved -> {
+                                    ExternalSaveState.Unsaved, ExternalSaveState.Stopped -> {
+                                        val stopped = saveStatus.video == ExternalSaveState.Stopped
                                         QuietActionButton(
-                                            text = "Save video",
+                                            text = if (stopped) "Save stopped. Retry" else "Save video",
                                             icon = DownloadIcon,
                                             onClick = { model.saveDiscoverVideo(data, audioOnly = false) },
                                         )
@@ -497,9 +499,10 @@ fun ExternalVideoWatchScreen(
                                 when (saveStatus.audio) {
                                     ExternalSaveState.Saved -> SaveDonePill("In library", AudioIcon, iconLabel = "Audio")
                                     ExternalSaveState.Saving -> SaveBusyPill("Saving audio…")
-                                    ExternalSaveState.Unsaved -> if (saveStatus.video != ExternalSaveState.Saving) {
+                                    ExternalSaveState.Unsaved, ExternalSaveState.Stopped -> if (saveStatus.video != ExternalSaveState.Saving) {
+                                        val stopped = saveStatus.audio == ExternalSaveState.Stopped
                                         QuietActionButton(
-                                            text = "Save audio",
+                                            text = if (stopped) "Audio save stopped. Retry" else "Save audio",
                                             icon = AudioIcon,
                                             onClick = { model.saveDiscoverVideo(data, audioOnly = true) },
                                         )

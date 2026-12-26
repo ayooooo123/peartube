@@ -15,6 +15,7 @@ import {
   toHex
 } from './replication-scopes.js'
 import { createCoreHolds } from './core-holds.js'
+import { createCoreStops } from './core-stops.js'
 
 // Single-Corestore scoped replication: keeps ONE RocksDB Corestore while tracking which Hypercores and
 // ProtomuxWakeup topics belong to each scope (`channel:<hex>`, `watch:<hex>`, `meta:<hex>`, `search`).
@@ -29,6 +30,7 @@ export function createReplication(ctx) {
   const scopeAliases = new Map() // oldScopeId -> currentScopeId
   const conns = new Map() // conn -> ConnState
   const holds = createCoreHolds()
+  const stops = createCoreStops(conns)
 
   function resolveScope(scopeId) {
     let cur = scopeId
@@ -71,7 +73,7 @@ export function createReplication(ctx) {
 
   function attachCoreToConn(state, core) {
     if (state.closed || state.conn.destroyed || core.closed || core.closing || !core.opened) return
-    core.replicate(state.stream)
+    if (!stops.refuses(state, toHex(core.discoveryKey))) core.replicate(state.stream)
   }
 
   function trackReadyCore(core, rawScopeId) {
@@ -333,7 +335,7 @@ export function createReplication(ctx) {
   async function onDiscoveryKey(state, discoveryKey) {
     if (ctx.life.closing || state.closed || state.conn.destroyed) return
     const discHex = toHex(discoveryKey)
-    if (isDiscAuthorized(state, discHex)) {
+    if (!stops.refuses(state, discHex) && isDiscAuthorized(state, discHex)) {
       const live = findLiveCore(discHex)
       if (live) attachCoreToConn(state, live)
       else await openWeakCore(ctx.storage.store, state, discoveryKey)
@@ -398,6 +400,7 @@ export function createReplication(ctx) {
     conn.once('close', () => {
       state.closed = true
       conns.delete(conn)
+      stops.forgetConn(state)
       state.secondaryStores.clear()
       state.secondaryWakeups.clear()
       for (const c of state.weakCores) c.close().catch(() => {})
@@ -531,6 +534,8 @@ export function createReplication(ctx) {
     registerKey,
     registerCore,
     registerBlobCore,
+    stopCore: stops.stop,
+    resumeCore: (keyHex, offer = onDiscoveryKey) => stops.resume(keyHex, offer),
     renameScope,
     markStrictIfUnscoped,
     scopeStore,

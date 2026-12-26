@@ -429,7 +429,7 @@ fun ExternalVideoWatchScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    LoopbackAvatar(apiUrl, creator.avatar, creator.displayName, platform, Modifier.size(42.dp))
+                                    CreatorAvatar(apiUrl, creator.avatar, creator.displayName, platform, Modifier.size(42.dp))
                                     Column {
                                         Text(creator.displayName, color = Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
                                             maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -443,6 +443,7 @@ fun ExternalVideoWatchScreen(
                                 CreatorFollowAction(
                                     model, isCreatorFollowed, followBusy, matchedFollowed?.id ?: creator.id,
                                     creator.url, creator.displayName, platform, creator.channelId, creator.handle,
+                                    creator.avatarUrl,
                                 )
                             }
                         }
@@ -876,7 +877,7 @@ fun CreatorChannelScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                             ) {
-                                LoopbackAvatar(
+                                CreatorAvatar(
                                     apiUrl = apiUrl,
                                     path = profile.avatar,
                                     name = profile.displayName,
@@ -938,6 +939,7 @@ fun CreatorChannelScreen(
                                 CreatorFollowAction(
                                     model, isFollowed, followBusy, matchedFollowed?.id ?: profile.id,
                                     profile.url, profile.displayName, effectiveSource, profile.channelId, profile.handle,
+                                    profile.avatarUrl,
                                 )
                                 if (profile.url.isNotBlank()) {
                                     CreatorShareButton(profile.url, "Share channel")
@@ -1275,6 +1277,7 @@ private fun CreatorFollowAction(
     source: String,
     channelId: String,
     handle: String,
+    avatarUrl: String,
 ) {
     if ((followed && id.isBlank()) || (!followed && url.isBlank())) return
     var attempted by remember(id, url, followed) { mutableStateOf(false) }
@@ -1285,6 +1288,7 @@ private fun CreatorFollowAction(
             if (followed) model.unfollowDiscoverCreator(id) else model.followDiscoverCreator(
                 input = url, name = name, source = source,
                 channelId = channelId.takeIf { it.isNotBlank() }, handle = handle.takeIf { it.isNotBlank() },
+                avatarUrl = avatarUrl.takeIf { it.isNotBlank() },
             )
         }
         if (attempted) error?.let { Text(it, color = Danger, fontSize = 12.sp) }

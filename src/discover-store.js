@@ -65,6 +65,43 @@ function loadEncryptedCreators(file, decryptAtRest) {
   }
 }
 
+function isLoopbackAvatarHost(rawHost) {
+  const host = String(rawHost || '')
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.$/, '')
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === 'peartube.ipc' ||
+    host === '0.0.0.0' ||
+    host === '::' ||
+    host === '::1' ||
+    host.startsWith('127.')
+  ) {
+    return true
+  }
+  if (host.startsWith('::ffff:')) {
+    const mapped = host.slice('::ffff:'.length)
+    return mapped.startsWith('127.') || mapped.startsWith('7f')
+  }
+  return false
+}
+
+export function normalizeCreatorAvatarUrl(raw) {
+  const clean = typeof raw === 'string' ? raw.trim() : ''
+  const normalized = clean.startsWith('//') ? `https:${clean}` : clean
+  if (!/^https?:\/\//i.test(normalized)) return ''
+  let parsed
+  try {
+    parsed = new URL(normalized)
+  } catch {
+    return ''
+  }
+  if (isLoopbackAvatarHost(parsed.hostname)) return ''
+  return normalized
+}
+
 function savePlaintextCreators(file, creators) {
   writeJsonState(file, { version: 1, creators }, { mode: 0o600 })
 }
@@ -104,7 +141,7 @@ export function buildDirectCreatorRecord(payload, now) {
     name: (fallbackName || derivedChannelId).slice(0, 120),
     url: rawUrl,
     channelId: derivedChannelId,
-    avatarUrl: typeof payload.avatarUrl === 'string' ? payload.avatarUrl : '',
+    avatarUrl: normalizeCreatorAvatarUrl(payload.avatarUrl),
     followedAt:
       Number.isFinite(savedFollowedAt) && savedFollowedAt > 0 ? Math.floor(savedFollowedAt) : now()
   }

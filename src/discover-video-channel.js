@@ -145,6 +145,7 @@ export function createDiscoverChannel({
         url: record.url,
         channelId: record.channelId || '',
         avatar: record.avatarUrl ? registerThumb(record.avatarUrl) : record.avatar || '',
+        avatarUrl: record.avatarUrl || '',
         banner: record.bannerUrl ? registerThumb(record.bannerUrl) : '',
         description: record.description || '',
         subscriberText: record.subscriberText || '',

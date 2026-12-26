@@ -363,6 +363,34 @@ internal fun LoopbackAvatar(
     }
 }
 
+/** A followed creator's avatar: local proxy paths stay on the loopback loader, external HTTPS URLs use the image cache. */
+@Composable
+internal fun CreatorAvatar(
+    apiUrl: String?,
+    path: String,
+    name: String,
+    source: String,
+    modifier: Modifier = Modifier,
+) {
+    val clean = path.trim()
+    if (clean.startsWith("https://", ignoreCase = true) || clean.startsWith("//")) {
+        ExternalAvatar(
+            url = clean,
+            name = name,
+            accent = sourceAccentColor(source),
+            modifier = modifier,
+        )
+    } else {
+        LoopbackAvatar(
+            apiUrl = apiUrl,
+            path = clean,
+            name = name,
+            source = source,
+            modifier = modifier,
+        )
+    }
+}
+
 @Composable
 internal fun ExternalAvatar(
     url: String,
@@ -1238,6 +1266,7 @@ fun DiscoverScreen(
                                             name = creator.name,
                                             source = creator.source,
                                             handle = creator.handle,
+                                            avatarUrl = creator.avatarUrl,
                                         )
                                     },
                                 )
@@ -1387,6 +1416,7 @@ fun DiscoverScreen(
                                             model.followDiscoverCreator(
                                                 input = bc.url,
                                                 name = bc.displayName,
+                                                avatarUrl = bc.avatarUrl,
                                             )
                                         },
                                         onUnfollow = matchedFollowed?.let { f -> { model.unfollowDiscoverCreator(f.id) } },
@@ -1637,6 +1667,7 @@ fun DiscoverScreen(
                                         name = creator.name,
                                         source = creator.source,
                                         handle = creator.handle,
+                                        avatarUrl = creator.avatarUrl,
                                     )
                                 },
                             )
@@ -1837,6 +1868,7 @@ fun DiscoverScreen(
                                         model.followDiscoverCreator(
                                             input = bc.url,
                                             name = bc.displayName,
+                                            avatarUrl = bc.avatarUrl,
                                         )
                                     },
                                     onUnfollow = matchedFollowed?.let { f -> { model.unfollowDiscoverCreator(f.id) } },
@@ -2957,7 +2989,7 @@ private fun DiscoverCreatorChip(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            LoopbackAvatar(
+            CreatorAvatar(
                 apiUrl = apiUrl,
                 path = creator.avatar,
                 name = creator.displayName,
@@ -3079,7 +3111,7 @@ private fun ManageFollowingSheet(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        LoopbackAvatar(
+                        CreatorAvatar(
                             apiUrl = apiUrl,
                             path = creator.avatar,
                             name = creator.displayName,
@@ -3163,7 +3195,7 @@ private fun DiscoverBrowseCreatorCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            LoopbackAvatar(
+            CreatorAvatar(
                 apiUrl = apiUrl,
                 path = creator.avatar,
                 name = creator.displayName,
@@ -4090,6 +4122,7 @@ fun SearchScreen(
                 name = suggestion.name,
                 source = suggestion.source,
                 handle = suggestion.handle.takeIf { it.isNotBlank() },
+                avatarUrl = suggestion.followAvatarUrl,
             )
         }
     }

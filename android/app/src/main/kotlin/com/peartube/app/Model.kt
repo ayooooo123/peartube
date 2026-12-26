@@ -4,6 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import com.peartube.shared.DiscoverAccountKeyLogic
 import com.peartube.shared.formatBytes
 import java.util.Locale
 
@@ -2008,6 +2009,7 @@ data class DiscoverWatchCreator(
     val avatar: String = "",
     val subscriberText: String = "",
     val followed: Boolean = false,
+    val avatarUrl: String = "",
 ) {
     val displayName: String get() = name.ifBlank { handle }.ifBlank { id }
 
@@ -2017,6 +2019,10 @@ data class DiscoverWatchCreator(
             val id = json.cleanString("id")
             val handle = json.cleanString("handle")
             val name = json.cleanString("name").ifBlank { handle }.ifBlank { id }
+            val avatarRaw = json.cleanString("avatar")
+            val avatarUrl = DiscoverAccountKeyLogic.normalizeAvatarUrl(json.cleanString("avatarUrl"))
+                .ifBlank { DiscoverAccountKeyLogic.normalizeAvatarUrl(avatarRaw) }
+            val avatar = DiscoverAccountKeyLogic.normalizeAvatarUrl(avatarRaw).ifBlank { avatarRaw }.ifBlank { avatarUrl }
             return DiscoverWatchCreator(
                 id = id,
                 source = json.cleanString("source").lowercase(Locale.ROOT),
@@ -2024,9 +2030,10 @@ data class DiscoverWatchCreator(
                 handle = handle,
                 url = json.cleanString("url"),
                 channelId = json.cleanString("channelId"),
-                avatar = json.cleanString("avatar").ifBlank { json.cleanString("avatarUrl") },
+                avatar = avatar,
                 subscriberText = json.cleanString("subscriberText"),
                 followed = json.optBoolean("followed", false),
+                avatarUrl = avatarUrl,
             )
         }
     }
@@ -2131,6 +2138,7 @@ data class DiscoverChannelProfile(
     val subscriberText: String = "",
     val verified: Boolean = false,
     val followed: Boolean = false,
+    val avatarUrl: String = "",
 ) {
     val displayName: String get() = name.ifBlank { handle }.ifBlank { id }
 
@@ -2140,6 +2148,10 @@ data class DiscoverChannelProfile(
             val id = json.cleanString("id")
             val handle = json.cleanString("handle")
             val name = json.cleanString("name").ifBlank { handle }.ifBlank { id }
+            val avatarRaw = json.cleanString("avatar")
+            val avatarUrl = DiscoverAccountKeyLogic.normalizeAvatarUrl(json.cleanString("avatarUrl"))
+                .ifBlank { DiscoverAccountKeyLogic.normalizeAvatarUrl(avatarRaw) }
+            val avatar = DiscoverAccountKeyLogic.normalizeAvatarUrl(avatarRaw).ifBlank { avatarRaw }.ifBlank { avatarUrl }
             return DiscoverChannelProfile(
                 id = id,
                 source = json.cleanString("source").lowercase(Locale.ROOT),
@@ -2147,12 +2159,13 @@ data class DiscoverChannelProfile(
                 name = name,
                 url = json.cleanString("url"),
                 channelId = json.cleanString("channelId"),
-                avatar = json.cleanString("avatar").ifBlank { json.cleanString("avatarUrl") },
+                avatar = avatar,
                 banner = json.cleanString("banner").ifBlank { json.cleanString("bannerUrl") },
                 description = json.cleanString("description"),
                 subscriberText = json.cleanString("subscriberText"),
                 verified = json.optBoolean("verified", false),
                 followed = json.optBoolean("followed", false),
+                avatarUrl = avatarUrl,
             )
         }
     }

@@ -2,7 +2,11 @@
 //   - Persists followed creators (YouTube, SoundCloud, Rumble) privately in `<storage>/discover.json` (0600)
 //   - Fetches public feeds via injected SSRF-guarded `fetchBytes` and proxies thumbnails through `/v1/discover/thumb/:token`
 //   - Supports on-demand browsing (`browse`) over YouTube, SoundCloud, and Rumble via the peer's mirror host
-import { buildDirectCreatorRecord, createDiscoverStore } from './discover-store.js'
+import {
+  buildDirectCreatorRecord,
+  createDiscoverStore,
+  normalizeCreatorAvatarUrl
+} from './discover-store.js'
 import { createDiscoverBrowse, createSoundcloudDiscover } from './discover-browse.js'
 import { fetchYoutubeCreatorItems } from './discover-channels.js'
 import {
@@ -38,6 +42,11 @@ const THUMB_URLS_MAX = 2048
 const THUMB_CACHE_MAX = 512
 const THUMB_TOKEN = /^[0-9a-f]{20}$/
 const IMAGE_MIME = /^image\/(jpe?g|png|webp|gif)\b/i
+
+function extractYoutubeVideoAuthor(html) {
+  const match = /"videoDetails"\s*:\s*\{[^}]{0,1200}?"author"\s*:\s*"([^"]+)"/.exec(html)
+  return match ? match[1] : ''
+}
 
 async function runPool(items, concurrency, fn) {
   const results = new Array(items.length)
@@ -94,7 +103,12 @@ export function createDiscover({
     return `/v1/discover/thumb/${token}`
   }
 
+  function creatorAvatarUrl(c) {
+    return normalizeCreatorAvatarUrl(c?.avatarUrl) || normalizeCreatorAvatarUrl(c?.avatar)
+  }
+
   function hydrateCreator(c) {
+    const avatarUrl = creatorAvatarUrl(c)
     return {
       id: c.id,
       source: c.source,
@@ -102,14 +116,16 @@ export function createDiscover({
       name: c.name || c.handle || c.id,
       url: c.url,
       channelId: c.channelId || '',
-      avatar: c.avatarUrl ? registerThumb(c.avatarUrl) : c.avatar || '',
+      avatar: avatarUrl ? registerThumb(avatarUrl) : c.avatar || '',
+      avatarUrl,
       followedAt: Number(c.followedAt) || 0
     }
   }
 
   function registerCreatorThumbs(list) {
     for (const c of list) {
-      if (c.avatarUrl) registerThumb(c.avatarUrl)
+      const avatarUrl = creatorAvatarUrl(c)
+      if (avatarUrl) registerThumb(avatarUrl)
     }
   }
 
@@ -183,43 +199,48 @@ export function createDiscover({
     now
   })
 
-  async function resolveYoutubeCreator(info, fallbackName) {
+  async function resolveYoutubeCreator(info, fallbackName, knownAvatarUrl = '') {
     const fetch = requireFetch()
     let channelId = info.channelId || ''
     let handle = info.handle || ''
     let name = fallbackName || ''
-    let avatarUrl = ''
+    let avatarUrl = normalizeCreatorAvatarUrl(knownAvatarUrl)
     const pathMatch = info.parsed?.pathname?.match(/^\/channel\/(UC[A-Za-z0-9_-]{22})/)
     if (pathMatch) channelId = pathMatch[1]
     const handleMatch = info.parsed?.pathname?.match(/^\/(@[^/?#]+)/)
     if (handleMatch) handle = handleMatch[1]
 
-    if (!channelId) {
-      const target = info.url.startsWith('http')
-        ? info.url
-        : `${youtubeSiteBase.replace(/\/+$/, '')}/${handle}`
-      const isWatch = /\/watch\b|youtu\.be\//i.test(target)
-      const res = await fetch(target, {
-        timeoutMs: FETCH_TIMEOUT_MS,
-        maxBytes: 4 * 1024 * 1024,
-        headers: BROWSER_HEADERS
-      })
-      if (res.status < 200 || res.status >= 300)
-        throw Object.assign(new Error(`YouTube answered ${res.status}`), { status: 502 })
-      const html = asText(res.body)
-      channelId = extractYoutubeChannelId(html, isWatch)
-      if (!channelId)
-        throw Object.assign(new Error('Could not find a YouTube channel ID for that link'), {
-          status: 400
+    const target = info.url.startsWith('http')
+      ? info.url
+      : `${youtubeSiteBase.replace(/\/+$/, '')}/${handle}`
+    const isWatch = /\/watch\b|youtu\.be\//i.test(target)
+    if (!channelId || (!isWatch && (!avatarUrl || !name))) {
+      try {
+        const res = await fetch(target, {
+          timeoutMs: FETCH_TIMEOUT_MS,
+          maxBytes: 4 * 1024 * 1024,
+          headers: BROWSER_HEADERS
         })
-      if (!isWatch) {
-        name = metaContent(html, 'og:title') || name
-        avatarUrl = metaContent(html, 'og:image') || avatarUrl
-      } else {
-        const authorMatch = /"videoDetails"\s*:\s*\{[^}]{0,1200}?"author"\s*:\s*"([^"]+)"/.exec(
-          html
-        )
-        if (authorMatch) name = authorMatch[1]
+        if (res.status < 200 || res.status >= 300) {
+          if (!channelId)
+            throw Object.assign(new Error(`YouTube answered ${res.status}`), { status: 502 })
+        } else {
+          const html = asText(res.body)
+          const resolvedId = channelId || extractYoutubeChannelId(html, isWatch)
+          if (!resolvedId)
+            throw Object.assign(new Error('Could not find a YouTube channel ID for that link'), {
+              status: 400
+            })
+          channelId = resolvedId
+          if (!isWatch) {
+            name = metaContent(html, 'og:title') || name
+            avatarUrl = normalizeCreatorAvatarUrl(metaContent(html, 'og:image')) || avatarUrl
+          } else {
+            name = extractYoutubeVideoAuthor(html) || name
+          }
+        }
+      } catch (err) {
+        if (!channelId) throw err
       }
     }
     if (!name) {
@@ -280,7 +301,7 @@ export function createDiscover({
           { status: 400 }
         )
       if (detected.source === 'youtube')
-        record = await resolveYoutubeCreator(detected, fallbackName)
+        record = await resolveYoutubeCreator(detected, fallbackName, payload.avatarUrl)
       else if (detected.source === 'soundcloud')
         record = await resolveSoundcloudCreator(detected, fallbackName)
       else if (detected.source === 'odysee')
@@ -295,12 +316,14 @@ export function createDiscover({
         }
       else record = await resolveRumbleCreator(detected, fallbackName)
     }
+    const requestedAvatarUrl = normalizeCreatorAvatarUrl(payload.avatarUrl)
+    record.avatarUrl = normalizeCreatorAvatarUrl(record.avatarUrl) || requestedAvatarUrl
     const nextCreators = [...creators]
     const idx = nextCreators.findIndex((c) => c.id === record.id)
     if (idx >= 0) {
       record.followedAt = nextCreators[idx].followedAt || record.followedAt
       if (!record.avatarUrl && nextCreators[idx].avatarUrl) {
-        record.avatarUrl = nextCreators[idx].avatarUrl
+        record.avatarUrl = normalizeCreatorAvatarUrl(nextCreators[idx].avatarUrl)
       }
       nextCreators[idx] = record
     } else {

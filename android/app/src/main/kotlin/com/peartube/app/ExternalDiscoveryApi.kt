@@ -76,7 +76,11 @@ data class CreatorSuggestion(
     val source: String = "youtube",
     val verified: Boolean = false,
     val peartubeChannel: DiscoveredSource? = null,
-)
+    /** Raw provider avatar URL for Follow/account sync; [avatarUrl] is the rendered URL. */
+    val providerAvatarUrl: String? = null,
+) {
+    val followAvatarUrl: String get() = providerAvatarUrl ?: avatarUrl
+}
 
 data class SuggestedArtist(
     val name: String,

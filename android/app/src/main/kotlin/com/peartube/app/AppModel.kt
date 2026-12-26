@@ -8485,8 +8485,8 @@ class AppModel(private val app: Application) {
                     limit = 16,
                 )
                 if (searchExternalVideosQuery != browseQuery) return@launch
+                val base = effectiveLoopbackApiUrl(status.value?.apiUrl).orEmpty()
                 res.onSuccess { parsed ->
-                    val base = effectiveLoopbackApiUrl(status.value?.apiUrl).orEmpty()
                     _searchExternalVideos.value = parsed.items
                     _searchExternalCreators.value = parsed.creators.map { c ->
                         val cleanAvatar = c.avatar.trim()
@@ -8506,6 +8506,7 @@ class AppModel(private val app: Application) {
                             url = c.url,
                             source = c.source.ifBlank { "youtube" },
                             verified = c.verified,
+                            providerAvatarUrl = c.avatarUrl,
                         )
                     }
                 }
@@ -9159,6 +9160,7 @@ class AppModel(private val app: Application) {
         source: String? = null,
         channelId: String? = null,
         handle: String? = null,
+        avatarUrl: String? = null,
         onFollowed: (() -> Unit)? = null,
     ) {
         val clean = input.trim()
@@ -9172,6 +9174,7 @@ class AppModel(private val app: Application) {
                 name = name,
                 channelId = channelId,
                 handle = handle,
+                avatarUrl = avatarUrl,
             ).fold(
                 onSuccess = { res ->
                     discoverCreators.value = res.creators
@@ -9192,6 +9195,7 @@ class AppModel(private val app: Application) {
                                     url = creator.url,
                                     handle = creator.handle,
                                     channelId = creator.channelId,
+                                    avatarUrl = creator.avatarUrl.ifBlank { avatarUrl.orEmpty() },
                                 ),
                             )
                         }
@@ -10533,6 +10537,7 @@ class AppModel(private val app: Application) {
                 url = creator.url,
                 handle = creator.handle,
                 channelId = creator.channelId,
+                avatarUrl = creator.avatarUrl,
                 followedAt = creator.followedAt,
                 nowMs = now,
             )
@@ -10707,18 +10712,22 @@ class AppModel(private val app: Application) {
         }
         val ms = musicState.value
         val musicObj = JSONObject().put("updatedAt", ms.updatedAt)
-        val creatorsArr = JSONArray().apply {
-            discoverCreators.value.forEach { c ->
-                put(
-                    JSONObject()
-                        .put("source", c.source)
-                        .put("id", c.id)
-                        .put("url", c.url)
-                        .put("name", c.name)
-                        .put("handle", c.handle),
-                )
-            }
+    val creatorsArr = JSONArray().apply {
+        discoverCreators.value.forEach { c ->
+            put(
+                JSONObject()
+                    .put("source", c.source)
+                    .put("id", c.id)
+                    .put("url", c.url)
+                    .put("name", c.name)
+                    .put("handle", c.handle)
+                    .apply {
+                        val avatarUrl = DiscoverAccountKeyLogic.normalizeAvatarUrl(c.avatarUrl)
+                        if (avatarUrl.isNotEmpty()) put("avatarUrl", avatarUrl)
+                    },
+            )
         }
+    }
         val appliedAccessArr = JSONArray().apply {
             appliedAccessKeyIds.forEach { put(it) }
         }
@@ -10882,6 +10891,7 @@ class AppModel(private val app: Application) {
                 name = creator.name.ifBlank { null },
                 channelId = resolvedChannelId.ifBlank { null },
                 handle = creator.handle.ifBlank { null },
+                avatarUrl = creator.avatarUrl.ifBlank { null },
             ).onSuccess { res ->
                 discoverCreators.value = res.creators
                 discoverCreatorsLoaded.value = true

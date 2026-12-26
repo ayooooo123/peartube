@@ -1264,12 +1264,12 @@ private fun FollowingChannels(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                LoopbackAvatar(
+                CreatorAvatar(
                     apiUrl = apiBase,
                     path = creator.avatar,
                     name = creator.name,
                     source = creator.source,
-                    modifier = Modifier.size(48.dp).clip(CircleShape),
+                    modifier = Modifier.size(48.dp),
                 )
                 Column(Modifier.weight(1f)) {
                     Text(
@@ -1421,6 +1421,7 @@ private fun WatchCreatorsBrowser(
                         url = c.url,
                         source = src,
                         avatar = c.avatar,
+                        avatarUrl = c.avatarUrl,
                         subscribers = c.subscriberText,
                         followed = c.followed || (c.id.isNotBlank() && c.id in followedIds) ||
                             (urlKey.isNotEmpty() && urlKey in followedUrls) || nameKey in followedNames,
@@ -1444,6 +1445,7 @@ private fun WatchCreatorsBrowser(
                         url = s.url,
                         source = src,
                         avatar = s.avatarUrl,
+                        avatarUrl = s.avatarUrl,
                         subscribers = s.subscribers,
                         followed = (s.id.isNotBlank() && s.id in followedIds) ||
                             (urlKey.isNotEmpty() && urlKey in followedUrls) || nameKey in followedNames,
@@ -1593,7 +1595,7 @@ private fun WatchCreatorsBrowser(
                                             .padding(2.5.dp),
                                         contentAlignment = Alignment.Center,
                                     ) {
-                                        LoopbackAvatar(
+                                        CreatorAvatar(
                                             apiUrl = apiBase,
                                             path = creator.avatar,
                                             name = creator.name,
@@ -1938,6 +1940,7 @@ private fun WatchCreatorsBrowser(
                                             source = candidate.source,
                                             channelId = candidate.id.takeIf { it.isNotBlank() },
                                             handle = candidate.handle.takeIf { it.isNotBlank() },
+                                            avatarUrl = candidate.avatarUrl.takeIf { it.isNotBlank() },
                                         )
                                     },
                                 )
@@ -1957,6 +1960,7 @@ private data class WatchCreatorChannelCandidate(
     val url: String,
     val source: String,
     val avatar: String,
+    val avatarUrl: String,
     val subscribers: String,
     val followed: Boolean,
 )
@@ -2123,7 +2127,7 @@ private fun WatchCreatorRecommendedCard(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             if (featured) {
-                LoopbackAvatar(
+                CreatorAvatar(
                     apiUrl = apiUrl,
                     path = creatorAvatarPath,
                     name = item.creatorName.ifBlank { sourceDisplayLabel(item.source) },
@@ -2472,9 +2476,6 @@ private fun WatchCreatorChannelCard(
     onOpen: () -> Unit,
     onFollow: () -> Unit,
 ) {
-    val accent = sourceAccentColor(candidate.source)
-    val isLoopbackAvatar = candidate.avatar.startsWith("/") ||
-        candidate.avatar.startsWith("http://peartube.ipc/", ignoreCase = true)
     Column(
         modifier = Modifier
             .width(152.dp)
@@ -2484,22 +2485,13 @@ private fun WatchCreatorChannelCard(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        if (isLoopbackAvatar) {
-            LoopbackAvatar(
-                apiUrl = apiUrl,
-                path = candidate.avatar,
-                name = candidate.name,
-                source = candidate.source,
-                modifier = Modifier.size(48.dp),
-            )
-        } else {
-            ExternalAvatar(
-                url = candidate.avatar,
-                name = candidate.name,
-                accent = accent,
-                modifier = Modifier.size(48.dp),
-            )
-        }
+        CreatorAvatar(
+            apiUrl = apiUrl,
+            path = candidate.avatar,
+            name = candidate.name,
+            source = candidate.source,
+            modifier = Modifier.size(48.dp),
+        )
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(2.dp),

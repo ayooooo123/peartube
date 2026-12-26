@@ -1,5 +1,6 @@
 // YouTube watch for Discover: InnerTube player formats to PearTube qualities, plus the watch reply.
 import { acquireIdFor, buildLibraryMatcher } from './discover-feeds.js'
+import { normalizeCreatorAvatarUrl } from './discover-store.js'
 import {
   YT_ANDROID_UA,
   extractChaptersFromDescription,
@@ -224,6 +225,7 @@ export function createDiscoverYoutube({
     const chanUrl = chanId ? `https://www.youtube.com/channel/${chanId}` : ''
     const webpageUrl = `https://www.youtube.com/watch?v=${videoId}`
     const creatorId = chanId ? `youtube:${chanId}` : ''
+    const creatorAvatarUrl = normalizeCreatorAvatarUrl(nextMeta.avatarUrl)
     const entries = await Promise.resolve(getEntries()).catch(() => [])
     const inLib = buildLibraryMatcher(entries)
     const acquireId = acquireIdFor('youtube', webpageUrl)
@@ -246,7 +248,8 @@ export function createDiscoverYoutube({
         handle: '',
         url: chanUrl,
         channelId: chanId,
-        avatar: nextMeta.avatarUrl ? registerThumb(nextMeta.avatarUrl) : '',
+        avatar: creatorAvatarUrl ? registerThumb(creatorAvatarUrl) : '',
+        avatarUrl: creatorAvatarUrl,
         subscriberText: nextMeta.subscriberText,
         followed: isFollowed('youtube', chanUrl, creatorId)
       },

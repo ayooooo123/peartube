@@ -1,5 +1,6 @@
 // Multi-platform creator channel search helpers for Discover browse (Rumble, Odysee, PeerTube).
 import { asText } from './discover-feeds.js'
+import { normalizeCreatorAvatarUrl } from './discover-store.js'
 import { BROWSER_UA } from './external/http-client.js'
 
 const TIMEOUT_MS = 12_000
@@ -97,6 +98,7 @@ export async function searchRumbleCreatorsViaUbit({
       url,
       channelId: cid,
       avatar: e?.thumbnail && registerThumb ? registerThumb(e.thumbnail) : '',
+      avatarUrl: normalizeCreatorAvatarUrl(e?.thumbnail),
       subscriberText: String(e?.subscriberText || '').trim(),
       verified: e?.verified === true,
       followedAt: 0,
@@ -118,6 +120,7 @@ export async function searchRumbleCreatorsViaUbit({
       url: `${origin}/c/${slug}`,
       channelId: `c/${slug}`,
       avatar: rawThumb && registerThumb ? registerThumb(rawThumb) : '',
+      avatarUrl: normalizeCreatorAvatarUrl(rawThumb),
       subscriberText: '',
       verified: false,
       followedAt: 0,
@@ -173,6 +176,7 @@ export async function searchRumbleCreatorsViaUbit({
               url: `${origin}/${cid}`,
               channelId: cid,
               avatar: thumb && registerThumb ? registerThumb(thumb) : '',
+              avatarUrl: normalizeCreatorAvatarUrl(thumb),
               subscriberText: '',
               verified: false,
               followedAt: 0,
@@ -198,6 +202,7 @@ export async function searchRumbleCreatorsViaUbit({
               url: chUrl,
               channelId: `c/${authorSlug}`,
               avatar: thumb && registerThumb ? registerThumb(thumb) : '',
+              avatarUrl: normalizeCreatorAvatarUrl(thumb),
               subscriberText: '',
               verified: false,
               followedAt: 0,
@@ -265,6 +270,7 @@ export async function searchOdyseeCreators(
       url: `${ODYSEE_SITE}/${urlSeg}`,
       channelId: claimId,
       avatar: rawAvatar && registerThumb ? registerThumb(rawAvatar) : '',
+      avatarUrl: normalizeCreatorAvatarUrl(rawAvatar),
       subscriberText: '',
       verified: false,
       followedAt: 0,
@@ -317,6 +323,7 @@ export async function searchPeertubeCreators(
       url: chUrl,
       channelId: cid,
       avatar: rawAvatar && registerThumb ? registerThumb(rawAvatar) : '',
+      avatarUrl: normalizeCreatorAvatarUrl(rawAvatar),
       subscriberText: followers > 0 ? `${followers} followers` : '',
       verified: false,
       followedAt: 0,

@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::rc::Rc;
+
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
@@ -11,7 +13,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{Value, json};
 
-use crate::api::run_blocking;
+use crate::api::{ApiClient, run_blocking};
 use crate::app::{PearTube, Screen};
 use crate::external_api::{
     AccountCopySwitch, DEBRID_PROVIDERS, DebridProviderView, ExternalCapabilities,
@@ -450,7 +452,7 @@ async fn read_external_config(this: &WeakEntity<PearTube>, load: bool, cx: &mut 
     let Ok(owner) = this.update(cx, |this, _| this.account_copy.owner()) else { return };
     loop {
         let start = this.update(cx, |this, _| {
-            let client = this.api_client();
+            let client = this.external_read_client();
             if client.is_none()
                 && load
                 && let Screen::Settings(form) = &mut this.screen
@@ -517,8 +519,14 @@ impl PearTube {
         false
     }
 
+    /// `None` also while the account is replaced: the engine can answer for the new account before its start returns.
+    /// Every send needs settings on screen, so without a read nothing is sent either.
+    fn external_read_client(&self) -> Option<ApiClient> {
+        if self.account_copy.replacing_account() { None } else { self.api_client() }
+    }
+
     pub fn load_external_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.api_client().is_none() {
+        if self.external_read_client().is_none() {
             if let Screen::Settings(form) = &mut self.screen {
                 form.external.loading = false;
             }
@@ -533,8 +541,21 @@ impl PearTube {
         cx.spawn_in(window, async move |this, cx| read_external_config(&this, true, cx).await).detach();
     }
 
-    /// The engine restarted or, with `new_account`, opens another account.
-    pub(crate) fn external_owner_changed(&mut self, new_account: bool, cx: &mut Context<Self>) {
+    /// Call it before the engine restarts or, with `new_account`, opens another account. Give the result to
+    /// `engine_change_ended` when the start returned, also with an error.
+    pub(crate) fn engine_change_starts(&mut self, new_account: bool, cx: &mut Context<Self>) -> Option<Rc<()>> {
+        let replacing = new_account.then(|| self.account_copy.replace_account());
+        self.external_owner_changed(new_account, cx);
+        replacing
+    }
+
+    pub(crate) fn engine_change_ended(&mut self, replacing: Option<Rc<()>>, cx: &mut Context<Self>) {
+        let new_account = replacing.is_some();
+        drop(replacing);
+        self.external_owner_changed(new_account, cx);
+    }
+
+    fn external_owner_changed(&mut self, new_account: bool, cx: &mut Context<Self>) {
         self.account_copy.owner_changed();
         self.withdraw_external_settings(new_account, cx);
     }

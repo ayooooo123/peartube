@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::rc::Rc;
+
 use crate::worker::Entry;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -315,6 +317,8 @@ pub struct AccountCopyRequest {
     /// Owner and relay address of the last tap. `None` once its error text has no place to show.
     tap: Option<(u64, String)>,
     error: Option<&'static str>,
+    /// Every running replacement of the account holds a clone.
+    replacing: Rc<()>,
 }
 
 impl AccountCopyRequest {
@@ -373,6 +377,16 @@ impl AccountCopyRequest {
     pub fn owner_changed(&mut self) {
         self.changed();
         self.owner = self.changed;
+    }
+
+    /// The engine is about to open another account. Until the token is dropped, the engine may serve either account,
+    /// so no settings may be read. A task that ends early or is cancelled drops its token too.
+    pub fn replace_account(&self) -> Rc<()> {
+        self.replacing.clone()
+    }
+
+    pub fn replacing_account(&self) -> bool {
+        Rc::strong_count(&self.replacing) > 1
     }
 
     /// As `owner_changed` for the error text, but the owner stays.
@@ -2321,6 +2335,18 @@ mod tests {
         let read = s.request.start_read();
         assert_eq!(s.reply(read, B, "off"), ReadEnd::Show);
         assert_eq!([s.tap(), s.tap()], [true, false]);
+    }
+
+    #[test]
+    fn account_copy_account_is_replaced_until_every_token_is_gone() {
+        let request = AccountCopyRequest::default();
+        assert!(!request.replacing_account());
+        let (link, start) = (request.replace_account(), request.replace_account());
+        assert!(request.replacing_account());
+        drop(start);
+        assert!(request.replacing_account(), "the link still runs");
+        drop(link);
+        assert!(!request.replacing_account());
     }
 
     #[test]

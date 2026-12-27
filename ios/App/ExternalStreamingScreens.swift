@@ -1934,10 +1934,12 @@ struct ExternalProvidersSettingsSection: View {
         }
         .onAppear { syncFromModel() }
         .onChange(of: model.externalConfig) { old, new in
-            // The account copy has no draft field, so its change must not reset unsaved text.
-            var previous = old
-            previous.homeRelay.accountCopy = new.homeRelay.accountCopy
-            if previous != new { syncFromModel() }
+            // A timer read can bring any change, so unsaved text stays unless its own saved value changed.
+            homeRelayUrl = new.homeRelay.addressDraft(homeRelayUrl, after: old.homeRelay)
+            if homeRelayEnabled == old.homeRelay.enabled { homeRelayEnabled = new.homeRelay.enabled }
+            if old.usenet.bridge != new.usenet.bridge { syncBridge() }
+            if old.torrent != new.torrent { syncTorrent() }
+            syncToggles()
         }
         .sheet(isPresented: $showAddDebrid) {
             AddDebridProviderSheet(model: model)
@@ -2113,7 +2115,8 @@ struct ExternalProvidersSettingsSection: View {
                     get: { cfg.homeRelay.accountCopyIsOn },
                     set: { next in Task { await model.setAccountCopy(next) } }
                 ),
-                disabled: model.accountCopyBusy || model.externalConfigBusy || !cfg.homeRelay.canChangeAccountCopy
+                disabled: model.accountCopyBusy || model.externalConfigBusy
+                    || !cfg.homeRelay.canChangeAccountCopy(draft: homeRelayUrl)
             )
             .accessibilityIdentifier("settings.external.homeRelay.accountCopy")
             if let message = model.accountCopyError {
@@ -2133,9 +2136,20 @@ struct ExternalProvidersSettingsSection: View {
     }
 
     private func syncFromModel() {
+        syncBridge()
+        syncTorrent()
+        syncToggles()
+        homeRelayEnabled = cfg.homeRelay.enabled
+        homeRelayUrl = cfg.homeRelay.url
+    }
+
+    private func syncBridge() {
         bridgeEnabled = cfg.usenet.bridge.enabled
         bridgeType = UsenetBridgeKind(rawValue: cfg.usenet.bridge.type.lowercased()) ?? .nzbdav
         bridgeUrl = cfg.usenet.bridge.url
+    }
+
+    private func syncTorrent() {
         torrentEnabled = cfg.torrent.enabled
         torrentEngineUrl = cfg.torrent.engineUrl
         torrentCacheMaxMb = String(max(64, min(32768, cfg.torrent.cacheMaxMb)))
@@ -2144,9 +2158,11 @@ struct ExternalProvidersSettingsSection: View {
         torrentMaxUploadKbps = String(max(0, min(1_000_000, cfg.torrent.maxUploadKbps)))
         torrentSeedRatioLimit = String(format: "%.1f", max(0.0, min(100.0, cfg.torrent.seedRatioLimit)))
         torrentDhtEnabled = isPrivateRouting ? false : cfg.torrent.dhtEnabled
+    }
+
+    /// These save on each tap, so they hold no draft.
+    private func syncToggles() {
         shareMagnetIndex = isPrivateRouting ? false : cfg.shareMagnetIndex
-        homeRelayEnabled = cfg.homeRelay.enabled
-        homeRelayUrl = cfg.homeRelay.url
         maxResolution = ExternalResolutionCeiling(rawValue: cfg.ranking.maxResolution) ?? .r2160p
         preferCached = cfg.ranking.preferCached
         preferHdr = cfg.ranking.preferHdr
@@ -2185,7 +2201,10 @@ struct ExternalProvidersSettingsSection: View {
             ["usenet": ["servers": servers, "bridge": bridgePayload]],
             successMessage: "Usenet bridge saved."
         )
-        if ok { bridgeApiKey = "" }
+        if ok {
+            bridgeApiKey = ""
+            if model.externalConfigError == nil { syncBridge() }
+        }
     }
 
     private func saveTorrentConfig() async {
@@ -2202,7 +2221,8 @@ struct ExternalProvidersSettingsSection: View {
             seedRatioLimit: max(0.0, min(100.0, parsedRatio)),
             dhtEnabled: isPrivateRouting ? false : torrentDhtEnabled
         ).toPayload()
-        _ = await model.updateExternalConfig(["torrent": payload], successMessage: "BitTorrent settings saved.")
+        let ok = await model.updateExternalConfig(["torrent": payload], successMessage: "BitTorrent settings saved.")
+        if ok, model.externalConfigError == nil { syncTorrent() }
     }
 
     private func saveHomeRelayConfig() async {
@@ -2212,8 +2232,13 @@ struct ExternalProvidersSettingsSection: View {
             url: homeRelayUrl.trimmingCharacters(in: .whitespacesAndNewlines),
             hasApiToken: cfg.homeRelay.hasApiToken
         ).toPayload(apiTokenOverride: trimmedToken.isEmpty ? nil : trimmedToken)
+        let sent = homeRelayUrl
         let ok = await model.updateExternalConfig(["homeRelay": payload], successMessage: "Home relay settings saved.")
-        if ok { homeRelayToken = "" }
+        if ok {
+            homeRelayToken = ""
+            // The engine can store the address in another form. Text typed during the save is a new draft.
+            if homeRelayUrl == sent, model.externalConfigError == nil { homeRelayUrl = cfg.homeRelay.url }
+        }
     }
 
     private func saveRankingConfig() async {

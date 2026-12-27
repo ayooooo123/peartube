@@ -486,8 +486,16 @@ struct HomeRelayConfig: Decodable, Hashable {
             ? "The relay may still have a copy of your account."
             : "Your devices can sync while the others are off. The relay cannot read your account."
     }
-    /// A pending removal never blocks a new relay: the engine keeps the old removal open by itself.
-    var canChangeAccountCopy: Bool { !url.isEmpty }
+    /// A pending removal never blocks a new relay: the engine keeps the old removal open by itself. A tap acts on the
+    /// saved address, so it has to wait while the address field shows another one.
+    func canChangeAccountCopy(draft: String) -> Bool { !url.isEmpty && isSavedAddress(draft) }
+    /// The address field after a newer config: it follows the saved address until the person edits it.
+    func addressDraft(_ draft: String, after old: HomeRelayConfig) -> String {
+        old.isSavedAddress(draft) ? url : draft
+    }
+    private func isSavedAddress(_ draft: String) -> Bool {
+        draft.trimmingCharacters(in: .whitespacesAndNewlines) == url
+    }
 
     enum CodingKeys: String, CodingKey {
         case enabled, url, hasApiToken, apiTokenPreview, accountCopy
@@ -1760,6 +1768,64 @@ struct ExternalSourcesRequest: Identifiable, Hashable {
             parts.append(imdbId)
         }
         return parts.joined(separator: " · ")
+    }
+}
+
+/// The config on screen. Every reply replaces it whole or not at all, so the relay address and the account copy
+/// state always come from the same answer.
+struct ExternalConfigSnapshot {
+    struct Read {
+        fileprivate let number: Int
+        fileprivate let owner: UUID
+    }
+
+    private(set) var config = ExternalStreamingConfig()
+    /// Names the opened engine and its account. The relay address alone does not tell two accounts apart.
+    private(set) var owner = UUID()
+    private var lastStarted = 0
+    private var lastApplied = 0
+    /// Reads up to this number began before a tap or a save started or ended.
+    private var lastOvertaken = 0
+    private var refusal: (text: String, owner: UUID, url: String)?
+
+    /// The sentence for the last tap, while the screen still shows the owner and the relay of that tap.
+    var refusalText: String? {
+        guard let refusal, refusal.owner == owner, refusal.url == config.homeRelay.url else { return nil }
+        return refusal.text
+    }
+
+    mutating func startRead() -> Read {
+        lastStarted += 1
+        return Read(number: lastStarted, owner: owner)
+    }
+
+    func isOvertaken(_ read: Read) -> Bool { read.owner != owner || read.number <= lastOvertaken }
+    func accepts(_ read: Read) -> Bool { !isOvertaken(read) && read.number > lastApplied }
+
+    mutating func apply(_ next: ExternalStreamingConfig, from read: Read) -> Bool {
+        guard accepts(read) else { return false }
+        lastApplied = read.number
+        config = next
+        dropForeignRefusal()
+        return true
+    }
+
+    /// A tap or a save starts.
+    mutating func changeStarted() {
+        lastOvertaken = lastStarted
+        refusal = nil
+    }
+
+    mutating func changeEnded() { lastOvertaken = lastStarted }
+    mutating func ownerChanged() { owner = UUID() }
+    mutating func refuse(_ text: String, owner: UUID, url: String) {
+        refusal = (text, owner, url)
+        dropForeignRefusal()
+    }
+
+    /// The old sentence must not come back when the old address does.
+    private mutating func dropForeignRefusal() {
+        if refusalText == nil { refusal = nil }
     }
 }
 

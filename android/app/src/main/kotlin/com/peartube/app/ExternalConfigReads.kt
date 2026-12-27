@@ -13,6 +13,7 @@ class ExternalConfigReads {
     var config: ExternalStreamingConfig? = null
         private set
     private var shown: Read? = null
+    private var newest = 0
     private var failure: Failure? = null
     private var started = 0
     private var changes = 0
@@ -30,17 +31,28 @@ class ExternalConfigReads {
     }
 
     /** Shows [reply] when [read] is the newest one that ended and nothing changed since it began. */
-    fun apply(read: Read, owner: Any, reply: ExternalStreamingConfig): Boolean {
-        if (!isCurrent(read, owner) || read.number <= (shown?.number ?: 0)) return false
+    fun apply(read: Read, owner: Any?, reply: ExternalStreamingConfig): Boolean {
+        if (!isCurrent(read, owner) || read.number <= newest) return false
+        newest = read.number
         shown = read
         config = reply
         return true
     }
 
-    /** True when the screen is out of date and no read that can repair it is on the way. */
-    fun needsRead(owner: Any): Boolean = shown?.let { isCurrent(it, owner) } != true && running.none { isCurrent(it, owner) }
+    /** True when the config on screen came from [owner]. Only then may a tap or a save use it. */
+    fun belongsTo(owner: Any?): Boolean = shown != null && shown?.owner == owner
 
-    private fun isCurrent(read: Read, owner: Any) = read.changes == changes && read.owner == owner
+    /** Takes the config and the error off the screen: another account or engine is open. */
+    fun withdraw() {
+        shown = null
+        config = null
+        failure = null
+    }
+
+    /** True when the screen is out of date and no read that can repair it is on the way. */
+    fun needsRead(owner: Any?): Boolean = shown?.let { isCurrent(it, owner) } != true && running.none { isCurrent(it, owner) }
+
+    private fun isCurrent(read: Read, owner: Any?) = read.changes == changes && read.owner == owner
 
     /** Keeps the error of a tap with the owner and the relay address that it is about. */
     fun fail(owner: Any, address: String, text: String) {

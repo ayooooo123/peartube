@@ -11,7 +11,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -21,7 +25,6 @@ import to.holepunch.bare.stow.host.Ipc as StowIpc
 import kotlin.time.Duration.Companion.seconds
 import java.io.File
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicInteger
 
 class Worker(context: Context) {
     sealed interface Event {
@@ -96,8 +99,14 @@ class Worker(context: Context) {
         }
     }
 
-    /** Moves when a start of the engine begins and when it ends. Each can open another account. */
-    val starts = AtomicInteger()
+    /**
+     * [changes] moves when a start of the engine begins and when it ends: each can open another account. [channel] is
+     * the one that the last good start opened, and [starting] counts the starts that still run.
+     */
+    data class Session(val changes: Int = 0, val starting: Int = 0, val channel: String = "")
+
+    private val _session = MutableStateFlow(Session())
+    val session: StateFlow<Session> = _session.asStateFlow()
 
     suspend fun start(
         settings: Settings,
@@ -107,7 +116,6 @@ class Worker(context: Context) {
         // The person asked for the account of this seed or phrase; without it the engine keeps the saved account.
         replaceAccount: Boolean = false,
     ): Status {
-        starts.incrementAndGet()
         val settingsJson = settings.toJson()
         if (found) settingsJson.put("found", true)
         val params = JSONObject()
@@ -116,10 +124,14 @@ class Worker(context: Context) {
         if (!masterSeed.isNullOrBlank()) params.put("masterSeed", masterSeed)
         if (!vaultKey.isNullOrBlank()) params.put("vaultKey", vaultKey)
         if (replaceAccount) params.put("replaceAccount", true)
-        return try {
-            Status.from(call("start", params) as JSONObject)
+        _session.update { it.copy(changes = it.changes + 1, starting = it.starting + 1) }
+        var opened: Status? = null
+        try {
+            return Status.from(call("start", params) as JSONObject).also { opened = it }
         } finally {
-            starts.incrementAndGet()
+            _session.update {
+                Session(it.changes + 1, it.starting - 1, opened?.channel?.ifEmpty { null } ?: it.channel)
+            }
         }
     }
 

@@ -182,7 +182,44 @@ class AccountCopySwitchTest {
         activity.setContent {
             Column(Modifier.verticalScroll(rememberScrollState())) { ExternalStreamingSettingsSection(model) }
         }
+        waitForLoad() // the one that a new owner starts
+        configReads = 0
+    }
+
+    private fun waitForLoad() {
         rule.waitForIdle()
+        rule.waitUntil(5_000) { rule.waitForIdle(); !model.externalConfigBusy.value }
+        rule.waitForIdle()
+    }
+
+    /** The app opens another account. The address of the engine stays the same. */
+    private fun changeAccount() {
+        rule.runOnIdle { model.status.value = model.status.value!!.copy(channel = "b") }
+        rule.waitForIdle()
+    }
+
+    /** Another start of the engine, with the same account. */
+    private fun restartEngine() {
+        val start = (model.field("scope") as CoroutineScope).launch {
+            runCatching { model.worker.start(model.settings.value) }
+        }
+        rule.waitUntil(5_000) { rule.waitForIdle(); start.isCompleted }
+        rule.waitForIdle()
+    }
+
+    /** Taps the row if it is still there, then once more as a tap that the screen took before it changed. */
+    private fun tapOldRow() {
+        if (count(hasText(LABEL)) > 0) tap()
+        rule.runOnIdle { model.setAccountCopy(true) }
+        rule.waitForIdle()
+    }
+
+    private fun assertNothingSent() {
+        // The engine counts a request on its own thread: give a wrong one time to arrive.
+        Thread.sleep(500)
+        rule.waitForIdle()
+        assertEquals("taps sent", 0, copyRequests.size)
+        assertEquals("saves sent", 0, saves)
     }
 
     /** Loads the whole config that the engine reports now. */
@@ -288,9 +325,10 @@ class AccountCopySwitchTest {
         copyGate = CountDownLatch(1)
         tap()
         rule.waitUntil(5_000) { copyRequests.size == 1 }
-        rule.runOnIdle { model.status.value = model.status.value!!.copy(channel = "b") }
+        changeAccount()
         copyGate.countDown()
         waitForAnswer()
+        waitForLoad()
     }
 
     /** Lets the polls run until the app shows [expected]. */
@@ -586,9 +624,9 @@ class AccountCopySwitchTest {
         configReply = config("on")
         val slow = holdRead { model.refreshAccountCopy() }
         configReply = config("off")
-        (model.field("scope") as CoroutineScope).launch { runCatching { model.worker.start(model.settings.value) } }
-        rule.waitForIdle()
+        restartEngine()
         slow.release()
+        waitForLoad()
         assertEquals(AccountCopyState.OFF, state())
     }
 
@@ -781,14 +819,14 @@ class AccountCopySwitchTest {
 
     @Test fun anotherAccountAtTheSameAddressDropsTheError() {
         openTrayWithError()
-        rule.runOnIdle { model.status.value = model.status.value!!.copy(channel = "b") }
+        changeAccount()
         waitForTimer()
         assertEquals("the error of the other account", 0, count(hasText(OTHER_ACCOUNT)))
     }
 
     @Test fun anotherEngineAtTheSameAddressDropsTheError() {
         openTrayWithError()
-        (model.field("scope") as CoroutineScope).launch { runCatching { model.worker.start(model.settings.value) } }
+        restartEngine()
         waitForTimer()
         assertEquals("the error of the other engine", 0, count(hasText(OTHER_ACCOUNT)))
     }
@@ -826,13 +864,116 @@ class AccountCopySwitchTest {
         rule.waitUntil(5_000) { rule.waitForIdle(); configReads == 1 }
         readGate = CountDownLatch(0)
         configReply = config("on", SECOND)
-        (model.field("scope") as CoroutineScope).launch { runCatching { model.worker.start(model.settings.value) } }
-        rule.waitForIdle()
+        restartEngine()
         slow.countDown()
-        rule.waitUntil(5_000) { rule.waitForIdle(); !model.externalConfigBusy.value }
+        rule.waitUntil(5_000) { rule.waitForIdle(); !model.externalConfigBusy.value && url() != null }
         assertEquals(SECOND, url())
         assertEquals(AccountCopyState.ON, state())
         assertEquals("one new read", 2, configReads)
+    }
+
+    @Test fun aTapBeforeTheFirstReadOfAnotherAccountSendsNothing() {
+        openTray(config("off"))
+        configReply = config("on", SECOND)
+        val slow = CountDownLatch(1)
+        readGate = slow
+        changeAccount()
+        tapOldRow()
+        assertNothingSent()
+        assertEquals("the row of the old account", 0, count(hasText(LABEL)))
+        assertEquals("the address of the old account", 0, count(field("https://relay.example")))
+        slow.countDown()
+        waitForLoad()
+        assertEquals(SECOND, url())
+        assertShown(on = true)
+    }
+
+    @Test fun aTapAfterAFailedReadOfAnotherAccountSendsNothing() {
+        openTray(config("off"))
+        configReply = null
+        changeAccount()
+        waitForLoad()
+        tapOldRow()
+        assertNothingSent()
+        assertEquals("the row of the old account", 0, count(hasText(LABEL)))
+        waitForLoad()
+        configReply = config("on", SECOND)
+        waitForState(AccountCopyState.ON)
+        assertEquals(SECOND, url())
+        assertShown(on = true)
+        assertEquals("the error of the failed load", null, model.externalConfigError.value)
+    }
+
+    @Test fun aTapAfterTheReadOfAnotherAccountSendsOneRequest() {
+        openTray(config("off"))
+        configReply = config("off", SECOND)
+        changeAccount()
+        rule.waitUntil(5_000) {
+            rule.mainClock.advanceTimeBy(5_100)
+            rule.waitForIdle()
+            url() == SECOND
+        }
+        waitForLoad()
+        configAfterCopy = config("on", SECOND)
+        tap()
+        waitForAnswer()
+        assertEquals(1, copyRequests.size)
+        assertShown(on = true)
+    }
+
+    @Test fun anotherAccountShowsItsRowWhenTheOldOneWasHidden() {
+        for ((old, channel) in listOf(config("off", url = "") to "b", config(null) to "c")) {
+            if (channel == "b") openTray(old) else load(old)
+            assertEquals("hidden", 0, count(hasText(LABEL)))
+            configReply = config("on", SECOND)
+            rule.runOnIdle { model.status.value = model.status.value!!.copy(channel = channel) }
+            waitForLoad()
+            assertEquals("the address of $channel", SECOND, url())
+            assertShown(on = true)
+        }
+    }
+
+    @Test fun aSaveBeforeTheFirstReadOfAnotherAccountSendsNothing() {
+        openTray(config("off"))
+        rule.onNode(field("https://relay.example")).performTextReplacement("https://draft.example")
+        configReply = config("on", SECOND)
+        val slow = CountDownLatch(1)
+        readGate = slow
+        changeAccount()
+        rule.runOnIdle { model.updateExternalConfig(JSONObject()) }
+        assertNothingSent()
+        slow.countDown()
+        waitForLoad()
+        assertEquals("the unsaved text of the old account", 0, count(field("https://draft.example")))
+        assertEquals("the saved address", 1, count(field(SECOND)))
+    }
+
+    @Test fun aTapAndASaveInTheSameMomentAsAnAccountChangeSendNothing() {
+        openTray(config("off"))
+        configReply = config("on", SECOND)
+        rule.runOnIdle {
+            model.status.value = model.status.value!!.copy(channel = "b")
+            model.setAccountCopy(true)
+            model.updateExternalConfig(JSONObject())
+        }
+        assertNothingSent()
+        waitForLoad()
+        assertEquals(SECOND, url())
+    }
+
+    @Test fun anEngineRestartWithTheSameAccountKeepsTheUnsavedText() {
+        openTray(config("off"))
+        rule.onNode(field("https://relay.example")).performTextReplacement("https://draft.example")
+        rule.waitForIdle()
+        val slow = CountDownLatch(1)
+        readGate = slow
+        restartEngine()
+        assertEquals("the row waits for the engine", 0, count(hasText(LABEL)))
+        assertEquals("the unsaved text", 1, count(field("https://draft.example")))
+        slow.countDown()
+        waitForLoad()
+        assertEquals("the row returns", 1, count(hasText(LABEL)))
+        assertEquals("the unsaved text after the read", 1, count(field("https://draft.example")))
     }
 
     @Test fun reviewOlderEngineAfterRestart() {

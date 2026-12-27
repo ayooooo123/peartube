@@ -306,12 +306,14 @@ final class AppModel: ObservableObject {
     private var externalSnapshot = ExternalConfigSnapshot() {
         willSet {
             // Reads are numbered here too, and a timer read that finds nothing new must not redraw the app.
-            if newValue.config != externalSnapshot.config || newValue.refusalText != externalSnapshot.refusalText {
+            if newValue.settings != externalSnapshot.settings || newValue.refusalText != externalSnapshot.refusalText {
                 objectWillChange.send()
             }
         }
     }
-    var externalConfig: ExternalStreamingConfig { externalSnapshot.config }
+    /// `nil` until the open engine and account have answered.
+    var externalSettings: ExternalSettings? { externalSnapshot.settings }
+    var externalConfig: ExternalStreamingConfig { externalSettings?.config ?? ExternalStreamingConfig() }
     var accountCopyError: String? { externalSnapshot.refusalText }
     @Published var externalConfigBusy = false
     @Published var externalConfigMessage: String?
@@ -780,7 +782,7 @@ final class AppModel: ObservableObject {
                 }
                 if let reason = worker.closeReason { throw WorkerError(message: reason) }
                 status = opened
-                externalSnapshot.ownerChanged()
+                externalSnapshot.ownerChanged(account: opened.string("channel"))
                 break
             } catch {
                 if worker.isClosed && workerRestartsLeft > 0 { continue }
@@ -792,11 +794,13 @@ final class AppModel: ObservableObject {
         settleSettingsPhrase()
         recordNetworkSample()
         node = .running
+        // The settings of the old owner are gone, so the new ones do not wait for the other reads.
+        let settingsLoad = Task { await loadExternalConfig() }
         await refreshCast()
         await refresh()
         await refreshJobs(silent: true)
         await loadSoulseekSettings()
-        await loadExternalConfig()
+        await settingsLoad.value
         await refreshPairStatus()
         if vault.configured && vault.locked {
             clearInMemoryPersonalState()
@@ -3140,8 +3144,11 @@ final class AppModel: ObservableObject {
 
     // MARK: - External Streaming & Catalog
 
+    /// While the engine starts, an answer could still come from the account that it leaves.
+    private var openLoopback: LoopbackApi? { running ? loopback : nil }
+
     func loadExternalConfig(using client: LoopbackApi? = nil) async {
-        guard client != nil || loopback != nil else { return }
+        guard client != nil || openLoopback != nil else { return }
         do {
             try await readExternalConfig(using: client)
             externalConfigError = nil
@@ -3153,7 +3160,7 @@ final class AppModel: ObservableObject {
     /// Returns when this read or a newer one is on screen. Asks again only when a tap, a save or a new owner made
     /// the answer old; another read never causes that, so two readers cannot keep each other going.
     private func readExternalConfig(using client: LoopbackApi?) async throws {
-        while let api = client ?? loopback {
+        while let api = client ?? openLoopback {
             let read = externalSnapshot.startRead()
             do {
                 let config = try await api.getExternalConfig()
@@ -3165,10 +3172,12 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// `owner`: the owner of the settings that the patch was made from; without it, the settings in the model now.
     @discardableResult
     func updateExternalConfig(
-        _ patch: [String: Any], successMessage: String? = nil, using client: LoopbackApi? = nil
+        _ patch: [String: Any], successMessage: String? = nil, from owner: UUID? = nil, using client: LoopbackApi? = nil
     ) async -> Bool {
+        let screen = owner ?? externalSettings?.owner
         externalConfigBusy = true
         externalConfigMessage = nil
         externalConfigError = nil
@@ -3176,6 +3185,10 @@ final class AppModel: ObservableObject {
         do {
             let api: LoopbackApi
             if let client { api = client } else { api = try await ensureLoopback() }
+            guard externalSnapshot.isShown(to: screen) else {
+                await loadExternalConfig(using: client)
+                throw AppFailure("Nothing was saved, because the engine or the account changed. Check the settings and save again.")
+            }
             externalSnapshot.changeStarted()
             let read = externalSnapshot.startRead()
             let updated: ExternalStreamingConfig
@@ -3200,17 +3213,22 @@ final class AppModel: ObservableObject {
 
     /// Asks the engine to start or stop the account copy, then shows the state in the engine's config. The answer
     /// itself never sets the state: a refused request can still change it, and a late one can be about an old relay.
-    func setAccountCopy(_ enabled: Bool, using client: LoopbackApi? = nil) async {
+    /// `screen`: the owner of the settings that the person tapped; without it, the settings in the model now.
+    func setAccountCopy(_ enabled: Bool, from screen: UUID? = nil, using client: LoopbackApi? = nil) async {
         guard !accountCopyBusy else { return }
         accountCopyBusy = true
         defer { accountCopyBusy = false }
+        guard externalSnapshot.isShown(to: screen ?? externalSettings?.owner) else {
+            await loadExternalConfig(using: client)
+            return
+        }
         externalSnapshot.changeStarted()
         let owner = externalSnapshot.owner
         let url = externalConfig.homeRelay.url
         var refusal: String?
         do {
             // Never wait for a start here: the engine that opens can hold another account.
-            guard let api = client ?? (running ? loopback : nil) else {
+            guard let api = client ?? openLoopback else {
                 throw AppFailure("The local peer engine is not ready yet.")
             }
             _ = try await api.setAccountCopy(enabled)
@@ -3222,11 +3240,16 @@ final class AppModel: ObservableObject {
         if let refusal { externalSnapshot.refuse(refusal, owner: owner, url: url) }
     }
 
-    /// Follows the engine while the switch is on screen, because another device or the relay can change the state.
+    /// Follows the engine while the settings are open: another device or the relay can change the state of the switch,
+    /// and a new account whose first read failed has nothing on screen yet.
     func watchAccountCopy(every interval: Duration = .seconds(5), using client: LoopbackApi? = nil) async {
         while !Task.isCancelled {
             do { try await Task.sleep(for: interval) } catch { return }
-            await refreshAccountCopy(using: client)
+            if externalSettings == nil {
+                await loadExternalConfig(using: client)
+            } else if externalConfig.homeRelay.showsAccountCopy {
+                await refreshAccountCopy(using: client)
+            }
         }
     }
 

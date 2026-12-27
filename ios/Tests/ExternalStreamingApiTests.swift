@@ -578,26 +578,27 @@ final class HomeRelayAccountCopyTests: XCTestCase {
         expect(.on, url: new)
     }
 
-    /// Relay A refuses a tap; then a timer read reports relay B.
-    private func replaceTheRelayAfterARefusal() async -> HomeRelayConfig {
+    /// Relay A refuses a tap; then a timer read reports relay B. Returns the form as it was with relay A.
+    private func replaceTheRelayAfterARefusal() async -> ExternalSettingsForm {
         await show(.off, url: old)
         EngineStub.reply(409, #"{"error":"engine text","code":"OTHER_ACCOUNT"}"#)
         EngineStub.config(200, configJSON(.off, url: old))
         await model.setAccountCopy(true, using: api)
         XCTAssertEqual(model.accountCopyError, "This relay already keeps another account.")
-        let before = model.externalConfig.homeRelay
+        var form = ExternalSettingsForm()
+        form.follow(model.externalSettings)
         EngineStub.config(200, configJSON(.on, url: new))
         await model.refreshAccountCopy(using: api)
-        return before
+        return form
     }
 
     func testATimerReadOfAnotherRelayMovesTheFieldTheSwitchAndTheError() async {
-        let before = await replaceTheRelayAfterARefusal()
+        var form = await replaceTheRelayAfterARefusal()
         expect(.on, url: new)
-        let after = model.externalConfig.homeRelay
-        let field = after.addressDraft(" \(old) ", after: before)
-        XCTAssertEqual(field, new)
-        XCTAssertTrue(after.canChangeAccountCopy(draft: field))
+        form.draft.homeRelayUrl = " \(old) "
+        form.follow(model.externalSettings)
+        XCTAssertEqual(form.draft.homeRelayUrl, new)
+        XCTAssertTrue(model.externalConfig.homeRelay.canChangeAccountCopy(draft: form.draft.homeRelayUrl))
         XCTAssertNil(model.accountCopyError)
 
         EngineStub.config(200, configJSON(.off, url: old))
@@ -606,12 +607,57 @@ final class HomeRelayAccountCopyTests: XCTestCase {
     }
 
     func testAnEditedAddressStaysAndDisablesTheSwitch() async {
-        let before = await replaceTheRelayAfterARefusal()
+        var form = await replaceTheRelayAfterARefusal()
+        form.draft.homeRelayUrl = "https://draft.test"
+        form.follow(model.externalSettings)
         let after = model.externalConfig.homeRelay
-        let field = after.addressDraft("https://draft.test", after: before)
-        XCTAssertEqual(field, "https://draft.test")
-        XCTAssertFalse(after.canChangeAccountCopy(draft: field))
+        XCTAssertEqual(form.draft.homeRelayUrl, "https://draft.test")
+        XCTAssertFalse(after.canChangeAccountCopy(draft: form.draft.homeRelayUrl))
         XCTAssertTrue(after.canChangeAccountCopy(draft: " \(new) "), "The draft equals the saved address again")
+
+        // The person types the address of the relay before; a poll without news must not take it away.
+        form.draft.homeRelayUrl = old
+        form.follow(model.externalSettings)
+        XCTAssertEqual(form.draft.homeRelayUrl, old)
+    }
+
+    private func settings(_ json: String) throws -> ExternalSettings {
+        let config = try JSONDecoder().decode(ExternalStreamingConfig.self, from: Data(json.utf8))
+        return ExternalSettings(config: config, owner: UUID(), account: "a")
+    }
+
+    func testAReadThatChangesOneSettingKeepsUnsavedTextInTheOthers() throws {
+        var form = ExternalSettingsForm()
+        form.follow(try settings(#"{"torrent":{"cacheMaxMb":512,"maxUploadKbps":10},"usenet":{"bridge":{"url":"https://a.test"}}}"#))
+        form.draft.torrentCacheMaxMb = "2048"
+        form.draft.bridgeUrl = "https://draft.test"
+        form.follow(try settings(
+            #"{"torrent":{"cacheMaxMb":512,"maxUploadKbps":20},"usenet":{"bridge":{"enabled":true,"url":"https://a.test"}}}"#
+        ))
+        XCTAssertEqual(form.draft.torrentCacheMaxMb, "2048")
+        XCTAssertEqual(form.draft.torrentMaxUploadKbps, "20")
+        XCTAssertEqual(form.draft.bridgeUrl, "https://draft.test")
+        XCTAssertTrue(form.draft.bridgeEnabled)
+    }
+
+    func testASaveTakesTheSavedFormButKeepsTextTypedMeanwhileAndOtherGroups() throws {
+        var form = ExternalSettingsForm()
+        form.follow(try settings(#"{"homeRelay":{"url":"https://a.test"}}"#))
+        form.draft.homeRelayUrl = "https://b.test/"
+        form.draft.homeRelayToken = "secret"
+        form.draft.torrentCacheMaxMb = "2048"
+        let sent = form.draft
+        let saved = try settings(#"{"homeRelay":{"url":"https://b.test"}}"#)
+
+        var typed = form
+        typed.draft.homeRelayUrl = "https://c.test"
+        typed.saveEnded(.homeRelay, sent: sent, settings: saved)
+        XCTAssertEqual(typed.draft.homeRelayUrl, "https://c.test")
+
+        form.saveEnded(.homeRelay, sent: sent, settings: saved)
+        XCTAssertEqual(form.draft.homeRelayUrl, "https://b.test")
+        XCTAssertEqual(form.draft.homeRelayToken, "")
+        XCTAssertEqual(form.draft.torrentCacheMaxMb, "2048")
     }
 
     func testAnAnswerNeverSpeaksForTheRelayThatReplacedTheOldOne() async {
@@ -631,12 +677,15 @@ final class HomeRelayAccountCopyTests: XCTestCase {
 
     func testARemovalStaysVisibleAndDisabledWhenTheSavedAddressDisappears() async {
         await show(.removing, url: old)
-        let before = model.externalConfig.homeRelay
+        var form = ExternalSettingsForm()
+        form.follow(model.externalSettings)
         EngineStub.config(200, configJSON(.removing, url: ""))
         await model.refreshAccountCopy(using: api)
+        form.follow(model.externalSettings)
         let after = model.externalConfig.homeRelay
         XCTAssertTrue(after.showsAccountCopy)
-        XCTAssertFalse(after.canChangeAccountCopy(draft: after.addressDraft(old, after: before)))
+        XCTAssertEqual(form.draft.homeRelayUrl, "")
+        XCTAssertFalse(after.canChangeAccountCopy(draft: form.draft.homeRelayUrl))
         XCTAssertFalse(after.canChangeAccountCopy(draft: old))
     }
 
@@ -752,10 +801,27 @@ final class HomeRelayAccountSwitchTests: XCTestCase {
         savedOnboarding = UserDefaults.standard.object(forKey: onboardingKey)
         UserDefaults.standard.removeObject(forKey: onboardingKey)
         EngineStub.reset()
+    }
+
+    /// How the worker answers the first config read of the new account. A held answer comes after 1.5 s.
+    private enum FirstRead: String { case good, held, fails }
+
+    /// Opens account A. `switchAccount` then opens account B in the same worker.
+    private func open(_ firstRead: FirstRead = .good, oldUrl: String = "https://relay.test") async throws {
         let script = FakeWorker.onboarding(holdsWords: true, hasChannel: false, settingsAccount: "", reopenFails: false)
             .replacingOccurrences(of: "const results = {", with: """
+            let newReads = 0
             const results = {
-              'external.config.get': () => ({ homeRelay: { url: 'https://relay.test', accountCopy: 'off' } }),
+              'external.config.get': () => {
+                if (channel && ++newReads === 1 && '\(firstRead.rawValue)' === 'fails') throw new Error('not yet')
+                return { homeRelay: { url: channel ? 'https://relay.test' : '\(oldUrl)', accountCopy: 'off' } }
+              },
+            """)
+            .replacingOccurrences(of: "if (method !== 'external.play') return answer()", with: """
+            if (method === 'external.config.get' && newReads === 1 && '\(firstRead.rawValue)' === 'held') {
+                return setTimeout(answer, 1500)
+              }
+              if (method !== 'external.play') return answer()
             """)
         hooks = try RuntimeHooks(script: script)
         model = AppModel()
@@ -763,6 +829,101 @@ final class HomeRelayAccountSwitchTests: XCTestCase {
         model.onboardingCompleted = false
         await model.start()
         XCTAssertEqual(model.externalConfig.homeRelay.accountCopy, .off)
+        XCTAssertEqual(model.externalConfig.homeRelay.url, oldUrl)
+    }
+
+    private func startOtherAccount() async {
+        await model.start(masterSeed: String(repeating: "a", count: 64), replaceAccount: true)
+    }
+
+    private func expectNoSettings(line: UInt = #line) {
+        XCTAssertEqual(model.externalConfig.homeRelay.url, "", line: line)
+        XCTAssertFalse(model.externalConfig.homeRelay.showsAccountCopy, line: line)
+    }
+
+    func testATapBeforeTheNewAccountAnswersSendsNothing() async throws {
+        try await open(.held)
+        let api = try stubbedApi()
+        let change = Task { await self.startOtherAccount() }
+        try await expectSoon("the new account is open") { !self.model.status.string("channel").isEmpty }
+        expectNoSettings()
+        await model.setAccountCopy(true, using: api)
+        XCTAssertTrue(EngineStub.taps.isEmpty)
+        XCTAssertFalse(model.accountCopyBusy)
+        await change.value
+        XCTAssertTrue(model.externalConfig.homeRelay.showsAccountCopy)
+    }
+
+    func testAFailedFirstReadOfTheNewAccountIsRepeatedAndThenATapSendsOneRequest() async throws {
+        try await open(.fails)
+        let api = try stubbedApi()
+        await startOtherAccount()
+        expectNoSettings()
+        await model.setAccountCopy(true, using: api)
+        XCTAssertTrue(EngineStub.taps.isEmpty)
+
+        let watch = Task { await self.model.watchAccountCopy(every: .milliseconds(10)) }
+        defer { watch.cancel() }
+        try await expectSoon("the new row shows") { self.model.externalConfig.homeRelay.showsAccountCopy }
+        watch.cancel()
+        await watch.value
+        XCTAssertNil(model.externalConfigError)
+
+        EngineStub.reply(200, #"{"accountCopy":"on"}"#)
+        EngineStub.config(200, configJSON(.on))
+        await model.setAccountCopy(true, using: api)
+        XCTAssertEqual(EngineStub.taps.count, 1)
+        XCTAssertEqual(model.externalConfig.homeRelay.accountCopy, .on)
+    }
+
+    func testTheNewRowShowsAlsoWhenTheOldOneWasHidden() async throws {
+        try await open(oldUrl: "")
+        XCTAssertFalse(model.externalConfig.homeRelay.showsAccountCopy)
+        await switchAccount()
+        XCTAssertTrue(model.externalConfig.homeRelay.showsAccountCopy)
+    }
+
+    func testASaveBeforeTheNewAccountAnswersSendsNothing() async throws {
+        try await open(.held)
+        let api = try stubbedApi()
+        let change = Task { await self.startOtherAccount() }
+        try await expectSoon("the new account is open") { !self.model.status.string("channel").isEmpty }
+        let saved = await model.updateExternalConfig(["homeRelay": ["url": "https://relay.test"]], using: api)
+        XCTAssertFalse(saved)
+        XCTAssertFalse(EngineStub.requests.contains { $0.hasPrefix("PUT ") })
+        await change.value
+    }
+
+    func testATapOrASaveFromTheOldScreenSendsNothingAfterTheNewAccountAnswered() async throws {
+        try await open()
+        let api = try stubbedApi()
+        let screen = try XCTUnwrap(model.externalSettings).owner
+        await switchAccount()
+        await model.setAccountCopy(true, from: screen, using: api)
+        let saved = await model.updateExternalConfig([:], from: screen, using: api)
+        XCTAssertFalse(saved)
+        XCTAssertTrue(EngineStub.requests.allSatisfy { $0.hasPrefix("GET ") })
+    }
+
+    func testUnsavedTextStaysWithTheAccountAndGoesWithIt() async throws {
+        try await open()
+        var form = ExternalSettingsForm()
+        form.follow(model.externalSettings)
+        form.draft.homeRelayUrl = "https://draft.test"
+        form.draft.homeRelayToken = "secret"
+        await switchAccount()
+        XCTAssertTrue(form.follow(model.externalSettings), "Another account")
+        XCTAssertEqual(form.draft.homeRelayUrl, "https://relay.test")
+        XCTAssertEqual(form.draft.homeRelayToken, "")
+
+        form.draft.homeRelayUrl = "https://draft.test"
+        let before = form.owner
+        await model.start()
+        XCTAssertNotEqual(model.externalSettings?.owner, before, "The engine started again")
+        XCTAssertFalse(form.follow(nil))
+        XCTAssertFalse(form.follow(model.externalSettings), "The same account")
+        XCTAssertEqual(form.draft.homeRelayUrl, "https://draft.test")
+        XCTAssertTrue(model.externalConfig.homeRelay.showsAccountCopy)
     }
 
     override func tearDown() async throws {
@@ -775,12 +936,13 @@ final class HomeRelayAccountSwitchTests: XCTestCase {
     }
 
     private func switchAccount() async {
-        await model.start(masterSeed: String(repeating: "a", count: 64), replaceAccount: true)
+        await startOtherAccount()
         XCTAssertEqual(model.status.string("channel"), String(repeating: "c", count: 64))
         XCTAssertEqual(model.externalConfig.homeRelay.url, "https://relay.test")
     }
 
     private func expectNothingFromTheOldAccount(status: Int, answer: String) async throws {
+        try await open()
         let api = try stubbedApi()
         EngineStub.reply(status, answer, delay: 1.5)
         EngineStub.config(200, #"{"homeRelay":{"url":"https://relay.test","accountCopy":"off"}}"#)
@@ -804,6 +966,7 @@ final class HomeRelayAccountSwitchTests: XCTestCase {
     }
 
     func testAShownErrorOfTheOldAccountDisappears() async throws {
+        try await open()
         let api = try stubbedApi()
         EngineStub.reply(409, #"{"error":"engine text","code":"OTHER_ACCOUNT"}"#)
         EngineStub.config(200, configJSON(.off))
@@ -814,6 +977,7 @@ final class HomeRelayAccountSwitchTests: XCTestCase {
     }
 
     func testALateReadOfTheOldAccountIsNotShown() async throws {
+        try await open()
         let api = try stubbedApi()
         EngineStub.config(200, #"{"homeRelay":{"url":"https://relay.test","accountCopy":"on"}}"#, delay: 1.5)
         let read = Task { await self.model.refreshAccountCopy(using: api) }

@@ -445,14 +445,42 @@ struct TorrentEngineConfig: Decodable, Hashable {
     }
 }
 
+enum AccountCopyState: String, Decodable {
+    case off, on, removing
+}
+
+struct AccountCopyReply: Decodable {
+    let accountCopy: AccountCopyState
+}
+
+/// The sentence for a refused account copy. The Rust engine sends the code only inside its message.
+func accountCopyErrorText(_ error: Error) -> String {
+    let texts = [
+        "NO_TOKEN": "Add the relay token first.",
+        "INSECURE_URL": "Use a secure (https) address for this relay.",
+        "RELAY_UNREACHABLE": "The relay did not answer. Try again.",
+        "RELAY_TOO_OLD": "Update the relay first.",
+        "WRONG_RELAY": "This is not the relay you set up. Check the address.",
+        "OTHER_ACCOUNT": "This relay already keeps another account.",
+        "LOCKED": "Unlock PearTube first."
+    ]
+    if let code = (error as? AppFailure)?.code, let text = texts[code] { return text }
+    let words = error.localizedDescription.split { !($0.isLetter || $0.isNumber || $0 == "_") }
+    return words.lazy.compactMap { texts[String($0)] }.first ?? "That did not work. Try again."
+}
+
 struct HomeRelayConfig: Decodable, Hashable {
     var enabled: Bool = false
     var url: String = ""
     var hasApiToken: Bool = false
     var apiTokenPreview: String = ""
+    /// `nil` when the engine is too old to keep an account copy.
+    var accountCopy: AccountCopyState?
+
+    var showsAccountCopy: Bool { accountCopy != nil && !url.isEmpty }
 
     enum CodingKeys: String, CodingKey {
-        case enabled, url, hasApiToken, apiTokenPreview
+        case enabled, url, hasApiToken, apiTokenPreview, accountCopy
     }
 
     init(enabled: Bool = false, url: String = "", hasApiToken: Bool = false, apiTokenPreview: String = "") {
@@ -468,6 +496,7 @@ struct HomeRelayConfig: Decodable, Hashable {
         self.url = (try? c.decodeIfPresent(String.self, forKey: .url)) ?? ""
         self.hasApiToken = (try? c.decodeIfPresent(Bool.self, forKey: .hasApiToken)) ?? false
         self.apiTokenPreview = (try? c.decodeIfPresent(String.self, forKey: .apiTokenPreview)) ?? ""
+        self.accountCopy = try c.decodeIfPresent(String.self, forKey: .accountCopy).flatMap(AccountCopyState.init(rawValue:))
     }
 
     func toPayload(apiTokenOverride: String? = nil) -> [String: Any] {
@@ -1740,6 +1769,11 @@ extension LoopbackApi {
         if let id, !id.isEmpty { payload["id"] = id }
         if let config, !config.isEmpty { payload["config"] = config }
         return try await postJSON("v1/external/test", body: payload, timeout: 20)
+    }
+
+    func setAccountCopy(_ enabled: Bool) async throws -> AccountCopyState {
+        let reply: AccountCopyReply = try await postJSON("v1/external/account-copy", body: ["enabled": enabled], timeout: 30)
+        return reply.accountCopy
     }
 
     func searchExternalStreams(

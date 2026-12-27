@@ -1850,12 +1850,13 @@ struct ExternalProvidersSettingsSection: View {
                                 Task { await saveHomeRelayConfig() }
                             }
                             .buttonStyle(PTPrimaryButtonStyle(compact: true))
-                            .disabled(model.externalConfigBusy)
+                            .disabled(model.externalConfigBusy || model.accountCopyBusy)
                             Spacer()
                             testButton(key: "homeRelay", kind: "homeRelay", config: homeRelayTestConfig())
                         }
                         testResultLine("homeRelay")
                     }
+                    if cfg.homeRelay.showsAccountCopy { accountCopyRow }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 6)
@@ -1932,7 +1933,12 @@ struct ExternalProvidersSettingsSection: View {
             }
         }
         .onAppear { syncFromModel() }
-        .onChange(of: model.externalConfig) { _, _ in syncFromModel() }
+        .onChange(of: model.externalConfig) { old, new in
+            // The account copy has no draft field, so its change must not reset unsaved text.
+            var previous = old
+            previous.homeRelay.accountCopy = new.homeRelay.accountCopy
+            if previous != new { syncFromModel() }
+        }
         .sheet(isPresented: $showAddDebrid) {
             AddDebridProviderSheet(model: model)
         }
@@ -2095,6 +2101,35 @@ struct ExternalProvidersSettingsSection: View {
             Text(res.detail.isEmpty ? (res.ok ? "Connected" : "Connection failed") : res.detail)
                 .font(.caption2)
                 .foregroundStyle(res.ok ? PTColor.ok : PTColor.bad)
+        }
+    }
+
+    private var accountCopyRow: some View {
+        let state = cfg.homeRelay.accountCopy
+        return VStack(alignment: .leading, spacing: 0) {
+            PTHardwareToggleLine(
+                title: "Keep my account in sync through this relay",
+                subtitle: state == .removing
+                    ? "Turning off. This finishes when the relay is online."
+                    : "Your devices can sync while the others are off. The relay cannot read your account.",
+                isOn: Binding(
+                    get: { cfg.homeRelay.accountCopy != .off },
+                    set: { next in Task { await model.setAccountCopy(next) } }
+                ),
+                disabled: model.accountCopyBusy || model.externalConfigBusy || state == .removing
+            )
+            .accessibilityIdentifier("settings.external.homeRelay.accountCopy")
+            if let message = model.accountCopyError {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(PTColor.bad)
+            }
+        }
+        .task(id: state) {
+            while !Task.isCancelled, model.externalConfig.homeRelay.accountCopy == .removing {
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                await model.refreshAccountCopy()
+            }
         }
     }
 

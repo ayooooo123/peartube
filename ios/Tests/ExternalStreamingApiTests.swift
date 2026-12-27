@@ -305,3 +305,146 @@ final class ExternalStreamingApiTests: XCTestCase {
         XCTAssertTrue(ptRes.cached)
     }
 }
+
+@MainActor
+final class HomeRelayAccountCopyTests: XCTestCase {
+    private var model: AppModel!
+    private var api: LoopbackApi!
+
+    override func setUp() async throws {
+        model = AppModel()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [EngineStub.self]
+        let base = try XCTUnwrap(URL(string: "http://127.0.0.1:1"))
+        api = LoopbackApi(baseURL: base, session: URLSession(configuration: configuration))
+        EngineStub.reset()
+    }
+
+    override func tearDown() async throws {
+        model = nil
+        api = nil
+        EngineStub.reset()
+    }
+
+    private func relay(_ json: String) throws -> HomeRelayConfig {
+        try JSONDecoder().decode(ExternalStreamingConfig.self, from: Data(json.utf8)).homeRelay
+    }
+
+    func testSwitchShowsOnlyForASavedRelayOnAnEngineThatReportsAState() throws {
+        let older = try relay(#"{"homeRelay":{"enabled":true,"url":"https://relay.test"}}"#)
+        XCTAssertNil(older.accountCopy)
+        XCTAssertFalse(older.showsAccountCopy)
+        XCTAssertFalse(try relay(#"{"homeRelay":{"url":"","accountCopy":"off"}}"#).showsAccountCopy)
+
+        for state in [AccountCopyState.off, .on, .removing] {
+            let saved = try relay(#"{"homeRelay":{"url":"https://relay.test","accountCopy":"\#(state.rawValue)"}}"#)
+            XCTAssertEqual(saved.accountCopy, state)
+            XCTAssertTrue(saved.showsAccountCopy)
+        }
+        let unknown = try relay(#"{"homeRelay":{"url":"https://relay.test","accountCopy":"later"}}"#)
+        XCTAssertEqual(unknown.url, "https://relay.test")
+        XCTAssertFalse(unknown.showsAccountCopy)
+    }
+
+    func testRequestShowsTheStateTheEngineReportsNotTheOneTapped() async {
+        model.externalConfig.homeRelay.accountCopy = .on
+        EngineStub.reply(200, #"{"accountCopy":"removing"}"#)
+        await model.setAccountCopy(false, using: api)
+        XCTAssertEqual(model.externalConfig.homeRelay.accountCopy, .removing)
+        XCTAssertNil(model.accountCopyError)
+        XCTAssertFalse(model.accountCopyBusy)
+        XCTAssertEqual(EngineStub.requests, [#"POST /v1/external/account-copy {"enabled":false}"#])
+
+        let route = mapLoopbackRouteToHRPC(method: "POST", path: "v1/external/account-copy", body: ["enabled": true])
+        XCTAssertEqual(route?.method, "external.account-copy")
+        XCTAssertEqual(route?.params["enabled"] as? Bool, true)
+    }
+
+    func testEachRefusalShowsItsSentenceAndKeepsTheOldState() async {
+        let general = "That did not work. Try again."
+        let texts = [
+            "NO_TOKEN": "Add the relay token first.",
+            "INSECURE_URL": "Use a secure (https) address for this relay.",
+            "RELAY_UNREACHABLE": "The relay did not answer. Try again.",
+            "RELAY_TOO_OLD": "Update the relay first.",
+            "WRONG_RELAY": "This is not the relay you set up. Check the address.",
+            "OTHER_ACCOUNT": "This relay already keeps another account.",
+            "LOCKED": "Unlock PearTube first.",
+            "SOMETHING_NEW": general
+        ]
+        for (code, text) in texts {
+            model.externalConfig.homeRelay.accountCopy = .off
+            EngineStub.reply(400, #"{"error":"engine text","code":"\#(code)"}"#)
+            await model.setAccountCopy(true, using: api)
+            XCTAssertEqual(model.accountCopyError, text, code)
+            XCTAssertEqual(model.externalConfig.homeRelay.accountCopy, .off, code)
+            XCTAssertFalse(model.accountCopyBusy, code)
+            // The Rust engine sends the code only inside its message.
+            XCTAssertEqual(accountCopyErrorText(AppFailure("\(code): engine text")), text, code)
+        }
+        EngineStub.reply(200, #"{"accountCopy":"later"}"#)
+        await model.setAccountCopy(true, using: api)
+        XCTAssertEqual(model.accountCopyError, general)
+        XCTAssertEqual(model.externalConfig.homeRelay.accountCopy, .off)
+    }
+
+    func testDoubleTapSendsOneRequest() async {
+        model.externalConfig.homeRelay.accountCopy = .off
+        EngineStub.reply(200, #"{"accountCopy":"on"}"#, delay: 0.2)
+        let first = Task { await self.model.setAccountCopy(true, using: self.api) }
+        let second = Task { await self.model.setAccountCopy(true, using: self.api) }
+        await first.value
+        await second.value
+        XCTAssertEqual(EngineStub.requests.count, 1)
+        XCTAssertEqual(model.externalConfig.homeRelay.accountCopy, .on)
+    }
+
+    func testRefreshFinishesRemovalAndLeavesOtherSettingsAlone() async {
+        model.externalConfig.homeRelay = HomeRelayConfig(url: "https://relay.test")
+        model.externalConfig.homeRelay.accountCopy = .removing
+        EngineStub.reply(200, #"{"homeRelay":{"url":"https://other.test","accountCopy":"off"}}"#)
+        await model.refreshAccountCopy(using: api)
+        XCTAssertEqual(model.externalConfig.homeRelay.accountCopy, .off)
+        XCTAssertEqual(model.externalConfig.homeRelay.url, "https://relay.test")
+    }
+}
+
+/// Answers every request of its session with one canned reply and records what was sent.
+private final class EngineStub: URLProtocol {
+    private static let lock = NSLock()
+    private static var canned = (status: 500, body: "", delay: 0.0)
+    private static var sent: [String] = []
+
+    static var requests: [String] { lock.withLock { sent } }
+    static func reset() { lock.withLock { sent = []; canned = (500, "", 0) } }
+    static func reply(_ status: Int, _ body: String, delay: Double = 0) {
+        lock.withLock { canned = (status, body, delay) }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        var body = Data()
+        if let stream = request.httpBodyStream {
+            stream.open()
+            var buffer = [UInt8](repeating: 0, count: 1024)
+            while case let count = stream.read(&buffer, maxLength: buffer.count), count > 0 {
+                body.append(contentsOf: buffer[..<count])
+            }
+            stream.close()
+        }
+        let line = "\(request.httpMethod ?? "") \(url.path) \(String(decoding: body, as: UTF8.self))"
+        let reply = Self.lock.withLock {
+            Self.sent.append(line)
+            return Self.canned
+        }
+        if reply.delay > 0 { Thread.sleep(forTimeInterval: reply.delay) }
+        guard let response = HTTPURLResponse(url: url, statusCode: reply.status, httpVersion: nil, headerFields: nil) else { return }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(reply.body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}

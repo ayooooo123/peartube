@@ -307,6 +307,8 @@ final class AppModel: ObservableObject {
     @Published var externalConfigBusy = false
     @Published var externalConfigMessage: String?
     @Published var externalConfigError: String?
+    @Published private(set) var accountCopyBusy = false
+    @Published private(set) var accountCopyError: String?
     @Published var externalSourcesTarget: ExternalSourcesRequest?
     @Published var externalSourcesResult: ExternalSearchResult?
     @Published var externalSourcesBusy = false
@@ -3141,6 +3143,7 @@ final class AppModel: ObservableObject {
         externalConfigBusy = true
         externalConfigMessage = nil
         externalConfigError = nil
+        accountCopyError = nil
         defer { externalConfigBusy = false }
         do {
             let api = try await ensureLoopback()
@@ -3153,6 +3156,32 @@ final class AppModel: ObservableObject {
         } catch {
             externalConfigError = error.localizedDescription
             return false
+        }
+    }
+
+    /// Asks the engine to start or stop the account copy, then shows the state that the engine reports.
+    func setAccountCopy(_ enabled: Bool, using client: LoopbackApi? = nil) async {
+        guard !accountCopyBusy else { return }
+        accountCopyBusy = true
+        accountCopyError = nil
+        defer { accountCopyBusy = false }
+        do {
+            let api: LoopbackApi
+            if let client { api = client } else { api = try await ensureLoopback() }
+            externalConfig.homeRelay.accountCopy = try await api.setAccountCopy(enabled)
+        } catch {
+            accountCopyError = accountCopyErrorText(error)
+        }
+    }
+
+    /// Takes only the account copy state from the engine, so unsaved text in the settings fields stays.
+    func refreshAccountCopy(using client: LoopbackApi? = nil) async {
+        guard let api = client ?? loopback else { return }
+        do {
+            let state = try await api.getExternalConfig().homeRelay.accountCopy
+            if !accountCopyBusy { externalConfig.homeRelay.accountCopy = state }
+        } catch {
+            if !Task.isCancelled { accountCopyError = accountCopyErrorText(error) }
         }
     }
 

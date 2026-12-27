@@ -2,8 +2,12 @@ import Foundation
 
 struct AppFailure: LocalizedError {
     let message: String
+    let code: String?
     var errorDescription: String? { message }
-    init(_ message: String) { self.message = message }
+    init(_ message: String, code: String? = nil) {
+        self.message = message
+        self.code = code
+    }
 }
 
 extension Dictionary where Key == String, Value == Any {

@@ -170,7 +170,7 @@ fun TvSourcesPickerOverlay(model: TvModel) {
 
     TvModalOverlay(
         title = "Sources · ${target.displayTitle}",
-        subtitle = "Pick a PearTube P2P copy or an external stream release.",
+        subtitle = "Choose a copy by its quality, language and where it comes from.",
         onDismiss = model::closeSourcesPicker,
         maxWidth = 920.dp,
         headerAction = {
@@ -192,7 +192,7 @@ fun TvSourcesPickerOverlay(model: TvModel) {
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 CircularProgressIndicator(color = TvAccent, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                Text("Searching PearTube P2P & configured indexers…", color = TvInk, fontSize = 14.sp)
+                Text("Looking for copies…", color = TvInk, fontSize = 14.sp)
             }
         }
 
@@ -211,7 +211,7 @@ fun TvSourcesPickerOverlay(model: TvModel) {
         ) {
             if (result != null && !result.peartube.isEmpty) {
                 item {
-                    Text("PearTube P2P", color = TvAccent, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    Text("On PearTube", color = TvAccent, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                 }
                 items(result.peartube.library, key = { "lib_${it.key}" }) { entry ->
                     Row(
@@ -224,11 +224,7 @@ fun TvSourcesPickerOverlay(model: TvModel) {
                     ) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             Text(entry.title, color = TvInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(
-                                "${if (entry.local) "In Library" else "Peer Channel"} · ${formatBytes(entry.size)}",
-                                color = TvDim,
-                                fontSize = 13.sp,
-                            )
+                            Text(tvCopyLine(entry), color = TvDim, fontSize = 13.sp)
                         }
                         TvFocusButton("Play", primary = true, onClick = {
                             model.playPickerLibraryEntry(entry)
@@ -247,26 +243,16 @@ fun TvSourcesPickerOverlay(model: TvModel) {
                     ) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             Text(hit.title, color = TvInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("Global Relay · ${formatBytes(hit.size)}", color = TvDim, fontSize = 13.sp)
+                            Text(tvSharedLine(hit.title, hit.size, hit.relays), color = TvDim, fontSize = 13.sp)
                         }
-                        TvFocusButton("Play P2P", primary = true, onClick = { model.playExternalGlobalHit(hit) })
+                        TvFocusButton("Play", primary = true, onClick = { model.playExternalGlobalHit(hit) })
                     }
                 }
             }
 
             if (playable.isNotEmpty()) {
                 item {
-                    val counts = result?.counts
-                    val summary = listOfNotNull(
-                        counts?.p2pMagnets?.takeIf { it > 0 }?.let { "$it P2P magnet${if (it == 1) "" else "s"}" },
-                        counts?.externalIndexers?.takeIf { it > 0 }?.let { "$it indexer" },
-                    ).joinToString(" · ")
-                    val headerText = if (summary.isNotBlank()) {
-                        "Streams & Magnets (${playable.size}) · $summary"
-                    } else {
-                        "Streams & Magnets (${playable.size})"
-                    }
-                    Text(headerText, color = TvInk, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    Text("Other versions online (${playable.size})", color = TvInk, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                 }
                 if (isGuest) {
                     item {
@@ -377,9 +363,8 @@ fun TvExternalCandidateRow(
     onSaveRelay: (() -> Unit)?,
     containerColor: Color = TvCardElevated,
 ) {
-    val qualityTag = candidate.resolution.ifBlank { candidate.quality }.ifBlank {
-        if (candidate.isP2pMagnet) "P2P" else "HD"
-    }
+    val given = candidate.resolution.ifBlank { candidate.quality }
+    val qualityTag = tvReleaseQuality(given).ifEmpty { given }.ifBlank { "Video" }
     val innerTone = if (containerColor == TvSurface) TvBg.copy(alpha = 0.55f) else TvSurface
     Row(
         Modifier
@@ -389,17 +374,15 @@ fun TvExternalCandidateRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        // Stremio TV / Wholphin quality column
-        Column(
+        Box(
             modifier = Modifier
                 .width(74.dp)
                 .tvPanel(
                     RoundedCornerShape(10.dp),
                     if (candidate.cached) TvBrandSoft.copy(alpha = 0.90f) else innerTone,
                 )
-                .padding(horizontal = 8.dp, vertical = 10.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(3.dp),
+                .padding(horizontal = 8.dp, vertical = 14.dp),
+            contentAlignment = Alignment.Center,
         ) {
             Text(
                 text = qualityTag,
@@ -409,18 +392,6 @@ fun TvExternalCandidateRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                text = when {
-                    candidate.cached -> "Cached"
-                    candidate.isP2pMagnet -> "P2P"
-                    candidate.kind == "nzb" -> "Usenet"
-                    else -> "Stream"
-                },
-                color = if (candidate.cached) TvAccent else TvDim,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-            )
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Text(
@@ -429,6 +400,13 @@ fun TvExternalCandidateRow(
                 fontSize = 15.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = tvCandidateLine(candidate),
+                color = if (candidate.cached) TvAccent else TvInk,
+                fontSize = 14.sp,
+                maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -452,8 +430,6 @@ fun TvExternalCandidateRow(
             }
             val meta = listOfNotNull(
                 candidate.sizeBytes.takeIf { it > 0L }?.let(::formatBytes),
-                candidate.seeders.takeIf { it > 0 }?.let { "▲ $it seeders" },
-                candidate.relays.takeIf { it > 0 }?.let { "$it relay${if (it == 1) "" else "s"}" },
                 displayIndexers.takeIf { it.isNotEmpty() }?.joinToString(", "),
             ).joinToString(" · ")
             if (meta.isNotBlank()) {

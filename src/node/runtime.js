@@ -108,6 +108,10 @@ export function createNodeRuntime(ctx) {
         writerHex === ctx.channel.primaryKey ||
         ctx.identity.idVault?.channelKey === ctx.channel.primaryKey
       )
+    // Why this device cannot publish now, '' when it can or when it only follows the channel.
+    let channelProblem = ''
+    if (waitsForUnlock) channelProblem = 'waits-for-vault-unlock'
+    else if (waitsForCopy) channelProblem = 'waits-for-channel-copy'
     return {
       guest: isGuest,
       tracker: showPrimary ? ctx.channel.primaryKey : '',
@@ -115,12 +119,7 @@ export function createNodeRuntime(ctx) {
       writer: writerHex,
       ...ctx.identity.accountStatus(),
       writable,
-      // Why this device cannot publish now, '' when it can or when it only follows the channel.
-      channelProblem: waitsForUnlock
-        ? 'waits-for-vault-unlock'
-        : waitsForCopy
-          ? 'waits-for-channel-copy'
-          : '',
+      channelProblem,
       blobs: ctx.blobs.blobsKey,
       blobBytes,
       cachedBytes,

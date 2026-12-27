@@ -153,14 +153,14 @@ export async function createMeta(ctx) {
   }
 
   async function createChannel({ alias = '', seedFull = false } = {}) {
+    // Its record names the account as the owner.
+    ctx.identity.markAccountUsed()
     const keyPair = hypercoreCrypto.keyPair()
-    const key = b4a.toString(
-      Hypercore.key({
-        version: ctx.storage.store.manifestVersion,
-        signers: [{ publicKey: keyPair.publicKey }]
-      }),
-      'hex'
-    )
+    const manifest = {
+      version: ctx.storage.store.manifestVersion,
+      signers: [{ publicKey: keyPair.publicKey }]
+    }
+    const key = b4a.toString(Hypercore.key(manifest), 'hex')
     const cleanAlias = cleanText(alias)
     const src = await openMetaSource({
       key,

@@ -233,7 +233,12 @@ test(
     }
     await seed(legacyDir, 'imdb:tt9200005')
     await seed(nestingDir, 'imdb:tt9200006')
-    const node = await createNode({ storage: activeDir, bootstrap: [], masterSeed: account })
+    const node = await createNode({
+      storage: activeDir,
+      bootstrap: [],
+      masterSeed: account,
+      found: true
+    })
     t.after(async () => {
       await node.close().catch(() => {})
       rmSync(legacyDir, { recursive: true, force: true })

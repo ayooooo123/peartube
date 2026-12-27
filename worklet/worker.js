@@ -31,6 +31,7 @@ import {
   resolvePeerStorage
 } from '../src/cast.js'
 import {
+  buildStartOptions,
   createDebouncedUpdate,
   createQueue,
   ipv4s,
@@ -355,6 +356,7 @@ const methods = {
     masterSeed = null,
     useReceiverKey = false,
     guest = false,
+    replaceAccount = false,
     peerStorage = null,
     legacyExternalStorageDirs = [],
     storageDir: explicitStorageDir = null,
@@ -364,10 +366,9 @@ const methods = {
       if (peerStorage) castPeerStorage = peerStorage
       rememberLegacyDirs(extraLegacyDirs, peerStorage, legacyExternalStorageDirs)
       const nextSettings = normalizeAppSettings(settings)
-      const opts = nodeOptions(
-        { ...nextSettings, masterSeed: masterSeed || settings?.masterSeed },
-        { trackersDir: trackersDir || '', defaultFolder: defaultFolder || '' }
-      )
+      const given = { ...nextSettings, masterSeed: masterSeed || settings?.masterSeed }
+      const dirs = { trackersDir: trackersDir || '', defaultFolder: defaultFolder || '' }
+      const opts = nodeOptions(given, dirs)
       const storageDir = resolveStartStorageDir({
         opts,
         explicitStorageDir,
@@ -383,44 +384,40 @@ const methods = {
       const adopt = !keepCurrentStorage && !guest
       openStartStorage(storageDir, adopt && { ...opts, masterSeed: masterSeed || opts.masterSeed })
       lastSettings = nextSettings
-      const opened = await createNode({
-        storage: storageDir,
-        tracker: opts.tracker,
-        mnemonic: opts.mnemonic,
-        masterSeed: masterSeed || opts.masterSeed || null,
-        vaultKey: vaultKey || carryVaultKey || null,
-        bestEffortVaultKey: Boolean(!vaultKey && carryVaultKey),
-        join: opts.join,
-        found: Boolean(settings?.found),
-        guest: Boolean(guest),
-        sources: opts.sources,
-        relayThrough: opts.relayThrough,
-        bootstrap: opts.bootstrap,
-        privateRouting: opts.privateRouting,
-        metaSources: opts.metaSources,
-        p2pOnlyMetadata: opts.p2pOnlyMetadata,
-        seedFullMetadata: opts.seedFullMetadata,
+      const startOptions = buildStartOptions({
+        storageDir,
+        opts,
+        settings,
+        masterSeed,
+        vaultKey,
+        carryVaultKey,
+        replaceAccount,
+        guest,
         keyPair: useReceiverKey && castStorage ? receiverKeyPair(castStorage) : null,
-        ...workletNode,
+        workletNode,
         streamServer: !isHrpcClient(),
         onchange: update
       })
-      attachNode(opened, 'app')
-      currentStorageDir = storageDir
-      send({ event: 'vault', vault: opened.vaultStatus() })
-      try {
-        // Bound playback caching: one watched 4K remux used to fill the disk.
-        opened.setCacheMaxBytes(opts.cacheMaxGb * 1e9)
-        lanWanted = opts.lan
-        await moveLan()
-        await openNodePeerApi(storageDir)
-        if (node !== opened) return { ...report(), discoveredSources: [] }
-        const discovered = await opened.discoveredSources()
-        return { ...report(), discoveredSources: discovered }
-      } catch (err) {
-        await close().catch(() => {})
-        throw err
-      }
+      return createNode(startOptions, async (opened) => {
+        try {
+          attachNode(opened, 'app')
+          currentStorageDir = storageDir
+          send({ event: 'vault', vault: opened.vaultStatus() })
+          // Bound playback caching: one watched 4K remux used to fill the disk.
+          opened.setCacheMaxBytes(opts.cacheMaxGb * 1e9)
+          lanWanted = opts.lan
+          await moveLan()
+          await openNodePeerApi(storageDir)
+          if (node !== opened) return { ...report(), discoveredSources: [] }
+          const discovered = await opened.discoveredSources()
+          return { ...report(), discoveredSources: discovered }
+        } catch (err) {
+          await close().catch((closeError) => {
+            console.error('Failed to close rejected start:', closeError?.message)
+          })
+          throw err
+        }
+      })
     }),
   // A settings form's fields (or a saved settings.json) as complete settings, or the first field error. A channel the
   // running node follows (or, with no node, the last start named) keeps its name when the form lists it without one.

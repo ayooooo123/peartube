@@ -134,6 +134,9 @@ pub struct Status {
     pub discovered_sources: Vec<DiscoveredSource>,
     #[serde(default)]
     pub reciprocity: Reciprocity,
+    /// What the words sent with the settings are to the saved account (see `Settings::settle_phrase`).
+    #[serde(default)]
+    pub settings_account: String,
 }
 
 /// Track metadata carried on music entries (`music: { title, artist }`).
@@ -1170,10 +1173,11 @@ impl Worker {
                 settings.tracker
             ));
         }
-        self.start_with_options(settings, None, None, false).await
+        self.start_with_options(settings, None, false).await
     }
 
-    pub async fn start_founding(&self, settings: &Settings) -> Result<Status, String> {
+    /// `replace_account`: the person saw that this device has a channel, and asked for a new one.
+    pub async fn start_founding(&self, settings: &Settings, replace_account: bool) -> Result<Status, String> {
         let mut settings_json = serde_json::to_value(settings).map_err(|e| e.to_string())?;
         if let Some(obj) = settings_json.as_object_mut() {
             obj.insert("found".to_string(), json!(true));
@@ -1182,6 +1186,7 @@ impl Worker {
             "storageDir": node_storage_dir().to_string_lossy(),
             "settings": settings_json,
             "useReceiverKey": false,
+            "replaceAccount": replace_account,
         });
         self.start_engine(params).await
     }
@@ -1205,8 +1210,16 @@ impl Worker {
         })
     }
 
-    pub async fn start_with_seed(&self, settings: &Settings, master_seed: Option<&str>) -> Result<Status, String> {
-        self.start_with_options(settings, master_seed, None, false).await
+    /// Starts with the account that the person asked for, from `master_seed` or the words in `settings`. Every other
+    /// start keeps the account saved on the device.
+    pub async fn start_linking(
+        &self,
+        settings: &Settings,
+        master_seed: &str,
+        vault_key: Option<&str>,
+        use_receiver_key: bool,
+    ) -> Result<Status, String> {
+        self.start_account(settings, Some(master_seed), vault_key, use_receiver_key).await
     }
 
     /// Starts the engine in the account folder without an account, for a pairing: it writes no identity before that.
@@ -1223,7 +1236,17 @@ impl Worker {
     pub async fn start_with_options(
         &self,
         settings: &Settings,
-        master_seed: Option<&str>,
+        vault_key: Option<&str>,
+        use_receiver_key: bool,
+    ) -> Result<Status, String> {
+        self.start_account(settings, None, vault_key, use_receiver_key).await
+    }
+
+    /// `asked`: the seed of the account that the person asked for, empty when its words are in `settings`.
+    async fn start_account(
+        &self,
+        settings: &Settings,
+        asked: Option<&str>,
         vault_key: Option<&str>,
         use_receiver_key: bool,
     ) -> Result<Status, String> {
@@ -1231,8 +1254,9 @@ impl Worker {
             "storageDir": node_storage_dir().to_string_lossy(),
             "settings": settings,
             "useReceiverKey": use_receiver_key,
+            "replaceAccount": asked.is_some(),
         });
-        if let Some(seed) = master_seed.filter(|s| !s.is_empty()) {
+        if let Some(seed) = asked.filter(|s| !s.is_empty()) {
             params["masterSeed"] = Value::String(seed.to_string());
         }
         if let Some(vk) = vault_key.filter(|s| !s.is_empty()) {
@@ -1349,8 +1373,18 @@ impl Worker {
     pub async fn pair_join(&self, params: Value) -> Result<PairJoinResult, String> {
         self.call_as("pairJoin", params).await
     }
-    pub async fn generate_recovery_phrase(&self, word_count: u8) -> Result<RecoveryPhraseDraft, String> {
-        self.call_as("generateRecoveryPhrase", json!({ "wordCount": word_count })).await
+    /// Fails with ACCOUNT_EXISTS when this device holds an account that somebody used, unless `replace_account` is set.
+    pub async fn generate_recovery_phrase(
+        &self,
+        word_count: u8,
+        replace_account: bool,
+    ) -> Result<RecoveryPhraseDraft, String> {
+        let params = json!({
+            "wordCount": word_count,
+            "storageDir": node_storage_dir().to_string_lossy(),
+            "replaceAccount": replace_account,
+        });
+        self.call_as("generateRecoveryPhrase", params).await
     }
     pub async fn claim_device(&self, master_seed: &str, mnemonic: &str, alias: &str) -> Result<Value, String> {
         let params = if !master_seed.is_empty() {

@@ -17,7 +17,7 @@ test('a stale account store device file does not stop the node, and the account 
   const storage = mkdtempSync(join(tmpdir(), 'peartube-account-device-file-'))
   dirs.push(storage)
   const key = 'imdb:tt0133093'
-  let node = await createNode({ storage, bootstrap: [], mnemonic: PHRASE })
+  let node = await createNode({ storage, bootstrap: [], mnemonic: PHRASE, found: true })
   t.after(() => node?.close())
   const entry = {
     key,

@@ -29,7 +29,7 @@ after(() => {
 async function nodeFoundedByB(t) {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-account-owner-test-'))
   dirs.push(dir)
-  const node = await createNode({ storage: dir, mnemonic: PHRASE_B, bootstrap: [] })
+  const node = await createNode({ storage: dir, mnemonic: PHRASE_B, found: true, bootstrap: [] })
   t.after(() => node.close())
   return node
 }

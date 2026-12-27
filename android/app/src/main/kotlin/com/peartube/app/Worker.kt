@@ -100,6 +100,8 @@ class Worker(context: Context) {
         masterSeed: String? = null,
         vaultKey: String? = null,
         found: Boolean = false,
+        // The person asked for the account of this seed or phrase; without it the engine keeps the saved account.
+        replaceAccount: Boolean = false,
     ): Status {
         val settingsJson = settings.toJson()
         if (found) settingsJson.put("found", true)
@@ -108,6 +110,7 @@ class Worker(context: Context) {
             .put("settings", settingsJson)
         if (!masterSeed.isNullOrBlank()) params.put("masterSeed", masterSeed)
         if (!vaultKey.isNullOrBlank()) params.put("vaultKey", vaultKey)
+        if (replaceAccount) params.put("replaceAccount", true)
         return Status.from(call("start", params) as JSONObject)
     }
 
@@ -258,9 +261,16 @@ class Worker(context: Context) {
         return PairJoinResult.from(call("pairJoin", params) as? JSONObject)
     }
 
-    suspend fun generateRecoveryPhrase(wordCount: Int = 12): RecoveryPhraseDraft =
+    /** Fails with ACCOUNT_EXISTS when Create would refuse the words, unless the person asked to [replaceAccount]. */
+    suspend fun generateRecoveryPhrase(wordCount: Int = 12, replaceAccount: Boolean = false): RecoveryPhraseDraft =
         RecoveryPhraseDraft.from(
-            call("generateRecoveryPhrase", JSONObject().put("wordCount", wordCount)) as? JSONObject,
+            call(
+                "generateRecoveryPhrase",
+                JSONObject()
+                    .put("wordCount", wordCount)
+                    .put("storageDir", nodeDir.path)
+                    .put("replaceAccount", replaceAccount),
+            ) as? JSONObject,
         )
 
     suspend fun claimDevice(

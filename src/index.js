@@ -3,12 +3,13 @@ import { logger } from '#logger'
 import { attachLogFile } from './diagnostics.js'
 export { diagnosticsReport } from './diagnostics.js'
 export { openStorageFolder } from './node/storage-format.js'
-import { cleanText, parseUri } from './protocol.js'
+import { parseUri } from './protocol.js'
 import { formatAccessUri, generateRecoveryPhrase } from './mnemonic.js'
 import { createStorage } from './node/storage.js'
 import { createLocalDb } from './node/local-db.js'
 import { createRuntimeGuards } from './node/runtime-guards.js'
 import { createIdentity } from './node/identity.js'
+import { runNodeStart } from './node/saved-account.js'
 import { createReplication } from './node/replication.js'
 import { createChannel } from './node/channel.js'
 import { createBlobs } from './node/blobs.js'
@@ -19,7 +20,7 @@ import { createMeta } from './node/meta.js'
 import { createCatalog } from './node/catalog.js'
 import { createAccountSync } from './node/account.js'
 import { createNodeRuntime } from './node/runtime.js'
-import { createWriterChanges, overlayDeviceNames, recordSelfDeviceLink } from './node/devices.js'
+import { claimChannel, createWriterChanges, overlayDeviceNames } from './node/devices.js'
 import { createDevicePairing } from './node/pairing.js'
 import { createMigrator } from './node/migrate.js'
 import { attachCoreAnomalyWatch } from './node/core-watch.js'
@@ -36,6 +37,7 @@ export function idleStatus() {
     channel: '',
     writer: '',
     writable: false,
+    channelProblem: '',
     blobs: '',
     blobBytes: 0,
     cachedBytes: 0,
@@ -64,20 +66,8 @@ export function followedSources(list) {
 }
 
 // A node that fails partway through opening closes what it opened, so the same storage can be opened again.
-export async function createNode(opts) {
-  const undo = []
-  try {
-    return await openNode(opts, undo)
-  } catch (err) {
-    for (const fn of undo.reverse()) {
-      try {
-        await fn()
-      } catch (err) {
-        void err
-      }
-    }
-    throw err
-  }
+export function createNode(opts, finishStart = null) {
+  return runNodeStart(opts, openNode, finishStart)
 }
 
 async function openNode(
@@ -94,6 +84,8 @@ async function openNode(
     join: joinOpt = false,
     // "Create channel": open the phrase's channel as its genesis writer (src/node/channel.js).
     found: foundOpt = false,
+    // The person asked to restore or link this account: the start may replace the saved one (src/node/identity.js).
+    replaceAccount = false,
     guest: guestOpt = false,
     sources: initialSources = [],
     allowedPeers = null,
@@ -133,7 +125,8 @@ async function openNode(
     fixture = false,
     onchange = null
   },
-  undo
+  undo,
+  replacement
 ) {
   if (fixture === true && !bootstrap) throw new Error('A fixture node needs a test swarm')
   const life = { closing: false, suspended: false }
@@ -199,14 +192,29 @@ async function openNode(
   // First: an identity this engine cannot read, or a folder a newer engine wrote, fails the open before any store
   // is created or opened in the folder.
   ctx.identity = createIdentity({
-    storage,
-    mnemonic: mnemonicOpt,
-    masterSeed: masterSeedOpt,
-    vaultKey,
+    ...parsedOpts,
     bestEffortVaultKey,
-    guest: Boolean(guestOpt),
+    replaceAccount: replaceAccount === true,
+    replacement,
     onUpdate: () => ctx.update()
   })
+  const { settingsAccount } = ctx.identity.accountStatus()
+  // Words that are not the account's must not make the start a join either.
+  if (settingsAccount && !ctx.identity.usesWords()) {
+    parsedOpts.join = false
+    logger.event('warn', 'identity', 'settings words not used', { settingsAccount })
+  }
+  parsedOpts.tracker = ctx.identity.startChannel(trackerOpt) || null
+  if (trackerOpt && parsedOpts.tracker !== trackerOpt.trim().toLowerCase())
+    logger.event('warn', 'identity', 'settings channel left by another account', {
+      opened: parsedOpts.tracker
+    })
+  // This device made these words and has not founded their channel yet: it founds it now, also when an earlier start
+  // was killed. An iPhone sends the words of "Create channel" without the channel key, which looks like a join.
+  if (ctx.identity.seedIsNew()) {
+    if (joinOpt) ctx.opts.tracker ||= ctx.identity.idVault?.channelKey
+    Object.assign(ctx.opts, { join: false, found: true })
+  }
   ctx.storage = await createStorage(ctx)
   attachLogFile(storage)
   logger.event('info', 'node', 'storage open', { worklet: isWorklet, guest: Boolean(guestOpt) })
@@ -228,34 +236,13 @@ async function openNode(
   ctx.meta = await createMeta(ctx)
   logger.event('info', 'node', 'open')
 
-  async function finalizeClaim(nextVault, alias) {
-    if (nextVault.channelKey !== ctx.channel.primaryKey) {
-      return { claimed: false, reopenNeeded: true, channel: nextVault.channelKey }
-    }
-    const writerHex = b4a.toString(ctx.channel.channel.local.key, 'hex')
-    if (!ctx.channel.channel.writable) {
-      await ctx.channel.append({
-        type: 'claim',
-        sig: nextVault.signClaim(ctx.channel.primaryKey, writerHex),
-        alias: cleanText(alias)
-      })
-    }
-    await ctx.account.claimDevice(alias).catch(() => {})
-    await recordSelfDeviceLink(ctx, alias)
-    ctx.update()
-    return {
-      claimed: true,
-      reopenNeeded: false,
-      channel: ctx.channel.primaryKey,
-      writer: writerHex
-    }
+  async function claimWithSeed(seedHex, { alias = '' } = {}) {
+    return claimChannel(ctx, ctx.identity.switchMasterSeed(seedHex), alias)
   }
 
-  const claimWithSeed = async (seedHex, { alias = '' } = {}) =>
-    finalizeClaim(ctx.identity.switchMasterSeed(seedHex), alias)
-
-  const claimWithMnemonic = async (phrase, { alias = '' } = {}) =>
-    finalizeClaim(ctx.identity.switchMnemonic(phrase), alias)
+  async function claimWithMnemonic(phrase, { alias = '' } = {}) {
+    return claimChannel(ctx, ctx.identity.switchMnemonic(phrase), alias)
+  }
 
   const writerChanges = createWriterChanges(ctx)
 
@@ -276,20 +263,26 @@ async function openNode(
   }
 
   async function identity() {
+    await ctx.channel.whenReady?.()
     const isGuest = Boolean(ctx.channel.isGuest)
     const [ep, role, rawWriters] = await Promise.all([
       ctx.channel.currentChannelEpoch(),
       ctx.channel.localRole(),
       ctx.channel.listWriters()
     ])
+    const ch = ctx.channel.channel
     const access = isGuest ? null : ctx.identity.epochAccess(ep, ctx.channel.primaryKey)
     const writers = isGuest ? [] : await overlayDeviceNames(ctx, rawWriters)
     return {
       channel: isGuest ? '' : ctx.channel.primaryKey,
       founded: ctx.identity.foundedKey() || '',
-      writer: b4a.toString(ctx.channel.channel.local.key, 'hex'),
+      writer: ch ? b4a.toString(ch.local.key, 'hex') : '',
       role,
-      writable: !isGuest && Boolean(ctx.channel.channel.writable || role === 'owner'),
+      writable:
+        !isGuest &&
+        !ctx.channel.waitsForUnlock?.() &&
+        !ctx.channel.waitsForCopy() &&
+        Boolean(ch?.writable || role === 'owner'),
       ...ctx.identity.vaultIdentityFields(),
       guest: isGuest,
       writers,
@@ -389,7 +382,9 @@ async function openNode(
     streamProgress: ctx.blobs.streamProgress,
     trackRead: ctx.blobs.trackRead,
     refreshBlockCount: (core) => ctx.blobs.syncBlockCounter(core),
-    channel: ctx.channel.channel,
+    get channel() {
+      return ctx.channel.channel
+    },
     swarm: ctx.net.swarm,
     peerConnections: () => ctx.net.peerConns,
     onConnection: (fn) => {
@@ -468,6 +463,7 @@ async function openNode(
       if (ctx.life.closing) throw new Error('Node closing')
       return ctx.identity.unlockVault(creds)
     },
+    whenChannelReady: () => ctx.channel.whenReady?.() || Promise.resolve(),
     lockVault: ctx.identity.lockVault,
     addVaultSlot: ctx.identity.addVaultSlot,
     removeVaultSlot: ctx.identity.removeVaultSlot,

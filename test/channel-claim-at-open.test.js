@@ -28,7 +28,12 @@ test('a device with the channel seed is admitted by its claim at open, with no o
     t.after(() => rmSync(dir, { recursive: true, force: true }))
     return dir
   }
-  const owner = await createNode({ storage: tmp(), masterSeed: SEED, bootstrap: testnet.bootstrap })
+  const owner = await createNode({
+    storage: tmp(),
+    masterSeed: SEED,
+    found: true,
+    bootstrap: testnet.bootstrap
+  })
   t.after(() => owner.close())
   const channel = owner.status().channel
 
@@ -59,7 +64,7 @@ test('a claim at open stops polling when the open fails', async (t) => {
     t.after(() => rmSync(dir, { recursive: true, force: true }))
     return dir
   }
-  const owner = await createNode({ storage: tmp(), masterSeed: SEED, bootstrap: [] })
+  const owner = await createNode({ storage: tmp(), masterSeed: SEED, found: true, bootstrap: [] })
   const channel = owner.status().channel
   await owner.close()
 

@@ -283,7 +283,30 @@ impl PearTube {
                                     .child("Create a fresh personal channel and encrypted account vault on this Mac."),
                             ),
                     )
-                    .child(
+                    .when(self.onboarding_has_channel, |t| {
+                        t.child(div().text_xs().child(peartube::settings::DEVICE_HAS_CHANNEL)).child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("welcome-continue")
+                                        .primary()
+                                        .disabled(self.pair_busy)
+                                        .label("Continue with this channel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.continue_with_saved_channel(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("welcome-replace")
+                                        .disabled(self.pair_busy)
+                                        .label("Make a new channel instead")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.begin_new_channel_onboarding(true, cx);
+                                        })),
+                                ),
+                        )
+                    })
+                    .when(!self.onboarding_has_channel, |t| t.child(
                         h_flex().child(
                             Button::new("welcome-start-new")
                                 .primary()
@@ -295,10 +318,10 @@ impl PearTube {
                                     "Start a new channel"
                                 })
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.begin_new_channel_onboarding(cx);
+                                    this.begin_new_channel_onboarding(false, cx);
                                 })),
                         ),
-                    ),
+                    )),
             )
             .child(
                 v_flex()

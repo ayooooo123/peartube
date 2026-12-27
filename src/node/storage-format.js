@@ -1,5 +1,7 @@
 import { existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { normalizeMnemonic, validateMnemonic } from '../mnemonic.js'
+import { HEX64 } from '../protocol.js'
 import { readJsonState, writeJsonState } from '../state-file.js'
 import { logger } from '#logger'
 
@@ -58,10 +60,51 @@ const IDENTITY_FIELDS = new Set([
   'mnemonic',
   'founded',
   'formerFounded',
+  'newChannel',
+  'autoAccount',
+  'openChannel',
+  'leftChannels',
+  'previousSeeds',
   'accessKeys'
 ])
+function validIdentity(val) {
+  if (val === null || typeof val !== 'object' || Array.isArray(val)) return false
+  const { masterSeed, mnemonic, founded, formerFounded, newChannel, accessKeys } = val
+  const hexOrEmpty = (v) =>
+    typeof v === 'string' && (!v.trim() || HEX64.test(v.trim().toLowerCase()))
+  if (masterSeed !== undefined && !hexOrEmpty(masterSeed)) return false
+  if (mnemonic !== undefined) {
+    if (typeof mnemonic !== 'string') return false
+    const clean = normalizeMnemonic(mnemonic)
+    if (clean && !validateMnemonic(clean)) return false
+  }
+  if (founded !== undefined && !hexOrEmpty(founded)) return false
+  if (formerFounded !== undefined) {
+    if (!Array.isArray(formerFounded)) return false
+    if (!formerFounded.every((k) => typeof k === 'string' && HEX64.test(k))) return false
+  }
+  if (newChannel !== undefined && !(typeof newChannel === 'string' && HEX64.test(newChannel))) {
+    return false
+  }
+  const { autoAccount = '', openChannel = '', leftChannels = [], previousSeeds = [] } = val
+  if (!hexOrEmpty(autoAccount) || !hexOrEmpty(openChannel)) return false
+  if (!Array.isArray(leftChannels) || !Array.isArray(previousSeeds)) return false
+  if (![...leftChannels, ...previousSeeds].every((v) => typeof v === 'string' && HEX64.test(v)))
+    return false
+  if (accessKeys === undefined) return true
+  if (accessKeys === null || typeof accessKeys !== 'object' || Array.isArray(accessKeys))
+    return false
+  return Object.values(accessKeys).every(
+    (v) => typeof v === 'string' && HEX64.test(v.trim().toLowerCase())
+  )
+}
 // The vault.enc payload fields this engine reads, likewise.
-export const VAULT_PAYLOAD_FIELDS = new Set(['masterSeed', 'mnemonic', 'accessKeys'])
+export const VAULT_PAYLOAD_FIELDS = new Set([
+  'masterSeed',
+  'mnemonic',
+  'previousSeeds',
+  'accessKeys'
+])
 
 // True when this engine reads the folder's own format; a folder it cannot read (a newer engine's, or an unreadable
 // marker) is logged and left as found by the caller.
@@ -93,19 +136,36 @@ function identityUnreadable(detail, cause) {
 // The folder format, identity.json as found, and the fields this engine does not read. A folder a newer engine wrote,
 // or an identity.json or vault.enc this engine cannot read, stays as it is, byte for byte: the open throws and mints
 // nothing.
-export function openIdentityFolder(storage, vault, validate) {
+export function openIdentityFolder(storage, vault) {
   const format = assertStorageFormat(storage)
   const identityFile = join(storage, 'identity.json')
   let saved
+  let missing = false
   try {
-    saved = readJsonState(identityFile, { onMissing: () => ({}), quarantine: false, validate })
+    saved = readJsonState(identityFile, {
+      onMissing: () => {
+        missing = true
+        return {}
+      },
+      quarantine: false,
+      validate: validIdentity
+    })
   } catch (err) {
     throw identityUnreadable(`cannot read ${identityFile} (${err?.message || err})`, err)
   }
   if (!vault.isConfigured() && existsSync(vault.vaultFile)) {
     throw identityUnreadable(`cannot read ${vault.vaultFile}`)
   }
-  return { format, saved, extraFields: unknownFields(saved, IDENTITY_FIELDS) }
+  // `noAccount`: certain that no account was ever here. A store without an identity can be what is left of one.
+  const noIdentity = missing && !vault.isConfigured()
+  const hasStore = ['corestore', 'account-store'].some((name) => existsSync(join(storage, name)))
+  return {
+    format,
+    saved,
+    extraFields: unknownFields(saved, IDENTITY_FIELDS),
+    noAccount: noIdentity && !hasStore,
+    storeOnly: noIdentity && hasStore
+  }
 }
 
 // The seed parsed from an unlocked vault payload. No seed this engine reads means a newer engine's payload: the vault

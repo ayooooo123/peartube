@@ -431,6 +431,7 @@ export function createCatalog(ctx) {
           if (cached.wrappedKey) ctx.blobs.resolveVideoKey(cached, ctx.channel.primaryKey)
           return cached
         }
+        if (!ctx.channel.channel) return null
         await applied(ctx.channel.channel)
         const n = await viewGetBounded(ctx.channel.channel.view, b4a.from(subMatch[2]))
         const op = n ? decodeOp(n.value) : null
@@ -461,6 +462,7 @@ export function createCatalog(ctx) {
       if (cached.wrappedKey) ctx.blobs.resolveVideoKey(cached, ctx.channel.primaryKey)
       return cached
     }
+    if (!ctx.channel.channel) return null
     await applied(ctx.channel.channel)
     const n = await viewGetBounded(ctx.channel.channel.view, b4a.from(key))
     const op = n ? decodeOp(n.value) : null

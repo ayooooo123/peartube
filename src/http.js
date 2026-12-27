@@ -544,6 +544,7 @@ export function createApi(state) {
       }
       if (req.method === 'POST' && path === '/v1/vault/unlock') {
         const res = n.unlockVault(await body(req))
+        await n.whenChannelReady?.()
         srv.notify('update')
         return res
       }

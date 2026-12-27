@@ -45,6 +45,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
+import com.peartube.app.DEVICE_HAS_CHANNEL_TEXT
 import com.peartube.app.MainActivity
 import com.peartube.app.RecoveryPhraseDraft
 import com.peartube.app.findFragmentActivity
@@ -54,6 +55,7 @@ fun WelcomeScreen(model: AppModel) {
     val phraseDraft by model.onboardingPhrase.collectAsState()
     val busy by model.onboardingBusy.collectAsState()
     val onboardingError by model.onboardingError.collectAsState()
+    val hasChannel by model.onboardingHasChannel.collectAsState()
 
     val draft = phraseDraft
     if (draft != null) {
@@ -119,14 +121,40 @@ fun WelcomeScreen(model: AppModel) {
                 )
             }
 
-            HeroPrimaryButton(
-                text = if (busy) "Generating recovery phrase…" else "Start a new channel",
-                icon = AddIcon,
-                enabled = !busy,
-                shape = ControlShape,
-                onClick = model::beginNewChannelOnboarding,
-                modifier = Modifier.fillMaxWidth().height(48.dp),
-            )
+            if (hasChannel) {
+                Text(
+                    text = DEVICE_HAS_CHANNEL_TEXT,
+                    color = Ink,
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                HeroPrimaryButton(
+                    text = "Continue with this channel",
+                    icon = CheckIcon,
+                    enabled = !busy,
+                    shape = ControlShape,
+                    onClick = model::continueWithSavedChannel,
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                )
+                QuietActionButton(
+                    text = if (busy) "Generating recovery phrase…" else "Make a new channel instead",
+                    icon = AddIcon,
+                    enabled = !busy,
+                    onClick = { model.beginNewChannelOnboarding(replaceAccount = true) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            } else {
+                HeroPrimaryButton(
+                    text = if (busy) "Generating recovery phrase…" else "Start a new channel",
+                    icon = AddIcon,
+                    enabled = !busy,
+                    shape = ControlShape,
+                    onClick = { model.beginNewChannelOnboarding() },
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                )
+            }
 
             QuietActionButton(
                 text = "Link to an existing device",

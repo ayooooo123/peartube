@@ -148,18 +148,43 @@ struct WelcomeGateView: View {
             Spacer(minLength: 28)
 
             VStack(spacing: 12) {
+                if model.onboardingHasChannel {
+                    Text(deviceHasChannelText)
+                        .font(.footnote)
+                        .foregroundStyle(PTColor.ink)
+                        .multilineTextAlignment(.center)
+                        .accessibilityIdentifier("welcome.hasChannel")
+                }
+
                 Button {
-                    Task { await model.beginNewChannelOnboarding() }
+                    Task {
+                        if model.onboardingHasChannel {
+                            await model.continueWithSavedChannel()
+                        } else {
+                            await model.beginNewChannelOnboarding()
+                        }
+                    }
                 } label: {
                     HStack(spacing: 8) {
                         if model.onboardingBusy || model.busy { ProgressView().tint(PTColor.bg) }
-                        Text("Start a new channel")
+                        Text(model.onboardingHasChannel ? "Continue with this channel" : "Start a new channel")
                     }
                     .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(PTPrimaryButtonStyle())
                 .disabled(model.onboardingBusy || model.busy)
-                .accessibilityIdentifier("welcome.startNew")
+                .accessibilityIdentifier(model.onboardingHasChannel ? "welcome.continue" : "welcome.startNew")
+
+                if model.onboardingHasChannel {
+                    Button {
+                        Task { await model.beginNewChannelOnboarding(replaceAccount: true) }
+                    } label: {
+                        Text("Make a new channel instead").frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(PTQuietButtonStyle())
+                    .disabled(model.onboardingBusy || model.busy)
+                    .accessibilityIdentifier("welcome.replace")
+                }
 
                 Button {
                     model.pairError = nil

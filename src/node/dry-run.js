@@ -42,7 +42,7 @@ function resolveWriterHex(bee, writerKeyHex) {
   return bee?.local?.key ? b4a.toString(bee.local.key, 'hex') : ''
 }
 
-function isEmptyViewHead(bee) {
+export function isEmptyViewHead(bee) {
   const head = bee?.view?.head?.()
   return !head || Number(head.length || 0) === 0
 }

@@ -125,6 +125,23 @@ struct SourceSpec: Codable, Hashable {
     init(_ json: [String: Any]) { key = json.string("key"); kind = "channel"; alias = json.string("alias") }
 }
 
+let deviceHasChannelText = "This device already has a channel. Link a second device now. If this device still has its 12 words, you find them in Settings."
+let settingsNotSavedText = "PearTube could not save the settings. The change is lost when the app closes. Try again."
+let phraseConflictText = "The settings hold the 12 words of another channel. PearTube did not use them and kept both."
+
+/// The words leave settings.json only when the engine read that account back from its file, or keeps it as an earlier one.
+func phraseMayLeave(_ settingsAccount: String) -> Bool { settingsAccount == "same" || settingsAccount == "kept" }
+
+func isAccountExists(_ message: String) -> Bool { message.contains("ACCOUNT_EXISTS") }
+
+/// The engine puts a code first in its text; the person reads a sentence.
+func accountErrorText(_ message: String) -> String {
+    if isAccountExists(message) { return "This device already has a channel. Nothing was changed." }
+    if message.contains("vault_locked") { return "Unlock PearTube first, then try again. Nothing was changed." }
+    if message.contains("IDENTITY_UNREADABLE") { return "PearTube cannot read the channel saved on this device. Nothing was changed." }
+    return message
+}
+
 struct Settings: Codable {
     var tracker = ""
     var mnemonic = ""
@@ -963,6 +980,18 @@ struct AppStorage {
     func load<T: Decodable>(_ name: String, fallback: T) -> T {
         guard let data = try? Data(contentsOf: privateFiles.appendingPathComponent(name)), let result = try? JSONDecoder().decode(T.self, from: data) else { return fallback }
         return result
+    }
+    /// What is on disk, for a save that writes over it. A file that cannot be opened throws, so that nobody writes over
+    /// it. A damaged one moves aside, with its protection, and stays: it may have the only copy of the old words. Only the
+    /// first one is kept, because no later file gets words that the app could not read.
+    func readToReplace<T: Decodable>(_ name: String, empty: T) throws -> T {
+        let url = privateFiles.appendingPathComponent(name)
+        guard FileManager.default.fileExists(atPath: url.path) else { return empty }
+        let data = try Data(contentsOf: url)
+        if let value = try? JSONDecoder().decode(T.self, from: data) { return value }
+        let kept = privateFiles.appendingPathComponent("\(name).old")
+        if !FileManager.default.fileExists(atPath: kept.path) { try FileManager.default.moveItem(at: url, to: kept) }
+        return empty
     }
     func save<T: Encodable>(_ value: T, name: String) throws {
         let data = try JSONEncoder().encode(value)

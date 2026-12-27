@@ -356,7 +356,7 @@ export async function createSources(ctx) {
   function followPrimary(alias) {
     if (alias) primaryAlias = alias
     ctx.channel.markUsePrimary()
-    if (ctx.net.isStarted?.() ?? true) {
+    if ((ctx.net.isStarted?.() ?? true) && ctx.channel.channel) {
       ctx.net.joinOverlayTopic(
         `channel:${ctx.channel.primaryKey}`,
         ctx.channel.channel.key,
@@ -370,7 +370,7 @@ export async function createSources(ctx) {
       alias: primaryAlias,
       primary: true,
       writable: Boolean(
-        ctx.channel.channel.writable || ctx.identity.idVault?.channelKey === ctx.channel.primaryKey
+        ctx.channel.channel?.writable || ctx.identity.idVault?.channelKey === ctx.channel.primaryKey
       )
     }
   }
@@ -407,7 +407,7 @@ export async function createSources(ctx) {
     const list = []
     if (ctx.channel.usePrimary() || ctx.channel.hasEntries() || primaryAlias) {
       const writable = Boolean(
-        ctx.channel.channel.writable || ctx.identity.idVault?.channelKey === ctx.channel.primaryKey
+        ctx.channel.channel?.writable || ctx.identity.idVault?.channelKey === ctx.channel.primaryKey
       )
       list.push({
         key: ctx.channel.primaryKey,

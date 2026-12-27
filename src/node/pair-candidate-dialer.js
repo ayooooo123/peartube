@@ -388,6 +388,7 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
     })
     let encrypted
     try {
+      ctx.identity.markAccountUsed()
       encrypted = encryptPairPayload(sessionKey, {
         masterSeed: idVault.masterSeedHex(),
         channelKey: accountChannelKey,

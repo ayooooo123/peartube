@@ -304,7 +304,7 @@ struct TvHomeView: View {
                                                     }
                                                 )
                                             }
-                                            TvSeeAllPosterCard(shelfTitle: shelf.title) {
+                                            TvSeeAllPosterCard(shelfTitle: shelf.title, width: 216, height: 324) {
                                                 model.openShelfBrowse(shelf: shelf)
                                             }
                                         }
@@ -545,7 +545,7 @@ struct TvDiscoverView: View {
                                                         onSelect: { model.openTitleDetail(item: item) }
                                                     )
                                                 }
-                                                TvSeeAllPosterCard(shelfTitle: shelf.title) {
+                                                TvSeeAllPosterCard(shelfTitle: shelf.title, width: 216, height: 324) {
                                                     model.openShelfBrowse(shelf: shelf)
                                                 }
                                             }

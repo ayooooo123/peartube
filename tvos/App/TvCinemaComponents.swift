@@ -8,6 +8,8 @@ struct TvAsyncImageView: View {
     let fallbackTitle: String
     let seed: Int
     var contentMode: ContentMode = .fill
+    /// For cards with no title next to them, so missing art still says what the card is.
+    var showsFullTitle: Bool = false
 
     @State private var image: UIImage?
 
@@ -23,9 +25,18 @@ struct TvAsyncImageView: View {
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
-                Text(String(fallbackTitle.prefix(2)).uppercased())
-                    .font(.system(size: 32, weight: .heavy))
-                    .foregroundStyle(Color.white.opacity(0.45))
+                if showsFullTitle {
+                    Text(fallbackTitle)
+                        .font(.system(size: 22, weight: .bold))
+                        .foregroundStyle(TvColor.ink)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(4)
+                        .padding(12)
+                } else {
+                    Text(String(fallbackTitle.prefix(2)).uppercased())
+                        .font(.system(size: 32, weight: .heavy))
+                        .foregroundStyle(Color.white.opacity(0.45))
+                }
             }
         }
         .task(id: urlString) {
@@ -501,37 +512,31 @@ struct TvRecentWatchCard: View {
 
 struct TvSeeAllPosterCard: View {
     let shelfTitle: String
-    var width: CGFloat = 216
+    let width: CGFloat
+    let height: CGFloat
     let onSelect: () -> Void
     @FocusState private var isFocused: Bool
 
     var body: some View {
         Button(action: onSelect) {
-            VStack(spacing: 12) {
+            VStack(spacing: 10) {
                 Image(systemName: "square.grid.2x2")
-                    .font(.system(size: 36, weight: .semibold))
-                    .foregroundStyle(isFocused ? TvColor.pearlInk : .white)
-                Text("See All")
-                    .font(.system(size: 24, weight: .bold))
-                    .foregroundStyle(isFocused ? TvColor.pearlInk : .white)
-                Text(shelfTitle)
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(isFocused ? TvColor.pearlInk.opacity(0.75) : TvColor.dim)
-                    .multilineTextAlignment(.center)
-                    .lineLimit(2)
-                    .padding(.horizontal, 14)
+                    .font(.system(size: 32, weight: .semibold))
+                Text("See all")
+                    .font(.system(size: 23, weight: .bold))
             }
-            .frame(width: width, height: width * 1.5)
-            .background(isFocused ? TvColor.pearl : TvColor.raised, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .foregroundStyle(TvColor.ink)
+            .frame(width: width, height: height)
+            .background(TvColor.raised, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(isFocused ? Color.white : .clear, lineWidth: isFocused ? TvStroke.tvFocus : 0)
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .strokeBorder(isFocused ? TvColor.brandRing : .clear, lineWidth: TvStroke.tvFocus + 1)
+                    .padding(-10)
             )
         }
         .buttonStyle(TvPlainCardButtonStyle())
         .focused($isFocused)
-        .scaleEffect(isFocused ? 1.06 : 1.0)
-        .animation(.easeOut(duration: 0.16), value: isFocused)
+        .accessibilityLabel("See all, \(shelfTitle)")
     }
 }
 

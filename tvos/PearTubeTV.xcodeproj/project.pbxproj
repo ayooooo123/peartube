@@ -25,6 +25,7 @@
 		58CD417F20351BE55571E5DB /* TvCastReceiver.swift in Sources */ = {isa = PBXBuildFile; fileRef = D47668CFA3E1BEBF55051A00 /* TvCastReceiver.swift */; };
 		5F32490B3CE7398B316A2297 /* TvBrowseLogic.swift in Sources */ = {isa = PBXBuildFile; fileRef = 35031B4284E69600AAA06B82 /* TvBrowseLogic.swift */; };
 		619E3F7328730EAA37843D09 /* TvPlaybackContinuityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 230E13C5A077193DEDBA19ED /* TvPlaybackContinuityTests.swift */; };
+		6DBAFBCF06C099F5FA2083F4 /* TvBrowseLogicTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F4B58BE36E22CDAAE13AC64 /* TvBrowseLogicTests.swift */; };
 		88EAF2D5152E23CD0313F599 /* TvTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1E9348DA5FB9A7C402A96582 /* TvTheme.swift */; };
 		97D9F1E9A5128DF619D7B862 /* TvPosterRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = A73B6BB3519054803D114242 /* TvPosterRow.swift */; };
 		9A9F1425B41DE49E582F310E /* TvPosterRowTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE59C8B7E4DA97A284737BDB /* TvPosterRowTests.swift */; };
@@ -79,6 +80,7 @@
 		35031B4284E69600AAA06B82 /* TvBrowseLogic.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TvBrowseLogic.swift; sourceTree = "<group>"; };
 		456114A376F52CE448D9BC57 /* TvMusicPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TvMusicPlayer.swift; sourceTree = "<group>"; };
 		4D5EE57A4BB8118F246CE98D /* PearTubeTVTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = PearTubeTVTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		4F4B58BE36E22CDAAE13AC64 /* TvBrowseLogicTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TvBrowseLogicTests.swift; sourceTree = "<group>"; };
 		53471BF4EC984EC4BDAA3792 /* TVPlayerTestHost.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = TVPlayerTestHost.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		667F4497BDD335612F6E16D8 /* TVPlayerStageTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TVPlayerStageTests.swift; sourceTree = "<group>"; };
 		7490C5C2E8062D1BF206EDD5 /* TvPlaybackContinuity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TvPlaybackContinuity.swift; sourceTree = "<group>"; };
@@ -143,6 +145,7 @@
 		431DD6B80557AC41F53AA8D7 /* Tests */ = {
 			isa = PBXGroup;
 			children = (
+				4F4B58BE36E22CDAAE13AC64 /* TvBrowseLogicTests.swift */,
 				B848AFD4892DCBD752BDB3C3 /* TvCinemaLogicTests.swift */,
 				81CBF9ED2F4519B2F730D428 /* TvMusicPlayerTests.swift */,
 				230E13C5A077193DEDBA19ED /* TvPlaybackContinuityTests.swift */,
@@ -418,6 +421,7 @@
 			files = (
 				C5228578AD5B6591E5D696A9 /* TVPlayerStageTests.swift in Sources */,
 				B2D226544BAB4ED5B2DB8087 /* TVPresentationTests.swift in Sources */,
+				6DBAFBCF06C099F5FA2083F4 /* TvBrowseLogicTests.swift in Sources */,
 				22EA6077A357007D55ABE92F /* TvCinemaLogicTests.swift in Sources */,
 				139E1468CCCFF13160529AB3 /* TvMusicPlayerTests.swift in Sources */,
 				619E3F7328730EAA37843D09 /* TvPlaybackContinuityTests.swift in Sources */,

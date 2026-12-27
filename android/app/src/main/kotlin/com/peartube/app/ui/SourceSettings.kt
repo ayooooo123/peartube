@@ -32,11 +32,12 @@ internal fun SourceSettings(model: AppModel, onAdded: () -> Unit, providers: @Co
     val config by model.externalConfig.collectAsState()
     val busy by model.externalConfigBusy.collectAsState()
     val error by model.externalConfigError.collectAsState()
-    var added by remember { mutableStateOf(false) }
+    val account by model.externalDraftAccount.collectAsState()
+    var added by remember(account) { mutableStateOf(false) }
     var manage by rememberSaveable { mutableStateOf(false) }
     // A manifest URL may contain credentials. Keep drafts out of saved instance state.
-    var draft by remember { mutableStateOf<String?>(null) }
-    var submitted by remember { mutableStateOf<String?>(null) }
+    var draft by remember(account) { mutableStateOf<String?>(null) }
+    var submitted by remember(account) { mutableStateOf<String?>(null) }
     val indexers = config?.indexers
     val type = IndexerProviderType.Stremio
     LaunchedEffect(indexers, submitted) {
@@ -113,5 +114,6 @@ internal fun SourceSettings(model: AppModel, onAdded: () -> Unit, providers: @Co
             Text(if (manage) "Hide source settings" else "Manage sources", color = Ink)
         }
     }
-    if (manage) providers()
+    // The providers retry a failed load themselves.
+    if (manage) providers() else RetryExternalConfig(model)
 }

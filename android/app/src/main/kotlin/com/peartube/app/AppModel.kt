@@ -1444,6 +1444,14 @@ class AppModel(private val app: Application) {
     val externalConfigMessage = MutableStateFlow<String?>(null)
     val externalTestBusy = MutableStateFlow(false)
     val externalTestResult = MutableStateFlow<Pair<String, ExternalTestResult>?>(null)
+    val accountCopyBusy = MutableStateFlow(false)
+    val accountCopyError = MutableStateFlow<String?>(null)
+    /** Decides which config replies reach [externalConfig] and [accountCopyError]. */
+    private val configReads = ExternalConfigReads()
+    /** What is known of the open account: the channel of the engine start, the channel of the status, the key. */
+    private var openAccount = listOf("", "", "")
+    /** The account that unsaved text in the external settings is for. A restart with the same account keeps it. */
+    val externalDraftAccount = MutableStateFlow<List<String>>(emptyList())
     val externalSearchState = MutableStateFlow(ExternalSearchState())
     val unifiedExternalSearch = MutableStateFlow(UnifiedExternalSearchState())
     val externalPlayBusy = MutableStateFlow(false)
@@ -6146,6 +6154,11 @@ class AppModel(private val app: Application) {
             }
         }
         scope.launch {
+            combine(worker.session, status, accountSyncStatus) { _, _, _ -> configOwner() }
+                .distinctUntilChanged()
+                .collect { onConfigOwner(it) }
+        }
+        scope.launch {
             status.collect { st ->
                 val apiUrl = st?.apiUrl?.takeIf { it.isNotBlank() }
                 syncLocalMetaConfig()
@@ -6156,7 +6169,6 @@ class AppModel(private val app: Application) {
                     refreshPlugins()
                     refreshSoulseekSettings()
                     refreshMetaSources()
-                    loadExternalConfig()
                     refreshHomeCatalogShelves(force = false)
                     refreshBecauseYouWatchedShelves(force = false)
                     enrichMissingRecentWatchGenres()
@@ -11041,10 +11053,7 @@ class AppModel(private val app: Application) {
         scope.launch {
             externalConfigBusy.value = true
             externalConfigError.value = null
-            val res = loopbackApi.getExternalConfig()
-            res.onSuccess { cfg ->
-                externalConfig.value = cfg
-            }.onFailure { err ->
+            readExternalConfig().onFailure { err ->
                 if (externalConfig.value == null) {
                     externalConfigError.value = err.message ?: "Could not load external streaming configuration."
                 }
@@ -11057,13 +11066,16 @@ class AppModel(private val app: Application) {
         patch: JSONObject,
         successMessage: String? = "Streaming settings saved.",
     ) {
+        if (!configReads.belongsTo(configOwner())) return loadMissingConfig()
         scope.launch {
             externalConfigBusy.value = true
             externalConfigError.value = null
             externalConfigMessage.value = null
-            val res = loopbackApi.updateExternalConfig(patch)
+            configReads.changed()
+            val res = showConfigReply { loopbackApi.updateExternalConfig(patch) }
+            configReads.changed()
             res.onSuccess { cfg ->
-                externalConfig.value = cfg
+                if (configReads.config !== cfg && configReads.needsRead(configOwner())) readExternalConfig()
                 if (!successMessage.isNullOrBlank()) {
                     externalConfigMessage.value = successMessage
                     notice.value = successMessage
@@ -11096,6 +11108,99 @@ class AppModel(private val app: Application) {
             }
             externalTestBusy.value = false
         }
+    }
+
+    /**
+     * Turns the account copy on the Home Relay on or off. A request in flight blocks the next one. The engine can
+     * change the state and still report an error, so the state comes from the read that follows, never from the reply.
+     */
+    fun setAccountCopy(enabled: Boolean) {
+        val owner = configOwner()
+        if (owner == null || !configReads.belongsTo(owner)) return loadMissingConfig()
+        if (!accountCopyBusy.compareAndSet(false, true)) return
+        clearAccountCopyError()
+        configReads.changed()
+        val address = externalConfig.value?.homeRelay?.url.orEmpty()
+        scope.launch {
+            val failure = loopbackApi.setAccountCopy(enabled).exceptionOrNull()
+            configReads.changed()
+            readExternalConfig()
+            if (failure != null) {
+                configReads.fail(owner, address, accountCopyErrorText((failure as? LoopbackApiException)?.errorCode))
+                accountCopyError.value = configReads.error
+            }
+            accountCopyBusy.value = false
+        }
+    }
+
+    fun clearAccountCopyError() {
+        configReads.clearError()
+        accountCopyError.value = null
+    }
+
+    /** One timed read of the config. A failed or outdated one changes nothing; the next one follows soon. */
+    suspend fun refreshAccountCopy() {
+        showConfigReply { loopbackApi.getExternalConfig() }
+    }
+
+    /** Reads the config. When something overtook the read and no newer one is on the way, it reads again. */
+    private suspend fun readExternalConfig(): Result<ExternalStreamingConfig> {
+        var reply = showConfigReply { loopbackApi.getExternalConfig() }
+        while (reply.isSuccess && configReads.needsRead(configOwner())) {
+            reply = showConfigReply { loopbackApi.getExternalConfig() }
+        }
+        return reply
+    }
+
+    private suspend fun showConfigReply(
+        request: suspend () -> Result<ExternalStreamingConfig>,
+    ): Result<ExternalStreamingConfig> {
+        val owner = configOwner() ?: return Result.failure(LoopbackApiException("The engine is still starting."))
+        val read = configReads.begin(owner)
+        val reply = try {
+            request()
+        } finally {
+            configReads.end(read)
+        }
+        reply.onSuccess { cfg ->
+            if (configReads.apply(read, configOwner(), cfg)) {
+                // The timer repaired a load that failed.
+                if (externalConfig.value == null) externalConfigError.value = null
+                externalConfig.value = cfg
+                accountCopyError.value = configReads.error
+            }
+        }
+        return reply
+    }
+
+    /** The account and the engine that a config belongs to. Null while a start can still change them. */
+    private fun configOwner(): List<Any?>? {
+        val session = worker.session.value
+        if (session.starting > 0) return null
+        return listOf(session, status.value?.apiUrl, status.value?.channel, accountSyncStatus.value.accountKey)
+    }
+
+    /** Takes the settings of the previous account or engine off the screen, and loads those of the open one. */
+    private fun onConfigOwner(owner: List<Any?>?) {
+        val account = listOf(worker.session.value.channel, status.value?.channel.orEmpty(), accountSyncStatus.value.accountKey)
+        // A part that is empty is not known yet, so it does not name another account.
+        if (openAccount.zip(account).any { (old, new) -> old.isNotEmpty() && new.isNotEmpty() && old != new }) {
+            externalDraftAccount.value = account
+        }
+        openAccount = openAccount.zip(account) { old, new -> new.ifEmpty { old } }
+        if (configReads.belongsTo(owner)) return
+        configReads.withdraw()
+        externalConfig.value = null
+        accountCopyError.value = null
+        externalConfigError.value = null
+        externalConfigMessage.value = null
+        externalTestResult.value = null
+        loadMissingConfig()
+    }
+
+    private fun loadMissingConfig() {
+        val owner = configOwner() ?: return
+        if (!status.value?.apiUrl.isNullOrBlank() && configReads.needsRead(owner)) loadExternalConfig()
     }
 
     fun playEntryOrCascade(

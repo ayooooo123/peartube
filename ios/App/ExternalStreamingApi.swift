@@ -462,7 +462,7 @@ func accountCopyErrorText(_ error: Error) -> String {
         "RELAY_TOO_OLD": "Update the relay first.",
         "WRONG_RELAY": "This is not the relay you set up. Check the address.",
         "OTHER_ACCOUNT": "This relay already keeps another account.",
-        "LOCKED": "Unlock PearTube first."
+        "LOCKED": "Unlock PearTube, or link this device again if it was removed."
     ]
     if let code = (error as? AppFailure)?.code, let text = texts[code] { return text }
     let words = error.localizedDescription.split { !($0.isLetter || $0.isNumber || $0 == "_") }
@@ -483,7 +483,7 @@ struct HomeRelayConfig: Decodable, Hashable {
     var accountCopyIsOn: Bool { accountCopy == .on }
     var accountCopyHelp: String {
         accountCopy == .removing
-            ? "Turning off. This finishes when the relay is online."
+            ? "The relay may still have a copy of your account."
             : "Your devices can sync while the others are off. The relay cannot read your account."
     }
     /// A pending removal never blocks a new relay: the engine keeps the old removal open by itself.
@@ -503,7 +503,8 @@ struct HomeRelayConfig: Decodable, Hashable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? false
-        self.url = (try? c.decodeIfPresent(String.self, forKey: .url)) ?? ""
+        // An address of only spaces is no address.
+        self.url = ((try? c.decodeIfPresent(String.self, forKey: .url)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         self.hasApiToken = (try? c.decodeIfPresent(Bool.self, forKey: .hasApiToken)) ?? false
         self.apiTokenPreview = (try? c.decodeIfPresent(String.self, forKey: .apiTokenPreview)) ?? ""
         self.accountCopy = (try? c.decodeIfPresent(AccountCopyState.self, forKey: .accountCopy)) ?? nil

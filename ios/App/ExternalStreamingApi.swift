@@ -477,7 +477,8 @@ struct HomeRelayConfig: Decodable, Hashable {
     /// `nil` when the engine is too old to keep an account copy.
     var accountCopy: AccountCopyState?
 
-    var showsAccountCopy: Bool { accountCopy != nil && !url.isEmpty }
+    /// A removal stays visible after the relay itself is deleted, because the old relay may not know yet.
+    var showsAccountCopy: Bool { accountCopy == .removing || (accountCopy != nil && !url.isEmpty) }
 
     enum CodingKeys: String, CodingKey {
         case enabled, url, hasApiToken, apiTokenPreview, accountCopy
@@ -496,7 +497,7 @@ struct HomeRelayConfig: Decodable, Hashable {
         self.url = (try? c.decodeIfPresent(String.self, forKey: .url)) ?? ""
         self.hasApiToken = (try? c.decodeIfPresent(Bool.self, forKey: .hasApiToken)) ?? false
         self.apiTokenPreview = (try? c.decodeIfPresent(String.self, forKey: .apiTokenPreview)) ?? ""
-        self.accountCopy = try c.decodeIfPresent(String.self, forKey: .accountCopy).flatMap(AccountCopyState.init(rawValue:))
+        self.accountCopy = (try? c.decodeIfPresent(AccountCopyState.self, forKey: .accountCopy)) ?? nil
     }
 
     func toPayload(apiTokenOverride: String? = nil) -> [String: Any] {

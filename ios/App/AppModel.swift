@@ -3175,13 +3175,15 @@ final class AppModel: ObservableObject {
     }
 
     /// Takes only the account copy state from the engine, so unsaved text in the settings fields stays.
+    /// `accountCopyError` belongs to the person's own tap, so a poll neither sets nor clears it.
     func refreshAccountCopy(using client: LoopbackApi? = nil) async {
         guard let api = client ?? loopback else { return }
         do {
             let state = try await api.getExternalConfig().homeRelay.accountCopy
             if !accountCopyBusy { externalConfig.homeRelay.accountCopy = state }
         } catch {
-            if !Task.isCancelled { accountCopyError = accountCopyErrorText(error) }
+            // The row already says that it waits for the relay, and the next poll asks again.
+            return
         }
     }
 

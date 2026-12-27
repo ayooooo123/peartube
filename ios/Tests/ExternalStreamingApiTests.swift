@@ -346,6 +346,35 @@ final class HomeRelayAccountCopyTests: XCTestCase {
         XCTAssertFalse(unknown.showsAccountCopy)
     }
 
+    func testRemovalStaysVisibleAfterTheRelayIsDeleted() throws {
+        XCTAssertTrue(try relay(#"{"homeRelay":{"url":"","accountCopy":"removing"}}"#).showsAccountCopy)
+        XCTAssertFalse(try relay(#"{"homeRelay":{"url":"","accountCopy":"on"}}"#).showsAccountCopy)
+    }
+
+    func testAWrongTypeForTheStateKeepsTheRestOfTheRelay() throws {
+        let wrong = try relay(#"{"homeRelay":{"enabled":true,"url":"https://relay.test","hasApiToken":true,"accountCopy":7}}"#)
+        XCTAssertNil(wrong.accountCopy)
+        XCTAssertTrue(wrong.enabled)
+        XCTAssertEqual(wrong.url, "https://relay.test")
+        XCTAssertTrue(wrong.hasApiToken)
+    }
+
+    func testPollsNeitherShowNorClearAnError() async {
+        model.externalConfig.homeRelay.accountCopy = .removing
+        EngineStub.reply(500, #"{"error":"RELAY_UNREACHABLE"}"#)
+        await model.refreshAccountCopy(using: api)
+        XCTAssertEqual(EngineStub.requests.count, 1)
+        XCTAssertNil(model.accountCopyError)
+        XCTAssertEqual(model.externalConfig.homeRelay.accountCopy, .removing)
+
+        await model.setAccountCopy(false, using: api)
+        let shown = model.accountCopyError
+        XCTAssertEqual(shown, "The relay did not answer. Try again.")
+        EngineStub.reply(200, #"{"homeRelay":{"accountCopy":"removing"}}"#)
+        await model.refreshAccountCopy(using: api)
+        XCTAssertEqual(model.accountCopyError, shown)
+    }
+
     func testRequestShowsTheStateTheEngineReportsNotTheOneTapped() async {
         model.externalConfig.homeRelay.accountCopy = .on
         EngineStub.reply(200, #"{"accountCopy":"removing"}"#)

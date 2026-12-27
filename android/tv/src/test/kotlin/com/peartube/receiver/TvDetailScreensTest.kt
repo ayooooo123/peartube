@@ -177,11 +177,13 @@ class TvDetailScreensTest {
         settle()
         val asked = searches.get()
 
+        // Focus that enters a row goes to the card it was left on, or to the first: only the arrows reach the others.
         control("Waltons 3").performSemanticsAction(SemanticsActions.RequestFocus)
         settle()
-        activity.press(KeyEvent.KEYCODE_DPAD_RIGHT)
-        assertTrue("the remote is on the fourth card: ${focused()}", "Waltons 4" in focused())
+        assertTrue("a new row opens on its first card: ${focused()}", "Waltons 1" in focused())
+        activity.press(KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_RIGHT)
         shot(activity, "search-results")
+        assertTrue("the remote is on the fourth card: ${focused()}", "Waltons 4" in focused())
         activity.press(KeyEvent.KEYCODE_DPAD_CENTER)
         assertTrue("OK opens the title", model.navState.value.currentRoute is TvRoute.TitleDetail)
         shot(activity, "detail-from-search")

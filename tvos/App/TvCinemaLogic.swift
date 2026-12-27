@@ -61,6 +61,7 @@ struct TvCatalogEpisode: Identifiable, Codable, Hashable {
     var overview: String
     var thumbnail: String
     var released: String
+    var rating: String = ""
 
     var codeLabel: String {
         String(format: "S%02dE%02d", season, episode)
@@ -85,6 +86,12 @@ struct TvCatalogDetail: Codable, Hashable {
     var inLibrary: Bool
     var savedLocally: Bool
     var libraryCopies: Int
+    var writer: [String] = []
+    var awards: String = ""
+    var country: String = ""
+    var status: String = ""
+    var releaseInfo: String = ""
+    var trailers: [String] = []
 
     var isSeries: Bool { type.lowercased() == "series" }
 }

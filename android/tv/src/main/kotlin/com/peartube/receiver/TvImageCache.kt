@@ -52,6 +52,8 @@ object TvImageCache {
     const val POSTER_MAX_H = 480
     const val THUMB_16_9_MAX_W = 560
     const val THUMB_16_9_MAX_H = 315
+    const val WIDE_CARD_MAX_W = 720
+    const val WIDE_CARD_MAX_H = 405
     const val BACKDROP_MAX_W = 1280
     const val BACKDROP_MAX_H = 720
     const val LOGO_MAX_W = 640
@@ -77,6 +79,9 @@ object TvImageCache {
         if (base.isEmpty()) return clean
         return if (clean.startsWith("/")) "$base$clean" else "$base/$clean"
     }
+
+    /** Whether an image can fill an open 16:9 card. The backdrop route answers with a poster when a title has no wide art. */
+    fun isWideArt(width: Int, height: Int): Boolean = height > 0 && width >= height * 1.3f
 
     private val YT_VIDEO_ID_RE = Regex("^[A-Za-z0-9_-]{11}$")
 
@@ -390,6 +395,34 @@ fun TvClearLogo(
             modifier = modifier,
         )
     }
+}
+
+/**
+ * The wide art for a card that opens, or null until it loads and when the title has none. It loads only while [load] is
+ * true, from the backdrop URL that the page behind the focused card uses.
+ */
+@Composable
+internal fun rememberTvWideArt(
+    url: String,
+    fallbackUrl: String,
+    legacyCacheUrls: List<String>,
+    load: Boolean,
+): ImageBitmap? {
+    val metaEpoch by ExternalDiscoveryApi.localMetaEpoch.collectAsState()
+    var art by remember(url) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(url, fallbackUrl, legacyCacheUrls, metaEpoch, load) {
+        if (!load || art != null || url.isBlank()) return@LaunchedEffect
+        TvImageCache.loadImageResolvingBridgeAttach(
+            primaryUrl = url,
+            fallbackUrl = fallbackUrl,
+            legacyCacheUrls = legacyCacheUrls,
+            maxWidthPx = TvImageCache.WIDE_CARD_MAX_W,
+            maxHeightPx = TvImageCache.WIDE_CARD_MAX_H,
+        ) { loaded ->
+            if (loaded != null && TvImageCache.isWideArt(loaded.width, loaded.height)) art = loaded
+        }
+    }
+    return art
 }
 
 @Composable

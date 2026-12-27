@@ -738,7 +738,7 @@ private fun TvCatalogShelfRow(
             seedItems = shelf.items,
         )
     }
-    val keys = remember(shelf.items) { shelf.items.map { it.imdbId } + SEE_ALL }
+    val keys = remember(shelf.items) { tvCardKeys(shelf.items, CatalogShelfLogic::normalizedKey) + SEE_ALL }
     TvShelf(shelf.id, shelf.title, focus, HINT_OPEN) {
         TvPosterRow(keys = keys, modifier = focus.row(shelf.id), cardWidth = cardWidth) { idx, slot ->
             val item = shelf.items.getOrNull(idx)
@@ -868,6 +868,10 @@ private fun TvHomeScreen(
         )
     }
 
+    val starting = !hasAnyShelf && apiUrl.isNullOrBlank()
+    val browseFocus = remember { FocusRequester() }
+    val panelFocus = focusWhenGone(starting, browseFocus)
+
     // Read in [TvHomeStage] only, so a focus move does not compose the rows again.
     val focusedStage = remember { mutableStateOf<TvStagePreview?>(null) }
     LaunchedEffect(recentWatchItems) {
@@ -879,12 +883,21 @@ private fun TvHomeScreen(
 
     Box(Modifier.fillMaxSize().then(focus.screen(firstShelfKey))) {
         TvHomeStage(focusedStage, defaultStage)
+        if (starting) {
+            TvStartupPanel(model, Modifier.padding(start = TvPageInset, end = TvPageInset, top = HeroBottom + 8.dp).then(panelFocus))
+            return@Box
+        }
         if (!hasAnyShelf) {
             Row(
                 modifier = Modifier.padding(start = TvPageInset, top = HeroBottom + 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                TvFocusButton("Browse Discover", primary = true, onClick = { model.selectTab(TvTab.Discover) })
+                TvFocusButton(
+                    "Browse Discover",
+                    modifier = Modifier.focusRequester(browseFocus),
+                    primary = true,
+                    onClick = { model.selectTab(TvTab.Discover) },
+                )
                 TvFocusButton("Account & Pairing", onClick = { model.selectTab(TvTab.Account) })
             }
             return@Box
@@ -1058,6 +1071,21 @@ private fun TvHomeScreen(
     }
 }
 
+/**
+ * For a button that leaves the screen when [button] changes. If it had the focus, the focus goes to [target], not
+ * nowhere.
+ */
+@Composable
+private fun focusWhenGone(button: Any?, target: FocusRequester): Modifier {
+    // Not Compose state: read in the composition where [button] changes, before the button leaves and its focus clears.
+    val holder = remember { booleanArrayOf(false) }
+    val hadFocus = remember(button) { holder[0] }
+    LaunchedEffect(button) {
+        if (hadFocus) runCatching { target.requestFocus() }
+    }
+    return Modifier.onFocusChanged { holder[0] = it.hasFocus }
+}
+
 /** The art of the focused title behind a browse screen, a moment after the focus rests. */
 @Composable
 private fun TvBrowseArt(target: () -> TvBackdropTarget) {
@@ -1196,16 +1224,9 @@ private fun TvLibraryScreen(
     InitialContentFocus(100) {
         if (!focus.landWhenShown(firstRow)) runCatching { controlsFocus.requestFocus() }
     }
-    // A Retry goes away when a list arrives. If it had the focus, the focus goes to the controls, not nowhere.
-    // The holder is not Compose state: its value is read in the composition where the failure ends, before the
-    // button leaves and its focus clears.
-    val retryFocus = remember { booleanArrayOf(false) }
-    val retryHadFocus = remember(libraryLoad.failed) { retryFocus[0] }
-    LaunchedEffect(libraryLoad.failed) {
-        // The controls are on screen in each filter, so their requester is attached.
-        if (!libraryLoad.failed && retryHadFocus) controlsFocus.requestFocus()
-    }
-    val retryModifier = Modifier.onFocusChanged { retryFocus[0] = it.hasFocus }
+    val starting = tiles.isEmpty() && !libraryLoad.unlinked && apiUrl.isNullOrBlank()
+    // Try again goes away when the engine answers, and Retry when a list arrives.
+    val retryModifier = focusWhenGone(starting to libraryLoad.failed, controlsFocus)
 
     Box(Modifier.fillMaxSize().then(focus.screen(firstRow))) {
         TvBrowseArt {
@@ -1275,6 +1296,8 @@ private fun TvLibraryScreen(
                     onBrowseDiscover = { model.selectTab(TvTab.Discover) },
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                 )
+            } else if (starting) {
+                TvStartupPanel(model, Modifier.padding(horizontal = TvPageInset).then(retryModifier))
             } else if (tiles.isEmpty()) {
                 Box(
                     Modifier
@@ -1410,8 +1433,7 @@ private fun TvDiscoverScreen(
     val discoverType by model.discoverType.collectAsState()
     val discoverList by model.discoverList.collectAsState()
     val discoverGenre by model.discoverGenre.collectAsState()
-    val listed by model.discoverItems.collectAsState()
-    val items = remember(listed) { listed.distinctBy(CatalogShelfLogic::normalizedKey) }
+    val items by model.discoverItems.collectAsState()
     val movieShelves by model.discoverMovieShelves.collectAsState()
     val seriesShelves by model.discoverSeriesShelves.collectAsState()
     val loadingMore by model.discoverLoadingMore.collectAsState()
@@ -1449,6 +1471,7 @@ private fun TvDiscoverScreen(
     InitialContentFocus(100) {
         if (!focus.landWhenShown()) runCatching { initialDiscoverFocus.requestFocus() }
     }
+    val panelFocus = focusWhenGone(apiUrl.isNullOrBlank(), initialDiscoverFocus)
 
     Box(Modifier.fillMaxSize().then(focus.screen())) {
         if (discoverType != "videos") {
@@ -1498,7 +1521,12 @@ private fun TvDiscoverScreen(
 
             if (discoverType == "videos") {
                 Box(Modifier.weight(1f).fillMaxWidth().padding(start = TvPageInset, end = TvPageInset, bottom = 12.dp)) {
-                    TvDiscoverVideosContent(model)
+                    val videos by model.discoverVideoItems.collectAsState()
+                    if (videos.isEmpty() && apiUrl.isNullOrBlank()) {
+                        TvStartupPanel(model, panelFocus)
+                    } else {
+                        TvDiscoverVideosContent(model)
+                    }
                 }
                 return@Box
             }
@@ -1547,6 +1575,8 @@ private fun TvDiscoverScreen(
                         }
                     }
                 }
+            } else if (items.isEmpty() && apiUrl.isNullOrBlank()) {
+                TvStartupPanel(model, Modifier.padding(horizontal = TvPageInset).then(panelFocus))
             } else if (busy && items.isEmpty()) {
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(color = TvAccent)
@@ -1593,7 +1623,7 @@ private fun TvCatalogGrid(
     modifier: Modifier = Modifier,
 ) {
     TvPosterGrid(
-        keys = remember(items) { items.map(CatalogShelfLogic::normalizedKey) },
+        keys = remember(items) { tvCardKeys(items, CatalogShelfLogic::normalizedKey) },
         focus = focus,
         modifier = modifier,
         columns = GRID_COLUMNS,
@@ -1716,7 +1746,7 @@ private fun TvShelfBrowseScreen(
     val settings by model.settings.collectAsState()
     val failClosed = settings.privateRouting || settings.p2pOnlyMetadata
 
-    val items = remember(shelfState.items) { shelfState.items.distinctBy(CatalogShelfLogic::normalizedKey) }
+    val items = shelfState.items
     val focusedIndex = remember { mutableIntStateOf(0) }
     val focusedItem = { items.getOrNull(focusedIndex.intValue) ?: items.firstOrNull() }
     val focus = rememberTvBrowseFocus()

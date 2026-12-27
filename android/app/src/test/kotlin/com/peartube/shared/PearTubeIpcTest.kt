@@ -1,8 +1,7 @@
 package com.peartube.shared
 
 import com.peartube.app.LoopbackApi
-import com.peartube.app.LoopbackApiException
-import com.peartube.app.setAccountCopy
+import com.peartube.app.call
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -387,10 +386,14 @@ class PearTubeIpcTest {
         val reader = launch(Dispatchers.IO) { bridge.read() }
         ActiveEngineBridge.set(bridge)
         try {
-            val failure = LoopbackApi { null }.setAccountCopy(true).exceptionOrNull()
-            assertEquals("RELAY_TOO_OLD", (failure as LoopbackApiException).errorCode)
-            assertEquals("external.account-copy", received.single().method)
-            assertEquals("""{"enabled":true}""", received.single().paramsJson)
+            val failure = LoopbackApi { null }
+                .requestJson("POST", "/v1/external/account-copy", JSONObject().put("enabled", true))
+                .exceptionOrNull()!!
+            assertEquals(
+                listOf("external.account-copy" to """{"enabled":true}"""),
+                received.map { it.method to it.paramsJson },
+            )
+            assertEquals("RELAY_TOO_OLD", failure.call("getErrorCode"))
         } finally {
             ActiveEngineBridge.clearIf(bridge)
             stopSignal.complete(Unit)

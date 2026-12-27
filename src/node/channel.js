@@ -397,7 +397,7 @@ export async function createChannel(ctx) {
 
   // `unadmittedWaitMs` bounds the wait of a write that this device cannot get admitted (src/node/admission.js). Only
   // a caller that retries and shows why passes it (src/acquire.js); others wait for the grant as before.
-  function append(op, { unadmittedWaitMs = Infinity } = {}) {
+  function append(op, { unadmittedWaitMs = Infinity, beforeWrite } = {}) {
     const refused = announceWriteError(op, ctx.opts?.fixture === true)
     if (refused) return Promise.reject(new Error(refused))
     const bounded = Number.isFinite(unadmittedWaitMs)
@@ -408,14 +408,14 @@ export async function createChannel(ctx) {
             if (ctx.blobs.isRetiredOwned?.(op.blobs)) {
               throw new Error('Blob core was retired before announcement')
             }
-            return appendUnlocked(op)
+            return appendUnlocked(op, beforeWrite)
           })
-        : appendUnlocked(op)
+        : appendUnlocked(op, beforeWrite)
     const landing = started.then((res) => (res?.landing ? res.landing : res))
     return bounded ? boundAdmission(landing, unadmittedWaitMs, () => channel.writable) : landing
   }
 
-  async function appendUnlocked(op) {
+  async function appendUnlocked(op, beforeWrite) {
     usePrimaryChannel = true
     // The claim at open runs before the network exists; its start() joins this topic then, as usePrimaryChannel is set.
     ctx.net?.joinOverlayTopic(`channel:${primaryKey}`, channel.key, channel.discoveryKey)
@@ -456,6 +456,7 @@ export async function createChannel(ctx) {
     // An unadmitted writer has no role yet, so the dry-run would drop the write that Autobase holds for a grant.
     const skipped = unadmitted ? null : await channelAppendSkip(channel, payload, writerHex)
     if (skipped) return skipped
+    beforeWrite?.()
     ctx.identity.markAccountUsed()
     if (op.type === 'announce' || op.type === 'source') channelHasEntries = true
     const before = channel.local.length

@@ -90,7 +90,11 @@ export function createChannelWriters(
     return [...out.values()]
   }
 
-  async function grantWriter(writerKey, { role = 'writer', alias = '', indexer = false } = {}) {
+  // `beforeWrite` runs right before each channel write of a grant or a removal, and refuses it by throwing.
+  async function grantWriter(
+    writerKey,
+    { role = 'writer', alias = '', indexer = false, beforeWrite } = {}
+  ) {
     const wHex = String(writerKey || '')
       .trim()
       .toLowerCase()
@@ -100,11 +104,14 @@ export function createChannelWriters(
     const cleanAlias = cleanText(alias)
     const op = { type: 'grant', writer: wHex, role, alias: cleanAlias }
     if (promoteIndexer) op.indexer = true
-    await append(op)
+    await append(op, { beforeWrite })
     return { granted: true, writer: wHex, role, alias: cleanAlias, indexer: promoteIndexer }
   }
 
-  async function revokeWriter(writerKey, { purgeEntries = false, rotateEpoch = false } = {}) {
+  async function revokeWriter(
+    writerKey,
+    { purgeEntries = false, rotateEpoch = false, beforeWrite } = {}
+  ) {
     const wHex = String(writerKey || '')
       .trim()
       .toLowerCase()
@@ -118,10 +125,10 @@ export function createChannelWriters(
     }
     const purge = Boolean(purgeEntries)
     const rotate = Boolean(rotateEpoch)
-    await append({ type: 'revoke', writer: wHex, purgeEntries: purge })
+    await append({ type: 'revoke', writer: wHex, purgeEntries: purge }, { beforeWrite })
     if (rotate) {
       const nextEpoch = (await currentChannelEpoch()) + 1
-      await append({ type: 'epoch', epoch: nextEpoch })
+      await append({ type: 'epoch', epoch: nextEpoch }, { beforeWrite })
     }
     ctx.update()
     const result = { revoked: true, writer: wHex, purgeEntries: purge, rotateEpoch: rotate }

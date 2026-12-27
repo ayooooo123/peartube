@@ -202,8 +202,8 @@ test('a device removal or claim under one account does not reach the account tha
     return reply
   }
   const removal = await settled(() => account.revokeWriter(device))
-  assert.equal(await account.isRevoked(device), false, 'the other account keeps its device')
   assert.equal(removal, 'refused')
+  assert.equal(await account.isRevoked(device), false, 'the other account keeps its device')
   assert.equal(await settled(() => account.claimDevice('Phone')), 'refused')
 
   // Control: the same removal lands under its own account.

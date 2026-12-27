@@ -368,11 +368,12 @@ export function createDevicePairing(
     ) {
       // A writer change, in the node's order of them: a rename of this writer reads its role
       // after this grant, or writes before it.
-      await inWriterOrder(() =>
+      await inWriterOrder((beforeWrite) =>
         ctx.channel.grantWriter(req.channelWriterKeyHex, {
           role: 'owner',
           alias: req.deviceName,
-          indexer: true
+          indexer: true,
+          beforeWrite
         })
       ).catch(() => {})
     }

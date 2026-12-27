@@ -26,8 +26,9 @@ test('a renameWriter starts once the revokeWriter requested before it ended', as
   await assert.rejects(renamed, /Device not found/, 'the rename found the revoked writer')
 
   const { writers } = await node.identity()
+  // A removal that is not finished stays listed, only with the role `removed`.
   assert.ok(
-    !writers.some((listed) => listed.key === writer && listed.role !== 'removed'),
+    writers.every((listed) => listed.key !== writer || listed.role === 'removed'),
     'the revoked writer was admitted back'
   )
   const record = await node.accountGet(`device:${writer}`).catch(() => null)

@@ -9,6 +9,7 @@ const NOT_FINISHED = 'Not finished: that device may still change your account.'
 const VAULT_LOCKED = `${NOT_FINISHED} Unlock your account, then remove it again.`
 const KEY_UNKNOWN = `${NOT_FINISHED} PearTube does not know its account key yet.`
 const ACCOUNT_FAILED = `${NOT_FINISHED} Remove it again.`
+const GRANT_FAILED = 'Could not add this device. Try again.'
 const REMOVE_FAILED = 'Could not remove this device. Try again.'
 const RENAME_LOCKED = 'Unlock your account, then rename this device.'
 const RENAME_FAILED = 'Could not rename this device. Try again.'
@@ -25,6 +26,13 @@ const removedRecord = (key) => `removed:${key}`
 
 const accountOpen = (ctx) =>
   Boolean(ctx.account && !ctx.identity.isVaultLocked() && ctx.identity.idVault)
+
+// Names the account of this node, also while its vault is locked: the vault file keeps this key readable. '' when it
+// is not known. A node that has no account at all gets a name too, because it can still change its channel.
+export function ownerKey({ identity }) {
+  if (identity.idVault) return identity.idVault.ownerPublicKey || ''
+  return identity.isVaultConfigured() ? identity.vaultMetadata()?.ownerPublicKey || '' : 'none'
+}
 
 // The account writer key of a device: from its record, or from the vault for the device that created the account.
 function accountWriterOf(ctx, writerKey, record) {
@@ -156,7 +164,7 @@ export async function claimChannel(ctx, nextVault, alias) {
   }
 }
 
-export async function renameDevice(ctx, writerKey, name) {
+export async function renameDevice(ctx, writerKey, name, assertAccount) {
   const wHex = String(writerKey || '')
     .trim()
     .toLowerCase()
@@ -167,7 +175,6 @@ export async function renameDevice(ctx, writerKey, name) {
     ctx.account && (ctx.identity.idVault || ctx.identity.isVaultConfigured())
   )
   if (canUseAccount && ctx.identity.isVaultLocked()) throw new Error(RENAME_LOCKED)
-  const { idVault } = ctx.identity
   let writers
   let record = null
   try {
@@ -181,7 +188,7 @@ export async function renameDevice(ctx, writerKey, name) {
   const target = writers.find((w) => w.key === wHex)
   if (!target) throw new Error('Device not found')
   if (canUseAccount && ctx.identity.isVaultLocked()) throw new Error(RENAME_LOCKED)
-  if (ctx.identity.idVault !== idVault) throw new Error(RENAME_FAILED)
+  assertAccount()
 
   const accKey =
     (canUseAccount &&
@@ -202,7 +209,8 @@ export async function renameDevice(ctx, writerKey, name) {
     await ctx.channel.grantWriter(wHex, {
       role: target.role,
       alias: clean,
-      indexer: target.indexer
+      indexer: target.indexer,
+      beforeWrite: assertAccount
     })
   }
   ctx.update()
@@ -213,10 +221,20 @@ export async function renameDevice(ctx, writerKey, name) {
 // beside a revokeDevice of the same writer, that write could land after the revoke and bring the
 // writer back, and beside a grantWriter that changes the role, it could grant the old role back.
 // The order starts each call once the one requested before it ended.
-function createWriterOrder() {
+//
+// A call belongs to the account that was open when the person asked, and another one can replace it before the turn
+// comes or while the call runs. So `fn` gets a check that throws `refusal` then, to call right before each write.
+function createWriterOrder(ctx) {
   let turn = Promise.resolve()
-  return (fn) => {
-    const next = turn.then(fn)
+  return (fn, refusal = GRANT_FAILED) => {
+    const asked = ownerKey(ctx)
+    const assertAccount = () => {
+      if (!asked || ownerKey(ctx) !== asked) throw new Error(refusal)
+    }
+    const next = turn.then(() => {
+      assertAccount()
+      return fn(assertAccount)
+    })
     turn = next.catch(() => {})
     return next
   }
@@ -225,12 +243,15 @@ function createWriterOrder() {
 // The node's writer changes, each in the writer order (`inWriterOrder`, which the pairing's grant
 // takes too).
 export function createWriterChanges(ctx) {
-  const inWriterOrder = createWriterOrder()
+  const inWriterOrder = createWriterOrder(ctx)
   return {
     inWriterOrder,
-    grantWriter: (writerKey, opts) => inWriterOrder(() => ctx.channel.grantWriter(writerKey, opts)),
-    renameWriter: (writerKey, name) => inWriterOrder(() => renameDevice(ctx, writerKey, name)),
-    revokeWriter: (writerKey, opts) => inWriterOrder(() => revokeDevice(ctx, writerKey, opts))
+    grantWriter: (writerKey, opts) =>
+      inWriterOrder((beforeWrite) => ctx.channel.grantWriter(writerKey, { ...opts, beforeWrite })),
+    renameWriter: (writerKey, name) =>
+      inWriterOrder((check) => renameDevice(ctx, writerKey, name, check), RENAME_FAILED),
+    revokeWriter: (writerKey, opts) =>
+      inWriterOrder((check) => revokeDevice(ctx, writerKey, opts, check), REMOVE_FAILED)
   }
 }
 
@@ -238,7 +259,7 @@ export function createWriterChanges(ctx) {
 // stays listed until its access ended. Without the note nobody could try again, so a failure refuses the removal while
 // the device is still listed. Its role says nothing: an owner can have lowered it after the device joined the account.
 // Under a locked vault the note waits on disk for the unlock.
-async function noteRemoval(ctx, wHex, idVault) {
+async function noteRemoval(ctx, wHex, assertAccount) {
   if (!ctx.account || !(ctx.identity.idVault || ctx.identity.isVaultConfigured())) return
   if (wHex === ctx.channel.primaryKey) return
   try {
@@ -249,7 +270,7 @@ async function noteRemoval(ctx, wHex, idVault) {
     const writers = await ctx.channel.listWriters({ strict: true })
     const target = writers.find((w) => w.key === wHex)
     if (!target || target.self) return
-    if (ctx.identity.idVault !== idVault) throw new Error('Account changed during the removal')
+    assertAccount()
     await ctx.account.put(removedRecord(wHex), { key: wHex, name: target.alias })
   } catch (err) {
     logger.warn('device removal not noted in the account:', err?.message || err)
@@ -259,13 +280,13 @@ async function noteRemoval(ctx, wHex, idVault) {
 
 // Ends the account access of a device that the channel removed. Returns '' when that is done, else the reason for
 // the person.
-async function revokeAccountWriter(ctx, wHex, idVault) {
+async function revokeAccountWriter(ctx, wHex, assertAccount) {
   if (!ctx.account) return ''
   if (ctx.identity.isVaultLocked()) return VAULT_LOCKED
   if (!ctx.identity.idVault) return ''
   try {
     const record = (await ctx.account.get(`device:${wHex}`))?.value
-    if (ctx.identity.idVault !== idVault) throw new Error('Account changed during the removal')
+    assertAccount()
     const accWriterKey = accountWriterOf(ctx, wHex, record)
     if (!HEX64.test(accWriterKey)) return KEY_UNKNOWN
     const { revoked } = await ctx.account.revokeWriter(accWriterKey)
@@ -278,16 +299,14 @@ async function revokeAccountWriter(ctx, wHex, idVault) {
 }
 
 // `unfinished` in the reply: the channel removed the device and the account did not, and why.
-async function revokeDevice(ctx, writerKey, opts) {
+async function revokeDevice(ctx, writerKey, opts, assertAccount) {
   const wHex = String(writerKey || '')
     .trim()
     .toLowerCase()
   if (!HEX64.test(wHex)) throw new Error('Writer key must be 64 hex characters')
-  // The removal belongs to the account that is current now, not to one that replaces it meanwhile.
-  const { idVault } = ctx.identity
-  await noteRemoval(ctx, wHex, idVault)
-  const res = await ctx.channel.revokeWriter(wHex, opts)
-  const unfinished = await revokeAccountWriter(ctx, wHex, idVault)
+  await noteRemoval(ctx, wHex, assertAccount)
+  const res = await ctx.channel.revokeWriter(wHex, { ...opts, beforeWrite: assertAccount })
+  const unfinished = await revokeAccountWriter(ctx, wHex, assertAccount)
   ctx.update()
   return unfinished ? { ...res, unfinished } : res
 }

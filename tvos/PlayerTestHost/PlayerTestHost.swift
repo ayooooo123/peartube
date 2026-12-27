@@ -135,8 +135,7 @@ private struct PlayerTestSurface: View {
         let browserBlocked = !browserVisible || presentation.controlsVisible
         return VStack(alignment: .leading, spacing: 32) {
             TvTopNavBar(
-                activeTab: activeTab, relayConnected: false, peerCount: 0,
-                onSelectTab: { (tab: TvTab) in activeTab = tab }, clock: clock
+                activeTab: activeTab, onSelectTab: { (tab: TvTab) in activeTab = tab }, onOpenCastHelp: {}
             )
 
             Group {

@@ -27,20 +27,30 @@ final class PearTubeTVUITests: XCTestCase {
 
     func testEndToEndCinemaNavigationDiscoverSearchHistoryAndRooms() throws {
         // 1. Wait for Home full-bleed cinema stage and floating top nav bar
-        XCTAssertTrue(app.staticTexts["peartube"].waitForExistence(timeout: 20), "Expected peartube wordmark on Home")
+        XCTAssertTrue(app.staticTexts["PearTube"].waitForExistence(timeout: 20), "Expected peartube wordmark on Home")
         XCTAssertTrue(app.staticTexts["Trending Movies"].waitForExistence(timeout: 25), "Expected Trending Movies shelf on Home")
         Thread.sleep(forTimeInterval: 1.5)
         capture("01-tvos-home-stage")
 
-        // Glide right across Trending Movies posters and down across multiple Home shelves
-        press(.down, count: 1)
+        // Focus starts on the first row. Glide right across its posters, then down to the next shelf.
         press(.right, count: 3)
         capture("02-tvos-home-focused-poster")
+
+        press(.select, count: 1, pause: 1.5)
+        XCTAssertTrue(app.buttons["Sources"].waitForExistence(timeout: 15), "Expected Sources button on a movie page")
+        Thread.sleep(forTimeInterval: 1.2)
+        capture("02b-tvos-movie-detail")
+        press(.menu, count: 1, pause: 1.0)
 
         press(.down, count: 1)
         XCTAssertTrue(app.staticTexts["Trending TV Shows"].waitForExistence(timeout: 10), "Expected Trending TV Shows shelf")
         press(.right, count: 2)
         capture("03-tvos-home-trending-series")
+        let homeCard = app.buttons.matching(
+            NSPredicate(format: "identifier BEGINSWITH 'card.home.' AND hasFocus == true")
+        ).firstMatch
+        XCTAssertTrue(homeCard.exists, "Expected a focused Home card")
+        let leftFrom = homeCard.identifier
 
         // 2. Open Title Detail screen from focused TV Show poster
         press(.select, count: 1, pause: 1.5)
@@ -56,7 +66,8 @@ final class PearTubeTVUITests: XCTestCase {
 
         // Return to Home via Menu
         press(.menu, count: 1, pause: 0.8)
-        XCTAssertTrue(app.staticTexts["peartube"].waitForExistence(timeout: 10), "Expected return to Home")
+        XCTAssertTrue(app.staticTexts["PearTube"].waitForExistence(timeout: 10), "Expected return to Home")
+        XCTAssertTrue(app.buttons[leftFrom].hasFocus, "Expected Back to land on the card that was left")
 
         // 3. Navigate up to floating top nav bar -> Discover -> Shelves & Sci-Fi 7-column grid
         press(.up, count: 4, pause: 0.3)
@@ -101,19 +112,19 @@ final class PearTubeTVUITests: XCTestCase {
             press(.right, count: 1, pause: 0.25)
         }
         press(.select, count: 1, pause: 0.8)
-        XCTAssertTrue(app.staticTexts["Recent Searches"].waitForExistence(timeout: 8), "Expected persistent Recent Searches strip")
+        XCTAssertTrue(app.staticTexts["Recent searches on this TV"].waitForExistence(timeout: 8), "Expected persistent recent searches strip")
         capture("08-tvos-search-history")
 
-        // 5. Visit Library (History tab), Providers, and Account rooms cleanly
+        // 5. Visit Watch
         press(.menu, count: 1, pause: 0.8)
         press(.up, count: 4, pause: 0.3)
-        let libraryNav = app.buttons["nav.library"]
-        XCTAssertTrue(libraryNav.waitForExistence(timeout: 8))
-        for _ in 0..<6 where !libraryNav.hasFocus {
+        let watchNav = app.buttons["nav.watch"]
+        XCTAssertTrue(watchNav.waitForExistence(timeout: 8))
+        for _ in 0..<6 where !watchNav.hasFocus {
             press(.right, count: 1, pause: 0.25)
         }
         press(.select, count: 1, pause: 0.8)
-        capture("09-tvos-library")
+        capture("09-tvos-watch")
     }
 
     /// AVPlayer has no Matroska support, so such a film fails to open.
@@ -133,7 +144,7 @@ final class PearTubeTVUITests: XCTestCase {
         app.terminate()
         app.launchEnvironment["PEARTUBE_CAST_PORT"] = "18176"
         app.launch()
-        XCTAssertTrue(app.staticTexts["peartube"].waitForExistence(timeout: 20), "Expected Home screen to load")
+        XCTAssertTrue(app.staticTexts["PearTube"].waitForExistence(timeout: 20), "Expected Home screen to load")
 
         var load = URLRequest(url: try XCTUnwrap(URL(string: "http://127.0.0.1:18176/cast/load")))
         load.httpMethod = "POST"
@@ -154,7 +165,7 @@ final class PearTubeTVUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Back"].hasFocus, "Expected the remote to rest on Back")
         press(.select, count: 1, pause: 1.0)
         XCTAssertFalse(message.exists, "Expected Back to leave the player")
-        XCTAssertTrue(app.staticTexts["peartube"].waitForExistence(timeout: 8), "Expected return to Home")
+        XCTAssertTrue(app.staticTexts["PearTube"].waitForExistence(timeout: 8), "Expected return to Home")
     }
 
     func testCastMusicStartsMinimizedAndExpandsToFullPlayer() throws {
@@ -165,7 +176,7 @@ final class PearTubeTVUITests: XCTestCase {
         app.launchEnvironment["PEARTUBE_CAST_PORT"] = castPort
         app.launch()
 
-        XCTAssertTrue(app.staticTexts["peartube"].waitForExistence(timeout: 20), "Expected Home screen to load")
+        XCTAssertTrue(app.staticTexts["PearTube"].waitForExistence(timeout: 20), "Expected Home screen to load")
         Thread.sleep(forTimeInterval: 1.0)
 
         // Cast music over the live Apple TV LAN cast HTTP endpoint (simulating phone cast)

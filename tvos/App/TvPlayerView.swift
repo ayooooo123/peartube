@@ -105,8 +105,8 @@ struct TvPlayerView: View {
     var furthestMs: Int64 = 0
     /// Frames for chapter tiles in the rail and the scrub preview; tvOS has the fallback only for now.
     var frameSource: any TvChapterFrameSource = TvFallbackFrameSource()
-    /// Nil hides Sources.
-    var loadSources: (() async -> [TvStreamCandidate])? = nil
+    /// Nil hides Sources. The search returns nil when the relay did not answer.
+    var loadSources: (() async -> [TvStreamCandidate]?)? = nil
     var onSelectSource: (TvStreamCandidate, Int64) -> Void = { _, _ in }
 
     private enum Sheet { case info, audio, subtitles, sources }
@@ -126,6 +126,7 @@ struct TvPlayerView: View {
     @State private var sheet: Sheet?
     /// Nil while the search runs.
     @State private var sources: [TvStreamCandidate]?
+    @State private var sourcesUnanswered = false
     @State private var quickSeekDeltaMs: Int64 = 0
     @State private var quickSeekTargetMs: Int64 = 0
     @State private var quickSeekVisible = false
@@ -427,6 +428,7 @@ struct TvPlayerView: View {
             case .sources:
                 TvPlayerListOverlay(
                     title: "Sources",
+                    emptyText: sourcesUnanswered ? "Your relay didn’t answer" : "No other sources found",
                     rows: sources?.enumerated().map { index, candidate in
                         TvPlayerListRow(id: index, title: candidate.title, detail: candidate.playerDetail, selected: false)
                     },
@@ -441,7 +443,9 @@ struct TvPlayerView: View {
                     sources = nil
                     guard let loadSources else { return }
                     let found = await loadSources()
-                    if !Task.isCancelled { sources = found }
+                    guard !Task.isCancelled else { return }
+                    sourcesUnanswered = found == nil
+                    sources = found ?? []
                 }
             }
 
@@ -870,6 +874,7 @@ private extension TvStreamCandidate {
 /// A list over the video: audio, subtitles or sources. Nil rows are still loading.
 private struct TvPlayerListOverlay: View {
     let title: String
+    var emptyText = ""
     let rows: [TvPlayerListRow]?
     let onSelect: (TvPlayerListRow) -> Void
     let onDismiss: () -> Void
@@ -907,7 +912,7 @@ private struct TvPlayerListOverlay: View {
                 } else if rows == nil {
                     ProgressView("Looking for sources…").frame(maxWidth: .infinity).padding(.vertical, 60)
                 } else {
-                    Text("No other sources found")
+                    Text(emptyText)
                         .font(.system(size: 26, weight: .semibold))
                         .foregroundStyle(TvColor.dim)
                         .frame(maxWidth: .infinity)

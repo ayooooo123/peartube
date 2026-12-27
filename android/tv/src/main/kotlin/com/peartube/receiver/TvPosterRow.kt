@@ -369,7 +369,7 @@ fun TvPosterRow(
     val scope = rememberCoroutineScope()
     val list = rememberLazyListState()
     val state = rememberSaveable(
-        saver = listSaver(
+        saver = listSaver<TvPosterRowState, Any>(
             save = { listOf(it.lastKey.orEmpty(), it.lastIndex) },
             restore = { TvPosterRowState(scope, list, column, (it[0] as String).ifEmpty { null }, it[1] as Int) },
         ),
@@ -454,7 +454,9 @@ private const val LAND_FRAMES = 6
 
 @Composable
 fun rememberTvBrowseFocus(): TvBrowseFocus =
-    rememberSaveable(saver = Saver({ it.row.orEmpty() }, { TvBrowseFocus(it.ifEmpty { null }) })) { TvBrowseFocus(null) }
+    rememberSaveable(saver = Saver<TvBrowseFocus, String>({ it.row.orEmpty() }, { TvBrowseFocus(it.ifEmpty { null }) })) {
+        TvBrowseFocus(null)
+    }
 
 /** Holds the focused row in one place, [lead] below the top, while the others scroll past it. */
 @OptIn(ExperimentalFoundationApi::class)
@@ -520,7 +522,7 @@ fun TvPosterGrid(
     loadingMore: Boolean = false,
     card: @Composable (index: Int, slot: TvPosterSlot, width: Dp) -> Unit,
 ) {
-    val column = rememberSaveable(saver = Saver({ it.center }, { TvPosterColumn(it) })) { TvPosterColumn() }
+    val column = rememberSaveable(saver = Saver<TvPosterColumn, Int>({ it.center }, { TvPosterColumn(it) })) { TvPosterColumn() }
     val top = TvRingRoom
     val lead = with(LocalDensity.current) { (top + TvRingRoom).toPx() }
     BoxWithConstraints(modifier) {

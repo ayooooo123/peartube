@@ -586,7 +586,7 @@ internal fun TvEpisodeBackdropCard(
                 .fillMaxWidth()
                 .height(EpisodeWidth * 9f / 16f)
                 .tvFocusRing(focused)
-                .clip(RoundedCornerShape(TvCardRadius)),
+                .clip(RoundedCornerShape(8.dp)),
         ) {
             TvPosterImage(
                 url = imageUrl,

@@ -246,6 +246,24 @@ test('the channel key that a linked account left behind does not open', async (t
   }
 })
 
+// The settings still name the first launch's channel after Create.
+test('opening the first launch channel after Create keeps both founded records', async (t) => {
+  const store = await makeStore(t)
+  const first = (await store.visit({})).channel
+  const mine = madeUpAccount()
+  await store.visit({ masterSeed: mine.masterSeed, tracker: mine.channel, found: true })
+  const status = await store.visit({ tracker: first })
+  same(status.channel, mine.channel, 'the own channel opens')
+  same(status.writer, mine.channel, 'as its genesis writer')
+  const { founded, formerFounded } = store.identity()
+  same(founded, mine.channel, 'the founded record stays')
+  same(
+    formerFounded.length === 1 && formerFounded[0],
+    first,
+    'the older channel stays an import source'
+  )
+})
+
 test('a channel that the person names on purpose opens, and the account stays', async (t) => {
   const store = await makeStore(t)
   const mine = madeUpAccount()

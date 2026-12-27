@@ -81,6 +81,65 @@ final class WorkerRestartTests: XCTestCase {
         XCTAssertNil(model.error)
     }
 
+    // MARK: Unfollow
+
+    func testUnfollowReachesTheAccountBeforeTheChannelLeavesThisDevice() async throws {
+        let (model, _) = try await followingModel(refusesDelete: false)
+        await model.removeSource(followed)
+        await model.refresh()
+        XCTAssertEqual(calls(of: model).suffix(2), ["accountDelete source:\(followed)", "removeSource \(followed)"])
+        XCTAssertEqual(model.settings.sources.map(\.key), [])
+        XCTAssertNil(model.error)
+    }
+
+    func testUnfollowThatTheEngineRefusesKeepsTheChannelAndShowsTheError() async throws {
+        let (model, storage) = try await followingModel(refusesDelete: true)
+        await model.removeSource(followed)
+        await model.refresh()
+        XCTAssertFalse(calls(of: model).contains("removeSource \(followed)"))
+        XCTAssertEqual(model.settings.sources.map(\.key), [followed])
+        XCTAssertEqual(storage.load("settings.json", fallback: Settings()).sources.map(\.key), [followed])
+        XCTAssertEqual(model.error, "no answer")
+    }
+
+    func testUnfollowWithoutAnAccountRemovesTheChannel() async throws {
+        let (model, _) = try await followingModel(refusesDelete: true, hasAccount: false)
+        await model.removeSource(followed)
+        await model.refresh()
+        XCTAssertEqual(calls(of: model), ["removeSource \(followed)"])
+        XCTAssertEqual(model.settings.sources.map(\.key), [])
+        XCTAssertNil(model.error)
+    }
+
+    func testChannelRemovedInSettingsStaysWhenTheEngineRefusesTheUnfollow() async throws {
+        let (model, storage) = try await followingModel(refusesDelete: true)
+        var next = model.settings
+        next.sources = []
+        await model.save(next)
+        await model.refresh()
+        XCTAssertEqual(calls(of: model).last, "accountDelete source:\(followed)")
+        XCTAssertEqual(model.settings.sources.map(\.key), [followed])
+        XCTAssertEqual(storage.load("settings.json", fallback: Settings()).sources.map(\.key), [followed])
+        XCTAssertEqual(model.error, "no answer")
+    }
+
+    private let followed = String(repeating: "b", count: 64)
+
+    /// A running model that follows one channel.
+    private func followingModel(refusesDelete: Bool, hasAccount: Bool = true) async throws -> (AppModel, AppStorage) {
+        try hooks.use(script: FakeWorker.unfollowing(refusesDelete: refusesDelete, hasAccount: hasAccount))
+        let model = try await runningModel()
+        let storage = try XCTUnwrap(model.storage)
+        let saved = storage.load("settings.json", fallback: Settings())
+        addTeardownBlock { try? storage.save(saved, name: "settings.json") }
+        model.settings.sources = []
+        await model.addSource(SourceSpec(key: followed))
+        XCTAssertNil(model.error)
+        return (model, storage)
+    }
+
+    private func calls(of model: AppModel) -> [String] { model.status["calls"] as? [String] ?? [] }
+
     /// The worker dies while the sync follows a creator. The sync then loads the creators, which starts the node
     /// again, and goes on to the access pass.
     func testAccountSyncThatRestartsTheWorkerGoesOnWithTheNewOne() async throws {
@@ -536,6 +595,23 @@ enum FakeWorker {
             .replacingOccurrences(
                 of: "status: () => ({", with: "status: () => ({ channel, starts, settingsAccount: '\(settingsAccount)',"
             )
+    }
+
+    /// A worker that records, in order, the calls of an unfollow.
+    static func unfollowing(refusesDelete: Bool, hasAccount: Bool) -> String {
+        healthy
+            .replacingOccurrences(of: "const results = {", with: """
+            const calls = []
+            const results = {
+              accountDelete: ({ key }) => {
+                calls.push('accountDelete ' + key)
+                if (\(refusesDelete)) throw new Error('no answer')
+                return { key, deleted: true, queued: false }
+              },
+              removeSource: ({ key }) => { calls.push('removeSource ' + key); return {} },
+              identity: () => ({ mnemonicSet: \(hasAccount) }),
+            """)
+            .replacingOccurrences(of: "status: () => ({", with: "status: () => ({ calls,")
     }
 
     /// A worker with these library rows. It answers a play request with the library row of that id if the id is in

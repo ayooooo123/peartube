@@ -799,6 +799,8 @@ final class AppModel: ObservableObject {
         do {
             var sanitized = next
             sanitized.mnemonic = ""
+            let kept = Set(sanitized.sources.map { $0.key.lowercased() })
+            try await deleteFollows(previous.sources.map(\.key).filter { !kept.contains($0.lowercased()) })
             try saveSettingsToDisk(sanitized)
             recordProgress(force: true); clearVideoQueueState(); clearActiveExternalPlayback(); player.close(); music.stop()
             settings = sanitized; entries = []; status = [:]; downBpsHistory = []; upBpsHistory = []; sourceFilter = ""; showSettings = false
@@ -4561,11 +4563,9 @@ final class AppModel: ObservableObject {
             var next = settings; next.tracker = ""; await save(next); return
         }
         do {
+            try await deleteFollows([key])
             _ = try await worker?.request("removeSource", ["key": key])
             settings.sources.removeAll { $0.key == key }; try saveSettingsToDisk(settings); await refresh()
-            if !applyingRemoteAccountSync {
-                await syncSourceDelete(key)
-            }
         } catch { self.error = error.localizedDescription }
     }
     func clearCache(_ key: String? = nil) async {
@@ -4998,10 +4998,21 @@ final class AppModel: ObservableObject {
         await syncAccountPut(key: "source:\(key)", value: payload)
     }
 
-    private func syncSourceDelete(_ key: String) async {
-        let clean = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard clean.count == 64 else { return }
-        await syncAccountDelete(key: "source:\(clean)")
+    /// Gives the engine the deletion of these follows. Call it before the channels leave this device: a stop in
+    /// between then loses nothing. It throws when the engine did not take a deletion, and the channels must stay.
+    private func deleteFollows(_ channels: [String]) async throws {
+        let keys = channels.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { $0.count == 64 }
+        guard !keys.isEmpty else { return }
+        if !running { await start() }
+        guard running, let worker else { throw AppFailure(error ?? "The embedded worker is unavailable.") }
+        // A device without an account has nothing to delete there, and an engine may refuse the call.
+        let identity = try await worker.request("identity", ["revealMnemonic": false]) as? [String: Any]
+        if let identity, !identity.flag("mnemonicSet") { return }
+        for key in keys {
+            let res = try await worker.accountDelete(key: "source:\(key)")
+            if res.flag("queued") { vault.pendingCount = Int(res.number("pendingCount")) }
+        }
     }
 
     private func syncDiscoverCreatorPut(_ creator: DiscoverCreator) async {

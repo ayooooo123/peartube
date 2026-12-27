@@ -13,6 +13,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use peartube::settings::Settings;
 use peartube::soundfont;
+use peartube::unfollow;
 use peartube::worker::worker;
 use serde_json::json;
 
@@ -605,12 +606,21 @@ impl PearTube {
 
         cx.spawn(async move |this, cx| {
             let normalized = match worker() {
-                Ok(w) => w.normalize_settings(raw, require_channel).await,
+                Ok(w) => match w.normalize_settings(raw, require_channel).await {
+                    Ok(new) => {
+                        let gone = unfollow::dropped(&prev_sources, &new.sources);
+                        unfollow::unfollow(w, &gone, |pending| (new, pending)).await
+                    }
+                    Err(err) => Err(err),
+                },
                 Err(err) => Err(err),
             };
             let _ = this.update(cx, |this, cx| {
                 let vaulted = this.vault.configured;
-                let saved = normalized.and_then(|mut new| {
+                let saved = normalized.and_then(|(mut new, pending)| {
+                    if let Some(count) = pending {
+                        this.vault.pending_count = count;
+                    }
                     new.onboarding_completed = true;
                     new.save_for_vault(vaulted).map(|()| new)
                 });

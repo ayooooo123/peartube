@@ -28,6 +28,7 @@ use peartube::personal_files::{self, AccountCopy, normalize_meta_key, normalize_
 use peartube::refresh_pace::{RefreshPace, Usage};
 use peartube::settings::{Settings, SourceSpec};
 use peartube::soundfont;
+use peartube::unfollow;
 use peartube::update;
 use peartube::worker::{
     AccountAccessKeysPlan, AccountDiscoverCreatorsPlan, AccountMergePlan, AccountMusicMergePlan,
@@ -3542,16 +3543,34 @@ impl PearTube {
     }
 
     pub fn remove_subscribed_source(&mut self, key: String, cx: &mut Context<Self>) {
-        self.settings.sources.retain(|s| s.key != key);
-        if self.watch_source_filter.as_deref() == Some(key.as_str()) {
-            self.watch_source_filter = None;
-        }
-        let _ = self.settings.save_for_vault(self.vault.configured);
-        self.push_account_delete(format!("source:{}", key.to_ascii_lowercase()), cx);
         cx.spawn(async move |this, cx| {
-            if let Ok(w) = worker() {
-                let _ = w.remove_source(&key).await;
-                refresh(&this, cx).await;
+            let removed = match worker() {
+                Ok(w) => {
+                    let remove = |pending: Option<u64>| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.settings.sources.retain(|s| s.key != key);
+                            if this.watch_source_filter.as_deref() == Some(key.as_str()) {
+                                this.watch_source_filter = None;
+                            }
+                            let _ = this.settings.save_for_vault(this.vault.configured);
+                            if let Some(count) = pending {
+                                this.vault.pending_count = count;
+                            }
+                            cx.notify();
+                        });
+                    };
+                    unfollow::unfollow(w, std::slice::from_ref(&key), remove).await.map(|()| w)
+                }
+                Err(err) => Err(err),
+            };
+            match removed {
+                Ok(w) => {
+                    let _ = w.remove_source(&key).await;
+                    refresh(&this, cx).await;
+                }
+                Err(err) => {
+                    let _ = this.update(cx, |this, cx| this.fail(err, cx));
+                }
             }
         })
         .detach();
@@ -7343,6 +7362,7 @@ impl PearTube {
         }
     }
 
+    /// Sends what `next` adds or changes. Channels that it drops were deleted before the save (`unfollow`).
     pub fn push_settings_to_account(
         &self,
         prev_sources: &[SourceSpec],
@@ -7350,11 +7370,6 @@ impl PearTube {
         next: &Settings,
         cx: &mut Context<Self>,
     ) {
-        let next_keys: HashSet<String> = next
-            .sources
-            .iter()
-            .map(|s| s.key.to_ascii_lowercase())
-            .collect();
         let prev_keys: HashSet<String> = prev_sources
             .iter()
             .map(|s| s.key.to_ascii_lowercase())
@@ -7373,12 +7388,6 @@ impl PearTube {
                     }),
                     cx,
                 );
-            }
-        }
-        for old in prev_sources {
-            let k = old.key.to_ascii_lowercase();
-            if !next_keys.contains(&k) {
-                self.push_account_delete(format!("source:{k}"), cx);
             }
         }
         self.push_meta_sources_to_account(prev_meta, &next.meta_sources, cx);

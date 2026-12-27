@@ -43,6 +43,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
@@ -6319,7 +6320,21 @@ class AppModel(private val app: Application) {
         scope.launch { runCatching { worker.setCacheMax(capGb.toLong() * 1_000_000_000L) } }
     }
 
-    fun save(next: Settings) {
+    /**
+     * Saves [next]. The engine takes the deletion of each removed channel before the channel leaves this phone, so a
+     * kill in between does not lose the unfollow. When it takes one not, this throws and changes nothing here.
+     */
+    suspend fun save(next: Settings) = withContext(NonCancellable) {
+        val kept = next.sources.mapTo(HashSet()) { sourceAccountKey(it.key) }
+        val gone = settings.value.sources.filter { it.key.length == 64 }.map { sourceAccountKey(it.key) }.filter { it !in kept }
+        // A phone without an account has nothing to delete there, and the engine refuses the call.
+        if (gone.isNotEmpty() && worker.identity().mnemonicSet) {
+            gone.forEach { deleteFromAccount(it, vaultStatus.value.sealPublicKey) }
+        }
+        applySaved(next)
+    }
+
+    private fun applySaved(next: Settings) {
         val prev = settings.value
         val clean = next.withoutMnemonic()
         val privacyChanged = prev.privateRouting != clean.privateRouting ||
@@ -10634,33 +10649,24 @@ class AppModel(private val app: Application) {
 
     private fun pushAccountDelete(key: String) {
         if (applyingRemoteSync) return
-        // A refused delete is sealed again only for the account that sent it (Worker.vaultSealPending).
         val owner = vaultStatus.value.sealPublicKey
-        scope.launch {
-            runCatching { worker.accountDelete(key) }.onSuccess { res ->
-                if (res.optBoolean("queued", false)) {
-                    val pending = res.optInt("pendingCount", -1)
-                    if (pending >= 0) {
-                        vaultStatus.value = vaultStatus.value.copy(pendingCount = pending)
-                    }
-                }
-            }.onFailure {
-                if (vaultStatus.value.configured) {
-                    runCatching {
-                        worker.vaultSealPending(
-                            JSONObject()
-                                .put("type", "del")
-                                .put("key", key),
-                            owner,
-                        )
-                    }.onSuccess { pending ->
-                        if (pending >= 0) {
-                            vaultStatus.value = vaultStatus.value.copy(pendingCount = pending)
-                        }
-                    }
-                }
-            }
+        scope.launch { runCatching { deleteFromAccount(key, owner) } }
+    }
+
+    /**
+     * Returns once the engine holds the deletion of [key], in the account or sealed for it, and throws otherwise. A
+     * refused delete is sealed again only for [owner], the account that sent it (Worker.vaultSealPending).
+     */
+    private suspend fun deleteFromAccount(key: String, owner: String) {
+        val pending = try {
+            val res = worker.accountDelete(key)
+            if (res.optBoolean("queued", false)) res.optInt("pendingCount", -1) else -1
+        } catch (e: Exception) {
+            if (!vaultStatus.value.configured) throw e
+            runCatching { worker.vaultSealPending(JSONObject().put("type", "del").put("key", key), owner) }
+                .getOrElse { throw e }
         }
+        if (pending >= 0) vaultStatus.value = vaultStatus.value.copy(pendingCount = pending)
     }
 
     private fun syncSettingsDiffToAccount(prev: Settings, next: Settings) {
@@ -10680,9 +10686,6 @@ class AppModel(private val app: Application) {
                         .put("addedAt", now),
                 )
             }
-        }
-        for (removedKey in prevByKey.keys - nextByKey.keys) {
-            pushAccountDelete("source:$removedKey")
         }
         if (prev.privateRouting != next.privateRouting ||
             prev.relayThrough != next.relayThrough ||

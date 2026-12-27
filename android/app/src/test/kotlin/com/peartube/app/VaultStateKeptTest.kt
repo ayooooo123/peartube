@@ -10,8 +10,10 @@ import com.peartube.shared.SealedFurthest
 import com.peartube.shared.SealedPersonalBlob
 import com.peartube.shared.WorkerException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
@@ -76,6 +78,7 @@ class VaultStateKeptTest {
             @Volatile var only: String? = null
             @Volatile var forget = false
             @Volatile var queue = false
+            @Volatile var guest = false
             @Volatile var during: (key: String) -> Unit = {}
             @Volatile var accountKey = "a1".repeat(32)
             val account = ConcurrentHashMap<String, JSONObject>()
@@ -98,6 +101,14 @@ class VaultStateKeptTest {
                 if (refused) throw WorkerException("Timed out waiting for account write to index")
                 writes += key
                 JSONObject().put("key", key).apply { if (queue) put("queued", true).put("pendingCount", 1) }
+            }
+            "identity" -> JSONObject().put("mnemonicSet", !guest)
+            "accountDelete" -> {
+                val key = params.getString("key")
+                during(key)
+                if (refuse) throw WorkerException("no answer")
+                account.remove(key)
+                JSONObject().put("key", key).put("deleted", true).put("queued", false)
             }
             "accountSyncStatus" -> JSONObject().put("open", true).put("accountKey", accountKey)
             "accountState" -> JSONObject().put("raw", JSONObject(account as Map<*, *>)).put("tombstones", JSONObject())
@@ -144,6 +155,7 @@ class VaultStateKeptTest {
         Engine.only = null
         Engine.forget = false
         Engine.queue = false
+        Engine.guest = false
         Engine.during = {}
         Engine.accountKey = "a1".repeat(32)
         Engine.account.clear()
@@ -243,6 +255,47 @@ class VaultStateKeptTest {
         settle()
         setLocked(model, false)
         settle()
+    }
+
+    @Test
+    fun aRemovedChannelLeavesThePhoneOnlyAfterTheEngineHasItsDeletion() {
+        plainShelvesAndSettings()
+        Engine.refuse = true
+        val model = unlocked()
+        settle()
+        fun onPhone() = listOf(
+            model.settings.value.sources.any { it.key == channel },
+            file("settings.json").readText().contains(channel),
+        )
+        val both = listOf(true, true)
+        assertEquals("the channel starts on the screen and in the file", both, onPhone())
+        fun remove(): String? {
+            var ended = false
+            var problem: String? = null
+            CoroutineScope(Dispatchers.Main).launch {
+                problem = runCatching { model.save(model.settings.value.copy(sources = emptyList())) }.exceptionOrNull()?.message
+                ended = true
+            }
+            until("the save ends") { ended }
+            settle()
+            return problem
+        }
+
+        assertEquals("the settings screen shows the error", "no answer", remove())
+        assertEquals("a refused deletion keeps the channel", both, onPhone())
+
+        Engine.refuse = false
+        var atDeletion: List<Boolean>? = null
+        Engine.during = { key -> if (key == "source:$channel") atDeletion = onPhone() }
+        assertEquals(null, remove())
+        assertEquals("the channel is still here while the engine takes the deletion", both, atDeletion)
+        assertEquals("then it goes", listOf(false, false), onPhone())
+
+        model.settings.value = model.settings.value.copy(sources = listOf(SourceSpec(channel)))
+        Engine.guest = true
+        Engine.refuse = true
+        assertEquals("a phone without an account can unfollow", null, remove())
+        assertEquals(listOf(false, false), onPhone())
     }
 
     @Test

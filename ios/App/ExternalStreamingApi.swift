@@ -479,6 +479,10 @@ struct HomeRelayConfig: Decodable, Hashable {
 
     /// A removal stays visible after the relay itself is deleted, because the old relay may not know yet.
     var showsAccountCopy: Bool { accountCopy == .removing || (accountCopy != nil && !url.isEmpty) }
+    /// A removal shows as off, because the person chose off.
+    var accountCopyIsOn: Bool { accountCopy == .on }
+    /// A pending removal never blocks a new relay: the engine keeps the old removal open by itself.
+    var canChangeAccountCopy: Bool { !url.isEmpty }
 
     enum CodingKeys: String, CodingKey {
         case enabled, url, hasApiToken, apiTokenPreview, accountCopy

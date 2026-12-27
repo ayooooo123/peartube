@@ -351,6 +351,33 @@ final class HomeRelayAccountCopyTests: XCTestCase {
         XCTAssertFalse(try relay(#"{"homeRelay":{"url":"","accountCopy":"on"}}"#).showsAccountCopy)
     }
 
+    func testAPendingRemovalIsOffAndANewRelayCanBeTurnedOn() async throws {
+        model.externalConfig.homeRelay = try relay(#"{"homeRelay":{"url":"https://new.test","accountCopy":"removing"}}"#)
+        XCTAssertFalse(model.externalConfig.homeRelay.accountCopyIsOn)
+        XCTAssertTrue(model.externalConfig.homeRelay.canChangeAccountCopy)
+
+        EngineStub.reply(200, #"{"accountCopy":"on"}"#)
+        await model.setAccountCopy(!model.externalConfig.homeRelay.accountCopyIsOn, using: api)
+        XCTAssertEqual(EngineStub.requests, [#"POST /v1/external/account-copy {"enabled":true}"#])
+        XCTAssertTrue(model.externalConfig.homeRelay.accountCopyIsOn)
+    }
+
+    func testAPendingRemovalWithoutARelayIsOffAndDisabled() throws {
+        let deleted = try relay(#"{"homeRelay":{"url":"","accountCopy":"removing"}}"#)
+        XCTAssertTrue(deleted.showsAccountCopy)
+        XCTAssertFalse(deleted.accountCopyIsOn)
+        XCTAssertFalse(deleted.canChangeAccountCopy)
+    }
+
+    func testARefusedTurnOnKeepsThePendingRemoval() async {
+        model.externalConfig.homeRelay = HomeRelayConfig(url: "https://new.test")
+        model.externalConfig.homeRelay.accountCopy = .removing
+        EngineStub.reply(400, #"{"error":"engine text","code":"OTHER_ACCOUNT"}"#)
+        await model.setAccountCopy(true, using: api)
+        XCTAssertEqual(model.externalConfig.homeRelay.accountCopy, .removing)
+        XCTAssertEqual(model.accountCopyError, "This relay already keeps another account.")
+    }
+
     func testAWrongTypeForTheStateKeepsTheRestOfTheRelay() throws {
         let wrong = try relay(#"{"homeRelay":{"enabled":true,"url":"https://relay.test","hasApiToken":true,"accountCopy":7}}"#)
         XCTAssertNil(wrong.accountCopy)

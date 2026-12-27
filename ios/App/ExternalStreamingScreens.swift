@@ -2113,10 +2113,10 @@ struct ExternalProvidersSettingsSection: View {
                     ? "Turning off. This finishes when the relay is online."
                     : "Your devices can sync while the others are off. The relay cannot read your account.",
                 isOn: Binding(
-                    get: { cfg.homeRelay.accountCopy != .off },
+                    get: { cfg.homeRelay.accountCopyIsOn },
                     set: { next in Task { await model.setAccountCopy(next) } }
                 ),
-                disabled: model.accountCopyBusy || model.externalConfigBusy || state == .removing
+                disabled: model.accountCopyBusy || model.externalConfigBusy || !cfg.homeRelay.canChangeAccountCopy
             )
             .accessibilityIdentifier("settings.external.homeRelay.accountCopy")
             if let message = model.accountCopyError {

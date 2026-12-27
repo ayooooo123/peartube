@@ -3180,7 +3180,8 @@ final class AppModel: ObservableObject {
         guard let api = client ?? loopback else { return }
         do {
             let state = try await api.getExternalConfig().homeRelay.accountCopy
-            if !accountCopyBusy { externalConfig.homeRelay.accountCopy = state }
+            // A tap during the poll ends the poll's task; its older answer must not replace the newer state.
+            if !accountCopyBusy, !Task.isCancelled { externalConfig.homeRelay.accountCopy = state }
         } catch {
             // The row already says that it waits for the relay, and the next poll asks again.
             return

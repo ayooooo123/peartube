@@ -183,6 +183,34 @@ test('lock or close during the version read rejects the write without changing s
   assert.equal(await position(reopened), 10_000)
 })
 
+test('a device removal or claim under one account does not reach the account that replaces it', async (t) => {
+  const ctx = accountCtx(tmp())
+  const account = await createAccountSync(ctx)
+  t.after(() => account.close())
+  const keys = ctx.identity.idVault
+  const other = deriveIdentity(
+    'legal winner thank year wave sausage worth useful legal winner thank yellow'
+  )
+  const device = 'cd'.repeat(32)
+  const settled = async (request) => {
+    ctx.identity.idVault = other
+    const reply = request().then(
+      () => 'done',
+      () => 'refused'
+    )
+    ctx.identity.idVault = keys
+    return reply
+  }
+  const removal = await settled(() => account.revokeWriter(device))
+  assert.equal(await account.isRevoked(device), false, 'the other account keeps its device')
+  assert.equal(removal, 'refused')
+  assert.equal(await settled(() => account.claimDevice('Phone')), 'refused')
+
+  // Control: the same removal lands under its own account.
+  await account.revokeWriter(device)
+  assert.equal(await account.isRevoked(device), true)
+})
+
 test('two accounts keep queued watch progress apart through close and restart', async (t) => {
   const key = 'imdb:tt0133093'
   const onlyB = 'imdb:tt0234215'

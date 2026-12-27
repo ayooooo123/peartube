@@ -22,7 +22,7 @@ import {
   groupAccountRecords
 } from '../account-sync.js'
 import { createAccountAuth } from './account-auth.js'
-import { accountStatus, accountWriterKeys, canIndex, damagedError } from './account-status.js'
+import { accountStatus, canIndex, damagedError } from './account-status.js'
 import { openCorestore } from './corestore-open.js'
 import {
   foundsAccount,
@@ -353,12 +353,24 @@ export async function createAccountSync(ctx) {
       : { key, value: cleanValue, slotKey, rev, ts }
   }
 
-  async function claimDevice(alias = '') {
-    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) throw new Error('Vault is locked')
+  // A lock wipes the keys that open the records, so what a read finds after it says nothing.
+  function assertSameIdentity(idVault) {
+    if (ctx.identity.isVaultLocked() || ctx.identity.idVault !== idVault)
+      throw new Error('Account locked or changed during the read')
+  }
+
+  // Opens the account of the identity that is current now, and throws when another one replaced it during the wait.
+  async function openCurrent() {
+    const { idVault } = ctx.identity
+    if (ctx.identity.isVaultLocked() || !idVault) throw new Error('Vault is locked')
     await serial(() => openUnlocked())
-    const idVault = ctx.identity.idVault
-    if (ctx.identity.isVaultLocked() || !idVault || !accountBee)
-      throw new Error('Account sync unavailable while locked or suspended')
+    assertSameIdentity(idVault)
+    if (!accountBee) throw new Error('Account sync unavailable while locked or suspended')
+    return idVault
+  }
+
+  async function claimDevice(alias = '') {
+    const idVault = await openCurrent()
     const writerHex = b4a.toString(accountBee.local.key, 'hex')
     if (accountBee.writable) return { claimed: true, writer: writerHex }
     await appendOp({
@@ -375,8 +387,8 @@ export async function createAccountSync(ctx) {
       .toLowerCase()
     if (!HEX64.test(wHex)) throw new Error('Writer key must be 64 hex characters')
     if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) return { revoked: false }
-    await serial(() => openUnlocked())
-    if (!accountBee?.writable || wHex === b4a.toString(accountBee.local.key, 'hex'))
+    await openCurrent()
+    if (!accountBee.writable || wHex === b4a.toString(accountBee.local.key, 'hex'))
       return { revoked: false }
     await appendOp({ type: 'revoke', writer: wHex })
     return { revoked: true, writer: wHex }
@@ -388,20 +400,8 @@ export async function createAccountSync(ctx) {
     return Boolean(await accountBee.view.get(b4a.from(`revoked/${wHex}`), { timeout: 5_000 }))
   }
 
-  const writerKeys = () => accountWriterKeys(() => accountBee)
-
-  // A lock wipes the keys that open the records, so what a read finds after it says nothing.
-  function assertSameIdentity(idVault) {
-    if (ctx.identity.isVaultLocked() || ctx.identity.idVault !== idVault)
-      throw new Error('Account locked or changed during the read')
-  }
-
   async function readStateMaps() {
-    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) throw new Error('Vault is locked')
-    await serial(() => openUnlocked())
-    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault || !accountBee)
-      throw new Error('Account sync unavailable while locked or suspended')
-    const idVault = ctx.identity.idVault
+    const idVault = await openCurrent()
     await applied(accountBee)
     assertSameIdentity(idVault)
     const decrypted = new Map()
@@ -449,12 +449,8 @@ export async function createAccountSync(ctx) {
   // writes the record again would lose what is in it.
   async function get(logicalKey) {
     const key = canonicalizeAccountKey(logicalKey)
-    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) throw new Error('Vault is locked')
-    await serial(() => openUnlocked())
-    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault || !accountBee)
-      throw new Error('Account sync unavailable while locked or suspended')
+    const idVault = await openCurrent()
     const bee = accountBee
-    const idVault = ctx.identity.idVault
     await applied(bee)
     assertSameIdentity(idVault)
     const slotKey = deriveAccountSlotKey(idVault.accountEncryptionKey, key)
@@ -538,7 +534,6 @@ export async function createAccountSync(ctx) {
     claimDevice,
     revokeWriter,
     isRevoked,
-    writerKeys,
     state,
     status,
     localWriterKey,

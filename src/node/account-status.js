@@ -47,23 +47,6 @@ async function countRecords(bee) {
   return count
 }
 
-// The keys of all devices that may write to the account, by the records this device holds. `openBee` gives the open
-// account log, or null.
-export async function accountWriterKeys(openBee) {
-  const bee = openBee()
-  if (!bee) throw new Error('Account sync unavailable while locked or suspended')
-  const keys = []
-  for await (const node of bee.view.createReadStream({
-    gte: b4a.from('writer/'),
-    lt: b4a.from('writer/\xff'),
-    timeout: 5_000
-  })) {
-    keys.push(b4a.toString(node.key).slice(7))
-  }
-  if (openBee() !== bee) throw new Error('Account sync closed during the read')
-  return keys
-}
-
 // `session` gives the open account; it can close or change while the records are counted.
 export async function accountStatus(ctx, session) {
   const { bee } = session()

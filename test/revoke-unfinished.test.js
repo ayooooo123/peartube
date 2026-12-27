@@ -53,32 +53,44 @@ async function twoDevices(t) {
     masterSeed,
     found: true
   })
-  const linked = await createNode({
-    storage: tmp('linked'),
-    bootstrap: testnet.bootstrap,
-    tracker: (await founder.identity()).channel,
-    masterSeed,
-    join: true
-  })
+  const nodes = [founder]
   t.after(async () => {
-    await linked.close()
-    await founder.close()
+    for (const node of nodes.reverse()) await node.close()
     await testnet.destroy()
   })
-  const linkedKey = linked.status().writer
-  await founder.grantWriter(linkedKey, { role: 'owner', alias: 'Phone B', indexer: true })
-  await linked.claimWithSeed(masterSeed, { alias: 'Phone B' })
-  await until(() => linked.channel.writable && linked.channel.isIndexer, 'the link')
-  const record = await until(
-    async () => (await founder.accountGet(`device:${linkedKey}`))?.value,
-    'the record of the linked device'
-  )
-  assert.match(record.accountWriterKey, /^[0-9a-f]{64}$/)
-  return { founder, linked, founderKey: founder.status().writer, linkedKey, record, masterSeed }
+  const link = async (alias) => {
+    const node = await createNode({
+      storage: tmp('linked'),
+      bootstrap: testnet.bootstrap,
+      tracker: (await founder.identity()).channel,
+      masterSeed,
+      join: true
+    })
+    nodes.push(node)
+    const key = node.status().writer
+    await founder.grantWriter(key, { role: 'owner', alias, indexer: true })
+    await node.claimWithSeed(masterSeed, { alias })
+    await until(() => node.channel.writable && node.channel.isIndexer, 'the link')
+    const record = await until(
+      async () => (await founder.accountGet(`device:${key}`))?.value,
+      'the record of the linked device'
+    )
+    assert.match(record.accountWriterKey, /^[0-9a-f]{64}$/)
+    return { node, key, record }
+  }
+  const { node: linked, key: linkedKey, record } = await link('Phone B')
+  const founderKey = founder.status().writer
+  return { founder, linked, founderKey, linkedKey, record, masterSeed, link }
 }
 
-const recordSlot = (masterSeed, key) =>
-  deriveAccountSlotKey(deriveIdentityFromSeed(masterSeed).accountEncryptionKey, `device:${key}`)
+const recordSlot = (masterSeed, key, kind = 'device') =>
+  deriveAccountSlotKey(deriveIdentityFromSeed(masterSeed).accountEncryptionKey, `${kind}:${key}`)
+
+// Deletes the account record of the linked device. That device is closed first, because it would save its record again.
+async function deleteRecord({ founder, linked, linkedKey }) {
+  await linked.close()
+  await founder.accountDelete(`device:${linkedKey}`)
+}
 
 // Like twoDevices, but storage refuses every account record about the linked device until `heal()`.
 async function twoDevicesWithoutRecord(t) {
@@ -158,6 +170,41 @@ async function withFailingAccountRevoke(node, fn) {
     return await fn()
   } finally {
     Autobee.prototype.append = append
+  }
+}
+
+// Storage refuses the account's note about the removal while `fn` runs.
+async function withFailingNote({ linkedKey, masterSeed }, fn) {
+  const slot = recordSlot(masterSeed, linkedKey, 'removed')
+  const { append } = Autobee.prototype
+  Autobee.prototype.append = function (value, ...rest) {
+    if (JSON.parse(b4a.toString(value)).slotKey === slot)
+      return Promise.reject(new Error('no space left on device'))
+    return append.call(this, value, ...rest)
+  }
+  try {
+    return await fn()
+  } finally {
+    Autobee.prototype.append = append
+  }
+}
+
+// The channel's list of writers cannot be read while `fn` runs.
+async function withFailingWriterList({ founder }, fn) {
+  const view = Object.getPrototypeOf(founder.channel.view)
+  const { createReadStream } = view
+  let failed = false
+  view.createReadStream = function (range, ...rest) {
+    if (this !== founder.channel.view || b4a.toString(range?.gte ?? b4a.alloc(0)) !== 'writer/')
+      return createReadStream.call(this, range, ...rest)
+    failed = true
+    throw Object.assign(new Error('block not available'), { code: 'BLOCK_NOT_AVAILABLE' })
+  }
+  try {
+    return await fn()
+  } finally {
+    view.createReadStream = createReadStream
+    assert.equal(failed, true, 'the list was read')
   }
 }
 
@@ -402,22 +449,89 @@ test('a rename is refused when the record cannot be decrypted', async (t) => {
   assert.deepEqual(await deviceRecord(founder, linkedKey), record)
 })
 
-test('a rename without a record changes the channel name, and a late record keeps its key', async (t) => {
+test('a rename that cannot read the list of devices is refused and changes nothing', async (t) => {
   const devices = await twoDevices(t)
-  const { founder, linked, linkedKey, record } = devices
-  const reply = await withChangedRecordRead(
-    devices,
-    () => null,
-    () => founder.renameWriter(linkedKey, 'Old phone')
+  const { founder, linkedKey, record } = devices
+  const message = await withFailingWriterList(devices, () =>
+    refusal(founder.renameWriter(linkedKey, 'Old phone'))
   )
-  assert.deepEqual(reply, { renamed: true, writer: linkedKey, alias: 'Old phone' })
-  const { value } = await founder.channel.view.get(b4a.from(`writer/${linkedKey}`))
-  const row = JSON.parse(b4a.toString(value))
-  assert.equal(row.alias, 'Old phone')
-  assert.equal(row.role, 'owner')
+  assert.equal(message, 'Could not rename this device. Try again.')
+  assert.deepEqual(await deviceRecord(founder, linkedKey), record)
+})
+
+test('a rename without a record and without a key is refused and writes nothing', async (t) => {
+  const devices = await twoDevices(t)
+  const { founder, linked, linkedKey, record, masterSeed } = devices
+  const slot = recordSlot(masterSeed, linkedKey)
+  const { append } = Autobee.prototype
+  const writes = []
+  Autobee.prototype.append = function (value, ...rest) {
+    const op = value ? JSON.parse(b4a.toString(value)) : {}
+    if (op.type === 'grant' || op.slotKey === slot) writes.push(op.type)
+    return append.call(this, value, ...rest)
+  }
+  let message
+  try {
+    message = await withChangedRecordRead(
+      devices,
+      () => null,
+      () => refusal(founder.renameWriter(linkedKey, 'Old phone'))
+    )
+  } finally {
+    Autobee.prototype.append = append
+  }
+  assert.deepEqual(writes, [], 'no write to the channel or the account')
+  assert.equal(
+    message,
+    'This device has not finished linking. Open PearTube on it, then try again.'
+  )
   assert.deepEqual(await deviceRecord(founder, linkedKey), record)
   assert.deepEqual(await founder.revokeWriter(linkedKey), finished(linkedKey))
   await assertAccountRefuses(linked, founder)
+})
+
+test('a rename that ends after another device removed the writer does not bring it back', async (t) => {
+  const devices = await twoDevices(t)
+  const { founder, linked, linkedKey, link } = devices
+  const { node: helper } = await link('Tablet')
+  const position = await savePosition(founder, 500)
+  await reads(helper, position, 500)
+  await reads(linked, position, 500)
+  assert.equal(await listedRole(helper, linkedKey), 'owner')
+
+  let paused
+  let resume
+  const atPause = new Promise((resolve) => (paused = resolve))
+  const resumed = new Promise((resolve) => (resume = resolve))
+  // The renaming device has not received the record of the linked device yet.
+  const pause = async () => {
+    paused()
+    await resumed
+    return null
+  }
+  const message = await withChangedRecordRead(devices, pause, async () => {
+    const renamed = refusal(helper.renameWriter(linkedKey, 'Old phone'))
+    try {
+      await atPause
+      await founder.revokeWriter(linkedKey)
+      await until(() => channelRemoved(helper, linkedKey), 'the removal on the renaming device')
+    } finally {
+      resume()
+    }
+    return renamed
+  })
+
+  // The helper writes this after the rename, so who reads it has applied what the rename wrote.
+  const later = 'ab'.repeat(32)
+  await helper.grantWriter(later, { role: 'writer', alias: 'Later' })
+  for (const [name, node] of Object.entries({ founder, helper, linked })) {
+    await until(
+      () => node.channel.view.get(b4a.from(`writer/${later}`)),
+      `the later write: ${name}`
+    )
+    assert.equal(await channelRemoved(node, linkedKey), true, `still removed on: ${name}`)
+  }
+  assert.match(message, /has not finished linking/)
 })
 
 test('a device record that failed to save is written after a restart', async (t) => {
@@ -431,6 +545,65 @@ test('a device record that failed to save is written after a restart', async (t)
   assert.match(String(saved), /^[0-9a-f]{64}$/, 'the account key reached the other device')
   assert.deepEqual(await nodes.founder.revokeWriter(linkedKey), finished(linkedKey))
   await assertAccountRefuses(nodes.linked, nodes.founder)
+})
+
+test('a device record that failed to save is written after an account change, without a restart', async (t) => {
+  const { nodes, linkedKey, heal } = await twoDevicesWithoutRecord(t)
+  heal()
+  await assertAccountAccepts(nodes.founder, nodes.linked)
+  const saved = await poll(
+    async () => (await deviceRecord(nodes.founder, linkedKey))?.accountWriterKey
+  )
+  assert.match(String(saved), /^[0-9a-f]{64}$/, 'the account key reached the other device')
+})
+
+test('a saved device record is not written again at the next start', async (t) => {
+  const { nodes, linkedKey, heal, restart } = await twoDevicesWithoutRecord(t)
+  heal()
+  await restart('linked')
+  const row = () => nodes.founder.accountGet(`device:${linkedKey}`)
+  const saved = await poll(async () => (await row())?.rev)
+  assert.ok(saved, 'the record arrived')
+  await restart('linked')
+  for (let i = 0; i < 3; i++) await assertAccountAccepts(nodes.linked, nodes.founder)
+  assert.equal((await row()).rev, saved)
+})
+
+test('a device that the channel did not remove is not listed as removed', async (t) => {
+  const devices = await twoDevices(t)
+  const { founder, linkedKey } = devices
+  // The account can bring the record of a device before the channel brings its grant.
+  const early = 'cd'.repeat(32)
+  await founder.accountPut(`device:${early}`, {
+    key: early,
+    name: 'Tablet',
+    accountWriterKey: early
+  })
+  assert.equal(await listedRole(founder, early), undefined)
+
+  // A removal that lands while the list is made must not give the device a second row.
+  const view = Object.getPrototypeOf(founder.channel.view)
+  const { createReadStream } = view
+  let removal
+  view.createReadStream = function (range, ...rest) {
+    if (removal || b4a.toString(range?.gte ?? b4a.alloc(0)) !== 'a/')
+      return createReadStream.call(this, range, ...rest)
+    removal = withFailingAccountRevoke(founder, () => founder.revokeWriter(linkedKey))
+    const read = () => createReadStream.call(this, range, ...rest)
+    return (async function* () {
+      await removal
+      yield* read()
+    })()
+  }
+  let writers
+  try {
+    writers = (await founder.identity()).writers
+  } finally {
+    view.createReadStream = createReadStream
+  }
+  assert.ok((await removal)?.unfinished, 'the removal landed during the list')
+  assert.equal(writers.filter((writer) => writer.key === linkedKey).length, 1)
+  assert.equal(await listedRole(founder, linkedKey), 'removed')
 })
 
 test('a removed device without a record stays listed until its access ends', async (t) => {
@@ -465,13 +638,109 @@ test('a finished removal stays finished after a restart, also without its record
   // Older versions deleted the record at the end of a removal.
   await reopened.accountDelete(`device:${linkedKey}`)
   assert.equal(await listedRole(reopened, linkedKey), undefined)
-  assert.deepEqual(await reopened.revokeWriter(linkedKey), finished(linkedKey))
-  assert.equal(await listedRole(reopened, linkedKey), undefined)
+})
+
+test('a removal before the account claim arrived is finished only with the key of that device', async (t) => {
+  const testnet = await createTestnet(3)
+  const masterSeed = randomBytes(32).toString('hex')
+  const storage = tmp('founder')
+  const open = (dir, opts) =>
+    createNode({ storage: dir, bootstrap: testnet.bootstrap, masterSeed, ...opts })
+  let founder = await open(storage, { found: true })
+  const { channel } = await founder.identity()
+  const linked = await open(tmp('linked'), { tracker: channel, join: true })
+  t.after(async () => {
+    await linked.close()
+    await founder.close()
+    await testnet.destroy()
+  })
+  const linkedKey = linked.status().writer
+  await founder.grantWriter(linkedKey, { role: 'owner', alias: 'Phone B', indexer: true })
+
+  const reply = await founder.revokeWriter(linkedKey)
+  assert.match(String(reply.unfinished), /may still change your account.*account key/i)
+  assert.equal(await listedRole(founder, linkedKey), 'removed')
+
+  // The claim that was on its way, and the device's record after it.
+  await reads(linked, await savePosition(founder, 500), 500)
+  await linked.accountClaimDevice('Phone B')
+  const key = await poll(async () => (await deviceRecord(founder, linkedKey))?.accountWriterKey)
+  assert.match(String(key), /^[0-9a-f]{64}$/, 'the record arrived')
+  await assertAccountAccepts(linked, founder)
+
+  await founder.close()
+  founder = await open(storage)
+  assert.equal(await listedRole(founder, linkedKey), 'removed', 'the removal is offered again')
+  assert.deepEqual(await founder.revokeWriter(linkedKey), finished(linkedKey))
+  assert.equal(await listedRole(founder, linkedKey), undefined)
+  await assertAccountRefuses(linked, founder)
+})
+
+test('a removal that cannot be noted is refused before the channel removes the device', async (t) => {
+  const devices = await twoDevices(t)
+  const { founder, linkedKey } = devices
+  await deleteRecord(devices)
+  const remove = () => refusal(founder.revokeWriter(linkedKey))
+  for (const [what, fault] of [
+    ['note', withFailingNote],
+    ['device record', withFailingRecordRead],
+    ['writer list', withFailingWriterList]
+  ]) {
+    assert.equal(await fault(devices, remove), 'Could not remove this device. Try again.', what)
+    assert.equal(await channelRemoved(founder, linkedKey), false, what)
+    assert.equal(await listedRole(founder, linkedKey), 'owner', what)
+  }
+  const reply = await founder.revokeWriter(linkedKey)
+  assert.match(String(reply.unfinished), /account key/)
+  assert.equal(await listedRole(founder, linkedKey), 'removed')
+})
+
+test('control: a removal with a known account key needs no note and no writer list', async (t) => {
+  const devices = await twoDevices(t)
+  const { founder, linked, linkedKey } = devices
+  const reply = await withFailingNote(devices, () =>
+    withFailingWriterList(devices, () => founder.revokeWriter(linkedKey))
+  )
+  assert.deepEqual(reply, finished(linkedKey))
+  await assertAccountRefuses(linked, founder)
+})
+
+test('a removal under a locked vault stays listed after a restart before the unlock', async (t) => {
+  const devices = await twoDevices(t)
+  const { founder, linkedKey } = devices
+  const storage = dirs.at(-2)
+  await deleteRecord(devices)
+  founder.setupVault({ passphrase: 'note-restart', iterations: 10_000 })
+  founder.lockVault()
+  const reply = await founder.revokeWriter(linkedKey)
+  assert.match(String(reply.unfinished), /unlock/i)
+  await founder.close()
+  const reopened = await createNode({ storage, bootstrap: [] })
+  t.after(() => reopened.close())
+  assert.equal(reopened.vaultStatus().locked, true)
+  assert.ok(reopened.vaultStatus().pendingCount > 0, 'the note waits on disk')
+  reopened.unlockVault({ passphrase: 'note-restart' })
+  assert.equal(
+    await poll(() => listedRole(reopened, linkedKey)),
+    'removed',
+    'the note was written after the unlock'
+  )
+})
+
+test('a device with a lower role than before still stays listed after its removal', async (t) => {
+  const { nodes, linkedKey } = await twoDevicesWithoutRecord(t)
+  await nodes.founder.grantWriter(linkedKey, { role: 'writer', alias: 'Phone B' })
+  assert.equal(await listedRole(nodes.founder, linkedKey), 'writer')
+  const reply = await nodes.founder.revokeWriter(linkedKey)
+  await assertAccountAccepts(nodes.linked, nodes.founder)
+  assert.match(String(reply.unfinished), /may still change your account.*account key/i)
+  assert.equal(await listedRole(nodes.founder, linkedKey), 'removed')
 })
 
 test('a device that is linked again is no longer listed as removed', async (t) => {
-  const { founder, linkedKey } = await twoDevices(t)
-  await founder.accountDelete(`device:${linkedKey}`)
+  const devices = await twoDevices(t)
+  const { founder, linkedKey } = devices
+  await deleteRecord(devices)
   const reply = await founder.revokeWriter(linkedKey)
   assert.match(String(reply.unfinished), /account key/)
   assert.equal(await listedRole(founder, linkedKey), 'removed')

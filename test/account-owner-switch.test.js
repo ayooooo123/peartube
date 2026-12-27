@@ -1,10 +1,11 @@
-// A write that starts under one account must not land in another account when the node's identity is replaced while
-// the write waits for the account store.
+// A request that starts under one account must not read or write another account when the node's identity is replaced
+// while the request waits for the account store.
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import b4a from 'b4a'
 import { createNode } from '../src/index.js'
 
 const PHRASE_A =
@@ -54,6 +55,43 @@ test('watch progress put under one account does not land in the account that rep
   // Control: the same put under B lands, so the check above can see a write.
   await node.accountPut(KEY, PROGRESS)
   assert.equal(await position(node), PROGRESS.positionMs)
+})
+
+test('a read under one account does not answer with the account that replaces it', async (t) => {
+  const node = await nodeFoundedByB(t)
+  await node.accountPut(KEY, PROGRESS)
+  const reads = [outcome(node.accountGet(KEY)), outcome(node.accountState())]
+  await node.claimWithMnemonic(PHRASE_A)
+  assert.deepEqual(await Promise.all(reads), ['refused', 'refused'])
+
+  // Control: B reads its record once it is current again.
+  await node.claimWithMnemonic(PHRASE_B)
+  assert.equal(await position(node), PROGRESS.positionMs)
+})
+
+test('a device removal under one account leaves no note in the account that replaces it', async (t) => {
+  const node = await nodeFoundedByB(t)
+  const device = 'cd'.repeat(32)
+  await node.grantWriter(device, { role: 'owner', alias: 'Phone' })
+  await node.claimWithMnemonic(PHRASE_A)
+  const view = Object.getPrototypeOf(node.channel.view)
+  const { createReadStream } = view
+  let switched
+  view.createReadStream = function (range, ...rest) {
+    if (!switched && b4a.toString(range?.gte ?? b4a.alloc(0)) === 'writer/')
+      switched = node.claimWithMnemonic(PHRASE_B)
+    return createReadStream.call(this, range, ...rest)
+  }
+  let removal
+  try {
+    removal = await outcome(node.revokeWriter(device))
+  } finally {
+    view.createReadStream = createReadStream
+  }
+  assert.ok(switched, 'B replaced A while the removal read the devices')
+  await switched
+  assert.equal(await node.accountGet(`removed:${device}`), null, "B's account gets no note")
+  assert.equal(removal, 'refused')
 })
 
 test('a delete under one account does not remove the record of the account that replaces it', async (t) => {

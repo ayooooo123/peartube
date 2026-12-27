@@ -1372,27 +1372,11 @@ struct ExternalProvidersSettingsSection: View {
     @State private var testFeedback: [String: ExternalTestResult] = [:]
     @State private var testingKeys: Set<String> = []
 
-    // Editable fields synced from model.externalConfig
-    @State private var bridgeEnabled = false
-    @State private var bridgeType = UsenetBridgeKind.nzbdav
-    @State private var bridgeUrl = ""
-    @State private var bridgeApiKey = ""
-
-    @State private var torrentEnabled = true
-    @State private var torrentEngineUrl = ""
-    @State private var torrentCacheMaxMb = "512"
-    @State private var torrentMaxConnections = 64
-    @State private var torrentSeedingEnabled = false
-    @State private var torrentMaxUploadKbps = "0"
-    @State private var torrentSeedRatioLimit = "1.0"
-    @State private var torrentDhtEnabled = true
+    // Editable fields synced from model.externalSettings
+    @State private var form = ExternalSettingsForm()
     @State private var showTorrentAdvanced = false
 
     @State private var shareMagnetIndex = true
-
-    @State private var homeRelayEnabled = false
-    @State private var homeRelayUrl = ""
-    @State private var homeRelayToken = ""
 
     @State private var maxResolution = ExternalResolutionCeiling.r2160p
     @State private var preferCached = true
@@ -1428,8 +1412,8 @@ struct ExternalProvidersSettingsSection: View {
         return parts.joined(separator: " · ")
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 26) {
+    private var messages: some View {
+        Group {
             if let msg = model.externalConfigMessage, !msg.isEmpty {
                 Text(msg)
                     .font(.caption.weight(.medium))
@@ -1448,7 +1432,11 @@ struct ExternalProvidersSettingsSection: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(PTColor.bad.opacity(0.14), in: RoundedRectangle(cornerRadius: PTRadius.control))
             }
+        }
+    }
 
+    private var sections: some View {
+        VStack(alignment: .leading, spacing: 26) {
             // 01 · DEBRID (Calm 1-card prompt when empty -> Illuminated Rack Modules + Header Add when populated)
             VStack(alignment: .leading, spacing: 12) {
                 PTEngravedSectionHeader(
@@ -1564,7 +1552,8 @@ struct ExternalProvidersSettingsSection: View {
                             set: { next in
                                 shareMagnetIndex = next
                                 guard !isPrivateRouting, next != cfg.shareMagnetIndex else { return }
-                                Task { _ = await model.updateExternalConfig(["shareMagnetIndex": next]) }
+                                let owner = form.owner
+                                Task { _ = await model.updateExternalConfig(["shareMagnetIndex": next], from: owner) }
                             }
                         ),
                         disabled: model.externalConfigBusy || isPrivateRouting
@@ -1636,9 +1625,9 @@ struct ExternalProvidersSettingsSection: View {
                             Spacer()
                             PTHardwareSwitch(
                                 isOn: Binding(
-                                    get: { torrentEnabled },
+                                    get: { form.draft.torrentEnabled },
                                     set: { next in
-                                        torrentEnabled = next
+                                        form.draft.torrentEnabled = next
                                         Task { await saveTorrentConfig() }
                                     }
                                 ),
@@ -1651,7 +1640,7 @@ struct ExternalProvidersSettingsSection: View {
                             Text("BitTorrent")
                                 .font(.system(size: 14.5, weight: .semibold))
                                 .foregroundStyle(PTColor.ink)
-                            Text("\(cfg.capabilities.torrent.activeTorrents) active · \(torrentCacheMaxMb)M")
+                            Text("\(cfg.capabilities.torrent.activeTorrents) active · \(form.draft.torrentCacheMaxMb)M")
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(cfg.capabilities.torrent.available ? PTColor.ok : PTColor.dim)
                                 .accessibilityIdentifier("settings.external.torrent.status")
@@ -1670,7 +1659,7 @@ struct ExternalProvidersSettingsSection: View {
                     // Usenet Hardware Tile
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            PTProviderMonogramBadge(code: "NZB", tint: (!cfg.usenet.servers.isEmpty || bridgeEnabled) ? PTColor.brandHover : PTColor.dim, size: 32)
+                            PTProviderMonogramBadge(code: "NZB", tint: (!cfg.usenet.servers.isEmpty || form.draft.bridgeEnabled) ? PTColor.brandHover : PTColor.dim, size: 32)
                             Spacer()
                             Button("+ Add") {
                                 showAddUsenet = true
@@ -1687,9 +1676,9 @@ struct ExternalProvidersSettingsSection: View {
                             Text("Usenet")
                                 .font(.system(size: 14.5, weight: .semibold))
                                 .foregroundStyle(PTColor.ink)
-                            Text(cfg.usenet.servers.isEmpty ? (bridgeEnabled ? bridgeType.label : "Off") : "\(cfg.usenet.servers.count) NNTP\(bridgeEnabled ? " + Bridge" : "")")
+                            Text(cfg.usenet.servers.isEmpty ? (form.draft.bridgeEnabled ? form.draft.bridgeType.label : "Off") : "\(cfg.usenet.servers.count) NNTP\(form.draft.bridgeEnabled ? " + Bridge" : "")")
                                 .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle((!cfg.usenet.servers.isEmpty || bridgeEnabled) ? PTColor.brandHover : PTColor.dim)
+                                .foregroundStyle((!cfg.usenet.servers.isEmpty || form.draft.bridgeEnabled) ? PTColor.brandHover : PTColor.dim)
                             Button(showUsenetPanel ? "Hide tuning" : "Tune ›") {
                                 withAnimation(.easeInOut(duration: 0.2)) { showUsenetPanel.toggle() }
                             }
@@ -1732,14 +1721,14 @@ struct ExternalProvidersSettingsSection: View {
 
                         PTHardwareToggleLine(
                             title: "Usenet HTTP Bridge",
-                            subtitle: bridgeEnabled ? bridgeType.label : "Optional nzbdav / SABnzbd / NZBGet bridge",
-                            isOn: $bridgeEnabled,
+                            subtitle: form.draft.bridgeEnabled ? form.draft.bridgeType.label : "Optional nzbdav / SABnzbd / NZBGet bridge",
+                            isOn: $form.draft.bridgeEnabled,
                             disabled: model.externalConfigBusy
                         )
                         .accessibilityIdentifier("settings.external.usenet.bridge.enabled")
 
-                        if bridgeEnabled || !bridgeUrl.isEmpty {
-                            Picker("Bridge type", selection: $bridgeType) {
+                        if form.draft.bridgeEnabled || !form.draft.bridgeUrl.isEmpty {
+                            Picker("Bridge type", selection: $form.draft.bridgeType) {
                                 ForEach(UsenetBridgeKind.allCases) { kind in
                                     Text(kind.label).tag(kind)
                                 }
@@ -1747,14 +1736,14 @@ struct ExternalProvidersSettingsSection: View {
                             .pickerStyle(.segmented)
                             .accessibilityIdentifier("settings.external.usenet.bridge.type")
 
-                            TextField("Bridge URL (http(s)://…)", text: $bridgeUrl)
+                            TextField("Bridge URL (http(s)://…)", text: $form.draft.bridgeUrl)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                                 .padding(10)
                                 .ptFieldChrome(fill: PTColor.bg)
                                 .accessibilityIdentifier("settings.external.usenet.bridge.url")
 
-                            SecureField(cfg.usenet.bridge.hasApiKey ? "API key (saved)" : "API key (optional)", text: $bridgeApiKey)
+                            SecureField(cfg.usenet.bridge.hasApiKey ? "API key (saved)" : "API key (optional)", text: $form.draft.bridgeApiKey)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                                 .padding(10)
@@ -1785,7 +1774,7 @@ struct ExternalProvidersSettingsSection: View {
                         HStack {
                             Text("Cache ceiling (MB)").font(.subheadline).foregroundStyle(PTColor.ink)
                             Spacer()
-                            TextField("512", text: $torrentCacheMaxMb)
+                            TextField("512", text: $form.draft.torrentCacheMaxMb)
                                 .keyboardType(.numberPad)
                                 .multilineTextAlignment(.trailing)
                                 .frame(width: 84)
@@ -1793,11 +1782,11 @@ struct ExternalProvidersSettingsSection: View {
                                 .ptFieldChrome(fill: PTColor.bg, cornerRadius: 8)
                                 .accessibilityIdentifier("settings.external.torrent.cacheMaxMb")
                         }
-                        PTHardwareToggleLine(title: "Seed while streaming", isOn: $torrentSeedingEnabled, disabled: model.externalConfigBusy)
+                        PTHardwareToggleLine(title: "Seed while streaming", isOn: $form.draft.torrentSeedingEnabled, disabled: model.externalConfigBusy)
                             .accessibilityIdentifier("settings.external.torrent.seedingEnabled")
                         PTHardwareToggleLine(
                             title: isPrivateRouting ? "BitTorrent DHT (Locked)" : "BitTorrent DHT",
-                            isOn: $torrentDhtEnabled,
+                            isOn: isPrivateRouting ? .constant(false) : $form.draft.torrentDhtEnabled,
                             disabled: model.externalConfigBusy || isPrivateRouting
                         )
                         .accessibilityIdentifier("settings.external.torrent.dhtEnabled")
@@ -1823,14 +1812,14 @@ struct ExternalProvidersSettingsSection: View {
                 VStack(alignment: .leading, spacing: 10) {
                     PTHardwareToggleLine(
                         title: "Home Relay Handoff",
-                        subtitle: homeRelayEnabled && !homeRelayUrl.isEmpty ? homeRelayUrl : "Save downloads directly on this device",
-                        isOn: $homeRelayEnabled,
+                        subtitle: form.draft.homeRelayEnabled && !form.draft.homeRelayUrl.isEmpty ? form.draft.homeRelayUrl : "Save downloads directly on this device",
+                        isOn: $form.draft.homeRelayEnabled,
                         disabled: model.externalConfigBusy
                     )
                     .accessibilityIdentifier("settings.external.homeRelay.enabled")
 
-                    if homeRelayEnabled || !homeRelayUrl.isEmpty {
-                        TextField("Home Relay URL (http(s)://…)", text: $homeRelayUrl)
+                    if form.draft.homeRelayEnabled || !form.draft.homeRelayUrl.isEmpty {
+                        TextField("Home Relay URL (http(s)://…)", text: $form.draft.homeRelayUrl)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .padding(10)
@@ -1839,7 +1828,7 @@ struct ExternalProvidersSettingsSection: View {
                         Text("With a URL set, this device also connects directly to that relay when both are at home.")
                             .font(.caption)
                             .foregroundStyle(PTColor.dim)
-                        SecureField(cfg.homeRelay.hasApiToken ? "Bearer token (saved)" : "Owner bearer token (optional)", text: $homeRelayToken)
+                        SecureField(cfg.homeRelay.hasApiToken ? "Bearer token (saved)" : "Owner bearer token (optional)", text: $form.draft.homeRelayToken)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .padding(10)
@@ -1850,12 +1839,13 @@ struct ExternalProvidersSettingsSection: View {
                                 Task { await saveHomeRelayConfig() }
                             }
                             .buttonStyle(PTPrimaryButtonStyle(compact: true))
-                            .disabled(model.externalConfigBusy)
+                            .disabled(model.externalConfigBusy || model.accountCopyBusy)
                             Spacer()
                             testButton(key: "homeRelay", kind: "homeRelay", config: homeRelayTestConfig())
                         }
                         testResultLine("homeRelay")
                     }
+                    if cfg.homeRelay.showsAccountCopy { accountCopyRow }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 6)
@@ -1919,7 +1909,8 @@ struct ExternalProvidersSettingsSection: View {
                                 get: { allowExternalOverClearnet },
                                 set: { next in
                                     allowExternalOverClearnet = next
-                                    Task { _ = await model.updateExternalConfig(["allowExternalOverClearnet": next]) }
+                                    let owner = form.owner
+                                    Task { _ = await model.updateExternalConfig(["allowExternalOverClearnet": next], from: owner) }
                                 }
                             ),
                             disabled: model.externalConfigBusy
@@ -1931,8 +1922,23 @@ struct ExternalProvidersSettingsSection: View {
                 .ptCard()
             }
         }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 26) {
+            messages
+            if model.externalSettings == nil {
+                Text("Loading settings…")
+                    .font(.caption)
+                    .foregroundStyle(PTColor.dim)
+                    .accessibilityIdentifier("settings.external.loading")
+            } else {
+                sections
+            }
+        }
         .onAppear { syncFromModel() }
-        .onChange(of: model.externalConfig) { _, _ in syncFromModel() }
+        .onChange(of: model.externalSettings) { syncFromModel() }
+        .task { await model.watchAccountCopy() }
         .sheet(isPresented: $showAddDebrid) {
             AddDebridProviderSheet(model: model)
         }
@@ -2098,28 +2104,58 @@ struct ExternalProvidersSettingsSection: View {
         }
     }
 
+    private var accountCopyRow: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            PTHardwareToggleLine(
+                title: "Keep my account in sync through this relay",
+                subtitle: cfg.homeRelay.accountCopyHelp,
+                isOn: Binding(
+                    get: { cfg.homeRelay.accountCopyIsOn },
+                    set: { next in
+                        let owner = form.owner
+                        Task { await model.setAccountCopy(next, from: owner) }
+                    }
+                ),
+                disabled: model.accountCopyBusy || model.externalConfigBusy
+                    || !cfg.homeRelay.canChangeAccountCopy(draft: form.draft.homeRelayUrl)
+            )
+            .accessibilityIdentifier("settings.external.homeRelay.accountCopy")
+            if let message = model.accountCopyError {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(PTColor.bad)
+            }
+        }
+    }
+
     private func homeRelayTestConfig() -> [String: Any] {
-        var out: [String: Any] = ["url": homeRelayUrl.trimmingCharacters(in: .whitespacesAndNewlines)]
-        let tok = homeRelayToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        var out: [String: Any] = ["url": form.draft.homeRelayUrl.trimmingCharacters(in: .whitespacesAndNewlines)]
+        let tok = form.draft.homeRelayToken.trimmingCharacters(in: .whitespacesAndNewlines)
         if !tok.isEmpty { out["apiToken"] = tok }
         return out
     }
 
     private func syncFromModel() {
-        bridgeEnabled = cfg.usenet.bridge.enabled
-        bridgeType = UsenetBridgeKind(rawValue: cfg.usenet.bridge.type.lowercased()) ?? .nzbdav
-        bridgeUrl = cfg.usenet.bridge.url
-        torrentEnabled = cfg.torrent.enabled
-        torrentEngineUrl = cfg.torrent.engineUrl
-        torrentCacheMaxMb = String(max(64, min(32768, cfg.torrent.cacheMaxMb)))
-        torrentMaxConnections = max(8, min(256, cfg.torrent.maxConnections))
-        torrentSeedingEnabled = cfg.torrent.seedingEnabled
-        torrentMaxUploadKbps = String(max(0, min(1_000_000, cfg.torrent.maxUploadKbps)))
-        torrentSeedRatioLimit = String(format: "%.1f", max(0.0, min(100.0, cfg.torrent.seedRatioLimit)))
-        torrentDhtEnabled = isPrivateRouting ? false : cfg.torrent.dhtEnabled
+        guard let settings = model.externalSettings else { return }
+        if form.follow(settings) {
+            // Text typed for the old account goes with it.
+            showAddDebrid = false
+            showAddIndexer = false
+            showAddUsenet = false
+            selectedDebridAction = nil
+            selectedIndexerAction = nil
+            testFeedback = [:]
+        }
+        syncToggles()
+    }
+
+    private func finishSave(_ group: ExternalSettingsForm.Group, sent: ExternalSettingsForm.Fields) {
+        form.saveEnded(group, sent: sent, settings: model.externalConfigError == nil ? model.externalSettings : nil)
+    }
+
+    /// These save on each tap, so they hold no draft.
+    private func syncToggles() {
         shareMagnetIndex = isPrivateRouting ? false : cfg.shareMagnetIndex
-        homeRelayEnabled = cfg.homeRelay.enabled
-        homeRelayUrl = cfg.homeRelay.url
         maxResolution = ExternalResolutionCeiling(rawValue: cfg.ranking.maxResolution) ?? .r2160p
         preferCached = cfg.ranking.preferCached
         preferHdr = cfg.ranking.preferHdr
@@ -2129,64 +2165,74 @@ struct ExternalProvidersSettingsSection: View {
 
     private func removeDebrid(_ id: String) async {
         let next = cfg.debrid.filter { $0.id != id }.map { $0.toPayload() }
-        _ = await model.updateExternalConfig(["debrid": next], successMessage: "Debrid provider removed.")
+        _ = await model.updateExternalConfig(["debrid": next], successMessage: "Debrid provider removed.", from: form.owner)
     }
 
     private func removeIndexer(_ id: String) async {
         let next = cfg.indexers.filter { $0.id != id }.map { $0.toPayload() }
-        _ = await model.updateExternalConfig(["indexers": next], successMessage: "Indexer removed.")
+        _ = await model.updateExternalConfig(["indexers": next], successMessage: "Indexer removed.", from: form.owner)
     }
 
     private func removeUsenetServer(_ id: String) async {
         let servers = cfg.usenet.servers.filter { $0.id != id }.map { $0.toPayload() }
         _ = await model.updateExternalConfig(
             ["usenet": ["servers": servers, "bridge": cfg.usenet.bridge.toPayload()]],
-            successMessage: "Usenet server removed."
+            successMessage: "Usenet server removed.",
+            from: form.owner
         )
     }
 
     private func saveUsenetBridge() async {
-        let trimmedKey = bridgeApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedKey = form.draft.bridgeApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let bridgePayload = UsenetBridgeConfig(
-            enabled: bridgeEnabled,
-            type: bridgeType.rawValue,
-            url: bridgeUrl.trimmingCharacters(in: .whitespacesAndNewlines),
+            enabled: form.draft.bridgeEnabled,
+            type: form.draft.bridgeType.rawValue,
+            url: form.draft.bridgeUrl.trimmingCharacters(in: .whitespacesAndNewlines),
             hasApiKey: cfg.usenet.bridge.hasApiKey
         ).toPayload(apiKeyOverride: trimmedKey.isEmpty ? nil : trimmedKey)
         let servers = cfg.usenet.servers.map { $0.toPayload() }
+        let sent = form.draft
         let ok = await model.updateExternalConfig(
             ["usenet": ["servers": servers, "bridge": bridgePayload]],
-            successMessage: "Usenet bridge saved."
+            successMessage: "Usenet bridge saved.",
+            from: form.owner
         )
-        if ok { bridgeApiKey = "" }
+        if ok { finishSave(.bridge, sent: sent) }
     }
 
     private func saveTorrentConfig() async {
-        let parsedCacheMb = Int(torrentCacheMaxMb.trimmingCharacters(in: .whitespacesAndNewlines)) ?? cfg.torrent.cacheMaxMb
-        let parsedUpload = Int(torrentMaxUploadKbps.trimmingCharacters(in: .whitespacesAndNewlines)) ?? cfg.torrent.maxUploadKbps
-        let parsedRatio = Double(torrentSeedRatioLimit.trimmingCharacters(in: .whitespacesAndNewlines)) ?? cfg.torrent.seedRatioLimit
+        let parsedCacheMb = Int(form.draft.torrentCacheMaxMb.trimmingCharacters(in: .whitespacesAndNewlines)) ?? cfg.torrent.cacheMaxMb
+        let parsedUpload = Int(form.draft.torrentMaxUploadKbps.trimmingCharacters(in: .whitespacesAndNewlines)) ?? cfg.torrent.maxUploadKbps
+        let parsedRatio = Double(form.draft.torrentSeedRatioLimit.trimmingCharacters(in: .whitespacesAndNewlines)) ?? cfg.torrent.seedRatioLimit
         let payload = TorrentEngineConfig(
-            enabled: torrentEnabled,
-            engineUrl: torrentEngineUrl.trimmingCharacters(in: .whitespacesAndNewlines),
+            enabled: form.draft.torrentEnabled,
+            engineUrl: form.draft.torrentEngineUrl.trimmingCharacters(in: .whitespacesAndNewlines),
             cacheMaxMb: max(64, min(32768, parsedCacheMb)),
-            maxConnections: max(8, min(256, torrentMaxConnections)),
-            seedingEnabled: torrentSeedingEnabled,
+            maxConnections: max(8, min(256, form.draft.torrentMaxConnections)),
+            seedingEnabled: form.draft.torrentSeedingEnabled,
             maxUploadKbps: max(0, min(1_000_000, parsedUpload)),
             seedRatioLimit: max(0.0, min(100.0, parsedRatio)),
-            dhtEnabled: isPrivateRouting ? false : torrentDhtEnabled
+            dhtEnabled: isPrivateRouting ? false : form.draft.torrentDhtEnabled
         ).toPayload()
-        _ = await model.updateExternalConfig(["torrent": payload], successMessage: "BitTorrent settings saved.")
+        let sent = form.draft
+        let ok = await model.updateExternalConfig(
+            ["torrent": payload], successMessage: "BitTorrent settings saved.", from: form.owner
+        )
+        if ok { finishSave(.torrent, sent: sent) }
     }
 
     private func saveHomeRelayConfig() async {
-        let trimmedToken = homeRelayToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedToken = form.draft.homeRelayToken.trimmingCharacters(in: .whitespacesAndNewlines)
         let payload = HomeRelayConfig(
-            enabled: homeRelayEnabled,
-            url: homeRelayUrl.trimmingCharacters(in: .whitespacesAndNewlines),
+            enabled: form.draft.homeRelayEnabled,
+            url: form.draft.homeRelayUrl.trimmingCharacters(in: .whitespacesAndNewlines),
             hasApiToken: cfg.homeRelay.hasApiToken
         ).toPayload(apiTokenOverride: trimmedToken.isEmpty ? nil : trimmedToken)
-        let ok = await model.updateExternalConfig(["homeRelay": payload], successMessage: "Home relay settings saved.")
-        if ok { homeRelayToken = "" }
+        let sent = form.draft
+        let ok = await model.updateExternalConfig(
+            ["homeRelay": payload], successMessage: "Home relay settings saved.", from: form.owner
+        )
+        if ok { finishSave(.homeRelay, sent: sent) }
     }
 
     private func saveRankingConfig() async {
@@ -2201,7 +2247,7 @@ struct ExternalProvidersSettingsSection: View {
         next.preferCached = preferCached
         next.preferHdr = preferHdr
         next.excludeCam = excludeCam
-        _ = await model.updateExternalConfig(["ranking": next.toPayload()])
+        _ = await model.updateExternalConfig(["ranking": next.toPayload()], from: form.owner)
     }
 }
 

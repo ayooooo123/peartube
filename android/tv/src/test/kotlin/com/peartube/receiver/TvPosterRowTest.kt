@@ -151,6 +151,7 @@ class TvPosterRowTest {
         val withVideos = TvPosterRowGeometry(intArrayOf(267, 100, 267), openWidth = 267, gap = gap, viewport = viewport)
         assertEquals(1, withVideos.nearest(posters.center(3)))
         assertEquals(3, posters.nearest(withVideos.center(1)))
+        assertEquals("the middle of a video counts, not its left edge", 1, posters.nearest(withVideos.center(0)))
     }
 
     @Test
@@ -160,6 +161,8 @@ class TvPosterRowTest {
         // A video takes the room of a wide card.
         val mixed = tvPackRows(6, 600.dp) { if (it == 1) 320.dp else 120.dp }
         assertEquals(listOf(0..2, 3..5), mixed)
+        val wideFirst = tvPackRows(6, 500.dp) { if (it == 3) 320.dp else 120.dp }
+        assertEquals("the first card of a later row takes room too", listOf(0..2, 3..4, 5..5), wideFirst)
         assertEquals("wider than the row", listOf(0..0, 1..1), tvPackRows(2, 100.dp) { 320.dp })
         assertTrue(tvPackRows(0, 852.dp) { poster }.isEmpty())
     }

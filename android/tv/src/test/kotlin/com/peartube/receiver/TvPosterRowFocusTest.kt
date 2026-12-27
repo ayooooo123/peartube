@@ -28,11 +28,13 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.junit4.ComposeTestRule
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.requestFocus
@@ -540,11 +542,21 @@ class TvBrowseScreensTest private constructor(private val compose: ComposeTestRu
         ReflectionHelpers.setField(availability, "onActiveChanged", ignore)
         val model = model()
         show { TvRootScreen(model = model) }
-        for (tab in listOf(TvTab.Listen, TvTab.Discover, TvTab.Account)) {
+        // Each text is on that tab's screen only. Home is last: it is open at the start.
+        val screens = listOf(
+            TvTab.Library to "Movies (12)",
+            TvTab.Listen to "Albums (0)",
+            TvTab.Discover to "Popular Grid",
+            TvTab.Search to "Search All",
+            TvTab.Account to "Account & TV Settings",
+            TvTab.Home to "Continue watching",
+        )
+        for ((tab, text) in screens) {
             rule.runOnIdle { model.selectTab(tab) }
             rule.waitForIdle()
             capture("tv-${tab.name.lowercase()}")
             assertEquals(tab, model.navState.value.activeTab)
+            rule.onNodeWithText(text).assertIsDisplayed()
         }
     }
 }

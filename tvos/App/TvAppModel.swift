@@ -5,11 +5,15 @@ import SwiftUI
 
 enum TvTab: String, CaseIterable, Identifiable, Hashable {
     case home = "Home"
-    case library = "Library"
+    case watch = "Watch"
+    case listen = "Listen"
     case discover = "Discover"
     case search = "Search"
-    case providers = "Providers"
     case account = "Account"
+    case providers = "Providers"
+
+    /// Text tabs in the top bar. Account and Providers share the account icon.
+    static let bar: [TvTab] = [.home, .watch, .listen, .discover, .search]
 
     var id: String { rawValue }
     var label: String { rawValue }
@@ -19,7 +23,6 @@ enum TvLibraryFilter: String, CaseIterable, Identifiable {
     case movies = "Movies"
     case shows = "TV Shows"
     case clips = "Clips"
-    case music = "Music"
     case history = "History"
 
     var id: String { rawValue }
@@ -45,6 +48,14 @@ enum TvRoute: Hashable {
         genre: String
     )
     case watchHistory
+    /// An album's tracks or a show's saved episodes, by `TvLibraryCollection.id`.
+    case collection(id: String)
+
+    /// Screens that keep their scroll position and card while another one covers them.
+    var staysInPlace: Bool {
+        if case .titleDetail = self { return false }
+        return true
+    }
 }
 
 struct TvStagePreview: Hashable {
@@ -76,13 +87,6 @@ struct TvQuickAction: Identifiable {
         self.primary = primary
         self.action = action
     }
-}
-
-struct TvQuickActionMenu: Identifiable {
-    let id = UUID()
-    let title: String
-    let subtitle: String
-    let actions: [TvQuickAction]
 }
 
 struct TvPlaybackSession: Identifiable, Hashable {
@@ -144,7 +148,6 @@ final class TvAppModel: ObservableObject {
     // Navigation
     @Published var activeTab: TvTab = .home
     @Published var routeStack: [TvRoute] = []
-    @Published var quickMenu: TvQuickActionMenu?
     @Published var activePlayback: TvPlaybackSession?
     weak var activeVideoController: TvPlayerController?
 
@@ -277,7 +280,9 @@ final class TvAppModel: ObservableObject {
     static func resolveRemoteTab(_ raw: String) -> TvTab? {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "home": return .home
-        case "library": return .library
+        // Phones that know the older tab names still send "library".
+        case "watch", "library": return .watch
+        case "listen": return .listen
         case "discover": return .discover
         case "search": return .search
         case "providers", "settings": return .providers
@@ -289,7 +294,7 @@ final class TvAppModel: ObservableObject {
     func remoteStateDictionary() -> [String: Any] {
         let tabs = TvTab.allCases.map { $0.rawValue.lowercased() }
         let currentTabName = activeTab.rawValue.lowercased()
-        let canBack = activePlayback != nil || musicPlayer.state.expanded || !routeStack.isEmpty || showSourcesSheet || quickMenu != nil
+        let canBack = activePlayback != nil || musicPlayer.state.expanded || !routeStack.isEmpty || showSourcesSheet
         let caps = ["dpad", "tabs", "search", "media"]
 
         if let video = activePlayback {
@@ -360,7 +365,6 @@ final class TvAppModel: ObservableObject {
             streamUrl: req.streamUrl
         ) {
             stopPlayback()
-            quickMenu = nil
             musicPlayer.loadCastMusic(
                 streamUrl: req.streamUrl,
                 title: req.title,
@@ -534,9 +538,17 @@ final class TvAppModel: ObservableObject {
         activeDetailRouteKey = ""
         if tab == .discover {
             Task { await refreshDiscover(force: false) }
-        } else if tab == .library {
+        } else if tab == .watch || tab == .listen {
             Task { await refreshRelayAndLibrary() }
         }
+    }
+
+    var canNavigateBack: Bool {
+        showSourcesSheet || !routeStack.isEmpty || activeTab != .home
+    }
+
+    func showCastHelp() {
+        showToast("Open PearTube on your phone, tap Cast and pick “\(castReceiver.deviceName)”.")
     }
 
     func pushRoute(_ route: TvRoute) {
@@ -547,10 +559,6 @@ final class TvAppModel: ObservableObject {
     func navigateBack() -> Bool {
         if showSourcesSheet {
             showSourcesSheet = false
-            return true
-        }
-        if quickMenu != nil {
-            quickMenu = nil
             return true
         }
         if !routeStack.isEmpty {
@@ -1440,8 +1448,8 @@ final class TvAppModel: ObservableObject {
         preserveQueue: Bool = false
     ) {
         if entry.isAudio {
-            let audioEntries = libraryEntries.filter { $0.isAudio }
-            let tracks = (audioEntries.isEmpty ? [entry] : audioEntries).map { e in
+            let album = TvBrowseLogic.albums(libraryEntries).first { $0.entries.contains(entry) }
+            let tracks = (album?.entries ?? [entry]).map { e in
                 let meta = TvMusicCastLogic.parseMetadata(
                     title: e.trackTitle.isEmpty ? e.title : e.trackTitle,
                     artist: e.artist,

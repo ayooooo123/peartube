@@ -59,13 +59,17 @@ struct TvPosterSize: Equatable {
     let gap: CGFloat
     /// How many cards fill the width with one of them open.
     let columns: Int
+    /// Album art keeps its shape and never opens.
+    var isSquare = false
 
-    var posterWidth: CGFloat { (height * 2 / 3).rounded() }
-    var openWidth: CGFloat { (height * 16 / 9).rounded() }
+    var posterWidth: CGFloat { isSquare ? height : (height * 2 / 3).rounded() }
+    var openWidth: CGFloat { isSquare ? height : (height * 16 / 9).rounded() }
 
     static let home = TvPosterSize(height: 225, gap: 36, columns: 8)
     static let browse = TvPosterSize(height: 270, gap: 24, columns: 7)
     static let large = TvPosterSize(height: 360, gap: 26, columns: 5)
+    static let homeAlbum = TvPosterSize(height: 225, gap: 36, columns: 6, isSquare: true)
+    static let album = TvPosterSize(height: 264, gap: 24, columns: 6, isSquare: true)
 }
 
 enum TvPosterMotion {
@@ -75,18 +79,30 @@ enum TvPosterMotion {
 
 // MARK: - Focus Memory
 
-/// Remembers the card each row was left on, and the last row that held focus. Survives a screen
-/// being rebuilt.
+/// Remembers the card each row was left on, and the last row that held focus on each screen.
+/// Survives a screen being rebuilt.
 @MainActor
 final class TvRowMemory {
     static let shared = TvRowMemory()
     var cards: [String: (id: String, index: Int)] = [:]
-    var lastRow: String?
+    var lastRow: [String: String] = [:]
 
     /// The card the row was left on, or the one that took its place.
     static func landing(ids: [String], left: (id: String, index: Int)?) -> String? {
         guard let left else { return ids.first }
         return ids.contains(left.id) ? left.id : ids.indices.contains(left.index) ? ids[left.index] : ids.last
+    }
+}
+
+private struct TvScreenIdKey: EnvironmentKey {
+    static let defaultValue = ""
+}
+
+extension EnvironmentValues {
+    /// Screens stay in place under one another. This tells `TvRowMemory` which one a row is on.
+    var tvScreenId: String {
+        get { self[TvScreenIdKey.self] }
+        set { self[TvScreenIdKey.self] = newValue }
     }
 }
 
@@ -106,6 +122,11 @@ struct TvPosterRowItem: Identifiable, Equatable {
     var badge: String = ""
     var mark: Mark?
     var progress: Double = 0
+
+    var spokenLabel: String {
+        let marked = mark.map { $0 == .watched ? "Watched" : "In library" } ?? ""
+        return [title, badge, meta, marked].filter { !$0.isEmpty }.joined(separator: ", ")
+    }
 }
 
 /// A row of 2:3 posters where only the focused card opens to 16:9, at the same height.
@@ -118,6 +139,8 @@ struct TvPosterRow: View {
     /// Names the row in `TvRowMemory`. Keep it the same each time the row is shown.
     let id: String
     var title: String = ""
+    /// What the remote does here. Shown beside the title while the row has focus.
+    var hint: String = ""
     let items: [TvPosterRowItem]
     var size: TvPosterSize = .home
     var captions: Captions = .none
@@ -129,6 +152,9 @@ struct TvPosterRow: View {
     let onSelect: (TvPosterRowItem) -> Void
     var actions: (TvPosterRowItem) -> [TvQuickAction] = { _ in [] }
     var onSeeAll: (() -> Void)?
+    var seeAllLabel: String = "See all"
+    /// Nil shows the row title.
+    var seeAllDetail: String?
 
     @FocusState private var focusedId: String?
     @State private var openId: String?
@@ -137,6 +163,7 @@ struct TvPosterRow: View {
     @State private var scroll: CGFloat = 0
     @State private var viewport: CGFloat = 1920
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.tvScreenId) private var screenId
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var geometry: TvPosterRowGeometry {
@@ -159,6 +186,15 @@ struct TvPosterRow: View {
         VStack(alignment: .leading, spacing: 28) {
             if !title.isEmpty {
                 TvRowTitle(title)
+                    .overlay(alignment: .trailing) {
+                        if focusedId != nil && !hint.isEmpty {
+                            Text(hint)
+                                .font(.system(size: 24, weight: .semibold))
+                                .foregroundStyle(TvColor.ink)
+                                .padding(.trailing, TvLayout.gutter)
+                                .accessibilityHidden(true)
+                        }
+                    }
             }
             ZStack(alignment: .topLeading) {
                 ForEach(mountedCards(geometry)) { card in
@@ -183,12 +219,12 @@ struct TvPosterRow: View {
             settle(focus: focusedId ?? entry, open: openId, animated: false)
             // The focused card was removed: its neighbour takes the focus, not the top of the screen.
             let memory = TvRowMemory.shared
-            if memory.lastRow == id, let left = memory.cards[id]?.id, left != Self.seeAllId, !ids.contains(left) {
+            if memory.lastRow[screenId] == id, let left = memory.cards[id]?.id, left != Self.seeAllId, !ids.contains(left) {
                 restoreFocus()
             }
         }
         .onChange(of: isEnabled) { _, enabled in
-            if enabled && TvRowMemory.shared.lastRow == id { restoreFocus() }
+            if enabled && TvRowMemory.shared.lastRow[screenId] == id { restoreFocus() }
         }
         .task(id: focusedId) { await openWhenArtIsReady() }
     }
@@ -228,10 +264,16 @@ struct TvPosterRow: View {
                     Button(action.label, action: action.action)
                 }
             }
-            .accessibilityLabel([item.title, item.badge, item.meta].filter { !$0.isEmpty }.joined(separator: ", "))
+            .accessibilityLabel(item.spokenLabel)
             .accessibilityIdentifier("card.\(id).\(card.index)")
         } else if let onSeeAll {
-            TvSeeAllPosterCard(shelfTitle: title, width: size.posterWidth, height: size.height, onSelect: onSeeAll)
+            TvSeeAllPosterCard(
+                label: seeAllLabel,
+                detail: seeAllDetail ?? title,
+                width: size.posterWidth,
+                height: size.height,
+                onSelect: onSeeAll
+            )
                 .focused($focusedId, equals: Self.seeAllId)
                 .accessibilityIdentifier("card.\(id).see-all")
         }
@@ -251,7 +293,7 @@ struct TvPosterRow: View {
             return
         }
         TvRowMemory.shared.cards[id] = (cardId, index)
-        TvRowMemory.shared.lastRow = id
+        TvRowMemory.shared.lastRow[screenId] = id
         let item = items.first { $0.id == cardId }
         let ready = item.map { TvArtworkCache.shared.cached($0.wideUrl) != nil } ?? false
         settle(focus: cardId, open: ready ? cardId : nil)
@@ -294,9 +336,9 @@ struct TvPosterGrid: View {
     var onFocus: (TvPosterRowItem, Int) -> Void = { _, _ in }
     let onSelect: (TvPosterRowItem) -> Void
     var actions: (TvPosterRowItem) -> [TvQuickAction] = { _ in [] }
+    var size: TvPosterSize = .browse
 
     @State private var column = 0
-    private let size = TvPosterSize.browse
 
     var body: some View {
         // With exactly this many cards a row never scrolls sideways.

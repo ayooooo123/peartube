@@ -49,107 +49,141 @@ struct TvAsyncImageView: View {
     }
 }
 
-// MARK: - Floating Frosted-Glass Top Navigation Bar (Apple TV+ / Velvet Style)
+// MARK: - Top Navigation Bar
 
 struct TvTopNavBar: View {
     let activeTab: TvTab
-    let relayConnected: Bool
-    let peerCount: Int
     let onSelectTab: (TvTab) -> Void
-    @ObservedObject var clock: TvClockTicker
-    var musicState: TvMusicPlayerState = TvMusicPlayerState()
+    var musicState = TvMusicPlayerState()
     var onOpenMusicPlayer: () -> Void = {}
+    let onOpenCastHelp: () -> Void
+
+    @FocusState private var focusedTab: TvTab?
+
+    /// The item that Up lands on. Account and Providers are both behind the account icon.
+    private var selected: TvTab { TvTab.bar.contains(activeTab) ? activeTab : .account }
 
     var body: some View {
-        HStack(spacing: 16) {
-            HStack(spacing: 10) {
-                Circle()
-                    .fill(TvColor.brand)
-                    .frame(width: 14, height: 14)
-                Text("peartube")
-                    .font(.system(size: 28, weight: .heavy, design: .rounded))
-                    .foregroundStyle(.white)
+        HStack(spacing: 0) {
+            HStack(spacing: 16) {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 25, weight: .black))
+                    .foregroundStyle(TvColor.bg)
+                    .frame(width: 50, height: 50)
+                    .background(TvColor.brand, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                Text("PearTube")
+                    .font(.system(size: 36, weight: .bold))
+                    .foregroundStyle(TvColor.ink)
                     .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .fixedSize()
             }
+            .frame(width: 394, alignment: .leading)
 
-            Spacer(minLength: 8)
-
-            HStack(spacing: 6) {
-                ForEach(TvTab.allCases) { tab in
-                    TvTopNavPill(
+            HStack(spacing: 20) {
+                ForEach(TvTab.bar) { tab in
+                    TvTopNavItem(
                         label: tab.label,
-                        selected: activeTab == tab,
+                        selected: selected == tab,
+                        isFocused: focusedTab == tab,
                         onSelect: { onSelectTab(tab) }
                     )
+                    .focused($focusedTab, equals: tab)
+                    .accessibilityIdentifier("nav.\(tab.label.lowercased())")
                 }
             }
-            .padding(6)
-            .background(.ultraThinMaterial, in: Capsule())
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 16)
 
-            HStack(spacing: 12) {
+            HStack(spacing: 28) {
                 if musicState.isActive && !musicState.expanded {
-                    TvMusicTopNavPill(
-                        state: musicState,
-                        onOpenPlayer: onOpenMusicPlayer
-                    )
+                    TvMusicTopNavPill(state: musicState, onOpenPlayer: onOpenMusicPlayer)
                 }
-
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(relayConnected ? TvColor.ok : TvColor.dim)
-                        .frame(width: 10, height: 10)
-                    Text(relayConnected ? (peerCount > 0 ? "\(peerCount) peers" : "Relay") : "Catalog")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(TvColor.ink.opacity(0.85))
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(TvColor.raised.opacity(0.76), in: Capsule())
-
-                Text(clock.wallClockText)
-                    .font(.system(size: 22, weight: .semibold))
-                    .foregroundStyle(TvColor.ink.opacity(0.92))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                TvTopNavIcon(
+                    symbol: "airplayvideo",
+                    label: musicState.isActive && musicState.isCast ? "Casting" : "Cast",
+                    onSelect: onOpenCastHelp
+                )
+                .accessibilityIdentifier("nav.cast")
+                TvTopNavIcon(
+                    symbol: "person",
+                    label: "Account",
+                    selected: selected == .account,
+                    onSelect: { onSelectTab(.account) }
+                )
+                .focused($focusedTab, equals: .account)
+                .accessibilityIdentifier("nav.account")
             }
         }
-        .padding(.horizontal, 60)
-        .padding(.top, 26)
-        .padding(.bottom, 12)
+        .padding(.horizontal, TvLayout.gutter)
+        .padding(.top, 50)
+        .padding(.bottom, 8)
         .focusSection()
+        .defaultFocus($focusedTab, selected, priority: .userInitiated)
     }
 }
 
-private struct TvTopNavPill: View {
+private struct TvTopNavItem: View {
     let label: String
     let selected: Bool
+    let isFocused: Bool
+    let onSelect: () -> Void
+
+    var body: some View {
+        Button(action: onSelect) {
+            Text(label)
+                .font(.system(size: 32, weight: .semibold))
+                .foregroundStyle(isFocused ? TvColor.pearlInk : (selected ? .white : TvColor.ink.opacity(0.78)))
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 24)
+                .frame(height: 60)
+                .background(isFocused ? TvColor.pearl : .clear, in: Capsule())
+                .overlay(alignment: .bottom) {
+                    if selected && !isFocused {
+                        Capsule()
+                            .fill(TvColor.brand)
+                            .frame(height: 5)
+                            .padding(.horizontal, 24)
+                            .offset(y: 4)
+                    }
+                }
+        }
+        .buttonStyle(TvPlainCardButtonStyle())
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+/// Icon button whose name shows below it while it has focus.
+private struct TvTopNavIcon: View {
+    let symbol: String
+    let label: String
+    var selected: Bool = false
     let onSelect: () -> Void
     @FocusState private var isFocused: Bool
 
     var body: some View {
         Button(action: onSelect) {
-            Text(label)
-                .font(.system(size: 20, weight: (isFocused || selected) ? .bold : .medium))
-                .foregroundStyle(isFocused ? TvColor.pearlInk : (selected ? .white : TvColor.ink.opacity(0.76)))
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 18)
-                .padding(.vertical, 9)
-                .background(
-                    isFocused ? TvColor.pearl : (selected ? Color.white.opacity(0.16) : Color.clear),
-                    in: Capsule()
+            Image(systemName: symbol)
+                .font(.system(size: 30, weight: .semibold))
+                .foregroundStyle(isFocused ? TvColor.pearlInk : TvColor.ink)
+                .frame(width: 66, height: 66)
+                .background(isFocused ? TvColor.pearl : TvColor.raised.opacity(0.86), in: Circle())
+                .overlay(
+                    Circle().strokeBorder(selected && !isFocused ? TvColor.brand : .clear, lineWidth: TvStroke.tvFocus)
                 )
+                .overlay(alignment: .bottom) {
+                    if isFocused {
+                        Text(label)
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundStyle(TvColor.ink)
+                            .fixedSize()
+                            .offset(y: 30)
+                    }
+                }
         }
         .buttonStyle(TvPlainCardButtonStyle())
         .focused($isFocused)
-        .scaleEffect(isFocused ? 1.05 : 1.0)
-        .animation(.easeOut(duration: 0.14), value: isFocused)
-        .accessibilityIdentifier("nav.\(label.lowercased())")
+        .accessibilityLabel(label)
     }
 }
 
@@ -250,268 +284,134 @@ struct TvClearLogo: View {
     }
 }
 
+/// Title, facts and description of the focused card. Its height never changes, so the rows below
+/// stay where they are.
 struct TvFocusStageHeader: View {
-    let stage: TvStagePreview
-    @ObservedObject var clock: TvClockTicker
-    var maxDescriptionLines: Int = 2
-    var compact: Bool = false
+    static let height: CGFloat = 238
 
-    private var factsLine: String {
+    let stage: TvStagePreview
+
+    private var facts: String {
         var parts: [String] = []
+        if !stage.subtitle.isEmpty { parts.append(stage.subtitle) }
         if let year = stage.year, year > 0 { parts.append(String(year)) }
-        if let runtimeMs = stage.runtimeMs, runtimeMs > 0 {
-            parts.append(TvClockLogic.formatDurationShort(runtimeMs))
+        if !stage.genres.isEmpty { parts.append(stage.genres.prefix(2).joined(separator: ", ")) }
+        if let remaining = stage.remainingMs, remaining > 0 {
+            parts.append("\(TvClockLogic.formatDurationShort(remaining)) left")
+        } else if let runtime = stage.runtimeMs, runtime > 0 {
+            parts.append(TvClockLogic.formatDurationShort(runtime))
         }
-        if let rem = stage.remainingMs, rem > 0, rem != stage.runtimeMs {
-            parts.append("\(TvClockLogic.formatDurationShort(rem)) left")
-        }
-        if !stage.rating.isEmpty { parts.append("★ \(stage.rating)") }
         if !stage.badge.isEmpty { parts.append(stage.badge) }
         return parts.joined(separator: "  ·  ")
     }
 
     var body: some View {
-        let effectiveRem = stage.remainingMs ?? stage.runtimeMs
-        let endsAt = clock.endsAtText(remainingMs: effectiveRem)
-
-        VStack(alignment: .leading, spacing: compact ? 8 : 12) {
-            if !stage.eyebrow.isEmpty {
-                Text(stage.eyebrow)
-                    .font(.system(size: 18, weight: .bold))
-                    .tracking(1.6)
-                    .foregroundStyle(TvColor.brandHover)
-            }
-
-            TvClearLogo(logoUrl: stage.logoUrl, fallbackTitle: stage.title, compact: compact)
-
-            if !stage.subtitle.isEmpty {
-                Text(stage.subtitle)
-                    .font(.system(size: 24, weight: .semibold))
-                    .foregroundStyle(TvColor.ink.opacity(0.92))
+        // One large line when the title fits, else two smaller lines.
+        ViewThatFits(in: .horizontal) {
+            details(descriptionLines: 2) {
+                Text(stage.title)
+                    .font(.system(size: 88, weight: .bold))
                     .lineLimit(1)
+                    .fixedSize()
             }
-
-            if !factsLine.isEmpty || endsAt != nil {
-                HStack(spacing: 10) {
-                    if !factsLine.isEmpty {
-                        Text(factsLine)
-                            .font(.system(size: 21, weight: .medium))
-                            .foregroundStyle(TvColor.dim)
-                    }
-                    if let endsAt {
-                        if !factsLine.isEmpty {
-                            Text("·")
-                                .font(.system(size: 21, weight: .medium))
-                                .foregroundStyle(TvColor.dim)
-                        }
-                        Text(endsAt)
-                            .font(.system(size: 21, weight: .bold))
-                            .foregroundStyle(TvColor.ink)
-                    }
-                }
-                .lineLimit(1)
-            }
-
-            if !stage.genres.isEmpty {
-                Text(stage.genres.prefix(3).joined(separator: " · "))
-                    .font(.system(size: 19, weight: .medium))
-                    .foregroundStyle(TvColor.dim.opacity(0.88))
-                    .lineLimit(1)
-            }
-
-            if !stage.description.isEmpty && maxDescriptionLines > 0 {
-                Text(stage.description)
-                    .font(.system(size: 21, weight: .regular))
-                    .foregroundStyle(TvColor.ink.opacity(0.84))
-                    .lineLimit(maxDescriptionLines)
-                    .frame(maxWidth: 960, alignment: .leading)
+            details(descriptionLines: 1) {
+                Text(stage.title)
+                    .font(.system(size: 60, weight: .bold))
+                    .lineLimit(2)
+                    .frame(idealWidth: 0, maxWidth: .infinity, alignment: .leading)
             }
         }
-        .frame(maxWidth: 1040, alignment: .leading)
+        .frame(maxWidth: 960, minHeight: Self.height, maxHeight: Self.height, alignment: .topLeading)
+    }
+
+    private func details(descriptionLines: Int, @ViewBuilder title: () -> some View) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            title().foregroundStyle(.white)
+            HStack(spacing: 28) {
+                if !stage.rating.isEmpty {
+                    HStack(spacing: 10) {
+                        Image(systemName: "star.fill").font(.system(size: 24))
+                        Text("IMDb \(stage.rating)")
+                    }
+                    .foregroundStyle(TvColor.warn)
+                }
+                Text(facts).foregroundStyle(TvColor.ink)
+            }
+            .font(.system(size: 29, weight: .semibold))
+            .lineLimit(1)
+            Text(stage.description)
+                .font(.system(size: 28, weight: .medium))
+                .foregroundStyle(TvColor.ink)
+                .lineLimit(descriptionLines)
+                .frame(idealWidth: 0, maxWidth: .infinity, alignment: .leading)
+        }
     }
 }
 
-// MARK: - Editorial Cards (2:3 Poster, 16:9 Recently Watched, Trailing See All)
+/// Wide art in the top right corner that fades into the background before the rows start.
+struct TvStageBackdrop: View {
+    let backdropUrl: String
+    let fallbackPosterUrl: String
 
-struct TvPosterCard: View {
-    let item: TvCatalogItem
-    var width: CGFloat = 216
-    var showLabels: Bool = false
-    let onFocus: () -> Void
-    let onSelect: () -> Void
-    var onContextAction: (() -> Void)? = nil
-
-    @FocusState private var isFocused: Bool
+    @State private var image: UIImage?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Button(action: onSelect) {
-            VStack(alignment: .leading, spacing: 10) {
-                ZStack(alignment: .topTrailing) {
-                    TvAsyncImageView(
-                        urlString: item.poster,
-                        fallbackTitle: item.title,
-                        seed: item.imdbId.hashValue
-                    )
-                    .frame(width: width, height: width * 1.5)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(isFocused ? Color.white : TvColor.artEdge, lineWidth: isFocused ? TvStroke.tvFocus : TvStroke.hairline)
-                    )
-
-                    if item.libraryCopies > 0 {
-                        Text(item.savedLocally ? "Saved" : "Library")
-                            .font(.system(size: 15, weight: .bold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(TvColor.bg.opacity(0.82), in: RoundedRectangle(cornerRadius: 8))
-                            .padding(10)
-                    }
-                }
-                .shadow(color: Color.black.opacity(isFocused ? 0.65 : 0.25), radius: isFocused ? 24 : 8, y: isFocused ? 12 : 4)
-
-                if showLabels {
-                    Text(item.title)
-                        .font(.system(size: 20, weight: isFocused ? .bold : .semibold))
-                        .foregroundStyle(isFocused ? .white : TvColor.ink.opacity(0.90))
-                        .lineLimit(1)
-                        .frame(width: width, alignment: .leading)
-
-                    let meta = [item.year.map(String.init), item.rating.isEmpty ? nil : "★ \(item.rating)"]
-                        .compactMap { $0 }
-                        .joined(separator: " · ")
-                    if !meta.isEmpty {
-                        Text(meta)
-                            .font(.system(size: 17, weight: .medium))
-                            .foregroundStyle(TvColor.dim)
-                            .lineLimit(1)
-                            .frame(width: width, alignment: .leading)
-                    }
-                }
+        ZStack(alignment: .topTrailing) {
+            TvColor.bg
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: 1240, height: 480, alignment: .top)
+                    .clipped()
+                    .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.45)], startPoint: .leading, endPoint: .trailing))
+                    .mask(LinearGradient(stops: [.init(color: .black, location: 0.55), .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom))
+                    .id(ObjectIdentifier(image))
+                    .transition(.opacity)
             }
         }
-        .buttonStyle(TvPlainCardButtonStyle())
-        .focused($isFocused)
-        .scaleEffect(isFocused ? 1.06 : 1.0)
-        .animation(.easeOut(duration: 0.16), value: isFocused)
-        .onChange(of: isFocused) { _, focused in
-            if focused { onFocus() }
-        }
-        .contextMenu {
-            if let onContextAction {
-                Button("Quick Actions", action: onContextAction)
-            }
+        .ignoresSafeArea()
+        .accessibilityHidden(true)
+        .task(id: "\(backdropUrl)|\(fallbackPosterUrl)") {
+            var loaded = await TvArtworkCache.shared.load(backdropUrl)
+            if loaded == nil { loaded = await TvArtworkCache.shared.load(fallbackPosterUrl) }
+            guard !Task.isCancelled else { return }
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.3)) { image = loaded }
         }
     }
 }
 
-struct TvRecentWatchCard: View {
-    let item: TvRecentWatchItem
-    let relayUrl: String?
-    var width: CGFloat = 390
-    var metaLine: String = ""
-    let onFocus: () -> Void
-    let onSelect: () -> Void
-    var onContextAction: (() -> Void)? = nil
-
-    @FocusState private var isFocused: Bool
-
-    private var badgeText: String {
-        if let rem = item.remainingMs {
-            return "\(TvClockLogic.formatDurationShort(rem)) left"
-        }
-        if let s = item.season, let e = item.episode {
-            return String(format: "S%02dE%02d", s, e)
-        }
-        return item.source.isEmpty ? "Watched" : item.source
-    }
+/// One line about the focused card of a grid, with its place in the list.
+struct TvFocusLine: View {
+    let title: String
+    let meta: String
+    var position: (index: Int, count: Int)?
 
     var body: some View {
-        let imageUrl: String = {
-            if !item.thumbnailUrl.isEmpty {
-                return TvArtworkURL.resolveLoopbackURL(item.thumbnailUrl, relayUrl: relayUrl)
-            }
-            return TvArtworkURL.backdropURL(rawUrl: item.backdropUrl, imdbOrId: item.imdbId, relayUrl: relayUrl)
-        }()
-
-        Button(action: onSelect) {
-            VStack(alignment: .leading, spacing: 10) {
-                ZStack(alignment: .bottomLeading) {
-                    TvAsyncImageView(
-                        urlString: imageUrl,
-                        fallbackTitle: item.title,
-                        seed: item.id.hashValue
-                    )
-                    .frame(width: width, height: width * 9.0 / 16.0)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-
-                    VStack {
-                        HStack {
-                            Spacer()
-                            Text(badgeText)
-                                .font(.system(size: 16, weight: .bold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 5)
-                                .background(TvColor.bg.opacity(0.82), in: RoundedRectangle(cornerRadius: 8))
-                                .padding(12)
-                        }
-                        Spacer()
-                    }
-
-                    if item.progressFraction > 0.01 {
-                        ZStack(alignment: .leading) {
-                            Rectangle()
-                                .fill(Color.black.opacity(0.55))
-                                .frame(width: width, height: 6)
-                            Rectangle()
-                                .fill(TvColor.brand)
-                                .frame(width: max(12, width * item.progressFraction), height: 6)
-                        }
-                        .clipShape(RoundedRectangle(cornerRadius: 3))
-                    }
-                }
-                .frame(width: width, height: width * 9.0 / 16.0)
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(isFocused ? Color.white : TvColor.artEdge, lineWidth: isFocused ? TvStroke.tvFocus : TvStroke.hairline)
-                )
-                .shadow(color: Color.black.opacity(isFocused ? 0.65 : 0.25), radius: isFocused ? 22 : 8, y: isFocused ? 10 : 4)
-
-                Text(item.title)
-                    .font(.system(size: 21, weight: isFocused ? .bold : .semibold))
-                    .foregroundStyle(isFocused ? .white : TvColor.ink.opacity(0.92))
-                    .lineLimit(1)
-                    .frame(width: width, alignment: .leading)
-
-                if !metaLine.isEmpty {
-                    Text(metaLine)
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(TvColor.dim)
-                        .lineLimit(1)
-                        .frame(width: width, alignment: .leading)
-                }
+        HStack(spacing: 18) {
+            Text(title)
+                .font(.system(size: 30, weight: .bold))
+                .foregroundStyle(.white)
+            Text(meta)
+                .font(.system(size: 24, weight: .semibold))
+                .foregroundStyle(TvColor.ink.opacity(0.88))
+            Spacer(minLength: 16)
+            if let position {
+                TvPositionCounter(currentIndex: position.index, totalCount: position.count)
             }
         }
-        .buttonStyle(TvPlainCardButtonStyle())
-        .focused($isFocused)
-        .scaleEffect(isFocused ? 1.05 : 1.0)
-        .animation(.easeOut(duration: 0.16), value: isFocused)
-        .onChange(of: isFocused) { _, focused in
-            if focused { onFocus() }
-        }
-        .contextMenu {
-            if let onContextAction {
-                Button("Quick Actions", action: onContextAction)
-            }
-        }
+        .lineLimit(1)
+        .frame(height: 44)
+        .padding(.horizontal, TvLayout.gutter)
     }
 }
+
+// MARK: - Row End Card
 
 struct TvSeeAllPosterCard: View {
-    let shelfTitle: String
+    let label: String
+    let detail: String
     let width: CGFloat
     let height: CGFloat
     let onSelect: () -> Void
@@ -520,12 +420,16 @@ struct TvSeeAllPosterCard: View {
     var body: some View {
         Button(action: onSelect) {
             VStack(spacing: 10) {
-                Image(systemName: "square.grid.2x2")
-                    .font(.system(size: 32, weight: .semibold))
-                Text("See all")
-                    .font(.system(size: 23, weight: .bold))
+                Text(label)
+                    .font(.system(size: 24, weight: .bold))
+                    .foregroundStyle(TvColor.ink)
+                Text(detail)
+                    .font(.system(size: 20, weight: .medium))
+                    .foregroundStyle(TvColor.dim)
             }
-            .foregroundStyle(TvColor.ink)
+            .lineLimit(3)
+            .multilineTextAlignment(.center)
+            .padding(12)
             .frame(width: width, height: height)
             .background(TvColor.raised, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(
@@ -536,47 +440,11 @@ struct TvSeeAllPosterCard: View {
         }
         .buttonStyle(TvPlainCardButtonStyle())
         .focused($isFocused)
-        .accessibilityLabel("See all, \(shelfTitle)")
+        .accessibilityLabel("\(label), \(detail)")
     }
 }
 
-struct TvWatchHistorySeeAllCard: View {
-    let totalCount: Int
-    var width: CGFloat = 320
-    let onSelect: () -> Void
-    @FocusState private var isFocused: Bool
-
-    var body: some View {
-        Button(action: onSelect) {
-            VStack(alignment: .leading, spacing: 10) {
-                VStack(spacing: 8) {
-                    Text("Watch History")
-                        .font(.system(size: 25, weight: .bold))
-                        .foregroundStyle(isFocused ? TvColor.pearlInk : .white)
-                    Text("\(totalCount) watched ›")
-                        .font(.system(size: 19, weight: .medium))
-                        .foregroundStyle(isFocused ? TvColor.pearlInk.opacity(0.75) : TvColor.dim)
-                }
-                .frame(width: width, height: width * 9.0 / 16.0)
-                .background(isFocused ? TvColor.pearl : TvColor.raised, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(isFocused ? Color.white : .clear, lineWidth: isFocused ? TvStroke.tvFocus : 0)
-                )
-
-                Text("See Full History")
-                    .font(.system(size: 21, weight: isFocused ? .bold : .medium))
-                    .foregroundStyle(isFocused ? .white : TvColor.dim)
-            }
-        }
-        .buttonStyle(TvPlainCardButtonStyle())
-        .focused($isFocused)
-        .scaleEffect(isFocused ? 1.05 : 1.0)
-        .animation(.easeOut(duration: 0.16), value: isFocused)
-    }
-}
-
-// MARK: - Position Counter & Quick Actions Dialog
+// MARK: - Position Counter
 
 struct TvPositionCounter: View {
     let currentIndex: Int
@@ -592,51 +460,3 @@ struct TvPositionCounter: View {
     }
 }
 
-struct TvQuickActionOverlay: View {
-    let menu: TvQuickActionMenu
-    let onDismiss: () -> Void
-
-    var body: some View {
-        ZStack {
-            Color.black.opacity(0.72)
-                .ignoresSafeArea()
-
-            VStack(alignment: .leading, spacing: 20) {
-                HStack(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(menu.title)
-                            .font(.system(size: 32, weight: .bold))
-                            .foregroundStyle(.white)
-                            .lineLimit(2)
-                        if !menu.subtitle.isEmpty {
-                            Text(menu.subtitle)
-                                .font(.system(size: 21, weight: .medium))
-                                .foregroundStyle(TvColor.dim)
-                                .lineLimit(1)
-                        }
-                    }
-                    Spacer()
-                    Button("Close", action: onDismiss)
-                        .buttonStyle(TvActionPillButtonStyle(compact: true))
-                }
-
-                VStack(spacing: 14) {
-                    ForEach(menu.actions) { item in
-                        Button {
-                            onDismiss()
-                            item.action()
-                        } label: {
-                            Text(item.label)
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(TvActionPillButtonStyle(primary: item.primary))
-                    }
-                }
-            }
-            .padding(40)
-            .frame(maxWidth: 740)
-            .tvPanel(cornerRadius: 28)
-        }
-        .onExitCommand(perform: onDismiss)
-    }
-}

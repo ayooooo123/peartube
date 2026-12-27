@@ -25,6 +25,7 @@
 		C3CB618C9851CD5F82865D18 /* TvPosterRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = A73B6BB3519054803D114242 /* TvPosterRow.swift */; };
 		CA43C80811776AE5DA341C05 /* PearTubeTVApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A72381D61FF324E80535120 /* PearTubeTVApp.swift */; };
 		DC8DDE38B8582C0379A18252 /* TvPlaybackContinuity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7490C5C2E8062D1BF206EDD5 /* TvPlaybackContinuity.swift */; };
+		FF6378C7583E91E51E3FA86A /* TvBrowseLogic.swift in Sources */ = {isa = PBXBuildFile; fileRef = 35031B4284E69600AAA06B82 /* TvBrowseLogic.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -48,6 +49,7 @@
 		19BE2F1C79A3FDA1D895C5DC /* TvMediaClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TvMediaClient.swift; sourceTree = "<group>"; };
 		1E9348DA5FB9A7C402A96582 /* TvTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TvTheme.swift; sourceTree = "<group>"; };
 		230E13C5A077193DEDBA19ED /* TvPlaybackContinuityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TvPlaybackContinuityTests.swift; sourceTree = "<group>"; };
+		35031B4284E69600AAA06B82 /* TvBrowseLogic.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TvBrowseLogic.swift; sourceTree = "<group>"; };
 		456114A376F52CE448D9BC57 /* TvMusicPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TvMusicPlayer.swift; sourceTree = "<group>"; };
 		4D5EE57A4BB8118F246CE98D /* PearTubeTVTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = PearTubeTVTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		7490C5C2E8062D1BF206EDD5 /* TvPlaybackContinuity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TvPlaybackContinuity.swift; sourceTree = "<group>"; };
@@ -112,6 +114,7 @@
 			children = (
 				7A72381D61FF324E80535120 /* PearTubeTVApp.swift */,
 				B8007FBD0739382F1A6497DC /* TvAppModel.swift */,
+				35031B4284E69600AAA06B82 /* TvBrowseLogic.swift */,
 				D47668CFA3E1BEBF55051A00 /* TvCastReceiver.swift */,
 				85CB8D0F87D0EDEAED887A12 /* TvCinemaComponents.swift */,
 				F41B37312FDBBB923BA09D05 /* TvCinemaLogic.swift */,
@@ -253,6 +256,7 @@
 				BE273EF78DCB45585EC8C0C7 /* GeneratedTokens.swift in Sources */,
 				CA43C80811776AE5DA341C05 /* PearTubeTVApp.swift in Sources */,
 				4718C8776752F13059B7D214 /* TvAppModel.swift in Sources */,
+				FF6378C7583E91E51E3FA86A /* TvBrowseLogic.swift in Sources */,
 				58CD417F20351BE55571E5DB /* TvCastReceiver.swift in Sources */,
 				51A6652A18975388985F4ECB /* TvCinemaComponents.swift in Sources */,
 				9F52D4BA04A6DCD48A9C7EA9 /* TvCinemaLogic.swift in Sources */,

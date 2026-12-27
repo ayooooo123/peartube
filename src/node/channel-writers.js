@@ -1,16 +1,12 @@
 // Writer role queries and owner grant/revoke operations for a primary channel Autobee.
 import b4a from 'b4a'
-import { logger } from '#logger'
 import { HEX64, ROLES, cleanText } from '../protocol.js'
 
 const VIEW_READ_TIMEOUT_MS = 5_000
 const isViewUnavailable = (err) =>
   err?.code === 'REQUEST_TIMEOUT' || err?.code === 'BLOCK_NOT_AVAILABLE'
 
-export function createChannelWriters(
-  ctx,
-  { channel, primaryKey, isGuest, applied, append, currentChannelEpoch }
-) {
+export function createChannelWriters(ctx, { channel, primaryKey, isGuest, applied, append }) {
   async function viewGetBounded(key) {
     try {
       return await channel.view.get(key, { timeout: VIEW_READ_TIMEOUT_MS })
@@ -109,27 +105,7 @@ export function createChannelWriters(
     return { granted: true, writer: wHex, role, alias: cleanAlias, indexer: promoteIndexer }
   }
 
-  // Rotates the subscriber pass once a removal landed. A failure cannot undo the removal, so it does not throw: the
-  // reply then has `rotateEpoch: false` and no pass.
-  async function rotateAfterRevoke(beforeWrite) {
-    try {
-      const epoch = (await currentChannelEpoch({ strict: true })) + 1
-      // Read before the write, which refuses another account, so that the pass is never the other account's.
-      const access = ctx.identity.epochAccess?.(epoch, primaryKey)
-      const res = await append({ type: 'epoch', epoch }, { beforeWrite })
-      if (res?.skipped) throw new Error(`Epoch not written: ${res.reason}`)
-      const pass = access ? { epochKey: access.epochKey, accessUri: access.accessUri } : {}
-      return { rotateEpoch: true, epoch, ...pass }
-    } catch (err) {
-      logger.warn('epoch rotation after a device removal failed:', err?.message || err)
-      return { rotateEpoch: false }
-    }
-  }
-
-  async function revokeWriter(
-    writerKey,
-    { purgeEntries = false, rotateEpoch = false, beforeWrite } = {}
-  ) {
+  async function revokeWriter(writerKey, { purgeEntries = false, beforeWrite } = {}) {
     const wHex = String(writerKey || '')
       .trim()
       .toLowerCase()
@@ -143,9 +119,8 @@ export function createChannelWriters(
     }
     const purge = Boolean(purgeEntries)
     await append({ type: 'revoke', writer: wHex, purgeEntries: purge }, { beforeWrite })
-    const rotation = rotateEpoch ? await rotateAfterRevoke(beforeWrite) : { rotateEpoch: false }
     ctx.update()
-    return { revoked: true, writer: wHex, purgeEntries: purge, ...rotation }
+    return { revoked: true, writer: wHex, purgeEntries: purge }
   }
 
   return { localRole, listWriters, grantWriter, revokeWriter }

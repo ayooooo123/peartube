@@ -9,9 +9,6 @@ const NOT_FINISHED = 'Not finished: that device may still change your account.'
 const VAULT_LOCKED = `${NOT_FINISHED} Unlock your account, then remove it again.`
 const KEY_UNKNOWN = `${NOT_FINISHED} PearTube does not know its account key yet.`
 const ACCOUNT_FAILED = `${NOT_FINISHED} Remove it again.`
-// What the person reads when the removal was asked to change the subscriber pass too, and that failed.
-const ROTATION_FAILED =
-  'The channel removed the device, but the subscriber pass was not changed. Rotate the pass to finish.'
 const GRANT_FAILED = 'Could not add this device. Try again.'
 const REMOVE_FAILED = 'Could not remove this device. Try again.'
 const RENAME_LOCKED = 'Unlock your account, then rename this device.'
@@ -301,8 +298,7 @@ async function revokeAccountWriter(ctx, wHex, assertAccount) {
   }
 }
 
-// `unfinished` in the reply: the channel removed the device, but the account did not or the asked rotation of the
-// subscriber pass failed. It names each part that is missing.
+// `unfinished` in the reply: the channel removed the device and the account did not, and why.
 async function revokeDevice(ctx, writerKey, opts, assertAccount) {
   const wHex = String(writerKey || '')
     .trim()
@@ -310,9 +306,7 @@ async function revokeDevice(ctx, writerKey, opts, assertAccount) {
   if (!HEX64.test(wHex)) throw new Error('Writer key must be 64 hex characters')
   await noteRemoval(ctx, wHex, assertAccount)
   const res = await ctx.channel.revokeWriter(wHex, { ...opts, beforeWrite: assertAccount })
-  const accountPart = await revokeAccountWriter(ctx, wHex, assertAccount)
-  const rotationPart = opts?.rotateEpoch && !res.rotateEpoch ? ROTATION_FAILED : ''
-  const unfinished = [accountPart, rotationPart].filter(Boolean).join(' ')
+  const unfinished = await revokeAccountWriter(ctx, wHex, assertAccount)
   ctx.update()
   return unfinished ? { ...res, unfinished } : res
 }

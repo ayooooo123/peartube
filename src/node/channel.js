@@ -301,14 +301,13 @@ export async function createChannel(ctx) {
     }
   }
 
-  // Without `strict`, an epoch that cannot be read is given as 1.
-  async function currentChannelEpoch({ strict = false } = {}) {
+  async function currentChannelEpoch() {
     await applied(channel)
     try {
       const n = await channel.view.get(b4a.from('meta/epoch'), { timeout: VIEW_READ_TIMEOUT_MS })
       return n ? Number(b4a.toString(n.value)) || 1 : 1
     } catch (err) {
-      if (!strict && isViewUnavailable(err)) return 1
+      if (isViewUnavailable(err)) return 1
       throw err
     }
   }
@@ -502,8 +501,7 @@ export async function createChannel(ctx) {
     primaryKey,
     isGuest,
     applied,
-    append,
-    currentChannelEpoch
+    append
   })
 
   const waitsForCopy = () => channelWaitsForCopy(ctx, { channel, isGuest, primaryKey })

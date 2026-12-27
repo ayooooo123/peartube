@@ -273,8 +273,7 @@ const listedRole = async (node, key) =>
 const finished = (writer) => ({
   revoked: true,
   writer,
-  purgeEntries: false,
-  rotateEpoch: false
+  purgeEntries: false
 })
 
 test('control: a normal removal takes both parts and replies as before', async (t) => {
@@ -752,18 +751,18 @@ test('a device that is linked again is no longer listed as removed', async (t) =
   )
 })
 
-// Records every `revoke` and `epoch` record that reaches a log, the channel's or the account's, while `fn` runs.
+// Records every `revoke` record that reaches a log, the channel's or the account's, while `fn` runs.
 // `before` can refuse one, and `landed` runs after it was written.
 async function withWatchedRemoval({ before, landed }, fn) {
   const ops = []
   const { append } = Autobee.prototype
   Autobee.prototype.append = async function (value, ...rest) {
     const op = JSON.parse(b4a.toString(value))
-    if (op.type !== 'revoke' && op.type !== 'epoch') return append.call(this, value, ...rest)
-    before?.(op)
+    if (op.type !== 'revoke') return append.call(this, value, ...rest)
+    before?.()
     const res = await append.call(this, value, ...rest)
     ops.push(op)
-    landed?.(op)
+    landed?.()
     return res
   }
   try {
@@ -772,30 +771,20 @@ async function withWatchedRemoval({ before, landed }, fn) {
     Autobee.prototype.append = append
   }
 }
-const epochOf = async (node) => (await node.identity()).epoch
-const NO_PASS = { rotateEpoch: false, epoch: undefined, epochKey: undefined, accessUri: undefined }
-const passOf = ({ rotateEpoch, epoch, epochKey, accessUri }) => ({
-  rotateEpoch,
-  epoch,
-  epochKey,
-  accessUri
-})
 
-test('an account switch after the channel removal is reported, and a retry finishes both parts', async (t) => {
+test('an account switch after the channel removal is reported, and a retry finishes the account part', async (t) => {
   const { founder, linked, linkedKey, masterSeed, record } = await twoDevices(t)
   await assertAccountAccepts(linked, founder)
-  const before = await epochOf(founder)
 
   let switched
   const { reply, ops } = await withWatchedRemoval(
     { landed: () => (switched ??= founder.claimWithSeed(randomBytes(32).toString('hex'))) },
-    () => founder.revokeWriter(linkedKey, { rotateEpoch: true })
+    () => founder.revokeWriter(linkedKey)
   )
   await switched
-  assert.equal(reply.refused, undefined, 'the removal landed, so the reply is not a refusal')
-  assert.equal(reply.revoked, true)
-  assert.match(reply.unfinished, /may still change your account.*subscriber pass was not changed/)
-  assert.deepEqual(passOf(reply), NO_PASS)
+  const { unfinished, ...rest } = reply
+  assert.deepEqual(rest, finished(linkedKey), 'the removal landed, so the reply is not a refusal')
+  assert.match(String(unfinished), /may still change your account/)
   assert.deepEqual(
     ops.map((op) => [op.type, op.writer]),
     [['revoke', linkedKey]],
@@ -807,83 +796,28 @@ test('an account switch after the channel removal is reported, and a retry finis
   await founder.claimWithSeed(masterSeed)
   await assertAccountAccepts(linked, founder)
   assert.deepEqual(await deviceRecord(founder, linkedKey), record)
-  const again = await founder.revokeWriter(linkedKey, { rotateEpoch: true })
-  assert.equal(again.unfinished, undefined)
-  assert.equal(again.rotateEpoch, true)
-  assert.equal(again.epoch, before + 1)
-  assert.equal(await epochOf(founder), before + 1, 'the epoch advanced once')
+  assert.deepEqual(await founder.revokeWriter(linkedKey), finished(linkedKey))
   await assertAccountRefuses(linked, founder)
-})
-
-test('a removal whose pass rotation failed ends the account access and names only the rotation', async (t) => {
-  const { founder, linked, linkedKey } = await twoDevices(t)
-  await assertAccountAccepts(linked, founder)
-  const before = await epochOf(founder)
-  const { reply } = await withWatchedRemoval(
-    {
-      before: (op) => {
-        if (op.type === 'epoch') throw new Error('no space left on device')
-      }
-    },
-    () => founder.revokeWriter(linkedKey, { rotateEpoch: true })
-  )
-  await assertAccountRefuses(linked, founder)
-  assert.equal(reply.refused, undefined, 'the removal landed, so the reply is not a refusal')
-  assert.match(reply.unfinished, /removed the device.*subscriber pass was not changed/)
-  assert.doesNotMatch(reply.unfinished, /account/)
-  assert.deepEqual(passOf(reply), NO_PASS)
-  assert.equal(await epochOf(founder), before)
-  assert.equal(await listedRole(founder, linkedKey), undefined)
-})
-
-test('a pass rotation is not reported as done when the current epoch cannot be read', async (t) => {
-  const { founder, linkedKey } = await twoDevices(t)
-  await founder.rotateEpoch()
-  const before = await epochOf(founder)
-  const view = Object.getPrototypeOf(founder.channel.view)
-  const { get } = view
-  let landed = false
-  view.get = function (key, ...rest) {
-    if (!landed || this !== founder.channel.view || b4a.toString(key) !== 'meta/epoch')
-      return get.call(this, key, ...rest)
-    return Promise.reject(
-      Object.assign(new Error('block not available'), { code: 'BLOCK_NOT_AVAILABLE' })
-    )
-  }
-  let reply
-  try {
-    ;({ reply } = await withWatchedRemoval({ landed: () => (landed = true) }, () =>
-      founder.revokeWriter(linkedKey, { rotateEpoch: true })
-    ))
-  } finally {
-    view.get = get
-  }
-  assert.equal(reply.revoked, true)
-  assert.match(String(reply.unfinished), /^The channel removed the device, but the subscriber pass/)
-  assert.deepEqual(passOf(reply), NO_PASS)
-  assert.equal(await epochOf(founder), before)
 })
 
 test('control: a removal refused before its channel write throws and changes nothing', async (t) => {
   const { founder, linked, linkedKey } = await twoDevices(t)
-  const before = await epochOf(founder)
   const { reply, ops } = await withWatchedRemoval(
     {
       before: () => {
         throw new Error('no space left on device')
       }
     },
-    () => founder.revokeWriter(linkedKey, { rotateEpoch: true })
+    () => founder.revokeWriter(linkedKey)
   )
   assert.deepEqual(reply, { refused: 'no space left on device' })
   assert.deepEqual(ops, [])
   assert.equal(await channelRemoved(founder, linkedKey), false)
   assert.equal(await listedRole(founder, linkedKey), 'owner')
-  assert.equal(await epochOf(founder), before)
   await assertAccountAccepts(linked, founder)
 })
 
-test('guard: a channel opened after the unlock purges and rotates in one removal', async (t) => {
+test('a channel opened after the unlock keeps the purge option of a removal', async (t) => {
   const storage = tmp('deferred')
   const guest = await createNode({ storage, bootstrap: [], guest: true })
   guest.ensureVault()
@@ -896,24 +830,14 @@ test('guard: a channel opened after the unlock purges and rotates in one removal
   await node.whenChannelReady()
   const writer = randomBytes(32).toString('hex')
   await node.grantWriter(writer, { role: 'writer' })
-  const before = await epochOf(node)
   const { reply, ops } = await withWatchedRemoval({}, () =>
-    node.revokeWriter(writer, { purgeEntries: true, rotateEpoch: true })
+    node.revokeWriter(writer, { purgeEntries: true })
   )
   assert.equal(reply.purgeEntries, true)
-  assert.equal(reply.rotateEpoch, true)
   assert.deepEqual(
-    ops.map((op) => [op.type, op.purgeEntries, op.epoch]),
-    [
-      ['revoke', true, undefined],
-      ['epoch', undefined, before + 1]
-    ]
+    ops.map((op) => [op.writer, op.purgeEntries]),
+    [[writer, true]]
   )
-  const identity = await node.identity()
-  assert.equal(identity.epoch, before + 1)
-  assert.equal(reply.epoch, identity.epoch)
-  assert.equal(reply.epochKey, identity.epochKey)
-  assert.equal(reply.accessUri, identity.accessUri)
 })
 
 test('a failed read of the account does not look like an empty device list', async (t) => {

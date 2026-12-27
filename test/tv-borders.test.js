@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 const ANDROID_TV_DIR = join(process.cwd(), 'android/tv/src/main/kotlin/com/peartube/receiver')
@@ -9,11 +9,15 @@ const TVOS_APP_DIR = join(process.cwd(), 'tvos/App')
 const IOS_APP_DIR = join(process.cwd(), 'ios/App')
 
 function readKt(name) {
-  return readFileSync(join(ANDROID_TV_DIR, name), 'utf8')
+  const path = join(ANDROID_TV_DIR, name)
+  assert.ok(existsSync(path), `${name} is missing`)
+  return readFileSync(path, 'utf8')
 }
 
 function readTvos(name) {
-  return readFileSync(join(TVOS_APP_DIR, name), 'utf8')
+  const path = join(TVOS_APP_DIR, name)
+  assert.ok(existsSync(path), `${name} is missing`)
+  return readFileSync(path, 'utf8')
 }
 
 function listFiles(dir, ext) {

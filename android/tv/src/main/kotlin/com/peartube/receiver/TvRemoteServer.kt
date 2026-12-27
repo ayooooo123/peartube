@@ -432,6 +432,9 @@ class TvRemoteServer(
     /** Reads [name] only when the listener opens, so a default cannot replace a name learned meanwhile. */
     fun start(name: () -> String) = control.execute { listen(name()) }
 
+    // Waits for the port, so call it off the main thread. The companion PR removes it.
+    fun start(name: String) { control.submit { listen(name) }.get() }
+
     fun stop() = control.execute(::close)
 
     private fun listen(name: String) {

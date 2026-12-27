@@ -98,9 +98,7 @@ class TvLanLibraryCastTest {
         engine = NodeEngine()
         model = TvModel(ctx, workerOn(engine))
         server = TvRemoteServer(ctx, { model.buildRemoteStateJson() }, model::handleRemoteCommand, model::handleRemoteLoad)
-        server.start { "Living Room" }
-        // The port opens on another thread.
-        pump { server.listeningPort != 0 }
+        server.start("Living Room")
     }
 
     @After
@@ -328,7 +326,8 @@ class TvLanLibraryCastTest {
         set("lifecycle", Executors.newSingleThreadExecutor().asCoroutineDispatcher())
         set("ready", CompletableDeferred<Any?>())
         set("session", ReceiverWorkletSession(storeDir = ctx.noBackupFilesDir, transport = engine, autoRead = true))
-        set("canWakeForCast", { false })
+        // This worker is built without its constructor, and main has no such field.
+        try { set("canWakeForCast", { false }) } catch (_: NoSuchFieldException) {}
         return worker
     }
 }

@@ -59,6 +59,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.peartube.app.AccountCopyState
 import com.peartube.app.AppModel
 import com.peartube.app.DebridProviderType
 import com.peartube.app.EXTERNAL_MAX_RESOLUTIONS
@@ -66,6 +67,7 @@ import com.peartube.app.Entry
 import com.peartube.app.ExternalCandidate
 import com.peartube.app.ExternalDebridConfig
 import com.peartube.app.ExternalGlobalHit
+import com.peartube.app.ExternalHomeRelayConfig
 import com.peartube.app.ExternalIndexerConfig
 import com.peartube.app.ExternalStreamingConfig
 import com.peartube.app.ExternalTorrentConfig
@@ -73,6 +75,7 @@ import com.peartube.app.ExternalUsenetServerConfig
 import com.peartube.app.IndexerProviderType
 import com.peartube.app.Screen
 import com.peartube.shared.formatBytes
+import kotlinx.coroutines.delay
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
@@ -1840,8 +1843,10 @@ fun ExternalStreamingSettingsSection(
         }
 
         StreamingTrayState.HomeRelay -> {
-            var enabled by remember(current.homeRelay) { mutableStateOf(current.homeRelay.enabled) }
-            var url by remember(current.homeRelay) { mutableStateOf(current.homeRelay.url) }
+            // A new account copy state must not reset what the person typed.
+            val savedRelay = current.homeRelay.copy(accountCopy = null)
+            var enabled by remember(savedRelay) { mutableStateOf(savedRelay.enabled) }
+            var url by remember(savedRelay) { mutableStateOf(savedRelay.url) }
             var token by remember { mutableStateOf("") }
             val hrTest = testResult?.takeIf { it.first == "homeRelay" }?.second
 
@@ -1901,11 +1906,46 @@ fun ExternalStreamingSettingsSection(
                         },
                     )
                 }
+                AccountCopySwitch(model, current.homeRelay, enabled = !busy)
             }
         }
 
         null -> Unit
     }
+}
+
+/**
+ * Shows the account copy state that the engine reports. Hidden on an older engine, and without a saved relay
+ * unless a removal still runs.
+ */
+@Composable
+internal fun AccountCopySwitch(model: AppModel, relay: ExternalHomeRelayConfig, enabled: Boolean) {
+    val state = relay.accountCopy ?: return
+    if (relay.url.isBlank() && state != AccountCopyState.REMOVING) return
+    val copyBusy by model.accountCopyBusy.collectAsState()
+    val error by model.accountCopyError.collectAsState()
+    LaunchedEffect(Unit) {
+        model.accountCopyError.value = null
+        model.refreshAccountCopy()
+    }
+    LaunchedEffect(state) {
+        while (state == AccountCopyState.REMOVING) {
+            delay(5_000)
+            model.refreshAccountCopy()
+        }
+    }
+    HardwareToggleLine(
+        title = "Keep my account in sync through this relay",
+        checked = state != AccountCopyState.OFF,
+        enabled = enabled && !copyBusy,
+        subtitle = if (state == AccountCopyState.REMOVING) {
+            "Turning off. This finishes when the relay is online."
+        } else {
+            "Your devices can sync while the others are off. The relay cannot read your account."
+        },
+        onToggle = model::setAccountCopy,
+    )
+    error?.let { Text(it, color = Danger, fontSize = 12.sp, fontWeight = FontWeight.Medium) }
 }
 
 @Composable

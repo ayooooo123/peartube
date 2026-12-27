@@ -416,6 +416,7 @@ fun mapLoopbackRouteToHrpc(
         "GET" to "/v1/external/config" -> return "external.config.get" to JSONObject()
         "PUT" to "/v1/external/config" -> return "external.config.put" to payload
         "POST" to "/v1/external/test" -> return "external.test" to payload
+        "POST" to "/v1/external/account-copy" -> return "external.account-copy" to payload
         "POST" to "/v1/external/search" -> return "external.search" to payload
         "POST" to "/v1/external/resolve" -> return "external.resolve" to payload
         "POST" to "/v1/external/refresh" -> return "external.refresh" to payload

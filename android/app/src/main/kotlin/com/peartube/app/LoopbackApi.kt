@@ -2,6 +2,7 @@ package com.peartube.app
 
 import com.peartube.shared.ActiveEngineBridge
 import com.peartube.shared.RecentWatchEntry
+import com.peartube.shared.WorkerException
 import com.peartube.shared.formatBytes
 import com.peartube.shared.mapLoopbackRouteToHrpc
 import kotlinx.coroutines.CancellationException
@@ -1827,7 +1828,11 @@ data class EntryInfoResult(
     }
 }
 
-class LoopbackApiException(message: String, val statusCode: Int? = null) : IOException(message)
+class LoopbackApiException(
+    message: String,
+    val statusCode: Int? = null,
+    val errorCode: String? = null,
+) : IOException(message)
 
 /**
  * HTTP client for the device's own loopback peer API (`status.apiUrl`).
@@ -2708,7 +2713,7 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
                     throw e
                 } catch (e: Exception) {
                     val msg = e.message?.takeIf { it.isNotBlank() } ?: "Could not reach the local peer engine."
-                    Result.failure(LoopbackApiException(msg))
+                    Result.failure(LoopbackApiException(msg, errorCode = (e as? WorkerException)?.code))
                 }
             }
         }
@@ -2742,16 +2747,16 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
             }.getOrDefault("")
 
             if (code !in 200..299) {
-                val serverError = runCatching {
-                    JSONObject(text).optString("error").takeIf { it.isNotBlank() }
-                }.getOrNull()
+                val errorBody = runCatching { JSONObject(text) }.getOrNull()
+                val serverError = errorBody?.optString("error")?.takeIf { it.isNotBlank() }
                 val message = serverError ?: when (code) {
                     404 -> "This feature is not available on this peer yet (HTTP 404)."
                     501 -> "This extractor is not available on this device (HTTP 501)."
                     503 -> "The local peer engine or source is currently unavailable (HTTP 503)."
                     else -> "Local peer answered HTTP $code."
                 }
-                return@withContext Result.failure(LoopbackApiException(message, code))
+                val errorCode = errorBody?.optString("code")?.takeIf { it.isNotBlank() }
+                return@withContext Result.failure(LoopbackApiException(message, code, errorCode))
             }
 
             if (text.isBlank()) {

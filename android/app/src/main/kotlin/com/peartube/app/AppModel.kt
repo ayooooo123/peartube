@@ -1444,6 +1444,8 @@ class AppModel(private val app: Application) {
     val externalConfigMessage = MutableStateFlow<String?>(null)
     val externalTestBusy = MutableStateFlow(false)
     val externalTestResult = MutableStateFlow<Pair<String, ExternalTestResult>?>(null)
+    val accountCopyBusy = MutableStateFlow(false)
+    val accountCopyError = MutableStateFlow<String?>(null)
     val externalSearchState = MutableStateFlow(ExternalSearchState())
     val unifiedExternalSearch = MutableStateFlow(UnifiedExternalSearchState())
     val externalPlayBusy = MutableStateFlow(false)
@@ -11096,6 +11098,30 @@ class AppModel(private val app: Application) {
             }
             externalTestBusy.value = false
         }
+    }
+
+    /** Turns the account copy on the Home Relay on or off. A request in flight blocks the next one. */
+    fun setAccountCopy(enabled: Boolean) {
+        if (!accountCopyBusy.compareAndSet(false, true)) return
+        accountCopyError.value = null
+        scope.launch {
+            loopbackApi.setAccountCopy(enabled)
+                .onSuccess(::showAccountCopy)
+                .onFailure { accountCopyError.value = accountCopyErrorText((it as? LoopbackApiException)?.errorCode) }
+            accountCopyBusy.value = false
+        }
+    }
+
+    /** Reads the account copy state again, for example while the relay still has to remove the copy. */
+    suspend fun refreshAccountCopy() {
+        val before = externalConfig.value
+        val state = loopbackApi.getExternalConfig().getOrNull()?.homeRelay?.accountCopy ?: return
+        // An answer that started before a newer change is out of date.
+        if (!accountCopyBusy.value && externalConfig.value === before) showAccountCopy(state)
+    }
+
+    private fun showAccountCopy(state: AccountCopyState) {
+        externalConfig.update { it?.copy(homeRelay = it.homeRelay.copy(accountCopy = state)) }
     }
 
     fun playEntryOrCascade(

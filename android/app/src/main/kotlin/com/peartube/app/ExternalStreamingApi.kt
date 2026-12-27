@@ -299,11 +299,40 @@ data class ExternalTorrentConfig(
     }
 }
 
+/** Whether the Home Relay keeps a copy of the account, as the engine reports it. */
+enum class AccountCopyState(val wire: String) {
+    OFF("off"),
+    ON("on"),
+    REMOVING("removing"),
+    ;
+
+    companion object {
+        /** Null when the engine is too old to report the state. */
+        fun from(json: JSONObject): AccountCopyState? {
+            val wire = extCleanString(json, "accountCopy")
+            return entries.firstOrNull { it.wire == wire }
+        }
+    }
+}
+
+/** One plain sentence for an error code of `POST /v1/external/account-copy`. */
+fun accountCopyErrorText(code: String?): String = when (code) {
+    "NO_TOKEN" -> "Add the relay token first."
+    "INSECURE_URL" -> "Use a secure (https) address for this relay."
+    "RELAY_UNREACHABLE" -> "The relay did not answer. Try again."
+    "RELAY_TOO_OLD" -> "Update the relay first."
+    "WRONG_RELAY" -> "This is not the relay you set up. Check the address."
+    "OTHER_ACCOUNT" -> "This relay already keeps another account."
+    "LOCKED" -> "Unlock PearTube first."
+    else -> "That did not work. Try again."
+}
+
 data class ExternalHomeRelayConfig(
     val enabled: Boolean = false,
     val url: String = "",
     val hasApiToken: Boolean = false,
     val apiTokenPreview: String = "",
+    val accountCopy: AccountCopyState? = null,
 ) {
     fun toPatchJson(apiToken: String? = null, clearToken: Boolean = false): JSONObject = JSONObject().apply {
         put("enabled", enabled)
@@ -323,6 +352,7 @@ data class ExternalHomeRelayConfig(
                 url = extCleanString(json, "url"),
                 hasApiToken = json.optBoolean("hasApiToken", false),
                 apiTokenPreview = extCleanString(json, "apiTokenPreview"),
+                accountCopy = AccountCopyState.from(json),
             )
         }
     }
@@ -1208,6 +1238,14 @@ suspend fun LoopbackApi.testExternalTarget(
         readTimeoutMs = 20_000,
     ).mapCatching { ExternalTestResult.from(it) }
 }
+
+/** Asks the engine to start or stop the account copy. Returns the state that the engine reports. */
+suspend fun LoopbackApi.setAccountCopy(enabled: Boolean): Result<AccountCopyState> = requestJson(
+    method = "POST",
+    path = "/v1/external/account-copy",
+    body = JSONObject().put("enabled", enabled),
+    readTimeoutMs = 30_000,
+).mapCatching { AccountCopyState.from(it) ?: throw LoopbackApiException("Unknown account copy state.") }
 
 suspend fun LoopbackApi.searchExternalStreams(
     id: String = "",

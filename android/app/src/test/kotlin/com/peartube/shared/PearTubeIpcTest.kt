@@ -1,5 +1,8 @@
 package com.peartube.shared
 
+import com.peartube.app.LoopbackApi
+import com.peartube.app.LoopbackApiException
+import com.peartube.app.setAccountCopy
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -347,6 +350,52 @@ class PearTubeIpcTest {
         val thumb = ArtGetReq("discover-thumb", "abc", "")
         assertEquals(thumb, engineArtReq(thumb, supportsTitleArt = false))
         assertEquals(ArtGetReq("poster", "tt0133093", ""), engineArtReq(ArtGetReq("poster", "tt0133093", ""), false))
+    }
+
+    @Test
+    fun accountCopyGoesOverIpcAndKeepsTheEngineErrorCode() = runBlocking {
+        val received = CopyOnWriteArrayList<ControlReq>()
+        val stopSignal = CompletableDeferred<Unit>()
+        val client = CompletableDeferred<(ByteArray) -> Unit>()
+        val transport = object : EngineTransport {
+            override val supportsBinaryRpc: Boolean = true
+
+            override suspend fun sendBytes(data: ByteArray) {
+                val dec = CompactDecoder(data, 4, data.size)
+                if (dec.uint() != BareRpcWire.TYPE_REQUEST) return
+                val id = dec.uint()
+                if (dec.uint() != PearTubeIpcCommands.CONTROL_CALL) return
+                dec.uint() // stream
+                received += ControlReq.decode(dec.buffer())
+                val enc = CompactEncoder(64)
+                enc.uint(BareRpcWire.TYPE_RESPONSE)
+                enc.uint(id)
+                enc.bool(true)
+                enc.uint(0L)
+                enc.utf8("server text")
+                enc.utf8("RELAY_TOO_OLD")
+                enc.int(0L)
+                client.await()(BareRpcWire.frame(enc.toByteArray()))
+            }
+
+            override suspend fun readBytes(onBytes: (ByteArray) -> Unit) {
+                client.complete(onBytes)
+                stopSignal.await()
+            }
+        }
+        val bridge = EngineBridge(transport = transport, onEvent = { _, _ -> })
+        val reader = launch(Dispatchers.IO) { bridge.read() }
+        ActiveEngineBridge.set(bridge)
+        try {
+            val failure = LoopbackApi { null }.setAccountCopy(true).exceptionOrNull()
+            assertEquals("RELAY_TOO_OLD", (failure as LoopbackApiException).errorCode)
+            assertEquals("external.account-copy", received.single().method)
+            assertEquals("""{"enabled":true}""", received.single().paramsJson)
+        } finally {
+            ActiveEngineBridge.clearIf(bridge)
+            stopSignal.complete(Unit)
+            reader.join()
+        }
     }
 
     @Test

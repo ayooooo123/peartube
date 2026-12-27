@@ -14,7 +14,6 @@ import android.os.Process
 import android.os.SystemClock
 import android.system.Os
 import android.util.Log
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -32,7 +31,6 @@ class ReceiverApp : Application() {
     private var multicastLock: WifiManager.MulticastLock? = null
     private var highPerfWifiLock: WifiManager.WifiLock? = null
     private var cpuWakeLock: PowerManager.WakeLock? = null
-    private var storageRefresh: Job? = null
     private var bootChecks: Job? = null
     private var mountJob: Job? = null
 
@@ -51,7 +49,7 @@ class ReceiverApp : Application() {
         }
         engine
     }
-    val model by lazy { TvModel(this, worker) }
+    val model by lazy { TvModel(this, worker).also { it.relaunchApp = ::relaunchScreen } }
     val remoteServer by lazy {
         TvRemoteServer(
             context = this,
@@ -101,42 +99,25 @@ class ReceiverApp : Application() {
         val recovery = EngineRestartPolicy.afterExit(uptimeMs, screenVisible = worker.activityResumed)
         Log.e("PearTubeTV", "Receiver engine stopped after ${uptimeMs}ms; recovery=$recovery")
         when (recovery) {
-            EngineRecovery.Banner -> return
-            EngineRecovery.RelaunchScreen -> runCatching {
-                startActivity(
-                    Intent(this, ReceiverActivity::class.java)
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK),
-                )
-            }.onFailure { Log.e("PearTubeTV", "Receiver relaunch failed", it) }
-            EngineRecovery.RestartProcess -> Unit
+            EngineRecovery.Banner -> Unit
+            EngineRecovery.RelaunchScreen -> relaunchScreen()
+            EngineRecovery.RestartProcess -> Process.killProcess(Process.myPid())
         }
+    }
+
+    /** Opens the screen in a new process, with a new engine. This process and what is left of its engine end first. */
+    private fun relaunchScreen() {
+        runCatching {
+            startActivity(
+                Intent(this, ReceiverActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK),
+            )
+        }.onFailure { Log.e("PearTubeTV", "Receiver relaunch failed", it) }
         Process.killProcess(Process.myPid())
     }
 
     private fun refreshStorage() {
-        // Cancelling an already submitted node start loses its reply, not the start itself.
-        // Let that one operation finish on resume instead of submitting a second start.
-        if (!availability.active || storageRefresh?.isActive == true) return
-        storageRefresh = appScope.launch(Dispatchers.IO) {
-            try {
-                worker.ensureStarted(
-                    name = model.defaultTvName(),
-                    openAuth = true,
-                    settings = model.bootSettings(),
-                    forceRefreshStorage = true,
-                    guest = model.shouldBootAsGuest(),
-                    storageDirOverride = model.linkedStorageDirOrNull(),
-                    skipAutoMigrate = model.shouldSkipAutoMigrate(),
-                )
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (err: Exception) {
-                Log.e("PearTubeTV", "Receiver ensureStarted failed", err)
-                if (availability.active && worker.apiUrl.value.isNullOrBlank()) {
-                    model.reportStartupError(err.message ?: err.toString())
-                }
-            }
-        }
+        if (availability.active) model.engineStart.request()
     }
 
     private val mediaReceiver = object : BroadcastReceiver() {
@@ -154,7 +135,7 @@ class ReceiverApp : Application() {
         val defaultName = model.defaultTvName()
         worker.resume()
         remoteServer.start { worker.info.value?.name?.takeIf { it.isNotBlank() } ?: defaultName }
-        refreshStorage()
+        model.engineStart.begin()
         bootChecks = appScope.launch {
             // External drives may mount a few seconds after Android TV boot.
             delay(5_000)

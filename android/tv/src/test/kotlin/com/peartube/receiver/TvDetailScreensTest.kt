@@ -119,7 +119,7 @@ class TvDetailScreensTest {
     private fun show(model: TvModel, block: (ComponentActivity) -> Unit) {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java)
         try {
-            val activity = controller.setup().get()
+            val activity = controller.setup().windowFocusChanged(true).get()
             activity.setContent { TvRootScreen(model = model) }
             rule.waitForIdle()
             block(activity)

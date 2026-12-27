@@ -37,7 +37,12 @@ enum ClearField {
 }
 
 pub struct ExternalSettingsState {
+    window: AnyWindowHandle,
     pub config: Option<ExternalConfig>,
+    /// The owner that `config` came from (see `AccountCopyRequest::owner`).
+    owner: u64,
+    /// The config before an engine restart, until the next one comes. It tells unsaved text from saved text.
+    withdrawn: Option<ExternalConfig>,
     pub loading: bool,
     pub busy: bool,
     pub notice: Option<SharedString>,
@@ -90,7 +95,10 @@ pub struct ExternalSettingsState {
 impl ExternalSettingsState {
     pub fn new(window: &mut Window, cx: &mut Context<PearTube>) -> Self {
         Self {
+            window: window.window_handle(),
             config: None,
+            owner: 0,
+            withdrawn: None,
             loading: false,
             busy: false,
             notice: None,
@@ -158,10 +166,11 @@ impl ExternalSettingsState {
         if !cfg.usenet.bridge.bridge_type.is_empty() {
             self.bridge_type = cfg.usenet.bridge.bridge_type.clone();
         }
-        let bridge_url = cfg.usenet.bridge.url.clone();
-        self.bridge_url.update(cx, |inp, cx| inp.set_value(bridge_url, window, cx));
+        let old = self.withdrawn.take();
+        let old_url = old.as_ref().map(|c| c.usenet.bridge.url.as_str());
+        fill_untouched(&self.bridge_url, old_url, &cfg.usenet.bridge.url, window, cx);
 
-        self.sync_torrent_fields(&cfg, window, cx);
+        self.sync_torrent_fields(old.as_ref(), &cfg, window, cx);
         self.share_magnet_index = cfg.share_magnet_index;
 
         self.home_relay_enabled = cfg.home_relay.enabled;
@@ -177,20 +186,36 @@ impl ExternalSettingsState {
         self.config = Some(cfg);
     }
 
-    fn sync_torrent_fields(&mut self, cfg: &ExternalConfig, window: &mut Window, cx: &mut Context<PearTube>) {
+    fn sync_torrent_fields(
+        &mut self,
+        old: Option<&ExternalConfig>,
+        cfg: &ExternalConfig,
+        window: &mut Window,
+        cx: &mut Context<PearTube>,
+    ) {
         self.torrent_enabled = cfg.torrent.enabled;
-        let torrent_url = cfg.torrent.engine_url.clone();
-        let cache_mb = cfg.torrent.cache_max_mb.to_string();
-        let max_conns = cfg.torrent.max_connections.to_string();
-        let max_up = cfg.torrent.max_upload_kbps.to_string();
-        let seed_ratio = format_seed_ratio(cfg.torrent.seed_ratio_limit);
         self.torrent_seeding_enabled = cfg.torrent.seeding_enabled;
         self.torrent_dht_enabled = cfg.torrent.dht_enabled;
-        self.torrent_url.update(cx, |inp, cx| inp.set_value(torrent_url, window, cx));
-        self.torrent_cache_mb.update(cx, |inp, cx| inp.set_value(cache_mb, window, cx));
-        self.torrent_max_conns.update(cx, |inp, cx| inp.set_value(max_conns, window, cx));
-        self.torrent_max_upload_kbps.update(cx, |inp, cx| inp.set_value(max_up, window, cx));
-        self.torrent_seed_ratio.update(cx, |inp, cx| inp.set_value(seed_ratio, window, cx));
+        let texts = |c: &ExternalConfig| {
+            [
+                c.torrent.engine_url.clone(),
+                c.torrent.cache_max_mb.to_string(),
+                c.torrent.max_connections.to_string(),
+                c.torrent.max_upload_kbps.to_string(),
+                format_seed_ratio(c.torrent.seed_ratio_limit),
+            ]
+        };
+        let fields = [
+            &self.torrent_url,
+            &self.torrent_cache_mb,
+            &self.torrent_max_conns,
+            &self.torrent_max_upload_kbps,
+            &self.torrent_seed_ratio,
+        ];
+        let old = old.map(texts);
+        for (i, (field, new)) in fields.into_iter().zip(texts(cfg)).enumerate() {
+            fill_untouched(field, old.as_ref().map(|o| o[i].as_str()), &new, window, cx);
+        }
     }
 
     fn follow_relay_url(&mut self, saved: &str, window: &mut Window, cx: &mut Context<PearTube>) {
@@ -204,8 +229,9 @@ impl ExternalSettingsState {
         self.config.as_ref()?.home_relay.account_copy_switch(&self.home_relay_url.read(cx).value())
     }
 
-    fn account_copy_polls(&self) -> bool {
-        self.config.as_ref().is_some_and(|c| c.home_relay.account_copy_polls())
+    /// Without a config the screen tries again, so that a failed first read does not leave it empty.
+    fn wants_reads(&self) -> bool {
+        self.config.as_ref().is_none_or(|c| c.home_relay.account_copy_polls())
     }
 
     fn clear_after_save(&mut self, clear: ClearField, window: &mut Window, cx: &mut Context<PearTube>) {
@@ -233,6 +259,19 @@ impl ExternalSettingsState {
                 self.home_relay_token.update(cx, |i, cx| i.set_value("", window, cx));
             }
         }
+    }
+}
+
+/// Puts `new` in the field, unless `old` is known and the text differs from it: then the person typed it.
+fn fill_untouched(
+    field: &Entity<InputState>,
+    old: Option<&str>,
+    new: &str,
+    window: &mut Window,
+    cx: &mut Context<PearTube>,
+) {
+    if old.is_none_or(|old| *field.read(cx).value() == *old) {
+        field.update(cx, |inp, cx| inp.set_value(new.to_owned(), window, cx));
     }
 }
 
@@ -405,9 +444,10 @@ pub(crate) fn format_torrent_status_line(
     parts.join(" · ")
 }
 
-/// Reads the config until a reply shows, a newer read has it covered, or a read fails. `load` is for the whole
-/// screen; the other reads only bring the relay up to date.
+/// Reads the config until a reply shows, a newer read has it covered, a read fails, or the owner changes: that starts
+/// a load of its own. `load` is for the whole screen; the other reads only bring the relay up to date.
 async fn read_external_config(this: &WeakEntity<PearTube>, load: bool, cx: &mut AsyncWindowContext) {
+    let Ok(owner) = this.update(cx, |this, _| this.account_copy.owner()) else { return };
     loop {
         let start = this.update(cx, |this, _| {
             let client = this.api_client();
@@ -421,7 +461,9 @@ async fn read_external_config(this: &WeakEntity<PearTube>, load: bool, cx: &mut 
         });
         let Ok(Some((client, read))) = start else { return };
         let outcome = run_blocking(move || client.external_get_config()).await.and_then(|res| res);
-        let again = this.update_in(cx, |this, window, cx| this.show_external_config(read, load, outcome, window, cx));
+        let again = this.update_in(cx, |this, window, cx| {
+            this.show_external_config(read, load, outcome, window, cx) && owner == this.account_copy.owner()
+        });
         if !again.unwrap_or(false) {
             return;
         }
@@ -447,14 +489,21 @@ impl PearTube {
         }
         match outcome {
             Ok(cfg) => {
-                // Any reply that shows also ends a load that is still on its way.
-                if load || ext.loading {
-                    ext.loading = false;
-                    ext.sync_from_config(cfg, window, cx);
-                } else if let Some(shown) = &mut ext.config {
-                    shown.home_relay = cfg.home_relay;
-                    let saved = shown.home_relay.url.clone();
-                    ext.follow_relay_url(&saved, window, cx);
+                ext.owner = self.account_copy.owner();
+                match &mut ext.config {
+                    Some(shown) if !ext.loading => {
+                        shown.home_relay = cfg.home_relay;
+                        let saved = shown.home_relay.url.clone();
+                        ext.follow_relay_url(&saved, window, cx);
+                    }
+                    // The first reply that shows fills the form and ends the load. A later one leaves the text alone.
+                    shown => {
+                        if shown.is_none() {
+                            ext.error = None; // of a load that failed before
+                        }
+                        ext.loading = false;
+                        ext.sync_from_config(cfg, window, cx);
+                    }
                 }
             }
             Err(err) if load => {
@@ -470,6 +519,10 @@ impl PearTube {
 
     pub fn load_external_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.api_client().is_none() {
+            if let Screen::Settings(form) = &mut self.screen {
+                form.external.loading = false;
+            }
+            self.poll_account_copy(window, cx);
             return;
         }
         if let Screen::Settings(form) = &mut self.screen {
@@ -478,6 +531,57 @@ impl PearTube {
         }
         cx.notify();
         cx.spawn_in(window, async move |this, cx| read_external_config(&this, true, cx).await).detach();
+    }
+
+    /// The engine restarted or, with `new_account`, opens another account.
+    pub(crate) fn external_owner_changed(&mut self, new_account: bool, cx: &mut Context<Self>) {
+        self.account_copy.owner_changed();
+        self.withdraw_external_settings(new_account, cx);
+    }
+
+    /// Takes the settings of the old owner off the screen at once and loads those of the new one. Unsaved text stays,
+    /// except for a new account.
+    fn withdraw_external_settings(&mut self, new_account: bool, cx: &mut Context<Self>) {
+        let Screen::Settings(form) = &mut self.screen else { return };
+        let ext = &mut form.external;
+        if let Some(old) = ext.config.take() {
+            ext.withdrawn = Some(old);
+        }
+        ext.account_copy_poll = None; // it may wait for a reply to the old owner
+        ext.loading = true;
+        ext.busy = false;
+        ext.error = None;
+        ext.notice = None;
+        cx.notify();
+
+        let (window, owner) = (ext.window, self.account_copy.owner());
+        cx.spawn(async move |this, cx| {
+            let _ = window.update(cx, |_, window, cx| {
+                this.update(cx, |this, cx| {
+                    if new_account && let Screen::Settings(form) = &mut this.screen {
+                        form.external = ExternalSettingsState::new(window, cx);
+                    }
+                    if owner == this.account_copy.owner() {
+                        this.load_external_config(window, cx);
+                    }
+                })
+            });
+        })
+        .detach();
+    }
+
+    /// False when the settings on screen are not from the current owner. Nothing may be sent from them then; they
+    /// load again.
+    fn external_settings_current(&mut self, cx: &mut Context<Self>) -> bool {
+        let Screen::Settings(form) = &self.screen else { return false };
+        let ext = &form.external;
+        if ext.config.is_some() && ext.owner == self.account_copy.owner() {
+            return true;
+        }
+        if !ext.loading {
+            self.withdraw_external_settings(false, cx);
+        }
+        false
     }
 
     fn apply_external_patch(
@@ -495,12 +599,16 @@ impl PearTube {
             }
             return;
         };
+        if !self.external_settings_current(cx) {
+            return;
+        }
         if let Screen::Settings(form) = &mut self.screen {
             form.external.busy = true;
             form.external.error = None;
             form.external.notice = None;
         }
         cx.notify();
+        let owner = self.account_copy.owner();
         let save = self.account_copy.start_save();
         let sent_url = patch["homeRelay"]["url"].as_str().map(str::to_owned);
 
@@ -513,7 +621,10 @@ impl PearTube {
             let _ = this.update_in(cx, |this, window, cx| {
                 let end = this.account_copy.save_ended(save, outcome.is_ok());
                 let mut load = false;
-                if let Screen::Settings(form) = &mut this.screen {
+                // A reply to an earlier owner says nothing about this screen.
+                if owner == this.account_copy.owner()
+                    && let Screen::Settings(form) = &mut this.screen
+                {
                     let ext = &mut form.external;
                     ext.busy = false;
                     match outcome {
@@ -556,6 +667,10 @@ impl PearTube {
         let Some(client) = self.api_client() else {
             return;
         };
+        if !self.external_settings_current(cx) {
+            return;
+        }
+        let owner = self.account_copy.owner();
         if let Screen::Settings(form) = &mut self.screen {
             form.external.busy = true;
             form.external.error = None;
@@ -570,7 +685,9 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update(cx, |this, cx| {
-                if let Screen::Settings(form) = &mut this.screen {
+                if owner == this.account_copy.owner()
+                    && let Screen::Settings(form) = &mut this.screen
+                {
                     form.external.busy = false;
                     match outcome {
                         Ok(reply) if reply.ok => {
@@ -836,15 +953,19 @@ impl PearTube {
                 }
             })
         };
-        self.account_copy.owner_changed();
+        self.account_copy.forget_error();
         self.apply_external_patch(patch, "Home Relay settings saved.", ClearField::HomeRelayToken, window, cx);
     }
 
     fn set_account_copy(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.api_client() else { return };
+        if !self.external_settings_current(cx) {
+            return;
+        }
         let Screen::Settings(form) = &self.screen else { return };
-        let Some(cfg) = &form.external.config else { return };
-        if !self.account_copy.begin(&cfg.home_relay, &form.external.home_relay_url.read(cx).value()) {
+        let ext = &form.external;
+        let Some(cfg) = &ext.config else { return };
+        if !self.account_copy.begin(ext.owner, &cfg.home_relay, &ext.home_relay_url.read(cx).value()) {
             return;
         }
         cx.notify();
@@ -864,24 +985,24 @@ impl PearTube {
         .detach();
     }
 
-    /// Reads the state again and again while the switch shows. Closing the screen drops the task.
+    /// Reads the state again and again while the switch shows or no config came yet. Closing the screen drops the task.
     fn poll_account_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Screen::Settings(form) = &mut self.screen else { return };
-        if form.external.account_copy_poll.is_some() || !form.external.account_copy_polls() {
+        if form.external.account_copy_poll.is_some() || !form.external.wants_reads() {
             return;
         }
         form.external.account_copy_poll = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(ACCOUNT_COPY_POLL).await;
-                let shown = this.update(cx, |this, _| {
+                let wanted = this.update(cx, |this, _| {
                     let Screen::Settings(form) = &mut this.screen else { return false };
-                    let shown = form.external.account_copy_polls();
-                    if !shown {
+                    let wanted = form.external.wants_reads();
+                    if !wanted {
                         form.external.account_copy_poll = None;
                     }
-                    shown
+                    wanted
                 });
-                if !shown.unwrap_or(false) {
+                if !wanted.unwrap_or(false) {
                     return;
                 }
                 read_external_config(&this, false, cx).await;

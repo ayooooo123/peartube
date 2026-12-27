@@ -1417,13 +1417,10 @@ fun TvAmbientTopBar(
     }
 }
 
-/**
- * Data payload for the Velvet + Wholphin full-bleed focus stage.
- */
+/** What the top of Home shows for the focused card. */
 data class TvStagePreview(
     val key: String,
     val title: String,
-    val eyebrow: String = "",
     val subtitle: String = "",
     val year: Int? = null,
     val runtimeMs: Long? = null,
@@ -1434,107 +1431,9 @@ data class TvStagePreview(
     val backdropUrl: String = "",
     val fallbackPosterUrl: String = "",
     val legacyCacheUrls: List<String> = emptyList(),
-    val logoUrl: String = "",
     val seed: Long = 0L,
     val badge: String = "",
 )
-
-/**
- * Velvet + Wholphin focus-driven hero stage:
- * ClearLogo (or bold typography), single metadata line with bold "Ends at HH:MM", and 2-line synopsis.
- */
-@Composable
-fun TvFocusStageHeader(
-    stage: TvStagePreview,
-    modifier: Modifier = Modifier,
-    maxDescriptionLines: Int = 2,
-    compact: Boolean = false,
-) {
-    val clock = LocalTvClock.current
-    val effectiveRemainingMs = stage.remainingMs?.takeIf { it > 0L } ?: stage.runtimeMs?.takeIf { it > 0L }
-    val endsAt = clock.endsAtText(effectiveRemainingMs)
-    val facts = buildList {
-        stage.year?.takeIf { it > 0 }?.let { add(it.toString()) }
-        stage.runtimeMs?.takeIf { it > 0L }?.let { add(TvClockLogic.formatDurationShort(it)) }
-        stage.remainingMs?.takeIf { it > 0L && it != stage.runtimeMs }?.let {
-            add("${TvClockLogic.formatDurationShort(it)} left")
-        }
-        stage.rating.takeIf { it.isNotBlank() }?.let { add("★ $it") }
-        stage.badge.takeIf { it.isNotBlank() }?.let { add(it) }
-    }
-
-    Column(
-        modifier = modifier.fillMaxWidth(0.62f),
-        verticalArrangement = Arrangement.spacedBy(if (compact) 5.dp else 8.dp),
-    ) {
-        if (stage.eyebrow.isNotBlank()) {
-            Text(
-                text = stage.eyebrow,
-                color = TvBrandHover,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 1.2.sp,
-                maxLines = 1,
-            )
-        }
-        TvClearLogo(
-            logoUrl = stage.logoUrl,
-            fallbackTitle = stage.title,
-            compact = compact,
-        )
-        if (stage.subtitle.isNotBlank()) {
-            Text(
-                text = stage.subtitle,
-                color = TvInk.copy(alpha = 0.90f),
-                fontSize = 16.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        if (facts.isNotEmpty() || endsAt != null) {
-            Text(
-                text = buildAnnotatedString {
-                    if (facts.isNotEmpty()) {
-                        withStyle(SpanStyle(color = TvDim, fontWeight = FontWeight.Medium)) {
-                            append(facts.joinToString("  ·  "))
-                        }
-                    }
-                    if (endsAt != null) {
-                        if (facts.isNotEmpty()) {
-                            withStyle(SpanStyle(color = TvDim)) { append("  ·  ") }
-                        }
-                        withStyle(SpanStyle(color = TvInk, fontWeight = FontWeight.Bold)) {
-                            append(endsAt)
-                        }
-                    }
-                },
-                fontSize = 14.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        if (stage.genres.isNotEmpty()) {
-            Text(
-                text = stage.genres.take(3).joinToString(" · "),
-                color = TvDim.copy(alpha = 0.85f),
-                fontSize = 13.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        if (stage.description.isNotBlank()) {
-            Text(
-                text = stage.description,
-                color = TvInk.copy(alpha = 0.82f),
-                fontSize = 14.sp,
-                lineHeight = 20.sp,
-                maxLines = maxDescriptionLines,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
-}
 
 /**
  * Velvet-style underlined category tab strip with an optional subtle horizontal rule beneath.
@@ -1710,41 +1609,6 @@ fun TvCircleActionButton(
                 color = TvPearlInk,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Bold,
-                maxLines = 1,
-            )
-        }
-    }
-}
-
-/**
- * Apple TV+ editorial shelf heading (non-focusable so vertical D-pad glides 1-click per shelf).
- */
-@Composable
-fun TvShelfHeader(
-    title: String,
-    modifier: Modifier = Modifier,
-    subtitle: String = "",
-) {
-    Row(
-        modifier = modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Text(
-            text = title,
-            color = TvWhite.copy(alpha = 0.94f),
-            fontSize = 18.sp,
-            fontWeight = FontWeight.Bold,
-            letterSpacing = (-0.2).sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        if (subtitle.isNotBlank()) {
-            Text(
-                text = subtitle,
-                color = TvDim,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
                 maxLines = 1,
             )
         }

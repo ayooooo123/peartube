@@ -161,6 +161,22 @@ class TvPlayerRouteTest {
     }
 
     @Test
+    fun backClosesMoreBeforeItHidesTheControls() {
+        play()
+        press(KeyEvent.KEYCODE_DPAD_RIGHT)
+        action("Sources").assertIsFocused()
+        press(KeyEvent.KEYCODE_DPAD_RIGHT)
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        action("Skip back 10 seconds").assertIsFocused()
+        press(KeyEvent.KEYCODE_BACK)
+        action("More controls").assertIsFocused()
+        press(KeyEvent.KEYCODE_BACK)
+        action("More controls").assertDoesNotExist()
+        mini.assertDoesNotExist()
+        assertFalse(ShadowPlayer.commands.contains("close"))
+    }
+
+    @Test
     fun aMenuHidesTheCornerAndBackReturnsToTheSameVideo() {
         play()
         repeat(2) { press(KeyEvent.KEYCODE_BACK) }

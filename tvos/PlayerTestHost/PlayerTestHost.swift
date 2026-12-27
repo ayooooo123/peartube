@@ -135,8 +135,7 @@ private struct PlayerTestSurface: View {
         let browserBlocked = !browserVisible || presentation.controlsVisible
         return VStack(alignment: .leading, spacing: 32) {
             TvTopNavBar(
-                activeTab: activeTab, relayConnected: false, peerCount: 0,
-                onSelectTab: { (tab: TvTab) in activeTab = tab }, clock: clock
+                activeTab: activeTab, onSelectTab: { (tab: TvTab) in activeTab = tab }, onOpenCastHelp: {}
             )
 
             Group {
@@ -191,14 +190,16 @@ private struct PlayerTestSurface: View {
 
     private var transportBar: some View {
         TvPlaybackHUD(
-            title: title, codec: "", provider: "Library", clock: clock, remainingMs: durationMs - positionMs,
+            presentation: presentation, title: title, clock: clock, remainingMs: durationMs - positionMs,
             transport: TVPlayerUI.TVTransport(
-                playing: playing, onToggle: toggle,
+                presentation: presentation, playing: playing,
+                main: ["Audio", "Subtitles", "Chapters", "Sources", "Next"].map { TVPlayerAction($0) {} },
+                extra: [TVPlayerAction("Info") { showInfo = true }],
+                onToggle: toggle,
                 onSkip: { deltaMs in
                     positionMs = Swift.min(durationMs, Swift.max(0, positionMs + deltaMs))
                 },
-                onMinimize: { presentation.minimize() },
-                onInfo: { showInfo = true }, onStop: close
+                onStop: close
             )
         ) {
             EmptyView()

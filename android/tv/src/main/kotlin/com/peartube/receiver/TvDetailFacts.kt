@@ -203,12 +203,13 @@ internal fun tvSharedLine(title: String, size: Long, relays: Int): String =
 private val YOUTUBE_ID_RE = Regex("[A-Za-z0-9_-]{11}")
 
 /** The first trailer that this app can play: a video link it knows, or a bare YouTube id. */
-internal fun tvTrailer(trailers: List<String>): DirectExternalVideoUrlMatch? = trailers.firstNotNullOfOrNull { raw ->
-    val clean = raw.trim()
-    TvStateLogic.detectDirectExternalVideoUrl(
-        if (YOUTUBE_ID_RE.matches(clean)) "https://www.youtube.com/watch?v=$clean" else clean,
-    )
-}
+internal fun tvTrailer(trailers: List<String>): TvStateLogic.DirectExternalVideoUrlMatch? =
+    trailers.firstNotNullOfOrNull { raw ->
+        val clean = raw.trim()
+        TvStateLogic.detectDirectExternalVideoUrl(
+            if (YOUTUBE_ID_RE.matches(clean)) "https://www.youtube.com/watch?v=$clean" else clean,
+        )
+    }
 
 /** The name of the screen that Back opens. */
 internal fun tvBackLabel(state: TvNavState): String = when (val to = state.backStack.dropLast(1).lastOrNull()) {

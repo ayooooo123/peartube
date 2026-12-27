@@ -93,7 +93,10 @@ final class TvMusicPlayerTests: XCTestCase {
     @MainActor
     func testRemoteTabResolutionAndNavigation() {
         XCTAssertEqual(TvAppModel.resolveRemoteTab("home"), .home)
-        XCTAssertEqual(TvAppModel.resolveRemoteTab("library"), .library)
+        XCTAssertEqual(TvAppModel.resolveRemoteTab("watch"), .watch)
+        XCTAssertEqual(TvAppModel.resolveRemoteTab("listen"), .listen)
+        // Older phones send the tab names from before Watch and Listen.
+        XCTAssertEqual(TvAppModel.resolveRemoteTab("library"), .watch)
         XCTAssertEqual(TvAppModel.resolveRemoteTab("discover"), .discover)
         XCTAssertEqual(TvAppModel.resolveRemoteTab("search"), .search)
         XCTAssertEqual(TvAppModel.resolveRemoteTab("settings"), .providers)

@@ -71,6 +71,11 @@ enum TvColor {
     }
 }
 
+enum TvLayout {
+    /// Side margin measured from the screen edge, not from the safe area.
+    static let gutter: CGFloat = 108
+}
+
 enum TvStroke {
     static let hairline: CGFloat = PTGeneratedTokens.strokeHairline
     static let focus: CGFloat = PTGeneratedTokens.strokeFocus

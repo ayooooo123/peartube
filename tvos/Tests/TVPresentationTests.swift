@@ -94,6 +94,34 @@ final class TVPresentationTests: XCTestCase {
     }
 
     @MainActor
+    func testMenuClosesMoreBeforeItHidesTheControls() {
+        let presentation = TVPlayer()
+        presentation.start(sessionID: UUID())
+        var actions: [String] = []
+        func action(_ name: String) -> () -> Void { { actions.append(name) } }
+        presentation.openMore()
+        presentation.handleExit(info: action("sheet"), hud: action("hud"))
+        XCTAssertTrue(presentation.moreOpen)
+        presentation.handleExit(skip: action("skip"), hud: action("hud"))
+        XCTAssertFalse(presentation.moreOpen)
+        XCTAssertEqual(actions, ["sheet"])
+        presentation.handleExit(skip: action("skip"), hud: action("hud"))
+        XCTAssertEqual(actions, ["sheet", "hud"])
+        XCTAssertFalse(presentation.minimized)
+
+        presentation.openMore()
+        presentation.minimize()
+        XCTAssertFalse(presentation.moreOpen)
+        presentation.openMore()
+        XCTAssertFalse(presentation.moreOpen, "The corner has no More row")
+    }
+
+    func testTracksWithTheSameNameGetANumber() {
+        XCTAssertEqual(TvPlayerListRow.distinct(["English", "French", "English"]), ["English 1", "French", "English 2"])
+        XCTAssertEqual(TvPlayerListRow.distinct([]), [])
+    }
+
+    @MainActor
     func testQueueAdvanceKeepsTheCornerUntilTheNextStreamResolvesOrFails() async {
         let model = TvAppModel()
         // Nothing listens on the discard port, so the next episode fails without leaving this machine.

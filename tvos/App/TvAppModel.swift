@@ -6,11 +6,15 @@ import TVPlayerUI
 
 enum TvTab: String, CaseIterable, Identifiable, Hashable {
     case home = "Home"
-    case library = "Library"
+    case watch = "Watch"
+    case listen = "Listen"
     case discover = "Discover"
     case search = "Search"
-    case providers = "Providers"
     case account = "Account"
+    case providers = "Providers"
+
+    /// Text tabs in the top bar. Account and Providers share the account icon.
+    static let bar: [TvTab] = [.home, .watch, .listen, .discover, .search]
 
     var id: String { rawValue }
     var label: String { rawValue }
@@ -20,7 +24,6 @@ enum TvLibraryFilter: String, CaseIterable, Identifiable {
     case movies = "Movies"
     case shows = "TV Shows"
     case clips = "Clips"
-    case music = "Music"
     case history = "History"
 
     var id: String { rawValue }
@@ -46,6 +49,14 @@ enum TvRoute: Hashable {
         genre: String
     )
     case watchHistory
+    /// An album's tracks or a show's saved episodes, by `TvLibraryCollection.id`.
+    case collection(id: String)
+
+    /// Screens that keep their scroll position and card while another one covers them.
+    var staysInPlace: Bool {
+        if case .titleDetail = self { return false }
+        return true
+    }
 }
 
 struct TvStagePreview: Hashable {
@@ -77,13 +88,6 @@ struct TvQuickAction: Identifiable {
         self.primary = primary
         self.action = action
     }
-}
-
-struct TvQuickActionMenu: Identifiable {
-    let id = UUID()
-    let title: String
-    let subtitle: String
-    let actions: [TvQuickAction]
 }
 
 struct TvPlaybackSession: Identifiable, Hashable {
@@ -145,7 +149,6 @@ final class TvAppModel: ObservableObject {
     // Navigation
     @Published var activeTab: TvTab = .home
     @Published var routeStack: [TvRoute] = []
-    @Published var quickMenu: TvQuickActionMenu?
     @Published private(set) var activePlayback: TvPlaybackSession?
     let videoPresentation = TVPlayer()
     weak var activeVideoController: TvPlayerController?
@@ -203,17 +206,25 @@ final class TvAppModel: ObservableObject {
 
     // Title Detail & Sources
     @Published var detailLoading: Bool = false
+    /// The title's details did not arrive in time. The page offers Try again.
+    @Published private(set) var detailUnanswered: Bool = false
     @Published var detailData: TvCatalogDetail?
     @Published var similarItems: [TvCatalogItem] = []
     @Published var similarLoading: Bool = false
     @Published var sourcesCandidates: [TvStreamCandidate] = []
     @Published var sourcesBusy: Bool = false
+    @Published private(set) var sourcesUnanswered: Bool = false
+    /// Titles left through "More like this". Back returns to that row on them.
+    private(set) var titlesLeftForSimilar: Set<String> = []
     @Published var showSourcesSheet: Bool = false
 
     // Search & Persistent Search History (40 items)
     @Published var searchQuery: String = ""
     @Published var searchResults: [TvCatalogItem] = []
     @Published var searchBusy: Bool = false
+    /// The words `searchResults` belong to; `searchQuery` can already hold newer typing.
+    @Published private(set) var searchedQuery: String = ""
+    @Published private(set) var searchUnanswered: Bool = false
     @Published private(set) var searchHistory: [TvSearchHistoryEntry] = []
 
     // Extensive Persistent Watch History (200 items)
@@ -229,10 +240,11 @@ final class TvAppModel: ObservableObject {
     private var noticeToken = UUID()
     private var seriesQueueHydrationTask: Task<Void, Never>?
     private var streamRequest: Task<Void, Never>?
-    private var searchTask: Task<Void, Never>?
+    private let searchRequest = TvLatestRequest()
+    private let detailRequest = TvLatestRequest()
+    private let sourcesRequest = TvLatestRequest()
     private var homeRefreshTask: Task<Void, Never>?
     private var discoverRefreshTask: Task<Void, Never>?
-    private var activeDetailTask: Task<Void, Never>?
     private var activeSimilarTask: Task<Void, Never>?
     private var activeDetailRouteKey: String = ""
     private var detailCache: [String: TvCatalogDetail] = [:]
@@ -283,7 +295,9 @@ final class TvAppModel: ObservableObject {
     static func resolveRemoteTab(_ raw: String) -> TvTab? {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "home": return .home
-        case "library": return .library
+        // Phones that know the older tab names still send "library".
+        case "watch", "library": return .watch
+        case "listen": return .listen
         case "discover": return .discover
         case "search": return .search
         case "providers", "settings": return .providers
@@ -295,7 +309,7 @@ final class TvAppModel: ObservableObject {
     func remoteStateDictionary() -> [String: Any] {
         let tabs = TvTab.allCases.map { $0.rawValue.lowercased() }
         let currentTabName = activeTab.rawValue.lowercased()
-        let canBack = activePlayback != nil || musicPlayer.state.expanded || !routeStack.isEmpty || showSourcesSheet || quickMenu != nil
+        let canBack = activePlayback != nil || musicPlayer.state.expanded || !routeStack.isEmpty || showSourcesSheet
         let caps = ["dpad", "tabs", "search", "media"]
 
         if let video = activePlayback {
@@ -366,7 +380,6 @@ final class TvAppModel: ObservableObject {
             streamUrl: req.streamUrl
         ) {
             stopPlayback()
-            quickMenu = nil
             musicPlayer.loadCastMusic(
                 streamUrl: req.streamUrl,
                 title: req.title,
@@ -537,17 +550,24 @@ final class TvAppModel: ObservableObject {
     func selectTab(_ tab: TvTab) {
         videoPresentation.dismissControls()
         showSourcesSheet = false
-        quickMenu = nil
         activeTab = tab
         routeStack.removeAll()
-        activeDetailTask?.cancel()
+        detailRequest.cancel()
         activeSimilarTask?.cancel()
         activeDetailRouteKey = ""
         if tab == .discover {
             Task { await refreshDiscover(force: false) }
-        } else if tab == .library {
+        } else if tab == .watch || tab == .listen {
             Task { await refreshRelayAndLibrary() }
         }
+    }
+
+    var canNavigateBack: Bool {
+        showSourcesSheet || !routeStack.isEmpty || activeTab != .home
+    }
+
+    func showCastHelp() {
+        showToast("Open PearTube on your phone, tap Cast and pick “\(castReceiver.deviceName)”.")
     }
 
     func pushRoute(_ route: TvRoute) {
@@ -560,10 +580,6 @@ final class TvAppModel: ObservableObject {
             showSourcesSheet = false
             return true
         }
-        if quickMenu != nil {
-            quickMenu = nil
-            return true
-        }
         if !routeStack.isEmpty {
             routeStack.removeLast()
             if case let .titleDetail(imdbId, type, fallbackTitle, year, _, _, _, _) = currentRoute {
@@ -574,7 +590,7 @@ final class TvAppModel: ObservableObject {
                     year: year
                 )
             } else {
-                activeDetailTask?.cancel()
+                detailRequest.cancel()
                 activeSimilarTask?.cancel()
                 activeDetailRouteKey = ""
             }
@@ -1094,9 +1110,10 @@ final class TvAppModel: ObservableObject {
             return
         }
 
-        activeDetailTask?.cancel()
+        detailRequest.cancel()
         activeSimilarTask?.cancel()
         activeDetailRouteKey = routeKey
+        detailUnanswered = false
         sourcesCandidates = []
 
         if let cachedDetail = detailCache[routeKey] {
@@ -1130,10 +1147,10 @@ final class TvAppModel: ObservableObject {
         }
 
         let relay = effectiveRelayUrl
-        activeDetailTask = Task { [weak self, client] in
-            guard let self else { return }
-            let loaded = await client.fetchTitleDetail(relayUrl: relay, imdbId: imdbId, type: type)
-            guard !Task.isCancelled,
+        detailRequest.start { [client] in
+            await client.fetchTitleDetail(relayUrl: relay, imdbId: imdbId, type: type)
+        } finish: { [weak self] loaded in
+            guard let self,
                   self.activeDetailRouteKey == routeKey,
                   self.isCurrentDetailRoute(key: routeKey) else { return }
             if let loaded {
@@ -1141,6 +1158,7 @@ final class TvAppModel: ObservableObject {
                 self.detailData = loaded
             }
             self.detailLoading = false
+            self.detailUnanswered = loaded == nil
             if self.similarCache[routeKey] == nil {
                 self.loadSimilarForCurrentTitle(
                     routeKey: routeKey,
@@ -1159,6 +1177,7 @@ final class TvAppModel: ObservableObject {
         initialSeason: Int? = nil,
         initialEpisode: Int? = nil
     ) {
+        titlesLeftForSimilar.remove(item.imdbId)
         pushRoute(
             .titleDetail(
                 imdbId: item.imdbId,
@@ -1179,6 +1198,11 @@ final class TvAppModel: ObservableObject {
         )
     }
 
+    func openSimilarTitle(_ item: TvCatalogItem, from imdbId: String) {
+        openTitleDetail(item: item)
+        titlesLeftForSimilar.insert(imdbId)
+    }
+
     func openSourcesPicker(
         imdbId: String,
         type: String,
@@ -1189,10 +1213,12 @@ final class TvAppModel: ObservableObject {
     ) {
         showSourcesSheet = true
         sourcesBusy = true
+        sourcesUnanswered = false
         sourcesCandidates = []
         let relay = effectiveRelayUrl
-        Task {
-            sourcesCandidates = await client.searchSources(
+        // Indexers are slower than the relay itself, so this keeps the longer limit it always had.
+        sourcesRequest.start(deadline: .seconds(20)) { [client] in
+            await client.searchSources(
                 relayUrl: relay,
                 imdbId: imdbId,
                 type: type,
@@ -1201,8 +1227,44 @@ final class TvAppModel: ObservableObject {
                 season: season,
                 episode: episode
             )
-            sourcesBusy = false
+        } finish: { [weak self] found in
+            self?.sourcesCandidates = found ?? []
+            self?.sourcesUnanswered = found == nil
+            self?.sourcesBusy = false
         }
+    }
+
+    /// Other sources for the title in the player, or nil when it has no catalog identity to search with.
+    func playerSources(for session: TvPlaybackSession) -> (() async -> [TvStreamCandidate]?)? {
+        guard session.kind != "external_video", !session.imdbId.isEmpty, let relay = effectiveRelayUrl else { return nil }
+        return { [client] in
+            await client.searchSources(
+                relayUrl: relay,
+                imdbId: session.imdbId,
+                type: session.mediaType,
+                title: TvRecentWatchLogic.stripEpisodeSuffix(session.title),
+                year: session.year,
+                season: session.season,
+                episode: session.episode
+            )
+        }
+    }
+
+    /// The current video keeps playing until the chosen source is ready.
+    func switchSource(of session: TvPlaybackSession, to candidate: TvStreamCandidate, positionMs: Int64) {
+        playCatalogTitle(
+            imdbId: session.imdbId,
+            type: session.mediaType,
+            title: session.title,
+            year: session.year,
+            season: session.season,
+            episode: session.episode,
+            backdropUrl: session.backdropUrl,
+            candidateId: candidate.id,
+            directStreamUrl: candidate.streamUrl.isEmpty ? nil : candidate.streamUrl,
+            providerOverride: candidate.provider,
+            explicitStartPositionMs: positionMs
+        )
     }
 
     func clearVideoQueue() {
@@ -1309,13 +1371,36 @@ final class TvAppModel: ObservableObject {
         }
     }
 
+    /// Plays the open show's episodes in a random order.
+    func shuffleSeries(imdbId: String, title: String, year: Int?, backdropUrl: String) {
+        let episodes = TvDetailLogic.shuffleable(detailData?.episodes ?? [], now: Date())
+        guard let first = episodes.first else { return }
+        seriesQueueHydrationTask?.cancel()
+        let allowed = Set(episodes.map(\.id))
+        videoQueue = TvPlaybackContinuity.buildSeriesQueue(
+            imdbId: imdbId,
+            seriesTitle: title,
+            year: year,
+            fallbackBackdrop: backdropUrl,
+            startingSeason: first.season,
+            startingEpisode: first.episode,
+            catalogEpisodes: episodes,
+            localEntries: matchingLocalSeriesEntries(imdbId: imdbId, baseTitle: title)
+        ).items.filter { allowed.contains($0.id) }.shuffled()
+        playQueueItem(at: 0)
+    }
+
     func playNextInQueue() {
         guard let idx = videoQueueIndex, videoQueue.indices.contains(idx + 1) else { return }
-        let nextIndex = idx + 1
-        videoQueueIndex = nextIndex
-        let next = videoQueue[nextIndex]
         // Keep this picture, full screen or in the corner, until the next stream is ready.
         activeVideoController?.pause()
+        playQueueItem(at: idx + 1)
+    }
+
+    private func playQueueItem(at index: Int) {
+        guard videoQueue.indices.contains(index) else { return }
+        videoQueueIndex = index
+        let next = videoQueue[index]
         if let local = next.libraryEntry {
             playLibraryEntry(local, explicitStartPositionMs: 0, preserveQueue: true)
             return
@@ -1403,8 +1488,8 @@ final class TvAppModel: ObservableObject {
             return
         }
 
-        // Check local library entry match first
-        if let local = libraryEntries.first(where: {
+        // Check local library entry match first, unless the viewer picked another source
+        if candidateId == nil, let local = libraryEntries.first(where: {
             TvArtworkURL.extractImdbId($0.mediaId) == TvArtworkURL.extractImdbId(imdbId)
                 && (season == nil || $0.season == season)
                 && (episode == nil || $0.episode == episode)
@@ -1464,8 +1549,8 @@ final class TvAppModel: ObservableObject {
         preserveQueue: Bool = false
     ) {
         if entry.isAudio {
-            let audioEntries = libraryEntries.filter { $0.isAudio }
-            let tracks = (audioEntries.isEmpty ? [entry] : audioEntries).map { e in
+            let album = TvBrowseLogic.albums(libraryEntries).first { $0.entries.contains(entry) }
+            let tracks = (album?.entries ?? [entry]).map { e in
                 let meta = TvMusicCastLogic.parseMetadata(
                     title: e.trackTitle.isEmpty ? e.title : e.trackTitle,
                     artist: e.artist,
@@ -1546,7 +1631,6 @@ final class TvAppModel: ObservableObject {
         saveVideoPosition()
         videoPresentation.start(sessionID: session.id)
         musicPlayer.stop()
-        quickMenu = nil
         showSourcesSheet = false
         recordRecentWatch(
             TvRecentWatchItem(
@@ -1631,30 +1715,31 @@ final class TvAppModel: ObservableObject {
     func submitSearch(_ rawQuery: String? = nil) {
         let q = (rawQuery ?? searchQuery).trimmingCharacters(in: .whitespacesAndNewlines)
         searchQuery = q
-        searchTask?.cancel()
         guard !q.isEmpty else {
-            searchResults = []
-            searchBusy = false
+            clearSearchQuery()
             return
         }
         recordSearchHistory(q)
+        searchedQuery = q
+        searchResults = []
+        searchUnanswered = false
         searchBusy = true
         let relay = effectiveRelayUrl
-        searchTask = Task {
-            async let movies = client.browseCatalog(relayUrl: relay, type: "movie", list: "top", query: q)
-            async let series = client.browseCatalog(relayUrl: relay, type: "series", list: "top", query: q)
-            let combined = await (movies + series)
-            if !Task.isCancelled {
-                searchResults = TvShelfLogic.mergePageItems(existing: [], incoming: combined)
-                searchBusy = false
-            }
+        searchRequest.start { [client] in
+            await client.searchCatalog(relayUrl: relay, query: q)
+        } finish: { [weak self] found in
+            self?.searchResults = TvShelfLogic.mergePageItems(existing: [], incoming: found ?? [])
+            self?.searchUnanswered = found == nil
+            self?.searchBusy = false
         }
     }
 
     func clearSearchQuery() {
-        searchTask?.cancel()
+        searchRequest.cancel()
         searchQuery = ""
+        searchedQuery = ""
         searchResults = []
+        searchUnanswered = false
         searchBusy = false
     }
 

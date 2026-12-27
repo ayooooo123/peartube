@@ -758,7 +758,7 @@ object TvStateLogic {
     fun nextPlaybackSessionId(): Long = playbackSessionCounter.getAndIncrement()
 
     /** What Back does in the player, first match wins. A pending chapter-snap scrub cancels before anything else. */
-    enum class PlayerBack { CancelScrub, CancelUpNext, CloseSheet, DismissSkip, HideHud, Stop }
+    enum class PlayerBack { CancelScrub, CancelUpNext, CloseSheet, DismissSkip, CloseMore, HideHud, Stop }
 
     fun playerBackAction(
         scrubPending: Boolean,
@@ -766,10 +766,12 @@ object TvStateLogic {
         sheetOpen: Boolean,
         skipPromptWithHudHidden: Boolean,
         hudVisibleWhilePlaying: Boolean,
+        moreOpen: Boolean = false,
     ): PlayerBack = when {
         scrubPending -> PlayerBack.CancelScrub
         upNextCountdown -> PlayerBack.CancelUpNext
         sheetOpen -> PlayerBack.CloseSheet
+        moreOpen -> PlayerBack.CloseMore
         skipPromptWithHudHidden -> PlayerBack.DismissSkip
         hudVisibleWhilePlaying -> PlayerBack.HideHud
         else -> PlayerBack.Stop

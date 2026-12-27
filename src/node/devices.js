@@ -118,15 +118,21 @@ export async function renameDevice(ctx, writerKey, name) {
     ctx.account && (ctx.identity.idVault || ctx.identity.isVaultConfigured())
   )
   if (canUseAccount) {
-    let accKey = ''
-    if (!ctx.identity.isVaultLocked() && ctx.identity.idVault) {
-      const existing = await ctx.account.get(`device:${wHex}`).catch(() => null)
-      accKey = existing?.value?.accountWriterKey || ''
-      const selfChannel = b4a.toString(ctx.channel.channel.local.key, 'hex')
-      if (!accKey && wHex === selfChannel) accKey = ctx.account.localWriterKey?.() || ''
-      if (!accKey && wHex === ctx.channel.primaryKey)
-        accKey = ctx.identity.idVault?.accountKey || ''
+    // The write replaces the whole record. Without the old one it would drop the account key, which
+    // a later removal of the device needs.
+    if (ctx.identity.isVaultLocked())
+      throw new Error('Unlock your account, then rename this device.')
+    let existing
+    try {
+      existing = await ctx.account.get(`device:${wHex}`)
+    } catch (err) {
+      logger.warn('device record read before a rename failed:', err?.message || err)
+      throw new Error('Could not rename this device. Try again.', { cause: err })
     }
+    let accKey = existing?.value?.accountWriterKey || ''
+    const selfChannel = b4a.toString(ctx.channel.channel.local.key, 'hex')
+    if (!accKey && wHex === selfChannel) accKey = ctx.account.localWriterKey?.() || ''
+    if (!accKey && wHex === ctx.channel.primaryKey) accKey = ctx.identity.idVault?.accountKey || ''
     await ctx.account.put(`device:${wHex}`, {
       key: wHex,
       name: clean,

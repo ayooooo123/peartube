@@ -1,5 +1,6 @@
 // A device removal has two parts: the channel and the account. When only the channel part landed, the person must
-// learn it, and the next removal must finish the account part.
+// learn it, and the next removal must finish the account part. That needs the account key in the device's record, so
+// a rename must never drop it.
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
@@ -9,7 +10,9 @@ import { join } from 'node:path'
 import Autobee from 'autobee'
 import b4a from 'b4a'
 import createTestnet from 'hyperdht/testnet.js'
+import { deriveAccountSlotKey } from '../src/account-apply.js'
 import { createNode } from '../src/index.js'
+import { deriveIdentityFromSeed } from '../src/mnemonic.js'
 
 const dirs = []
 const tmp = (label) => {
@@ -62,7 +65,7 @@ async function twoDevices(t) {
     'the record of the linked device'
   )
   assert.match(record.accountWriterKey, /^[0-9a-f]{64}$/)
-  return { founder, linked, founderKey: founder.status().writer, linkedKey, record }
+  return { founder, linked, founderKey: founder.status().writer, linkedKey, record, masterSeed }
 }
 
 // Storage refuses the account's `revoke` record while `fn` runs. The channel's own `revoke` record still lands.
@@ -83,6 +86,34 @@ async function withFailingAccountRevoke(node, fn) {
     Autobee.prototype.append = append
   }
 }
+
+// The first read of the device's account record fails while `fn` runs. Later reads work.
+async function withFailingRecordRead({ founder, linkedKey, masterSeed }, fn) {
+  const { accountEncryptionKey } = deriveIdentityFromSeed(masterSeed)
+  const slot = `a/${deriveAccountSlotKey(accountEncryptionKey, `device:${linkedKey}`)}`
+  const view = Object.getPrototypeOf(founder.channel.view)
+  const { get } = view
+  let failed = false
+  view.get = function (key, ...rest) {
+    if (failed || b4a.toString(key) !== slot) return get.call(this, key, ...rest)
+    failed = true
+    return Promise.reject(new Error('block not available'))
+  }
+  try {
+    return await fn()
+  } finally {
+    view.get = get
+    assert.equal(failed, true, 'the rename read the record')
+  }
+}
+
+// The message of the error that `promise` rejects with, or '' when it resolves.
+const refusal = (promise) =>
+  promise.then(
+    () => '',
+    (err) => err.message
+  )
+const deviceRecord = async (node, key) => (await node.accountGet(`device:${key}`))?.value
 
 let nextTitle = 1
 async function savePosition(node, positionMs) {
@@ -193,7 +224,7 @@ test('a removal under a locked vault is not finished until the vault opens', asy
 
 test('a removal without a known account key is not finished', async (t) => {
   const { founder, linked, linkedKey, record } = await twoDevices(t)
-  // A rename under a locked vault writes such a record: a name and no account key.
+  // Older versions wrote such a record for a rename under a locked vault: a name and no account key.
   await founder.accountPut(`device:${linkedKey}`, { key: linkedKey, name: 'Phone B' })
   const reply = await founder.revokeWriter(linkedKey)
   assert.equal(await channelRemoved(founder, linkedKey), true)
@@ -210,5 +241,56 @@ test('a removal without a known account key is not finished', async (t) => {
     'the account key'
   )
   assert.deepEqual(await founder.revokeWriter(linkedKey), finished(linkedKey))
+  await assertAccountRefuses(linked, founder)
+})
+
+test('control: a rename keeps the account key, and the renamed device can be removed', async (t) => {
+  const { founder, linked, linkedKey, record } = await twoDevices(t)
+  const reply = await founder.renameWriter(linkedKey, 'Old phone')
+  assert.deepEqual(reply, { renamed: true, writer: linkedKey, alias: 'Old phone' })
+  const renamed = await deviceRecord(founder, linkedKey)
+  assert.equal(renamed.name, 'Old phone')
+  assert.equal(renamed.accountWriterKey, record.accountWriterKey)
+  assert.deepEqual(await founder.revokeWriter(linkedKey), finished(linkedKey))
+  await assertAccountRefuses(linked, founder)
+})
+
+test('a rename under a locked vault is refused and changes nothing', async (t) => {
+  const { founder, linkedKey, record } = await twoDevices(t)
+  founder.setupVault({ passphrase: 'rename-locked', iterations: 10_000 })
+  founder.lockVault()
+  const message = await refusal(founder.renameWriter(linkedKey, 'Old phone'))
+  assert.equal(message, 'Unlock your account, then rename this device.')
+  assert.equal(founder.vaultStatus().pendingCount, 0, 'nothing waits for the unlock')
+  founder.unlockVault({ passphrase: 'rename-locked' })
+  assert.deepEqual(await deviceRecord(founder, linkedKey), record)
+})
+
+test('a rename that cannot read the record is refused and changes nothing', async (t) => {
+  const devices = await twoDevices(t)
+  const { founder, linkedKey, record } = devices
+  const message = await withFailingRecordRead(devices, () =>
+    refusal(founder.renameWriter(linkedKey, 'Old phone'))
+  )
+  assert.equal(message, 'Could not rename this device. Try again.')
+  assert.deepEqual(await deviceRecord(founder, linkedKey), record)
+})
+
+test('a device can be removed after a rename under a locked vault', async (t) => {
+  const { founder, linked, linkedKey } = await twoDevices(t)
+  founder.setupVault({ passphrase: 'rename-locked', iterations: 10_000 })
+  founder.lockVault()
+  await refusal(founder.renameWriter(linkedKey, 'Old phone'))
+  founder.unlockVault({ passphrase: 'rename-locked' })
+  await until(() => founder.vaultStatus().pendingCount === 0, 'the queued account writes')
+  await founder.revokeWriter(linkedKey)
+  await assertAccountRefuses(linked, founder)
+})
+
+test('a device can be removed after a rename that could not read its record', async (t) => {
+  const devices = await twoDevices(t)
+  const { founder, linked, linkedKey } = devices
+  await withFailingRecordRead(devices, () => refusal(founder.renameWriter(linkedKey, 'Old phone')))
+  await founder.revokeWriter(linkedKey)
   await assertAccountRefuses(linked, founder)
 })

@@ -581,7 +581,12 @@ test(
     })
     const lockedNode = await createNode({ storage: device.dir, bootstrap: testnet.bootstrap })
     t.after(() => lockedNode.close().catch(() => {}))
-    assert.equal(lockedNode.channel, null, 'deferred locked start has no live channel yet')
+    // Compare a boolean: a failed comparison with a live channel prints its whole object graph and runs out of memory.
+    assert.equal(
+      Boolean(lockedNode.channel),
+      false,
+      'deferred locked start has no live channel yet'
+    )
     assert.equal(lockedNode.status().channelProblem, 'waits-for-vault-unlock')
 
     const api = await openPeerApi({

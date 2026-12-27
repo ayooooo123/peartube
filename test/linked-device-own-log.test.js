@@ -268,6 +268,9 @@ test('after the update both devices publish at the same moment and a follower se
   await writerOf({ storage: linkedStorage }) // the second start without the settings is where the fault began
   const creator = await open({ storage: v050Store('creator') })
   const linked = await open({ storage: linkedStorage })
+  // Two devices on one log corrupt it when both publish, so check the logs before the first publish.
+  assert.equal(creator.status().writer, channelKey, "the creator writes in the creator's log")
+  assert.equal(linked.status().writer, LINKED_LOG, 'the linked device writes in a log of its own')
   const follower = await open({ storage: emptyStore(), tracker: channelKey })
   await until('the follower has the v0.5.0 items', () =>
     holds(follower, ['imdb:tt0910001', 'imdb:tt0910002'])

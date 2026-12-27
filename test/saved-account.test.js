@@ -8,7 +8,16 @@ import { join } from 'node:path'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { deriveIdentityFromSeed, generateMnemonic } from '../src/mnemonic.js'
-import { seedHexFromMnemonic } from '../src/node/seed-input.js'
+
+// The base of this PR keeps the seed parsing in `identity.js`; this branch moves it to `seed-input.js`. Load
+// whichever of the two the tree holds, so the proof gate can run this file on the base as well.
+let seedInput = null
+try {
+  seedInput = await import('../src/node/seed-input.js')
+} catch (err) {
+  void err
+}
+const { seedHexFromMnemonic } = seedInput ?? (await import('../src/node/identity.js'))
 
 function madeUpAccount() {
   const mnemonic = generateMnemonic(12)

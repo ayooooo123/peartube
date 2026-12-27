@@ -8,7 +8,8 @@ import { createNode } from '../src/index.js'
 import { createHiverelaySeeder } from '../src/hiverelay.js'
 import { createMirrorHost } from '../src/mirror.js'
 import { generateMnemonic } from '../src/mnemonic.js'
-import { decideChannelFounder } from '../src/node/founder.js'
+// A namespace import: the base of this PR has no `decideChannelFounder`, and its other rows must still load there.
+import * as founder from '../src/node/founder.js'
 import { createIdentity } from '../src/node/identity.js'
 import { readJsonState, writeJsonState } from '../src/state-file.js'
 
@@ -22,14 +23,16 @@ function folder(t) {
 }
 
 function saved(storage) {
-  return readJsonState(join(storage, 'identity.json'))
+  return readJsonState(join(storage, 'identity.json')) ?? {}
 }
 
 test('a tracker referrer survives loss of the genesis core and vetoes a stale Create', async (t) => {
   for (const legacy of [true, false]) {
     const storage = folder(t)
     const identity = createIdentity({ storage, mnemonic: generateMnemonic(12), found: true })
-    const key = identity.newChannelKey()
+    const key = identity.idVault.channelKey
+    assert.equal(saved(storage).newChannel, key, 'Create saves the mark of its new channel')
+    assert.equal(identity.newChannelKey(), key)
     const store = new Corestore(join(storage, 'corestore'))
     try {
       await store.ready()
@@ -39,7 +42,7 @@ test('a tracker referrer survives loss of the genesis core and vetoes a stale Cr
       await writer.setUserData('referrer', Buffer.from(key, 'hex'))
       await writer.close()
       const ctx = { identity, storage: { store } }
-      const decision = await decideChannelFounder(ctx, key, false)
+      const decision = await founder.decideChannelFounder(ctx, key, false)
       const local = current.get({ name: 'local' })
       await local.ready()
       assert.equal(Boolean(await local.getUserData('peartube/founding')), false, 'no founding mark')
@@ -100,7 +103,7 @@ test('a deferred mirror counts or migrates exactly once after unlock unless clos
   const node = await createNode({ storage, bootstrap: [], lan: false })
   const hosts = []
   try {
-    assert.equal(node.channel, null)
+    assert.equal(Boolean(node.channel), false)
     const calls = []
     const migrate = node.rechunkLegacyBlobs
     node.rechunkLegacyBlobs = (opts) => {
@@ -146,7 +149,8 @@ test('first HiveRelay status after relock never derives from a wiped writer secr
     t.after(() => plugin.stop())
     return plugin
   }
-  const deferred = seed()
+  let deferred
+  assert.doesNotThrow(() => (deferred = seed()), 'the seeder starts before the channel opens')
   identity.unlockVault(creds)
   await node.whenChannelReady()
   const expected = seed().info().publisherPubkey

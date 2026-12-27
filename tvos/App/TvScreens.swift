@@ -340,6 +340,12 @@ struct TvHomeView: View {
         let hasRows = !model.recentlyWatched.isEmpty || !model.libraryEntries.isEmpty || !model.homeShelves.isEmpty
         let target = focusedStage ?? firstStage(history: history, library: library, albums: albums)
         let stage = shownStage ?? target
+        // Rows appear together. Only the first may take the focus, or the last to ask would win.
+        let firstRow = !history.resume.isEmpty ? "home.continue"
+            : !history.recent.isEmpty ? "home.recent"
+            : !library.isEmpty ? "home.library"
+            : !albums.isEmpty ? "home.music"
+            : model.homeShelves.first.map { "home.shelf.\($0.id)" }
 
         ZStack(alignment: .topLeading) {
             TvStageBackdrop(backdropUrl: stage.backdropUrl, fallbackPosterUrl: stage.fallbackPosterUrl)
@@ -352,12 +358,12 @@ struct TvHomeView: View {
                 if hasRows {
                     ScrollView(.vertical, showsIndicators: false) {
                         LazyVStack(alignment: .leading, spacing: 32) {
-                            historyRow("home.continue", "Continue watching", history.resume, hasHistoryCard: history.recent.isEmpty, relayUrl: relayUrl)
-                            historyRow("home.recent", "Recently watched", history.recent, hasHistoryCard: true, relayUrl: relayUrl)
-                            libraryRow(library, watched: watched, relayUrl: relayUrl)
-                            musicRow(albums, relayUrl: relayUrl)
+                            historyRow("home.continue", "Continue watching", history.resume, hasHistoryCard: history.recent.isEmpty, firstRow: firstRow, relayUrl: relayUrl)
+                            historyRow("home.recent", "Recently watched", history.recent, hasHistoryCard: true, firstRow: firstRow, relayUrl: relayUrl)
+                            libraryRow(library, watched: watched, firstRow: firstRow, relayUrl: relayUrl)
+                            musicRow(albums, firstRow: firstRow, relayUrl: relayUrl)
                             ForEach(model.homeShelves) { shelf in
-                                shelfRow(shelf, watched: watched, relayUrl: relayUrl)
+                                shelfRow(shelf, watched: watched, firstRow: firstRow, relayUrl: relayUrl)
                             }
                         }
                         .scrollTargetLayout()
@@ -405,12 +411,14 @@ struct TvHomeView: View {
         _ title: String,
         _ entries: [TvRecentWatchItem],
         hasHistoryCard: Bool,
+        firstRow: String?,
         relayUrl: String?
     ) -> some View {
         if !entries.isEmpty {
             row(
                 id,
                 title,
+                firstRow: firstRow,
                 hint: Self.resumeHint,
                 items: entries.prefix(16).map { TvPosterRowItem(recent: $0, relayUrl: relayUrl) },
                 sources: entries,
@@ -425,11 +433,12 @@ struct TvHomeView: View {
     }
 
     @ViewBuilder
-    private func libraryRow(_ cards: [TvLibraryCard], watched: Set<String>, relayUrl: String?) -> some View {
+    private func libraryRow(_ cards: [TvLibraryCard], watched: Set<String>, firstRow: String?, relayUrl: String?) -> some View {
         if !cards.isEmpty {
             row(
                 "home.library",
                 "From your library",
+                firstRow: firstRow,
                 items: cards.prefix(20).map { TvPosterRowItem(library: $0, watched: watched, relayUrl: relayUrl) },
                 sources: cards,
                 stage: { stage(library: $0) },
@@ -441,11 +450,12 @@ struct TvHomeView: View {
     }
 
     @ViewBuilder
-    private func musicRow(_ albums: [TvLibraryCollection], relayUrl: String?) -> some View {
+    private func musicRow(_ albums: [TvLibraryCollection], firstRow: String?, relayUrl: String?) -> some View {
         if !albums.isEmpty {
             row(
                 "home.music",
                 "Your music",
+                firstRow: firstRow,
                 items: albums.prefix(20).map { TvPosterRowItem(album: $0, relayUrl: relayUrl) },
                 sources: albums,
                 size: .homeAlbum,
@@ -457,10 +467,11 @@ struct TvHomeView: View {
         }
     }
 
-    private func shelfRow(_ shelf: TvCatalogShelf, watched: Set<String>, relayUrl: String?) -> some View {
+    private func shelfRow(_ shelf: TvCatalogShelf, watched: Set<String>, firstRow: String?, relayUrl: String?) -> some View {
         row(
             "home.shelf.\(shelf.id)",
             shelf.title,
+            firstRow: firstRow,
             items: shelf.items.map { TvPosterRowItem(catalog: $0, watched: watched, relayUrl: relayUrl) },
             sources: shelf.items,
             stage: { stage(catalog: $0) },
@@ -475,6 +486,7 @@ struct TvHomeView: View {
     private func row<Source>(
         _ id: String,
         _ title: String,
+        firstRow: String?,
         hint: String = Self.openHint,
         items: [TvPosterRowItem],
         sources: [Source],
@@ -496,7 +508,7 @@ struct TvHomeView: View {
             hint: hint,
             items: items,
             size: size,
-            focusesOnAppear: TvRowMemory.shared.lastRow[screenId] == nil,
+            focusesOnAppear: id == firstRow && TvRowMemory.shared.lastRow[screenId] == nil,
             onFocus: { item in
                 bringToTop(id)
                 focusedStage = source(item).map(stage)
@@ -746,26 +758,21 @@ private struct TvCatalogGrid: View {
     var body: some View {
         let watched = TvBrowseLogic.watchedMovieIds(model.recentlyWatched)
         let relayUrl = model.effectiveRelayUrl
-        ScrollView(.vertical, showsIndicators: false) {
-            TvPosterGrid(
-                id: id,
-                items: items.map { TvPosterRowItem(catalog: $0, watched: watched, relayUrl: relayUrl) },
-                onFocus: { _, index in
-                    focusedIndex = index
-                    if index >= items.count - 14 { onNearEnd() }
-                },
-                onSelect: { card in
-                    items.first { $0.id == card.id }.map { model.openTitleDetail(item: $0) }
-                },
-                actions: { card in
-                    items.first { $0.id == card.id }.map { model.catalogActions($0) } ?? []
-                }
-            )
-            .padding(.vertical, 14)
-            if isLoadingMore {
-                ProgressView().padding(.vertical, 24)
-            }
-        }
+        TvPosterGrid(
+            id: id,
+            items: items.map { TvPosterRowItem(catalog: $0, watched: watched, relayUrl: relayUrl) },
+            onFocus: { _, index in
+                focusedIndex = index
+                if index >= items.count - 14 { onNearEnd() }
+            },
+            onSelect: { card in
+                items.first { $0.id == card.id }.map { model.openTitleDetail(item: $0) }
+            },
+            actions: { card in
+                items.first { $0.id == card.id }.map { model.catalogActions($0) } ?? []
+            },
+            isLoadingMore: isLoadingMore
+        )
         // A new filter starts at the top.
         .id(id)
     }
@@ -889,16 +896,13 @@ struct TvWatchHistoryGridBody: View {
 
             if let item = items.indices.contains(focusedIndex) ? items[focusedIndex] : items.first {
                 TvFocusLine(title: item.title, meta: meta(item, nowMs: nowMs), position: (focusedIndex, items.count))
-                ScrollView(.vertical, showsIndicators: false) {
-                    TvPosterGrid(
-                        id: "history.\(filter.rawValue)",
-                        items: items.map { TvPosterRowItem(recent: $0, relayUrl: relayUrl, agoNowMs: nowMs) },
-                        onFocus: { _, index in focusedIndex = index },
-                        onSelect: { card in items.first { $0.id == card.id }.map { model.openRecentWatch($0) } },
-                        actions: { card in items.first { $0.id == card.id }.map(actions) ?? [] }
-                    )
-                    .padding(.vertical, 14)
-                }
+                TvPosterGrid(
+                    id: "history.\(filter.rawValue)",
+                    items: items.map { TvPosterRowItem(recent: $0, relayUrl: relayUrl, agoNowMs: nowMs) },
+                    onFocus: { _, index in focusedIndex = index },
+                    onSelect: { card in items.first { $0.id == card.id }.map { model.openRecentWatch($0) } },
+                    actions: { card in items.first { $0.id == card.id }.map(actions) ?? [] }
+                )
                 .id(filter)
             } else {
                 empty
@@ -999,15 +1003,12 @@ struct TvWatchView: View {
             } else {
                 let relayUrl = model.effectiveRelayUrl
                 let watched = TvBrowseLogic.watchedMovieIds(model.recentlyWatched)
-                ScrollView(.vertical, showsIndicators: false) {
-                    TvPosterGrid(
-                        id: "watch.\(filter.rawValue)",
-                        items: shown.map { TvPosterRowItem(library: $0, watched: watched, relayUrl: relayUrl) },
-                        onSelect: { card in shown.first { $0.id == card.id }.map { model.openLibraryCard($0) } },
-                        actions: { card in shown.first { $0.id == card.id }.map { model.libraryActions($0) } ?? [] }
-                    )
-                    .padding(.vertical, 14)
-                }
+                TvPosterGrid(
+                    id: "watch.\(filter.rawValue)",
+                    items: shown.map { TvPosterRowItem(library: $0, watched: watched, relayUrl: relayUrl) },
+                    onSelect: { card in shown.first { $0.id == card.id }.map { model.openLibraryCard($0) } },
+                    actions: { card in shown.first { $0.id == card.id }.map { model.libraryActions($0) } ?? [] }
+                )
                 .id(filter)
             }
         }
@@ -1056,16 +1057,13 @@ struct TvListenView: View {
                 TvEmptyLibrary(model: model, what: "music")
             } else {
                 let relayUrl = model.effectiveRelayUrl
-                ScrollView(.vertical, showsIndicators: false) {
-                    TvPosterGrid(
-                        id: "listen",
-                        items: albums.map { TvPosterRowItem(album: $0, relayUrl: relayUrl) },
-                        onSelect: { model.pushRoute(.collection(id: $0.id)) },
-                        actions: { card in albums.first { $0.id == card.id }.map { model.albumActions($0) } ?? [] },
-                        size: .album
-                    )
-                    .padding(.vertical, 14)
-                }
+                TvPosterGrid(
+                    id: "listen",
+                    items: albums.map { TvPosterRowItem(album: $0, relayUrl: relayUrl) },
+                    onSelect: { model.pushRoute(.collection(id: $0.id)) },
+                    actions: { card in albums.first { $0.id == card.id }.map { model.albumActions($0) } ?? [] },
+                    size: .album
+                )
             }
         }
         .padding(.top, 156)

@@ -62,6 +62,7 @@ extension TvAppModel {
 struct TvSearchView: View {
     @ObservedObject var model: TvAppModel
     @ObservedObject var clock: TvClockTicker
+    @FocusState private var fieldFocused: Bool
 
     private let quickQueries = ["Sci-Fi", "Action", "Comedy", "Thriller", "Documentary", "Animation", "4K"]
 
@@ -117,6 +118,7 @@ struct TvSearchView: View {
                     .foregroundStyle(TvColor.dim)
                 TextField("Search movies, shows, or genres…", text: $model.searchQuery)
                     .font(.system(size: 34, weight: .semibold))
+                    .focused($fieldFocused)
                     .submitLabel(.search)
                     .onSubmit { model.submitSearch() }
             }
@@ -127,7 +129,11 @@ struct TvSearchView: View {
             if !model.searchQuery.isEmpty {
                 Button("Search") { model.submitSearch() }
                     .buttonStyle(TvActionPillButtonStyle(compact: true))
-                Button("Clear") { model.clearSearchQuery() }
+                Button("Clear") {
+                    // The button goes away. With nothing in focus, Menu would leave the app.
+                    fieldFocused = true
+                    model.clearSearchQuery()
+                }
                     .buttonStyle(TvActionPillButtonStyle(compact: true))
             }
         }
@@ -143,7 +149,7 @@ struct TvSearchView: View {
                         .font(.system(size: 34, weight: .bold))
                         .foregroundStyle(TvColor.ink)
                     Spacer()
-                    Button("Clear history") { model.clearSearchHistory() }
+                    Button("Clear history", action: clearHistory)
                         .buttonStyle(TvChipButtonStyle())
                 }
                 .padding(.horizontal, TvLayout.gutter)
@@ -162,7 +168,7 @@ struct TvSearchView: View {
                                 .contextMenu {
                                     Button("Search again") { model.submitSearch(entry.query) }
                                     Button("Remove from search history") { model.removeSearchHistory(entry.query) }
-                                    Button("Clear all search history") { model.clearSearchHistory() }
+                                    Button("Clear all search history", action: clearHistory)
                                 }
                         }
                     }
@@ -172,6 +178,11 @@ struct TvSearchView: View {
                 .focusSection()
             }
         }
+    }
+
+    private func clearHistory() {
+        fieldFocused = true
+        model.clearSearchHistory()
     }
 
     private var quickSearch: some View {

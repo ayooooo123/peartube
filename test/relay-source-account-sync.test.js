@@ -186,10 +186,12 @@ test('reconcileRelaySourcesWithAccount pulls remote follows, removes tombstones,
 
 test('a follow whose account record cannot be decrypted is not written again, and the backfill waits', async (t) => {
   const storage = mkdtempSync(join(tmpdir(), 'peartube-backfill-unreadable-'))
-  t.after(() => rmSync(storage, { recursive: true, force: true }))
   const masterSeed = randomBytes(32).toString('hex')
   const node = await createNode({ storage, bootstrap: [], masterSeed, found: true })
-  t.after(() => node.close())
+  t.after(async () => {
+    await node.close()
+    rmSync(storage, { recursive: true, force: true })
+  })
   await node.accountPut(`source:${ALICE}`, { key: ALICE, kind: 'channel', alias: 'From the phone' })
   await node.addSource({ key: ALICE, kind: 'channel', alias: 'Old name' })
   const { accountKey } = await node.accountSyncStatus()

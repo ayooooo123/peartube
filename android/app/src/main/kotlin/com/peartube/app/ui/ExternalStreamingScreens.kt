@@ -1846,10 +1846,13 @@ fun ExternalStreamingSettingsSection(
         }
 
         StreamingTrayState.HomeRelay -> {
-            // A new account copy state must not reset what the person typed.
-            val savedRelay = current.homeRelay.copy(accountCopy = null)
-            var enabled by remember(savedRelay) { mutableStateOf(savedRelay.enabled) }
-            var url by remember(savedRelay) { mutableStateOf(savedRelay.url) }
+            val savedUrl = current.homeRelay.url
+            var enabled by remember(current.homeRelay.enabled) { mutableStateOf(current.homeRelay.enabled) }
+            // What the person typed. Null: the field follows the saved address.
+            var draft by remember { mutableStateOf<String?>(null) }
+            val url = draft ?: savedUrl
+            val edited = url.trim() != savedUrl.trim()
+            LaunchedEffect(draft, savedUrl) { if (!edited) draft = null }
             var token by remember { mutableStateOf("") }
             val hrTest = testResult?.takeIf { it.first == "homeRelay" }?.second
 
@@ -1861,7 +1864,7 @@ fun ExternalStreamingSettingsSection(
                 HardwareToggleLine("Delegate saves to Home Relay", enabled, !busy) { enabled = it }
                 OutlinedTextField(
                     value = url,
-                    onValueChange = { url = it },
+                    onValueChange = { draft = it },
                     singleLine = true,
                     label = { Text("Home Relay URL") },
                     placeholder = { Text("http://192.168.1.20:8174") },
@@ -1909,7 +1912,8 @@ fun ExternalStreamingSettingsSection(
                         },
                     )
                 }
-                AccountCopySwitch(model, current.homeRelay, enabled = !busy)
+                // A tap acts on the saved relay, so the switch waits while the field shows another address.
+                AccountCopySwitch(model, current.homeRelay, enabled = !busy && !edited)
             }
         }
 
@@ -1931,7 +1935,7 @@ internal fun AccountCopySwitch(model: AppModel, relay: ExternalHomeRelayConfig, 
     val lifecycle = LocalLifecycleOwner.current
     LaunchedEffect(lifecycle) {
         // Outside the repeated block: a return to the app keeps an error that the person has not seen.
-        model.accountCopyError.value = null
+        model.clearAccountCopyError()
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
                 model.refreshAccountCopy()

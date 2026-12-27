@@ -61,6 +61,8 @@ private const val LABEL = "Keep my account in sync through this relay"
 private const val HELP = "Your devices can sync while the others are off. The relay cannot read your account."
 private const val TURNING_OFF = "The relay may still have a copy of your account."
 private const val GENERAL = "That did not work. Try again."
+private const val OTHER_ACCOUNT = "This relay already keeps another account."
+private const val SECOND = "https://second.example"
 
 /** The account copy switch in the Home Relay tray, against a local stand-in for the engine. */
 @RunWith(RobolectricTestRunner::class)
@@ -83,6 +85,10 @@ class AccountCopySwitchTest {
     @Volatile private var configAfterCopy: JSONObject? = null
     @Volatile private var readGate = CountDownLatch(0)
     private val copyRequests = CopyOnWriteArrayList<String>()
+    /** The config in the answer to a save, which the engine holds until [saveGate] opens. */
+    @Volatile private var saveReply = config("off")
+    @Volatile private var saveGate = CountDownLatch(0)
+    @Volatile private var saves = 0
 
     private val engine = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
     private val engineThread = thread(isDaemon = true) {
@@ -112,6 +118,11 @@ class AccountCopySwitchTest {
                 gate.await(10, TimeUnit.SECONDS)
                 snapshot?.let { "200 OK" to it }
                     ?: ("500 Internal Server Error" to JSONObject().put("error", "server text").put("code", "LOCKED"))
+            }
+            "PUT /v1/external/config" -> {
+                saves++
+                saveGate.await(10, TimeUnit.SECONDS)
+                "200 OK" to saveReply
             }
             "POST /v1/external/account-copy" -> {
                 copyRequests += sent
@@ -150,6 +161,7 @@ class AccountCopySwitchTest {
     @After fun dispose() {
         copyGate.countDown()
         readGate.countDown()
+        saveGate.countDown()
         controller.pause().stop().destroy()
         model.onCleared()
         (model.field("scope") as CoroutineScope).cancel()
@@ -161,16 +173,30 @@ class AccountCopySwitchTest {
         engineThread.join(3_000)
     }
 
-    private fun openTray(config: JSONObject) {
+    /** Draws the settings with an engine, before the first config read. */
+    private fun openSettings() {
         val apiUrl = "http://127.0.0.1:${engine.localPort}"
         // Skip the start-up loads that a new apiUrl runs.
         model.javaClass.getDeclaredField("lastLoadedApiUrl").apply { isAccessible = true }.set(model, apiUrl)
         model.status.value = Status.from(JSONObject().put("apiUrl", apiUrl).put("channel", "a"))
-        configReply = config
-        model.externalConfig.value = ExternalStreamingConfig.from(config)
         activity.setContent {
             Column(Modifier.verticalScroll(rememberScrollState())) { ExternalStreamingSettingsSection(model) }
         }
+        rule.waitForIdle()
+    }
+
+    /** Loads the whole config that the engine reports now. */
+    private fun load(config: JSONObject) {
+        configReply = config
+        rule.runOnIdle { model.loadExternalConfig() }
+        rule.waitUntil(5_000) { rule.waitForIdle(); !model.externalConfigBusy.value }
+        rule.waitForIdle()
+    }
+
+    private fun openTray(config: JSONObject) {
+        openSettings()
+        load(config)
+        configReads = 0 // from here on, the reads of the open tray
         rule.onNodeWithText("Home Relay Handoff").performScrollTo().performClick()
         rule.waitForIdle()
         assertEquals("the tray is open", 1, count(hasText("REMOTE DOWNLOADS")))
@@ -191,6 +217,52 @@ class AccountCopySwitchTest {
     }
 
     private fun state() = model.externalConfig.value?.homeRelay?.accountCopy
+
+    private fun url() = model.externalConfig.value?.homeRelay?.url
+
+    private fun refuse(code: String) {
+        copyStatus = "409 Conflict"
+        copyReply = JSONObject().put("error", "server text").put("code", code)
+    }
+
+    /** The relay refused a tap, and the tray shows it. */
+    private fun openTrayWithError() {
+        openTray(config("off"))
+        refuse("OTHER_ACCOUNT")
+        tap()
+        waitForAnswer()
+        assertEquals(1, count(hasText(OTHER_ACCOUNT)))
+    }
+
+    /** Lets the timer read twice, so that the answer of the first read is on screen. */
+    private fun waitForTimer() {
+        val before = configReads
+        rule.waitUntil(5_000) {
+            rule.mainClock.advanceTimeBy(5_100)
+            rule.waitForIdle()
+            configReads >= before + 2
+        }
+        rule.waitForIdle()
+    }
+
+    /** Taps, and holds the read that follows. It has [first]; the timer then shows [second]. */
+    private fun timerOvertakesTheReadAfterATap(first: JSONObject, second: JSONObject): CountDownLatch {
+        openTray(config("off"))
+        rule.waitUntil(5_000) { configReads >= 1 }
+        rule.waitForIdle()
+        configReply = first
+        val before = configReads
+        val slow = CountDownLatch(1)
+        readGate = slow
+        tap()
+        rule.waitUntil(5_000) { rule.waitForIdle(); copyRequests.size == 1 && configReads > before }
+        readGate = CountDownLatch(0)
+        configReply = second
+        waitForState(AccountCopyState.ON)
+        return slow
+    }
+
+    private fun field(text: String) = hasSetTextAction() and hasText(text)
 
     /** Starts [read] and holds the answer, which has the config of this moment. Later reads are not held. */
     private fun holdRead(read: suspend () -> Unit): Pair<CountDownLatch, Job> {
@@ -439,8 +511,7 @@ class AccountCopySwitchTest {
         copyReply = JSONObject().put("error", "server text").put("code", "WRONG_RELAY")
         tap()
         rule.waitUntil(5_000) { copyRequests.size == 1 }
-        configReply = config("off", "https://new.example")
-        rule.runOnIdle { model.externalConfig.value = ExternalStreamingConfig.from(configReply!!) }
+        load(config("off", "https://new.example"))
         copyGate.countDown()
         waitForAnswer()
         assertEquals(null, model.accountCopyError.value)
@@ -449,9 +520,8 @@ class AccountCopySwitchTest {
     @Test fun aNewStateKeepsTheAddressThatThePersonTypes() {
         openTray(config("off"))
         rule.onNode(hasSetTextAction() and hasText("https://relay.example")).performTextReplacement("https://new.example")
-        configAfterCopy = config("on")
-        tap()
-        waitForAnswer()
+        configReply = config("on")
+        waitForState(AccountCopyState.ON)
         assertShown(on = true)
         assertEquals(1, count(hasSetTextAction() and hasText("https://new.example")))
     }
@@ -567,9 +637,9 @@ class AccountCopySwitchTest {
 
     @Test fun theReadsStopInTheBackgroundAndStartAtOnceOnReturn() {
         openTray(config("off"))
-        rule.waitUntil(5_000) { configReads >= 1 }
-        rule.waitForIdle()
-        model.accountCopyError.value = GENERAL
+        refuse("OTHER_ACCOUNT")
+        tap()
+        waitForAnswer()
         controller.pause().stop()
         assertEquals(Lifecycle.State.CREATED, activity.lifecycle.currentState)
         val before = configReads
@@ -584,7 +654,7 @@ class AccountCopySwitchTest {
         rule.waitUntil(5_000) { configReads > before }
         assertTrue("the read does not wait for the next poll", rule.mainClock.currentTime - returned < 5_000)
         assertEquals("reads on return", before + 1, configReads)
-        assertEquals(GENERAL, model.accountCopyError.value)
+        assertEquals(OTHER_ACCOUNT, model.accountCopyError.value)
         controller.resume()
     }
 
@@ -593,9 +663,7 @@ class AccountCopySwitchTest {
         copyGate = CountDownLatch(1)
         tap()
         rule.waitUntil(5_000) { copyRequests.size == 1 }
-        configReply = config("off", "https://new.example")
-        rule.runOnIdle { model.externalConfig.value = ExternalStreamingConfig.from(configReply!!) }
-        rule.waitForIdle()
+        load(config("off", "https://new.example"))
         copyGate.countDown()
         waitForAnswer()
         assertEquals("https://new.example", model.externalConfig.value!!.homeRelay.url)
@@ -621,17 +689,150 @@ class AccountCopySwitchTest {
     @Test fun reviewDroppedReadHasAnotherChance() {
         openTray(config("off"))
         rule.waitUntil(5_000) { configReads >= 1 }
-        readGate = CountDownLatch(1)
         configReply = config("on")
-        val read = (model.field("scope") as CoroutineScope).launch { model.refreshAccountCopy() }
-        rule.waitUntil(5_000) { configReads >= 2 }
-        rule.runOnIdle {
-            val old = model.externalConfig.value!!
-            model.externalConfig.value = old.copy(homeRelay = old.homeRelay.copy(hasApiToken = false))
-        }
-        readGate.countDown()
-        rule.waitUntil(5_000) { rule.waitForIdle(); read.isCompleted }
+        val slow = holdRead { model.refreshAccountCopy() }
+        val changed = config("off")
+        changed.getJSONObject("homeRelay").put("hasApiToken", false)
+        load(changed)
+        slow.release()
+        assertEquals(AccountCopyState.OFF, state())
+        configReply = config("on")
         waitForState(AccountCopyState.ON)
+    }
+
+    @Test fun reviewTwoReadsFinishInReverseOrder() {
+        val slow = timerOvertakesTheReadAfterATap(first = config("off"), second = config("on"))
+        slow.countDown()
+        waitForAnswer()
+        assertEquals("the later read wins", AccountCopyState.ON, state())
+        assertShown(on = true)
+    }
+
+    @Test fun anOldReplyWithoutAStateKeepsTheRowAndTheTimer() {
+        val slow = timerOvertakesTheReadAfterATap(first = config(null), second = config("on"))
+        slow.countDown()
+        waitForAnswer()
+        assertEquals("the row stays", 1, count(hasText(LABEL)))
+        assertShown(on = true)
+        configReply = config("removing")
+        waitForState(AccountCopyState.REMOVING)
+    }
+
+    @Test fun reviewTwoWholeLoadsOutOfOrder() {
+        openTray(config("off"))
+        val scope = model.field("scope") as CoroutineScope
+        val active = scope.coroutineContext[Job]!!.children.toSet()
+        val slow = holdRead { model.loadExternalConfig() }
+        val pending = scope.coroutineContext[Job]!!.children.filterNot { it in active }.toList()
+        assertTrue(pending.isNotEmpty())
+        configReply = config("on", SECOND)
+        rule.runOnIdle { model.loadExternalConfig() }
+        rule.waitUntil(5_000) { rule.waitForIdle(); url() == SECOND }
+        slow.first.countDown()
+        rule.waitUntil(5_000) { rule.waitForIdle(); pending.all { it.isCompleted } }
+        assertEquals("saved address", SECOND, url())
+        assertEquals(AccountCopyState.ON, state())
+    }
+
+    @Test fun aNewSavedAddressMovesTheFieldTheSwitchAndDropsTheError() {
+        openTrayWithError()
+        configReply = config("on", SECOND)
+        waitForState(AccountCopyState.ON)
+        assertEquals("the field follows", 1, count(field(SECOND)))
+        assertShown(on = true)
+        rule.onNodeWithText(LABEL).assertIsEnabled()
+        assertEquals("the error of the old relay", 0, count(hasText(OTHER_ACCOUNT)))
+    }
+
+    @Test fun anEditedAddressStaysAndDisablesTheSwitchUntilItIsTheSavedOne() {
+        openTray(config("off"))
+        rule.onNode(field("https://relay.example")).performTextReplacement("https://draft.example")
+        rule.waitForIdle()
+        rule.onNodeWithText(LABEL).assertIsNotEnabled()
+        configReply = config("on", SECOND)
+        waitForState(AccountCopyState.ON)
+        assertEquals("the typed text stays", 1, count(field("https://draft.example")))
+        rule.onNodeWithText(LABEL).assertIsNotEnabled()
+
+        rule.onNode(field("https://draft.example")).performTextReplacement("$SECOND ")
+        rule.waitForIdle()
+        rule.onNodeWithText(LABEL).assertIsEnabled()
+        configReply = config("off")
+        waitForState(AccountCopyState.OFF)
+        assertEquals("the field follows again", 1, count(field("https://relay.example")))
+    }
+
+    @Test fun reviewChangedAddressInTapRead() {
+        openTray(config("off"))
+        refuse("OTHER_ACCOUNT")
+        configAfterCopy = config("on", SECOND)
+        tap()
+        waitForAnswer()
+        assertEquals("error of the old relay", null, model.accountCopyError.value)
+        assertEquals(SECOND, url())
+    }
+
+    @Test fun reviewRelayChangedInConfigAfterError() {
+        openTrayWithError()
+        load(config("on", SECOND))
+        assertEquals(SECOND, url())
+        assertEquals("old error on new address", 0, count(hasText(OTHER_ACCOUNT)))
+    }
+
+    @Test fun anotherAccountAtTheSameAddressDropsTheError() {
+        openTrayWithError()
+        rule.runOnIdle { model.status.value = model.status.value!!.copy(channel = "b") }
+        waitForTimer()
+        assertEquals("the error of the other account", 0, count(hasText(OTHER_ACCOUNT)))
+    }
+
+    @Test fun anotherEngineAtTheSameAddressDropsTheError() {
+        openTrayWithError()
+        (model.field("scope") as CoroutineScope).launch { runCatching { model.worker.start(model.settings.value) } }
+        waitForTimer()
+        assertEquals("the error of the other engine", 0, count(hasText(OTHER_ACCOUNT)))
+    }
+
+    @Test fun anAddressThatDisappearsDuringARemovalDisablesTheRow() {
+        openTray(config("removing"))
+        rule.onNodeWithText(LABEL).assertIsEnabled()
+        configReply = config("removing", url = "")
+        waitForTimer()
+        assertEquals(1, count(hasText(TURNING_OFF)))
+        rule.onNodeWithText(LABEL).assertIsNotEnabled()
+    }
+
+    @Test fun aSaveThatATapOvertookDoesNotMixTwoConfigs() {
+        openTray(config("off"))
+        saveReply = config("off", "https://old.example")
+        saveGate = CountDownLatch(1)
+        rule.runOnIdle { model.updateExternalConfig(JSONObject()) }
+        rule.waitUntil(5_000) { rule.waitForIdle(); saves == 1 }
+        configAfterCopy = config("on", SECOND)
+        rule.runOnIdle { model.setAccountCopy(true) }
+        waitForAnswer()
+        saveGate.countDown()
+        rule.waitUntil(5_000) { rule.waitForIdle(); !model.externalConfigBusy.value }
+        assertEquals(SECOND, url())
+        assertEquals(AccountCopyState.ON, state())
+    }
+
+    @Test fun aLoadThatAnEngineStartOvertookReadsAgain() {
+        openSettings()
+        configReply = config("off", "https://old.example")
+        readGate = CountDownLatch(1)
+        val slow = readGate
+        rule.runOnIdle { model.loadExternalConfig() }
+        rule.waitUntil(5_000) { rule.waitForIdle(); configReads == 1 }
+        readGate = CountDownLatch(0)
+        configReply = config("on", SECOND)
+        (model.field("scope") as CoroutineScope).launch { runCatching { model.worker.start(model.settings.value) } }
+        rule.waitForIdle()
+        slow.countDown()
+        rule.waitUntil(5_000) { rule.waitForIdle(); !model.externalConfigBusy.value }
+        assertEquals(SECOND, url())
+        assertEquals(AccountCopyState.ON, state())
+        assertEquals("one new read", 2, configReads)
     }
 
     @Test fun reviewOlderEngineAfterRestart() {

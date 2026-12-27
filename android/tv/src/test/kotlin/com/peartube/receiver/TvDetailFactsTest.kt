@@ -69,7 +69,7 @@ class TvDetailFactsTest {
 
     @Test
     fun onlyATrailerThatTheAppCanPlayCounts() {
-        assertNull(tvTrailer(listOf("https://example.com/trailer", "short")))
+        assertNull(tvTrailer(listOf("https://example.com/trailer", "short", "ten-letter")))
         assertEquals(
             "https://www.youtube.com/watch?v=abcdefghijk",
             tvTrailer(listOf("https://example.com/trailer", "abcdefghijk"))?.url,

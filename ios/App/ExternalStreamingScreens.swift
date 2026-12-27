@@ -2105,13 +2105,10 @@ struct ExternalProvidersSettingsSection: View {
     }
 
     private var accountCopyRow: some View {
-        let state = cfg.homeRelay.accountCopy
-        return VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             PTHardwareToggleLine(
                 title: "Keep my account in sync through this relay",
-                subtitle: state == .removing
-                    ? "Turning off. This finishes when the relay is online."
-                    : "Your devices can sync while the others are off. The relay cannot read your account.",
+                subtitle: cfg.homeRelay.accountCopyHelp,
                 isOn: Binding(
                     get: { cfg.homeRelay.accountCopyIsOn },
                     set: { next in Task { await model.setAccountCopy(next) } }
@@ -2125,12 +2122,7 @@ struct ExternalProvidersSettingsSection: View {
                     .foregroundStyle(PTColor.bad)
             }
         }
-        .task(id: state) {
-            while !Task.isCancelled, model.externalConfig.homeRelay.accountCopy == .removing {
-                do { try await Task.sleep(for: .seconds(5)) } catch { return }
-                await model.refreshAccountCopy()
-            }
-        }
+        .task { await model.watchAccountCopy() }
     }
 
     private func homeRelayTestConfig() -> [String: Any] {

@@ -481,6 +481,11 @@ struct HomeRelayConfig: Decodable, Hashable {
     var showsAccountCopy: Bool { accountCopy == .removing || (accountCopy != nil && !url.isEmpty) }
     /// A removal shows as off, because the person chose off.
     var accountCopyIsOn: Bool { accountCopy == .on }
+    var accountCopyHelp: String {
+        accountCopy == .removing
+            ? "Turning off. This finishes when the relay is online."
+            : "Your devices can sync while the others are off. The relay cannot read your account."
+    }
     /// A pending removal never blocks a new relay: the engine keeps the old removal open by itself.
     var canChangeAccountCopy: Bool { !url.isEmpty }
 

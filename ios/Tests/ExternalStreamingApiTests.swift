@@ -307,16 +307,29 @@ final class ExternalStreamingApiTests: XCTestCase {
 }
 
 @MainActor
+private func expectSoon(_ what: String, until condition: () -> Bool) async throws {
+    let deadline = Date().addingTimeInterval(15)
+    while !condition() {
+        guard Date() < deadline else { return XCTFail("Timed out: \(what)") }
+        try await Task.sleep(for: .milliseconds(5))
+    }
+}
+
+private func stubbedApi() throws -> LoopbackApi {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [EngineStub.self]
+    let base = try XCTUnwrap(URL(string: "http://127.0.0.1:1"))
+    return LoopbackApi(baseURL: base, session: URLSession(configuration: configuration))
+}
+
+@MainActor
 final class HomeRelayAccountCopyTests: XCTestCase {
     private var model: AppModel!
     private var api: LoopbackApi!
 
     override func setUp() async throws {
         model = AppModel()
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [EngineStub.self]
-        let base = try XCTUnwrap(URL(string: "http://127.0.0.1:1"))
-        api = LoopbackApi(baseURL: base, session: URLSession(configuration: configuration))
+        api = try stubbedApi()
         EngineStub.reset()
     }
 
@@ -357,8 +370,9 @@ final class HomeRelayAccountCopyTests: XCTestCase {
         XCTAssertTrue(model.externalConfig.homeRelay.canChangeAccountCopy)
 
         EngineStub.reply(200, #"{"accountCopy":"on"}"#)
+        EngineStub.config(200, #"{"homeRelay":{"url":"https://new.test","accountCopy":"on"}}"#)
         await model.setAccountCopy(!model.externalConfig.homeRelay.accountCopyIsOn, using: api)
-        XCTAssertEqual(EngineStub.requests, [#"POST /v1/external/account-copy {"enabled":true}"#])
+        XCTAssertEqual(EngineStub.taps, [#"POST /v1/external/account-copy {"enabled":true}"#])
         XCTAssertTrue(model.externalConfig.homeRelay.accountCopyIsOn)
     }
 
@@ -373,6 +387,7 @@ final class HomeRelayAccountCopyTests: XCTestCase {
         model.externalConfig.homeRelay = HomeRelayConfig(url: "https://new.test")
         model.externalConfig.homeRelay.accountCopy = .removing
         EngineStub.reply(400, #"{"error":"engine text","code":"OTHER_ACCOUNT"}"#)
+        EngineStub.config(200, #"{"homeRelay":{"url":"https://new.test","accountCopy":"removing"}}"#)
         await model.setAccountCopy(true, using: api)
         XCTAssertEqual(model.externalConfig.homeRelay.accountCopy, .removing)
         XCTAssertEqual(model.accountCopyError, "This relay already keeps another account.")
@@ -389,6 +404,7 @@ final class HomeRelayAccountCopyTests: XCTestCase {
     func testPollsNeitherShowNorClearAnError() async {
         model.externalConfig.homeRelay.accountCopy = .removing
         EngineStub.reply(500, #"{"error":"RELAY_UNREACHABLE"}"#)
+        EngineStub.config(500, #"{"error":"RELAY_UNREACHABLE"}"#)
         await model.refreshAccountCopy(using: api)
         XCTAssertEqual(EngineStub.requests.count, 1)
         XCTAssertNil(model.accountCopyError)
@@ -397,19 +413,21 @@ final class HomeRelayAccountCopyTests: XCTestCase {
         await model.setAccountCopy(false, using: api)
         let shown = model.accountCopyError
         XCTAssertEqual(shown, "The relay did not answer. Try again.")
-        EngineStub.reply(200, #"{"homeRelay":{"accountCopy":"removing"}}"#)
+        EngineStub.config(200, #"{"homeRelay":{"accountCopy":"removing"}}"#)
         await model.refreshAccountCopy(using: api)
         XCTAssertEqual(model.accountCopyError, shown)
     }
 
     func testRequestShowsTheStateTheEngineReportsNotTheOneTapped() async {
         model.externalConfig.homeRelay.accountCopy = .on
-        EngineStub.reply(200, #"{"accountCopy":"removing"}"#)
+        EngineStub.reply(200, #"{"accountCopy":"off"}"#)
+        EngineStub.config(200, #"{"homeRelay":{"accountCopy":"removing"}}"#)
         await model.setAccountCopy(false, using: api)
         XCTAssertEqual(model.externalConfig.homeRelay.accountCopy, .removing)
         XCTAssertNil(model.accountCopyError)
         XCTAssertFalse(model.accountCopyBusy)
-        XCTAssertEqual(EngineStub.requests, [#"POST /v1/external/account-copy {"enabled":false}"#])
+        XCTAssertEqual(EngineStub.taps, [#"POST /v1/external/account-copy {"enabled":false}"#])
+        XCTAssertEqual(EngineStub.requests.count, 2, "One config read follows the tap")
 
         let route = mapLoopbackRouteToHRPC(method: "POST", path: "v1/external/account-copy", body: ["enabled": true])
         XCTAssertEqual(route?.method, "external.account-copy")
@@ -447,34 +465,199 @@ final class HomeRelayAccountCopyTests: XCTestCase {
     func testDoubleTapSendsOneRequest() async {
         model.externalConfig.homeRelay.accountCopy = .off
         EngineStub.reply(200, #"{"accountCopy":"on"}"#, delay: 0.2)
+        EngineStub.config(200, #"{"homeRelay":{"accountCopy":"on"}}"#)
         let first = Task { await self.model.setAccountCopy(true, using: self.api) }
         let second = Task { await self.model.setAccountCopy(true, using: self.api) }
         await first.value
         await second.value
-        XCTAssertEqual(EngineStub.requests.count, 1)
+        XCTAssertEqual(EngineStub.taps.count, 1)
+        XCTAssertEqual(model.externalConfig.homeRelay.accountCopy, .on)
+    }
+
+    func testARefusedTurnOffShowsTheRemovalThatTheEngineSaved() async throws {
+        model.externalConfig.homeRelay = HomeRelayConfig(url: "https://relay.test")
+        model.externalConfig.homeRelay.accountCopy = .on
+        EngineStub.reply(409, #"{"error":"engine text","code":"WRONG_RELAY"}"#, delay: 0.3)
+        EngineStub.config(200, #"{"homeRelay":{"url":"https://relay.test","accountCopy":"removing"}}"#)
+        let tap = Task { await self.model.setAccountCopy(false, using: self.api) }
+        try await expectSoon("the tap is sent") { EngineStub.taps.count == 1 }
+        XCTAssertTrue(model.accountCopyBusy)
+        XCTAssertTrue(model.externalConfig.homeRelay.accountCopyIsOn)
+        await tap.value
+        XCTAssertEqual(EngineStub.requests.count, 2, "One config read follows the tap at once")
+        XCTAssertFalse(model.externalConfig.homeRelay.accountCopyIsOn)
+        XCTAssertEqual(model.externalConfig.homeRelay.accountCopyHelp, "Turning off. This finishes when the relay is online.")
+        XCTAssertEqual(model.accountCopyError, "This is not the relay you set up. Check the address.")
+        await model.refreshAccountCopy(using: api)
+        XCTAssertEqual(model.accountCopyError, "This is not the relay you set up. Check the address.")
+        XCTAssertEqual(EngineStub.taps.count, 1)
+    }
+
+    func testALateAnswerNeverSpeaksForTheRelayThatReplacedTheOldOne() async throws {
+        let answers = [(200, #"{"accountCopy":"on"}"#), (400, #"{"error":"engine text","code":"WRONG_RELAY"}"#)]
+        for (status, answer) in answers {
+            EngineStub.reset()
+            model.externalConfig.homeRelay = HomeRelayConfig(url: "https://old.test")
+            model.externalConfig.homeRelay.accountCopy = .off
+            EngineStub.reply(status, answer, delay: 0.3)
+            EngineStub.config(200, #"{"homeRelay":{"url":"https://new.test","accountCopy":"off"}}"#)
+            let tap = Task { await self.model.setAccountCopy(true, using: self.api) }
+            try await expectSoon("the tap is sent") { EngineStub.taps.count == 1 }
+            XCTAssertTrue(model.accountCopyBusy)
+            model.externalConfig.homeRelay.url = "https://new.test"
+            await tap.value
+            XCTAssertEqual(model.externalConfig.homeRelay.accountCopy, .off, "\(status)")
+            XCTAssertNil(model.accountCopyError, "\(status)")
+        }
+    }
+
+    func testTheSwitchFollowsAnotherDeviceInEveryState() async throws {
+        model.externalConfig.homeRelay = HomeRelayConfig(url: "https://relay.test")
+        model.externalConfig.homeRelay.accountCopy = .off
+        let watch = Task { await self.model.watchAccountCopy(every: .milliseconds(10), using: self.api) }
+        defer { watch.cancel() }
+        for state in [AccountCopyState.on, .removing, .off] {
+            EngineStub.config(200, #"{"homeRelay":{"url":"https://relay.test","accountCopy":"\#(state.rawValue)"}}"#)
+            try await expectSoon(state.rawValue) { model.externalConfig.homeRelay.accountCopy == state }
+        }
+        XCTAssertTrue(EngineStub.taps.isEmpty)
+    }
+
+    func testAConfigWithoutTheStateHidesTheRowAndAFailedReadDoesNot() async {
+        model.externalConfig.homeRelay = HomeRelayConfig(url: "https://relay.test")
+        model.externalConfig.homeRelay.accountCopy = .off
+        EngineStub.reply(200, #"{"accountCopy":"on"}"#)
+        EngineStub.config(500, "")
+        await model.setAccountCopy(true, using: api)
+        XCTAssertEqual(model.externalConfig.homeRelay.accountCopy, .off)
+        XCTAssertTrue(model.externalConfig.homeRelay.showsAccountCopy)
+
+        EngineStub.config(200, #"{"homeRelay":{"url":"https://relay.test"}}"#)
+        await model.setAccountCopy(true, using: api)
+        XCTAssertFalse(model.externalConfig.homeRelay.showsAccountCopy)
+    }
+
+    func testASlowReadFromBeforeOrDuringATapNeverReplacesTheNewerState() async throws {
+        let old = #"{"homeRelay":{"url":"https://relay.test","accountCopy":"off"}}"#
+        model.externalConfig.homeRelay = HomeRelayConfig(url: "https://relay.test")
+        model.externalConfig.homeRelay.accountCopy = .off
+        EngineStub.reply(200, #"{"accountCopy":"on"}"#, delay: 0.3)
+        EngineStub.config(200, old, delay: 1.5)
+        let before = Task { await self.model.refreshAccountCopy(using: self.api) }
+        try await expectSoon("the first read is sent") { EngineStub.requests.count == 1 }
+        let tap = Task { await self.model.setAccountCopy(true, using: self.api) }
+        try await expectSoon("the tap is sent") { EngineStub.taps.count == 1 }
+        let during = Task { await self.model.refreshAccountCopy(using: self.api) }
+        try await expectSoon("the second read is sent") { EngineStub.requests.count == 3 }
+        EngineStub.config(200, #"{"homeRelay":{"url":"https://relay.test","accountCopy":"on"}}"#)
+        await tap.value
+        XCTAssertEqual(model.externalConfig.homeRelay.accountCopy, .on)
+        await before.value
+        await during.value
         XCTAssertEqual(model.externalConfig.homeRelay.accountCopy, .on)
     }
 
     func testRefreshFinishesRemovalAndLeavesOtherSettingsAlone() async {
         model.externalConfig.homeRelay = HomeRelayConfig(url: "https://relay.test")
         model.externalConfig.homeRelay.accountCopy = .removing
-        EngineStub.reply(200, #"{"homeRelay":{"url":"https://other.test","accountCopy":"off"}}"#)
+        EngineStub.config(200, #"{"homeRelay":{"url":"https://other.test","accountCopy":"off"}}"#)
         await model.refreshAccountCopy(using: api)
         XCTAssertEqual(model.externalConfig.homeRelay.accountCopy, .off)
         XCTAssertEqual(model.externalConfig.homeRelay.url, "https://relay.test")
     }
 }
 
-/// Answers every request of its session with one canned reply and records what was sent.
+/// The account changes at the same relay address, through the start that a linked account uses.
+@MainActor
+final class HomeRelayAccountSwitchTests: XCTestCase {
+    private var hooks: RuntimeHooks!
+    private var model: AppModel!
+    private var savedOnboarding: Any?
+    private let onboardingKey = "peartube.onboarding.completed"
+
+    override func setUp() async throws {
+        savedOnboarding = UserDefaults.standard.object(forKey: onboardingKey)
+        UserDefaults.standard.removeObject(forKey: onboardingKey)
+        EngineStub.reset()
+        let script = FakeWorker.onboarding(holdsWords: true, hasChannel: false, settingsAccount: "", reopenFails: false)
+            .replacingOccurrences(of: "const results = {", with: """
+            const results = {
+              'external.config.get': () => ({ homeRelay: { url: 'https://relay.test', accountCopy: 'off' } }),
+            """)
+        hooks = try RuntimeHooks(script: script)
+        model = AppModel()
+        try await expectSoon("the model is idle") { !self.model.busy }
+        model.onboardingCompleted = false
+        await model.start()
+        XCTAssertEqual(model.externalConfig.homeRelay.accountCopy, .off)
+    }
+
+    override func tearDown() async throws {
+        model?.onboardingCompleted = false
+        WorkerRPCTransport.current?.close()
+        model = nil
+        hooks?.remove()
+        EngineStub.reset()
+        UserDefaults.standard.set(savedOnboarding, forKey: onboardingKey)
+    }
+
+    private func switchAccount() async {
+        await model.start(masterSeed: String(repeating: "a", count: 64), replaceAccount: true)
+        XCTAssertEqual(model.status.string("channel"), String(repeating: "c", count: 64))
+        XCTAssertEqual(model.externalConfig.homeRelay.url, "https://relay.test")
+    }
+
+    private func expectNothingFromTheOldAccount(status: Int, answer: String) async throws {
+        let api = try stubbedApi()
+        EngineStub.reply(status, answer, delay: 1.5)
+        EngineStub.config(200, #"{"homeRelay":{"url":"https://relay.test","accountCopy":"off"}}"#)
+        let tap = Task { await self.model.setAccountCopy(true, using: api) }
+        try await expectSoon("the tap is sent") { EngineStub.taps.count == 1 }
+        await switchAccount()
+        await tap.value
+        XCTAssertEqual(model.externalConfig.homeRelay.accountCopy, .off)
+        XCTAssertNil(model.accountCopyError)
+        XCTAssertFalse(model.accountCopyBusy)
+    }
+
+    func testALateSuccessOfTheOldAccountIsNotShown() async throws {
+        try await expectNothingFromTheOldAccount(status: 200, answer: #"{"accountCopy":"on"}"#)
+    }
+
+    func testALateErrorOfTheOldAccountIsNotShown() async throws {
+        try await expectNothingFromTheOldAccount(
+            status: 409, answer: #"{"error":"engine text","code":"OTHER_ACCOUNT"}"#
+        )
+    }
+
+    func testALateReadOfTheOldAccountIsNotShown() async throws {
+        let api = try stubbedApi()
+        EngineStub.config(200, #"{"homeRelay":{"url":"https://relay.test","accountCopy":"on"}}"#, delay: 1.5)
+        let read = Task { await self.model.refreshAccountCopy(using: api) }
+        try await expectSoon("the read is sent") { EngineStub.requests.count == 1 }
+        await switchAccount()
+        await read.value
+        XCTAssertEqual(model.externalConfig.homeRelay.accountCopy, .off)
+    }
+}
+
+/// Answers a tap (POST) and a config read (GET) with one canned reply each, and records what was sent.
 private final class EngineStub: URLProtocol {
     private static let lock = NSLock()
-    private static var canned = (status: 500, body: "", delay: 0.0)
+    private static var tapReply = (status: 500, body: "", delay: 0.0)
+    private static var configReply = (status: 500, body: "", delay: 0.0)
     private static var sent: [String] = []
 
     static var requests: [String] { lock.withLock { sent } }
-    static func reset() { lock.withLock { sent = []; canned = (500, "", 0) } }
+    static var taps: [String] { requests.filter { $0.hasPrefix("POST ") } }
+    static func reset() {
+        lock.withLock { sent = []; tapReply = (500, "", 0); configReply = (500, "", 0) }
+    }
     static func reply(_ status: Int, _ body: String, delay: Double = 0) {
-        lock.withLock { canned = (status, body, delay) }
+        lock.withLock { tapReply = (status, body, delay) }
+    }
+    static func config(_ status: Int, _ body: String, delay: Double = 0) {
+        lock.withLock { configReply = (status, body, delay) }
     }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -495,12 +678,14 @@ private final class EngineStub: URLProtocol {
         let line = "\(request.httpMethod ?? "") \(url.path) \(String(decoding: body, as: UTF8.self))"
         let reply = Self.lock.withLock {
             Self.sent.append(line)
-            return Self.canned
+            return request.httpMethod == "POST" ? Self.tapReply : Self.configReply
         }
-        if reply.delay > 0 { Thread.sleep(forTimeInterval: reply.delay) }
         guard let response = HTTPURLResponse(url: url, statusCode: reply.status, httpVersion: nil, headerFields: nil) else { return }
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(reply.body.utf8))
-        client?.urlProtocolDidFinishLoading(self)
+        // All stubs share one loading thread, so a sleep here would also hold back the later requests.
+        DispatchQueue.global().asyncAfter(deadline: .now() + reply.delay) { [self] in
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(reply.body.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+        }
     }
 }

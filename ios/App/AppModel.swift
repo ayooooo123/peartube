@@ -309,6 +309,11 @@ final class AppModel: ObservableObject {
     @Published var externalConfigError: String?
     @Published private(set) var accountCopyBusy = false
     @Published private(set) var accountCopyError: String?
+    /// Moves when a tap on the account copy starts or ends, when the whole config is loaded or saved, and when the
+    /// account or the engine changes. A config read shows its result only if this did not move since the read began.
+    private var externalConfigChanges = 0
+    /// Names the opened engine and its account. The relay address alone does not tell two accounts apart.
+    private var engineSession = UUID()
     @Published var externalSourcesTarget: ExternalSourcesRequest?
     @Published var externalSourcesResult: ExternalSearchResult?
     @Published var externalSourcesBusy = false
@@ -677,7 +682,15 @@ final class AppModel: ObservableObject {
         } catch { self.error = error.localizedDescription; showSettings = true }
     }
 
+    /// Every change of the account goes through a start of the engine.
+    private func engineChanged() {
+        engineSession = UUID()
+        externalConfigChanges += 1
+        accountCopyError = nil
+    }
+
     private func workerOpened(_ worker: Worker) {
+        engineChanged()
         workerOpenedAt = Date()
         // The worklet takes its cast storage once, before any other method reaches it (the Mac and the
         // phone send it the moment their worker exists). `openWorkerIfClosed` waits for this.
@@ -743,6 +756,7 @@ final class AppModel: ObservableObject {
     private func runStart(masterSeed: String?, found: Bool, replaceAccount: Bool) async {
         defer { writeEvidence(force: true) }
         guard let worker, let storage else { node = .idle; return }
+        engineChanged()
         while true {
             do {
                 try await openWorkerIfClosed(worker)
@@ -769,6 +783,7 @@ final class AppModel: ObservableObject {
                 }
                 if let reason = worker.closeReason { throw WorkerError(message: reason) }
                 status = opened
+                engineChanged()
                 break
             } catch {
                 if worker.isClosed && workerRestartsLeft > 0 { continue }
@@ -3129,12 +3144,20 @@ final class AppModel: ObservableObject {
     // MARK: - External Streaming & Catalog
 
     func loadExternalConfig() async {
-        guard let api = loopback else { return }
-        do {
-            externalConfig = try await api.getExternalConfig()
-            externalConfigError = nil
-        } catch {
-            externalConfigError = error.localizedDescription
+        while let api = loopback {
+            let changes = externalConfigChanges
+            do {
+                let loaded = try await api.getExternalConfig()
+                // An old answer must not leave the screen without a config, so ask again.
+                guard changes == externalConfigChanges else { continue }
+                if loaded.homeRelay.url != externalConfig.homeRelay.url { accountCopyError = nil }
+                externalConfig = loaded
+                externalConfigChanges += 1
+                externalConfigError = nil
+            } catch {
+                externalConfigError = error.localizedDescription
+            }
+            return
         }
     }
 
@@ -3147,8 +3170,15 @@ final class AppModel: ObservableObject {
         defer { externalConfigBusy = false }
         do {
             let api = try await ensureLoopback()
+            let changes = externalConfigChanges
             let updated = try await api.updateExternalConfig(patch)
-            externalConfig = updated
+            if changes == externalConfigChanges {
+                externalConfig = updated
+                externalConfigChanges += 1
+            } else {
+                externalConfigChanges += 1
+                await loadExternalConfig()
+            }
             if let successMessage, !successMessage.isEmpty {
                 externalConfigMessage = successMessage
             }
@@ -3159,32 +3189,60 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Asks the engine to start or stop the account copy, then shows the state that the engine reports.
+    /// Asks the engine to start or stop the account copy, then shows the state in the engine's config. The answer
+    /// itself never sets the state: a refused request can still change it, and a late one can be about an old relay.
     func setAccountCopy(_ enabled: Bool, using client: LoopbackApi? = nil) async {
         guard !accountCopyBusy else { return }
         accountCopyBusy = true
         accountCopyError = nil
+        externalConfigChanges += 1
         defer { accountCopyBusy = false }
+        let relay = externalConfig.homeRelay.url
+        let session = engineSession
+        var refusal: String?
         do {
-            let api: LoopbackApi
-            if let client { api = client } else { api = try await ensureLoopback() }
-            externalConfig.homeRelay.accountCopy = try await api.setAccountCopy(enabled)
+            // Never wait for a start here: the engine that opens can hold another account.
+            guard let api = client ?? (running ? loopback : nil) else {
+                throw AppFailure("The local peer engine is not ready yet.")
+            }
+            _ = try await api.setAccountCopy(enabled)
         } catch {
-            accountCopyError = accountCopyErrorText(error)
+            refusal = accountCopyErrorText(error)
+        }
+        externalConfigChanges += 1
+        let reported = await readAccountCopy(using: client)
+        let sameRelay = externalConfig.homeRelay.url == relay && (reported?.url ?? relay) == relay
+        if sameRelay, session == engineSession { accountCopyError = refusal }
+    }
+
+    /// Follows the engine while the switch is on screen, because another device or the relay can change the state.
+    func watchAccountCopy(every interval: Duration = .seconds(5), using client: LoopbackApi? = nil) async {
+        while !Task.isCancelled {
+            do { try await Task.sleep(for: interval) } catch { return }
+            await refreshAccountCopy(using: client)
         }
     }
 
-    /// Takes only the account copy state from the engine, so unsaved text in the settings fields stays.
     /// `accountCopyError` belongs to the person's own tap, so a poll neither sets nor clears it.
     func refreshAccountCopy(using client: LoopbackApi? = nil) async {
-        guard let api = client ?? loopback else { return }
+        _ = await readAccountCopy(using: client)
+    }
+
+    /// Takes only the account copy state from the engine, so unsaved text in the settings fields stays.
+    /// Returns `nil` and changes nothing when the read fails or is old.
+    private func readAccountCopy(using client: LoopbackApi?) async -> HomeRelayConfig? {
+        guard let api = client ?? loopback else { return nil }
+        let changes = externalConfigChanges
         do {
-            let state = try await api.getExternalConfig().homeRelay.accountCopy
-            // A tap during the poll ends the poll's task; its older answer must not replace the newer state.
-            if !accountCopyBusy, !Task.isCancelled { externalConfig.homeRelay.accountCopy = state }
+            let relay = try await api.getExternalConfig().homeRelay
+            guard changes == externalConfigChanges else { return nil }
+            if externalConfig.homeRelay.accountCopy != relay.accountCopy {
+                externalConfig.homeRelay.accountCopy = relay.accountCopy
+            }
+            return relay
         } catch {
-            // The row already says that it waits for the relay, and the next poll asks again.
-            return
+            // The last state stays on screen, and the next poll asks again.
+            return nil
         }
     }
 

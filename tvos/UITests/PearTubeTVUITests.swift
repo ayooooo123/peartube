@@ -45,6 +45,10 @@ final class PearTubeTVUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Trending Movies"].waitForExistence(timeout: 25), "Expected Trending Movies shelf on Home")
         Thread.sleep(forTimeInterval: 1.5)
         capture("01-tvos-home-stage")
+        let firstRowFocus = app.buttons.matching(
+            NSPredicate(format: "identifier BEGINSWITH 'card.home.shelf.home_trending_movies.' AND hasFocus == true")
+        ).firstMatch
+        XCTAssertTrue(firstRowFocus.waitForExistence(timeout: 5), "Expected focus to start on the first row")
 
         // Focus starts on the first row. Glide right across its posters, then down to the next shelf.
         press(.right, count: 3)

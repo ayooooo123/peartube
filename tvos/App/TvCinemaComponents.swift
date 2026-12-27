@@ -318,13 +318,15 @@ struct TvFocusStageHeader: View {
     }
 
     var body: some View {
-        // One large line when the title fits, else two smaller lines.
+        // One large line when the title fits, else one smaller line, else two.
         ViewThatFits(in: .horizontal) {
-            details(descriptionLines: 2) {
-                Text(stage.title)
-                    .font(.system(size: 88, weight: .bold))
-                    .lineLimit(1)
-                    .fixedSize()
+            ForEach([88, 60], id: \.self) { (size: CGFloat) in
+                details(descriptionLines: 2) {
+                    Text(stage.title)
+                        .font(.system(size: size, weight: .bold))
+                        .lineLimit(1)
+                        .fixedSize()
+                }
             }
             details(descriptionLines: 1) {
                 Text(stage.title)

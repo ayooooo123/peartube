@@ -758,26 +758,21 @@ private struct TvCatalogGrid: View {
     var body: some View {
         let watched = TvBrowseLogic.watchedMovieIds(model.recentlyWatched)
         let relayUrl = model.effectiveRelayUrl
-        ScrollView(.vertical, showsIndicators: false) {
-            TvPosterGrid(
-                id: id,
-                items: items.map { TvPosterRowItem(catalog: $0, watched: watched, relayUrl: relayUrl) },
-                onFocus: { _, index in
-                    focusedIndex = index
-                    if index >= items.count - 14 { onNearEnd() }
-                },
-                onSelect: { card in
-                    items.first { $0.id == card.id }.map { model.openTitleDetail(item: $0) }
-                },
-                actions: { card in
-                    items.first { $0.id == card.id }.map { model.catalogActions($0) } ?? []
-                }
-            )
-            .padding(.vertical, 14)
-            if isLoadingMore {
-                ProgressView().padding(.vertical, 24)
-            }
-        }
+        TvPosterGrid(
+            id: id,
+            items: items.map { TvPosterRowItem(catalog: $0, watched: watched, relayUrl: relayUrl) },
+            onFocus: { _, index in
+                focusedIndex = index
+                if index >= items.count - 14 { onNearEnd() }
+            },
+            onSelect: { card in
+                items.first { $0.id == card.id }.map { model.openTitleDetail(item: $0) }
+            },
+            actions: { card in
+                items.first { $0.id == card.id }.map { model.catalogActions($0) } ?? []
+            },
+            isLoadingMore: isLoadingMore
+        )
         // A new filter starts at the top.
         .id(id)
     }
@@ -901,16 +896,13 @@ struct TvWatchHistoryGridBody: View {
 
             if let item = items.indices.contains(focusedIndex) ? items[focusedIndex] : items.first {
                 TvFocusLine(title: item.title, meta: meta(item, nowMs: nowMs), position: (focusedIndex, items.count))
-                ScrollView(.vertical, showsIndicators: false) {
-                    TvPosterGrid(
-                        id: "history.\(filter.rawValue)",
-                        items: items.map { TvPosterRowItem(recent: $0, relayUrl: relayUrl, agoNowMs: nowMs) },
-                        onFocus: { _, index in focusedIndex = index },
-                        onSelect: { card in items.first { $0.id == card.id }.map { model.openRecentWatch($0) } },
-                        actions: { card in items.first { $0.id == card.id }.map(actions) ?? [] }
-                    )
-                    .padding(.vertical, 14)
-                }
+                TvPosterGrid(
+                    id: "history.\(filter.rawValue)",
+                    items: items.map { TvPosterRowItem(recent: $0, relayUrl: relayUrl, agoNowMs: nowMs) },
+                    onFocus: { _, index in focusedIndex = index },
+                    onSelect: { card in items.first { $0.id == card.id }.map { model.openRecentWatch($0) } },
+                    actions: { card in items.first { $0.id == card.id }.map(actions) ?? [] }
+                )
                 .id(filter)
             } else {
                 empty
@@ -1011,15 +1003,12 @@ struct TvWatchView: View {
             } else {
                 let relayUrl = model.effectiveRelayUrl
                 let watched = TvBrowseLogic.watchedMovieIds(model.recentlyWatched)
-                ScrollView(.vertical, showsIndicators: false) {
-                    TvPosterGrid(
-                        id: "watch.\(filter.rawValue)",
-                        items: shown.map { TvPosterRowItem(library: $0, watched: watched, relayUrl: relayUrl) },
-                        onSelect: { card in shown.first { $0.id == card.id }.map { model.openLibraryCard($0) } },
-                        actions: { card in shown.first { $0.id == card.id }.map { model.libraryActions($0) } ?? [] }
-                    )
-                    .padding(.vertical, 14)
-                }
+                TvPosterGrid(
+                    id: "watch.\(filter.rawValue)",
+                    items: shown.map { TvPosterRowItem(library: $0, watched: watched, relayUrl: relayUrl) },
+                    onSelect: { card in shown.first { $0.id == card.id }.map { model.openLibraryCard($0) } },
+                    actions: { card in shown.first { $0.id == card.id }.map { model.libraryActions($0) } ?? [] }
+                )
                 .id(filter)
             }
         }
@@ -1068,16 +1057,13 @@ struct TvListenView: View {
                 TvEmptyLibrary(model: model, what: "music")
             } else {
                 let relayUrl = model.effectiveRelayUrl
-                ScrollView(.vertical, showsIndicators: false) {
-                    TvPosterGrid(
-                        id: "listen",
-                        items: albums.map { TvPosterRowItem(album: $0, relayUrl: relayUrl) },
-                        onSelect: { model.pushRoute(.collection(id: $0.id)) },
-                        actions: { card in albums.first { $0.id == card.id }.map { model.albumActions($0) } ?? [] },
-                        size: .album
-                    )
-                    .padding(.vertical, 14)
-                }
+                TvPosterGrid(
+                    id: "listen",
+                    items: albums.map { TvPosterRowItem(album: $0, relayUrl: relayUrl) },
+                    onSelect: { model.pushRoute(.collection(id: $0.id)) },
+                    actions: { card in albums.first { $0.id == card.id }.map { model.albumActions($0) } ?? [] },
+                    size: .album
+                )
             }
         }
         .padding(.top, 156)

@@ -348,13 +348,32 @@ struct TvPosterGrid: View {
     let onSelect: (TvPosterRowItem) -> Void
     var actions: (TvPosterRowItem) -> [TvQuickAction] = { _ in [] }
     var size: TvPosterSize = .browse
+    var isLoadingMore = false
 
     @State private var column = 0
+    /// The first index of the row at the top.
+    @State private var topRow: Int?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            rows
+                .scrollTargetLayout()
+            if isLoadingMore {
+                ProgressView().padding(.vertical, 24)
+            }
+            // Lets the last row reach the same place as the others.
+            Color.clear.frame(height: 380)
+        }
+        .contentMargins(.top, 14, for: .scrollContent)
+        .scrollTargetBehavior(.viewAligned)
+        .scrollPosition(id: $topRow, anchor: .top)
+    }
+
+    private var rows: some View {
         // With exactly this many cards a row never scrolls sideways.
         let columns = size.columns
-        LazyVStack(alignment: .leading, spacing: 34) {
+        return LazyVStack(alignment: .leading, spacing: 34) {
             ForEach(Array(stride(from: 0, to: items.count, by: columns)), id: \.self) { start in
                 let slice = Array(items[start..<min(start + columns, items.count)])
                 TvPosterRow(
@@ -367,6 +386,7 @@ struct TvPosterGrid: View {
                         let offset = slice.firstIndex(of: item) ?? 0
                         // A short last row does not change the column to return to.
                         if slice.count == columns || offset < slice.count - 1 { column = offset }
+                        withAnimation(reduceMotion ? nil : .spring(TvPosterMotion.spring)) { topRow = start }
                         onFocus(item, start + offset)
                     },
                     onSelect: onSelect,

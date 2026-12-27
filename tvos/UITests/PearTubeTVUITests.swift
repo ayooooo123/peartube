@@ -101,7 +101,18 @@ final class PearTubeTVUITests: XCTestCase {
         press(.right, count: 2, pause: 0.35)
         press(.select, count: 1, pause: 1.5)
         press(.down, count: 3, pause: 0.35)
+        let gridCard = app.buttons.matching(
+            NSPredicate(format: "identifier BEGINSWITH 'card.discover.' AND hasFocus == true")
+        ).firstMatch
+        XCTAssertTrue(gridCard.waitForExistence(timeout: 3), "Expected a focused Discover card")
+        let lowerRow = gridCard.identifier
+        let rowTop = gridCard.frame.minY
+        XCTAssertLessThan(rowTop, 420, "The focused row must be the top one, or the row above is cut in half")
         capture("06-tvos-discover-grid")
+        press(.up, count: 1, pause: 1.0)
+        XCTAssertTrue(gridCard.waitForExistence(timeout: 3), "Expected Up to reach the row above")
+        XCTAssertNotEqual(gridCard.identifier, lowerRow, "Expected Up to reach the row above")
+        XCTAssertEqual(gridCard.frame.minY, rowTop, accuracy: 4, "Every grid row must rest at the same height")
 
         // 4. Navigate to Search -> verify Quick Search + persistent Recent Searches + Clear History
         press(.menu, count: 1, pause: 0.8)

@@ -41,6 +41,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import com.peartube.app.CatalogBrowseItem
 import com.peartube.app.Entry
+import com.peartube.app.ExternalImageCache
 import com.peartube.app.LibraryCatalog
 import com.peartube.app.Settings
 import com.peartube.app.WatchProgress
@@ -62,8 +63,10 @@ import org.robolectric.annotation.GraphicsMode
 import org.robolectric.util.ReflectionHelpers
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.URL
 import kotlin.concurrent.thread
 import kotlin.math.abs
 
@@ -125,11 +128,17 @@ abstract class TvPosterScreenTest(private val rule: ComposeTestRule) {
     fun start() {
         InstrumentationRegistry.getInstrumentation().setInTouchMode(false)
         artUrl = art.url
+        // The app picks the address of each picture. The public art host is answered here, not on the internet.
+        ExternalImageCache.connectionFactoryForTesting = { address ->
+            val url = if (ExternalImageCache.isLoopbackUrl(address)) URL(address) else URL(art.url + URL(address).path)
+            url.openConnection() as HttpURLConnection
+        }
         controller = Robolectric.buildActivity(ComponentActivity::class.java)
     }
 
     @After
     fun stop() {
+        ExternalImageCache.connectionFactoryForTesting = null
         controller.pause().stop().destroy()
         art.close()
     }
@@ -144,14 +153,34 @@ abstract class TvPosterScreenTest(private val rule: ComposeTestRule) {
         rule.waitForIdle()
     }
 
+    private fun pump() {
+        shadowOf(Looper.getMainLooper()).idle()
+        // The screens place the focus after a short delay, which runs on Compose's clock and not on the looper's.
+        rule.mainClock.advanceTimeBy(50)
+        rule.waitForIdle()
+    }
+
     protected fun pumpUntil(what: String, done: () -> Boolean) {
         repeat(600) {
-            shadowOf(Looper.getMainLooper()).idle()
-            rule.waitForIdle()
+            pump()
             if (done()) return
             Thread.sleep(10)
         }
-        throw AssertionError("never happened: $what")
+        val focused = runCatching { focusedText() }.getOrElse { "nothing" }
+        throw AssertionError("never happened: $what. The focus is on: $focused")
+    }
+
+    /** Gives the pictures time to arrive and every motion time to end. */
+    protected fun settle() = repeat(100) {
+        pump()
+        Thread.sleep(10)
+    }
+
+    /** What the focused control says: its text and its description. */
+    protected fun focusedText(): String {
+        val said = rule.onNode(isFocused()).fetchSemanticsNode().config
+        val text = said.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text }
+        return (text + said.getOrNull(SemanticsProperties.ContentDescription).orEmpty()).joinToString(" ")
     }
 
     /** Writes the screen to the folder that the other TV render tests use, when it is set. */
@@ -200,6 +229,10 @@ abstract class TvPosterScreenTest(private val rule: ComposeTestRule) {
 
     protected fun focusOpen(name: String) {
         rule.onNodeWithTag(name).requestFocus()
+        rule.waitForIdle()
+        // A focus from outside the row goes to the card the row remembers. From there it can move to this one.
+        rule.onNodeWithTag(name).requestFocus()
+        rule.onNodeWithTag(name).assertIsFocused()
         pumpUntil("$name opens") { widthOf(name) == OPEN }
     }
 
@@ -225,12 +258,25 @@ class TvPosterRowFocusTest private constructor(private val compose: ComposeTestR
         for (name in listOf("c0", "c1", "c2")) assertEquals(FOLDED, widthOf(name))
         capture("tv-poster-row-rest")
 
-        focusOpen("c1")
+        // Only the remote moves the focus from here on.
+        rule.onNodeWithTag("above").requestFocus()
+        press(Key.DirectionDown)
+        rule.onNodeWithTag("c0").assertIsFocused()
+        press(Key.DirectionRight)
+        rule.onNodeWithTag("c1").assertIsFocused()
+        settle()
+        assertEquals("the focused card opens", OPEN, widthOf("c1"))
         assertEquals(FOLDED, widthOf("c0"))
         assertEquals(FOLDED, widthOf("c2"))
         assertEquals("the next card makes room", leftOf("c1") + OPEN + TvPosterGap.value.toInt(), leftOf("c2"))
         assertEquals(below, topOf("below"))
         capture("tv-poster-row-focused")
+
+        press(Key.DirectionUp)
+        rule.onNodeWithTag("above").assertIsFocused()
+        settle()
+        for (name in listOf("c0", "c1", "c2")) assertEquals("$name folds", FOLDED, widthOf(name))
+        assertEquals(below, topOf("below"))
     }
 
     @Test
@@ -410,11 +456,16 @@ class TvBrowseScreensTest private constructor(private val compose: ComposeTestRu
         return model
     }
 
-    /** What the focused control says: its text and its description. */
-    private fun focusedText(): String {
-        val said = rule.onNode(isFocused()).fetchSemanticsNode().config
-        val text = said.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text }
-        return (text + said.getOrNull(SemanticsProperties.ContentDescription).orEmpty()).joinToString(" ")
+    @Test
+    fun aTabChosenFromAPhoneTakesTheFocusFromTheOldPage() {
+        val model = model()
+        show { TvRootScreen(model = model) }
+        pumpUntil("the first card has the focus") { runCatching { "Harbour Light" in focusedText() }.getOrDefault(false) }
+        press(Key.DirectionRight)
+        rule.runOnIdle { model.selectTab(TvTab.Library) }
+        pumpUntil("a filter has the focus") { runCatching { "Movies (12)" in focusedText() }.getOrDefault(false) }
+        rule.runOnIdle { model.selectTab(TvTab.Home) }
+        pumpUntil("the card it was left on has the focus") { runCatching { "The Long Coast" in focusedText() }.getOrDefault(false) }
     }
 
     @Test

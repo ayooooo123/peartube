@@ -417,6 +417,7 @@ class TvBrowseFocus internal constructor(row: String?) {
     var row by mutableStateOf(row)
         private set
     private val requesters = HashMap<String, FocusRequester>()
+    private var hasFocus = false
 
     /** For a [TvPosterRow]'s modifier. */
     fun row(key: String): Modifier = Modifier
@@ -426,8 +427,11 @@ class TvBrowseFocus internal constructor(row: String?) {
     /** For the filters and buttons above the rows. */
     fun controls(): Modifier = Modifier.onFocusChanged { if (it.hasFocus) row = null }
 
-    /** Focuses the remembered row, or [first] when there is none. False when neither is on screen. */
-    fun land(first: String? = null): Boolean = focus(row) || focus(first)
+    /**
+     * Focuses the remembered row, or [first] when there is none. False when neither is on screen. A row that has the
+     * focus keeps it: a second request would move it from the remembered card to the first one.
+     */
+    fun land(first: String? = null): Boolean = (hasFocus && row != null) || focus(row) || focus(first)
 
     /** Lands like [land] once the rows are laid out. False when they are not within a few frames. */
     suspend fun landWhenShown(first: String? = null): Boolean {
@@ -446,6 +450,7 @@ class TvBrowseFocus internal constructor(row: String?) {
 
     /** For the box around the screen: a focus that enters it goes to the remembered row. */
     fun screen(first: String? = null): Modifier = Modifier
+        .onFocusChanged { hasFocus = it.hasFocus }
         .focusProperties { onEnter = { land(first) } }
         .focusGroup()
 }

@@ -59,6 +59,9 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.peartube.app.AccountCopyState
 import com.peartube.app.AppModel
 import com.peartube.app.DebridProviderType
@@ -1925,11 +1928,15 @@ internal fun AccountCopySwitch(model: AppModel, relay: ExternalHomeRelayConfig, 
     if (relay.url.isBlank() && state != AccountCopyState.REMOVING) return
     val copyBusy by model.accountCopyBusy.collectAsState()
     val error by model.accountCopyError.collectAsState()
-    LaunchedEffect(Unit) {
+    val lifecycle = LocalLifecycleOwner.current
+    LaunchedEffect(lifecycle) {
+        // Outside the repeated block: a return to the app keeps an error that the person has not seen.
         model.accountCopyError.value = null
-        while (true) {
-            model.refreshAccountCopy()
-            delay(5_000)
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                model.refreshAccountCopy()
+                delay(5_000)
+            }
         }
     }
     HardwareToggleLine(

@@ -19,6 +19,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
+import androidx.lifecycle.Lifecycle
 import com.peartube.app.AccountCopyState
 import com.peartube.app.AppModel
 import com.peartube.app.ExternalDiscoveryApi
@@ -36,6 +37,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -561,6 +563,29 @@ class AccountCopySwitchTest {
         assertEquals(1, count(hasText(TURNING_OFF)))
         assertEquals(1, count(hasText("This is not the relay you set up. Check the address.")))
         assertShown(on = false)
+    }
+
+    @Test fun theReadsStopInTheBackgroundAndStartAtOnceOnReturn() {
+        openTray(config("off"))
+        rule.waitUntil(5_000) { configReads >= 1 }
+        rule.waitForIdle()
+        model.accountCopyError.value = GENERAL
+        controller.pause().stop()
+        assertEquals(Lifecycle.State.CREATED, activity.lifecycle.currentState)
+        val before = configReads
+        rule.mainClock.advanceTimeBy(20_000)
+        // The engine counts a read on its own thread: give a wrong one time to arrive.
+        Thread.sleep(500)
+        assertEquals("reads in the background", before, configReads)
+
+        val returned = rule.mainClock.currentTime
+        controller.start()
+        assertEquals(Lifecycle.State.STARTED, activity.lifecycle.currentState)
+        rule.waitUntil(5_000) { configReads > before }
+        assertTrue("the read does not wait for the next poll", rule.mainClock.currentTime - returned < 5_000)
+        assertEquals("reads on return", before + 1, configReads)
+        assertEquals(GENERAL, model.accountCopyError.value)
+        controller.resume()
     }
 
     @Test fun reviewNewRelayIgnoresLateOldRelayReply() {

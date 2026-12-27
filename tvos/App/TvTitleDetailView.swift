@@ -225,18 +225,6 @@ struct TvTitleDetailView: View {
 
     var body: some View {
         ZStack {
-            TvFullBleedBackdrop(
-                backdropUrl: backdrop,
-                fallbackPosterUrl: detail?.poster ?? posterUrl,
-                fallbackTitle: displayTitle,
-                seed: imdbId.hashValue,
-                bottomScrimAlpha: 0.96
-            )
-            TvColor.bg
-                .opacity(isBelow ? 0.6 : 0)
-                .ignoresSafeArea()
-                .animation(.easeOut(duration: 0.2), value: isBelow)
-
             page
                 .disabled(model.showSourcesSheet)
                 .accessibilityHidden(model.showSourcesSheet)
@@ -254,9 +242,32 @@ struct TvTitleDetailView: View {
             }
         }
         .ignoresSafeArea(edges: .horizontal)
-        .defaultFocus($focus, .main)
+        // A background, because full-screen art inside the stack makes the page taller than the safe area.
+        .background {
+            ZStack {
+                TvFullBleedBackdrop(
+                    backdropUrl: backdrop,
+                    fallbackPosterUrl: detail?.poster ?? posterUrl,
+                    fallbackTitle: displayTitle,
+                    seed: imdbId.hashValue,
+                    bottomScrimAlpha: 0.96
+                )
+                TvColor.bg
+                    .opacity(isBelow ? 0.6 : 0)
+                    .ignoresSafeArea()
+                    .animation(.easeOut(duration: 0.2), value: isBelow)
+            }
+        }
+        .defaultFocus($focus, .main, priority: .userInitiated)
         .task(id: "\(imdbId)|\(type)") { loadDetail() }
-        .onAppear { applyInitialSeasonIfNeeded() }
+        .onAppear {
+            applyInitialSeasonIfNeeded()
+            // The screen below gives up focus in this same update, and tvOS then picks Back.
+            guard !model.titlesLeftForSimilar.contains(imdbId) else { return }
+            Task { @MainActor in
+                if focus == nil || focus == .back { focus = .main }
+            }
+        }
         .onChange(of: detail?.episodes.count ?? 0) { _, _ in applyInitialSeasonIfNeeded() }
         .onChange(of: focus) { _, spot in
             switch spot {
@@ -520,7 +531,8 @@ struct TvTitleDetailView: View {
             }
             Text(seasonEpisodes.count == 1 ? "1 episode" : "\(seasonEpisodes.count) episodes")
                 .font(.system(size: 26, weight: .semibold))
-                .foregroundStyle(TvColor.dim)
+                .foregroundStyle(TvColor.ink)
+                .shadow(color: .black.opacity(0.8), radius: 6)
                 .padding(.trailing, TvLayout.gutter)
         }
         .focusSection()
@@ -688,7 +700,7 @@ private struct TvEpisodeCard: View {
     private var still: some View {
         TvAsyncImageView(
             urlString: episode.thumbnail.isEmpty ? fallbackBackdrop : episode.thumbnail,
-            fallbackTitle: episode.codeLabel,
+            fallbackTitle: String(episode.episode),
             seed: episode.id.hashValue
         )
         .frame(width: Self.width, height: Self.height)

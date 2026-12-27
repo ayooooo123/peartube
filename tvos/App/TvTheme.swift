@@ -44,10 +44,10 @@ enum TvColor {
     static var heroSideScrim: LinearGradient {
         LinearGradient(
             stops: [
-                .init(color: bg.opacity(0.84), location: 0.0),
-                .init(color: bg.opacity(0.56), location: 0.26),
-                .init(color: bg.opacity(0.14), location: 0.48),
-                .init(color: .clear, location: 0.68)
+                .init(color: bg.opacity(0.96), location: 0.0),
+                .init(color: bg.opacity(0.86), location: 0.28),
+                .init(color: bg.opacity(0.58), location: 0.5),
+                .init(color: .clear, location: 0.76)
             ],
             startPoint: .leading,
             endPoint: .trailing

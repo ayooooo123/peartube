@@ -260,7 +260,9 @@ final class TvAppModel: ObservableObject {
     init() {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        self.storageDir = base.appendingPathComponent("PearTubeTV", isDirectory: true)
+        // UI tests name their own folder, so each one starts without history.
+        let folder = ProcessInfo.processInfo.environment["PEARTUBE_STATE_FOLDER"] ?? "PearTubeTV"
+        self.storageDir = base.appendingPathComponent(folder, isDirectory: true)
         try? FileManager.default.createDirectory(at: storageDir, withIntermediateDirectories: true)
 
         self.relayUrl = UserDefaults.standard.string(forKey: "peartube.tv.relayUrl") ?? ""

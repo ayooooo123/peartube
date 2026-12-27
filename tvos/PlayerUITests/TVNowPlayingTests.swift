@@ -89,11 +89,11 @@ final class TVNowPlayingTests: XCTestCase {
         XCTAssertTrue(mini.exists)
 
         // Await each hop, because a focus animation can outlive a simulated press.
-        for _ in 0..<7 {
-            if holdsFocus(launcher, status: status, within: 1) { break }
-            remote.press(.left)
-        }
-        XCTAssertTrue(holdsFocus(launcher, status: status, within: 2), "Got \(String(describing: status.value))")
+        XCTAssertTrue(holdsFocus(account, status: status, within: 5), "Got \(String(describing: status.value))")
+        remote.press(.left)
+        expectFocus(app.buttons["nav.cast"])
+        remote.press(.left)
+        XCTAssertTrue(holdsFocus(launcher, status: status, within: 5), "Got \(String(describing: status.value))")
         remote.press(.select)
         expectFocus(expand)
         remote.press(.select)
@@ -319,9 +319,12 @@ final class TVNowPlayingTests: XCTestCase {
         XCTAssertFalse(mini.frame.intersects(launcherFrame))
         attachScreen("tv-mini-avoids-focused-library-card")
         XCTAssertTrue(card.hasFocus)
+        // Up lands on the current tab, whatever card it leaves.
         remote.press(.up)
-        expectFocus(launcher)
+        expectTabFocus(home)
         XCTAssertTrue(mini.frame.intersects(original), "Mini did not return after leaving the row")
+        moveAlongTopBar(to: launcher)
+        expectTabFocus(launcher)
 
         // Use screen-relative AX frames, including the current focus enlargement.
         func checkControls() {

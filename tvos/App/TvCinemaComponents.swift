@@ -109,7 +109,7 @@ struct TvTopNavBar: View {
                     TvMusicTopNavPill(state: musicState, onOpenPlayer: onOpenMusicPlayer)
                 }
                 TvTopNavIcon(
-                    symbol: "airplayvideo",
+                    symbol: "tv.badge.wifi",
                     label: musicState.isActive && musicState.isCast ? "Casting" : "Cast",
                     onSelect: onOpenCastHelp
                 )
@@ -195,6 +195,7 @@ private struct TvTopNavIcon: View {
         .buttonStyle(TvPlainCardButtonStyle())
         .focused($isFocused)
         .accessibilityLabel(label)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
@@ -380,6 +381,17 @@ struct TvStageBackdrop: View {
                     .mask(LinearGradient(stops: [.init(color: .black, location: 0.55), .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom))
                     .id(ObjectIdentifier(image))
                     .transition(.opacity)
+                // Bright art must not hide the top bar.
+                LinearGradient(
+                    stops: [
+                        .init(color: TvColor.bg.opacity(0.72), location: 0),
+                        .init(color: TvColor.bg.opacity(0.62), location: 0.6),
+                        .init(color: .clear, location: 1)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 200)
             }
         }
         .ignoresSafeArea()

@@ -7,6 +7,7 @@ final class PearTubeTVUITests: XCTestCase {
     override func setUpWithError() throws {
         continueAfterFailure = false
         app = XCUIApplication()
+        app.launchEnvironment["PEARTUBE_STATE_FOLDER"] = "UITest-\(UUID().uuidString)"
         app.launch()
     }
 
@@ -25,6 +26,19 @@ final class PearTubeTVUITests: XCTestCase {
         }
     }
 
+    /// From Home's content: Up lands on Home, then one press per tab. The new tab must open.
+    /// XCUI does not report hasFocus on SwiftUI tabs, so this counts presses instead of asking.
+    private func openTabFromHome(_ name: String, file: StaticString = #filePath, line: UInt = #line) {
+        let bar = ["home", "watch", "listen", "discover", "search"]
+        let home = app.buttons["nav.home"]
+        XCTAssertTrue(home.wait(for: \.isSelected, toEqual: true, timeout: 8), "Expected Home first", file: file, line: line)
+        press(.up, count: 4, pause: 0.4)
+        press(.right, count: bar.firstIndex(of: name)!, pause: 0.6)
+        press(.select, count: 1, pause: 1.0)
+        let tab = app.buttons["nav.\(name)"]
+        XCTAssertTrue(tab.wait(for: \.isSelected, toEqual: true, timeout: 5), "Expected \(name) to open", file: file, line: line)
+    }
+
     func testEndToEndCinemaNavigationDiscoverSearchHistoryAndRooms() throws {
         // 1. Wait for Home full-bleed cinema stage and floating top nav bar
         XCTAssertTrue(app.staticTexts["PearTube"].waitForExistence(timeout: 20), "Expected peartube wordmark on Home")
@@ -40,6 +54,9 @@ final class PearTubeTVUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Sources"].waitForExistence(timeout: 15), "Expected Sources button on a movie page")
         Thread.sleep(forTimeInterval: 1.2)
         capture("02b-tvos-movie-detail")
+        let more = app.staticTexts.matching(NSPredicate(format: "label ENDSWITH 'like this' OR label == 'Credits'")).firstMatch
+        XCTAssertTrue(more.waitForExistence(timeout: 5), "Expected the line that leads to the credits")
+        XCTAssertLessThanOrEqual(more.frame.maxY, app.frame.maxY - 40, "The page runs past the bottom of the screen")
         press(.menu, count: 1, pause: 1.0)
 
         press(.down, count: 1)
@@ -70,13 +87,7 @@ final class PearTubeTVUITests: XCTestCase {
         XCTAssertTrue(app.buttons[leftFrom].hasFocus, "Expected Back to land on the card that was left")
 
         // 3. Navigate up to floating top nav bar -> Discover -> Shelves & Sci-Fi 7-column grid
-        press(.up, count: 4, pause: 0.3)
-        let discoverNav = app.buttons["nav.discover"]
-        XCTAssertTrue(discoverNav.waitForExistence(timeout: 8))
-        for _ in 0..<6 where !discoverNav.hasFocus {
-            press(.right, count: 1, pause: 0.25)
-        }
-        press(.select, count: 1, pause: 1.5)
+        openTabFromHome("discover")
         XCTAssertTrue(app.buttons["Shelves"].waitForExistence(timeout: 15), "Expected Discover Shelves button")
         Thread.sleep(forTimeInterval: 1.5)
         capture("05-tvos-discover-shelves")
@@ -90,13 +101,7 @@ final class PearTubeTVUITests: XCTestCase {
 
         // 4. Navigate to Search -> verify Quick Search + persistent Recent Searches + Clear History
         press(.menu, count: 1, pause: 0.8)
-        press(.up, count: 4, pause: 0.3)
-        let searchNav = app.buttons["nav.search"]
-        XCTAssertTrue(searchNav.waitForExistence(timeout: 8))
-        for _ in 0..<6 where !searchNav.hasFocus {
-            press(.right, count: 1, pause: 0.25)
-        }
-        press(.select, count: 1, pause: 1.0)
+        openTabFromHome("search")
         XCTAssertTrue(app.staticTexts["Quick Search"].waitForExistence(timeout: 10), "Expected Quick Search on Search screen")
 
         // Move down to Quick Search chip "Sci-Fi", trigger search, then clear and verify Recent Searches
@@ -105,8 +110,7 @@ final class PearTubeTVUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Clear"].waitForExistence(timeout: 10), "Expected Clear button after quick search")
         capture("07-tvos-search-results")
 
-        // Focus Clear button and tap it
-        press(.up, count: 2, pause: 0.3)
+        // The search field holds the focus now; Search and Clear are to its right.
         let clearBtn = app.buttons["Clear"]
         for _ in 0..<5 where !clearBtn.hasFocus {
             press(.right, count: 1, pause: 0.25)
@@ -117,13 +121,7 @@ final class PearTubeTVUITests: XCTestCase {
 
         // 5. Visit Watch
         press(.menu, count: 1, pause: 0.8)
-        press(.up, count: 4, pause: 0.3)
-        let watchNav = app.buttons["nav.watch"]
-        XCTAssertTrue(watchNav.waitForExistence(timeout: 8))
-        for _ in 0..<6 where !watchNav.hasFocus {
-            press(.right, count: 1, pause: 0.25)
-        }
-        press(.select, count: 1, pause: 0.8)
+        openTabFromHome("watch")
         capture("09-tvos-watch")
     }
 

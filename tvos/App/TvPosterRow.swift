@@ -196,6 +196,7 @@ struct TvPosterRow: View {
         VStack(alignment: .leading, spacing: 28) {
             if !title.isEmpty {
                 TvRowTitle(title)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .overlay(alignment: .trailing) {
                         if focusedId != nil && !hint.isEmpty {
                             Text(hint)

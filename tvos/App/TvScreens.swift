@@ -361,10 +361,11 @@ struct TvHomeView: View {
                             }
                         }
                         .scrollTargetLayout()
-                        .padding(.top, 16)
                         // Lets the last row reach the same place as the others.
                         .padding(.bottom, 380)
                     }
+                    .contentMargins(.top, 16, for: .scrollContent)
+                    .scrollTargetBehavior(.viewAligned)
                     .scrollPosition(id: $topRow, anchor: .top)
                 } else {
                     emptyState
@@ -669,8 +670,11 @@ struct TvDiscoverView: View {
                                     shelfRow(shelf, watched: watched, relayUrl: relayUrl)
                                 }
                             }
-                            .padding(.vertical, 14)
+                            .scrollTargetLayout()
+                            .padding(.bottom, 380)
                         }
+                        .contentMargins(.top, 14, for: .scrollContent)
+                        .scrollTargetBehavior(.viewAligned)
                     }
                 } else if model.discoverGridBusy && model.discoverGridItems.isEmpty {
                     loading

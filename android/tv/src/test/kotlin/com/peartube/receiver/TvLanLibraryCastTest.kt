@@ -98,7 +98,9 @@ class TvLanLibraryCastTest {
         engine = NodeEngine()
         model = TvModel(ctx, workerOn(engine))
         server = TvRemoteServer(ctx, { model.buildRemoteStateJson() }, model::handleRemoteCommand, model::handleRemoteLoad)
-        server.start("Living Room")
+        server.start { "Living Room" }
+        // The port opens on another thread.
+        pump { server.listeningPort != 0 }
     }
 
     @After

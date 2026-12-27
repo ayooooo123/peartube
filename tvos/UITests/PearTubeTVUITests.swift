@@ -101,7 +101,7 @@ final class PearTubeTVUITests: XCTestCase {
             press(.right, count: 1, pause: 0.25)
         }
         press(.select, count: 1, pause: 0.8)
-        XCTAssertTrue(app.staticTexts["Recent Searches"].waitForExistence(timeout: 8), "Expected persistent Recent Searches strip")
+        XCTAssertTrue(app.staticTexts["Recent searches on this TV"].waitForExistence(timeout: 8), "Expected persistent recent searches strip")
         capture("08-tvos-search-history")
 
         // 5. Visit Library (History tab), Providers, and Account rooms cleanly

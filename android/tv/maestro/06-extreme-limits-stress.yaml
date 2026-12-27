@@ -88,11 +88,11 @@ tags:
     timeout: 8000
 - tapOn: "Clear"
 - extendedWaitUntil:
-    visible: "Recent Searches"
+    visible: "Recent searches on this TV"
     timeout: 8000
 - takeScreenshot: "24b-extreme-search-history"
 - tapOn: "Clear History"
-- assertNotVisible: "Recent Searches"
+- assertNotVisible: "Recent searches on this TV"
 - pressKey: "Back"
 - extendedWaitUntil:
     visible: "Recently Watched"

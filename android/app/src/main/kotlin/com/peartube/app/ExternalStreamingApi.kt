@@ -1103,6 +1103,8 @@ data class CatalogEpisode(
     val released: String = "",
     val thumbnail: String = "",
     val inLibrary: Boolean = false,
+    /** The episode's score out of 10, from an unnamed source. */
+    val rating: String = "",
 ) {
     val codeLabel: String get() = "S%02dE%02d".format(Locale.ROOT, season, episode)
 
@@ -1119,6 +1121,7 @@ data class CatalogEpisode(
                 released = extCleanString(json, "released"),
                 thumbnail = resolveLoopbackUrl(baseUrl, extCleanString(json, "thumbnail")),
                 inLibrary = json.optBoolean("inLibrary", false),
+                rating = extCleanString(json, "rating"),
             )
         }
     }
@@ -1143,6 +1146,14 @@ data class CatalogTitleDetail(
     val savedLocally: Boolean = false,
     val libraryCopies: Int = 0,
     val episodes: List<CatalogEpisode> = emptyList(),
+    // Not every engine and title has these. Blank or empty means unknown: show nothing.
+    val writer: List<String> = emptyList(),
+    val awards: String = "",
+    val country: String = "",
+    val status: String = "",
+    /** The years a show ran, such as "2008–2013". */
+    val releaseInfo: String = "",
+    val trailers: List<String> = emptyList(),
 ) {
     val isSeries: Boolean get() = type.equals("series", ignoreCase = true)
 
@@ -1174,6 +1185,12 @@ data class CatalogTitleDetail(
                 savedLocally = json.optBoolean("savedLocally", false),
                 libraryCopies = json.optInt("libraryCopies", 0).coerceAtLeast(0),
                 episodes = episodes,
+                writer = extStringList(json.optJSONArray("writer")),
+                awards = extCleanString(json, "awards"),
+                country = extCleanString(json, "country"),
+                status = extCleanString(json, "status"),
+                releaseInfo = extCleanString(json, "releaseInfo"),
+                trailers = extStringList(json.optJSONArray("trailers")),
             )
         }
     }

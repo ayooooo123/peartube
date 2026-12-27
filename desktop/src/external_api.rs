@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use crate::worker::Entry;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use crate::api::{ApiClient, DEFAULT_TIMEOUT, LONG_TIMEOUT, percent_encode_component};
@@ -197,6 +197,135 @@ pub struct HomeRelayConfigView {
     pub url: String,
     pub has_api_token: bool,
     pub api_token_preview: String,
+    /// `None` when the engine is too old to keep an account copy.
+    #[serde(deserialize_with = "account_copy_or_none")]
+    pub account_copy: Option<AccountCopy>,
+}
+
+impl HomeRelayConfigView {
+    /// The switch to show, or `None` when it stays hidden. A copy that is still being removed shows even
+    /// after the person deletes the relay, and with a relay saved it can be turned on again: the old relay
+    /// may never come back to finish.
+    pub fn account_copy_switch(&self) -> Option<AccountCopySwitch> {
+        let state = self.account_copy?;
+        let removing = state == AccountCopy::Removing;
+        let saved = !self.url.trim().is_empty();
+        (saved || removing).then_some(AccountCopySwitch {
+            on: state == AccountCopy::On,
+            enabled: saved,
+            removing,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AccountCopySwitch {
+    pub on: bool,
+    pub enabled: bool,
+    pub removing: bool,
+}
+
+impl AccountCopySwitch {
+    /// What a click asks the engine for.
+    pub fn wanted(self) -> bool {
+        !self.on
+    }
+}
+
+// ---- Account Copy on the Home Relay (`POST /v1/external/account-copy`) ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccountCopy {
+    Off,
+    On,
+    /// Turned off here, but the relay has not confirmed yet.
+    Removing,
+}
+
+/// A state this build does not know hides the switch; it must not fail the whole config.
+fn account_copy_or_none<'de, D: Deserializer<'de>>(de: D) -> Result<Option<AccountCopy>, D::Error> {
+    Ok(AccountCopy::deserialize(Value::deserialize(de)?).ok())
+}
+
+/// The request behind the switch: one at a time, and only the engine's reply changes the state.
+#[derive(Debug, Default)]
+pub struct AccountCopyRequest {
+    running: bool,
+    taps: u32,
+    error: Option<&'static str>,
+}
+
+impl AccountCopyRequest {
+    pub fn running(&self) -> bool {
+        self.running
+    }
+
+    pub fn error(&self) -> Option<&'static str> {
+        self.error
+    }
+
+    /// Counts the requests sent, so `refresh` can drop a read that a tap overtook.
+    pub fn taps(&self) -> u32 {
+        self.taps
+    }
+
+    pub fn clear_error(&mut self) {
+        self.error = None;
+    }
+
+    /// False when a request already runs, so a double tap sends one.
+    pub fn begin(&mut self) -> bool {
+        if self.running {
+            return false;
+        }
+        self.running = true;
+        self.taps = self.taps.wrapping_add(1);
+        self.error = None;
+        true
+    }
+
+    /// Takes the state from a background read started at `taps`. The person did not ask for it, so a
+    /// failure shows nothing.
+    pub fn refresh(&mut self, relay: &mut HomeRelayConfigView, taps: u32, outcome: Result<ExternalConfig, String>) {
+        let Ok(cfg) = outcome else { return };
+        if self.running || taps != self.taps || relay.account_copy == cfg.home_relay.account_copy {
+            return;
+        }
+        relay.account_copy = cfg.home_relay.account_copy;
+        self.error = None;
+    }
+
+    pub fn finish(&mut self, relay: Option<&mut HomeRelayConfigView>, outcome: Result<AccountCopy, String>) {
+        self.running = false;
+        match outcome {
+            Ok(state) => {
+                if let Some(relay) = relay {
+                    relay.account_copy = Some(state);
+                }
+                self.error = None;
+            }
+            Err(err) => self.error = Some(account_copy_error(&err)),
+        }
+    }
+}
+
+/// HRPC carries a failure as text with its code in it: `remote error: [LOCKED] …`.
+fn account_copy_error(err: &str) -> &'static str {
+    err.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .find_map(|word| {
+            Some(match word {
+                "NO_TOKEN" => "Add the relay token first.",
+                "INSECURE_URL" => "Use a secure (https) address for this relay.",
+                "RELAY_UNREACHABLE" => "The relay did not answer. Try again.",
+                "RELAY_TOO_OLD" => "Update the relay first.",
+                "WRONG_RELAY" => "This is not the relay you set up. Check the address.",
+                "OTHER_ACCOUNT" => "This relay already keeps another account.",
+                "LOCKED" => "Unlock PearTube first.",
+                _ => return None,
+            })
+        })
+        .unwrap_or("That did not work. Try again.")
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1134,6 +1263,11 @@ impl ApiClient {
         serde_json::from_value(val).map_err(|e| format!("Parse external test reply: {e}"))
     }
 
+    pub fn external_account_copy(&self, enabled: bool) -> Result<AccountCopy, String> {
+        let val = self.post("/v1/external/account-copy", &json!({ "enabled": enabled }), LONG_TIMEOUT)?;
+        AccountCopy::deserialize(&val["accountCopy"]).map_err(|e| format!("Parse account copy reply: {e}"))
+    }
+
     pub fn external_search(&self, req: &ExternalSearchRequest) -> Result<ExternalSearchResult, String> {
         let payload = serde_json::to_value(req).map_err(|e| format!("Encode search request: {e}"))?;
         let val = self.post("/v1/external/search", &payload, LONG_TIMEOUT)?;
@@ -1881,5 +2015,163 @@ mod tests {
         assert_eq!(normalize_imdb_code("tt0903747:bogus"), None);
         assert_eq!(normalize_imdb_code("tt1234"), None);
         assert_eq!(normalize_imdb_code("clip:abc"), None);
+    }
+
+    fn relay_with(account_copy: Value) -> HomeRelayConfigView {
+        let mut relay = json!({ "enabled": true, "url": "https://relay.example" });
+        if !account_copy.is_null() {
+            relay["accountCopy"] = account_copy;
+        }
+        let cfg: ExternalConfig = serde_json::from_value(json!({ "homeRelay": relay })).expect("config");
+        cfg.home_relay
+    }
+
+    #[test]
+    fn account_copy_switch_shows_each_engine_state_and_hides_without_one() {
+        for (state, on, removing) in [("off", false, false), ("on", true, false), ("removing", false, true)] {
+            let switch = relay_with(json!(state)).account_copy_switch().expect(state);
+            assert_eq!(switch, AccountCopySwitch { on, enabled: true, removing }, "{state}");
+            assert_eq!(switch.wanted(), !on, "{state}");
+        }
+        assert_eq!(relay_with(Value::Null).account_copy_switch(), None);
+        assert_eq!(relay_with(json!("paused")).account_copy_switch(), None);
+
+        let mut unsaved = relay_with(json!("off"));
+        unsaved.url = " ".into();
+        assert_eq!(unsaved.account_copy_switch(), None);
+    }
+
+    #[test]
+    fn account_copy_stays_visible_after_the_relay_is_deleted_until_the_engine_says_off() {
+        let mut relay = relay_with(json!("removing"));
+        relay.url.clear();
+        let removing = AccountCopySwitch { on: false, enabled: false, removing: true };
+        assert_eq!(relay.account_copy_switch(), Some(removing));
+
+        let reported = ExternalConfig { home_relay: relay_with(json!("off")), ..Default::default() };
+        AccountCopyRequest::default().refresh(&mut relay, 0, Ok(reported));
+        assert_eq!(relay.account_copy, Some(AccountCopy::Off));
+        assert_eq!(relay.account_copy_switch(), None);
+    }
+
+    #[test]
+    fn account_copy_can_be_asked_on_while_removing_and_a_refusal_keeps_removing() {
+        let mut relay = relay_with(json!("removing"));
+        let switch = relay.account_copy_switch().expect("shown while removing");
+        assert!(!switch.on && switch.enabled && switch.wanted());
+
+        let mut request = AccountCopyRequest::default();
+        assert!(request.begin());
+        request.finish(Some(&mut relay), Err("remote error: [OTHER_ACCOUNT] x".into()));
+        assert_eq!(request.error(), Some("This relay already keeps another account."));
+        assert_eq!(relay.account_copy_switch(), Some(switch));
+
+        assert!(request.begin());
+        request.finish(Some(&mut relay), Ok(AccountCopy::On));
+        assert_eq!(request.error(), None);
+        assert!(relay.account_copy_switch().expect("shown").on);
+    }
+
+    #[test]
+    fn account_copy_refresh_shows_no_error_and_never_overrides_a_tap() {
+        let reported = |state: &str| ExternalConfig { home_relay: relay_with(json!(state)), ..Default::default() };
+        let mut relay = relay_with(json!("removing"));
+        let mut request = AccountCopyRequest::default();
+
+        request.refresh(&mut relay, 0, Err("remote error: [LOCKED] x".into()));
+        assert_eq!(request.error(), None);
+        assert_eq!(relay.account_copy, Some(AccountCopy::Removing));
+        request.refresh(&mut relay, 0, Ok(reported("removing")));
+        assert_eq!(request.error(), None);
+
+        // A read that started before the tap must not replace what the tap reported.
+        let before_tap = request.taps();
+        assert!(request.begin());
+        request.refresh(&mut relay, before_tap, Ok(reported("on")));
+        assert_eq!(relay.account_copy, Some(AccountCopy::Removing));
+        request.finish(Some(&mut relay), Err("remote error: [RELAY_UNREACHABLE] x".into()));
+        request.refresh(&mut relay, before_tap, Ok(reported("on")));
+        assert_eq!(relay.account_copy, Some(AccountCopy::Removing));
+
+        // The person's own failure stays until the state it was about changes.
+        let taps = request.taps();
+        request.refresh(&mut relay, taps, Err("offline".into()));
+        assert_eq!(request.error(), Some("The relay did not answer. Try again."));
+        request.refresh(&mut relay, taps, Ok(reported("off")));
+        assert_eq!(request.error(), None);
+        assert_eq!(relay.account_copy, Some(AccountCopy::Off));
+    }
+
+    #[test]
+    fn account_copy_failure_keeps_the_old_state_and_names_each_code() {
+        let general = "That did not work. Try again.";
+        for (err, want) in [
+            ("remote error: [NO_TOKEN] x", "Add the relay token first."),
+            ("remote error: [INSECURE_URL] x", "Use a secure (https) address for this relay."),
+            ("remote error: [RELAY_UNREACHABLE] x", "The relay did not answer. Try again."),
+            ("remote error: [RELAY_TOO_OLD] x", "Update the relay first."),
+            ("remote error: [WRONG_RELAY] x", "This is not the relay you set up. Check the address."),
+            ("remote error: [OTHER_ACCOUNT] x", "This relay already keeps another account."),
+            ("remote error: [LOCKED] x", "Unlock PearTube first."),
+            ("LOCKED: the vault is closed", "Unlock PearTube first."),
+            ("remote error: [SOMETHING_NEW] x", general),
+            ("remote error: BLOCKED", general),
+        ] {
+            for state in ["off", "on", "removing"] {
+                let mut relay = relay_with(json!(state));
+                let before = relay.account_copy;
+                let mut request = AccountCopyRequest::default();
+                assert!(request.begin());
+                request.finish(Some(&mut relay), Err(err.into()));
+                assert_eq!(request.error(), Some(want), "{err}");
+                assert_eq!(relay.account_copy, before, "{err}");
+                assert!(!request.running());
+            }
+        }
+    }
+
+    #[test]
+    fn account_copy_double_tap_sends_one_request_and_shows_the_engine_reply() {
+        let mut relay = relay_with(json!("on"));
+        let mut request = AccountCopyRequest::default();
+        let sent = [request.begin(), request.begin()];
+        assert_eq!(sent, [true, false]);
+        assert_eq!(relay.account_copy, Some(AccountCopy::On), "a tap alone changes nothing");
+
+        request.finish(Some(&mut relay), Ok(AccountCopy::Removing));
+        assert_eq!(relay.account_copy, Some(AccountCopy::Removing));
+        assert!(request.begin(), "a finished request allows the next one");
+    }
+
+    #[test]
+    fn account_copy_posts_the_choice_and_reads_the_reported_state() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = std::thread::spawn(move || {
+            [r#"{"accountCopy":"removing"}"#, r#"{"accountCopy":"paused"}"#, "{}"].map(|body| {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !raw.ends_with(b"}") {
+                    let n = stream.read(&mut buf).expect("read request");
+                    assert!(n > 0, "request ended early");
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).expect("reply");
+                String::from_utf8(raw).expect("utf-8 request")
+            })
+        });
+
+        let client = ApiClient::new(format!("http://{addr}"));
+        assert_eq!(client.external_account_copy(false), Ok(AccountCopy::Removing));
+        assert!(client.external_account_copy(true).is_err());
+        assert!(client.external_account_copy(true).is_err());
+
+        let seen = server.join().expect("server");
+        assert!(seen[0].starts_with("POST /v1/external/account-copy "));
+        assert!(seen[0].ends_with(r#"{"enabled":false}"#));
+        assert!(seen[1].ends_with(r#"{"enabled":true}"#));
     }
 }

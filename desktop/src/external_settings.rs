@@ -14,15 +14,17 @@ use serde_json::{Value, json};
 use crate::api::run_blocking;
 use crate::app::{PearTube, Screen};
 use crate::external_api::{
-    DEBRID_PROVIDERS, DebridProviderView, ExternalCapabilities, ExternalConfig, INDEXER_TYPES,
-    IndexerView, MAX_RESOLUTIONS, USENET_BRIDGE_TYPES, UsenetServerView, debrid_label,
-    indexer_label,
+    AccountCopy, AccountCopyRequest, DEBRID_PROVIDERS, DebridProviderView, ExternalCapabilities,
+    ExternalConfig, INDEXER_TYPES, IndexerView, MAX_RESOLUTIONS, USENET_BRIDGE_TYPES,
+    UsenetServerView, debrid_label, indexer_label,
 };
 use crate::list::format_bytes;
 use crate::settings_screen::{SettingsForm, card_section, inline_error};
 use crate::theme::{ACCENT, BG, BRAND_HOVER, DIM, WARN, divider};
 
 const KEEP_SECRET: &str = "__KEEP__";
+/// How often the open settings screen asks whether the relay has finished removing the account copy.
+const ACCOUNT_COPY_POLL: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ClearField {
@@ -75,6 +77,8 @@ pub struct ExternalSettingsState {
     pub home_relay_enabled: bool,
     pub home_relay_url: Entity<InputState>,
     pub home_relay_token: Entity<InputState>,
+    pub account_copy: AccountCopyRequest,
+    account_copy_poll: Option<Task<()>>,
     // Ranking & privacy
     pub max_resolution: String,
     pub prefer_cached: bool,
@@ -137,6 +141,8 @@ impl ExternalSettingsState {
             torrent_dht_enabled: true,
             share_magnet_index: true,
             home_relay_enabled: false,
+            account_copy: AccountCopyRequest::default(),
+            account_copy_poll: None,
             home_relay_url: cx.new(|cx| InputState::new(window, cx).placeholder("http://home-relay.local:8174")),
             home_relay_token: cx.new(|cx| InputState::new(window, cx).placeholder("Relay owner bearer token (leave blank to keep)")),
             max_resolution: "2160p".into(),
@@ -159,6 +165,7 @@ impl ExternalSettingsState {
         self.share_magnet_index = cfg.share_magnet_index;
 
         self.home_relay_enabled = cfg.home_relay.enabled;
+        self.account_copy.clear_error();
         let hr_url = cfg.home_relay.url.clone();
         self.home_relay_url.update(cx, |inp, cx| inp.set_value(hr_url, window, cx));
 
@@ -186,6 +193,10 @@ impl ExternalSettingsState {
         self.torrent_max_conns.update(cx, |inp, cx| inp.set_value(max_conns, window, cx));
         self.torrent_max_upload_kbps.update(cx, |inp, cx| inp.set_value(max_up, window, cx));
         self.torrent_seed_ratio.update(cx, |inp, cx| inp.set_value(seed_ratio, window, cx));
+    }
+
+    fn removing_account_copy(&self) -> bool {
+        self.config.as_ref().is_some_and(|c| c.home_relay.account_copy == Some(AccountCopy::Removing))
     }
 
     fn clear_after_save(&mut self, clear: ClearField, window: &mut Window, cx: &mut Context<PearTube>) {
@@ -411,6 +422,7 @@ impl PearTube {
                     }
                     cx.notify();
                 }
+                this.poll_account_copy(cx);
             });
         })
         .detach();
@@ -461,6 +473,7 @@ impl PearTube {
                     }
                     cx.notify();
                 }
+                this.poll_account_copy(cx);
             });
         })
         .detach();
@@ -757,6 +770,64 @@ impl PearTube {
             })
         };
         self.apply_external_patch(patch, "Home Relay settings saved.", ClearField::HomeRelayToken, window, cx);
+    }
+
+    fn set_account_copy(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let Some(client) = self.api_client() else { return };
+        let Screen::Settings(form) = &mut self.screen else { return };
+        if !form.external.account_copy.begin() {
+            return;
+        }
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = run_blocking(move || client.external_account_copy(enabled)).await.and_then(|res| res);
+            let _ = this.update(cx, |this, cx| {
+                if let Screen::Settings(form) = &mut this.screen {
+                    let ext = &mut form.external;
+                    ext.account_copy.finish(ext.config.as_mut().map(|c| &mut c.home_relay), outcome);
+                    cx.notify();
+                }
+                this.poll_account_copy(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Reads the engine's state again while the copy is being removed. Closing the screen drops the task.
+    fn poll_account_copy(&mut self, cx: &mut Context<Self>) {
+        let Screen::Settings(form) = &mut self.screen else { return };
+        if form.external.account_copy_poll.is_some() || !form.external.removing_account_copy() {
+            return;
+        }
+        form.external.account_copy_poll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(ACCOUNT_COPY_POLL).await;
+                let Ok(Some((client, taps))) = this.update(cx, |this, _| {
+                    let client = this.api_client();
+                    let Screen::Settings(form) = &mut this.screen else { return None };
+                    if !form.external.removing_account_copy() {
+                        form.external.account_copy_poll = None;
+                        return None;
+                    }
+                    Some((client, form.external.account_copy.taps()))
+                }) else {
+                    return;
+                };
+                // The engine can be restarting; ask again on the next turn.
+                let Some(client) = client else { continue };
+                let outcome = run_blocking(move || client.external_get_config()).await.and_then(|res| res);
+                let _ = this.update(cx, |this, cx| {
+                    if let Screen::Settings(form) = &mut this.screen {
+                        let ext = &mut form.external;
+                        if let Some(cfg) = ext.config.as_mut() {
+                            ext.account_copy.refresh(&mut cfg.home_relay, taps, outcome);
+                            cx.notify();
+                        }
+                    }
+                });
+            }
+        }));
     }
 
     fn save_external_ranking(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1430,6 +1501,21 @@ impl PearTube {
                     .text_color(rgb(DIM))
                     .child("With a URL set, this device also connects directly to that relay when both are at home."),
             )
+            .when_some(ext.config.as_ref().and_then(|c| c.home_relay.account_copy_switch()), |col, switch| {
+                let note = |text: &'static str| div().text_xs().text_color(rgb(DIM)).child(text);
+                col.child(
+                    Checkbox::new("ext-home-relay-account-copy")
+                        .checked(switch.on)
+                        .disabled(!switch.enabled || busy || ext.account_copy.running())
+                        .label("Keep my account in sync through this relay")
+                        .on_click(cx.listener(move |this, _: &bool, _, cx| this.set_account_copy(switch.wanted(), cx))),
+                )
+                .child(note("Your devices can sync while the others are off. The relay cannot read your account."))
+                .when(switch.removing, |col| {
+                    col.child(note("Turning off. This finishes when the relay is online."))
+                })
+                .when_some(ext.account_copy.error(), |col, err| col.child(inline_error(err.into())))
+            })
     }
 
     fn render_ranking_section(&self, ext: &ExternalSettingsState, cx: &mut Context<Self>) -> Div {

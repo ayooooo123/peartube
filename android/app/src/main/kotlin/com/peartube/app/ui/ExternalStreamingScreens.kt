@@ -1927,12 +1927,9 @@ internal fun AccountCopySwitch(model: AppModel, relay: ExternalHomeRelayConfig, 
     val error by model.accountCopyError.collectAsState()
     LaunchedEffect(Unit) {
         model.accountCopyError.value = null
-        model.refreshAccountCopy()
-    }
-    LaunchedEffect(state) {
-        while (state == AccountCopyState.REMOVING) {
-            delay(5_000)
+        while (true) {
             model.refreshAccountCopy()
+            delay(5_000)
         }
     }
     HardwareToggleLine(
@@ -1940,7 +1937,7 @@ internal fun AccountCopySwitch(model: AppModel, relay: ExternalHomeRelayConfig, 
         checked = state == AccountCopyState.ON,
         enabled = enabled && !copyBusy && relay.url.isNotBlank(),
         subtitle = if (state == AccountCopyState.REMOVING) {
-            "Turning off. This finishes when the relay is online."
+            "The relay may still have a copy of your account."
         } else {
             "Your devices can sync while the others are off. The relay cannot read your account."
         },

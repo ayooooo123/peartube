@@ -315,7 +315,7 @@ enum class AccountCopyState(val wire: String) {
     }
 }
 
-/** One plain sentence for an error code of `POST /v1/external/account-copy`. */
+/** Plain text for an error code of `POST /v1/external/account-copy`. */
 fun accountCopyErrorText(code: String?): String = when (code) {
     "NO_TOKEN" -> "Add the relay token first."
     "INSECURE_URL" -> "Use a secure (https) address for this relay."
@@ -323,7 +323,8 @@ fun accountCopyErrorText(code: String?): String = when (code) {
     "RELAY_TOO_OLD" -> "Update the relay first."
     "WRONG_RELAY" -> "This is not the relay you set up. Check the address."
     "OTHER_ACCOUNT" -> "This relay already keeps another account."
-    "LOCKED" -> "Unlock PearTube first."
+    // The engine also answers this on a removed device.
+    "LOCKED" -> "Unlock PearTube, or link this device again if it was removed."
     else -> "That did not work. Try again."
 }
 
@@ -1239,13 +1240,13 @@ suspend fun LoopbackApi.testExternalTarget(
     ).mapCatching { ExternalTestResult.from(it) }
 }
 
-/** Asks the engine to start or stop the account copy. Returns the state that the engine reports. */
-suspend fun LoopbackApi.setAccountCopy(enabled: Boolean): Result<AccountCopyState> = requestJson(
+/** Asks the engine to start or stop the account copy. Read the config for the state that follows. */
+suspend fun LoopbackApi.setAccountCopy(enabled: Boolean): Result<JSONObject> = requestJson(
     method = "POST",
     path = "/v1/external/account-copy",
     body = JSONObject().put("enabled", enabled),
     readTimeoutMs = 30_000,
-).mapCatching { AccountCopyState.from(it) ?: throw LoopbackApiException("Unknown account copy state.") }
+)
 
 suspend fun LoopbackApi.searchExternalStreams(
     id: String = "",

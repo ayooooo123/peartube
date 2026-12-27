@@ -1446,6 +1446,8 @@ class AppModel(private val app: Application) {
     val externalTestResult = MutableStateFlow<Pair<String, ExternalTestResult>?>(null)
     val accountCopyBusy = MutableStateFlow(false)
     val accountCopyError = MutableStateFlow<String?>(null)
+    /** Moves when a tap starts or ends, and when the whole config is loaded or saved. Main thread only. */
+    private var accountCopyChanges = 0
     val externalSearchState = MutableStateFlow(ExternalSearchState())
     val unifiedExternalSearch = MutableStateFlow(UnifiedExternalSearchState())
     val externalPlayBusy = MutableStateFlow(false)
@@ -11043,9 +11045,10 @@ class AppModel(private val app: Application) {
         scope.launch {
             externalConfigBusy.value = true
             externalConfigError.value = null
+            val began = accountCopyMoment()
             val res = loopbackApi.getExternalConfig()
             res.onSuccess { cfg ->
-                externalConfig.value = cfg
+                showExternalConfig(cfg, began)
             }.onFailure { err ->
                 if (externalConfig.value == null) {
                     externalConfigError.value = err.message ?: "Could not load external streaming configuration."
@@ -11063,9 +11066,10 @@ class AppModel(private val app: Application) {
             externalConfigBusy.value = true
             externalConfigError.value = null
             externalConfigMessage.value = null
+            val began = accountCopyMoment()
             val res = loopbackApi.updateExternalConfig(patch)
             res.onSuccess { cfg ->
-                externalConfig.value = cfg
+                showExternalConfig(cfg, began)
                 if (!successMessage.isNullOrBlank()) {
                     externalConfigMessage.value = successMessage
                     notice.value = successMessage
@@ -11100,28 +11104,56 @@ class AppModel(private val app: Application) {
         }
     }
 
-    /** Turns the account copy on the Home Relay on or off. A request in flight blocks the next one. */
+    /**
+     * Turns the account copy on the Home Relay on or off. A request in flight blocks the next one. The engine can
+     * change the state and still report an error, so the state comes from the read that follows, never from the reply.
+     */
     fun setAccountCopy(enabled: Boolean) {
         if (!accountCopyBusy.compareAndSet(false, true)) return
         accountCopyError.value = null
+        accountCopyChanges++
+        val owner = accountCopyOwner()
+        val url = externalConfig.value?.homeRelay?.url
         scope.launch {
-            loopbackApi.setAccountCopy(enabled)
-                .onSuccess(::showAccountCopy)
-                .onFailure { accountCopyError.value = accountCopyErrorText((it as? LoopbackApiException)?.errorCode) }
+            val failure = loopbackApi.setAccountCopy(enabled).exceptionOrNull()
+            accountCopyChanges++
+            refreshAccountCopy()
+            // An error of another account, engine or address says nothing about this one.
+            if (failure != null && accountCopyOwner() == owner && externalConfig.value?.homeRelay?.url == url) {
+                accountCopyError.value = accountCopyErrorText((failure as? LoopbackApiException)?.errorCode)
+            }
             accountCopyBusy.value = false
         }
     }
 
-    /** Reads the account copy state again, for example while the relay still has to remove the copy. */
+    /** Shows the account copy state that the engine reports. A failed or outdated read changes nothing. */
     suspend fun refreshAccountCopy() {
-        val before = externalConfig.value
-        val state = loopbackApi.getExternalConfig().getOrNull()?.homeRelay?.accountCopy ?: return
-        // An answer that started before a newer change is out of date.
-        if (!accountCopyBusy.value && externalConfig.value === before) showAccountCopy(state)
+        val began = accountCopyMoment()
+        val state = loopbackApi.getExternalConfig().getOrElse { return }.homeRelay.accountCopy
+        if (accountCopyMoment() == began) showAccountCopy(state)
     }
 
-    private fun showAccountCopy(state: AccountCopyState) {
+    private fun showAccountCopy(state: AccountCopyState?) {
         externalConfig.update { it?.copy(homeRelay = it.homeRelay.copy(accountCopy = state)) }
+    }
+
+    /** The account and the engine that an answer belongs to. */
+    private fun accountCopyOwner(): List<Any?> = listOf(
+        worker.starts.get(),
+        status.value?.apiUrl,
+        status.value?.channel,
+        accountSyncStatus.value.accountKey,
+    )
+
+    /** A read is outdated when this differs between its start and its end. */
+    private fun accountCopyMoment(): List<Any?> = accountCopyOwner() + accountCopyChanges
+
+    /** Shows a whole config. When it is outdated, the account copy state on screen is newer and stays. */
+    private fun showExternalConfig(cfg: ExternalStreamingConfig, began: List<Any?>) {
+        val shown = externalConfig.value?.homeRelay?.accountCopy
+        externalConfig.value = cfg
+        if (shown != null && accountCopyMoment() != began) showAccountCopy(shown)
+        accountCopyChanges++
     }
 
     fun playEntryOrCascade(

@@ -75,8 +75,7 @@ test('revokeWriter allows a linked device with vault authority to revoke the sol
     applied: async () => {},
     append: async (op) => {
       appended.push(op)
-    },
-    currentChannelEpoch: async () => 1
+    }
   })
 
   // Confirm precondition: listWriters() only reports the primary owner.
@@ -127,8 +126,7 @@ test('revokeWriter rejects revoking the sole listed primary owner when device la
         applied: async () => {},
         append: async () => {
           throw new Error('append must not be called')
-        },
-        currentChannelEpoch: async () => 1
+        }
       }
     )
 

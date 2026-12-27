@@ -1409,8 +1409,10 @@ impl Worker {
                 .await;
         });
     }
-    pub async fn revoke_writer(&self, writer: &str, purge_entries: bool) -> Result<(), String> {
-        self.call("revokeWriter", json!({ "writer": writer, "purgeEntries": purge_entries })).await.map(drop)
+    /// Why the removal is not finished, or `None` when it is.
+    pub async fn revoke_writer(&self, writer: &str, purge_entries: bool) -> Result<Option<String>, String> {
+        let reply = self.call("revokeWriter", json!({ "writer": writer, "purgeEntries": purge_entries })).await?;
+        Ok(reply["unfinished"].as_str().map(str::to_owned))
     }
     pub async fn rename_writer(&self, writer: &str, name: &str) -> Result<(), String> {
         self.call("renameWriter", json!({ "writer": writer, "name": name })).await.map(drop)

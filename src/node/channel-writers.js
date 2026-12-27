@@ -6,10 +6,7 @@ const VIEW_READ_TIMEOUT_MS = 5_000
 const isViewUnavailable = (err) =>
   err?.code === 'REQUEST_TIMEOUT' || err?.code === 'BLOCK_NOT_AVAILABLE'
 
-export function createChannelWriters(
-  ctx,
-  { channel, primaryKey, isGuest, applied, append, currentChannelEpoch }
-) {
+export function createChannelWriters(ctx, { channel, primaryKey, isGuest, applied, append }) {
   async function viewGetBounded(key) {
     try {
       return await channel.view.get(key, { timeout: VIEW_READ_TIMEOUT_MS })
@@ -42,12 +39,18 @@ export function createChannelWriters(
       : null
   }
 
-  async function listWriters() {
+  // Without `strict`, a view that cannot be read gives the writers read so far.
+  async function listWriters({ strict = false } = {}) {
     if (isGuest) return []
     await applied(channel)
     const selfHex = b4a.toString(channel.local.key, 'hex')
     const out = new Map()
-    const primaryRevoked = Boolean(await viewGetBounded(b4a.from(`revoked/${primaryKey}`)))
+    const primaryRevokedKey = b4a.from(`revoked/${primaryKey}`)
+    const primaryRevoked = Boolean(
+      strict
+        ? await channel.view.get(primaryRevokedKey, { timeout: VIEW_READ_TIMEOUT_MS })
+        : await viewGetBounded(primaryRevokedKey)
+    )
     if (!primaryRevoked) {
       out.set(primaryKey, {
         key: primaryKey,
@@ -79,12 +82,16 @@ export function createChannelWriters(
         })
       }
     } catch (err) {
-      if (!isViewUnavailable(err)) throw err
+      if (strict || !isViewUnavailable(err)) throw err
     }
     return [...out.values()]
   }
 
-  async function grantWriter(writerKey, { role = 'writer', alias = '', indexer = false } = {}) {
+  // `beforeWrite` runs right before each channel write of a grant or a removal, and refuses it by throwing.
+  async function grantWriter(
+    writerKey,
+    { role = 'writer', alias = '', indexer = false, beforeWrite } = {}
+  ) {
     const wHex = String(writerKey || '')
       .trim()
       .toLowerCase()
@@ -94,11 +101,11 @@ export function createChannelWriters(
     const cleanAlias = cleanText(alias)
     const op = { type: 'grant', writer: wHex, role, alias: cleanAlias }
     if (promoteIndexer) op.indexer = true
-    await append(op)
+    await append(op, { beforeWrite })
     return { granted: true, writer: wHex, role, alias: cleanAlias, indexer: promoteIndexer }
   }
 
-  async function revokeWriter(writerKey, { purgeEntries = false, rotateEpoch = false } = {}) {
+  async function revokeWriter(writerKey, { purgeEntries = false, beforeWrite } = {}) {
     const wHex = String(writerKey || '')
       .trim()
       .toLowerCase()
@@ -111,24 +118,9 @@ export function createChannelWriters(
       throw new Error('Cannot remove the last remaining owner device')
     }
     const purge = Boolean(purgeEntries)
-    const rotate = Boolean(rotateEpoch)
-    await append({ type: 'revoke', writer: wHex, purgeEntries: purge })
-    if (rotate) {
-      const nextEpoch = (await currentChannelEpoch()) + 1
-      await append({ type: 'epoch', epoch: nextEpoch })
-    }
+    await append({ type: 'revoke', writer: wHex, purgeEntries: purge }, { beforeWrite })
     ctx.update()
-    const result = { revoked: true, writer: wHex, purgeEntries: purge, rotateEpoch: rotate }
-    if (rotate) {
-      const ep = await currentChannelEpoch()
-      result.epoch = ep
-      const access = ctx.identity.epochAccess?.(ep, primaryKey)
-      if (access) {
-        result.epochKey = access.epochKey
-        result.accessUri = access.accessUri
-      }
-    }
-    return result
+    return { revoked: true, writer: wHex, purgeEntries: purge }
   }
 
   return { localRole, listWriters, grantWriter, revokeWriter }

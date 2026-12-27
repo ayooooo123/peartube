@@ -294,9 +294,10 @@ class Worker(context: Context) {
         call("renameWriter", JSONObject().put("writer", writer).put("name", name))
     }
 
-    suspend fun revokeWriter(writer: String, purgeEntries: Boolean = false) {
-        call("revokeWriter", JSONObject().put("writer", writer).put("purgeEntries", purgeEntries))
-    }
+    /** Why the removal is not finished, or "" when it is. */
+    suspend fun revokeWriter(writer: String, purgeEntries: Boolean = false): String =
+        (call("revokeWriter", JSONObject().put("writer", writer).put("purgeEntries", purgeEntries)) as? JSONObject)
+            ?.optString("unfinished").orEmpty()
 
     suspend fun rotateEpoch(): JSONObject =
         call("rotateEpoch", JSONObject()) as JSONObject

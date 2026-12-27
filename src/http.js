@@ -299,7 +299,8 @@ export async function reconcileRelaySourcesWithAccount(
     }
   }
 
-  if (st.writable && st.accountKey && node.accountPut) {
+  // A record that could not be opened can be one of these follows: written again, it would lose what the account has.
+  if (st.writable && st.accountKey && node.accountPut && !acc.unreadable) {
     const shouldBackfill = !backfilledAccounts || !backfilledAccounts.has(st.accountKey)
     if (shouldBackfill) {
       backfilledAccounts?.add(st.accountKey)

@@ -353,12 +353,24 @@ export async function createAccountSync(ctx) {
       : { key, value: cleanValue, slotKey, rev, ts }
   }
 
-  async function claimDevice(alias = '') {
-    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) throw new Error('Vault is locked')
+  // A lock wipes the keys that open the records, so what a read finds after it says nothing.
+  function assertSameIdentity(idVault) {
+    if (ctx.identity.isVaultLocked() || ctx.identity.idVault !== idVault)
+      throw new Error('Account locked or changed during the read')
+  }
+
+  // Opens the account of the identity that is current now, and throws when another one replaced it during the wait.
+  async function openCurrent() {
+    const { idVault } = ctx.identity
+    if (ctx.identity.isVaultLocked() || !idVault) throw new Error('Vault is locked')
     await serial(() => openUnlocked())
-    const idVault = ctx.identity.idVault
-    if (ctx.identity.isVaultLocked() || !idVault || !accountBee)
-      throw new Error('Account sync unavailable while locked or suspended')
+    assertSameIdentity(idVault)
+    if (!accountBee) throw new Error('Account sync unavailable while locked or suspended')
+    return idVault
+  }
+
+  async function claimDevice(alias = '') {
+    const idVault = await openCurrent()
     const writerHex = b4a.toString(accountBee.local.key, 'hex')
     if (accountBee.writable) return { claimed: true, writer: writerHex }
     await appendOp({
@@ -375,22 +387,26 @@ export async function createAccountSync(ctx) {
       .toLowerCase()
     if (!HEX64.test(wHex)) throw new Error('Writer key must be 64 hex characters')
     if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) return { revoked: false }
-    await serial(() => openUnlocked())
-    if (!accountBee?.writable || wHex === b4a.toString(accountBee.local.key, 'hex'))
+    await openCurrent()
+    if (!accountBee.writable || wHex === b4a.toString(accountBee.local.key, 'hex'))
       return { revoked: false }
     await appendOp({ type: 'revoke', writer: wHex })
     return { revoked: true, writer: wHex }
   }
 
+  // Whether the account removed this writer, by the records this device holds.
+  async function isRevoked(wHex) {
+    if (!accountBee) throw new Error('Account sync unavailable while locked or suspended')
+    return Boolean(await accountBee.view.get(b4a.from(`revoked/${wHex}`), { timeout: 5_000 }))
+  }
+
   async function readStateMaps() {
-    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) throw new Error('Vault is locked')
-    await serial(() => openUnlocked())
-    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault || !accountBee)
-      throw new Error('Account sync unavailable while locked or suspended')
+    const idVault = await openCurrent()
     await applied(accountBee)
-    const idVault = ctx.identity.idVault
+    assertSameIdentity(idVault)
     const decrypted = new Map()
     const tombstones = new Map()
+    let unreadable = 0
     for await (const node of accountBee.view.createReadStream({
       gte: b4a.from('a/'),
       lt: b4a.from('a/\xff')
@@ -400,49 +416,54 @@ export async function createAccountSync(ctx) {
       try {
         rec = JSON.parse(b4a.toString(node.value))
       } catch {
+        unreadable++
         continue
       }
+      assertSameIdentity(idVault)
       const opened = decryptAccountValue(idVault.accountEncryptionKey, currentAccountKey, {
         ...rec,
         slotKey
       })
-      if (!opened) continue
+      if (!opened) {
+        unreadable++
+        continue
+      }
       if (opened.d) {
         tombstones.set(opened.k, { rev: rec.rev, ts: rec.ts, writer: rec.writer })
         continue
       }
       decrypted.set(opened.k, { value: opened.v, rev: rec.rev, ts: rec.ts, writer: rec.writer })
     }
-    return { decrypted, tombstones }
+    assertSameIdentity(idVault)
+    return { decrypted, tombstones, unreadable }
   }
 
+  // `unreadable` counts the records that could not be opened, and is there only when there are any.
   async function state() {
-    const { decrypted, tombstones } = await readStateMaps()
-    return groupAccountRecords(decrypted, tombstones)
+    const { decrypted, tombstones, unreadable } = await readStateMaps()
+    const grouped = groupAccountRecords(decrypted, tombstones)
+    return unreadable ? { ...grouped, unreadable } : grouped
   }
 
+  // Null only when the account has no such record. A record that cannot be read or opened throws: a caller that
+  // writes the record again would lose what is in it.
   async function get(logicalKey) {
     const key = canonicalizeAccountKey(logicalKey)
-    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) throw new Error('Vault is locked')
-    await serial(() => openUnlocked())
-    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault || !accountBee)
-      throw new Error('Account sync unavailable while locked or suspended')
-    await applied(accountBee)
-    const idVault = ctx.identity.idVault
+    const idVault = await openCurrent()
+    const bee = accountBee
+    await applied(bee)
+    assertSameIdentity(idVault)
     const slotKey = deriveAccountSlotKey(idVault.accountEncryptionKey, key)
-    const node = await accountBee.view.get(b4a.from(`a/${slotKey}`))
+    const node = await bee.view.get(b4a.from(`a/${slotKey}`))
+    assertSameIdentity(idVault)
     if (!node) return null
-    let rec = null
-    try {
-      rec = JSON.parse(b4a.toString(node.value))
-    } catch {
-      return null
-    }
-    const opened = decryptAccountValue(idVault.accountEncryptionKey, currentAccountKey, {
+    const rec = JSON.parse(b4a.toString(node.value))
+    const opened = decryptAccountValue(idVault.accountEncryptionKey, idVault.accountKey, {
       ...rec,
       slotKey
     })
-    if (!opened || opened.d) return null
+    if (!opened) throw new Error('Account record cannot be decrypted')
+    if (opened.d) return null
     const canon = canonicalizeAccountWrite(opened.k, opened.v, rec.ts || 0)
     return { key: canon.key, value: canon.value, rev: rec.rev, ts: rec.ts, writer: rec.writer }
   }
@@ -498,6 +519,7 @@ export async function createAccountSync(ctx) {
   }
   const onChange = (fn) => (changeListeners.add(fn), () => changeListeners.delete(fn))
   const localWriterKey = () => (accountBee ? b4a.toString(accountBee.local.key, 'hex') : '')
+  const isWriter = () => Boolean(accountBee?.writable && !damaged && !blindMirror)
   const resume = () =>
     serial(() => openUnlocked({ resuming: true })).then(() => (canFlush() ? scheduleFlush() : null))
   return {
@@ -511,9 +533,11 @@ export async function createAccountSync(ctx) {
     mergePlan,
     claimDevice,
     revokeWriter,
+    isRevoked,
     state,
     status,
     localWriterKey,
+    isWriter,
     onChange
   }
 }

@@ -7641,8 +7641,10 @@ class TvModel(
 
     fun revokeWriter(writerKey: String) {
         scope.launch {
-            runCatching { worker.revokeWriter(writerKey) }.onSuccess {
-                _notice.value = "Removed. If someone else has this device, they may still get back in."
+            runCatching { worker.revokeWriter(writerKey) }.onSuccess { unfinished ->
+                _notice.value = unfinished.ifEmpty {
+                    "Removed. If someone else has this device, they may still get back in."
+                }
                 refreshCore()
             }.onFailure { err ->
                 _notice.value = err.message ?: "Could not remove device."

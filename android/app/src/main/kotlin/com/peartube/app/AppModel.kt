@@ -7093,9 +7093,13 @@ class AppModel(private val app: Application) {
             linkedDeviceError.value = null
             try {
                 runCatching { worker.revokeWriter(writerKey) }
-                    .onSuccess {
+                    .onSuccess { unfinished ->
                         runCatching { worker.identity(false) }.getOrNull()?.let { identity.value = it }
-                        notice.value = "Removed. If someone else has this device, they may still get back in."
+                        if (unfinished.isEmpty()) {
+                            notice.value = "Removed. If someone else has this device, they may still get back in."
+                        } else {
+                            linkedDeviceError.value = unfinished
+                        }
                         refresh()
                     }
                     .onFailure {

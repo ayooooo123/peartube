@@ -246,6 +246,7 @@ final class TvAppModel: ObservableObject {
     private let sourcesRequest = TvLatestRequest()
     private var homeRefreshTask: Task<Void, Never>?
     private var homeLoadId = 0
+    private var relayCheck: Task<Void, Never>?
     private var discoverRefreshTask: Task<Void, Never>?
     private var activeSimilarTask: Task<Void, Never>?
     private var activeDetailRouteKey: String = ""
@@ -551,14 +552,17 @@ final class TvAppModel: ObservableObject {
 
     /// Checks the relay, then loads the shelves. Home counts as loading until both end, however they end.
     /// The newest call replaces an older one, and only the newest ends the loading state.
-    private func loadHome(force: Bool) async {
+    /// False when a newer load replaced this one.
+    @discardableResult
+    private func loadHome(force: Bool) async -> Bool {
         homeLoadId += 1
         let id = homeLoadId
         homeLoading = true
         defer { if id == homeLoadId { homeLoading = false } }
         await refreshRelayAndLibrary()
-        guard id == homeLoadId else { return }
+        guard id == homeLoadId else { return false }
         await refreshHomeShelves(force: force)
+        return id == homeLoadId
     }
 
     // MARK: Navigation
@@ -649,7 +653,7 @@ final class TvAppModel: ObservableObject {
         relayUrl = clean
         UserDefaults.standard.set(clean, forKey: "peartube.tv.relayUrl")
         Task {
-            await loadHome(force: true)
+            guard await loadHome(force: true) else { return }
             showToast(
                 relayStatus.connected ? "Connected to PearTube Relay" : (clean.isEmpty ? "Using public catalog mode" : "Relay unreachable — using public catalog"),
                 isError: !relayStatus.connected && !clean.isEmpty
@@ -657,7 +661,19 @@ final class TvAppModel: ObservableObject {
         }
     }
 
+    /// Checks the relay and reads its library. A newer call replaces the check of an older one,
+    /// and each call returns when the newest check has ended.
     func refreshRelayAndLibrary() async {
+        relayCheck?.cancel()
+        relayCheck = Task { await checkRelay() }
+        while let newest = relayCheck {
+            await newest.value
+            if newest == relayCheck { return }
+        }
+    }
+
+    /// Only [refreshRelayAndLibrary] calls this. A replaced check is cancelled and writes nothing.
+    private func checkRelay() async {
         var candidates: [String] = []
         if !relayUrl.isEmpty { candidates.append(relayUrl) }
         if let bonjourUrl = relayDiscovery.discoveredRelays.first?.url { candidates.append(bonjourUrl) }
@@ -669,6 +685,7 @@ final class TvAppModel: ObservableObject {
         var activeUrl: String?
         for url in candidates {
             let status = await client.fetchRelayStatus(relayUrl: url)
+            if Task.isCancelled { return }
             if status.connected {
                 connectedStatus = status
                 activeUrl = url
@@ -678,7 +695,9 @@ final class TvAppModel: ObservableObject {
         detectedLocalRelayUrl = activeUrl
         relayStatus = connectedStatus
         if connectedStatus.connected, let activeUrl {
-            libraryEntries = await client.fetchLibraryEntries(relayUrl: activeUrl)
+            let entries = await client.fetchLibraryEntries(relayUrl: activeUrl)
+            if Task.isCancelled { return }
+            libraryEntries = entries
         } else {
             libraryEntries = []
         }

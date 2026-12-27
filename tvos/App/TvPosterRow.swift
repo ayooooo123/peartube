@@ -98,7 +98,16 @@ private struct TvScreenIdKey: EnvironmentKey {
     static let defaultValue = ""
 }
 
+private struct TvFocusReturnsKey: EnvironmentKey {
+    static let defaultValue = 0
+}
+
 extension EnvironmentValues {
+    /// Changes when a cover closes. The row that held focus on the uncovered screen takes it back.
+    var tvFocusReturns: Int {
+        get { self[TvFocusReturnsKey.self] }
+        set { self[TvFocusReturnsKey.self] = newValue }
+    }
     /// Screens stay in place under one another. This tells `TvRowMemory` which one a row is on.
     var tvScreenId: String {
         get { self[TvScreenIdKey.self] }
@@ -163,6 +172,7 @@ struct TvPosterRow: View {
     @State private var scroll: CGFloat = 0
     @State private var viewport: CGFloat = 1920
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.tvFocusReturns) private var focusReturns
     @Environment(\.tvScreenId) private var screenId
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -223,8 +233,8 @@ struct TvPosterRow: View {
                 restoreFocus()
             }
         }
-        .onChange(of: isEnabled) { _, enabled in
-            if enabled && TvRowMemory.shared.lastRow[screenId] == id { restoreFocus() }
+        .onChange(of: focusReturns) {
+            if isEnabled && TvRowMemory.shared.lastRow[screenId] == id { restoreFocus() }
         }
         .task(id: focusedId) { await openWhenArtIsReady() }
     }

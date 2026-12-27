@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import TVPlayerUI
 
 // MARK: - Navigation & Stage Models
 
@@ -148,7 +149,8 @@ final class TvAppModel: ObservableObject {
     // Navigation
     @Published var activeTab: TvTab = .home
     @Published var routeStack: [TvRoute] = []
-    @Published var activePlayback: TvPlaybackSession?
+    @Published private(set) var activePlayback: TvPlaybackSession?
+    let videoPresentation = TVPlayer()
     weak var activeVideoController: TvPlayerController?
 
     // Dedicated Music Player & LAN Cast Receiver
@@ -229,6 +231,7 @@ final class TvAppModel: ObservableObject {
     private var noticeTask: Task<Void, Never>?
     private var noticeToken = UUID()
     private var seriesQueueHydrationTask: Task<Void, Never>?
+    private var streamRequest: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
     private var homeRefreshTask: Task<Void, Never>?
     private var discoverRefreshTask: Task<Void, Never>?
@@ -255,7 +258,10 @@ final class TvAppModel: ObservableObject {
         self.recentlyWatched = loadRecentlyWatched()
         self.furthestPositions = loadFurthestPositions()
         self.searchHistory = loadSearchHistory()
+    }
 
+    /// The app calls this once. Building a model never opens a port or browses the network.
+    func start() {
         relayDiscovery.start()
         configureCastReceiver()
         Task {
@@ -305,7 +311,7 @@ final class TvAppModel: ObservableObject {
             return [
                 "status": isPlaying ? "playing" : "paused",
                 "playing": isPlaying,
-                "buffering": false,
+                "buffering": ctrl?.isBuffering ?? false,
                 "positionMs": max(0, posMs),
                 "durationMs": max(0, durMs),
                 "mediaKind": "video",
@@ -468,19 +474,21 @@ final class TvAppModel: ObservableObject {
                 submitSearch(q)
             }
         case "home":
-            if hasVideo { stopPlayback() }
+            if hasVideo && !videoPresentation.minimized { stopPlayback() }
             if musicPlayer.state.expanded { musicPlayer.minimize() }
             selectTab(.home)
         case "back":
-            if hasVideo {
-                stopPlayback()
+            if hasVideo && !videoPresentation.minimized {
+                activeVideoController?.onBack?()
+            } else if videoPresentation.controlsVisible {
+                videoPresentation.dismissControls()
             } else if musicPlayer.state.expanded {
                 musicPlayer.minimize()
             } else {
                 _ = navigateBack()
             }
         case "left":
-            if hasVideo {
+            if hasVideo && !videoPresentation.minimized {
                 activeVideoController?.seekBy(deltaMs: -10_000)
             } else if musicPlayer.state.expanded {
                 musicPlayer.previousTrack()
@@ -488,7 +496,7 @@ final class TvAppModel: ObservableObject {
                 stepActiveTab(by: -1)
             }
         case "right":
-            if hasVideo {
+            if hasVideo && !videoPresentation.minimized {
                 activeVideoController?.seekBy(deltaMs: 10_000)
             } else if musicPlayer.state.expanded {
                 musicPlayer.nextTrack()
@@ -498,7 +506,7 @@ final class TvAppModel: ObservableObject {
         case "up":
             if hasMusic && !musicPlayer.state.expanded && !hasVideo {
                 musicPlayer.expand()
-            } else if !hasVideo && !routeStack.isEmpty {
+            } else if (!hasVideo || videoPresentation.minimized) && !routeStack.isEmpty {
                 _ = navigateBack()
             }
         case "down":
@@ -531,6 +539,8 @@ final class TvAppModel: ObservableObject {
     // MARK: Navigation
 
     func selectTab(_ tab: TvTab) {
+        videoPresentation.dismissControls()
+        showSourcesSheet = false
         activeTab = tab
         routeStack.removeAll()
         activeDetailTask?.cancel()
@@ -1311,6 +1321,8 @@ final class TvAppModel: ObservableObject {
         let nextIndex = idx + 1
         videoQueueIndex = nextIndex
         let next = videoQueue[nextIndex]
+        // Keep this picture, full screen or in the corner, until the next stream is ready.
+        activeVideoController?.pause()
         if let local = next.libraryEntry {
             playLibraryEntry(local, explicitStartPositionMs: 0, preserveQueue: true)
             return
@@ -1358,7 +1370,9 @@ final class TvAppModel: ObservableObject {
             episode: episode
         )
 
-        if !preserveQueue {
+        // A movie still playing in the corner owns its queue until a replacement is ready.
+        func prepareQueue() {
+            guard !preserveQueue else { return }
             if isSeries, let s = season, let e = episode {
                 configureSeriesQueue(
                     imdbId: cleanImdb.isEmpty ? imdbId : cleanImdb,
@@ -1375,6 +1389,7 @@ final class TvAppModel: ObservableObject {
         }
 
         if let direct = directStreamUrl, !direct.isEmpty {
+            prepareQueue()
             startPlaybackSession(
                 TvPlaybackSession(
                     recentWatchId: recentId,
@@ -1401,15 +1416,16 @@ final class TvAppModel: ObservableObject {
                 && (season == nil || $0.season == season)
                 && (episode == nil || $0.episode == episode)
         }) {
+            prepareQueue()
             playLibraryEntry(local, explicitStartPositionMs: resumeMs > 0 ? resumeMs : explicitStartPositionMs, preserveQueue: true)
             return
         }
 
+        streamRequest?.cancel()
         playBusy = true
         let relay = effectiveRelayUrl
-        Task {
-            defer { playBusy = false }
-            if let resolved = await client.resolveStreamPlay(
+        streamRequest = Task {
+            let resolved = await client.resolveStreamPlay(
                 relayUrl: relay,
                 imdbId: cleanImdb.isEmpty ? imdbId : cleanImdb,
                 type: type,
@@ -1418,7 +1434,12 @@ final class TvAppModel: ObservableObject {
                 season: season,
                 episode: episode,
                 candidateId: candidateId
-            ) {
+            )
+            guard !Task.isCancelled else { return }
+            streamRequest = nil
+            playBusy = false
+            if let resolved {
+                prepareQueue()
                 startPlaybackSession(
                     TvPlaybackSession(
                         recentWatchId: recentId,
@@ -1437,6 +1458,8 @@ final class TvAppModel: ObservableObject {
                     )
                 )
             } else {
+                // Only the queue preserves itself. Its last video is over, so return to the browser.
+                if preserveQueue { finishVideo() }
                 showToast("Connect a PearTube Relay in Account or Providers to stream this title.", isError: true)
             }
         }
@@ -1525,6 +1548,10 @@ final class TvAppModel: ObservableObject {
     }
 
     func startPlaybackSession(_ session: TvPlaybackSession) {
+        guard activePlayback?.id != session.id else { return }
+        cancelStreamRequest()
+        saveVideoPosition()
+        videoPresentation.start(sessionID: session.id)
         musicPlayer.stop()
         showSourcesSheet = false
         recordRecentWatch(
@@ -1579,9 +1606,30 @@ final class TvAppModel: ObservableObject {
         )
     }
 
-    func stopPlayback() {
-        clearVideoQueue()
+    private func cancelStreamRequest() {
+        streamRequest?.cancel()
+        streamRequest = nil
+        playBusy = false
+    }
+
+    private func saveVideoPosition() {
+        guard let session = activePlayback, let controller = activeVideoController else { return }
+        activeVideoController = nil
+        if controller.positionMs > 0 {
+            updatePlaybackProgress(session: session, positionMs: controller.positionMs, durationMs: controller.durationMs)
+        }
+    }
+
+    private func finishVideo() {
+        saveVideoPosition()
         activePlayback = nil
+        videoPresentation.expand()
+    }
+
+    func stopPlayback(cancelPending: Bool = true) {
+        if cancelPending { cancelStreamRequest() }
+        clearVideoQueue()
+        finishVideo()
     }
 
     // MARK: Search & Search History

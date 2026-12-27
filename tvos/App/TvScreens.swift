@@ -1,4 +1,5 @@
 import SwiftUI
+import TVPlayerUI
 
 // MARK: - Root Screen
 
@@ -10,6 +11,7 @@ struct TvRootView: View {
         TvRootViewBody(
             model: model,
             music: model.musicPlayer,
+            presentation: model.videoPresentation,
             clock: clock
         )
     }
@@ -18,41 +20,65 @@ struct TvRootView: View {
 private struct TvRootViewBody: View {
     @ObservedObject var model: TvAppModel
     @ObservedObject var music: TvMusicPlayerController
+    @ObservedObject var presentation: TVPlayer
     @ObservedObject var clock: TvClockTicker
 
-    private var showsFullMusic: Bool { music.state.isActive && music.state.expanded }
+    /// Goes up each time a cover closes, so the row that led there takes the focus back.
+    @State private var focusReturns = 0
 
     var body: some View {
+        let showsFullMusic = music.state.isActive && music.state.expanded
+        let fullVideo = model.activePlayback != nil && !presentation.minimized
+        let mini = model.activePlayback != nil && presentation.minimized
+        let obscured = !fullVideo && model.showSourcesSheet
+        let controlsActive = mini && presentation.controlsVisible && !obscured
+        let browserVisible = !fullVideo && !showsFullMusic
+        let browserBlocked = !browserVisible || controlsActive
         ZStack {
             TvColor.bg.ignoresSafeArea()
 
-            browse.modifier(TvCovered(covered: model.activePlayback != nil || showsFullMusic))
+            browse(blocked: browserBlocked)
+                .environment(\.tvFocusReturns, focusReturns)
+                .opacity(browserVisible ? 1 : 0)
+                .modifier(TVPlayerBrowser(presentation, blocked: browserBlocked))
 
+            if showsFullMusic && !fullVideo {
+                TvFullMusicPlayerView(music: music, clock: clock)
+            }
+
+            // Only a new source may replace the controller and its AVPlayerLayer.
             if let playback = model.activePlayback {
                 TvPlayerView(
                     session: playback,
                     clock: clock,
-                    nextQueuedItem: model.nextQueuedItem,
+                    presentation: presentation,
+                    obscured: obscured,
+                    nextQueuedItem: {
+                        guard model.activePlayback?.id == playback.id, !model.playBusy else { return nil }
+                        return model.nextQueuedItem
+                    },
                     onPlayNext: {
+                        guard model.activePlayback?.id == playback.id else { return }
                         model.playNextInQueue()
                     },
                     onProgress: { pos, dur in
+                        guard model.activePlayback?.id == playback.id else { return }
                         model.updatePlaybackProgress(session: playback, positionMs: pos, durationMs: dur)
                     },
-                    onClose: { pos, dur in
-                        if pos > 0 {
-                            model.updatePlaybackProgress(session: playback, positionMs: pos, durationMs: dur)
+                    onClose: { reason in
+                        guard model.activePlayback?.id == playback.id else { return }
+                        model.stopPlayback(cancelPending: reason == .stop)
+                        if reason == .failure {
+                            model.showToast("Unable to play this stream.", isError: true)
                         }
-                        model.stopPlayback()
                     },
                     onControllerAttach: { controller in
+                        guard model.activePlayback?.id == playback.id else { return }
                         model.activeVideoController = controller
                     },
                     furthestMs: model.furthestPositions[playback.recentWatchId]?.ms ?? 0
                 )
                 .id(playback.id)
-            } else if showsFullMusic {
-                TvFullMusicPlayerView(music: music, clock: clock)
             }
 
             // Floating auto-dismissing toast & stream-loading notice
@@ -96,12 +122,27 @@ private struct TvRootViewBody: View {
                 }
                 Spacer()
             }
+            .disabled(controlsActive || obscured)
         }
+        .onChange(of: obscured) { _, visible in
+            if visible { presentation.dismissControls() }
+        }
+        .onChange(of: fullVideo) { _, full in
+            // Minimizing hands the focus to the Now playing button instead.
+            if !full && model.activePlayback == nil { focusReturns += 1 }
+        }
+        .onChange(of: showsFullMusic) { _, full in
+            if !full { focusReturns += 1 }
+        }
+        .onChange(of: model.routeStack.count) { old, new in
+            if new < old { focusReturns += 1 }
+        }
+        .onPlayPauseCommand(perform: mini ? { model.activeVideoController?.togglePlayPause() } : nil)
     }
 
     /// Screens that lead somewhere stay in place under the next one, so Back returns to the same
     /// card and scroll position.
-    private var browse: some View {
+    private func browse(blocked: Bool) -> some View {
         ZStack(alignment: .bottom) {
             ZStack {
                 ZStack(alignment: .top) {
@@ -130,7 +171,7 @@ private struct TvRootViewBody: View {
                 }
             }
             // With nothing to go back to, Menu leaves the app.
-            .onExitCommand(perform: model.canNavigateBack ? { model.navigateBack() } : nil)
+            .onExitCommand(perform: model.canNavigateBack && !blocked ? { model.navigateBack() } : nil)
 
             TvMusicMiniDock(music: music)
         }
@@ -771,6 +812,7 @@ private struct TvScreenHeader: View {
         HStack(spacing: 24) {
             Button("Back", action: onBack)
                 .buttonStyle(TvActionPillButtonStyle(compact: true))
+                .modifier(TVPlayerReturnTarget())
             Text(title)
                 .font(.system(size: 38, weight: .bold))
                 .foregroundStyle(TvColor.ink)
@@ -778,6 +820,7 @@ private struct TvScreenHeader: View {
                 .font(.system(size: 24, weight: .medium))
                 .foregroundStyle(TvColor.dim)
             Spacer(minLength: 0)
+            TvNowPlayingButton()
         }
         .lineLimit(1)
         .padding(.horizontal, TvLayout.gutter)
@@ -1029,7 +1072,7 @@ struct TvCollectionView: View {
     let id: String
     @FocusState private var focusedKey: String?
     @State private var lastKey: String?
-    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.tvFocusReturns) private var focusReturns
 
     var body: some View {
         VStack(alignment: .leading, spacing: 32) {
@@ -1108,7 +1151,7 @@ struct TvCollectionView: View {
         .defaultFocus($focusedKey, lastKey ?? collection.entries.first?.key, priority: .userInitiated)
         .onAppear { focusSoon(collection.entries.first?.key) }
         .onChange(of: focusedKey) { _, key in if let key { lastKey = key } }
-        .onChange(of: isEnabled) { _, enabled in if enabled { focusSoon(lastKey) } }
+        .onChange(of: focusReturns) { focusSoon(lastKey) }
     }
 
     private func focusSoon(_ key: String?) {
@@ -1431,6 +1474,7 @@ struct TvTitleDetailView: View {
                 HStack(spacing: 16) {
                     Button("Back") { _ = model.navigateBack() }
                         .buttonStyle(TvActionPillButtonStyle(compact: true))
+                        .modifier(TVPlayerReturnTarget())
 
                     if isSeries && seasons.count > 1 {
                         ScrollView(.horizontal, showsIndicators: false) {
@@ -1452,6 +1496,7 @@ struct TvTitleDetailView: View {
                     }
 
                     Spacer()
+                    TvNowPlayingButton()
                     Text(clock.wallClockText)
                         .font(.system(size: 24, weight: .semibold))
                         .foregroundStyle(TvColor.ink.opacity(0.92))
@@ -1606,6 +1651,9 @@ struct TvTitleDetailView: View {
                     .padding(.bottom, 50)
                 }
             }
+
+            .disabled(model.showSourcesSheet)
+            .accessibilityHidden(model.showSourcesSheet)
 
             if model.showSourcesSheet {
                 TvSourcesOverlay(

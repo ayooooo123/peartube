@@ -1,4 +1,5 @@
 import SwiftUI
+import TVPlayerUI
 import UIKit
 
 // MARK: - Async Cached Image View
@@ -51,6 +52,13 @@ struct TvAsyncImageView: View {
 
 // MARK: - Top Navigation Bar
 
+struct TvNowPlayingButton: View {
+    var body: some View {
+        TVNowPlayingButton()
+            .buttonStyle(TvActionPillButtonStyle(compact: true))
+    }
+}
+
 struct TvTopNavBar: View {
     let activeTab: TvTab
     let onSelectTab: (TvTab) -> Void
@@ -88,6 +96,7 @@ struct TvTopNavBar: View {
                         onSelect: { onSelectTab(tab) }
                     )
                     .focused($focusedTab, equals: tab)
+                    .modifier(TVPlayerReturnTarget(selected: selected == tab))
                     .accessibilityIdentifier("nav.\(tab.label.lowercased())")
                 }
             }
@@ -95,6 +104,7 @@ struct TvTopNavBar: View {
             Spacer(minLength: 16)
 
             HStack(spacing: 28) {
+                TvNowPlayingButton()
                 if musicState.isActive && !musicState.expanded {
                     TvMusicTopNavPill(state: musicState, onOpenPlayer: onOpenMusicPlayer)
                 }
@@ -111,6 +121,7 @@ struct TvTopNavBar: View {
                     onSelect: { onSelectTab(.account) }
                 )
                 .focused($focusedTab, equals: .account)
+                .modifier(TVPlayerReturnTarget(selected: selected == .account))
                 .accessibilityIdentifier("nav.account")
             }
         }

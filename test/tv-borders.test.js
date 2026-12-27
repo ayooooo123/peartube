@@ -305,14 +305,11 @@ test('explicit D-pad focus rings remain intact across Android TV and tvOS intera
     )
   }
 
-  const tvCinema = readTvos('TvCinemaComponents.swift')
-  for (const [name, start, end] of [
-    ['TvPosterCard', 'struct TvPosterCard:', 'struct TvRecentWatchCard:'],
-    ['TvRecentWatchCard', 'struct TvRecentWatchCard:', 'struct TvSeeAllPosterCard:'],
-    ['TvSeeAllPosterCard', 'struct TvSeeAllPosterCard:', 'struct TvWatchHistorySeeAllCard:'],
-    ['TvWatchHistorySeeAllCard', 'struct TvWatchHistorySeeAllCard:', 'struct TvPositionCounter:']
+  for (const [name, file, end] of [
+    ['TvPosterRowCard', 'TvPosterRow.swift'],
+    ['TvSeeAllPosterCard', 'TvCinemaComponents.swift', 'struct TvPositionCounter:']
   ]) {
-    const block = extractBlock(tvCinema, start, end)
+    const block = extractBlock(readTvos(file), `struct ${name}:`, end)
     assert.ok(
       block.includes('TvStroke.tvFocus'),
       `${name} must preserve its 4pt TvStroke.tvFocus focus ring`

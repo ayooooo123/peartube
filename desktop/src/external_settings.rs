@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::api::run_blocking;
 use crate::app::{PearTube, Screen};
 use crate::external_api::{
-    AccountCopy, AccountCopyRequest, DEBRID_PROVIDERS, DebridProviderView, ExternalCapabilities,
+    AccountCopySwitch, DEBRID_PROVIDERS, DebridProviderView, ExternalCapabilities,
     ExternalConfig, INDEXER_TYPES, IndexerView, MAX_RESOLUTIONS, USENET_BRIDGE_TYPES,
     UsenetServerView, debrid_label, indexer_label,
 };
@@ -23,7 +23,7 @@ use crate::settings_screen::{SettingsForm, card_section, inline_error};
 use crate::theme::{ACCENT, BG, BRAND_HOVER, DIM, WARN, divider};
 
 const KEEP_SECRET: &str = "__KEEP__";
-/// How often the open settings screen asks whether the relay has finished removing the account copy.
+/// How often the open settings screen reads the account copy state: the relay or another device can change it.
 const ACCOUNT_COPY_POLL: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -77,7 +77,6 @@ pub struct ExternalSettingsState {
     pub home_relay_enabled: bool,
     pub home_relay_url: Entity<InputState>,
     pub home_relay_token: Entity<InputState>,
-    pub account_copy: AccountCopyRequest,
     account_copy_poll: Option<Task<()>>,
     // Ranking & privacy
     pub max_resolution: String,
@@ -141,7 +140,6 @@ impl ExternalSettingsState {
             torrent_dht_enabled: true,
             share_magnet_index: true,
             home_relay_enabled: false,
-            account_copy: AccountCopyRequest::default(),
             account_copy_poll: None,
             home_relay_url: cx.new(|cx| InputState::new(window, cx).placeholder("http://home-relay.local:8174")),
             home_relay_token: cx.new(|cx| InputState::new(window, cx).placeholder("Relay owner bearer token (leave blank to keep)")),
@@ -165,7 +163,6 @@ impl ExternalSettingsState {
         self.share_magnet_index = cfg.share_magnet_index;
 
         self.home_relay_enabled = cfg.home_relay.enabled;
-        self.account_copy.clear_error();
         let hr_url = cfg.home_relay.url.clone();
         self.home_relay_url.update(cx, |inp, cx| inp.set_value(hr_url, window, cx));
 
@@ -195,8 +192,8 @@ impl ExternalSettingsState {
         self.torrent_seed_ratio.update(cx, |inp, cx| inp.set_value(seed_ratio, window, cx));
     }
 
-    fn removing_account_copy(&self) -> bool {
-        self.config.as_ref().is_some_and(|c| c.home_relay.account_copy == Some(AccountCopy::Removing))
+    fn account_copy_switch(&self) -> Option<AccountCopySwitch> {
+        self.config.as_ref()?.home_relay.account_copy_switch()
     }
 
     fn clear_after_save(&mut self, clear: ClearField, window: &mut Window, cx: &mut Context<PearTube>) {
@@ -396,6 +393,33 @@ pub(crate) fn format_torrent_status_line(
     parts.join(" · ")
 }
 
+/// Shows the relay state that the engine has now. A read that a change overtook is dropped and done again; one that
+/// fails changes nothing.
+async fn read_account_copy(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
+    loop {
+        let start = this.update(cx, |this, _| this.api_client().map(|client| (client, this.account_copy.changes())));
+        let Ok(Some((client, seen))) = start else { return };
+        let outcome = run_blocking(move || client.external_get_config()).await.and_then(|res| res);
+        let current = this.update(cx, |this, cx| {
+            if this.account_copy.changes() != seen {
+                return false;
+            }
+            if let Ok(cfg) = outcome
+                && let Screen::Settings(form) = &mut this.screen
+                && let Some(shown) = &mut form.external.config
+            {
+                shown.home_relay = cfg.home_relay;
+                this.poll_account_copy(cx);
+                cx.notify();
+            }
+            true
+        });
+        if current.unwrap_or(true) {
+            return;
+        }
+    }
+}
+
 impl PearTube {
     pub fn load_external_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.api_client() else {
@@ -406,6 +430,7 @@ impl PearTube {
             form.external.error = None;
         }
         cx.notify();
+        let seen = self.account_copy.changes();
 
         cx.spawn_in(window, async move |this, cx| {
             let res = run_blocking(move || client.external_get_config()).await;
@@ -416,6 +441,11 @@ impl PearTube {
             let _ = this.update_in(cx, |this, window, cx| {
                 if let Screen::Settings(form) = &mut this.screen {
                     form.external.loading = false;
+                    if this.account_copy.changes() != seen {
+                        this.load_external_config(window, cx);
+                        return;
+                    }
+                    this.account_copy.changed();
                     match outcome {
                         Ok(cfg) => form.external.sync_from_config(cfg, window, cx),
                         Err(err) => form.external.error = Some(err.into()),
@@ -449,6 +479,8 @@ impl PearTube {
             form.external.notice = None;
         }
         cx.notify();
+        self.account_copy.changed();
+        let seen = self.account_copy.changes();
 
         cx.spawn_in(window, async move |this, cx| {
             let res = run_blocking(move || client.external_update_config(&patch)).await;
@@ -457,10 +489,17 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update_in(cx, |this, window, cx| {
+                let overtaken = this.account_copy.changes() != seen;
+                this.account_copy.changed();
                 if let Screen::Settings(form) = &mut this.screen {
                     form.external.busy = false;
                     match outcome {
-                        Ok(cfg) => {
+                        Ok(mut cfg) => {
+                            if overtaken {
+                                let shown = form.external.config.as_ref();
+                                cfg.home_relay.account_copy = shown.and_then(|c| c.home_relay.account_copy);
+                                cx.spawn(async move |this, cx| read_account_copy(&this, cx).await).detach();
+                            }
                             form.external.sync_from_config(cfg, window, cx);
                             form.external.clear_after_save(clear, window, cx);
                             form.external.notice = Some(success_msg.into());
@@ -769,13 +808,15 @@ impl PearTube {
                 }
             })
         };
+        self.account_copy.forget_error();
         self.apply_external_patch(patch, "Home Relay settings saved.", ClearField::HomeRelayToken, window, cx);
     }
 
     fn set_account_copy(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let Some(client) = self.api_client() else { return };
-        let Screen::Settings(form) = &mut self.screen else { return };
-        if !form.external.account_copy.begin() {
+        let Screen::Settings(form) = &self.screen else { return };
+        let Some(cfg) = &form.external.config else { return };
+        if !self.account_copy.begin(&cfg.home_relay.url) {
             return;
         }
         cx.notify();
@@ -783,49 +824,39 @@ impl PearTube {
         cx.spawn(async move |this, cx| {
             let outcome = run_blocking(move || client.external_account_copy(enabled)).await.and_then(|res| res);
             let _ = this.update(cx, |this, cx| {
-                if let Screen::Settings(form) = &mut this.screen {
-                    let ext = &mut form.external;
-                    ext.account_copy.finish(ext.config.as_mut().map(|c| &mut c.home_relay), outcome);
-                    cx.notify();
-                }
-                this.poll_account_copy(cx);
+                this.account_copy.answered(outcome);
+                cx.notify();
+            });
+            read_account_copy(&this, cx).await;
+            let _ = this.update(cx, |this, cx| {
+                this.account_copy.finish();
+                cx.notify();
             });
         })
         .detach();
     }
 
-    /// Reads the engine's state again while the copy is being removed. Closing the screen drops the task.
+    /// Reads the state again and again while the switch shows. Closing the screen drops the task.
     fn poll_account_copy(&mut self, cx: &mut Context<Self>) {
         let Screen::Settings(form) = &mut self.screen else { return };
-        if form.external.account_copy_poll.is_some() || !form.external.removing_account_copy() {
+        if form.external.account_copy_poll.is_some() || form.external.account_copy_switch().is_none() {
             return;
         }
         form.external.account_copy_poll = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(ACCOUNT_COPY_POLL).await;
-                let Ok(Some((client, taps))) = this.update(cx, |this, _| {
-                    let client = this.api_client();
-                    let Screen::Settings(form) = &mut this.screen else { return None };
-                    if !form.external.removing_account_copy() {
+                let shown = this.update(cx, |this, _| {
+                    let Screen::Settings(form) = &mut this.screen else { return false };
+                    let shown = form.external.account_copy_switch().is_some();
+                    if !shown {
                         form.external.account_copy_poll = None;
-                        return None;
                     }
-                    Some((client, form.external.account_copy.taps()))
-                }) else {
-                    return;
-                };
-                // The engine can be restarting; ask again on the next turn.
-                let Some(client) = client else { continue };
-                let outcome = run_blocking(move || client.external_get_config()).await.and_then(|res| res);
-                let _ = this.update(cx, |this, cx| {
-                    if let Screen::Settings(form) = &mut this.screen {
-                        let ext = &mut form.external;
-                        if let Some(cfg) = ext.config.as_mut() {
-                            ext.account_copy.refresh(&mut cfg.home_relay, taps, outcome);
-                            cx.notify();
-                        }
-                    }
+                    shown
                 });
+                if !shown.unwrap_or(false) {
+                    return;
+                }
+                read_account_copy(&this, cx).await;
             }
         }));
     }
@@ -1501,20 +1532,19 @@ impl PearTube {
                     .text_color(rgb(DIM))
                     .child("With a URL set, this device also connects directly to that relay when both are at home."),
             )
-            .when_some(ext.config.as_ref().and_then(|c| c.home_relay.account_copy_switch()), |col, switch| {
-                let note = |text: &'static str| div().text_xs().text_color(rgb(DIM)).child(text);
+            .when_some(ext.account_copy_switch(), |col, switch| {
                 col.child(
                     Checkbox::new("ext-home-relay-account-copy")
                         .checked(switch.on)
-                        .disabled(!switch.enabled || busy || ext.account_copy.running())
+                        .disabled(!switch.enabled || busy || self.account_copy.running())
                         .label("Keep my account in sync through this relay")
                         .on_click(cx.listener(move |this, _: &bool, _, cx| this.set_account_copy(switch.wanted(), cx))),
                 )
-                .child(note("Your devices can sync while the others are off. The relay cannot read your account."))
-                .when(switch.removing, |col| {
-                    col.child(note("Turning off. This finishes when the relay is online."))
-                })
-                .when_some(ext.account_copy.error(), |col, err| col.child(inline_error(err.into())))
+                .child(div().text_xs().text_color(rgb(DIM)).child(switch.explanation()))
+                .when_some(
+                    ext.config.as_ref().and_then(|c| self.account_copy.error(&c.home_relay.url)),
+                    |col, err| col.child(inline_error(err.into())),
+                )
             })
     }
 

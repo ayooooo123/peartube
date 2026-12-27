@@ -25,6 +25,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.isFocused
@@ -57,6 +59,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.util.ReflectionHelpers
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.InetAddress
@@ -180,8 +183,8 @@ abstract class TvPosterScreenTest(private val rule: ComposeTestRule) {
                     slot = slot,
                     title = "Title $name",
                     subtitle = "2024",
-                    posterUrl = "$artUrl/poster/$name",
-                    wideUrl = if (name == "c3") "$artUrl/wide/${ArtServer.NO_WIDE_ART}" else "$artUrl/wide/$name",
+                    posterUrl = "$artUrl/v1/poster/$name",
+                    wideUrl = "$artUrl/v1/backdrop/" + if (name == "c3") ArtServer.NO_WIDE_ART else name,
                     monogram = "T",
                     seed = index.toLong(),
                     thumbLookupKey = "",
@@ -407,9 +410,11 @@ class TvBrowseScreensTest private constructor(private val compose: ComposeTestRu
         return model
     }
 
+    /** What the focused control says: its text and its description. */
     private fun focusedText(): String {
-        val node = rule.onNode(isFocused()).fetchSemanticsNode()
-        return node.config.toString()
+        val said = rule.onNode(isFocused()).fetchSemanticsNode().config
+        val text = said.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text }
+        return (text + said.getOrNull(SemanticsProperties.ContentDescription).orEmpty()).joinToString(" ")
     }
 
     @Test
@@ -421,15 +426,15 @@ class TvBrowseScreensTest private constructor(private val compose: ComposeTestRu
         press(Key.DirectionRight)
         press(Key.DirectionRight)
         assertTrue(focusedText(), "Night Ferry" in focusedText())
-        Thread.sleep(300)
-        rule.waitForIdle()
+        val open = tvWideWidth(TvHomePosterWidth).value.toInt()
+        pumpUntil("the third card opens") { rule.onNode(isFocused()).fetchSemanticsNode().size.width / 2 == open }
         capture("tv-home-right")
 
         press(Key.DirectionDown)
         val below = focusedText()
         press(Key.DirectionUp)
         assertTrue("back on the card it was left on: ${focusedText()}", "Night Ferry" in focusedText())
-        assertTrue("Down left the row", "Resume" !in below || "Night Ferry" !in below)
+        assertTrue("Down left the row: $below", "Night Ferry" !in below)
 
         press(Key.DirectionUp)
         assertTrue("the top bar: ${focusedText()}", TvTab.Home.label in focusedText())
@@ -474,8 +479,14 @@ class TvBrowseScreensTest private constructor(private val compose: ComposeTestRu
         pumpUntil("the focus is back on $left") { runCatching { focusedText() == left }.getOrDefault(false) }
     }
 
+    // The account page reads the receiver setting from the app.
     @Test
+    @Config(application = ReceiverApp::class)
     fun everyTopTabOpensItsScreen() {
+        // The app would start the engine and its ports when the activity starts.
+        val availability = ReflectionHelpers.getField<ReceiverAvailability>(ApplicationProvider.getApplicationContext<ReceiverApp>(), "availability")
+        val ignore: (Boolean) -> Unit = {}
+        ReflectionHelpers.setField(availability, "onActiveChanged", ignore)
         val model = model()
         show { TvRootScreen(model = model) }
         for (tab in listOf(TvTab.Listen, TvTab.Discover, TvTab.Account)) {

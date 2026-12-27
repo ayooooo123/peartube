@@ -171,6 +171,12 @@ fun TvRootScreen(
     }
 
     val contentFocusRequester = remember { FocusRequester() }
+    // Not Compose state: only the effects below read it.
+    val contentHasFocus = remember { booleanArrayOf(false) }
+    // A second request would move the focus from the card it is on by now to the first control of the page.
+    val focusContent = {
+        contentHasFocus[0] || runCatching { contentFocusRequester.requestFocus() }.isSuccess
+    }
     var lastOverlay by remember { mutableStateOf(navState.overlay) }
     var lastQuickMenuOpen by remember { mutableStateOf(false) }
 
@@ -178,8 +184,7 @@ fun TvRootScreen(
         if (videoFocus != null) return@LaunchedEffect
         view.requestFocus()
         delay(90)
-        val landed = runCatching { contentFocusRequester.requestFocus() }.isSuccess
-        if (!landed) {
+        if (!focusContent()) {
             runCatching { tabFocusRequesters[navState.activeTab]?.requestFocus() }
         }
     }
@@ -188,10 +193,9 @@ fun TvRootScreen(
         if (videoFocus != null) return@LaunchedEffect
         if (tabSelectTick > 0 || navState.currentRoute == TvRoute.Main) {
             delay(130)
-            val landed = runCatching { contentFocusRequester.requestFocus() }.isSuccess
-            if (!landed) {
+            if (!focusContent()) {
                 delay(120)
-                runCatching { contentFocusRequester.requestFocus() }
+                focusContent()
             }
         }
     }
@@ -219,12 +223,11 @@ fun TvRootScreen(
             } else if (videoFocus != null) {
                 if (!contentFocusRequester.requestFocus()) videoFocus.launcher.requestFocus()
             } else if (navState.currentRoute == TvRoute.Main && !overlayJustClosed) {
-                val landed = runCatching { contentFocusRequester.requestFocus() }.isSuccess
-                if (!landed) {
+                if (!focusContent()) {
                     runCatching { tabFocusRequesters[navState.activeTab]?.requestFocus() }
                 }
             } else {
-                runCatching { contentFocusRequester.requestFocus() }
+                focusContent()
             }
         }
     }
@@ -288,6 +291,7 @@ fun TvRootScreen(
                 .fillMaxSize()
                 .padding(top = if (!isMainRoute && videoFocus != null) 64.dp else 0.dp)
                 .focusRequester(contentFocusRequester)
+                .onFocusChanged { contentHasFocus[0] = it.hasFocus }
                 .focusProperties {
                     onEnter = {
                         if (hasAnyModal) cancelFocusChange()

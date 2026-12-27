@@ -128,9 +128,11 @@ class TvDetailScreensTest {
         }
     }
 
+    // The screens place the focus after a short delay, which runs on Compose's clock and not on the looper's.
     private fun settle() {
         repeat(30) {
             shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(50))
+            rule.mainClock.advanceTimeBy(50)
             rule.waitForIdle()
         }
     }
@@ -143,8 +145,9 @@ class TvDetailScreensTest {
 
     private fun focused(): String = rule.onAllNodes(isFocused()).fetchSemanticsNodes().joinToString(" | ") { node ->
         val said = node.config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text } +
-            node.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
-        said.joinToString(" ")
+            node.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty() +
+            listOfNotNull(node.config.getOrNull(SemanticsProperties.EditableText)?.let { "field: ${it.text}" })
+        said.joinToString(" ").ifEmpty { "no text: ${node.config}" }
     }
 
     private fun shown(text: String, part: Boolean = false) =

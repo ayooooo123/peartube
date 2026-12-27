@@ -2,8 +2,6 @@ package com.peartube.receiver
 
 import android.text.format.DateFormat
 import androidx.compose.animation.Crossfade
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -18,7 +16,6 @@ import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -45,10 +42,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.geometry.CornerRadius
@@ -73,7 +70,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.CatalogBrowseItem
 import com.peartube.player.tv.TvNowPlayingButton
-import com.peartube.player.tv.videoReturnCard
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import org.json.JSONArray
@@ -913,232 +909,10 @@ fun TvGlyphIcon(
     }
 }
 
-private fun TvTab.glyph(): TvGlyph = when (this) {
-    TvTab.Home -> TvGlyph.Home
-    TvTab.Library -> TvGlyph.Library
-    TvTab.Discover -> TvGlyph.Discover
-    TvTab.Search -> TvGlyph.Search
-    TvTab.Providers -> TvGlyph.Providers
-    TvTab.Account -> TvGlyph.Account
-}
+/** The tabs with a word in the top bar. The account icon opens [TvTab.Account], which leads to [TvTab.Providers]. */
+private val NAV_TABS = listOf(TvTab.Home, TvTab.Library, TvTab.Listen, TvTab.Discover, TvTab.Search)
 
-/**
- * Wholphin-style collapsible left navigation rail:
- * 64 dp icon strip at rest; expands smoothly to 212 dp with labels whenever D-pad focus enters it.
- */
-@Composable
-fun TvNavRail(
-    activeTab: TvTab,
-    isMainRoute: Boolean,
-    tabFocusRequesters: Map<TvTab, FocusRequester>,
-    castActive: Boolean,
-    peerCount: Long,
-    queuedCount: Int,
-    onSelectTab: (TvTab) -> Unit,
-    onOpenQueue: () -> Unit,
-    onOpenCastQr: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    var railExpanded by remember { mutableStateOf(false) }
-    val width by animateDpAsState(
-        targetValue = if (railExpanded) 224.dp else 58.dp,
-        animationSpec = tween(durationMillis = 160),
-        label = "tvNavRailWidth",
-    )
-    Box(modifier = modifier.fillMaxSize()) {
-        // Silky full-width left gradient scrim when the drawer is expanded — zero hard vertical edge
-        if (railExpanded) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.horizontalGradient(
-                            0f to TvBg.copy(alpha = 0.99f),
-                            0.22f to TvBg.copy(alpha = 0.97f),
-                            0.36f to TvBg.copy(alpha = 0.72f),
-                            0.58f to Color.Transparent,
-                        ),
-                    ),
-            )
-        }
-        Column(
-            modifier = Modifier
-                .align(Alignment.CenterStart)
-                .fillMaxHeight()
-                .width(width)
-                .background(
-                    if (railExpanded) {
-                        Brush.horizontalGradient(0f to Color.Transparent, 1f to Color.Transparent)
-                    } else {
-                        Brush.horizontalGradient(
-                            0f to TvBg.copy(alpha = 0.76f),
-                            0.80f to TvBg.copy(alpha = 0.42f),
-                            1f to Color.Transparent,
-                        )
-                    },
-                )
-                .onFocusChanged { railExpanded = it.hasFocus }
-                .padding(vertical = 20.dp, horizontal = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-        // Brand mark
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(28.dp)
-                    .clip(CircleShape)
-                    .background(TvBrandSoft),
-                contentAlignment = Alignment.Center,
-            ) {
-                Box(Modifier.size(10.dp).clip(CircleShape).background(TvBrand))
-            }
-            if (railExpanded) {
-                Text(
-                    text = "PearTube",
-                    color = TvInk,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-
-        Spacer(Modifier.height(8.dp))
-
-        TvTab.entries.forEach { tab ->
-            val selected = isMainRoute && activeTab == tab
-            val req = tabFocusRequesters[tab]
-            TvNavRailItem(
-                glyph = tab.glyph(),
-                label = tab.label,
-                expanded = railExpanded,
-                selected = selected,
-                onClick = { onSelectTab(tab) },
-                modifier = if (req != null) Modifier.focusRequester(req) else Modifier,
-            )
-        }
-
-        Spacer(Modifier.weight(1f))
-
-        if (queuedCount > 0) {
-            TvNavRailItem(
-                glyph = TvGlyph.Queue,
-                label = "Up Next ($queuedCount)",
-                expanded = railExpanded,
-                selected = false,
-                badgeCount = queuedCount,
-                onClick = onOpenQueue,
-            )
-        }
-
-        val castLabel = buildString {
-            append(if (castActive) "Cast Active" else "Cast & Pair")
-            if (peerCount > 0L) append(" · $peerCount")
-        }
-        TvNavRailItem(
-            glyph = TvGlyph.Cast,
-            label = castLabel,
-            expanded = railExpanded,
-            selected = castActive,
-            statusDotColor = if (castActive) TvAccent else if (peerCount > 0L) TvBrand else null,
-            onClick = onOpenCastQr,
-        )
-        }
-    }
-}
-
-@Composable
-private fun TvNavRailItem(
-    glyph: TvGlyph,
-    label: String,
-    expanded: Boolean,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    badgeCount: Int = 0,
-    statusDotColor: Color? = null,
-) {
-    var focused by remember { mutableStateOf(false) }
-    val bg by animateColorAsState(
-        targetValue = when {
-            focused -> TvPearl
-            selected -> TvBrandSoft.copy(alpha = 0.85f)
-            else -> Color.Transparent
-        },
-        label = "railItemBg",
-    )
-    val contentColor = when {
-        focused -> TvPearlInk
-        selected -> TvBrandHover
-        else -> TvDim
-    }
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .height(44.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(bg)
-            .then(
-                if (focused) Modifier.border(2.dp, TvBrandRing, RoundedCornerShape(12.dp))
-                else Modifier,
-            )
-            .tvClickable(
-                onFocusChange = { focused = it },
-                onClick = onClick,
-            )
-            .padding(horizontal = 11.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Box(contentAlignment = Alignment.Center) {
-            TvGlyphIcon(glyph = glyph, tint = contentColor, size = 20.dp)
-            if (!expanded && statusDotColor != null) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(statusDotColor),
-                )
-            } else if (!expanded && badgeCount > 0) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(TvAccent),
-                )
-            }
-        }
-        if (expanded) {
-            Text(
-                text = label,
-                color = contentColor,
-                fontSize = 14.sp,
-                fontWeight = if (focused || selected) FontWeight.Bold else FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            if (statusDotColor != null) {
-                Box(Modifier.size(8.dp).clip(CircleShape).background(statusDotColor))
-            }
-        }
-    }
-}
-
-/**
- * Apple TV+ / Velvet floating frosted-glass top navigation bar:
- * Full edge-to-edge 1920px canvas below — zero permanent left sidebar clutter, zero left-edge trap.
- * Press Up from any screen's top row to glide into the pill bar; press Down to return to content.
- */
+/** The top bar over every browse screen. Up from a screen's top row opens it, Down returns to the screen. */
 @Composable
 fun TvTopNavBar(
     activeTab: TvTab,
@@ -1159,38 +933,31 @@ fun TvTopNavBar(
     videoLauncher: FocusRequester? = null,
     onOpenVideoPlayer: (() -> Unit)? = null,
 ) {
-    val clock = LocalTvClock.current
     val downMod = Modifier.focusProperties {
         if (downTarget != null) down = downTarget
         if (onOpenVideoPlayer != null && videoLauncher != null) up = videoLauncher
     }
     val navigation: @Composable RowScope.(Boolean) -> Unit = { compact ->
-        // Official PearTube rounded-square violet emblem + crisp wordmark
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Box(
                 modifier = Modifier
-                    .size(28.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(
-                        Brush.linearGradient(
-                            0f to TvBrandHover,
-                            1f to TvBrand,
-                        ),
-                    ),
+                    .size(26.dp)
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(TvBrand),
                 contentAlignment = Alignment.Center,
             ) {
-                TvGlyphIcon(TvGlyph.Play, tint = TvWhite, size = 14.dp)
+                TvGlyphIcon(TvGlyph.Play, tint = TvBrandOn, size = 13.dp)
             }
             if (!compact) {
                 Text(
                     text = "PearTube",
                     color = TvPearl,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    letterSpacing = (-0.5).sp,
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.3).sp,
                 )
             }
             if (castActive) {
@@ -1203,38 +970,31 @@ fun TvTopNavBar(
             }
         }
 
-        // Floating translucent glass pill capsule
         Row(
-            modifier = Modifier
-                .clip(CircleShape)
-                .background(TvSurface.copy(alpha = 0.82f))
-                .padding(horizontal = 6.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (compact) 2.dp else 11.dp),
         ) {
-            TvTab.entries.forEach { tab ->
-                val selected = activeTab == tab
-                val req = tabFocusRequesters[tab]
-                TvTopNavPillItem(
+            NAV_TABS.forEach { tab ->
+                TvTopNavTab(
                     label = tab.label,
-                    selected = selected,
+                    selected = activeTab == tab,
                     compact = compact,
                     onClick = { onSelectTab(tab) },
-                    modifier = downMod.then(if (req != null) Modifier.focusRequester(req) else Modifier),
+                    modifier = downMod.focusRequester(tabFocusRequesters.getValue(tab)),
                 )
             }
         }
 
-        // Right ambient cluster: Now Playing music pill (when active), Queue (when active), Cast icon button, Wall Clock
         val showMusicPill = musicState.isActive && !musicState.expanded
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             if (showLinkTv) {
-                TvTopNavPillItem(
+                TvTopNavTab(
                     label = "Link TV",
-                    selected = true,
+                    selected = false,
+                    filled = true,
                     compact = compact,
                     onClick = onLinkTv,
                     modifier = downMod.semantics {
@@ -1268,20 +1028,20 @@ fun TvTopNavBar(
                     modifier = downMod,
                 )
             }
-            // On a 960dp TV the clock fits beside the video button until another action needs the room.
-            if (!compact || !(showLinkTv || showMusicPill)) {
-                Text(
-                    text = clock.wallClockText,
-                    color = TvWhite.copy(alpha = 0.92f),
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    softWrap = false,
-                )
-            }
+            TvTopNavIconPill(
+                glyph = TvGlyph.Account,
+                label = TvTab.Account.label,
+                tint = TvWhite,
+                selected = activeTab == TvTab.Account || activeTab == TvTab.Providers,
+                showsLabel = false,
+                onClick = { onSelectTab(TvTab.Account) },
+                modifier = downMod
+                    .focusRequester(tabFocusRequesters.getValue(TvTab.Account))
+                    .focusRequester(tabFocusRequesters.getValue(TvTab.Providers)),
+            )
         }
     }
-    val bar = modifier.fillMaxWidth().padding(horizontal = 44.dp, vertical = 12.dp)
+    val bar = modifier.fillMaxWidth().padding(start = TvPageInset, end = TvPageInset, top = 22.dp)
     if (onOpenVideoPlayer == null) {
         Row(
             modifier = bar,
@@ -1299,7 +1059,7 @@ fun TvTopNavBar(
     ) {
         if (showTabs) {
             BoxWithConstraints(Modifier.weight(1f)) {
-                // Give the actions priority over the wordmark and clock. Keep scrolling for enlarged text.
+                // Give the actions priority over the wordmark. Keep scrolling for enlarged text.
                 val compact = maxWidth < 1040.dp
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()).widthIn(min = maxWidth).focusGroup(),
@@ -1314,47 +1074,53 @@ fun TvTopNavBar(
 }
 
 @Composable
-private fun TvTopNavPillItem(
+private fun TvTopNavTab(
     label: String,
     selected: Boolean,
     compact: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    filled: Boolean = false,
 ) {
     var focused by remember { mutableStateOf(false) }
     val bg = when {
         focused -> TvPearl
-        selected -> TvWhite.copy(alpha = 0.15f)
+        filled -> TvCardElevated
         else -> Color.Transparent
     }
     val fg = when {
         focused -> TvPearlInk
-        selected -> TvWhite
-        else -> TvInk.copy(alpha = 0.72f)
+        selected || filled -> TvWhite
+        else -> TvInk.copy(alpha = 0.78f)
     }
     Box(
         modifier = modifier
-            .graphicsLayer {
-                val s = if (focused) 1.04f else 1f
-                scaleX = s
-                scaleY = s
-            }
             .clip(CircleShape)
             .background(bg)
             .tvClickable(
                 onFocusChange = { focused = it },
                 onClick = onClick,
             )
-            .padding(horizontal = if (compact) 8.dp else 16.dp, vertical = 8.dp),
+            .padding(horizontal = if (compact) 8.dp else 12.dp, vertical = 9.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
             color = fg,
-            fontSize = 14.sp,
-            fontWeight = if (focused || selected) FontWeight.Bold else FontWeight.Medium,
+            fontSize = if (compact) 14.sp else 16.sp,
+            fontWeight = FontWeight.Bold,
             maxLines = 1,
             softWrap = false,
+            modifier = Modifier.drawBehind {
+                if (!selected || focused) return@drawBehind
+                val line = 3.dp.toPx()
+                drawRoundRect(
+                    color = TvBrand,
+                    topLeft = Offset(0f, size.height + 5.dp.toPx()),
+                    size = Size(size.width, line),
+                    cornerRadius = CornerRadius(line / 2),
+                )
+            },
         )
     }
 }
@@ -1365,22 +1131,27 @@ private fun TvTopNavIconPill(
     label: String,
     tint: Color,
     statusDot: Color? = null,
+    selected: Boolean = false,
+    showsLabel: Boolean = true,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var focused by remember { mutableStateOf(false) }
-    val bg = if (focused) TvPearl else TvSurface.copy(alpha = 0.72f)
+    val bg = if (focused) TvPearl else TvCardElevated
     val fg = if (focused) TvPearlInk else tint
     Row(
         modifier = modifier
-            .graphicsLayer {
-                val s = if (focused) 1.06f else 1f
-                scaleX = s
-                scaleY = s
-            }
             .clip(CircleShape)
             .background(bg)
-            .border(if (focused) TvStrokeFocus else 0.dp, if (focused) TvBrandRing else Color.Transparent, CircleShape)
+            .border(
+                width = if (focused || selected) TvStrokeFocus else 0.dp,
+                color = when {
+                    focused -> TvBrandRing
+                    selected -> TvBrand
+                    else -> Color.Transparent
+                },
+                shape = CircleShape,
+            )
             .semantics { contentDescription = label }
             .tvClickable(
                 onFocusChange = { focused = it },
@@ -1402,7 +1173,7 @@ private fun TvTopNavIconPill(
                 )
             }
         }
-        if (focused || label.startsWith("Queue")) {
+        if (showsLabel && (focused || label.startsWith("Queue"))) {
             Text(
                 text = label,
                 color = fg,
@@ -1414,9 +1185,16 @@ private fun TvTopNavIconPill(
     }
 }
 
+/** Fades [TvFullBleedBackdrop]'s corner art into the page behind the hero's words. */
+private val CornerArtScrim = Brush.horizontalGradient(
+    0f to TvBg,
+    0.32f to TvBg.copy(alpha = 0.55f),
+    0.68f to Color.Transparent,
+)
+
 /**
- * Full-bleed crossfading backdrop with vivid Velvet left vignette, gentle top scrim, and dithered bottom fade.
- * Leaves the right 55% of the artwork bright and vivid.
+ * The art behind a page, crossfading as the focus moves. [corner] keeps it in the top right corner, above the rows of a
+ * browse screen.
  */
 @Composable
 fun TvFullBleedBackdrop(
@@ -1427,11 +1205,18 @@ fun TvFullBleedBackdrop(
     fallbackPosterUrl: String = "",
     legacyCacheUrls: List<String> = emptyList(),
     bottomScrimAlpha: Float = 0.96f,
+    corner: Boolean = false,
 ) {
     val metaEpoch by com.peartube.app.ExternalDiscoveryApi.localMetaEpoch.collectAsState()
     Box(modifier = modifier.fillMaxSize().background(TvBg)) {
+        val art = if (corner) {
+            Modifier.align(Alignment.TopEnd).fillMaxWidth(0.68f).fillMaxHeight(0.44f)
+        } else {
+            Modifier.fillMaxSize()
+        }
         Crossfade(
             targetState = Triple(backdropUrl, fallbackPosterUrl, seed),
+            modifier = art,
             animationSpec = tween(durationMillis = 320),
             label = "tvBackdropFade",
         ) { (url, posterFallback, curSeed) ->
@@ -1500,14 +1285,71 @@ fun TvFullBleedBackdrop(
             }
         }
         Box(Modifier.fillMaxSize().background(TvTopScrim))
-        Box(Modifier.fillMaxSize().background(TvHeroScrim))
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .fillMaxHeight(0.62f)
-                .align(Alignment.BottomCenter)
-                .ditheredCubicScrim(TvBg, maxAlpha = bottomScrimAlpha),
+        if (corner) {
+            Box(art.background(CornerArtScrim).ditheredCubicScrim(TvBg))
+        } else {
+            Box(Modifier.fillMaxSize().background(TvHeroScrim))
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .fillMaxHeight(0.62f)
+                    .align(Alignment.BottomCenter)
+                    .ditheredCubicScrim(TvBg, maxAlpha = bottomScrimAlpha),
+            )
+        }
+    }
+}
+
+/** Home's words about the focused card: the title, one line of facts and one line of story. */
+@Composable
+fun TvHero(stage: TvStagePreview, modifier: Modifier = Modifier) {
+    val facts = listOfNotNull(
+        stage.year?.takeIf { it > 0 }?.toString(),
+        stage.genres.take(2).joinToString(", ").ifBlank { null },
+        stage.remainingMs?.takeIf { it > 0L && it != stage.runtimeMs }?.let { "${TvClockLogic.formatDurationShort(it)} left" }
+            ?: stage.runtimeMs?.takeIf { it > 0L }?.let(TvClockLogic::formatDurationShort),
+        stage.badge.ifBlank { null },
+    )
+    Column(modifier = modifier.fillMaxWidth(0.66f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = stage.title,
+            color = TvWhite,
+            fontSize = 42.sp,
+            lineHeight = 50.sp,
+            letterSpacing = (-0.6).sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
+        if (stage.rating.isNotBlank() || facts.isNotEmpty()) {
+            Text(
+                text = buildAnnotatedString {
+                    if (stage.rating.isNotBlank()) {
+                        withStyle(SpanStyle(color = TvWarn)) { append("★ IMDb ${stage.rating}") }
+                        if (facts.isNotEmpty()) append("   ")
+                    }
+                    append(facts.joinToString("  ·  "))
+                },
+                color = TvInk,
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        val story = stage.description.ifBlank { stage.subtitle }
+        if (story.isNotBlank()) {
+            Text(
+                text = story,
+                color = TvInk,
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
@@ -1905,101 +1747,6 @@ fun TvShelfHeader(
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
             )
-        }
-    }
-}
-
-/**
- * Apple TV+ 2:3 trailing "See All" card at the end of a horizontal shelf.
- */
-@Composable
-fun TvSeeAllPosterCard(
-    shelfTitle: String,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit,
-) {
-    var focused by remember { mutableStateOf(false) }
-    Box(
-        modifier = modifier
-            .graphicsLayer {
-                val s = if (focused) 1.05f else 1f
-                scaleX = s
-                scaleY = s
-            }
-            .aspectRatio(2f / 3f)
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (focused) TvPearl else TvCardElevated.copy(alpha = 0.86f))
-            .border(
-                width = if (focused) TvStrokeFocus else 0.dp,
-                color = if (focused) TvWhite else Color.Transparent,
-                shape = RoundedCornerShape(8.dp),
-            )
-            .videoReturnCard()
-            .tvClickable(
-                onFocusChange = { focused = it },
-                onClick = onClick,
-            )
-            .padding(14.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text(
-                text = "›",
-                color = if (focused) TvPearlInk else TvWhite,
-                fontSize = 30.sp,
-                fontWeight = FontWeight.Bold,
-            )
-            Text(
-                text = "See All",
-                color = if (focused) TvPearlInk else TvWhite,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-            )
-            Text(
-                text = shelfTitle,
-                color = if (focused) TvPearlInk.copy(alpha = 0.72f) else TvDim,
-                fontSize = 11.sp,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-            )
-        }
-    }
-}
-
-/**
- * Velvet-style subtle remote hint bar anchored at the bottom edge of browse screens.
- */
-@Composable
-fun TvRemoteHintsBar(
-    leftHint: String = "← Menu",
-    rightHints: List<String> = listOf("OK Open / Play", "Hold OK for actions"),
-    modifier: Modifier = Modifier,
-) {
-    Row(
-        modifier = modifier.fillMaxWidth().padding(top = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Text(
-            text = leftHint,
-            color = TvDim.copy(alpha = 0.72f),
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Medium,
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
-            rightHints.forEach { hint ->
-                Text(
-                    text = hint,
-                    color = TvDim.copy(alpha = 0.72f),
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-            }
         }
     }
 }

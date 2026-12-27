@@ -9,6 +9,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.filterToOne
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
@@ -63,7 +64,7 @@ class TvPlayerRouteTest {
     private val launcher get() = rule.onNodeWithTag("tv.nowPlaying")
     private val expand get() = rule.onNodeWithTag("tv.mini.expand")
     private fun action(label: String) = rule.onNodeWithContentDescription(label)
-    private fun tab(tab: TvTab) = rule.onAllNodes(hasText(tab.label) and hasClickAction())
+    private fun tab(tab: TvTab) = rule.onAllNodes((hasText(tab.label) or hasContentDescription(tab.label)) and hasClickAction())
         .filterToOne(SemanticsMatcher("is in the top bar") { it.boundsInWindow.top < 100f })
 
     @Before
@@ -239,7 +240,8 @@ class TvPlayerRouteTest {
     fun choosingATabWhileWatchingNeverThrowsFocusToNowPlaying() {
         play()
         repeat(2) { press(KeyEvent.KEYCODE_BACK) }
-        for (next in TvTab.entries) {
+        // Providers has no place in the bar: it is a tab of the account page.
+        for (next in TvTab.entries - TvTab.Providers) {
             tab(next).performSemanticsAction(SemanticsActions.RequestFocus)
             press(KeyEvent.KEYCODE_DPAD_CENTER)
             assertEquals(next, app.model.navState.value.activeTab)

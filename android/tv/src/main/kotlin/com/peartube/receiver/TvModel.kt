@@ -133,18 +133,18 @@ import kotlin.random.Random
 
 enum class TvTab(val label: String) {
     Home("Home"),
-    Library("Library"),
+    Library("Watch"),
+    Listen("Listen"),
     Discover("Discover"),
     Search("Search"),
-    Providers("Providers"),
     Account("Account"),
+    Providers("Providers"),
 }
 
 enum class TvLibraryFilter(val label: String) {
     Movies("Movies"),
     Shows("TV Shows"),
     Clips("Clips"),
-    Music("Music"),
     History("History"),
 }
 

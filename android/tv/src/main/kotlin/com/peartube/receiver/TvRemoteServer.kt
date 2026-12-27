@@ -244,6 +244,7 @@ object TvRemoteHttpCodec {
         return when (raw.trim().lowercase(Locale.ROOT)) {
             "home" -> TvTab.Home
             "library" -> TvTab.Library
+            "listen" -> TvTab.Listen
             "discover" -> TvTab.Discover
             "search" -> TvTab.Search
             "providers", "settings" -> TvTab.Providers

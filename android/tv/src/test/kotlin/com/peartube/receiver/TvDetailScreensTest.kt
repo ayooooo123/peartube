@@ -93,8 +93,9 @@ class TvDetailScreensTest {
     private val similar = JSONArray(List(8) { title("tt93000%02d".format(it), "Similar ${it + 1}") })
 
     private fun withTv(detail: JSONObject = JSONObject(), block: (TvModel, ComponentActivity) -> Unit) {
-        val answer = { type: String, _: String ->
-            searches.incrementAndGet()
+        val answer = { type: String, words: String ->
+            // Home loads its shelves from the same route, without words, for as long as the host needs.
+            if (words.isNotEmpty()) searches.incrementAndGet()
             JSONObject().put(
                 "items",
                 if (type == "series") JSONArray() else JSONArray(List(9) { title("tt91000%02d".format(it), "Waltons ${it + 1}") }),

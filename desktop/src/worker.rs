@@ -206,6 +206,33 @@ pub struct WriterInfo {
     pub self_device: bool,
 }
 
+impl WriterInfo {
+    /// The name the user gave the device. The engine calls the first device `primary` until it has one.
+    pub fn custom_alias(&self) -> Option<&str> {
+        Some(self.alias.as_str()).filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case("primary"))
+    }
+
+    pub fn name(&self) -> String {
+        match self.custom_alias() {
+            Some(alias) => alias.to_string(),
+            None if self.self_device => "This device".to_string(),
+            None => format!("Device ({})", &self.key[..self.key.len().min(6)]),
+        }
+    }
+
+    /// What a device list says beside the name. Devices are equal, so a role never shows. Old channels can hold `mod`
+    /// and `writer` records of other people: they must not look like a full device.
+    pub fn note(&self) -> &'static str {
+        let this_device = self.self_device && self.custom_alias().is_some();
+        match (this_device, self.role.eq_ignore_ascii_case("owner")) {
+            (true, true) => "This device",
+            (true, false) => "This device · Limited access",
+            (false, true) => "",
+            (false, false) => "Limited access",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IdentityInfo {
@@ -1891,6 +1918,19 @@ fn app_dir(in_home: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_list_names_no_role_and_marks_limited_records() {
+        let device = |role: &str, alias: &str, self_device| {
+            let w = WriterInfo { key: "ab12cd34".into(), role: role.into(), alias: alias.into(), self_device };
+            (w.name(), w.note())
+        };
+        assert_eq!(device("owner", "primary", true), ("This device".into(), ""));
+        assert_eq!(device("owner", "Test Mac", true), ("Test Mac".into(), "This device"));
+        assert_eq!(device("owner", "primary", false), ("Device (ab12cd)".into(), ""));
+        assert_eq!(device("mod", "Test phone", false), ("Test phone".into(), "Limited access"));
+        assert_eq!(device("writer", "Test Mac", true), ("Test Mac".into(), "This device · Limited access"));
+    }
 
     #[test]
     fn each_receiver_start_names_its_own_folder() {

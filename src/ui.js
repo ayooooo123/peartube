@@ -1751,18 +1751,15 @@ export const page = `<!doctype html>
       <div class="list" id="devices"></div>
       <form id="writerForm" class="card" style="margin-top:12px">
         <div class="field">
-          <label for="writerInput">Add device or writer key</label>
+          <label for="writerInput">Device key</label>
           <input id="writerInput" type="text" spellcheck="false" placeholder="6049da41fd86a20f4883255bd6120bd6b580e19aa209693eb1f3f8c649c76d70">
-        </div>
-        <div class="field">
-          <label for="writerRole">Role</label>
-          <select id="writerRole"><option value="owner">My device (owner)</option><option value="mod">Moderator</option><option value="writer">Contributor</option></select>
         </div>
         <div class="field">
           <label for="writerName">Label</label>
           <input id="writerName" type="text" placeholder="Phone">
+          <span class="hint" id="writerOwnHint">Your own devices only: each gets full control and can remove others.</span>
         </div>
-        <button class="btn primary" type="submit">Add</button>
+        <button class="btn primary" type="submit" aria-describedby="writerOwnHint">Add</button>
         <div class="msg" id="writerMsg" role="status"></div>
       </form>
       <form id="recoverForm" class="card" style="margin-top:12px">
@@ -9198,11 +9195,11 @@ $('followForm').onsubmit = async ev => {
 $('writerForm').onsubmit = async ev => {
   ev.preventDefault()
   const writer = $('writerInput').value.trim().toLowerCase()
-  const role = $('writerRole').value
   const alias = $('writerName').value.trim()
   if (!writer) { say('writerMsg', 'Add the device’s key to allow it to write.', true); $('writerInput').focus(); return }
   await act(ev.submitter, async () => {
-    S.identity = await api('/v1/identity/writers', { body: { writer, role, alias } })
+    // The relay treats a missing role as 'writer', so the form always names it.
+    S.identity = await api('/v1/identity/writers', { body: { writer, role: 'owner', alias } })
     $('writerInput').value = ''
     $('writerName').value = ''
     say('writerMsg', 'Added ' + (alias || short(writer)) + '.')
@@ -9405,7 +9402,7 @@ function renderChannels () {
       h('div', { class: 'acts' }, copyBtn('Copy link', st.channel ? 'peartube://channel/' + st.channel : '')))
   ]
   if (canEdit && st.writer) {
-    mineRows.push(h('div', { class: 'item' }, h('div', { class: 'info' }, h('div', { class: 'name' }, 'This device'), h('div', { class: 'meta' }, 'Device writer key · ' + short(st.writer))),
+    mineRows.push(h('div', { class: 'item' }, h('div', { class: 'info' }, h('div', { class: 'name' }, 'This device'), h('div', { class: 'meta' }, 'Device key · ' + short(st.writer))),
       h('div', { class: 'acts' }, copyBtn('Copy key', st.writer))))
   }
   if (canEdit && ident && ident.accessUri) {
@@ -9422,13 +9419,15 @@ function renderChannels () {
     const hasAccountAdmin = Boolean(ident && ident.role === 'owner') || Boolean(S.vault && S.vault.configured && !S.vault.locked)
     $('devices').replaceChildren(...(writers.length ? writers.map(w => {
       const customAlias = w.alias && w.alias.toLowerCase() !== 'primary' ? w.alias : ''
-      const label = (customAlias || short(w.key)) + (w.self ? ' (this relay)' : '')
+      const label = customAlias || (w.self ? 'This device' : short(w.key))
+      // Old channels can hold 'mod' and 'writer' records of other people: they must not look like a full device.
+      const meta = [w.self && customAlias && 'This device', w.role !== 'owner' && 'Limited access', short(w.key)].filter(Boolean).join(' · ')
       const isOwner = !w.role || w.role === 'owner'
       const canRemove = !w.self && (!isOwner || ownerCount > 1 || hasAccountAdmin)
       return h('div', { class: 'item' },
         h('div', { class: 'info' },
           h('div', { class: 'name' }, label),
-          h('div', { class: 'meta' }, (w.role || 'owner') + ' · ' + short(w.key))),
+          h('div', { class: 'meta' }, meta)),
         h('div', { class: 'acts' },
           h('button', { class: 'btn quiet', onclick: e => {
             const next = window.prompt('Device name', customAlias)

@@ -572,6 +572,16 @@ data class WriterInfo(
     val alias: String = "",
     val selfDevice: Boolean = false,
 ) {
+    /**
+     * What a device list says beside the name. Devices are equal, so a role never shows. Old channels can hold `mod` and
+     * `writer` records of other people: they must not look like a full device. [named] is false when the list already
+     * uses "This device" as the name.
+     */
+    fun note(named: Boolean): String = listOfNotNull(
+        "This device".takeIf { selfDevice && named },
+        "Limited access".takeUnless { role.equals("owner", ignoreCase = true) },
+    ).joinToString(" · ")
+
     companion object {
         fun from(json: JSONObject) = WriterInfo(
             key = json.optString("key"),

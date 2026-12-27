@@ -363,7 +363,8 @@ struct SettingsScreen: View {
                                     Text(customAlias.isEmpty ? (isSelf ? "This device" : "Device \(key.prefix(8))") : customAlias)
                                         .font(.system(size: 14, weight: .semibold))
                                         .foregroundStyle(PTColor.ink)
-                                    Text("\(isSelf ? "THIS DEVICE · " : "")\(role.uppercased()) · \(key.prefix(8).uppercased())")
+                                    Text([deviceNote(role: w.string("role"), isSelf: isSelf, named: !customAlias.isEmpty), key.prefix(8).uppercased()]
+                                        .filter { !$0.isEmpty }.joined(separator: " · "))
                                         .font(.system(size: 10.5, design: .monospaced))
                                         .foregroundStyle(PTColor.dim)
                                 }

@@ -835,24 +835,12 @@ impl PearTube {
                     .into_iter()
                     .map(|w| {
                         let is_owner = w.role.is_empty() || w.role.eq_ignore_ascii_case("owner");
-                        let custom_alias = (!w.alias.is_empty() && !w.alias.eq_ignore_ascii_case("primary"))
-                            .then_some(w.alias.as_str());
-                        let name = match custom_alias {
-                            Some(a) => a.to_string(),
-                            None if w.self_device => "This Mac".to_string(),
-                            None => format!("Device ({})", &w.key[..w.key.len().min(6)]),
-                        };
-                        let role_label = if is_owner { "Owner" } else { w.role.as_str() };
-                        let subtitle = if w.self_device {
-                            format!("This Mac · {role_label}")
-                        } else {
-                            format!("Paired device · {role_label}")
-                        };
+                        let note = w.note();
                         let can_revoke = !w.self_device && (!is_owner || owner_count > 1 || has_account_admin);
                         let is_renaming = rename_target.as_deref() == Some(w.key.as_str());
                         let wk_rename = w.key.clone();
                         let wk_revoke = w.key.clone();
-                        let initial_draft = custom_alias.unwrap_or("").to_string();
+                        let initial_draft = w.custom_alias().unwrap_or("").to_string();
                         v_flex()
                             .gap_2()
                             .px_3()
@@ -867,8 +855,10 @@ impl PearTube {
                                     .child(
                                         v_flex()
                                             .gap_0p5()
-                                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(name))
-                                            .child(div().text_xs().text_color(rgb(DIM)).child(subtitle)),
+                                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(w.name()))
+                                            .when(!note.is_empty(), |info| {
+                                                info.child(div().text_xs().text_color(rgb(DIM)).child(note))
+                                            }),
                                     )
                                     .child(
                                         h_flex()

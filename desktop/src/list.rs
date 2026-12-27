@@ -3091,16 +3091,10 @@ impl PearTube {
                                     let chips: Vec<_> = writers
                                         .into_iter()
                                         .map(|w| {
-                                            let name = if !w.alias.is_empty() {
-                                                w.alias
+                                            let tag = if w.note().is_empty() {
+                                                w.name()
                                             } else {
-                                                let short: String = w.key.chars().take(8).collect();
-                                                format!("{short}…")
-                                            };
-                                            let tag = if w.self_device {
-                                                format!("{name} (this Mac)")
-                                            } else {
-                                                format!("{name} · {}", w.role)
+                                                format!("{} · {}", w.name(), w.note())
                                             };
                                             let can_rm = w.key != ch_hex;
                                             let wk = w.key.clone();

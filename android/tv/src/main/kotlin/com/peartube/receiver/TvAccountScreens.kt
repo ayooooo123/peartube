@@ -197,7 +197,8 @@ fun TvAccountScreen(model: TvModel) {
                         Text("Paired Devices (${writers.size})", color = TvInk, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                         writers.forEach { w ->
                             val customAlias = w.alias.takeIf { it.isNotBlank() && !it.equals("primary", ignoreCase = true) }
-                            val title = customAlias ?: if (w.selfDevice) "This TV" else "Paired device (${w.key.take(6)})"
+                            val title = customAlias ?: if (w.selfDevice) "This device" else "Paired device (${w.key.take(6)})"
+                            val note = w.note(named = customAlias != null)
                             val canRemove = !w.selfDevice && identity?.role == "owner" &&
                                 (!w.role.equals("owner", ignoreCase = true) || ownerCount > 1)
                             Column(
@@ -214,18 +215,20 @@ fun TvAccountScreen(model: TvModel) {
                                 ) {
                                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                         Text(
-                                            text = if (w.selfDevice && customAlias != null) "$title (This TV)" else title,
+                                            text = title,
                                             color = TvInk,
                                             fontSize = 18.sp,
                                             fontWeight = FontWeight.SemiBold,
                                         )
-                                        Text(
-                                            text = if (w.selfDevice) "This TV · Owner" else "Paired device · Owner",
-                                            color = TvDim,
-                                            fontSize = 15.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
+                                        if (note.isNotEmpty()) {
+                                            Text(
+                                                text = note,
+                                                color = TvDim,
+                                                fontSize = 15.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
                                     }
                                     TvFocusButton("Rename", onClick = {
                                         renameKey = w.key

@@ -576,8 +576,8 @@ impl TvReceiverApp {
                             .bg(rgb(BG))
                             .child(
                                 v_flex()
-                                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(if w.self_device { format!("{} (This TV)", if w.alias.is_empty() { &w.key } else { &w.alias }) } else if w.alias.is_empty() { w.key.clone() } else { w.alias.clone() }))
-                                    .child(div().text_xs().text_color(rgb(DIM)).child(format!("{} · {}", w.role, w.key))),
+                                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(w.name()))
+                                    .child(div().text_xs().text_color(rgb(DIM)).child(if w.note().is_empty() { w.key.clone() } else { format!("{} · {}", w.note(), w.key) })),
                             )
                             .when(can_revoke && !w.self_device, |row| {
                                 row.child(Button::new(SharedString::from(format!("acct-rev-{i}"))).ghost().small().label("Remove").on_click(cx.listener(move |this, _, _, cx| {

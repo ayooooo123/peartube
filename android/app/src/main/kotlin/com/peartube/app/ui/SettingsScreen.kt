@@ -588,11 +588,8 @@ fun SettingsScreen(model: AppModel) {
                                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                                     Text(label, color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                                     Text(
-                                                        text = if (writer.selfDevice) {
-                                                            "THIS DEVICE · ${writer.role.uppercase(Locale.ROOT).ifBlank { "OWNER" }}"
-                                                        } else {
-                                                            "${writer.role.uppercase(Locale.ROOT).ifBlank { "WRITER" }} · ${writer.key.take(6).uppercase(Locale.ROOT)}"
-                                                        },
+                                                        text = listOf(writer.note(named = customAlias != null), writer.key.take(6).uppercase(Locale.ROOT))
+                                                            .filter { it.isNotEmpty() }.joinToString(" · "),
                                                         color = Dim,
                                                         fontSize = 10.5.sp,
                                                         fontFamily = FontFamily.Monospace,

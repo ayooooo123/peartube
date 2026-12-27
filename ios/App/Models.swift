@@ -20,6 +20,13 @@ func rateText(_ bps: Double) -> String {
     if clamped < 1024 { return "\(Int(clamped.rounded())) B/s" }
     return "\(bytes(clamped))/s"
 }
+/// What a device list says beside the name. Devices are equal, so a role never shows. Old channels can hold `mod` and
+/// `writer` records of other people: they must not look like a full device. `named` is false when the list already uses
+/// "This device" as the name.
+func deviceNote(role: String, isSelf: Bool, named: Bool) -> String {
+    [isSelf && named ? "This device" : "", role.lowercased() == "owner" ? "" : "Limited access"]
+        .filter { !$0.isEmpty }.joined(separator: " · ")
+}
 func clock(_ ms: Double) -> String {
     let s = max(0, Int(ms / 1000))
     return s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60) : String(format: "%d:%02d", s / 60, s % 60)

@@ -105,10 +105,10 @@ tags:
     timeout: 25000
 - tapOn: "Watch Now"
 - extendedWaitUntil:
-    visible: "Stop"
+    visible: "More"
     timeout: 25000
 - pressKey: "Back"
-- assertNotVisible: "Stop"
+- assertNotVisible: "More"
 # Scrub forward rapidly x7 then backward x10 past 0:00 to stress-test boundary clamping & debounce
 - pressKey: "Remote Dpad Right"
 - pressKey: "Remote Dpad Right"
@@ -131,8 +131,9 @@ tags:
 # Reveal full HUD, open Info sheet, close Info sheet, Stop cleanly
 - pressKey: "Remote Dpad Down"
 - extendedWaitUntil:
-    visible: "Info"
+    visible: "More"
     timeout: 8000
+- tapOn: "More"
 - tapOn: "Info"
 - takeScreenshot: "25-extreme-player-info"
 - pressKey: "Back"

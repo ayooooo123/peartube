@@ -1,13 +1,13 @@
 package com.peartube.player.tv
 
 import android.view.KeyEvent
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -15,8 +15,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Button
@@ -24,8 +24,10 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -37,8 +39,12 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -55,9 +61,23 @@ class TvPlayer {
         private set
     var controlsVisible by mutableStateOf(false)
         private set
+    /** The full-screen buttons show the less-used actions in place of the main ones. */
+    var moreOpen by mutableStateOf(false)
+        private set
+    /** Always on one full-screen button: the one last used, else the first. */
+    val transportFocus = FocusRequester()
 
     fun minimize() {
+        closeMore()
         minimized = true
+    }
+
+    fun openMore() {
+        moreOpen = true
+    }
+
+    fun closeMore() {
+        moreOpen = false
     }
 
     fun expand() {
@@ -172,46 +192,51 @@ fun TvNowPlayingButton(onClick: () -> Unit, launcher: FocusRequester?, downTarge
     }
 }
 
+/** One app action beside Play or under More. A busy action keeps the focus and drops presses. */
+class TvPlayerAction(
+    val label: String,
+    val description: String = label,
+    val busy: Boolean = false,
+    val key: String = label,
+    internal val icon: (DrawScope.(Color) -> Unit)? = null,
+    val onClick: () -> Unit,
+)
+
 /** The app supplies metadata, chapter-aware timeline and policy-specific actions. */
 @Composable
 fun TvPlaybackHUD(
+    player: TvPlayer,
     title: String,
-    subtitle: String,
     wallClock: String,
     endsAt: String?,
-    badge: String,
+    canMinimize: Boolean,
     scrim: Brush,
     onChapters: (() -> Unit)?,
     timeline: @Composable () -> Unit,
     transport: @Composable () -> Unit,
-    options: @Composable () -> Unit,
 ) {
     val muted = Color.White.copy(alpha = 0.78f)
     Column(
-        Modifier.fillMaxSize().background(scrim).padding(horizontal = 32.dp, vertical = 24.dp),
+        Modifier.fillMaxSize().background(scrim).padding(start = 54.dp, end = 54.dp, top = 28.dp, bottom = 32.dp),
         verticalArrangement = Arrangement.SpaceBetween,
     ) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(title, color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (subtitle.isNotEmpty()) {
-                    Text(subtitle, color = muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
+            Text(wallClock, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            if (endsAt != null) Text(endsAt, color = muted, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        }
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+                Text(title, color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                if (canMinimize && !player.moreOpen) {
+                    Text("Back twice to browse", color = muted, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
-            Column(horizontalAlignment = Alignment.End) {
-                Text(wallClock, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                if (endsAt != null) Text(endsAt, color = muted, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-            }
-            Text(badge, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
-                maxLines = 1, overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = 212.dp).clip(CircleShape).background(Color(0xCC11141C))
-                    .padding(horizontal = 12.dp, vertical = 5.dp))
-        }
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            timeline()
-            BoxWithConstraints(Modifier.fillMaxWidth().onPreviewKeyEvent { event ->
+            // One scroll range also keeps the last action reachable with large text.
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) { transport() }
+            // Down goes from a button to the seek bar, then to the chapters. Up returns to the same button.
+            Column(Modifier.fillMaxWidth().focusProperties { up = player.transportFocus }.onPreviewKeyEvent { event ->
                 val key = event.nativeKeyEvent
                 if (onChapters == null || key.action != KeyEvent.ACTION_DOWN || key.keyCode != KeyEvent.KEYCODE_DPAD_DOWN) {
                     false
@@ -219,79 +244,129 @@ fun TvPlaybackHUD(
                     onChapters()
                     true
                 }
-            }) {
-                // One scroll range also keeps the last action reachable with large text.
-                Row(Modifier.horizontalScroll(rememberScrollState()).widthIn(min = maxWidth),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                    transport()
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Spacer(Modifier.width(4.dp))
-                        options()
-                    }
-                }
-            }
+            }) { timeline() }
         }
     }
 }
 
+/**
+ * Play, the app's [main] actions and More. More shows quick skips, Minimize, the app's [extra] actions and Stop in the
+ * same row. A session that cannot minimize offers Stop first, with neither playback nor Minimize.
+ */
 @Composable
 fun TvTransport(
+    player: TvPlayer,
     playing: Boolean,
+    canMinimize: Boolean,
     onToggle: () -> Unit,
     onSkip: (Long) -> Unit,
     onMinimize: () -> Unit,
     onStop: () -> Unit,
-    onNext: (() -> Unit)?,
-    canMinimize: Boolean,
-    playModifier: Modifier = Modifier,
+    main: List<TvPlayerAction>,
+    extra: List<TvPlayerAction>,
     onInteraction: () -> Unit = {},
 ) {
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (canMinimize) {
-            TransportButton(if (playing) "Pause" else "Play", onInteraction,
-                modifier = playModifier.widthIn(min = 80.dp), onClick = onToggle)
-            TransportButton("-10s", onInteraction, description = "Skip back 10 seconds") { onSkip(-10_000L) }
-            TransportButton("+10s", onInteraction, description = "Skip forward 10 seconds") { onSkip(10_000L) }
-            TransportButton("Minimize", onInteraction, description = "Minimize player", onClick = onMinimize)
+    val more = player.moreOpen
+    val stop = TvPlayerAction("Stop", onClick = onStop)
+    val actions = buildList {
+        if (more) {
+            if (canMinimize) {
+                add(TvPlayerAction("-10s", "Skip back 10 seconds") { onSkip(-10_000L) })
+                add(TvPlayerAction("+10s", "Skip forward 10 seconds") { onSkip(10_000L) })
+                add(TvPlayerAction("Minimize", "Minimize player", onClick = onMinimize))
+            }
+            addAll(extra)
+            add(stop)
+            add(TvPlayerAction("Less", "Fewer controls", key = LESS, onClick = player::closeMore))
+        } else {
+            add(if (canMinimize) TvPlayerAction(
+                if (playing) "Pause" else "Play", key = TOGGLE, icon = if (playing) PauseIcon else PlayIcon, onClick = onToggle,
+            ) else stop)
+            addAll(main)
+            add(TvPlayerAction("More", "More controls", key = MORE, icon = MoreIcon, onClick = player::openMore))
         }
-        if (onNext != null) TransportButton("Next", onInteraction, tint = Color(0xFF45D08A), onClick = onNext)
-        TransportButton("Stop", onInteraction, modifier = if (canMinimize) Modifier else playModifier,
-            tint = Color(0xFFFF7D7D), onClick = onStop)
+    }
+    var last by remember { mutableStateOf<String?>(null) }
+    // Closing More returns to the More button, whether Less or Back closed it.
+    val anchor = actions.firstOrNull { it.key == last }?.key
+        ?: if (more || last == null) actions.first().key else MORE
+    var shownMore by remember { mutableStateOf(more) }
+    LaunchedEffect(more) {
+        if (shownMore != more) {
+            shownMore = more
+            player.transportFocus.requestFocus()
+        }
+    }
+    DisposableEffect(player) { onDispose { player.closeMore() } }
+    Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
+        actions.forEach { action ->
+            key(action.key) {
+                TransportButton(
+                    action,
+                    if (action.key == anchor) Modifier.focusRequester(player.transportFocus) else Modifier,
+                    onFocused = {
+                        last = action.key
+                        onInteraction()
+                    },
+                    onInteraction = onInteraction,
+                )
+            }
+        }
     }
 }
 
 @Composable
-private fun TransportButton(
-    label: String,
-    onInteraction: () -> Unit,
-    modifier: Modifier = Modifier,
-    description: String = label,
-    tint: Color = Color.White,
-    onClick: () -> Unit,
-) {
+private fun TransportButton(action: TvPlayerAction, modifier: Modifier, onFocused: () -> Unit, onInteraction: () -> Unit) {
     var focused by remember { mutableStateOf(false) }
+    val ink = if (focused) Color(0xFF0B0C10) else Color.White.copy(alpha = if (action.busy) 0.6f else 1f)
     Button(
         onClick = {
             onInteraction()
-            onClick()
+            if (!action.busy) action.onClick()
         },
+        // The ring keeps its space when it is off, so focus moves no neighbour.
         modifier = modifier
+            .border(3.dp, if (focused) Color(0xFFC2ADFF) else Color.Transparent, CircleShape)
+            .padding(5.dp)
             .onFocusChanged {
                 focused = it.isFocused
-                if (focused) onInteraction()
+                if (focused) onFocused()
             }
-            .semantics { contentDescription = description },
+            .semantics { contentDescription = action.description },
         shape = CircleShape,
         colors = ButtonDefaults.buttonColors(
-            containerColor = if (focused) Color(0xFFEAE6DD) else Color.Black.copy(alpha = 0.72f),
-            contentColor = if (focused) Color(0xFF0B0C10) else tint,
+            containerColor = if (focused) Color(0xFFEAE6DD) else Color(0xEB1C2030),
+            contentColor = ink,
         ),
-        border = if (focused) BorderStroke(2.dp, Color.White) else BorderStroke(1.dp, Color.White.copy(alpha = 0.32f)),
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+        contentPadding = PaddingValues(horizontal = 15.dp, vertical = 8.dp),
     ) {
-        Text(label, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        action.icon?.let { icon ->
+            Canvas(Modifier.size(12.dp)) { icon(ink) }
+            Spacer(Modifier.width(9.dp))
+        }
+        Text(action.label, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
     }
+}
+
+private const val TOGGLE = "toggle"
+private const val MORE = "more"
+private const val LESS = "less"
+
+private val PauseIcon: DrawScope.(Color) -> Unit = { ink ->
+    val bar = Size(size.width * 0.28f, size.height)
+    drawRect(ink, Offset(size.width * 0.1f, 0f), bar)
+    drawRect(ink, Offset(size.width * 0.62f, 0f), bar)
+}
+
+private val PlayIcon: DrawScope.(Color) -> Unit = { ink ->
+    drawPath(Path().apply {
+        moveTo(size.width * 0.12f, 0f)
+        lineTo(size.width, size.height / 2)
+        lineTo(size.width * 0.12f, size.height)
+        close()
+    }, ink)
+}
+
+private val MoreIcon: DrawScope.(Color) -> Unit = { ink ->
+    for (step in 0..2) drawCircle(ink, size.width * 0.13f, Offset(size.width * (0.13f + 0.37f * step), size.height / 2))
 }

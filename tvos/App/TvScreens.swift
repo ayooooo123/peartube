@@ -131,7 +131,12 @@ private struct TvRootViewBody: View {
                         guard model.activePlayback?.id == playback.id else { return }
                         model.activeVideoController = controller
                     },
-                    furthestMs: model.furthestPositions[playback.recentWatchId]?.ms ?? 0
+                    furthestMs: model.furthestPositions[playback.recentWatchId]?.ms ?? 0,
+                    loadSources: model.playerSources(for: playback),
+                    onSelectSource: { candidate, positionMs in
+                        guard model.activePlayback?.id == playback.id else { return }
+                        model.switchSource(of: playback, to: candidate, positionMs: positionMs)
+                    }
                 )
                 .id(playback.id)
             }

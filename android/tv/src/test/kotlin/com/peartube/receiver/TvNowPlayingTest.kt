@@ -28,6 +28,7 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -45,6 +46,7 @@ import com.peartube.app.player.PlayerState
 import com.peartube.player.tv.MiniPlayer
 import com.peartube.player.tv.TvPlaybackHUD
 import com.peartube.player.tv.TvPlayer
+import com.peartube.player.tv.TvPlayerAction
 import com.peartube.player.tv.TvTransport
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -207,8 +209,8 @@ class TvNowPlayingTest {
             activity.setContent {
                 val healthy = state.canEnterCorner(countdown = false, recovering = false)
                 TvPlaybackHUD(
-                    title = "A walk along the coast", subtitle = "1920×1080 · Stereo", wallClock = clock.wallClockText,
-                    endsAt = clock.playbackEnd(state), badge = "Library", scrim = TvPlayerScrim,
+                    player = player, title = "A walk along the coast", wallClock = clock.wallClockText,
+                    endsAt = clock.playbackEnd(state), canMinimize = healthy, scrim = TvPlayerScrim,
                     onChapters = { events.add("chapters") },
                     timeline = {
                         TvSeekBar(positionMs = state.positionMs, durationMs = state.durationMs,
@@ -216,16 +218,17 @@ class TvNowPlayingTest {
                     },
                     transport = {
                         TvTransport(
-                            playing = state.playing, onToggle = { state = state.copy(playing = !state.playing) },
+                            player = player, playing = state.playing, canMinimize = healthy,
+                            onToggle = { state = state.copy(playing = !state.playing) },
                             onSkip = { delta -> state = state.copy(positionMs = state.positionMs + delta) },
                             onMinimize = { player.minimize() }, onStop = { events.add("stop") },
-                            onNext = { events.add("next") }, canMinimize = healthy,
+                            main = listOf("Audio", "Subtitles", "Chapters", "Sources", "Next").map { label ->
+                                TvPlayerAction(label) { events.add(label.lowercase()) }
+                            },
+                            extra = listOf("Up Next (12)", "Save to Home Relay", "Save to PearTube", "Info").map { label ->
+                                TvPlayerAction(label, busy = label == "Save to PearTube") { events.add(label.lowercase()) }
+                            },
                         )
-                    },
-                    options = {
-                        TvHudButton("Audio", onClick = { events.add("audio") })
-                        TvHudButton("Subtitles", onClick = { events.add("subtitles") })
-                        TvHudButton("Info", onClick = { events.add("info") })
                     },
                 )
             }
@@ -241,8 +244,24 @@ class TvNowPlayingTest {
             captureIfRequested(content, "android-tv-fullscreen")
             press(Key.DirectionCenter)
             focus("Pause")
-            press(Key.DirectionRight)
+            rule.onNodeWithText("Back twice to browse").assertIsDisplayed()
+            for (label in listOf("Audio", "Subtitles", "Chapters", "Sources", "Next", "More controls")) {
+                rule.onNodeWithContentDescription("Stop").assertDoesNotExist()
+                press(Key.DirectionRight)
+                focus(label)
+            }
+            // Down reaches the seek bar first, then the chapters. Up returns to the button it left.
+            press(Key.DirectionDown)
+            rule.onNodeWithContentDescription("More controls").assertIsNotFocused()
+            rule.runOnIdle { assertEquals(emptyList<String>(), events) }
+            press(Key.DirectionDown)
+            press(Key.DirectionUp)
+            focus("More controls")
+            press(Key.DirectionCenter)
             focus("Skip back 10 seconds")
+            rule.onNodeWithContentDescription("Audio").assertDoesNotExist()
+            rule.onNodeWithText("Back twice to browse").assertDoesNotExist()
+            captureIfRequested(content, "android-tv-fullscreen-more")
             press(Key.DirectionCenter)
             rule.runOnIdle { assertEquals(925_000L, state.positionMs) }
             rule.onNodeWithText("Ends at 21:00").assertIsDisplayed()
@@ -253,24 +272,26 @@ class TvNowPlayingTest {
             rule.onNodeWithText("Ends at 20:59").assertIsDisplayed()
             press(Key.DirectionRight)
             focus("Minimize player")
-            press(Key.DirectionDown)
-            focus("Minimize player")
-            press(Key.DirectionRight)
+            for (label in listOf("Up Next (12)", "Save to Home Relay", "Save to PearTube", "Info", "Stop", "Fewer controls")) {
+                press(Key.DirectionRight)
+                focus(label)
+                // A busy save keeps the focus and drops the press.
+                if (label == "Save to PearTube" || label == "Info") press(Key.DirectionCenter)
+            }
+            press(Key.DirectionCenter)
+            focus("More controls")
+            press(Key.DirectionLeft)
             focus("Next")
             press(Key.DirectionCenter)
             press(Key.DirectionRight)
-            focus("Stop")
-            for (label in listOf("Audio", "Subtitles", "Info")) {
-                press(Key.DirectionRight)
-                rule.onNodeWithText(label).assertIsFocused().assertIsDisplayed()
-            }
             press(Key.DirectionCenter)
-            repeat(5) { press(Key.DirectionLeft) }
+            repeat(2) { press(Key.DirectionRight) }
             focus("Minimize player")
             press(Key.DirectionCenter)
             rule.runOnIdle {
                 assertTrue(player.minimized)
-                assertEquals(listOf("chapters", "next", "info"), events)
+                assertFalse(player.moreOpen)
+                assertEquals(listOf("chapters", "info", "next"), events)
                 player.expand()
                 state = state.copy(error = "Source unavailable")
             }
@@ -281,7 +302,7 @@ class TvNowPlayingTest {
             rule.onNodeWithContentDescription("Stop").performSemanticsAction(SemanticsActions.RequestFocus)
             focus("Stop")
             press(Key.DirectionCenter)
-            rule.runOnIdle { assertEquals(listOf("chapters", "next", "info", "stop"), events) }
+            rule.runOnIdle { assertEquals(listOf("chapters", "info", "next", "stop"), events) }
         } finally {
             controller.pause().stop().destroy()
         }

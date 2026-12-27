@@ -1205,6 +1205,39 @@ final class TvAppModel: ObservableObject {
         }
     }
 
+    /// Other sources for the title in the player, or nil when it has no catalog identity to search with.
+    func playerSources(for session: TvPlaybackSession) -> (() async -> [TvStreamCandidate])? {
+        guard session.kind != "external_video", !session.imdbId.isEmpty, let relay = effectiveRelayUrl else { return nil }
+        return { [client] in
+            await client.searchSources(
+                relayUrl: relay,
+                imdbId: session.imdbId,
+                type: session.mediaType,
+                title: TvRecentWatchLogic.stripEpisodeSuffix(session.title),
+                year: session.year,
+                season: session.season,
+                episode: session.episode
+            )
+        }
+    }
+
+    /// The current video keeps playing until the chosen source is ready.
+    func switchSource(of session: TvPlaybackSession, to candidate: TvStreamCandidate, positionMs: Int64) {
+        playCatalogTitle(
+            imdbId: session.imdbId,
+            type: session.mediaType,
+            title: session.title,
+            year: session.year,
+            season: session.season,
+            episode: session.episode,
+            backdropUrl: session.backdropUrl,
+            candidateId: candidate.id,
+            directStreamUrl: candidate.streamUrl.isEmpty ? nil : candidate.streamUrl,
+            providerOverride: candidate.provider,
+            explicitStartPositionMs: positionMs
+        )
+    }
+
     func clearVideoQueue() {
         seriesQueueHydrationTask?.cancel()
         seriesQueueHydrationTask = nil

@@ -53,7 +53,14 @@ final class TVNowPlayingTests: XCTestCase {
         remote.press(.up)
         expectFocus(transport)
         remote.press(.right)
+        let more = app.buttons["tv.transport.more"]
+        expectFocus(more)
+        remote.press(.select)
         expectFocus(app.buttons["tv.transport.backward"])
+        XCTAssertFalse(transport.exists)
+        // Menu closes More first, then the controls, then moves the video to the corner.
+        remote.press(.menu)
+        expectFocus(more)
         remote.press(.menu)
         XCTAssertTrue(transport.waitForNonExistence(timeout: 5))
         remote.press(.menu)
@@ -91,15 +98,15 @@ final class TVNowPlayingTests: XCTestCase {
         expectFocus(transport)
         // A replacement session would start playing.
         XCTAssertEqual(transport.label, "Play")
-        func walk(to last: String) {
-            for identifier in ["backward", "forward", "minimize", "info", "stop"] {
-                remote.press(.right)
-                expectFocus(app.buttons["tv.transport.\(identifier)"])
-                if identifier == last { return }
-            }
+        remote.press(.right)
+        expectFocus(more)
+        remote.press(.select)
+        expectFocus(app.buttons["tv.transport.backward"])
+        for identifier in ["forward", "minimize", "info"] {
+            remote.press(.right)
+            expectFocus(app.buttons["tv.transport.\(identifier)"])
         }
         // Behind the sheet, Right once reached Stop and Select ended the video.
-        walk(to: "info")
         remote.press(.select)
         let closeInfo = app.buttons["Close"]
         expectFocus(closeInfo)
@@ -108,10 +115,13 @@ final class TVNowPlayingTests: XCTestCase {
         expectFocus(closeInfo)
         remote.press(.select)
         XCTAssertTrue(closeInfo.waitForNonExistence(timeout: 5))
-        expectFocus(transport)
-        walk(to: "stop")
+        expectFocus(app.buttons["tv.transport.info"])
+        let stop = app.buttons["tv.transport.stop"]
+        remote.press(.right)
+        expectFocus(stop)
         remote.press(.select)
-        XCTAssertTrue(transport.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(stop.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(transport.exists)
         XCTAssertFalse(launcher.exists)
         XCTAssertFalse(mini.exists)
         XCTAssertTrue(home.isSelected)
@@ -356,8 +366,17 @@ final class TVNowPlayingTests: XCTestCase {
         let start = elapsed.label
         let info = app.buttons["tv.transport.info"]
         let stop = app.buttons["tv.transport.stop"]
-        for button in [app.buttons["tv.transport.backward"], app.buttons["tv.transport.forward"], minimize, info, stop] {
+        let more = app.buttons["tv.transport.more"]
+        for name in ["audio", "subtitles", "chapters", "sources", "next", "more"] {
+            XCTAssertFalse(stop.exists)
             remote.press(.right)
+            expectFocus(app.buttons["tv.transport.\(name)"])
+            XCTAssertTrue(screen.contains(app.buttons["tv.transport.\(name)"].frame))
+        }
+        remote.press(.select)
+        for button in [app.buttons["tv.transport.backward"], app.buttons["tv.transport.forward"], minimize, info, stop,
+                       app.buttons["tv.transport.less"]] {
+            if button.identifier != "tv.transport.backward" { remote.press(.right) }
             expectFocus(button)
             XCTAssertTrue(screen.contains(button.frame))
             if button.identifier == "tv.transport.backward" {
@@ -368,9 +387,13 @@ final class TVNowPlayingTests: XCTestCase {
                 XCTAssertTrue(elapsed.wait(for: \.label, toEqual: start, timeout: 3))
             }
         }
-        remote.press(.left)
-        expectFocus(info)
-        remote.press(.left)
+        attachScreen("tv-fullscreen-more")
+        remote.press(.select)
+        expectFocus(more)
+        remote.press(.select)
+        expectFocus(app.buttons["tv.transport.backward"])
+        remote.press(.right)
+        remote.press(.right)
         expectFocus(minimize)
         remote.press(.select)
         expectBrowsing()

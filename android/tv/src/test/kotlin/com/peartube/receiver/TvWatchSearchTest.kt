@@ -51,7 +51,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
 
 // An engine that names the HTTP API in its status and answers the library search with `entries`.
-private class WatchSearchEngine(private val apiUrl: String, private val entries: JSONArray) : EngineTransport {
+internal class WatchSearchEngine(private val apiUrl: String, private val entries: JSONArray) : EngineTransport {
     private val incoming = Channel<String>(Channel.UNLIMITED)
 
     override suspend fun send(line: ByteArray) {

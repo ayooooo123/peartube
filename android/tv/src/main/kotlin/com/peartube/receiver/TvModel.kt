@@ -2607,7 +2607,7 @@ class TvModel(
     private val _titleDetailState = MutableStateFlow(TvTitleDetailState())
     val titleDetailState: StateFlow<TvTitleDetailState> = _titleDetailState.asStateFlow()
 
-    private val _searchQuery = MutableStateFlow("")
+    private val _searchQuery = MutableStateFlow(takeKeptSearch())
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
     /** How long each half of a catalog search may take; tests shorten it. */
@@ -2740,6 +2740,51 @@ class TvModel(
     @Volatile private var remoteVideoSnapshot: TvRemoteVideoSnapshot? = null
     @Volatile var remoteVideoController: TvRemoteVideoController? = null
     @Volatile var remoteKeyInjector: ((Int) -> Unit)? = null
+
+    /** Opens the app in a new process: the only way to a new engine once this one is gone. */
+    var relaunchApp: (() -> Unit)? = null
+    private var engineExited = false
+
+    // Cancelling an already submitted node start loses its reply, not the start itself, so no start is ever cancelled.
+    internal val engineStart = TvEngineStart(scope) {
+        withContext(Dispatchers.IO) {
+            try {
+                worker.ensureStarted(
+                    name = defaultTvName(),
+                    openAuth = true,
+                    settings = bootSettings(),
+                    forceRefreshStorage = true,
+                    guest = shouldBootAsGuest(),
+                    storageDirOverride = linkedStorageDirOrNull(),
+                    skipAutoMigrate = shouldSkipAutoMigrate(),
+                )
+            } catch (err: Exception) {
+                if (err !is CancellationException) Log.e("PearTubeTV", "Receiver ensureStarted failed", err)
+                throw err
+            }
+        }
+        !worker.apiUrl.value.isNullOrBlank()
+    }
+
+    /** The Try again of the startup message. */
+    fun retryEngineStart() {
+        val relaunch = relaunchApp
+        if (!engineExited || relaunch == null) return engineStart.retry()
+        keepSearch()
+        relaunch()
+    }
+
+    private val keptSearchFile get() = File(castDir, "kept-search.txt")
+
+    /** Keeps the typed words over a relaunch. */
+    private fun keepSearch() {
+        val words = _searchQuery.value.takeIf { it.isNotBlank() } ?: return
+        runCatching { keptSearchFile.writeText(words) }
+    }
+
+    private fun takeKeptSearch(): String = runCatching {
+        keptSearchFile.takeIf { it.isFile }?.let { file -> file.readText().also { file.delete() } }
+    }.getOrNull().orEmpty()
     @Volatile private var remoteServer: TvRemoteServer? = null
     @Volatile private var lanLoad: TvLanLoad? = null
     private var lanOpenJob: Job? = null
@@ -2849,11 +2894,17 @@ class TvModel(
                             _navState.value = TvStateLogic.dismissOverlay(_navState.value)
                         }
                     }
+                    // Before the engine ever answered, the startup message says it.
                     is ReceiverEvent.Fatal -> {
-                        _errorBanner.value = ev.message.ifBlank { "PearTube engine stopped" }
+                        engineStart.stopped()
+                        if (!_apiUrl.value.isNullOrBlank()) {
+                            _errorBanner.value = ev.message.ifBlank { "PearTube engine stopped" }
+                        }
                     }
                     ReceiverEvent.Exited -> {
-                        _errorBanner.value = "PearTube engine stopped"
+                        engineExited = true
+                        engineStart.stopped()
+                        if (!_apiUrl.value.isNullOrBlank()) _errorBanner.value = "PearTube engine stopped"
                     }
                 }
             }
@@ -2869,13 +2920,6 @@ class TvModel(
 
     fun clearErrorBanner() {
         _errorBanner.value = null
-    }
-
-    fun reportStartupError(message: String) {
-        val clean = message.trim()
-        if (clean.isNotEmpty()) {
-            _errorBanner.value = "PearTube engine could not start: $clean"
-        }
     }
 
     fun selectTab(tab: TvTab) {
@@ -3135,6 +3179,7 @@ class TvModel(
 
     private fun handleApiUrlCandidate(rawUrl: String?) {
         val clean = rawUrl?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() } ?: return
+        engineStart.answered()
         val changed = _apiUrl.value != clean
         if (changed) {
             _apiUrl.value = clean

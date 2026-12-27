@@ -10,6 +10,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -18,6 +19,7 @@ import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -27,9 +29,11 @@ import androidx.compose.ui.test.performTextInput
 import com.peartube.app.AppModel
 import com.peartube.app.ExternalIndexerConfig
 import com.peartube.app.ExternalStreamingConfig
+import com.peartube.app.IdentityInfo
 import com.peartube.app.PendingCast
 import com.peartube.app.ShadowLanTvDiscovery
 import com.peartube.app.ShadowNoEngineBridge
+import com.peartube.app.WriterInfo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.cancel
@@ -177,6 +181,22 @@ class SettingsRoomTest {
         rule.onNodeWithContentDescription("Close").performClick()
         rule.onNodeWithText("Discard").performClick()
         assertEquals("", model.addSheet.value.rawInput)
+    }
+
+    @Test fun theDeviceListNamesNoRoleAndMarksLimitedRecords() {
+        model.identity.value = IdentityInfo(
+            role = "owner",
+            writers = listOf(
+                WriterInfo(key = "a".repeat(64), role = "owner", alias = "Test phone", selfDevice = true),
+                WriterInfo(key = "b".repeat(64), role = "owner", alias = "Test Mac"),
+                WriterInfo(key = "c".repeat(64), role = "mod", alias = "Test friend"),
+                WriterInfo(key = "d".repeat(64), role = "writer", alias = "Test guest"),
+            ),
+        )
+        activity.setContent { SettingsScreen(model) }
+        tap("Sharing")
+        for (line in listOf("This device · AAAAAA", "BBBBBB", "Limited access · CCCCCC", "Limited access · DDDDDD")) show(line)
+        rule.onAllNodesWithText("Remove").assertCountEquals(3)
     }
 
     private fun show(label: String) = rule.onNodeWithText(label, ignoreCase = true).performScrollTo().assertIsDisplayed()

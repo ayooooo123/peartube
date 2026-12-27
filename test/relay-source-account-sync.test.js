@@ -1,7 +1,13 @@
 // Verifies that following/unfollowing channels on a relay syncs bidirectionally with Account Sync.
 import assert from 'node:assert/strict'
+import { randomBytes } from 'node:crypto'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
+import b4a from 'b4a'
 import * as httpMod from '../src/http.js'
+import { createNode } from '../src/index.js'
 
 const PRIMARY = '1'.repeat(64)
 const ALICE = 'a'.repeat(64)
@@ -176,6 +182,45 @@ test('reconcileRelaySourcesWithAccount pulls remote follows, removes tombstones,
   assert.equal(changedAgain, false)
   assert.equal(node.puts.length, 1)
   assert.equal(localChangedCalls, 1)
+})
+
+test('a follow whose account record cannot be decrypted is not written again, and the backfill waits', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'peartube-backfill-unreadable-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const masterSeed = randomBytes(32).toString('hex')
+  const node = await createNode({ storage, bootstrap: [], masterSeed, found: true })
+  t.after(() => node.close())
+  await node.accountPut(`source:${ALICE}`, { key: ALICE, kind: 'channel', alias: 'From the phone' })
+  await node.addSource({ key: ALICE, kind: 'channel', alias: 'Old name' })
+  const { accountKey } = await node.accountSyncStatus()
+  const backfilledAccounts = new Set()
+
+  const view = Object.getPrototypeOf(node.channel.view)
+  const { createReadStream } = view
+  let damaged = 0
+  view.createReadStream = function (range, ...rest) {
+    const rows = createReadStream.call(this, range, ...rest)
+    if (b4a.toString(range?.gte ?? b4a.alloc(0)) !== 'a/') return rows
+    return (async function* () {
+      for await (const row of rows) {
+        damaged++
+        const rec = { ...JSON.parse(b4a.toString(row.value)), ct: '00'.repeat(32) }
+        yield { key: row.key, value: b4a.from(JSON.stringify(rec)) }
+      }
+    })()
+  }
+  try {
+    await httpMod.reconcileRelaySourcesWithAccount(node, { backfilledAccounts })
+  } finally {
+    view.createReadStream = createReadStream
+  }
+  assert.ok(damaged > 0, 'the account was read')
+  assert.equal((await node.accountGet(`source:${ALICE}`)).value.alias, 'From the phone')
+  assert.equal(backfilledAccounts.has(accountKey), false, 'the account is not marked as done')
+
+  await httpMod.reconcileRelaySourcesWithAccount(node, { backfilledAccounts })
+  assert.equal(backfilledAccounts.has(accountKey), true, 'a complete read lets it finish')
+  assert.equal((await node.accountGet(`source:${ALICE}`)).value.alias, 'From the phone')
 })
 
 test('createApi hooks state.node assignment and onAccountChange for relay followed sources', async (t) => {

@@ -199,8 +199,7 @@ actor TvMediaClient {
     private let session: URLSession
     private let cinemetaBase = "https://v3-cinemeta.strem.io"
 
-    init() {
-        let config = URLSessionConfiguration.default
+    init(configuration config: URLSessionConfiguration = .default) {
         config.timeoutIntervalForRequest = 14
         config.timeoutIntervalForResource = 25
         config.waitsForConnectivity = false

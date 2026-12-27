@@ -182,7 +182,8 @@ final class TvAppModel: ObservableObject {
 
     // Home 20 Curated Zero-Duplicate Shelves
     @Published var homeShelves: [TvCatalogShelf] = []
-    @Published var homeLoading: Bool = false
+    /// True from the first frame: nothing has been asked yet, so an empty Home is not an error.
+    @Published private(set) var homeLoading: Bool = true
 
     // Discover (16 Movie / 14 Series Shelves + 7-Column Infinite Grid)
     @Published var discoverType: String = "movie"
@@ -234,7 +235,7 @@ final class TvAppModel: ObservableObject {
 
     let catalogSessionSeed: UInt64 = UInt64.random(in: 1...UInt64.max)
 
-    private let client = TvMediaClient()
+    private let client: TvMediaClient
     private let storageDir: URL
     private var noticeTask: Task<Void, Never>?
     private var noticeToken = UUID()
@@ -244,6 +245,7 @@ final class TvAppModel: ObservableObject {
     private let detailRequest = TvLatestRequest()
     private let sourcesRequest = TvLatestRequest()
     private var homeRefreshTask: Task<Void, Never>?
+    private var homeLoadId = 0
     private var discoverRefreshTask: Task<Void, Never>?
     private var activeSimilarTask: Task<Void, Never>?
     private var activeDetailRouteKey: String = ""
@@ -257,7 +259,8 @@ final class TvAppModel: ObservableObject {
 
     var currentRoute: TvRoute? { routeStack.last }
 
-    init() {
+    init(client: TvMediaClient = TvMediaClient()) {
+        self.client = client
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         // UI tests name their own folder, so each one starts without history.
@@ -543,8 +546,19 @@ final class TvAppModel: ObservableObject {
     }
 
     func bootstrap() async {
+        await loadHome(force: false)
+    }
+
+    /// Checks the relay, then loads the shelves. Home counts as loading until both end, however they end.
+    /// The newest call replaces an older one, and only the newest ends the loading state.
+    private func loadHome(force: Bool) async {
+        homeLoadId += 1
+        let id = homeLoadId
+        homeLoading = true
+        defer { if id == homeLoadId { homeLoading = false } }
         await refreshRelayAndLibrary()
-        await refreshHomeShelves(force: false)
+        guard id == homeLoadId else { return }
+        await refreshHomeShelves(force: force)
     }
 
     // MARK: Navigation
@@ -635,8 +649,7 @@ final class TvAppModel: ObservableObject {
         relayUrl = clean
         UserDefaults.standard.set(clean, forKey: "peartube.tv.relayUrl")
         Task {
-            await refreshRelayAndLibrary()
-            await refreshHomeShelves(force: true)
+            await loadHome(force: true)
             showToast(
                 relayStatus.connected ? "Connected to PearTube Relay" : (clean.isEmpty ? "Using public catalog mode" : "Relay unreachable — using public catalog"),
                 isError: !relayStatus.connected && !clean.isEmpty
@@ -679,10 +692,9 @@ final class TvAppModel: ObservableObject {
 
     // MARK: Home 20 Curated Zero-Duplicate Shelves
 
-    func refreshHomeShelves(force: Bool) async {
+    private func refreshHomeShelves(force: Bool) async {
         if !force && !homeShelves.isEmpty { return }
         homeRefreshTask?.cancel()
-        homeLoading = homeShelves.isEmpty
         let relay = effectiveRelayUrl
         let specs = TvShelfLogic.homeShelfSpecs
 
@@ -690,7 +702,6 @@ final class TvAppModel: ObservableObject {
             var collected: [String: [TvCatalogItem]] = [:]
             let batchSize = 4
             for start in stride(from: 0, to: specs.count, by: batchSize) {
-                if Task.isCancelled { return }
                 let batch = Array(specs[start..<min(start + batchSize, specs.count)])
                 let results = await withTaskGroup(of: (String, [TvCatalogItem]).self) { group in
                     for spec in batch {
@@ -711,6 +722,8 @@ final class TvAppModel: ObservableObject {
                     }
                     return batchOut
                 }
+                // A replaced load must not show its last answers over the new ones.
+                if Task.isCancelled { return }
                 for (id, items) in results {
                     collected[id] = TvShelfLogic.shuffleForSession(
                         items,
@@ -732,7 +745,6 @@ final class TvAppModel: ObservableObject {
                     )
                 }
                 self.homeShelves = TvShelfLogic.deduplicateShelves(rawShelves).filter { !$0.items.isEmpty }
-                self.homeLoading = false
             }
         }
         await homeRefreshTask?.value

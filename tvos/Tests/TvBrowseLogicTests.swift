@@ -114,3 +114,118 @@ final class TvBrowseLogicTests: XCTestCase {
         XCTAssertEqual(card.meta, "")
     }
 }
+
+/// Home shows its error when it is empty and not loading.
+@MainActor
+final class TvHomeLoadingTests: XCTestCase {
+    override func tearDown() async throws {
+        UnreachableNetwork.hold(nil)
+    }
+
+    private func makeModel() -> TvAppModel {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [UnreachableNetwork.self]
+        let model = TvAppModel(client: TvMediaClient(configuration: config))
+        model.relayUrl = "http://127.0.0.1:9"
+        return model
+    }
+
+    private func waitForHeldRequest() async {
+        for _ in 0..<500 where !UnreachableNetwork.isHolding { try? await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertTrue(UnreachableNetwork.isHolding, "the request never started")
+    }
+
+    func testASlowRelayCheckIsLoadingAndAnEmptyLoadEndsInTheError() async {
+        UnreachableNetwork.hold("/v1/status")
+        let model = makeModel()
+        XCTAssertTrue(model.homeLoading, "the first frame, before anything was asked")
+
+        let load = Task { await model.bootstrap() }
+        await waitForHeldRequest()
+        XCTAssertTrue(model.homeLoading, "the relay has not answered")
+
+        UnreachableNetwork.hold(nil)
+        await load.value
+        XCTAssertTrue(model.homeShelves.isEmpty)
+        XCTAssertFalse(model.homeLoading, "nothing came")
+    }
+
+    func testTryAgainIsLoadingAtOnce() async {
+        let model = makeModel()
+        await model.bootstrap()
+        XCTAssertFalse(model.homeLoading)
+
+        UnreachableNetwork.hold("/v1/status")
+        let retry = Task { await model.bootstrap() }
+        await waitForHeldRequest()
+        XCTAssertTrue(model.homeLoading, "the relay has not answered")
+
+        UnreachableNetwork.hold(nil)
+        await retry.value
+        XCTAssertFalse(model.homeLoading)
+    }
+
+    func testAReplacedLoadLeavesTheLoadingStateToTheNewOne() async {
+        UnreachableNetwork.hold("/catalog/")
+        let model = makeModel()
+        let first = Task { await model.bootstrap() }
+        await waitForHeldRequest()
+        let second = Task { await model.bootstrap() }
+        // The second load cancels the first one's requests, so the first ends while the second waits.
+        await first.value
+        XCTAssertTrue(model.homeLoading, "the second load still runs")
+
+        UnreachableNetwork.hold(nil)
+        await second.value
+        XCTAssertFalse(model.homeLoading)
+    }
+
+    func testACancelledLoadEndsTheLoadingState() async {
+        UnreachableNetwork.hold("/v1/status")
+        let model = makeModel()
+        let load = Task { await model.bootstrap() }
+        await waitForHeldRequest()
+        load.cancel()
+        await load.value
+        XCTAssertFalse(model.homeLoading)
+    }
+}
+
+/// Every request fails, and one kind can be held back first. Nothing leaves this machine.
+private final class UnreachableNetwork: URLProtocol {
+    private static let lock = NSLock()
+    private static var heldPath: String?
+    private static var held: [UnreachableNetwork] = []
+
+    static var isHolding: Bool { lock.withLock { !held.isEmpty } }
+
+    /// Holds requests with this text in their path. Those held for another text fail now.
+    static func hold(_ path: String?) {
+        let released = lock.withLock {
+            defer { held = [] }
+            heldPath = path
+            return held
+        }
+        released.forEach { $0.fail() }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let holds = Self.lock.withLock {
+            guard let path = Self.heldPath, request.url?.path.contains(path) == true else { return false }
+            Self.held.append(self)
+            return true
+        }
+        if !holds { fail() }
+    }
+
+    override func stopLoading() {
+        Self.lock.withLock { Self.held.removeAll { $0 === self } }
+    }
+
+    private func fail() {
+        client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+    }
+}

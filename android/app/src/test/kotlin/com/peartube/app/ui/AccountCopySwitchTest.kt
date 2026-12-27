@@ -208,10 +208,10 @@ class AccountCopySwitchTest {
         assertShown(on = true)
     }
 
-    @Test fun removingIsNotShownAsOffUntilTheEngineSaysSo() {
+    @Test fun removingSaysSoUntilTheEngineReportsOff() {
         openTray(config("removing"))
         assertEquals(1, count(hasText(TURNING_OFF)))
-        assertShown(on = true)
+        assertShown(on = false)
 
         configReply = config("off")
         rule.mainClock.advanceTimeBy(5_100)
@@ -226,8 +226,9 @@ class AccountCopySwitchTest {
 
     @Test fun aDeletedRelayKeepsTheRowUntilTheRemovalEnds() {
         openTray(config("removing", url = ""))
-        assertEquals(1, count(hasText(LABEL)))
         assertEquals(1, count(hasText(TURNING_OFF)))
+        assertShown(on = false)
+        rule.onNodeWithText(LABEL).assertIsNotEnabled()
 
         configReply = config("off", url = "")
         rule.waitUntil(5_000) {
@@ -237,6 +238,28 @@ class AccountCopySwitchTest {
         }
         rule.waitForIdle()
         assertEquals(0, count(hasText(LABEL)))
+    }
+
+    @Test fun aTapDuringARemovalTurnsOnTheNewRelay() {
+        openTray(config("removing"))
+        rule.onNodeWithText(LABEL).assertIsEnabled()
+        tap()
+        waitForAnswer()
+        assertEquals(true, JSONObject(copyRequests.single()).get("enabled"))
+        assertShown(on = true)
+        assertEquals(1, count(hasText(HELP)))
+    }
+
+    @Test fun aRefusedTapDuringARemovalKeepsRemovingAndShowsTheError() {
+        openTray(config("removing"))
+        copyStatus = "502 Bad Gateway"
+        copyReply = JSONObject().put("error", "server text").put("code", "RELAY_UNREACHABLE")
+        tap()
+        waitForAnswer()
+        assertEquals(true, JSONObject(copyRequests.single()).get("enabled"))
+        assertEquals(1, count(hasText("The relay did not answer. Try again.")))
+        assertEquals(1, count(hasText(TURNING_OFF)))
+        assertShown(on = false)
     }
 
     @Test fun aFailedBackgroundRefreshShowsNoErrorAndTheNextOneWorks() {
@@ -290,7 +313,7 @@ class AccountCopySwitchTest {
         waitForAnswer()
         assertEquals(false, JSONObject(copyRequests.single()).get("enabled"))
         assertEquals(1, count(hasText(TURNING_OFF)))
-        assertShown(on = true)
+        assertShown(on = false)
     }
 
     @Test fun aFailedRequestKeepsTheOldStateAndShowsOnlyItsSentence() {

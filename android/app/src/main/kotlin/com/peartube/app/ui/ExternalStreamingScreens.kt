@@ -1916,7 +1916,8 @@ fun ExternalStreamingSettingsSection(
 
 /**
  * Shows the account copy state that the engine reports. Hidden on an older engine, and without a saved relay
- * unless a removal still runs.
+ * unless a removal still runs. A removal can wait for ever for a lost relay, so a new relay can be turned on
+ * during it.
  */
 @Composable
 internal fun AccountCopySwitch(model: AppModel, relay: ExternalHomeRelayConfig, enabled: Boolean) {
@@ -1936,8 +1937,8 @@ internal fun AccountCopySwitch(model: AppModel, relay: ExternalHomeRelayConfig, 
     }
     HardwareToggleLine(
         title = "Keep my account in sync through this relay",
-        checked = state != AccountCopyState.OFF,
-        enabled = enabled && !copyBusy,
+        checked = state == AccountCopyState.ON,
+        enabled = enabled && !copyBusy && relay.url.isNotBlank(),
         subtitle = if (state == AccountCopyState.REMOVING) {
             "Turning off. This finishes when the relay is online."
         } else {

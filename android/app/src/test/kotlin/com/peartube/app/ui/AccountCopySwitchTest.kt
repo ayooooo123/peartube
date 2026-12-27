@@ -6,6 +6,7 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsEnabled
@@ -24,9 +25,10 @@ import com.peartube.app.AccountCopyState
 import com.peartube.app.AppModel
 import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.ExternalStreamingConfig
-import com.peartube.app.ShadowNoEngineBridge
 import com.peartube.app.Status
 import com.peartube.app.accountCopyErrorText
+import com.peartube.shared.EngineBridge
+import com.peartube.shared.WorkerException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
@@ -46,6 +48,8 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
 import java.io.File
 import java.io.IOException
 import java.net.InetAddress
@@ -56,6 +60,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
+import kotlin.coroutines.Continuation
 
 private const val LABEL = "Keep my account in sync through this relay"
 private const val HELP = "Your devices can sync while the others are off. The relay cannot read your account."
@@ -64,10 +69,26 @@ private const val GENERAL = "That did not work. Try again."
 private const val OTHER_ACCOUNT = "This relay already keeps another account."
 private const val SECOND = "https://second.example"
 
+/** An engine that can only start, and only when a test names the channel that it opens. */
+@Implements(value = EngineBridge::class, isInAndroidSdk = false)
+class ShadowStartingEngineBridge {
+    @Implementation
+    @Suppress("UNUSED_PARAMETER")
+    fun call(method: String, params: JSONObject, continuation: Continuation<Any?>): Any? {
+        val opened = channel
+        if (method != "start" || opened == null) throw WorkerException("not in this test: $method")
+        return JSONObject().put("channel", opened)
+    }
+
+    companion object {
+        @Volatile var channel: String? = null
+    }
+}
+
 /** The account copy switch in the Home Relay tray, against a local stand-in for the engine. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29], application = Application::class, qualifiers = "w390dp-h1600dp-xhdpi",
-    shadows = [ShadowNoEngineBridge::class], instrumentedPackages = ["com.peartube.shared"])
+    shadows = [ShadowStartingEngineBridge::class], instrumentedPackages = ["com.peartube.shared"])
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class AccountCopySwitchTest {
     @get:Rule val rule = createEmptyComposeRule()
@@ -162,6 +183,7 @@ class AccountCopySwitchTest {
         copyGate.countDown()
         readGate.countDown()
         saveGate.countDown()
+        ShadowStartingEngineBridge.channel = null
         controller.pause().stop().destroy()
         model.onCleared()
         (model.field("scope") as CoroutineScope).cancel()
@@ -174,13 +196,13 @@ class AccountCopySwitchTest {
     }
 
     /** Draws the settings with an engine, before the first config read. */
-    private fun openSettings() {
+    private fun openSettings(content: @Composable () -> Unit = { ExternalStreamingSettingsSection(model) }) {
         val apiUrl = "http://127.0.0.1:${engine.localPort}"
         // Skip the start-up loads that a new apiUrl runs.
         model.javaClass.getDeclaredField("lastLoadedApiUrl").apply { isAccessible = true }.set(model, apiUrl)
         model.status.value = Status.from(JSONObject().put("apiUrl", apiUrl).put("channel", "a"))
         activity.setContent {
-            Column(Modifier.verticalScroll(rememberScrollState())) { ExternalStreamingSettingsSection(model) }
+            Column(Modifier.verticalScroll(rememberScrollState())) { content() }
         }
         waitForLoad() // the one that a new owner starts
         configReads = 0
@@ -205,6 +227,40 @@ class AccountCopySwitchTest {
         }
         rule.waitUntil(5_000) { rule.waitForIdle(); start.isCompleted }
         rule.waitForIdle()
+    }
+
+    /** A start of the engine that opens [channel]. The status of the app does not name it yet. */
+    private fun startOpens(channel: String) {
+        ShadowStartingEngineBridge.channel = channel
+        restartEngine()
+        assertEquals("the start", channel, model.worker.session.value.channel)
+        waitForLoad()
+    }
+
+    private fun showAccountKey(key: String) {
+        rule.runOnIdle { model.accountSyncStatus.value = model.accountSyncStatus.value.copy(accountKey = key) }
+        waitForLoad()
+    }
+
+    /**
+     * Account b opens in the order of the app: start, status, account key. [type] replaces the text that the field
+     * shows. The text of account a goes, and no later step drops the text of account b.
+     */
+    private fun onlyTheStartDropsText(type: (shown: String, text: String) -> Unit) {
+        startOpens("a")
+        showAccountKey("a".repeat(64))
+        type("https://relay.example", "https://a.example")
+        assertEquals("the text of a", 1, count(field("https://a.example")))
+        configReply = config("off", SECOND)
+        startOpens("b")
+        assertEquals("the text of a after the start of b", 0, count(field("https://a.example")))
+        type(SECOND, "https://b1.example")
+        changeAccount()
+        waitForLoad()
+        assertEquals("the text of b after its status", 1, count(field("https://b1.example")))
+        type("https://b1.example", "https://b2.example")
+        showAccountKey("b".repeat(64))
+        assertEquals("the text of b after its key", 1, count(field("https://b2.example")))
     }
 
     /** Taps the row if it is still there, then once more as a tap that the screen took before it changed. */
@@ -974,6 +1030,36 @@ class AccountCopySwitchTest {
         waitForLoad()
         assertEquals("the row returns", 1, count(hasText(LABEL)))
         assertEquals("the unsaved text after the read", 1, count(field("https://draft.example")))
+    }
+
+    @Test fun onlyTheStartOfAnotherAccountDropsTheRelayText() {
+        openTray(config("off"))
+        onlyTheStartDropsText { shown, text ->
+            rule.onNode(field(shown)).performTextReplacement(text)
+            rule.waitForIdle()
+        }
+    }
+
+    @Test fun onlyTheStartOfAnotherAccountDropsTheSourceText() {
+        openSettings { SourceSettings(model, onAdded = {}, providers = {}) }
+        onlyTheStartDropsText { _, text ->
+            if (count(hasSetTextAction()) == 0) rule.onNodeWithText("Add a source").performClick()
+            rule.onNode(hasSetTextAction()).performTextReplacement(text)
+            rule.waitForIdle()
+        }
+    }
+
+    @Test fun reviewNewDraftBetweenStatusAndKey() {
+        openTray(config("off"))
+        showAccountKey("a".repeat(64))
+        configReply = config("off", SECOND)
+        changeAccount()
+        waitForLoad()
+        rule.onNode(field(SECOND)).performTextReplacement("https://newdraft.example")
+        rule.waitForIdle()
+        assertEquals(1, count(field("https://newdraft.example")))
+        showAccountKey("b".repeat(64))
+        assertEquals("B's draft after B's key arrives", 1, count(field("https://newdraft.example")))
     }
 
     @Test fun reviewOlderEngineAfterRestart() {

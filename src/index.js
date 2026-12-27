@@ -20,7 +20,7 @@ import { createMeta } from './node/meta.js'
 import { createCatalog } from './node/catalog.js'
 import { createAccountSync } from './node/account.js'
 import { createNodeRuntime } from './node/runtime.js'
-import { claimChannel, createWriterChanges, overlayDeviceNames } from './node/devices.js'
+import { claimChannel, createWriterChanges, listDevices } from './node/devices.js'
 import { createDevicePairing } from './node/pairing.js'
 import { createMigrator } from './node/migrate.js'
 import { attachCoreAnomalyWatch } from './node/core-watch.js'
@@ -272,7 +272,7 @@ async function openNode(
     ])
     const ch = ctx.channel.channel
     const access = isGuest ? null : ctx.identity.epochAccess(ep, ctx.channel.primaryKey)
-    const writers = isGuest ? [] : await overlayDeviceNames(ctx, rawWriters)
+    const writers = isGuest ? [] : await listDevices(ctx, rawWriters, role)
     return {
       channel: isGuest ? '' : ctx.channel.primaryKey,
       founded: ctx.identity.foundedKey() || '',

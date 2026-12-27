@@ -4591,8 +4591,13 @@ final class AppModel: ObservableObject {
     }
     func revokeLinkedWriter(_ writerKey: String) async {
         do {
-            _ = try await worker?.request("revokeWriter", ["writer": writerKey, "purgeEntries": false])
-            notice = "Removed. If someone else has this device, they may still get back in."
+            let res = try await worker?.request("revokeWriter", ["writer": writerKey, "purgeEntries": false]) as? [String: Any] ?? [:]
+            let unfinished = res.string("unfinished")
+            if unfinished.isEmpty {
+                notice = "Removed. If someone else has this device, they may still get back in."
+            } else {
+                self.error = unfinished
+            }
             await refresh()
         } catch { self.error = error.localizedDescription }
     }

@@ -382,6 +382,12 @@ export async function createAccountSync(ctx) {
     return { revoked: true, writer: wHex }
   }
 
+  // Whether the account removed this writer, by the records this device holds.
+  async function isRevoked(wHex) {
+    if (!accountBee) throw new Error('Account sync unavailable while locked or suspended')
+    return Boolean(await accountBee.view.get(b4a.from(`revoked/${wHex}`), { timeout: 5_000 }))
+  }
+
   async function readStateMaps() {
     if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) throw new Error('Vault is locked')
     await serial(() => openUnlocked())
@@ -511,6 +517,7 @@ export async function createAccountSync(ctx) {
     mergePlan,
     claimDevice,
     revokeWriter,
+    isRevoked,
     state,
     status,
     localWriterKey,

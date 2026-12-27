@@ -1448,10 +1448,12 @@ class AppModel(private val app: Application) {
     val accountCopyError = MutableStateFlow<String?>(null)
     /** Decides which config replies reach [externalConfig] and [accountCopyError]. */
     private val configReads = ExternalConfigReads()
-    /** What is known of the open account: the channel of the engine start, the channel of the status, the key. */
-    private var openAccount = listOf("", "", "")
-    /** The account that unsaved text in the external settings is for. A restart with the same account keeps it. */
-    val externalDraftAccount = MutableStateFlow<List<String>>(emptyList())
+    /** The channel that the last status named, and the one that the last engine start opened. */
+    private var namedChannels = listOf("", "")
+    /** The channel of the open account. */
+    private var openChannel = ""
+    /** Moves once when another account opens: unsaved text in the external settings belongs to one account. */
+    val externalDraftAccount = MutableStateFlow(0)
     val externalSearchState = MutableStateFlow(ExternalSearchState())
     val unifiedExternalSearch = MutableStateFlow(UnifiedExternalSearchState())
     val externalPlayBusy = MutableStateFlow(false)
@@ -11182,12 +11184,14 @@ class AppModel(private val app: Application) {
 
     /** Takes the settings of the previous account or engine off the screen, and loads those of the open one. */
     private fun onConfigOwner(owner: List<Any?>?) {
-        val account = listOf(worker.session.value.channel, status.value?.channel.orEmpty(), accountSyncStatus.value.accountKey)
-        // A part that is empty is not known yet, so it does not name another account.
-        if (openAccount.zip(account).any { (old, new) -> old.isNotEmpty() && new.isNotEmpty() && old != new }) {
-            externalDraftAccount.value = account
-        }
-        openAccount = openAccount.zip(account) { old, new -> new.ifEmpty { old } }
+        // The channel names the account. The start knows a new one first, and the status repeats it later: until then
+        // the status still names the old one. The account key follows later still, and says nothing new.
+        val named = listOf(status.value?.channel.orEmpty(), worker.session.value.channel)
+            .zip(namedChannels) { new, old -> new.ifEmpty { old } }
+        val opened = named.zip(namedChannels).lastOrNull { (new, old) -> new != old }?.first ?: openChannel
+        if (openChannel.isNotEmpty() && opened != openChannel) externalDraftAccount.value++
+        openChannel = opened
+        namedChannels = named
         if (configReads.belongsTo(owner)) return
         configReads.withdraw()
         externalConfig.value = null

@@ -458,6 +458,12 @@ class TvBrowseScreensTest private constructor(private val compose: ComposeTestRu
         return model
     }
 
+    /** The film on the focused card. The card says more once its wide art is there, so its whole text can change in place. */
+    private fun focusedFilm(): String {
+        val said = focusedText()
+        return names.singleOrNull { it in said } ?: throw AssertionError("no film has the focus: $said")
+    }
+
     @Test
     fun aTabChosenFromAPhoneTakesTheFocusFromTheOldPage() {
         val model = model()
@@ -502,18 +508,17 @@ class TvBrowseScreensTest private constructor(private val compose: ComposeTestRu
         show { TvRootScreen(model = model) }
         pumpUntil("a filter has the focus") { runCatching { "Movies (12)" in focusedText() }.getOrDefault(false) }
         press(Key.DirectionDown)
-        val first = focusedText()
-        assertTrue(first, names.any { it in first })
+        val first = focusedFilm()
         press(Key.DirectionRight)
         Thread.sleep(300)
         rule.waitForIdle()
         capture("tv-library")
-        val second = focusedText()
-        assertTrue(second, second != first)
+        val second = focusedFilm()
+        assertTrue("Right moves on from $first", second != first)
         press(Key.DirectionDown)
-        assertTrue(focusedText(), focusedText() != second)
+        assertTrue("Down moves on from $second", focusedFilm() != second)
         press(Key.DirectionUp)
-        assertEquals(second, focusedText())
+        assertEquals(second, focusedFilm())
     }
 
     @Test
@@ -524,12 +529,16 @@ class TvBrowseScreensTest private constructor(private val compose: ComposeTestRu
         press(Key.DirectionDown)
         press(Key.DirectionRight)
         press(Key.DirectionRight)
+        val before = focusedFilm()
         press(Key.DirectionRight)
-        val left = focusedText()
+        val left = focusedFilm()
         rule.runOnIdle { model.openTitleDetail(imdbId = imdb(3), type = "movie", fallbackTitle = names[3]) }
         rule.waitForIdle()
         rule.runOnIdle { model.navigateBack() }
-        pumpUntil("the focus is back on $left") { runCatching { focusedText() == left }.getOrDefault(false) }
+        pumpUntil("the focus is back on $left") { runCatching { focusedFilm() == left }.getOrDefault(false) }
+        // The shelves below have this film too, but after another one.
+        press(Key.DirectionLeft)
+        assertEquals("the same row", before, focusedFilm())
     }
 
     // The account page reads the receiver setting from the app.

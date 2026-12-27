@@ -1933,7 +1933,7 @@ struct LoopbackApi {
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             if let errObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let msg = errObj["error"] as? String, !msg.isEmpty {
-                throw AppFailure(msg)
+                throw AppFailure(msg, code: errObj["code"] as? String)
             }
             throw AppFailure("Peer engine answered HTTP \(http.statusCode)")
         }
@@ -1982,7 +1982,7 @@ struct LoopbackApi {
         do {
             return try await transport.controlCallRaw(mapped.method, params: mapped.params)
         } catch {
-            throw AppFailure(error.localizedDescription)
+            throw AppFailure(error.localizedDescription, code: (error as? WorkerError)?.code)
         }
     }
 }
@@ -2041,6 +2041,7 @@ func mapLoopbackRouteToHRPC(
     case ("GET", "/v1/external/config"): return ("external.config.get", [:])
     case ("PUT", "/v1/external/config"): return ("external.config.put", payload)
     case ("POST", "/v1/external/test"): return ("external.test", payload)
+    case ("POST", "/v1/external/account-copy"): return ("external.account-copy", payload)
     case ("POST", "/v1/external/search"): return ("external.search", payload)
     case ("POST", "/v1/external/resolve"): return ("external.resolve", payload)
     case ("POST", "/v1/external/refresh"): return ("external.refresh", payload)

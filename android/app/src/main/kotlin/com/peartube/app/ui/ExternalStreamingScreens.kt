@@ -35,8 +35,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -59,6 +61,10 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import com.peartube.app.AccountCopyState
 import com.peartube.app.AppModel
 import com.peartube.app.DebridProviderType
 import com.peartube.app.EXTERNAL_MAX_RESOLUTIONS
@@ -66,6 +72,7 @@ import com.peartube.app.Entry
 import com.peartube.app.ExternalCandidate
 import com.peartube.app.ExternalDebridConfig
 import com.peartube.app.ExternalGlobalHit
+import com.peartube.app.ExternalHomeRelayConfig
 import com.peartube.app.ExternalIndexerConfig
 import com.peartube.app.ExternalStreamingConfig
 import com.peartube.app.ExternalTorrentConfig
@@ -73,6 +80,7 @@ import com.peartube.app.ExternalUsenetServerConfig
 import com.peartube.app.IndexerProviderType
 import com.peartube.app.Screen
 import com.peartube.shared.formatBytes
+import kotlinx.coroutines.delay
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
@@ -819,20 +827,54 @@ private sealed interface StreamingTrayState {
 fun ExternalStreamingSettingsSection(
     model: AppModel,
 ) {
+    val account by model.externalDraftAccount.collectAsState()
+    val tray = remember { mutableStateOf<StreamingTrayState?>(null) }
+    LaunchedEffect(account) {
+        // These two hold an item of the previous account.
+        if (tray.value is StreamingTrayState.EditDebrid || tray.value is StreamingTrayState.EditIndexer) tray.value = null
+    }
+    // Another account drops the unsaved text, but the open tray stays.
+    key(account) { ExternalStreamingSettings(model, tray) }
+}
+
+/** Reads the external config every 5 seconds while there is none and the app is on screen. */
+@Composable
+internal fun RetryExternalConfig(model: AppModel) {
+    val config by model.externalConfig.collectAsState()
+    if (config != null) return
+    val lifecycle = LocalLifecycleOwner.current
+    LaunchedEffect(lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                delay(5_000)
+                model.refreshAccountCopy()
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExternalStreamingSettings(model: AppModel, tray: MutableState<StreamingTrayState?>) {
+    RetryExternalConfig(model)
     val config by model.externalConfig.collectAsState()
     val appSettings by model.settings.collectAsState()
-    val busy by model.externalConfigBusy.collectAsState()
+    val saving by model.externalConfigBusy.collectAsState()
+    val busy = saving || config == null
     val configError by model.externalConfigError.collectAsState()
     val configMessage by model.externalConfigMessage.collectAsState()
     val testBusy by model.externalTestBusy.collectAsState()
     val testResult by model.externalTestResult.collectAsState()
 
     val current = config ?: ExternalStreamingConfig()
+    // The form fields start from the last config of this account, so a restart of the engine keeps unsaved text.
+    val lastConfig = remember { mutableStateOf(current) }
+    LaunchedEffect(config) { config?.let { lastConfig.value = it } }
+    val form = config ?: lastConfig.value
     val caps = current.capabilities
     val privateRouting = appSettings.privateRouting
     val clipboard = LocalClipboardManager.current
 
-    var activeTray by remember { mutableStateOf<StreamingTrayState?>(null) }
+    var activeTray by tray
     var testingKey by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(testBusy) {
         if (!testBusy) testingKey = null
@@ -1437,7 +1479,7 @@ fun ExternalStreamingSettingsSection(
                     Text(res.detail, color = if (res.ok) Accent else Danger, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                 }
                 HeroPrimaryButton(
-                    text = if (busy) "Saving…" else "Save ${DebridProviderType.labelFor(selectedType)}",
+                    text = if (saving) "Saving…" else "Save ${DebridProviderType.labelFor(selectedType)}",
                     enabled = !busy && keyDraft.isNotBlank(),
                     shape = PillShape,
                     onClick = {
@@ -1577,7 +1619,7 @@ fun ExternalStreamingSettingsSection(
                     Text(res.detail, color = if (res.ok) Accent else Danger, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                 }
                 HeroPrimaryButton(
-                    text = if (busy) "Saving…" else "Save ${typeObj.label}",
+                    text = if (saving) "Saving…" else "Save ${typeObj.label}",
                     enabled = !busy && canSave,
                     shape = PillShape,
                     onClick = {
@@ -1646,12 +1688,12 @@ fun ExternalStreamingSettingsSection(
         }
 
         StreamingTrayState.BitTorrent -> {
-            var enabled by remember(current.torrent) { mutableStateOf(current.torrent.enabled) }
-            var cacheMb by remember(current.torrent) { mutableStateOf(current.torrent.cacheMaxMb.toString()) }
-            var maxConn by remember(current.torrent) { mutableStateOf(current.torrent.maxConnections.toString()) }
-            var seeding by remember(current.torrent) { mutableStateOf(current.torrent.seedingEnabled) }
-            var dht by remember(current.torrent) { mutableStateOf(current.torrent.dhtEnabled) }
-            var engineUrl by remember(current.torrent) { mutableStateOf(current.torrent.engineUrl) }
+            var enabled by remember(form.torrent) { mutableStateOf(form.torrent.enabled) }
+            var cacheMb by remember(form.torrent) { mutableStateOf(form.torrent.cacheMaxMb.toString()) }
+            var maxConn by remember(form.torrent) { mutableStateOf(form.torrent.maxConnections.toString()) }
+            var seeding by remember(form.torrent) { mutableStateOf(form.torrent.seedingEnabled) }
+            var dht by remember(form.torrent) { mutableStateOf(form.torrent.dhtEnabled) }
+            var engineUrl by remember(form.torrent) { mutableStateOf(form.torrent.engineUrl) }
             val btTest = testResult?.takeIf { it.first == "torrent" }?.second
 
             DynamicInstrumentTray(
@@ -1703,7 +1745,7 @@ fun ExternalStreamingSettingsSection(
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     HeroPrimaryButton(
-                        text = if (busy) "Saving…" else "Save BitTorrent",
+                        text = if (saving) "Saving…" else "Save BitTorrent",
                         enabled = !busy,
                         shape = PillShape,
                         onClick = {
@@ -1739,9 +1781,9 @@ fun ExternalStreamingSettingsSection(
             var user by remember { mutableStateOf("") }
             var pass by remember { mutableStateOf("") }
             var tls by remember { mutableStateOf(true) }
-            var bridgeEnabled by remember(current.usenet.bridge) { mutableStateOf(current.usenet.bridge.enabled) }
-            var bridgeType by remember(current.usenet.bridge) { mutableStateOf(current.usenet.bridge.type.ifBlank { "nzbdav" }) }
-            var bridgeUrl by remember(current.usenet.bridge) { mutableStateOf(current.usenet.bridge.url) }
+            var bridgeEnabled by remember(form.usenet.bridge) { mutableStateOf(form.usenet.bridge.enabled) }
+            var bridgeType by remember(form.usenet.bridge) { mutableStateOf(form.usenet.bridge.type.ifBlank { "nzbdav" }) }
+            var bridgeUrl by remember(form.usenet.bridge) { mutableStateOf(form.usenet.bridge.url) }
             var bridgeKey by remember { mutableStateOf("") }
 
             DynamicInstrumentTray(
@@ -1784,7 +1826,7 @@ fun ExternalStreamingSettingsSection(
                         if (port == "563" && !it) port = "119" else if (port == "119" && it) port = "563"
                     }
                     HeroPrimaryButton(
-                        text = if (busy) "Saving…" else "Add NNTP Server",
+                        text = if (saving) "Saving…" else "Add NNTP Server",
                         enabled = !busy && host.isNotBlank(),
                         shape = PillShape,
                         onClick = {
@@ -1823,7 +1865,7 @@ fun ExternalStreamingSettingsSection(
                         modifier = Modifier.fillMaxWidth(),
                     )
                     HeroPrimaryButton(
-                        text = if (busy) "Saving…" else "Save Bridge",
+                        text = if (saving) "Saving…" else "Save Bridge",
                         enabled = !busy,
                         shape = PillShape,
                         onClick = {
@@ -1840,8 +1882,13 @@ fun ExternalStreamingSettingsSection(
         }
 
         StreamingTrayState.HomeRelay -> {
-            var enabled by remember(current.homeRelay) { mutableStateOf(current.homeRelay.enabled) }
-            var url by remember(current.homeRelay) { mutableStateOf(current.homeRelay.url) }
+            val savedUrl = current.homeRelay.url
+            var enabled by remember(form.homeRelay.enabled) { mutableStateOf(form.homeRelay.enabled) }
+            // What the person typed. Null: the field follows the saved address.
+            var draft by remember { mutableStateOf<String?>(null) }
+            val url = draft ?: savedUrl
+            val edited = url.trim() != savedUrl.trim()
+            LaunchedEffect(draft, savedUrl) { if (!edited && config != null) draft = null }
             var token by remember { mutableStateOf("") }
             val hrTest = testResult?.takeIf { it.first == "homeRelay" }?.second
 
@@ -1853,7 +1900,7 @@ fun ExternalStreamingSettingsSection(
                 HardwareToggleLine("Delegate saves to Home Relay", enabled, !busy) { enabled = it }
                 OutlinedTextField(
                     value = url,
-                    onValueChange = { url = it },
+                    onValueChange = { draft = it },
                     singleLine = true,
                     label = { Text("Home Relay URL") },
                     placeholder = { Text("http://192.168.1.20:8174") },
@@ -1880,7 +1927,7 @@ fun ExternalStreamingSettingsSection(
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     HeroPrimaryButton(
-                        text = if (busy) "Saving…" else "Save Home Relay",
+                        text = if (saving) "Saving…" else "Save Home Relay",
                         enabled = !busy,
                         shape = PillShape,
                         onClick = {
@@ -1901,11 +1948,49 @@ fun ExternalStreamingSettingsSection(
                         },
                     )
                 }
+                // A tap acts on the saved relay, so the switch waits while the field shows another address.
+                AccountCopySwitch(model, current.homeRelay, enabled = !busy && !edited)
             }
         }
 
         null -> Unit
     }
+}
+
+/**
+ * Shows the account copy state that the engine reports. Hidden on an older engine, and without a saved relay
+ * unless a removal still runs. A removal can wait for ever for a lost relay, so a new relay can be turned on
+ * during it.
+ */
+@Composable
+internal fun AccountCopySwitch(model: AppModel, relay: ExternalHomeRelayConfig, enabled: Boolean) {
+    val state = relay.accountCopy ?: return
+    if (relay.url.isBlank() && state != AccountCopyState.REMOVING) return
+    val copyBusy by model.accountCopyBusy.collectAsState()
+    val error by model.accountCopyError.collectAsState()
+    val lifecycle = LocalLifecycleOwner.current
+    LaunchedEffect(lifecycle) {
+        // Outside the repeated block: a return to the app keeps an error that the person has not seen.
+        model.clearAccountCopyError()
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                model.refreshAccountCopy()
+                delay(5_000)
+            }
+        }
+    }
+    HardwareToggleLine(
+        title = "Keep my account in sync through this relay",
+        checked = state == AccountCopyState.ON,
+        enabled = enabled && !copyBusy && relay.url.isNotBlank(),
+        subtitle = if (state == AccountCopyState.REMOVING) {
+            "The relay may still have a copy of your account."
+        } else {
+            "Your devices can sync while the others are off. The relay cannot read your account."
+        },
+        onToggle = model::setAccountCopy,
+    )
+    error?.let { Text(it, color = Danger, fontSize = 12.sp, fontWeight = FontWeight.Medium) }
 }
 
 @Composable

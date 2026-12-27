@@ -3,6 +3,7 @@ import Foundation
 
 struct WorkerError: LocalizedError {
     let message: String
+    var code: String? = nil
     var errorDescription: String? { message }
 }
 

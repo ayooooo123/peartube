@@ -445,14 +445,56 @@ struct TorrentEngineConfig: Decodable, Hashable {
     }
 }
 
+enum AccountCopyState: String, Decodable {
+    case off, on, removing
+}
+
+struct AccountCopyReply: Decodable {
+    let accountCopy: AccountCopyState
+}
+
+/// The sentence for a refused account copy. The Rust engine sends the code only inside its message.
+func accountCopyErrorText(_ error: Error) -> String {
+    let texts = [
+        "NO_TOKEN": "Add the relay token first.",
+        "INSECURE_URL": "Use a secure (https) address for this relay.",
+        "RELAY_UNREACHABLE": "The relay did not answer. Try again.",
+        "RELAY_TOO_OLD": "Update the relay first.",
+        "WRONG_RELAY": "This is not the relay you set up. Check the address.",
+        "OTHER_ACCOUNT": "This relay already keeps another account.",
+        "LOCKED": "Unlock PearTube, or link this device again if it was removed."
+    ]
+    if let code = (error as? AppFailure)?.code, let text = texts[code] { return text }
+    let words = error.localizedDescription.split { !($0.isLetter || $0.isNumber || $0 == "_") }
+    return words.lazy.compactMap { texts[String($0)] }.first ?? "That did not work. Try again."
+}
+
 struct HomeRelayConfig: Decodable, Hashable {
     var enabled: Bool = false
     var url: String = ""
     var hasApiToken: Bool = false
     var apiTokenPreview: String = ""
+    /// `nil` when the engine is too old to keep an account copy.
+    var accountCopy: AccountCopyState?
+
+    /// A removal stays visible after the relay itself is deleted, because the old relay may not know yet.
+    var showsAccountCopy: Bool { accountCopy == .removing || (accountCopy != nil && !url.isEmpty) }
+    /// A removal shows as off, because the person chose off.
+    var accountCopyIsOn: Bool { accountCopy == .on }
+    var accountCopyHelp: String {
+        accountCopy == .removing
+            ? "The relay may still have a copy of your account."
+            : "Your devices can sync while the others are off. The relay cannot read your account."
+    }
+    /// A pending removal never blocks a new relay: the engine keeps the old removal open by itself. A tap acts on the
+    /// saved address, so it has to wait while the address field shows another one.
+    func canChangeAccountCopy(draft: String) -> Bool { !url.isEmpty && isSavedAddress(draft) }
+    private func isSavedAddress(_ draft: String) -> Bool {
+        draft.trimmingCharacters(in: .whitespacesAndNewlines) == url
+    }
 
     enum CodingKeys: String, CodingKey {
-        case enabled, url, hasApiToken, apiTokenPreview
+        case enabled, url, hasApiToken, apiTokenPreview, accountCopy
     }
 
     init(enabled: Bool = false, url: String = "", hasApiToken: Bool = false, apiTokenPreview: String = "") {
@@ -465,9 +507,11 @@ struct HomeRelayConfig: Decodable, Hashable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? false
-        self.url = (try? c.decodeIfPresent(String.self, forKey: .url)) ?? ""
+        // An address of only spaces is no address.
+        self.url = ((try? c.decodeIfPresent(String.self, forKey: .url)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         self.hasApiToken = (try? c.decodeIfPresent(Bool.self, forKey: .hasApiToken)) ?? false
         self.apiTokenPreview = (try? c.decodeIfPresent(String.self, forKey: .apiTokenPreview)) ?? ""
+        self.accountCopy = (try? c.decodeIfPresent(AccountCopyState.self, forKey: .accountCopy)) ?? nil
     }
 
     func toPayload(apiTokenOverride: String? = nil) -> [String: Any] {
@@ -1723,6 +1767,195 @@ struct ExternalSourcesRequest: Identifiable, Hashable {
     }
 }
 
+/// One config reply, with the engine session and the account that gave it.
+struct ExternalSettings: Equatable {
+    let config: ExternalStreamingConfig
+    let owner: UUID
+    /// The channel key, or empty when the engine has no channel. It stays the same when the engine restarts.
+    let account: String
+}
+
+/// The text and switches that wait for a Save button. Each field follows its own saved value until the person edits it.
+struct ExternalSettingsForm {
+    enum Group { case bridge, torrent, homeRelay }
+
+    struct Fields: Equatable {
+        var bridgeEnabled: Bool
+        var bridgeType: UsenetBridgeKind
+        var bridgeUrl: String
+        var bridgeApiKey = ""
+        var torrentEnabled: Bool
+        var torrentEngineUrl: String
+        var torrentCacheMaxMb: String
+        var torrentMaxConnections: Int
+        var torrentSeedingEnabled: Bool
+        var torrentMaxUploadKbps: String
+        var torrentSeedRatioLimit: String
+        var torrentDhtEnabled: Bool
+        var homeRelayEnabled: Bool
+        var homeRelayUrl: String
+        var homeRelayToken = ""
+
+        init(_ config: ExternalStreamingConfig = ExternalStreamingConfig()) {
+            let bridge = config.usenet.bridge
+            bridgeEnabled = bridge.enabled
+            bridgeType = UsenetBridgeKind(rawValue: bridge.type.lowercased()) ?? .nzbdav
+            bridgeUrl = bridge.url
+            let torrent = config.torrent
+            torrentEnabled = torrent.enabled
+            torrentEngineUrl = torrent.engineUrl
+            torrentCacheMaxMb = String(max(64, min(32768, torrent.cacheMaxMb)))
+            torrentMaxConnections = max(8, min(256, torrent.maxConnections))
+            torrentSeedingEnabled = torrent.seedingEnabled
+            torrentMaxUploadKbps = String(max(0, min(1_000_000, torrent.maxUploadKbps)))
+            torrentSeedRatioLimit = String(format: "%.1f", max(0.0, min(100.0, torrent.seedRatioLimit)))
+            torrentDhtEnabled = torrent.dhtEnabled
+            homeRelayEnabled = config.homeRelay.enabled
+            homeRelayUrl = config.homeRelay.url
+        }
+
+        /// Takes the new value for each field that still holds the old one.
+        fileprivate mutating func follow(_ group: Group, from old: Fields, to new: Fields) {
+            switch group {
+            case .bridge:
+                Self.follow(&bridgeEnabled, old.bridgeEnabled, new.bridgeEnabled)
+                Self.follow(&bridgeType, old.bridgeType, new.bridgeType)
+                Self.followText(&bridgeUrl, old.bridgeUrl, new.bridgeUrl)
+                Self.follow(&bridgeApiKey, old.bridgeApiKey, new.bridgeApiKey)
+            case .torrent:
+                Self.follow(&torrentEnabled, old.torrentEnabled, new.torrentEnabled)
+                Self.followText(&torrentEngineUrl, old.torrentEngineUrl, new.torrentEngineUrl)
+                Self.followText(&torrentCacheMaxMb, old.torrentCacheMaxMb, new.torrentCacheMaxMb)
+                Self.follow(&torrentMaxConnections, old.torrentMaxConnections, new.torrentMaxConnections)
+                Self.follow(&torrentSeedingEnabled, old.torrentSeedingEnabled, new.torrentSeedingEnabled)
+                Self.followText(&torrentMaxUploadKbps, old.torrentMaxUploadKbps, new.torrentMaxUploadKbps)
+                Self.followText(&torrentSeedRatioLimit, old.torrentSeedRatioLimit, new.torrentSeedRatioLimit)
+                Self.follow(&torrentDhtEnabled, old.torrentDhtEnabled, new.torrentDhtEnabled)
+            case .homeRelay:
+                Self.follow(&homeRelayEnabled, old.homeRelayEnabled, new.homeRelayEnabled)
+                Self.followText(&homeRelayUrl, old.homeRelayUrl, new.homeRelayUrl)
+                Self.follow(&homeRelayToken, old.homeRelayToken, new.homeRelayToken)
+            }
+        }
+
+        private static func follow<T: Equatable>(_ field: inout T, _ old: T, _ new: T) {
+            if field == old { field = new }
+        }
+
+        private static func followText(_ field: inout String, _ old: String, _ new: String) {
+            let space = CharacterSet.whitespacesAndNewlines
+            if field.trimmingCharacters(in: space) == old.trimmingCharacters(in: space) { field = new }
+        }
+    }
+
+    var draft = Fields()
+    private var saved = Fields()
+    /// The owner of the settings that the form shows.
+    private(set) var owner: UUID?
+    private var account: String?
+
+    /// Returns true when another account replaced the one in the form; its unsaved text is gone then. Withdrawn
+    /// settings change nothing here: only the next reply tells whether the account is still the same.
+    @discardableResult
+    mutating func follow(_ settings: ExternalSettings?) -> Bool {
+        guard let settings else { return false }
+        let next = Fields(settings.config)
+        let otherAccount = account != nil && account != settings.account
+        if account == settings.account {
+            for group in [Group.bridge, .torrent, .homeRelay] { draft.follow(group, from: saved, to: next) }
+        } else {
+            draft = next
+        }
+        saved = next
+        owner = settings.owner
+        account = settings.account
+        return otherAccount
+    }
+
+    /// The engine can store a value in another form, so the fields that were sent take the saved value. Text typed
+    /// during the save is a new draft. `settings` is nil when the saved values are not known yet.
+    mutating func saveEnded(_ group: Group, sent: Fields, settings: ExternalSettings?) {
+        switch group {
+        case .bridge: if draft.bridgeApiKey == sent.bridgeApiKey { draft.bridgeApiKey = "" }
+        case .homeRelay: if draft.homeRelayToken == sent.homeRelayToken { draft.homeRelayToken = "" }
+        case .torrent: break
+        }
+        guard let settings, settings.account == account else { return }
+        follow(settings)
+        draft.follow(group, from: sent, to: saved)
+    }
+}
+
+/// The config on screen. Every reply replaces it whole or not at all, so the relay address and the account copy
+/// state always come from the same answer.
+struct ExternalConfigSnapshot {
+    struct Read {
+        fileprivate let number: Int
+        fileprivate let owner: UUID
+    }
+
+    /// `nil` from a change of the owner until the first good reply of the new one.
+    private(set) var settings: ExternalSettings?
+    /// Names the opened engine and its account. The relay address alone does not tell two accounts apart.
+    private(set) var owner = UUID()
+    private var account = ""
+    private var lastStarted = 0
+    private var lastApplied = 0
+    /// Reads up to this number began before a tap or a save started or ended.
+    private var lastOvertaken = 0
+    private var refusal: (text: String, owner: UUID, url: String)?
+
+    /// The sentence for the last tap, while the screen still shows the owner and the relay of that tap.
+    var refusalText: String? {
+        guard let refusal, refusal.owner == owner, refusal.url == settings?.config.homeRelay.url else { return nil }
+        return refusal.text
+    }
+
+    mutating func startRead() -> Read {
+        lastStarted += 1
+        return Read(number: lastStarted, owner: owner)
+    }
+
+    func isOvertaken(_ read: Read) -> Bool { read.owner != owner || read.number <= lastOvertaken }
+    func accepts(_ read: Read) -> Bool { !isOvertaken(read) && read.number > lastApplied }
+
+    mutating func apply(_ next: ExternalStreamingConfig, from read: Read) -> Bool {
+        guard accepts(read) else { return false }
+        lastApplied = read.number
+        settings = ExternalSettings(config: next, owner: owner, account: account)
+        dropForeignRefusal()
+        return true
+    }
+
+    /// A tap or a save starts.
+    mutating func changeStarted() {
+        lastOvertaken = lastStarted
+        refusal = nil
+    }
+
+    mutating func changeEnded() { lastOvertaken = lastStarted }
+
+    /// Withdraws the settings of the old owner at once, so that nobody can tap or save them into the new account.
+    mutating func ownerChanged(account: String = "") {
+        owner = UUID()
+        self.account = account
+        settings = nil
+        refusal = nil
+    }
+
+    /// Whether a tap or a save on a screen with the settings of `screen` may go to the engine.
+    func isShown(to screen: UUID?) -> Bool { settings != nil && screen == owner }
+    mutating func refuse(_ text: String, owner: UUID, url: String) {
+        refusal = (text, owner, url)
+        dropForeignRefusal()
+    }
+
+    /// The old sentence must not come back when the old address does.
+    private mutating func dropForeignRefusal() {
+        if refusalText == nil { refusal = nil }
+    }
+}
+
 // MARK: - LoopbackApi External Streaming & Catalog Bindings
 
 /// LoopbackApi bindings for `/v1/external/config`, `/v1/external/search`, `/v1/external/resolve`, `/v1/external/play`, and `/v1/external/save`.
@@ -1740,6 +1973,11 @@ extension LoopbackApi {
         if let id, !id.isEmpty { payload["id"] = id }
         if let config, !config.isEmpty { payload["config"] = config }
         return try await postJSON("v1/external/test", body: payload, timeout: 20)
+    }
+
+    func setAccountCopy(_ enabled: Bool) async throws -> AccountCopyState {
+        let reply: AccountCopyReply = try await postJSON("v1/external/account-copy", body: ["enabled": enabled], timeout: 30)
+        return reply.accountCopy
     }
 
     func searchExternalStreams(

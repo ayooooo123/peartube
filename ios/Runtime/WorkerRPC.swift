@@ -239,7 +239,7 @@ final class WorkerRPCTransport: @unchecked Sendable {
                 }
             }
         } catch let err as RPCRemoteError {
-            throw WorkerError(message: err.message)
+            throw WorkerError(message: err.message, code: err.code)
         } catch {
             throw WorkerError(message: error.localizedDescription)
         }

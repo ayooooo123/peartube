@@ -373,6 +373,8 @@ pub struct PearTube {
     sealed_keys: HashSet<String>,
     /// Counts the switches to another account.
     account_links: u64,
+    /// On the app, not on the settings form: a request can outlive the screen that sent it.
+    pub(crate) account_copy: crate::external_api::AccountCopyRequest,
     last_synced_slsk_sig: String,
     pub entries: Vec<Entry>,
     pub catalog: Catalog,
@@ -1056,6 +1058,7 @@ impl PearTube {
             history_loaded: !initial_vault_locked,
             sealed_keys: HashSet::new(),
             account_links: 0,
+            account_copy: Default::default(),
             last_synced_slsk_sig: String::new(),
             entries: Vec::new(),
             catalog: Catalog::default(),
@@ -2369,12 +2372,14 @@ impl PearTube {
 
     /// `new_channel`: the user has just entered the channel, so a missing account is not a lost one.
     pub fn start_on(&mut self, settings: Settings, new_channel: bool, cx: &mut Context<Self>) {
+        let change = self.engine_change_starts(new_channel, cx);
         self.start = Some(cx.spawn(async move |this, cx| {
             let started = match worker() {
                 Ok(w) if new_channel => w.start_with_options(&settings, None, false).await.map(drop),
                 Ok(w) => w.start(&settings).await.map(drop),
                 Err(err) => Err(err),
             };
+            let _ = this.update(cx, |this, cx| this.engine_change_ended(change, cx));
             match started {
                 Ok(()) => {
                     refresh(&this, cx).await;
@@ -6462,6 +6467,7 @@ impl PearTube {
         self.add_modal = None;
         self.sources_picker = None;
         self.screen = Screen::Settings(Box::new(SettingsForm::new(&self.settings, window, cx)));
+        self.account_copy.owner_changed();
         self.load_soulseek_settings(window, cx);
         self.load_meta_sources(window, cx);
         self.load_external_config(window, cx);
@@ -6589,6 +6595,7 @@ impl PearTube {
         boot_settings.mnemonic = mnemonic.clone();
         let dev_name = local_device_name();
         let replace_account = self.onboarding_replaces;
+        let change = self.engine_change_starts(true, cx);
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
@@ -6606,6 +6613,7 @@ impl PearTube {
                 }
             };
             let start_res = w.start_founding(&boot_settings, replace_account).await;
+            let _ = this.update(cx, |this, cx| this.engine_change_ended(change, cx));
             keychain::zeroize_string(&mut boot_settings.mnemonic);
             if let Ok(st) = &start_res {
                 let _ = w.claim_device("", &mnemonic, &dev_name).await;
@@ -7032,6 +7040,7 @@ impl PearTube {
         self.pair_error = None;
         self.settings_link_open = false;
         self.account_links += 1;
+        let change = self.engine_change_starts(true, cx);
         self.sealed_keys.clear();
         personal_files::forget_all_held();
 
@@ -7111,6 +7120,7 @@ impl PearTube {
             let start_res = w
                 .start_linking(&boot_settings, &master_seed, None, false)
                 .await;
+            let _ = this.update(cx, |this, cx| this.engine_change_ended(change, cx));
             keychain::zeroize_string(&mut boot_settings.mnemonic);
 
             match start_res {

@@ -932,6 +932,7 @@ fn map_route_to_hrpc(method: &str, raw_path: &str, body: Option<&Value>) -> Opti
         ("GET", "/v1/external/config") => return Some(("external.config.get", json!({}))),
         ("PUT", "/v1/external/config") => return Some(("external.config.put", payload)),
         ("POST", "/v1/external/test") => return Some(("external.test", payload)),
+        ("POST", "/v1/external/account-copy") => return Some(("external.account-copy", payload)),
         ("POST", "/v1/external/search") => return Some(("external.search", payload)),
         ("POST", "/v1/external/resolve") => return Some(("external.resolve", payload)),
         ("POST", "/v1/external/refresh") => return Some(("external.refresh", payload)),

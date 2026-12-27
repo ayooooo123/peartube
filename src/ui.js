@@ -9439,7 +9439,8 @@ function renderChannels () {
           } }, 'Rename'),
           canRemove ? h('button', { class: 'btn quiet', onclick: e => act(e.currentTarget, async () => { S.identity = await api('/v1/identity/writers/' + w.key, { method: 'DELETE' }); render(); if (S.identity.unfinished) toast(S.identity.unfinished) }) }, 'Remove') : null))
     })
-      : [h('div', { class: 'empty' }, 'Only this relay writes to your channel.')]))
+      : [h('div', { class: 'empty' }, 'Only this relay writes to your channel.')]),
+    ...(ident && ident.devicesProblem ? [h('div', { class: 'empty', role: 'status' }, ident.devicesProblem)] : []))
     const vlt = S.vault
     if (vlt) {
       const hasPasskey = (vlt.slots || []).some(s => s.kind === 'passkey')

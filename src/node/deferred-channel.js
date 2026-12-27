@@ -168,9 +168,9 @@ function createDeferredChannel(ctx, primaryKey, openReal) {
       await whenReady()
       return live ? live.localRole() : null
     },
-    listWriters: async () => {
+    listWriters: async (opts) => {
       await whenReady()
-      return live ? live.listWriters() : []
+      return live ? live.listWriters(opts) : []
     },
     grantWriter: async (writerKey, opts) => (await requireLive()).grantWriter(writerKey, opts),
     revokeWriter: async (writerKey) => (await requireLive()).revokeWriter(writerKey),

@@ -20,7 +20,12 @@ import { createMeta } from './node/meta.js'
 import { createCatalog } from './node/catalog.js'
 import { createAccountSync } from './node/account.js'
 import { createNodeRuntime } from './node/runtime.js'
-import { claimChannel, createWriterChanges, listDevices } from './node/devices.js'
+import {
+  claimChannel,
+  createWriterChanges,
+  keepSelfDeviceLink,
+  listDevices
+} from './node/devices.js'
 import { createDevicePairing } from './node/pairing.js'
 import { createMigrator } from './node/migrate.js'
 import { attachCoreAnomalyWatch } from './node/core-watch.js'
@@ -231,6 +236,7 @@ async function openNode(
   ctx.telemetry = createTelemetry(ctx)
   ctx.account = await createAccountSync(ctx)
   undo.push(() => ctx.account.close())
+  keepSelfDeviceLink(ctx)
   ctx.sources = await createSources(ctx)
   ctx.offlineBoot.exit()
   ctx.meta = await createMeta(ctx)
@@ -272,7 +278,7 @@ async function openNode(
     ])
     const ch = ctx.channel.channel
     const access = isGuest ? null : ctx.identity.epochAccess(ep, ctx.channel.primaryKey)
-    const writers = isGuest ? [] : await listDevices(ctx, rawWriters, role)
+    const devices = isGuest ? { writers: [] } : await listDevices(ctx, rawWriters, role)
     return {
       channel: isGuest ? '' : ctx.channel.primaryKey,
       founded: ctx.identity.foundedKey() || '',
@@ -285,7 +291,7 @@ async function openNode(
         Boolean(ch?.writable || role === 'owner'),
       ...ctx.identity.vaultIdentityFields(),
       guest: isGuest,
-      writers,
+      ...devices,
       epoch: ep,
       ...(access ? { epochKey: access.epochKey, accessUri: access.accessUri } : {})
     }

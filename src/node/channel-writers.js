@@ -42,12 +42,18 @@ export function createChannelWriters(
       : null
   }
 
-  async function listWriters() {
+  // Without `strict`, a view that cannot be read gives the writers read so far.
+  async function listWriters({ strict = false } = {}) {
     if (isGuest) return []
     await applied(channel)
     const selfHex = b4a.toString(channel.local.key, 'hex')
     const out = new Map()
-    const primaryRevoked = Boolean(await viewGetBounded(b4a.from(`revoked/${primaryKey}`)))
+    const primaryRevokedKey = b4a.from(`revoked/${primaryKey}`)
+    const primaryRevoked = Boolean(
+      strict
+        ? await channel.view.get(primaryRevokedKey, { timeout: VIEW_READ_TIMEOUT_MS })
+        : await viewGetBounded(primaryRevokedKey)
+    )
     if (!primaryRevoked) {
       out.set(primaryKey, {
         key: primaryKey,
@@ -79,7 +85,7 @@ export function createChannelWriters(
         })
       }
     } catch (err) {
-      if (!isViewUnavailable(err)) throw err
+      if (strict || !isViewUnavailable(err)) throw err
     }
     return [...out.values()]
   }

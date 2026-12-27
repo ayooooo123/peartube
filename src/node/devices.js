@@ -9,16 +9,20 @@ const NOT_FINISHED = 'Not finished: that device may still change your account.'
 const VAULT_LOCKED = `${NOT_FINISHED} Unlock your account, then remove it again.`
 const KEY_UNKNOWN = `${NOT_FINISHED} PearTube does not know its account key yet.`
 const ACCOUNT_FAILED = `${NOT_FINISHED} Remove it again.`
+const RENAME_LOCKED = 'Unlock your account, then rename this device.'
+const RENAME_FAILED = 'Could not rename this device. Try again.'
+const DEVICES_PROBLEM =
+  'Some devices could not be read. A removed device that may still change your account can be missing from this list.'
 
-async function readAccountDevices(ctx) {
-  if (!ctx.account || ctx.identity.isVaultLocked() || !ctx.identity.idVault) return {}
-  try {
-    const st = await ctx.account.state()
-    return st?.devices && typeof st.devices === 'object' ? st.devices : {}
-  } catch {
-    return {}
-  }
-}
+// The account keeps two records about a device, by its channel writer key:
+// - `device:<key>` holds its private name and its account writer key. It stays after a removal: with that key, the
+//   account's own list of revoked writers says whether the removal is finished, also after a restart.
+// - `removed:<key>` says that an owner removed a device whose account writer key was not known. It is a record of its
+//   own, because one under `device:` could replace the device's record that arrives later.
+const removedRecord = (key) => `removed:${key}`
+
+const accountOpen = (ctx) =>
+  Boolean(ctx.account && !ctx.identity.isVaultLocked() && ctx.identity.idVault)
 
 // The account writer key of a device: from its record, or from the vault for the device that created the account.
 function accountWriterOf(ctx, writerKey, record) {
@@ -26,17 +30,44 @@ function accountWriterOf(ctx, writerKey, record) {
   return writerKey === ctx.channel.primaryKey ? ctx.identity.idVault?.accountKey || '' : ''
 }
 
+// Whether the account still has a writer that belongs to no known device. If not, a removed device whose account
+// writer key is not known has no access left.
+async function hasUnknownAccountWriter(ctx, devices) {
+  const known = new Set([ctx.identity.idVault?.accountKey, ctx.account.localWriterKey()])
+  for (const device of Object.values(devices)) known.add(device.accountWriterKey)
+  return (await ctx.account.writerKeys()).some((key) => !known.has(key))
+}
+
 // The writers of the channel with their private names. An owner also sees each device that the channel removed and
-// the account did not, with the role `removed`: only a listed device can be removed again.
+// the account did not, with the role `removed`: only a listed device can be removed again. `devicesProblem` is there
+// when a failed read can hide such a device.
 export async function listDevices(ctx, writers, role) {
-  const devices = await readAccountDevices(ctx)
+  let devices = {}
+  let raw = {}
+  let incomplete = false
+  if (accountOpen(ctx)) {
+    try {
+      const state = await ctx.account.state()
+      devices = state.devices
+      raw = state.raw
+      incomplete = Boolean(state.unreadable)
+    } catch (err) {
+      logger.warn('account devices could not be read:', err?.message || err)
+      incomplete = true
+    }
+  }
   const list = writers.map((w) => {
     const priv = devices[w.key]
     return priv?.name ? { ...w, alias: priv.name } : w
   })
-  if (role !== 'owner' || ctx.identity.isVaultLocked() || !ctx.identity.idVault) return list
+  if (role !== 'owner' || !accountOpen(ctx)) return { writers: list }
+  const prefix = removedRecord('')
+  const marked = Object.keys(raw)
+    .filter((key) => key.startsWith(prefix))
+    .map((key) => key.slice(prefix.length))
   const listed = new Set(writers.map((w) => w.key))
-  for (const key of new Set([ctx.channel.primaryKey, ...Object.keys(devices)])) {
+  let unknownWriter = null
+  for (const key of new Set([ctx.channel.primaryKey, ...Object.keys(devices), ...marked])) {
     if (listed.has(key)) continue
     try {
       const removed = await ctx.channel.channel.view.get(b4a.from(`revoked/${key}`), {
@@ -44,38 +75,65 @@ export async function listDevices(ctx, writers, role) {
       })
       if (!removed) continue
       const accountWriter = accountWriterOf(ctx, key, devices[key])
-      if (accountWriter && (await ctx.account.isRevoked(accountWriter))) continue
-      const alias = devices[key]?.name || ''
+      const finished = accountWriter
+        ? await ctx.account.isRevoked(accountWriter)
+        : !(unknownWriter ??= await hasUnknownAccountWriter(ctx, devices))
+      if (finished) continue
+      const alias = devices[key]?.name || raw[removedRecord(key)]?.value.name || ''
       list.push({ key, role: 'removed', alias, self: false, indexer: false })
     } catch (err) {
-      logger.debug('unfinished removal check failed:', err?.message || err)
+      logger.warn('unfinished removal check failed:', err?.message || err)
+      incomplete = true
     }
   }
-  return list
+  return { writers: list, ...(incomplete ? { devicesProblem: DEVICES_PROBLEM } : {}) }
 }
 
-export async function recordSelfDeviceLink(ctx, preferredName = '') {
-  if (!ctx.account || ctx.identity.isVaultLocked() || !ctx.identity.idVault) return
+// Saves this device's account writer key and name, so that another device can remove it completely. Returns whether
+// the record is saved. `onlyMissing` is the later try of keepSelfDeviceLink.
+export async function recordSelfDeviceLink(ctx, preferredName = '', { onlyMissing = false } = {}) {
+  if (!accountOpen(ctx)) return false
   try {
     await ctx.channel.whenReady?.()
-    if (!ctx.channel.channel) return
+    if (!ctx.channel.channel) return false
     const selfChannel = b4a.toString(ctx.channel.channel.local.key, 'hex')
     const selfAccount = ctx.account.localWriterKey?.() || ''
-    if (!HEX64.test(selfChannel) || !HEX64.test(selfAccount)) return
-    const existing = await ctx.account.get(`device:${selfChannel}`).catch(() => null)
-    const curVal = existing?.value || null
+    if (!HEX64.test(selfChannel) || !HEX64.test(selfAccount)) return false
+    const curVal = (await ctx.account.get(`device:${selfChannel}`))?.value || null
     const cleanPref = cleanText(preferredName)
     const nextName = curVal?.name || cleanPref
-    if (curVal?.accountWriterKey === selfAccount && (!cleanPref || curVal?.name)) return
+    if (curVal?.accountWriterKey === selfAccount && (!cleanPref || curVal?.name)) return true
+    // A link that started meanwhile writes the record with its name.
+    if (onlyMissing && ctx.linkingDevice) return false
     await ctx.account.put(`device:${selfChannel}`, {
       key: selfChannel,
       name: nextName,
       accountWriterKey: selfAccount,
       updatedAt: Date.now()
     })
+    return true
   } catch (err) {
-    void err
+    logger.warn('own device record not saved:', err?.message || err)
+    return false
   }
+}
+
+// A linked device whose own record is missing, for example because its write failed, saves it: at the start, and
+// else after a later change of the account. The device that made the account needs none: the vault has its key.
+export function keepSelfDeviceLink(ctx) {
+  let saved = false
+  let running = false
+  const run = async () => {
+    if (saved || running || ctx.linkingDevice || !accountOpen(ctx) || !ctx.account.isWriter())
+      return
+    const { channelKey, accountKey } = ctx.identity.idVault
+    if (ctx.channel.primaryKey !== channelKey || ctx.account.localWriterKey() === accountKey) return
+    running = true
+    saved = await recordSelfDeviceLink(ctx, '', { onlyMissing: true })
+    running = false
+  }
+  ctx.account.onChange(run)
+  void run()
 }
 
 // This device joins the channel of `nextVault`, when that is the channel that is open.
@@ -92,8 +150,13 @@ export async function claimChannel(ctx, nextVault, alias) {
       alias: cleanText(alias)
     })
   }
-  await ctx.account.claimDevice(alias).catch(() => {})
-  await recordSelfDeviceLink(ctx, alias)
+  ctx.linkingDevice = true
+  try {
+    await ctx.account.claimDevice(alias).catch(() => {})
+    await recordSelfDeviceLink(ctx, alias)
+  } finally {
+    ctx.linkingDevice = false
+  }
   ctx.update()
   return {
     claimed: true,
@@ -110,29 +173,33 @@ export async function renameDevice(ctx, writerKey, name) {
   if (!HEX64.test(wHex)) throw new Error('Writer key must be 64 hex characters')
   const clean = cleanText(name)
   if (!clean) throw new Error('Device name cannot be empty')
-  const writers = await ctx.channel.listWriters()
-  const target = writers.find((w) => w.key === wHex)
-  if (!target) throw new Error('Device not found')
-
   const canUseAccount = Boolean(
     ctx.account && (ctx.identity.idVault || ctx.identity.isVaultConfigured())
   )
-  if (canUseAccount) {
-    // The write replaces the whole record. Without the old one it would drop the account key, which
-    // a later removal of the device needs.
-    if (ctx.identity.isVaultLocked())
-      throw new Error('Unlock your account, then rename this device.')
-    let existing
-    try {
-      existing = await ctx.account.get(`device:${wHex}`)
-    } catch (err) {
-      logger.warn('device record read before a rename failed:', err?.message || err)
-      throw new Error('Could not rename this device. Try again.', { cause: err })
-    }
-    let accKey = existing?.value?.accountWriterKey || ''
-    const selfChannel = b4a.toString(ctx.channel.channel.local.key, 'hex')
-    if (!accKey && wHex === selfChannel) accKey = ctx.account.localWriterKey?.() || ''
-    if (!accKey && wHex === ctx.channel.primaryKey) accKey = ctx.identity.idVault?.accountKey || ''
+  if (canUseAccount && ctx.identity.isVaultLocked()) throw new Error(RENAME_LOCKED)
+  const { idVault } = ctx.identity
+  let writers
+  let record = null
+  try {
+    writers = await ctx.channel.listWriters({ strict: true })
+    if (canUseAccount) record = (await ctx.account.get(`device:${wHex}`))?.value || null
+  } catch (err) {
+    logger.warn('read before a device rename failed:', err?.message || err)
+    const locked = canUseAccount && ctx.identity.isVaultLocked()
+    throw new Error(locked ? RENAME_LOCKED : RENAME_FAILED, { cause: err })
+  }
+  const target = writers.find((w) => w.key === wHex)
+  if (!target) throw new Error('Device not found')
+  if (canUseAccount && ctx.identity.isVaultLocked()) throw new Error(RENAME_LOCKED)
+  if (ctx.identity.idVault !== idVault) throw new Error(RENAME_FAILED)
+
+  const accKey =
+    (canUseAccount &&
+      (accountWriterOf(ctx, wHex, record) || (target.self && ctx.account.localWriterKey()))) ||
+    ''
+  // The write replaces the whole record, and a later removal needs the account key in it. When there is no record,
+  // the device's own one can still arrive, so a record without a key must not take its place.
+  if (record || accKey) {
     await ctx.account.put(`device:${wHex}`, {
       key: wHex,
       name: clean,
@@ -167,36 +234,46 @@ function createWriterOrder() {
 // takes too).
 export function createWriterChanges(ctx) {
   const inWriterOrder = createWriterOrder()
-  // Channel writer key -> account writer key of each device removed since start. Its record is gone by then, and a
-  // repeated removal must still find the key.
-  const removedKeys = new Map()
   return {
     inWriterOrder,
     grantWriter: (writerKey, opts) => inWriterOrder(() => ctx.channel.grantWriter(writerKey, opts)),
     renameWriter: (writerKey, name) => inWriterOrder(() => renameDevice(ctx, writerKey, name)),
-    revokeWriter: (writerKey, opts) =>
-      inWriterOrder(() => revokeDevice(ctx, writerKey, opts, removedKeys))
+    revokeWriter: (writerKey, opts) => inWriterOrder(() => revokeDevice(ctx, writerKey, opts))
+  }
+}
+
+// Before the channel removes an owner device whose account writer key is not known, the account notes it, so that the
+// device stays listed until its access ended. Under a locked vault the note waits for the unlock.
+async function noteRemoval(ctx, wHex) {
+  if (!ctx.account || !(ctx.identity.idVault || ctx.identity.isVaultConfigured())) return
+  try {
+    const target = (await ctx.channel.listWriters()).find((w) => w.key === wHex)
+    if (target?.role !== 'owner' || target.self || wHex === ctx.channel.primaryKey) return
+    if (accountOpen(ctx)) {
+      const record = await ctx.account.get(`device:${wHex}`).catch(() => null)
+      if (record?.value.accountWriterKey) return
+    }
+    await ctx.account.put(removedRecord(wHex), { key: wHex, name: target.alias })
+  } catch (err) {
+    logger.warn('device removal not noted in the account:', err?.message || err)
   }
 }
 
 // Ends the account access of a device that the channel removed. Returns '' when that is done, else the reason for
-// the person. The device's record goes last: it holds the key that the next try needs.
-async function revokeAccountWriter(ctx, wHex, removedKeys) {
+// the person.
+async function revokeAccountWriter(ctx, wHex) {
   if (!ctx.account) return ''
   if (ctx.identity.isVaultLocked()) return VAULT_LOCKED
   if (!ctx.identity.idVault) return ''
   try {
     const record = (await ctx.account.get(`device:${wHex}`))?.value
-    const accWriterKey = accountWriterOf(ctx, wHex, record) || removedKeys.get(wHex) || ''
-    if (!HEX64.test(accWriterKey)) return KEY_UNKNOWN
+    const accWriterKey = accountWriterOf(ctx, wHex, record)
+    if (!HEX64.test(accWriterKey)) {
+      const { devices } = await ctx.account.state()
+      return (await hasUnknownAccountWriter(ctx, devices)) ? KEY_UNKNOWN : ''
+    }
     const { revoked } = await ctx.account.revokeWriter(accWriterKey)
     if (!revoked) return ctx.identity.isVaultLocked() ? VAULT_LOCKED : ACCOUNT_FAILED
-    removedKeys.set(wHex, accWriterKey)
-    if (record) {
-      await ctx.account.del(`device:${wHex}`).catch((err) => {
-        logger.warn('removed device record not deleted:', err?.message || err)
-      })
-    }
     return ''
   } catch (err) {
     logger.warn('account removal of a device failed:', err?.message || err)
@@ -205,13 +282,14 @@ async function revokeAccountWriter(ctx, wHex, removedKeys) {
 }
 
 // `unfinished` in the reply: the channel removed the device and the account did not, and why.
-async function revokeDevice(ctx, writerKey, opts, removedKeys) {
+async function revokeDevice(ctx, writerKey, opts) {
   const wHex = String(writerKey || '')
     .trim()
     .toLowerCase()
   if (!HEX64.test(wHex)) throw new Error('Writer key must be 64 hex characters')
+  await noteRemoval(ctx, wHex)
   const res = await ctx.channel.revokeWriter(wHex, opts)
-  const unfinished = await revokeAccountWriter(ctx, wHex, removedKeys)
+  const unfinished = await revokeAccountWriter(ctx, wHex)
   ctx.update()
   return unfinished ? { ...res, unfinished } : res
 }

@@ -328,6 +328,7 @@ class TvLanLibraryCastTest {
         set("lifecycle", Executors.newSingleThreadExecutor().asCoroutineDispatcher())
         set("ready", CompletableDeferred<Any?>())
         set("session", ReceiverWorkletSession(storeDir = ctx.noBackupFilesDir, transport = engine, autoRead = true))
+        set("canWakeForCast", { false })
         return worker
     }
 }

@@ -205,16 +205,47 @@ pub struct HomeRelayConfigView {
 impl HomeRelayConfigView {
     /// The switch to show, or `None` when it stays hidden. A copy that is still being removed shows even
     /// after the person deletes the relay, and with a relay saved it can be turned on again: the old relay
-    /// may never come back to finish.
-    pub fn account_copy_switch(&self) -> Option<AccountCopySwitch> {
+    /// may never come back to finish. An unsaved draft in the address field locks it: a tap acts on the saved relay.
+    pub fn account_copy_switch(&self, field: &str) -> Option<AccountCopySwitch> {
         let state = self.account_copy?;
         let removing = state == AccountCopy::Removing;
-        let saved = !self.url.trim().is_empty();
-        (saved || removing).then_some(AccountCopySwitch {
+        let url = self.url.trim();
+        (!url.is_empty() || removing).then_some(AccountCopySwitch {
             on: state == AccountCopy::On,
-            enabled: saved,
+            enabled: !url.is_empty() && field.trim() == url,
             removing,
         })
+    }
+
+    /// The relay or another device can change the state, so the screen reads it again while the switch shows.
+    pub fn account_copy_polls(&self) -> bool {
+        self.account_copy_switch("").is_some()
+    }
+}
+
+/// The address field follows the saved address until the person edits it.
+#[derive(Debug, Default)]
+pub struct RelayAddressDraft {
+    /// The saved address that the field followed last. Any other text is the person's.
+    followed: String,
+}
+
+impl RelayAddressDraft {
+    /// The text to put in the field now that `saved` is the saved address, or `None` to leave it alone.
+    pub fn follow(&mut self, field: &str, saved: &str) -> Option<String> {
+        let (field, saved) = (field.trim(), saved.trim());
+        if field != saved && field != self.followed {
+            return None;
+        }
+        self.followed = saved.to_owned();
+        (field != saved).then(|| saved.to_owned())
+    }
+
+    /// The engine saved `sent`, maybe in another form. Text typed since then stays a draft.
+    pub fn saved(&mut self, field: &str, sent: &str) {
+        if field.trim() == sent {
+            self.followed = sent.to_owned();
+        }
     }
 }
 
@@ -256,15 +287,35 @@ fn account_copy_or_none<'de, D: Deserializer<'de>>(de: D) -> Result<Option<Accou
     Ok(AccountCopy::deserialize(Value::deserialize(de)?).ok())
 }
 
-/// The request behind the switch: one at a time. Its reply only gives an error text; the state always comes from
-/// a config read, because the engine can save a new state and still answer with an error.
+/// What the screen does when a config read or a save ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadEnd {
+    /// Show the whole reply.
+    Show,
+    /// The read failed: everything stays as it is.
+    Failed,
+    /// Drop the whole reply and read again.
+    Again,
+    /// Drop the whole reply. A newer one shows or is on its way.
+    Stop,
+}
+
+/// The request behind the switch, one at a time, and the order of the config replies that may show. The reply of a
+/// tap only gives an error text; the state always comes from a config read, because the engine can save a new state
+/// and still answer with an error.
 #[derive(Debug, Default)]
 pub struct AccountCopyRequest {
     running: bool,
-    /// Moves when a tap, a load or a save starts or ends, and when the account or the engine changes.
-    changes: u64,
-    /// The relay address at the last tap. `None` once its error text has no place to show.
-    relay: Option<String>,
+    /// Numbers every read and every change in the order they happen. The fields below hold such numbers.
+    clock: u64,
+    /// The last start or end of a tap or a save, or change of the owner. Older reads never show.
+    changed: u64,
+    /// The newest read that showed.
+    shown: u64,
+    /// The last change of the account, the engine or the settings screen.
+    owner: u64,
+    /// Owner and relay address of the last tap.
+    tap: (u64, String),
     error: Option<&'static str>,
 }
 
@@ -273,38 +324,63 @@ impl AccountCopyRequest {
         self.running
     }
 
-    /// What went wrong with the last tap, if `relay` is still the address that it was about.
+    /// What went wrong with the last tap, if it was for this owner and for `relay`, the saved address on screen.
     pub fn error(&self, relay: &str) -> Option<&'static str> {
-        self.error.filter(|_| self.relay.as_deref() == Some(relay))
+        self.error.filter(|_| self.tap.0 == self.owner && self.tap.1 == relay)
     }
 
-    /// A read keeps this from its start. It is too old to show when the number moved since.
-    pub fn changes(&self) -> u64 {
-        self.changes
+    /// The number of a read or a save that starts now.
+    pub fn start_read(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
     }
 
-    pub fn changed(&mut self) {
-        self.changes += 1;
+    /// `waiting`: the screen still shows that it loads.
+    pub fn read_ended(&mut self, read: u64, ok: bool, waiting: bool) -> ReadEnd {
+        if read <= self.shown.max(self.changed) {
+            let none_since_change = self.clock == self.changed;
+            return if waiting || none_since_change { ReadEnd::Again } else { ReadEnd::Stop };
+        }
+        if !ok {
+            return ReadEnd::Failed;
+        }
+        self.shown = read;
+        ReadEnd::Show
     }
 
-    pub fn engine_changed(&mut self) {
+    /// The number of a save that starts now.
+    pub fn start_save(&mut self) -> u64 {
         self.changed();
-        self.forget_error();
+        self.start_read()
     }
 
-    /// Also for a tap that still runs: its error text will not show.
-    pub fn forget_error(&mut self) {
-        self.relay = None;
+    /// `Show` or `Again`: a read that this save overtook may count on it to show the state.
+    pub fn save_ended(&mut self, save: u64, ok: bool) -> ReadEnd {
+        let end = self.read_ended(save, ok, true);
+        self.changed();
+        if end == ReadEnd::Show { end } else { ReadEnd::Again }
     }
 
-    /// False when a request already runs, so a double tap sends one.
-    pub fn begin(&mut self, relay: &str) -> bool {
-        if self.running {
+    fn changed(&mut self) {
+        self.clock += 1;
+        self.changed = self.clock;
+    }
+
+    /// The error text of an earlier tap, also of one that still runs, will not show.
+    pub fn owner_changed(&mut self) {
+        self.changed();
+        self.owner = self.changed;
+    }
+
+    /// False when the switch is locked or a request already runs, so a double tap sends one. `field` is the text in
+    /// the address field.
+    pub fn begin(&mut self, relay: &HomeRelayConfigView, field: &str) -> bool {
+        if self.running || !relay.account_copy_switch(field).is_some_and(|switch| switch.enabled) {
             return false;
         }
         self.running = true;
         self.changed();
-        self.relay = Some(relay.to_owned());
+        self.tap = (self.owner, relay.url.clone());
         self.error = None;
         true
     }
@@ -2027,8 +2103,11 @@ mod tests {
         assert_eq!(normalize_imdb_code("clip:abc"), None);
     }
 
+    const A: &str = "https://a.example";
+    const B: &str = "https://b.example";
+
     fn relay_with(account_copy: Value) -> HomeRelayConfigView {
-        let mut relay = json!({ "enabled": true, "url": "https://relay.example" });
+        let mut relay = json!({ "enabled": true, "url": A });
         if !account_copy.is_null() {
             relay["accountCopy"] = account_copy;
         }
@@ -2039,17 +2118,17 @@ mod tests {
     #[test]
     fn account_copy_switch_shows_each_engine_state_and_hides_without_one() {
         for (state, on, removing) in [("off", false, false), ("on", true, false), ("removing", false, true)] {
-            let switch = relay_with(json!(state)).account_copy_switch().expect(state);
+            let switch = relay_with(json!(state)).account_copy_switch(A).expect(state);
             assert_eq!(switch, AccountCopySwitch { on, enabled: true, removing }, "{state}");
             assert_eq!(switch.wanted(), !on, "{state}");
             assert_eq!(switch.explanation() == "The relay may still have a copy of your account.", removing, "{state}");
         }
-        assert_eq!(relay_with(Value::Null).account_copy_switch(), None);
-        assert_eq!(relay_with(json!("paused")).account_copy_switch(), None);
+        assert_eq!(relay_with(Value::Null).account_copy_switch(A), None);
+        assert_eq!(relay_with(json!("paused")).account_copy_switch(A), None);
 
         let mut unsaved = relay_with(json!("off"));
         unsaved.url = " ".into();
-        assert_eq!(unsaved.account_copy_switch(), None);
+        assert_eq!(unsaved.account_copy_switch(" "), None);
     }
 
     #[test]
@@ -2057,49 +2136,216 @@ mod tests {
         let mut relay = relay_with(json!("removing"));
         relay.url.clear();
         let removing = AccountCopySwitch { on: false, enabled: false, removing: true };
-        assert_eq!(relay.account_copy_switch(), Some(removing));
+        assert_eq!(relay.account_copy_switch(""), Some(removing));
+        assert!(relay.account_copy_polls());
 
         relay.account_copy = Some(AccountCopy::Off);
-        assert_eq!(relay.account_copy_switch(), None);
+        assert_eq!(relay.account_copy_switch(""), None);
+        assert!(!relay.account_copy_polls());
+    }
+
+    /// The settings screen without its UI: it only carries out what the types decide.
+    struct RelayScreen {
+        request: AccountCopyRequest,
+        draft: RelayAddressDraft,
+        relay: HomeRelayConfigView,
+        field: String,
+    }
+
+    impl RelayScreen {
+        fn open(copy: &str) -> Self {
+            let mut screen = Self {
+                request: AccountCopyRequest::default(),
+                draft: RelayAddressDraft::default(),
+                relay: HomeRelayConfigView::default(),
+                field: String::new(),
+            };
+            let load = screen.request.start_read();
+            assert_eq!(screen.reply(load, A, copy), ReadEnd::Show);
+            screen
+        }
+
+        fn show(&mut self, url: &str, copy: &str) {
+            self.relay = relay_with(if copy.is_empty() { Value::Null } else { json!(copy) });
+            self.relay.url = url.into();
+            if let Some(text) = self.draft.follow(&self.field, url) {
+                self.field = text;
+            }
+        }
+
+        fn reply(&mut self, read: u64, url: &str, copy: &str) -> ReadEnd {
+            let end = self.request.read_ended(read, true, false);
+            if end == ReadEnd::Show {
+                self.show(url, copy);
+            }
+            end
+        }
+
+        fn tap(&mut self) -> bool {
+            self.request.begin(&self.relay, &self.field)
+        }
+
+        fn refused_tap(&mut self) {
+            assert!(self.tap());
+            self.request.answered(Err("remote error: [WRONG_RELAY] x".into()));
+        }
+
+        fn error(&self) -> bool {
+            self.request.error(&self.relay.url).is_some()
+        }
+
+        /// Saved address, text in the field, state, and whether the switch can be tapped.
+        fn shown(&self) -> (&str, &str, Option<AccountCopy>, bool) {
+            let enabled = self.relay.account_copy_switch(&self.field).is_some_and(|s| s.enabled);
+            (&self.relay.url, &self.field, self.relay.account_copy, enabled)
+        }
     }
 
     #[test]
-    fn account_copy_error_shows_only_for_the_relay_and_engine_of_the_tap() {
-        let refused = || {
-            let mut request = AccountCopyRequest::default();
-            assert!(request.begin("https://a"));
-            request
-        };
-        let err = || Err("remote error: [WRONG_RELAY] x".to_string());
-
-        let mut request = refused();
-        request.answered(err());
-        request.finish();
-        request.changed();
-        assert!(request.error("https://a").is_some(), "a read or a save does not take the text away");
-        assert_eq!(request.error("https://b"), None);
-        request.engine_changed();
-        assert_eq!(request.error("https://a"), None);
-
-        let mut request = refused();
-        request.engine_changed();
-        request.answered(err());
-        assert_eq!(request.error("https://a"), None, "the tap was for another account");
+    fn account_copy_reads_after_a_tap_in_reverse_order_leave_the_newer_state() {
+        for late in ["off", ""] {
+            let mut s = RelayScreen::open("off");
+            assert!(s.tap());
+            s.request.answered(Ok(()));
+            let (tap_read, timer_read) = (s.request.start_read(), s.request.start_read());
+            assert_eq!(s.reply(timer_read, A, "on"), ReadEnd::Show);
+            assert_eq!(s.reply(tap_read, A, late), ReadEnd::Stop);
+            assert_eq!(s.shown(), (A, A, Some(AccountCopy::On), true));
+            assert!(s.relay.account_copy_polls());
+        }
     }
 
     #[test]
-    fn account_copy_every_change_makes_an_earlier_read_too_old() {
-        let mut request = AccountCopyRequest::default();
-        let mut seen = vec![request.changes()];
-        assert!(request.begin("https://a"));
-        seen.push(request.changes());
-        request.answered(Ok(()));
-        seen.push(request.changes());
-        request.engine_changed();
-        seen.push(request.changes());
-        request.changed();
-        seen.push(request.changes());
-        assert!(seen.is_sorted_by(|a, b| a < b), "{seen:?}");
+    fn account_copy_replies_in_any_order_leave_the_newest_whole_reply() {
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let mut s = RelayScreen::open("removing");
+            let replies = [(A, "off"), (A, "on"), (B, "off")].map(|(url, copy)| (s.request.start_read(), url, copy));
+            for i in order {
+                let (read, url, copy) = replies[i];
+                assert_ne!(s.reply(read, url, copy), ReadEnd::Again, "no loop: {order:?}");
+            }
+            assert_eq!(s.shown(), (B, B, Some(AccountCopy::Off), true), "{order:?}");
+        }
+    }
+
+    #[test]
+    fn account_copy_follows_a_new_saved_address_and_drops_the_error_of_the_old_one() {
+        let mut s = RelayScreen::open("off");
+        s.refused_tap();
+        let read = s.request.start_read();
+        s.reply(read, A, "off");
+        s.request.finish();
+        assert!(s.error(), "a read does not take the text away");
+        let timer = s.request.start_read();
+        s.reply(timer, B, "on");
+        assert_eq!((s.shown(), s.error()), ((B, B, Some(AccountCopy::On), true), false));
+    }
+
+    #[test]
+    fn account_copy_is_locked_while_the_address_is_edited() {
+        let mut s = RelayScreen::open("off");
+        s.field = "https://draft.example".into();
+        let read = s.request.start_read();
+        s.reply(read, B, "on");
+        assert_eq!(s.shown(), (B, "https://draft.example", Some(AccountCopy::On), false));
+        assert!(!s.tap());
+        s.field = format!(" {B} ");
+        assert!(s.tap(), "the text equals the saved address again");
+    }
+
+    #[test]
+    fn account_copy_address_field_follows_the_form_that_the_engine_saved() {
+        let mut draft = RelayAddressDraft::default();
+        draft.saved("https://b.example/", "https://b.example/");
+        assert_eq!(draft.follow("https://b.example/", B).as_deref(), Some(B));
+        draft.saved("typed since", A);
+        assert_eq!(draft.follow("typed since", A), None);
+    }
+
+    #[test]
+    fn account_copy_error_does_not_show_for_another_relay_or_owner() {
+        let mut s = RelayScreen::open("off");
+        s.refused_tap();
+        let read = s.request.start_read();
+        s.reply(read, B, "off");
+        assert!(!s.error(), "the read after the tap reports another relay");
+
+        let mut s = RelayScreen::open("off");
+        s.refused_tap();
+        s.request.finish();
+        assert!(s.error());
+        s.request.owner_changed();
+        assert!(!s.error(), "another account at the same address");
+
+        let mut s = RelayScreen::open("off");
+        assert!(s.tap());
+        s.request.owner_changed();
+        s.request.answered(Err("x".into()));
+        assert!(!s.error(), "the account changed during the tap");
+        s.request.finish();
+        s.refused_tap();
+        s.request.finish();
+        assert!(s.error());
+        assert!(s.tap());
+        assert!(!s.error(), "a new tap clears it");
+    }
+
+    #[test]
+    fn account_copy_locks_the_switch_when_the_saved_address_disappears_during_removing() {
+        let mut s = RelayScreen::open("removing");
+        let read = s.request.start_read();
+        s.reply(read, "", "removing");
+        assert_eq!(s.shown(), ("", "", Some(AccountCopy::Removing), false));
+        assert!(s.relay.account_copy_polls());
+        assert!(!s.tap());
+    }
+
+    #[test]
+    fn account_copy_every_change_drops_an_earlier_read_and_asks_for_one_more() {
+        let changes: [fn(&mut RelayScreen); 3] =
+            [|s| assert!(s.tap()), |s| s.request.answered(Ok(())), |s| s.request.owner_changed()];
+        let mut s = RelayScreen::open("off");
+        for change in changes {
+            let (first, second) = (s.request.start_read(), s.request.start_read());
+            change(&mut s);
+            assert_eq!(s.reply(first, B, "on"), ReadEnd::Again);
+            let next = s.request.start_read();
+            assert_eq!(s.reply(second, B, "on"), ReadEnd::Stop, "one new read is enough");
+            assert_eq!(s.request.read_ended(second, true, true), ReadEnd::Again, "the screen still loads");
+            assert_eq!(s.request.read_ended(second, false, false), ReadEnd::Stop, "a failed old read is old too");
+            assert_eq!(s.reply(next, A, "off"), ReadEnd::Show);
+        }
+    }
+
+    #[test]
+    fn account_copy_save_shows_its_whole_reply_or_asks_for_a_read() {
+        let mut s = RelayScreen::open("off");
+        let before = s.request.start_read();
+        let save = s.request.start_save();
+        let during = s.request.start_read();
+        assert_eq!(s.reply(before, A, "on"), ReadEnd::Stop, "the save is on its way");
+        assert_eq!(s.request.save_ended(save, true), ReadEnd::Show);
+        assert_eq!(s.reply(during, A, "on"), ReadEnd::Again);
+
+        let save = s.request.start_save();
+        assert_eq!(s.request.save_ended(save, false), ReadEnd::Again);
+
+        let save = s.request.start_save();
+        assert!(s.tap());
+        assert_eq!(s.request.save_ended(save, true), ReadEnd::Again, "a tap overtook the save");
+        assert_eq!(s.shown(), (A, A, Some(AccountCopy::Off), true));
+    }
+
+    #[test]
+    fn account_copy_failed_read_changes_nothing_and_keeps_the_poll_alive() {
+        let mut s = RelayScreen::open("removing");
+        let (older, failed) = (s.request.start_read(), s.request.start_read());
+        assert_eq!(s.request.read_ended(failed, false, false), ReadEnd::Failed);
+        assert_eq!(s.shown(), (A, A, Some(AccountCopy::Removing), true));
+        assert!(s.relay.account_copy_polls());
+        assert_eq!(s.reply(older, A, "off"), ReadEnd::Show, "a failure does not make another read old");
+        let next = s.request.start_read();
+        assert_eq!(s.reply(next, A, "on"), ReadEnd::Show);
     }
 
     #[test]
@@ -2118,20 +2364,20 @@ mod tests {
             ("remote error: BLOCKED", general),
         ] {
             let mut request = AccountCopyRequest::default();
-            assert!(request.begin("https://a"));
+            assert!(request.begin(&relay_with(json!("off")), A));
             request.answered(Err(err.into()));
-            assert_eq!(request.error("https://a"), Some(want), "{err}");
+            assert_eq!(request.error(A), Some(want), "{err}");
         }
     }
 
     #[test]
     fn account_copy_double_tap_sends_one_request_until_the_read_after_it_ends() {
-        let mut request = AccountCopyRequest::default();
-        assert_eq!([request.begin("https://a"), request.begin("https://a")], [true, false]);
-        request.answered(Ok(()));
-        assert!(!request.begin("https://a"), "the read after the tap still runs");
-        request.finish();
-        assert!(request.begin("https://a"));
+        let mut s = RelayScreen::open("off");
+        assert_eq!([s.tap(), s.tap()], [true, false]);
+        s.request.answered(Ok(()));
+        assert!(!s.tap() && s.request.running(), "the read after the tap still runs");
+        s.request.finish();
+        assert!(s.tap());
     }
 
     #[test]

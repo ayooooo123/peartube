@@ -229,14 +229,19 @@ for (const row of table.legacy.rows) {
     } finally {
       await node.close()
     }
-    if (row.expect === 'removed') {
-      assert.equal(existsSync(legacyDir), false, 'the reclaim deletes a folder this engine reads')
-    } else {
-      assert.deepEqual(
-        snapshot(legacyDir),
-        before,
-        'a folder this engine cannot read keeps every byte and gains no file'
-      )
+    const after = snapshot(legacyDir)
+    const added = Object.keys(after).filter(
+      // A scan opens the store, which writes its own files.
+      (name) => !(name in before) && !(row.expect === 'scanned' && name.startsWith('corestore'))
+    )
+    assert.deepEqual(
+      added.map((name) => name.includes('.migrated-to-')),
+      row.expect === 'scanned' ? [true] : []
+    )
+    for (const name of Object.keys(before)) {
+      // The marker of a scan changes the time of its folder.
+      if (row.expect === 'scanned' && name.endsWith('/')) continue
+      assert.equal(after[name], before[name], `the folder keeps every byte of ${name}`)
     }
   })
 }

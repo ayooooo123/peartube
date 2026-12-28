@@ -404,15 +404,17 @@
     { "name": "unmarked", "files": {}, "allowed": true }
   ],
   "legacy": {
-    "about": "Android passes old store folders (trackers/<folder> and other top-level folders with a corestore/) to reclaimLegacyStorage even when node/ exists. A node opened with masterSeed `account` reclaims each row's folder (`files`, plus an empty corestore/). `migrated`: the folder already holds a completed migration marker (`.migrated-to-` and the first 16 hex of the node's channel key) with `migrationMarker` and `to` set to that key. `removed`: the reclaim deletes the folder. `kept`: the folder keeps every byte and gains no file or folder: it is not scanned, marked or deleted.",
+    "about": "Android passes old store folders (trackers/<folder> and other top-level folders with a corestore/) to reclaimLegacyStorage even when node/ exists. A node opened with masterSeed `account` reclaims each row's folder (`files`, plus an empty corestore/). `migrated`: the folder already holds a completed migration marker (`.migrated-to-` and the first 16 hex of the node's channel key) with `migrationMarker` and `to` set to that key. No folder is ever deleted. `untouched`: the folder keeps every byte and gains no file or folder: it is not scanned or marked. `scanned`: the folder keeps every byte and gains only a finished marker. `markers`: markers in an old folder of `account` that holds one film, with `$to` the node's channel key and `$title` the film's `id`, `sha256` and `size` joined by NUL; a text marker is written as it is. `migrated`: films the reclaim copies. `finished`: the marker proves a finished copy, so it is not written again.",
     "account": "3333333333333333333333333333333333333333333333333333333333333333",
     "migrationMarker": {
-      "version": 2,
+      "version": 3,
       "at": 1,
       "copied": 0,
       "locked": 0,
-      "holdsActive": false,
-      "unmigrated": 0
+      "unmigrated": 0,
+      "missing": [],
+      "titles": [],
+      "store": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     "rows": [
       {
@@ -422,7 +424,7 @@
           "identity.json": "{\"masterSeed\":\"3333333333333333333333333333333333333333333333333333333333333333\"}\n",
           "storage-format.json": "{\n  \"format\": 2\n}\n"
         },
-        "expect": "kept"
+        "expect": "untouched"
       },
       {
         "name": "unmarked same-account folder whose own marker a newer engine wrote",
@@ -431,7 +433,7 @@
           "identity.json": "{\"masterSeed\":\"3333333333333333333333333333333333333333333333333333333333333333\"}\n",
           "storage-format.json": "{\n  \"format\": 2\n}\n"
         },
-        "expect": "kept"
+        "expect": "untouched"
       },
       {
         "name": "completed same-account folder whose own marker this engine cannot read",
@@ -440,7 +442,7 @@
           "identity.json": "{\"masterSeed\":\"3333333333333333333333333333333333333333333333333333333333333333\"}\n",
           "storage-format.json": "{\"format\": \"two\"}\n"
         },
-        "expect": "kept"
+        "expect": "untouched"
       },
       {
         "name": "unmarked same-account folder whose own marker this engine cannot read",
@@ -449,7 +451,7 @@
           "identity.json": "{\"masterSeed\":\"3333333333333333333333333333333333333333333333333333333333333333\"}\n",
           "storage-format.json": "{\"format\": \"two\"}\n"
         },
-        "expect": "kept"
+        "expect": "untouched"
       },
       {
         "name": "completed same-account folder at this engine format",
@@ -458,7 +460,7 @@
           "identity.json": "{\"masterSeed\":\"3333333333333333333333333333333333333333333333333333333333333333\"}\n",
           "storage-format.json": "{\n  \"format\": 1\n}\n"
         },
-        "expect": "removed"
+        "expect": "untouched"
       },
       {
         "name": "unmarked same-account folder at this engine format",
@@ -467,7 +469,7 @@
           "identity.json": "{\"masterSeed\":\"3333333333333333333333333333333333333333333333333333333333333333\"}\n",
           "storage-format.json": "{\n  \"format\": 1\n}\n"
         },
-        "expect": "removed"
+        "expect": "scanned"
       },
       {
         "name": "unmarked same-account folder from before the format marker",
@@ -475,7 +477,209 @@
         "files": {
           "identity.json": "{\"masterSeed\":\"3333333333333333333333333333333333333333333333333333333333333333\"}\n"
         },
-        "expect": "removed"
+        "expect": "scanned"
+      }
+    ],
+    "storeStamp": {
+      "entries": [
+        { "rel": "db/MANIFEST-000001", "size": 4096, "mtimeMs": 1766700000123 },
+        { "rel": "CORESTORE", "size": 64, "mtimeMs": 1766700000000 },
+        { "rel": "db/000005.sst", "size": 5000000000, "mtimeMs": 1766700000999 },
+        { "rel": "db/CURRENT", "size": 16, "mtimeMs": 1766700000123 },
+        { "rel": "db/z.bin", "size": 0, "mtimeMs": 0 },
+        { "rel": "db/\u00e9.bin", "size": 12, "mtimeMs": 1766700000500 }
+      ],
+      "hash": "6bd5b1c91298e9a15e961a9c50fd73bb104df969e48a363e3c2cfd79d1946956"
+    },
+    "markers": [
+      {
+        "name": "version 2, rescan even when no file is newer than the marker",
+        "marker": {
+          "version": 2,
+          "to": "$to",
+          "at": 9007199254740000,
+          "copied": 1,
+          "locked": 0,
+          "holdsActive": false,
+          "unmigrated": 0
+        },
+        "migrated": 1,
+        "finished": false
+      },
+      {
+        "name": "version 2, store changed after marker",
+        "marker": {
+          "version": 2,
+          "to": "$to",
+          "at": 1,
+          "copied": 0,
+          "locked": 0,
+          "holdsActive": false,
+          "unmigrated": 0
+        },
+        "migrated": 1,
+        "finished": false
+      },
+      {
+        "name": "finished, version 3, store unchanged",
+        "marker": {
+          "version": 3,
+          "to": "$to",
+          "at": 1,
+          "copied": 1,
+          "locked": 0,
+          "unmigrated": 0,
+          "missing": [],
+          "store": "$store",
+          "titles": ["$title"]
+        },
+        "migrated": 0,
+        "finished": true
+      },
+      {
+        "name": "version 3, store changed, title already known",
+        "marker": {
+          "version": 3,
+          "to": "$to",
+          "at": 1,
+          "copied": 1,
+          "locked": 0,
+          "unmigrated": 0,
+          "missing": [],
+          "store": "0000000000000000000000000000000000000000000000000000000000000000",
+          "titles": ["$title"]
+        },
+        "migrated": 0,
+        "finished": false
+      },
+      {
+        "name": "version 3, store changed, new title",
+        "marker": {
+          "version": 3,
+          "to": "$to",
+          "at": 1,
+          "copied": 0,
+          "locked": 0,
+          "unmigrated": 0,
+          "missing": [],
+          "store": "0000000000000000000000000000000000000000000000000000000000000000",
+          "titles": []
+        },
+        "migrated": 1,
+        "finished": false
+      },
+      {
+        "name": "version 3 without store stamp",
+        "marker": {
+          "version": 3,
+          "to": "$to",
+          "at": 1,
+          "copied": 1,
+          "locked": 0,
+          "unmigrated": 0,
+          "missing": [],
+          "titles": ["$title"]
+        },
+        "migrated": 0,
+        "finished": false
+      },
+      {
+        "name": "version 3 with a retryable incomplete title",
+        "marker": {
+          "version": 3,
+          "to": "$to",
+          "at": 1,
+          "copied": 0,
+          "locked": 0,
+          "unmigrated": 1,
+          "missing": [{ "id": "imdb:tt1", "title": "Film", "reason": "incomplete" }],
+          "titles": []
+        },
+        "migrated": 1,
+        "finished": false
+      },
+      {
+        "name": "version 3 with a retryable checksum title",
+        "marker": {
+          "version": 3,
+          "to": "$to",
+          "at": 1,
+          "copied": 0,
+          "locked": 0,
+          "unmigrated": 1,
+          "missing": [{ "id": "imdb:tt1", "title": "Film", "reason": "checksum" }],
+          "titles": []
+        },
+        "migrated": 1,
+        "finished": false
+      },
+      {
+        "name": "unfinished, the film is listed: it was deleted in the library",
+        "marker": { "version": 3, "to": "$to", "at": 1, "titles": ["$title"] },
+        "migrated": 0,
+        "finished": false
+      },
+      {
+        "name": "unfinished, the film is not listed",
+        "marker": { "version": 3, "to": "$to", "at": 1, "titles": [] },
+        "migrated": 1,
+        "finished": false
+      },
+      {
+        "name": "version 2 without unmigrated",
+        "marker": { "version": 2, "to": "$to", "at": 1, "locked": 0, "holdsActive": false },
+        "migrated": 1,
+        "finished": false
+      },
+      {
+        "name": "version 2 with unmigrated null",
+        "marker": {
+          "version": 2,
+          "to": "$to",
+          "at": 1,
+          "locked": 0,
+          "holdsActive": false,
+          "unmigrated": null
+        },
+        "migrated": 1,
+        "finished": false
+      },
+      {
+        "name": "version 2 with unmigrated as text",
+        "marker": {
+          "version": 2,
+          "to": "$to",
+          "at": 1,
+          "locked": 0,
+          "holdsActive": false,
+          "unmigrated": "0"
+        },
+        "migrated": 1,
+        "finished": false
+      },
+      {
+        "name": "unversioned",
+        "marker": { "to": "$to", "at": 1, "locked": 0, "holdsActive": false, "unmigrated": 0 },
+        "migrated": 1,
+        "finished": false
+      },
+      {
+        "name": "of another channel",
+        "marker": {
+          "version": 3,
+          "to": "abababababababababababababababababababababababababababababababab",
+          "at": 1,
+          "locked": 0,
+          "unmigrated": 0
+        },
+        "migrated": 1,
+        "finished": false
+      },
+      {
+        "name": "damaged: cut off",
+        "marker": "{\"version\":3,\"to\":\"$to\",\"unmigrated\":0",
+        "migrated": 1,
+        "finished": false
       }
     ]
   }

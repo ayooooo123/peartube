@@ -17,7 +17,10 @@ import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { Readable } from 'node:stream'
+import Corestore from 'corestore'
+import CoreStorage from 'hypercore-storage'
 import { createNode } from '../src/index.js'
+import { LOCAL_DB_CF } from '../src/node/local-db.js'
 import * as migrateHelpers from '../src/node/migrate-helpers.js'
 import { openStartStorage } from '../worklet/helpers.js'
 
@@ -65,6 +68,20 @@ async function oldFolder(t, { ids = FILMS, files = {}, cloud = null } = {}) {
     writeFileSync(join(dir, name), body)
   }
   return { dir, ops, channel, former, accountChannel }
+}
+
+// Adds a guest channel, which the reclaim reads after the channels of the account, with a head record that cannot be
+// decoded.
+async function addDamagedChannel(dir) {
+  const store = new Corestore(
+    new CoreStorage(join(dir, 'corestore'), { columnFamilies: [LOCAL_DB_CF] })
+  )
+  const local = store.namespace('channel:guest').get({ name: 'local' })
+  await local.append('entry')
+  await local.setUserData('autobee/head', Buffer.from([0xff]))
+  const key = local.key.toString('hex')
+  await store.close()
+  return key
 }
 
 // Reopens an old folder on its pre-claim (former) channel to simulate another process writing late or repairing data.
@@ -366,6 +383,36 @@ test('a title already in the library does not come back after a failed marker wr
     (await titlesOf(node, FILMS.slice(0, 1)))[0],
     0,
     'a title already in the library comes back after a failed marker write'
+  )
+})
+
+// A run that cannot read one channel of the old folder stops before its finishing save. The titles that the library
+// already holds must be saved by then, also when there is nothing to copy.
+test('a title already in the library stays deleted when an empty copy plan stops early', async (t) => {
+  const { dir, ops } = await oldFolder(t, { ids: FILMS.slice(0, 1) })
+  const damaged = await addDamagedChannel(dir)
+  const start = activeStore(t)
+  let node = await start()
+  await node.append(ops[0])
+  const first = await node.migrateLocalLibrary({ legacyDirs: [dir] })
+  assert.equal(first.copied, 0, 'control: the copy plan is empty')
+  assert.equal(first.skipped, 1, 'control: the reclaim saw the title in the library')
+  assert.equal(first.errors.length, 1, 'control: only the damaged channel stops the run')
+  assert.match(first.errors[0], new RegExp(`^legacy channel ${damaged.slice(0, 12)} read failed`))
+  assert.deepEqual(first.dirs, [{ dir, complete: false }])
+  // Only the finishing save writes the `unmigrated` count.
+  const marker = markerOf(node, dir)
+  const saved = existsSync(marker) ? JSON.parse(readFileSync(marker, 'utf8')) : {}
+  assert.equal('unmigrated' in saved, false, 'control: the run stopped before its finishing save')
+  assert.deepEqual(await titlesOf(node, FILMS.slice(0, 1)), [1], 'control: the library has it')
+  await deleteFilm(node, FILMS[0])
+  assert.deepEqual(await titlesOf(node, FILMS.slice(0, 1)), [0], 'control: the user deleted it')
+  node = await start()
+  await node.migrateLocalLibrary({ legacyDirs: [dir] })
+  assert.deepEqual(
+    await titlesOf(node, FILMS.slice(0, 1)),
+    [0],
+    'a title deleted after a reclaim that stopped early comes back'
   )
 })
 

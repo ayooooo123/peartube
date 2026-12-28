@@ -326,6 +326,8 @@ class TvLanLibraryCastTest {
         set("lifecycle", Executors.newSingleThreadExecutor().asCoroutineDispatcher())
         set("ready", CompletableDeferred<Any?>())
         set("session", ReceiverWorkletSession(storeDir = ctx.noBackupFilesDir, transport = engine, autoRead = true))
+        // This worker is built without its constructor, and main has no such field.
+        try { set("canWakeForCast", { false }) } catch (_: NoSuchFieldException) {}
         return worker
     }
 }

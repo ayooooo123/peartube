@@ -14,7 +14,15 @@ import org.json.JSONTokener
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
-class WorkerException(message: String) : Exception(message)
+class WorkerException(message: String) : Exception(plainEngineMessage(message))
+
+/** The engine answers with an internal text while its node still opens. People read this instead. */
+internal fun plainEngineMessage(message: String): String =
+    if (message.contains("peer state not started", ignoreCase = true)) {
+        "PearTube is still starting. Wait a moment and try again."
+    } else {
+        message
+    }
 
 /** The engine is gone: the transport has nothing to send to. */
 class EngineClosedException(cause: Throwable? = null) : Exception(cause)

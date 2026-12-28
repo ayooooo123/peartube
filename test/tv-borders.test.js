@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 const ANDROID_TV_DIR = join(process.cwd(), 'android/tv/src/main/kotlin/com/peartube/receiver')
@@ -9,11 +9,15 @@ const TVOS_APP_DIR = join(process.cwd(), 'tvos/App')
 const IOS_APP_DIR = join(process.cwd(), 'ios/App')
 
 function readKt(name) {
-  return readFileSync(join(ANDROID_TV_DIR, name), 'utf8')
+  const path = join(ANDROID_TV_DIR, name)
+  assert.ok(existsSync(path), `${name} is missing`)
+  return readFileSync(path, 'utf8')
 }
 
 function readTvos(name) {
-  return readFileSync(join(TVOS_APP_DIR, name), 'utf8')
+  const path = join(TVOS_APP_DIR, name)
+  assert.ok(existsSync(path), `${name} is missing`)
+  return readFileSync(path, 'utf8')
 }
 
 function listFiles(dir, ext) {
@@ -240,34 +244,22 @@ test('D-pad focus layout-shift bugs are fixed on Android TV without dropping foc
     'TvCircleActionButton must keep its TvBrandRing focus ring'
   )
 
-  const screens = readKt('TvScreens.kt')
-  for (const [label, startMarker, endMarker, ringToken] of [
-    [
-      'TvRecentWatchCard',
-      'private fun TvRecentWatchCard(',
-      'private fun TvWatchHistorySeeAllCard(',
-      'TvWhite'
-    ],
-    [
-      'TvCinemaPosterCard',
-      'private fun TvCinemaPosterCard(',
-      'private fun TvWideResumeCard(',
-      'TvWhite'
-    ],
-    [
-      'TvWideResumeCard',
-      'private fun TvWideResumeCard(',
-      'private fun TvEpisodeBackdropCard(',
-      'TvBrandRing'
-    ],
+  const posterRow = readKt('TvPosterRow.kt')
+  const detailKit = readKt('TvDetailKit.kt')
+  const ringToken = '.tvFocusRing(focused)'
+  const ring = extractBlock(posterRow, 'fun Modifier.tvFocusRing(', 'fun TvPosterCard(')
+  assert.ok(ring.includes('TvBrandRing'), 'tvFocusRing must draw the TvBrandRing focus ring')
+  for (const [label, source, startMarker, endMarker] of [
+    ['TvPosterCard', posterRow, 'fun TvPosterCard(', 'private fun TvOpenCardTitle('],
+    ['TvSeeAllCard', posterRow, 'fun TvSeeAllCard(', 'fun TvContinueCard('],
     [
       'TvEpisodeBackdropCard',
-      'private fun TvEpisodeBackdropCard(',
-      'private fun TvCastRow(',
-      'TvBrandRing'
+      detailKit,
+      'internal fun TvEpisodeBackdropCard(',
+      'internal fun TvCreditText('
     ]
   ]) {
-    const block = extractBlock(screens, startMarker, endMarker)
+    const block = extractBlock(source, startMarker, endMarker)
     assert.doesNotMatch(
       block,
       /if\s*\(\s*focused\s*\)\s*\{[\s\S]{0,180}\.padding\(/,
@@ -305,14 +297,11 @@ test('explicit D-pad focus rings remain intact across Android TV and tvOS intera
     )
   }
 
-  const tvCinema = readTvos('TvCinemaComponents.swift')
-  for (const [name, start, end] of [
-    ['TvPosterCard', 'struct TvPosterCard:', 'struct TvRecentWatchCard:'],
-    ['TvRecentWatchCard', 'struct TvRecentWatchCard:', 'struct TvSeeAllPosterCard:'],
-    ['TvSeeAllPosterCard', 'struct TvSeeAllPosterCard:', 'struct TvWatchHistorySeeAllCard:'],
-    ['TvWatchHistorySeeAllCard', 'struct TvWatchHistorySeeAllCard:', 'struct TvPositionCounter:']
+  for (const [name, file, end] of [
+    ['TvPosterRowCard', 'TvPosterRow.swift'],
+    ['TvSeeAllPosterCard', 'TvCinemaComponents.swift', 'struct TvPositionCounter:']
   ]) {
-    const block = extractBlock(tvCinema, start, end)
+    const block = extractBlock(readTvos(file), `struct ${name}:`, end)
     assert.ok(
       block.includes('TvStroke.tvFocus'),
       `${name} must preserve its 4pt TvStroke.tvFocus focus ring`

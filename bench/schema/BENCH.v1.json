@@ -22,6 +22,10 @@
     "schema_version": {
       "const": 1
     },
+    "kind": {
+      "type": "string",
+      "enum": ["p2p", "playback"]
+    },
     "run_id": {
       "type": "string",
       "minLength": 1
@@ -32,7 +36,7 @@
     },
     "profile": {
       "type": "string",
-      "enum": ["nuc-smoke", "nuc-full", "pixel5a"]
+      "enum": ["nuc-smoke", "nuc-full", "pixel5a", "playback-pr", "playback-nightly", "playback-control"]
     },
     "outcome": {
       "type": "string",
@@ -66,7 +70,7 @@
               "arms": {
                 "type": "array",
                 "minItems": 1,
-                "items": { "type": "string", "enum": ["js", "rust"] }
+                "items": { "type": "string", "enum": ["js", "rust", "wasm"] }
               }
             }
           }
@@ -107,7 +111,8 @@
       "required": ["js", "rust"],
       "properties": {
         "js": { "$ref": "#/$defs/buildSpec" },
-        "rust": { "$ref": "#/$defs/buildSpec" }
+        "rust": { "$ref": "#/$defs/buildSpec" },
+        "wasm": { "$ref": "#/$defs/buildSpec" }
       }
     },
     "target": {
@@ -188,11 +193,21 @@
     },
     "trials": {
       "type": "array",
-      "items": { "$ref": "#/$defs/trialRecord" }
+      "items": {
+        "oneOf": [
+          { "$ref": "#/$defs/trialRecord" },
+          { "$ref": "#/$defs/playbackTrialRecord" }
+        ]
+      }
     },
     "summary": {
       "type": "array",
-      "items": { "$ref": "#/$defs/summaryRecord" }
+      "items": {
+        "oneOf": [
+          { "$ref": "#/$defs/summaryRecord" },
+          { "$ref": "#/$defs/playbackSummaryRecord" }
+        ]
+      }
     },
     "artifacts": {
       "type": "array",
@@ -207,6 +222,9 @@
           "bytes": { "type": "integer", "minimum": 0 }
         }
       }
+    },
+    "playback": {
+      "type": "object"
     }
   },
   "$defs": {
@@ -428,6 +446,99 @@
             "work_executed_proof": { "type": "boolean" }
           }
         }
+      }
+    },
+    "playbackTrialRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "trial_id",
+        "pair_index",
+        "order_in_pair",
+        "arm",
+        "case",
+        "warmup",
+        "started_utc",
+        "ok",
+        "excluded",
+        "errors",
+        "metrics",
+        "samples",
+        "proof"
+      ],
+      "properties": {
+        "kind": { "const": "playback" },
+        "trial_id": { "type": "string", "minLength": 1 },
+        "pair_index": { "type": "integer", "minimum": 0 },
+        "order_in_pair": { "type": "integer", "minimum": 0 },
+        "arm": { "const": "wasm" },
+        "case": { "type": "string", "minLength": 1 },
+        "warmup": { "type": "boolean" },
+        "started_utc": { "type": "string" },
+        "ok": { "type": "boolean" },
+        "excluded": { "type": "boolean" },
+        "errors": { "type": "array", "items": { "type": "string" } },
+        "metrics": { "type": "object" },
+        "samples": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": { "type": "number" }
+          }
+        },
+        "proof": {
+          "type": "object",
+          "required": [
+            "engine_sha256",
+            "video_fixture_sha256",
+            "audio_fixture_sha256",
+            "telemetry",
+            "raw_result",
+            "driver_ok",
+            "timeout",
+            "raw_result_artifact",
+            "raw_telemetry_artifact"
+          ],
+          "properties": {
+            "engine_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+            "video_fixture_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+            "audio_fixture_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+            "reference_engine_sha256": { "type": ["string", "null"] },
+            "telemetry": { "type": "object" },
+            "raw_result": { "type": ["object", "null"] },
+            "driver_ok": { "type": "boolean" },
+            "timeout": { "type": "boolean" },
+            "timeout_ms": { "type": ["number", "null"] },
+            "wall_ms": { "type": "number" },
+            "stderr_tail": { "type": "string" },
+            "raw_result_artifact": { "type": "string" },
+            "raw_telemetry_artifact": { "type": "string" }
+          }
+        }
+      }
+    },
+    "playbackSummaryRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "case", "metric", "unit", "direction", "stats", "tolerance"],
+      "properties": {
+        "kind": { "const": "playback" },
+        "case": { "type": "string" },
+        "metric": { "type": "string" },
+        "unit": { "type": "string" },
+        "direction": { "type": "string", "enum": ["higher_is_better", "lower_is_better"] },
+        "stats": {
+          "type": "object",
+          "required": ["n", "p50", "p95", "max"],
+          "properties": {
+            "n": { "type": "integer", "minimum": 1 },
+            "p50": { "type": "number" },
+            "p95": { "type": "number" },
+            "max": { "type": "number" }
+          }
+        },
+        "tolerance": { "type": "string", "enum": ["tight", "loose", "none"] }
       }
     }
   }

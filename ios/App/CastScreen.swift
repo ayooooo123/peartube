@@ -118,6 +118,7 @@ struct CastScreen: View {
                                     let preview = isConnected ? lanTvCast.session : lanTvCast.previews[tv.id]
                                     let hasPlaying = preview?.hasMedia == true
                                     let subtitle: String = {
+                                        if model.lanTvStarting?.id == tv.id { return "Starting playback…" }
                                         if hasPlaying, let title = preview?.title, !title.isEmpty {
                                             return "\(preview?.playing == true ? "Playing" : "Paused") · \(title)"
                                         }
@@ -155,6 +156,7 @@ struct CastScreen: View {
                                             .contentShape(Rectangle())
                                         }
                                         .buttonStyle(.plain)
+                                        .disabled(model.lanTvStarting != nil)
                                         .accessibilityIdentifier("cast.appletv.\(tv.id)")
 
                                         Button(isConnected ? "Active" : "Remote") {
@@ -521,6 +523,21 @@ struct CastScreen: View {
                         Spacer()
                     }
                     .buttonStyle(.plain)
+
+                    if !linkedToCastSession, model.lanTvOrigin?.plays(in: tvSession) == true {
+                        Button {
+                            Task { await model.returnLanTvToPhone() }
+                        } label: {
+                            Text("Play on phone")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(PTColor.pearl)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(PTColor.pearl.opacity(0.12), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("cast.returnToPhone")
+                    }
 
                     if isMusic {
                         Button {

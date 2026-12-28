@@ -8,7 +8,10 @@ let wasmLite = null
 let wasmLiteReady = null
 let wasmFull = null
 let wasmFullReady = null
+let wasmFullUrl = ''
+let wasmCodecPack = ''
 let lastWasmFullUrl = ''
+let manifestTracks = []
 let lastOpenExt = ''
 // The page's MSE decodes Dolby Vision profile 5 itself (Safari), so WASM keeps the dvcC record and sends no shader params.
 let nativeDoviP5 = false
@@ -3523,11 +3526,47 @@ function readAtSync (offset, dstPtr, len) {
   return -1
 }
 
-function deriveLiteUrl (wasmUrl) {
+function deriveTierUrl (wasmUrl, name) {
   if (!wasmUrl || typeof wasmUrl !== 'string') return null
   const idx = wasmUrl.indexOf('/peartube_web.wasm')
   if (idx < 0) return null
-  return wasmUrl.slice(0, idx) + '/peartube_web_lite.wasm' + wasmUrl.slice(idx + '/peartube_web.wasm'.length)
+  return wasmUrl.slice(0, idx) + '/peartube_web_' + name + '.wasm' + wasmUrl.slice(idx + '/peartube_web.wasm'.length)
+}
+
+function deriveLiteUrl (wasmUrl) {
+  return deriveTierUrl(wasmUrl, 'lite')
+}
+
+const VIDEO_CODEC_PACKS = new Set(['h264', 'h265', 'vp9', 'av1'])
+
+function deriveCodecUrl (wasmUrl, pack) {
+  if (!VIDEO_CODEC_PACKS.has(pack)) return null
+  return deriveTierUrl(wasmUrl, pack)
+}
+
+function packForTracks (payload, videoStream) {
+  const tracks = Array.isArray(payload?.tracks) ? payload.tracks : (payload ? [] : manifestTracks)
+  if (!Array.isArray(tracks)) return ''
+  const want = typeof videoStream === 'number' ? videoStream : -1
+  const track = (want >= 0 ? tracks.find(t => t && t.kind === 'video' && t.stream === want) : null)
+    || tracks.find(t => t && t.kind === 'video')
+  if (!track) return ''
+  const codec = String(track.codec || '').toLowerCase()
+  if (codec === 'h264') return 'h264'
+  if (codec === 'h265' || codec === 'hevc') return 'h265'
+  if (codec === 'vp9' || codec === 'vp8') return 'vp9'
+  if (codec === 'av1') return 'av1'
+  return ''
+}
+
+// Pick the next WASM module for a needsFull result. The engine names the pack in
+// `payload.upgrade` when it knows one; otherwise map the selected video track.
+function upgradePackFor (payload, videoStream) {
+  const hint = typeof payload?.upgrade === 'string' ? payload.upgrade : ''
+  let pack = hint === 'full' ? '' : hint
+  if (!hint) pack = packForTracks(payload, videoStream)
+  if (wasmTier === 'full' && wasmCodecPack && pack === wasmCodecPack) pack = ''
+  return pack
 }
 
 function refreshSlotViews () {
@@ -3559,7 +3598,7 @@ function activateWasm (exportsObj) {
 
 function resetTrappedWasm () {
   if (wasm === wasmLite) { wasmLite = null; wasmLiteReady = null }
-  if (wasm === wasmFull) { wasmFull = null; wasmFullReady = null }
+  if (wasm === wasmFull) { wasmFull = null; wasmFullReady = null; wasmFullUrl = ''; wasmCodecPack = '' }
   wasm = null
   slotPtr = 0
   slotBuf = null
@@ -3619,17 +3658,26 @@ async function instantiateWasmUrl (url) {
   return inst.exports
 }
 
-function loadFullWasm (wasmUrl) {
-  const url = wasmUrl || lastWasmFullUrl
-  if (wasmFull) return Promise.resolve(activateWasm(wasmFull))
-  if (!wasmFullReady) {
+function loadFullWasm (wasmUrl, pack = '') {
+  const base = wasmUrl || lastWasmFullUrl
+  const url = pack ? (deriveCodecUrl(base, pack) || base) : base
+  if (wasmFull && wasmFullUrl === url) return Promise.resolve(activateWasm(wasmFull))
+  if (!wasmFullReady || wasmFullUrl !== url) {
+    wasmFull = null
+    wasmFullUrl = url
+    wasmCodecPack = pack
+    const requestedUrl = url
     wasmFullReady = instantiateWasmUrl(url)
       .then(exp => {
-        wasmFull = exp
+        if (wasmFullUrl === requestedUrl) wasmFull = exp
         return exp
       })
       .catch(err => {
-        wasmFullReady = null
+        if (wasmFullUrl === requestedUrl) {
+          wasmFullReady = null
+          wasmFullUrl = ''
+          wasmCodecPack = ''
+        }
         throw err
       })
   }
@@ -3639,7 +3687,10 @@ function loadFullWasm (wasmUrl) {
 function ensureWasm (wasmUrl, preferLite = true) {
   if (wasmUrl) lastWasmFullUrl = wasmUrl
   if (!preferLite) return loadFullWasm(wasmUrl)
-  if (wasmLite) return Promise.resolve(activateWasm(wasmLite))
+  if (wasmLite) {
+    wasmCodecPack = ''
+    return Promise.resolve(activateWasm(wasmLite))
+  }
   if (wasmFull) return Promise.resolve(activateWasm(wasmFull))
   const liteUrl = deriveLiteUrl(wasmUrl)
   if (!liteUrl) return loadFullWasm(wasmUrl)
@@ -3654,7 +3705,19 @@ function ensureWasm (wasmUrl, preferLite = true) {
         return null
       })
   }
-  return wasmLiteReady.then(exp => (exp ? activateWasm(exp) : loadFullWasm(wasmUrl)))
+  return wasmLiteReady.then(exp => {
+    if (exp) {
+      wasmCodecPack = ''
+      return activateWasm(exp)
+    }
+    return loadFullWasm(wasmUrl)
+  })
+}
+
+function refreshContinuousInflight () {
+  if (!continuousStream || continuousStream.done || continuousStream.ctl.signal.aborted) return
+  if (continuousStream.activeBlock >= 0) wasm?.pt_cache_set_inflight?.(continuousStream.activeBlock >>> 0, 1)
+  if (continuousStream.midBlockIdx >= 0) wasm?.pt_cache_set_inflight?.(continuousStream.midBlockIdx >>> 0, 1)
 }
 
 function openInActiveWasm (ext) {
@@ -3703,8 +3766,9 @@ function syncMediaBpsToRust () {
   syncNetBpsToRust()
 }
 
-async function upgradeToFullWasm () {
-  if (wasmTier === 'full' && wasm) return true
+async function upgradeToFullWasm (targetPack = '') {
+  const targetUrl = targetPack ? (deriveCodecUrl(lastWasmFullUrl, targetPack) || lastWasmFullUrl) : lastWasmFullUrl
+  if (wasmTier === 'full' && wasm && wasmFullUrl === targetUrl) return true
   const prevWasm = wasm
   const prevStreaming = streamingMode
   abortWorkerPrefetch()
@@ -3714,9 +3778,16 @@ async function upgradeToFullWasm () {
   if (!upgradeHead && prevWasm) {
     upgradeHead = readHeadFromWasm(prevWasm)
   }
-  // Load and compile full WASM *before* closing the previous instance so concurrent clock/block
-  // messages never touch a half-closed module.
-  const fullExp = await loadFullWasm(lastWasmFullUrl)
+  // Load and compile the target WASM module *before* closing the previous instance so concurrent
+  // clock/block messages never touch a half-closed module.
+  let fullExp
+  try {
+    fullExp = await loadFullWasm(lastWasmFullUrl, targetPack)
+  } catch (err) {
+    // A codec pack that fails to load (missing asset, network) falls back to the full engine.
+    if (!targetPack) throw err
+    fullExp = await loadFullWasm(lastWasmFullUrl)
+  }
   if (prevWasm && prevWasm !== fullExp) {
     try { prevWasm.pt_close() } catch (err) { void err }
     prevWasm.pt_cache_clear_all?.()
@@ -3742,6 +3813,7 @@ async function upgradeToFullWasm () {
   headProbeBytes = null
   tailProbeBytes = null
   if (rc < 0) throw new Error(payload.error || 'Failed to open media in full engine')
+  if (Array.isArray(payload?.tracks)) manifestTracks = payload.tracks
   syncMediaBpsToRust()
   return payload
 }
@@ -4378,6 +4450,9 @@ function mergeMkvMetaFromPayload (payload) {
   mkvMeta = next
 }
 
+// Set once a start configures after open; the engine choice is final from then on.
+let startedSinceOpen = false
+
 function isMseTypeAllowed (mseType, autoStart) {
   if (!mseType || autoStart?.preferMse === false) return false
   const list = autoStart?.mseCodecs
@@ -4388,6 +4463,43 @@ function isMseTypeAllowed (mseType, autoStart) {
     const token = String(c || '').toLowerCase().trim()
     return token.length > 0 && (lower === token || lower.includes(token))
   })
+}
+
+// Which hardware paths the opened tracks have: MSE (the page's codec list, plus the exact type when the worker has
+// MediaSource) and WebCodecs. With MSE the WebCodecs probe runs in the background so MSE starts at once.
+async function probeVideoPaths (payload, autoStart) {
+  wcSetupHint = payload.webCodecs || null
+  wcSetupPromise = null
+  const workerMs = self.MediaSource || self.ManagedMediaSource
+  const mseAllowed = isMseTypeAllowed(payload.mseType, autoStart) &&
+    (typeof workerMs?.isTypeSupported !== 'function' || workerMs.isTypeSupported(payload.mseType))
+  if (!mseAllowed) return { mseAllowed, wcSupported: await setupWebCodecsIfPossible(wcSetupHint) }
+  if (!wcSetupHint || typeof self.VideoDecoder !== 'function') return { mseAllowed, wcSupported: false }
+  wcSetupPromise = setupWebCodecsIfPossible(wcSetupHint)
+  return { mseAllowed, wcSupported: true }
+}
+
+// Lite has no software video decoders: a default video with neither an MSE nor a WebCodecs path, an undecodable
+// default audio track (`payload.needsFull`) or a container lite cannot open all need the full pack at open.
+function needsFullPackAtOpen (rc, payload, mseAllowed, wcSupported) {
+  if (rc === ABI?.step?.needsFull || payload?.needsFull === true) return true
+  if (rc < 0) return false
+  return typeof payload?.defaultVideo === 'number' && payload.defaultVideo >= 0 && !mseAllowed && !wcSupported
+}
+
+// The engine is fixed at open, so a configure that needs the full pack mid-stream never upgrades. A requested
+// WebCodecs retry that could not open reports webCodecsError so the page returns to MSE; any other needsFull reports
+// trackNeedsFull so the page can go back to the tracks that played.
+function postConfigureError (rc, msg, fallback) {
+  if (rc === ABI?.step?.needsFull && msg.allowWebCodecs && hasVideo && !useWebCodecs) {
+    self.postMessage({ type: 'webCodecsError', seq: activeSeq })
+    return
+  }
+  if (rc === ABI?.step?.needsFull) {
+    self.postMessage({ type: 'trackNeedsFull', seq: activeSeq })
+    return
+  }
+  self.postMessage({ type: 'error', seq: activeSeq, error: readJson().error || fallback })
 }
 
 function selectDefaultTracks (payload, autoStart, wcSupported) {
@@ -4455,23 +4567,33 @@ async function runStart (msg, isAutoStart = false) {
   }
   clockPlaying = false
   eof = false
+  if (msg.fullPack && wasmTier === 'lite' && !startedSinceOpen) {
+    // The page found no hardware path for this video before its first frame (its exact MSE type check is stricter
+    // than the codec list the worker had), so the load-time engine choice moves to the full pack here. Once a start
+    // has configured, the engine is fixed and fullPack is ignored.
+    self.postMessage({ type: 'stage', seq: activeSeq, status: 'Loading full codec pack…' })
+    await upgradeToFullWasm(upgradePackFor(null, msg.videoStream))
+    if (closed || seq < latestQueuedSeq) return
+    refreshContinuousInflight()
+  }
   const modeInt = useMse ? ABI.mode.mse : (useWebCodecs ? ABI.mode.webcodecs : ABI.mode.software)
   let rc = wasm.pt_configure(msg.videoStream, msg.audioStream, msg.subStream, modeInt)
-  if (rc === ABI?.step?.needsFull && wasmTier === 'lite') {
+  if (rc === ABI?.step?.needsFull && wasmCodecPack && !startedSinceOpen) {
+    // A codec pack chosen at load time that cannot configure the selected tracks moves to the full engine before
+    // the first frame; the engine is still fixed once a page start has configured.
     self.postMessage({ type: 'stage', seq: activeSeq, status: 'Loading full codec pack…' })
     await upgradeToFullWasm()
     if (closed || seq < latestQueuedSeq) return
     wasm.pt_cache_reset_stream?.()
-    if (continuousStream && !continuousStream.done && !continuousStream.ctl.signal.aborted) {
-      if (continuousStream.activeBlock >= 0) wasm?.pt_cache_set_inflight?.(continuousStream.activeBlock >>> 0, 1)
-      if (continuousStream.midBlockIdx >= 0) wasm?.pt_cache_set_inflight?.(continuousStream.midBlockIdx >>> 0, 1)
-    }
+    refreshContinuousInflight()
     rc = wasm.pt_configure(msg.videoStream, msg.audioStream, msg.subStream, modeInt)
   }
   if (rc < 0) {
-    self.postMessage({ type: 'error', seq: activeSeq, error: readJson().error || 'Configure failed' })
+    postConfigureError(rc, msg, 'Configure failed')
     return
   }
+  // The worker's own auto-start may precede the page's exact MSE check, so only a page start fixes the engine.
+  if (!isAutoStart) startedSinceOpen = true
   useMseAudio = Boolean(useMse && msg.useMseAudio && msg.audioStream >= 0 && wasm?.pt_set_audio_mse)
   wasm.pt_set_audio_mse?.(useMseAudio ? 1 : 0)
   syncMediaBpsToRust()
@@ -4660,7 +4782,8 @@ async function handleCmd (msg) {
     wcSetupHint = null
     useWebCodecs = false
     activeSeq = msg.seq || 1
-    openGen++
+    const myOpenGen = ++openGen
+    startedSinceOpen = false
     resetBinaryCueCache()
     mkvMeta = null
     mediaDurationSec = 0
@@ -4682,15 +4805,32 @@ async function handleCmd (msg) {
     if (closed || activeSeq !== (msg.seq || 1)) return
     self.postMessage({ type: 'stage', seq: activeSeq, status: 'Reading tracks…' })
     let { rc, payload } = openInActiveWasm(lastOpenExt)
-    if (wasmTier === 'lite' && (rc === ABI?.step?.needsFull || payload?.needsFull === true)) {
+    // The engine is chosen once, here, before the first frame: the lite pack has no software video decoders, so a
+    // video with neither an MSE nor a WebCodecs path needs a codec pack (or the full engine) now. Playback never
+    // upgrades mid-stream.
+    let paths = rc >= 0 ? await probeVideoPaths(payload, msg.autoStart) : { mseAllowed: false, wcSupported: false }
+    if (closed || activeSeq !== (msg.seq || 1) || myOpenGen !== openGen) return
+    for (let hop = 0; hop < 2; hop++) {
+      // A codec pack already decodes its video codec in software; only its own needsFull moves on to the full engine.
+      const needsMore = wasmTier === 'lite'
+        ? needsFullPackAtOpen(rc, payload, paths.mseAllowed, paths.wcSupported)
+        : Boolean(wasmCodecPack) && (rc === ABI?.step?.needsFull || payload?.needsFull === true)
+      if (!needsMore) break
       self.postMessage({ type: 'stage', seq: activeSeq, status: 'Loading full codec pack…' })
-      payload = await upgradeToFullWasm()
+      payload = await upgradeToFullWasm(upgradePackFor(payload, payload?.defaultVideo))
+      // A close or newer open queues behind this one but bumps openGen on arrival.
+      if (closed || activeSeq !== (msg.seq || 1) || myOpenGen !== openGen) return
       rc = 0
+      // A container lite could not open had no WebCodecs hint yet; probe the full engine's tracks.
+      paths = await probeVideoPaths(payload, msg.autoStart)
+      if (closed || activeSeq !== (msg.seq || 1) || myOpenGen !== openGen) return
     }
+    const wcSupported = paths.wcSupported
     if (rc < 0) {
       self.postMessage({ type: 'error', seq: msg.seq, error: payload.error || 'Failed to open media' })
       return
     }
+    manifestTracks = Array.isArray(payload?.tracks) ? payload.tracks : []
     if (typeof payload.deferredTailOffset === 'number' && payload.deferredTailOffset > 0 && streamLen > payload.deferredTailOffset) {
       deferredTailOffset = payload.deferredTailOffset
       deferredTailLoaded = false
@@ -4700,18 +4840,6 @@ async function handleCmd (msg) {
     }
     mergeMkvMetaFromPayload(payload)
     syncMediaBpsToRust()
-    wcSetupHint = payload.webCodecs || null
-    // Do not block manifest on WebCodecs probing when MSE is available; run it in background so
-    // MSE starts immediately while WebCodecs fallback stays ready if MSE later yields.
-    let wcSupported = false
-    if (payload.mseType) {
-      if (wcSetupHint && typeof self.VideoDecoder === 'function') {
-        wcSetupPromise = setupWebCodecsIfPossible(wcSetupHint)
-        wcSupported = true
-      }
-    } else {
-      wcSupported = await setupWebCodecsIfPossible(wcSetupHint)
-    }
     const autoSelection = msg.autoStart ? selectDefaultTracks(payload, msg.autoStart, wcSupported) : null
     const initNetBps = netEst.effectiveLinkBps()
     const initSrttMs = netEst.srttMs
@@ -4769,16 +4897,9 @@ async function handleCmd (msg) {
     const cfgKey = `${msg.videoStream}:${msg.audioStream}:${msg.subStream}:${modeInt}:${useMseAudio ? 1 : 0}`
     const sameCfg = cfgKey === lastConfiguredKey
     if (!sameCfg) {
-      let rc = wasm.pt_configure(msg.videoStream, msg.audioStream, msg.subStream, modeInt)
-      if (rc === ABI?.step?.needsFull && wasmTier === 'lite') {
-        self.postMessage({ type: 'stage', seq: activeSeq, status: 'Loading full codec pack…' })
-        await upgradeToFullWasm()
-        if (closed || seq < latestQueuedSeq) return
-        wasm.pt_cache_reset_stream?.()
-        rc = wasm.pt_configure(msg.videoStream, msg.audioStream, msg.subStream, modeInt)
-      }
+      const rc = wasm.pt_configure(msg.videoStream, msg.audioStream, msg.subStream, modeInt)
       if (rc < 0) {
-        self.postMessage({ type: 'error', seq: activeSeq, error: readJson().error || 'Seek configure failed' })
+        postConfigureError(rc, msg, 'Seek configure failed')
         return
       }
       lastConfiguredKey = cfgKey
@@ -5206,7 +5327,7 @@ self.onmessage = ev => {
       const subStream = typeof msg.subStream === 'number' ? (msg.subStream | 0) : -1
       const curTime = Number.isFinite(msg.time) ? Math.max(0, Number(msg.time)) : workerMediaTime()
       const rc = wasm.pt_set_sub_stream(subStream, curTime) | 0
-      if (rc === ABI?.step?.needsFull && wasmTier === 'lite') {
+      if (rc === ABI?.step?.needsFull && (wasmTier === 'lite' || wasmCodecPack)) {
         self.postMessage({ type: 'subNeedsFull', seq: activeSeq, subStream })
         return
       }

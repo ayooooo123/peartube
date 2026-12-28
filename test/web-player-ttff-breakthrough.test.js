@@ -1013,7 +1013,15 @@ test('HTTP server sends Cache-Control: immutable on ?v= /web/ assets (including 
     '/web/peartube_web.wasm',
     '/web/peartube_web.wasm.gz',
     '/web/peartube_web_lite.wasm',
-    '/web/peartube_web_lite.wasm.gz'
+    '/web/peartube_web_lite.wasm.gz',
+    '/web/peartube_web_h264.wasm',
+    '/web/peartube_web_h264.wasm.gz',
+    '/web/peartube_web_h265.wasm',
+    '/web/peartube_web_h265.wasm.gz',
+    '/web/peartube_web_vp9.wasm',
+    '/web/peartube_web_vp9.wasm.gz',
+    '/web/peartube_web_av1.wasm',
+    '/web/peartube_web_av1.wasm.gz'
   ]) {
     const imm = await getHead(asset + '?v=build123')
     assert.equal(imm.status, 200, `${asset}?v= returns 200`)

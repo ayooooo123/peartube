@@ -106,3 +106,87 @@ Extend `p2p_range_16m` and Phase-2 seek/cancel/backpressure/hydration scenarios 
 - Debug builds only on Pixel 5a.
 - Launch cold/warm start measurements exclusively via `adb -s "$PEARTUBE_ANDROID_SERIAL" shell am start -W -n <pkg>/<activity>` — **never** use `adb shell monkey` (it calls `thawRotation()` and mutates Auto-rotate).
 - Capture Perfetto traces (`perfetto` system/app ftrace + `atrace` + RSS/GPU/binder) alongside battery/SoC thermal pre-flight gates (`battery < 40°C`, `SoC < 75°C`, matched pair start within `3°C`) and emit records in the same `BENCH.v1.json` + `runs.jsonl` format.
+
+## Milestone 1: Offline Multi-Source Playback & Chaos Benchmark
+
+This extends `BENCH.v1` backwards-compatibly with `"kind": "playback"` records and
+`playback-pr`, `playback-nightly`, `playback-control` profiles. Existing
+`p2p_range_16m` records, profiles, CLI commands, and schema validation are unchanged.
+
+### What runs offline
+
+All sources use committed synthetic fixtures (no downloads, no network namespaces):
+
+- `bench/fixtures/synthetic_av.mp4` — 1,403,951 bytes, seed 20261222, 12 s neutral synthetic moving test pattern with tone (H.264 + AAC, 160×90, small deterministic ffmpeg fixture).
+- `bench/fixtures/synthetic_audio.wav` — 576,044 bytes, seed 20261222, 48 kHz stereo PCM neutral sine sweep.
+- `web/assets/peartube_web.wasm` — the shipped player engine, driven through its real C ABI by `bench/adapters/playback_wasm_driver.mjs` (CLI entry point; implementation split across `playback_runtime.mjs`, `playback_session*.mjs`, and `playback_driver*.mjs`). The driver decodes real video/audio frames, computes SHA-256 of decoded YUV frames, and generates a per-run reference frame table (`reference_frames.json`) used to reject stale/misordered frames. No latency or frame numbers are synthesized.
+- `bench/adapters/playback_source_sim.mjs` — deterministic local transport models for four source families:
+  - **YouTube-like**: DASH manifest + range requests, CDN latency/transfer model, mid-stream HTTP 403 expired-URL refresh, mid-playback stall/throttle, and request counters.
+  - **Rumble-like**: HLS master/media playlists with `BYTERANGE` requests, and progressive MP4 with 302 redirect hops.
+  - **SoundCloud-like**: header + range-based audio-only source (TTFF is null, TTFA required).
+  - **P2P Hyperblob-like**: loopback metadata + block/range requests with fixed 256 KiB blocks.
+- Network RTT/jitter/loss/rate profiles are read from `bench/netlab/profiles.json` (default `clean_wan`; e.g. `bursty_wireless`, `4g_capped`). CI needs no root, veth, tc, or network namespaces.
+
+### Metrics and hard assertions
+
+- **Open latency**: cold and warm `resolve_ms`, `headers_ms`, TTFF (first decoded video frame) and TTFA (first decoded audio sample), plus `open_ms`; summary rows carry p50/p95/max over `open_repeats` samples per profile.
+- **Seek latency**: forward/backward seeks over cached (no fetch) and uncached (range fetch) byte ranges, with first decoded frame at target, reference frame hash check, landing within GOP tolerance, and A/V drift check.
+- **`chaos_seek_storm`**: PR profile issues 30 rapid seeks (nightly 40; requirement 25–50) at seeded 50–250 ms intervals, starting mid-open, including near-EOF and back-to-zero targets, ending on a fixed target. Hard assertions: zero deadlocks/hangs/step-budget exhaustion, zero stale-frame bleed (frame hash + PTS), final target lands within GOP with valid content hash and bounded A/V drift, and engine process-tree telemetry bounds RSS/PSS growth and `/proc/<pid>/fd` delta.
+- **`chaos_open_close`**: PR profile 28 rapid cycles (nightly 32; requirement 25+) switching YouTube → Rumble → SoundCloud → P2P across mid-resolve, mid-headers, mid-first-frame and mid-seek cancels. Hard assertions: zero zombie audio/video events, zero leaked decoder sessions/FDs/in-flight transports, bounded RSS/PSS growth and FD delta, and clean final playback with decoded frames/audio and frame hash proof.
+- **`network_stall_refresh`**: mid-playback stall/throttle plus expired-URL HTTP 403 refresh recovery. Records stall and refresh recovery times (total + deterministic virtual-network sim and real parts), dropped frames during catch-up, post-recovery decoded frames, and final frame hash proof.
+- **Source refresh**: `source_youtube_like` also verifies a mid-stream 403 refresh during normal playback.
+
+### Positive and negative controls
+
+`python3 bench/run.py playback-controls --out <dir>` runs compact positive cases plus mandatory fault-injection controls. A negative control passes only if the harness fails with the exact expected error code:
+
+| Control | Fault | Expected harness failure |
+| --- | --- | --- |
+| `negative_stale_frame_bleed` | `stale-frame` | `stale_frame_bleed` |
+| `negative_final_target` | `final-target` | `final_target*` |
+| `negative_deadlock_timeout` | `hang` | `driver_timeout` (process-group kill) |
+| `negative_fd_leak` | `fd-leak` | `telemetry_fd_leak` |
+| `negative_rss_leak` | `rss-leak` | `telemetry_rss_growth` |
+| `negative_zombie_audio` | `zombie-audio` | `zombie_audio` |
+| `negative_decoder_leak` | `decoder-leak` | `decoder_leak` |
+| `negative_refresh_failure` | `refresh-fail` | `refresh_not_recovered` |
+
+Positive controls (`positive_chaos_open_close`, `positive_chaos_seek_storm`, `positive_network_stall_refresh`) must pass. Unit tests in `bench/test_playback.py` also mutate synthetic results/telemetry to prove each hard assertion fails independently.
+
+### Commands
+
+Fast offline PR gate (same as `.github/workflows/ci.yml` job `playback-chaos`):
+
+```sh
+python3 -m unittest discover -s bench -p 'test_playback.py' -v
+python3 bench/run.py playback-run \
+  --profile playback-pr \
+  --out /tmp/pt-playback-pr \
+  --baseline bench/baselines/playback_pr_baseline.json
+python3 bench/run.py verify /tmp/pt-playback-pr/BENCH.v1.json
+python3 bench/run.py playback-controls --out /tmp/pt-playback-controls
+```
+
+Nightly / `workflow_dispatch` (`.github/workflows/playback-nightly.yml`):
+
+```sh
+python3 bench/run.py playback-run --profile playback-nightly --out /tmp/pt-playback-nightly
+python3 bench/run.py verify /tmp/pt-playback-nightly/BENCH.v1.json
+python3 bench/run.py playback-controls --out /tmp/pt-playback-controls
+```
+
+On a shared Linux benchmark host use the exclusive slot wrapper (`nuc-slot --alone` or the host's `--bench` lane) so concurrent jobs do not skew Wasm decode or memory telemetry. Artifacts written by `playback-run` are `BENCH.v1.json`, `summary.md`, `reference_frames.json`, and `cases/<case>.{plan,result,telemetry}.json`.
+
+### Baseline and tolerances
+
+`bench/baselines/playback_pr_baseline.json` is a neutral, committable baseline captured with `playback-run --profile playback-pr --update-baseline` on a single-tenant offline reference host. It stores per-case p50/p95/max (no usernames, hostnames, absolute paths, or timestamps).
+
+- **Tight tolerance** (`*_sim_ms`, deterministic virtual-network latency): 1.25× baseline (max 25% slower) + 10–15 ms absolute. This catches network-profile or source-model regressions independent of CPU speed.
+- **Loose tolerance** (total latency including Wasm decode): 4.0× p50 / 4.5× p95 / 5.0× max + 120–300 ms absolute. A GitHub-hosted runner may decode slower than the reference host, so this preserves CI portability while still failing order-of-magnitude latency regressions.
+- Hard SLA/chaos assertions are separate from baseline tolerances and always apply (see `DEFAULT_SLA` in `bench/cases/playback_cases.py`).
+
+### Milestone 2 handoff (not implemented here)
+
+- **Live-provider adapters**: `playback_source_sim.mjs` boundary already expresses a provider as descriptor + async network tasks (`resolve`, `headers`, `range`, refresh/redirect/status); a live-provider driver should reuse the same plan/ready/go/done handshake and `BENCH.v1` playback trial shape, swapping only the transport source and never relaxing frame-hash/reference proof.
+- **Native player / device showdown**: add a new arm/record profile (e.g. `playback-native-*`) and driver adapter that feeds the same fixtures through the native player; keep `reference_frames.json` engine hashes in proof and compare with existing baseline comparator. Device-specific telemetry can reuse `bench/lib/telemetry.py` shapes and the Pixel 5a hostguard conventions above.
+- Add live-provider URL/expiry fixtures deterministically under a separate gated profile; CI PR gate stays offline.

@@ -16,7 +16,6 @@ import {
   resolveDebridWithTorrentFallback,
   runExternalConnectionTest
 } from './embedded-torrent.js'
-import { httpJson } from './http-client.js'
 import { formatAcquireTitle, parseCanonicalId, pickPlayableLibraryEntry } from './ids.js'
 import {
   directPlayUrlFor,
@@ -25,11 +24,12 @@ import {
   resolveSaveUpstreamUrl,
   serveProxiedStream
 } from './proxy.js'
-import { createHomeRelayLink, homeRelayAuth } from './home-relay.js'
+import { createHomeRelayLink, homeRelayAcquire } from './home-relay.js'
 import { createStreamSessions } from './sessions.js'
 import { createExternalStore } from './store.js'
 import { createTorrentAdapter } from './torrent.js'
-import { executeUnifiedSearch, formatPlayResponse, normalizeSearchRequest } from './unified.js'
+import { createSearchJobs } from './search-job.js'
+import { formatPlayResponse, normalizeSearchRequest } from './search-request.js'
 import { resolveUsenetCandidate } from './usenet.js'
 
 export function createExternalStreaming({
@@ -175,22 +175,10 @@ export function createExternalStreaming({
     return runExternalConnectionTest({ saved: store.get(), torrent, allowPrivateUrls, ...opts })
   }
 
-  async function runUnifiedSearch(rawReq = {}, includePearTube = true) {
-    const { ranked, meta, response } = await executeUnifiedSearch({
-      rawReq,
-      includePearTube,
-      node: getNode?.(),
-      cfg: store.get(),
-      allowPrivateUrls,
-      getCachedCandidatesForId: sessions.getCachedCandidatesForId
-    })
-    for (const c of ranked) sessions.rememberCandidate(c, meta)
-    return response
-  }
-
-  function searchStreams(req = {}) {
-    return runUnifiedSearch(req, true)
-  }
+  const searches = createSearchJobs({
+    sessions,
+    options: () => ({ node: getNode?.(), cfg: store.get(), allowPrivateUrls })
+  })
 
   async function resolveCandidateObject(candidate, meta, { avoidProvider = '' } = {}) {
     assertExternalAllowed()
@@ -320,7 +308,7 @@ export function createExternalStreaming({
     if (!parsed.id && !queryText) {
       throw Object.assign(new Error('Missing media id or query'), { status: 400 })
     }
-    const searchRes = await runUnifiedSearch(
+    const searchRes = await searches.run(
       { ...req, _skipP2pMagnets: Boolean(req.preferExternal) },
       false
     )
@@ -382,6 +370,8 @@ export function createExternalStreaming({
     }
   }
 
+  const relayAcquire = (cfg, body) => homeRelayAcquire(cfg.homeRelay, body, allowPrivateUrls)
+
   async function saveToPearTube(req = {}, { requestOrigin = '' } = {}) {
     const cfg = store.get()
     let active = null
@@ -398,6 +388,18 @@ export function createExternalStreaming({
       active = sessions.getActiveToken(tok)
     }
 
+    // A Discover video has no stream token: the home relay saves its page URL itself.
+    // The relay refuses a URL that is not http(s).
+    const pageUrl =
+      !tok && !req.candidateId && req.target === 'relay' ? String(req.url || '').trim() : ''
+    if (pageUrl) {
+      return relayAcquire(cfg, {
+        id: str(req.id, ID) ? req.id : undefined,
+        title: fallbackTitle || pageUrl,
+        source: { url: pageUrl, page: true, audio: false },
+        private: Boolean(req.private)
+      })
+    }
     if (!active)
       throw Object.assign(new Error('No stream token or candidateId provided'), { status: 400 })
     if (!meta.id && str(active.meta?.id, ID)) meta = active.meta
@@ -426,22 +428,12 @@ export function createExternalStreaming({
     const title = formatAcquireTitle({ title: fallbackTitle, year: req.year || meta.year }, meta)
 
     if (target === 'relay') {
-      const base = cfg.homeRelay.url.replace(/\/+$/, '')
-      const res = await httpJson(`${base}/v1/acquire`, {
-        method: 'POST',
-        headers: homeRelayAuth(cfg.homeRelay.apiToken),
-        body: { id: mediaId, title, source: { url: upstreamUrl }, private: Boolean(req.private) },
-        timeoutMs: 15_000,
-        allowPrivate: allowPrivateUrls,
-        allowLan: true
+      return relayAcquire(cfg, {
+        id: mediaId,
+        title,
+        source: { url: upstreamUrl },
+        private: Boolean(req.private)
       })
-      if (res.status < 200 || res.status >= 300) {
-        throw Object.assign(
-          new Error(res.data?.error || `Home relay refused acquire (HTTP ${res.status})`),
-          { status: 502 }
-        )
-      }
-      return { target: 'relay', job: res.data, id: mediaId, title }
     }
 
     const acquirer = getAcquirer?.()
@@ -526,7 +518,7 @@ export function createExternalStreaming({
     recoverFromLegacyStorage,
     capabilities,
     testTarget,
-    searchStreams,
+    searchStreams: searches.search,
     resolveCandidate,
     refreshStream,
     resolvePlay,

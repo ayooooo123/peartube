@@ -1,0 +1,48 @@
+name: Playback Chaos Nightly
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: playback-chaos-nightly
+  cancel-in-progress: false
+
+jobs:
+  playback-nightly:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+      - name: Playback harness unit tests
+        run: python3 -m unittest discover -s bench -p 'test_playback.py' -v
+      - name: Offline multi-source playback & chaos benchmark (nightly)
+        run: |
+          python3 bench/run.py playback-run \
+            --profile playback-nightly \
+            --out "$RUNNER_TEMP/playback-nightly"
+      - name: Verify BENCH.v1 playback record
+        run: python3 bench/run.py verify "$RUNNER_TEMP/playback-nightly/BENCH.v1.json"
+      - name: Positive and negative controls
+        run: python3 bench/run.py playback-controls --out "$RUNNER_TEMP/playback-controls"
+      - name: Upload playback nightly artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playback-nightly
+          if-no-files-found: warn
+          retention-days: 90
+          path: |
+            ${{ runner.temp }}/playback-nightly/BENCH.v1.json
+            ${{ runner.temp }}/playback-nightly/summary.md
+            ${{ runner.temp }}/playback-nightly/reference_frames.json
+            ${{ runner.temp }}/playback-nightly/cases/
+            ${{ runner.temp }}/playback-controls/controls.json
+            ${{ runner.temp }}/playback-controls/controls.md

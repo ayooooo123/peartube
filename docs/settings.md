@@ -33,9 +33,9 @@ saved in the UI or through the API overrides it until you put the env value back
 | `PEARTUBE_REPLICATE` | off | `1` (or keys) to P2P-replicate remote blobs without duplicating catalog entries |
 | `PEARTUBE_REPLICATE_FREE_GB` | `20` | Free disk GiB kept in reserve while replicating |
 | `PEARTUBE_REPLICATE_MBPS` | `80` | Shared backfill download cap; backfill also pauses while a relay reports viewers (`peartube/bulk-busy`) and resumes after. `0` removes the cap |
-| `PEARTUBE_HIVERELAYS` | none | Comma-separated [HiveRelay](https://www.npmjs.com/package/p2p-hiverelay) URLs (`http://host:9100=TOKEN` or bare) recruited as supplemental seeders |
+| `PEARTUBE_HIVERELAYS` | none | Comma-separated [HiveRelay](https://www.npmjs.com/package/p2p-hiverelay) URLs (`http://host:9100=TOKEN` or bare) recruited as supplemental seeders. A HiveRelay that refuses the key (401 or 403) is not asked again until a restart or a forced run |
 | `PEARTUBE_HIVERELAY_API_KEY` | none | Shared Bearer key for HiveRelay entries without an inline `=TOKEN` |
-| `PEARTUBE_HIVERELAY_DISCOVER` | off | `1`: discover HiveRelays on the `hiverelay-discovery-v1` DHT topic and send signed seed requests |
+| `PEARTUBE_HIVERELAY_DISCOVER` | off | `1`: discover HiveRelays on the `hiverelay-discovery-v1` DHT topic and send signed seed requests. A HiveRelay that denies a video is not asked for it again for a day |
 | `PEARTUBE_HIVERELAY_REPLICAS` | `3` | Target P2P HiveRelay replica count when discovering or using unauthenticated relays |
 | `PEARTUBE_HIVERELAY_UPLOAD_MBPS` | `50` | Shared upload cap for bulk peers that do not pace themselves; over it their connections are paused. Viewer apps are never capped. `0` removes it |
 | `PEARTUBE_PLUGINS_DIR` | `<PEARTUBE_STORAGE>/plugins` | Directory scanned on startup for `*.mjs`/`*.js` import plugins |

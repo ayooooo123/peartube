@@ -786,6 +786,11 @@ class ReceiverWorker(private val appContext: Context) {
         }
     }
 
+    /** Shows the app for a load that did not come through the engine (a phone on this network sent it). */
+    fun wakeForCast() {
+        if (!activityResumed) wakeActivityForCast(TvCommand(action = "load"))
+    }
+
     private fun wakeActivityForCast(cmd: TvCommand) {
         if (cmd.action != "load") return
         runCatching {

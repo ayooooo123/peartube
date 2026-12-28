@@ -2,6 +2,7 @@
 // Worker trap recovery / non-sticky load retry, and HTTP Brotli + immutable WASM delivery.
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { performance } from 'node:perf_hooks'
@@ -95,6 +96,14 @@ test('two-tier WASM engine: raw size budget, fast warm open, needsFull handoff, 
   const fullUrl = new URL('../web/assets/peartube_web.wasm', import.meta.url)
   assert.ok(existsSync(liteUrl), 'peartube_web_lite.wasm must exist')
   assert.ok(existsSync(fullUrl), 'peartube_web.wasm must exist')
+  for (const pack of ['h264', 'h265', 'vp9', 'av1']) {
+    const packUrl = new URL(`../web/assets/peartube_web_${pack}.wasm`, import.meta.url)
+    assert.ok(existsSync(packUrl), `peartube_web_${pack}.wasm must exist`)
+    assert.ok(
+      readFileSync(packUrl).byteLength < 4_500_000,
+      `peartube_web_${pack}.wasm exceeds 4.5 MB budget`
+    )
+  }
   const liteRaw = readFileSync(liteUrl)
   const fullRaw = readFileSync(fullUrl)
   assert.ok(
@@ -166,6 +175,120 @@ test('two-tier WASM engine: raw size budget, fast warm open, needsFull handoff, 
   assert.equal(openWithExt(full.wasm, 'mkv'), 0)
   assert.equal(full.readJson().tier, 'full')
   full.wasm.pt_close()
+})
+
+test('software H.264 decode runs in the h264 codec pack, not the full engine', async () => {
+  const mp4 = readFileSync(new URL('../bench/fixtures/synthetic_av.mp4', import.meta.url))
+  const stage = (engine) => {
+    const ptr = engine.wasm.pt_cache_alloc_block(0, mp4.byteLength) >>> 0
+    assert.ok(ptr > 0)
+    new Uint8Array(engine.wasm.memory.buffer, ptr, mp4.byteLength).set(mp4)
+    engine.wasm.pt_cache_commit_block(0, mp4.byteLength)
+  }
+
+  const lite = await instantiateEngine('peartube_web_lite.wasm', mp4)
+  stage(lite)
+  assert.equal(openWithExt(lite.wasm, 'mp4'), 0)
+  const liteManifest = lite.readJson()
+  assert.equal(liteManifest.needsFull, false)
+  assert.equal(
+    lite.wasm.pt_configure(
+      liteManifest.defaultVideo,
+      liteManifest.defaultAudio,
+      -1,
+      lite.abi.mode.software
+    ),
+    -2,
+    'lite must hand software H.264 decode to the h264 pack'
+  )
+  assert.equal(lite.readJson().needsFull, true)
+  lite.wasm.pt_close()
+
+  const pack = await instantiateEngine('peartube_web_h264.wasm', mp4)
+  assert.equal(pack.abi.tier, 'full')
+  stage(pack)
+  assert.equal(openWithExt(pack.wasm, 'mp4'), 0)
+  const manifest = pack.readJson()
+  assert.equal(manifest.tier, 'full')
+  assert.equal(manifest.needsFull, false)
+  assert.equal(manifest.tracks.find((t) => t.kind === 'video')?.codec, 'h264')
+  assert.equal(
+    pack.wasm.pt_configure(
+      manifest.defaultVideo,
+      manifest.defaultAudio,
+      -1,
+      pack.abi.mode.software
+    ),
+    0
+  )
+  let decoded = false
+  for (let i = 0; i < 240; i++) {
+    const code = pack.wasm.pt_step()
+    if (code === pack.abi.step.videoYuv420 || code === pack.abi.step.videoRgba) {
+      decoded = true
+      assert.ok(pack.wasm.pt_out_len() >>> 0 > 0, 'decoded frame must have output bytes')
+      assert.ok(pack.wasm.pt_out_pts() >= 0, 'decoded frame must have a non-negative PTS')
+      break
+    }
+    if (code === pack.abi.step.eof) break
+  }
+  assert.ok(decoded, 'h264 pack must emit a decoded software video frame')
+  pack.wasm.pt_close()
+})
+
+// Cold codecs leave the instant-start lite engine: the worker loads their pack on demand. Each pack
+// must decode every frame of a real stream to the same pixels as the full engine it replaces.
+test('cold codec packs load on demand and decode the same frames as the full engine', async () => {
+  const decodeAll = async (fileName, bytes, ext) => {
+    const engine = await instantiateEngine(fileName, bytes)
+    const ptr = engine.wasm.pt_cache_alloc_block(0, bytes.byteLength) >>> 0
+    assert.ok(ptr > 0)
+    new Uint8Array(engine.wasm.memory.buffer, ptr, bytes.byteLength).set(bytes)
+    engine.wasm.pt_cache_commit_block(0, bytes.byteLength)
+    assert.equal(openWithExt(engine.wasm, ext), 0, `${fileName} opens the ${ext} stream`)
+    const manifest = engine.readJson()
+    const rc = engine.wasm.pt_configure(manifest.defaultVideo, -1, -1, engine.abi.mode.software)
+    const frames = []
+    if (rc === 0) {
+      for (let i = 0; i < 1000; i++) {
+        const code = engine.wasm.pt_step()
+        if (code === engine.abi.step.videoYuv420 || code === engine.abi.step.videoRgba) {
+          const out = new Uint8Array(
+            engine.wasm.memory.buffer,
+            engine.wasm.pt_out_ptr() >>> 0,
+            engine.wasm.pt_out_len() >>> 0
+          )
+          frames.push(createHash('sha256').update(out).digest('hex'))
+        }
+        if (code === engine.abi.step.eof || code < 0) break
+      }
+    }
+    const codec = manifest.tracks.find((t) => t.kind === 'video')?.codec
+    engine.wasm.pt_close()
+    return { rc, codec, frames }
+  }
+
+  for (const [fixture, ext, codec, pack] of [
+    ['tiny_vp9.webm', 'webm', 'vp9', 'vp9'],
+    ['tiny_av1.webm', 'webm', 'av1', 'av1'],
+    ['tiny_h265.mp4', 'mp4', 'h265', 'h265']
+  ]) {
+    const packUrl = new URL(`../web/assets/peartube_web_${pack}.wasm`, import.meta.url)
+    assert.ok(existsSync(packUrl), `peartube_web_${pack}.wasm must exist`)
+    const bytes = readFileSync(new URL(`./fixtures/${fixture}`, import.meta.url))
+    const lite = await decodeAll('peartube_web_lite.wasm', bytes, ext)
+    assert.equal(lite.codec, codec)
+    assert.equal(lite.rc, -2, `lite must hand software ${codec} decode to a codec pack`)
+    const fromPack = await decodeAll(`peartube_web_${pack}.wasm`, bytes, ext)
+    assert.equal(fromPack.rc, 0, `${pack} pack must configure software ${codec} decode`)
+    assert.equal(fromPack.frames.length, 6, `${pack} pack must decode all 6 ${codec} frames`)
+    const fromFull = await decodeAll('peartube_web.wasm', bytes, ext)
+    assert.deepEqual(
+      fromPack.frames,
+      fromFull.frames,
+      `${pack} pack frames must match the full engine`
+    )
+  }
 })
 
 test('fallible pt_alloc returns 0 on OOM without trapping and StreamCache partial reads return available bytes', async () => {
@@ -465,6 +588,430 @@ test('player-worker: automatic lite->full upgrade without re-fetching stream hea
   )
 })
 
+test('player-worker: software video select upgrades to the matching codec pack, not the full engine', async () => {
+  let streamFetches = 0
+  const fetchedWasm = []
+  const tracks = [{ stream: 0, kind: 'video', codec: 'h264', language: null }]
+  const liteEngine = makeMockEngine({
+    tier: 'lite',
+    onOpen: (writeJson) => {
+      writeJson({
+        tier: 'lite',
+        needsFull: false,
+        container: 'mp4',
+        duration: 10,
+        tracks,
+        defaultVideo: 0,
+        defaultAudio: -1
+      })
+      return 0
+    },
+    onConfigure: (writeJson) => {
+      writeJson({ error: 'Selected tracks require full codec engine', needsFull: true })
+      return -2
+    }
+  })
+  const h264Engine = makeMockEngine({
+    tier: 'full',
+    onOpen: (writeJson) => {
+      writeJson({
+        tier: 'full',
+        needsFull: false,
+        container: 'mp4',
+        duration: 10,
+        tracks,
+        defaultVideo: 0,
+        defaultAudio: -1
+      })
+      return 0
+    }
+  })
+  const fullEngine = makeMockEngine({
+    tier: 'full',
+    onOpen: (writeJson) => {
+      writeJson({
+        tier: 'full',
+        needsFull: false,
+        container: 'mp4',
+        duration: 10,
+        tracks,
+        defaultVideo: 0,
+        defaultAudio: -1
+      })
+      return 0
+    }
+  })
+  const { selfObj, posted } = createWorkerHarness({
+    fetchImpl: async (url) => {
+      if (url.startsWith('/stream/')) {
+        streamFetches++
+        return {
+          ok: true,
+          status: 206,
+          headers: { get: (n) => (n === 'Content-Range' ? 'bytes 0-15/1024' : null) },
+          arrayBuffer: async () => new Uint8Array(16).buffer
+        }
+      }
+      fetchedWasm.push(url)
+      const tag = url.includes('peartube_web_lite.wasm')
+        ? 1
+        : url.includes('peartube_web_h264.wasm')
+          ? 2
+          : 3
+      return { ok: true, status: 200, arrayBuffer: async () => new Uint8Array([tag]).buffer }
+    },
+    instantiateImpl: async (bytes) => {
+      const tag = new Uint8Array(bytes)[0]
+      return { instance: { exports: tag === 1 ? liteEngine : tag === 2 ? h264Engine : fullEngine } }
+    }
+  })
+
+  selfObj.onmessage({
+    data: {
+      cmd: 'open',
+      seq: 1,
+      streamUrl: '/stream/video.mp4',
+      ext: 'mp4',
+      wasmUrl: '/web/peartube_web.wasm?v=test'
+    }
+  })
+  await tick(40)
+  assert.ok(
+    posted.find((m) => m.type === 'manifest' && m.seq === 1),
+    'lite opened the MP4'
+  )
+  selfObj.onmessage({
+    data: {
+      cmd: 'start',
+      seq: 1,
+      videoStream: 0,
+      audioStream: -1,
+      subStream: -1,
+      useMse: false,
+      allowWebCodecs: false,
+      time: 0
+    }
+  })
+  await tick(60)
+  assert.ok(
+    fetchedWasm.includes('/web/peartube_web_h264.wasm?v=test'),
+    'software H.264 upgrade must load the h264 codec pack'
+  )
+  assert.ok(
+    !fetchedWasm.includes('/web/peartube_web.wasm?v=test'),
+    'software H.264 upgrade must not load the full engine'
+  )
+  assert.equal(
+    posted.find((m) => m.type === 'error' && m.seq === 1),
+    undefined
+  )
+  assert.equal(streamFetches, 1, 'codec pack upgrade must reuse the cached stream head')
+})
+
+test('player-worker: codec pack falls back to full when it cannot handle the stream', async () => {
+  const fetchedWasm = []
+  const tracks = [{ stream: 0, kind: 'video', codec: 'h264', language: null }]
+  const liteEngine = makeMockEngine({
+    tier: 'lite',
+    onOpen: (writeJson) => {
+      writeJson({
+        tier: 'lite',
+        needsFull: true,
+        upgrade: 'h264',
+        container: 'mp4',
+        duration: 10,
+        tracks,
+        defaultVideo: 0,
+        defaultAudio: -1
+      })
+      return 0
+    }
+  })
+  const h264Engine = makeMockEngine({
+    tier: 'full',
+    onOpen: (writeJson) => {
+      writeJson({
+        tier: 'full',
+        needsFull: true,
+        upgrade: 'full',
+        container: 'mp4',
+        duration: 10,
+        tracks,
+        defaultVideo: 0,
+        defaultAudio: -1
+      })
+      return 0
+    }
+  })
+  const fullEngine = makeMockEngine({
+    tier: 'full',
+    onOpen: (writeJson) => {
+      writeJson({
+        tier: 'full',
+        needsFull: false,
+        container: 'mp4',
+        duration: 10,
+        tracks,
+        defaultVideo: 0,
+        defaultAudio: -1
+      })
+      return 0
+    }
+  })
+  const { selfObj, posted } = createWorkerHarness({
+    fetchImpl: async (url) => {
+      if (url.startsWith('/stream/')) {
+        return {
+          ok: true,
+          status: 206,
+          headers: { get: (n) => (n === 'Content-Range' ? 'bytes 0-15/1024' : null) },
+          arrayBuffer: async () => new Uint8Array(16).buffer
+        }
+      }
+      const tag = url.includes('peartube_web_lite.wasm')
+        ? 1
+        : url.includes('peartube_web_h264.wasm')
+          ? 2
+          : 3
+      if (tag > 1) fetchedWasm.push(url)
+      return { ok: true, status: 200, arrayBuffer: async () => new Uint8Array([tag]).buffer }
+    },
+    instantiateImpl: async (bytes) => {
+      const tag = new Uint8Array(bytes)[0]
+      return { instance: { exports: tag === 1 ? liteEngine : tag === 2 ? h264Engine : fullEngine } }
+    }
+  })
+
+  selfObj.onmessage({
+    data: {
+      cmd: 'open',
+      seq: 1,
+      streamUrl: '/stream/video.mp4',
+      ext: 'mp4',
+      wasmUrl: '/web/peartube_web.wasm?v=test'
+    }
+  })
+  await tick(80)
+  const manifest = posted.find((m) => m.type === 'manifest' && m.seq === 1)
+  assert.ok(manifest, 'open succeeded after falling back to full')
+  assert.equal(manifest.manifest.tier, 'full')
+  assert.deepEqual(fetchedWasm, [
+    '/web/peartube_web_h264.wasm?v=test',
+    '/web/peartube_web.wasm?v=test'
+  ])
+})
+
+// Lite opens an H.264 MP4 but cannot software-decode it; `pack` is the h264 pack engine
+// (null makes its URL answer 404). Returns the wasm URLs fetched, what the worker posted,
+// and how many times the full engine configured the stream successfully.
+async function softwareSelectThroughPack({ pack }) {
+  const fetchedWasm = []
+  let fullConfigured = 0
+  const tracks = [{ stream: 0, kind: 'video', codec: 'h264', language: null }]
+  const openOk = (tier) => (writeJson) => {
+    writeJson({
+      tier,
+      needsFull: false,
+      container: 'mp4',
+      duration: 10,
+      tracks,
+      defaultVideo: 0,
+      defaultAudio: -1
+    })
+    return 0
+  }
+  const needsFull = (writeJson) => {
+    writeJson({ error: 'Selected tracks require full codec engine', needsFull: true })
+    return -2
+  }
+  const liteEngine = makeMockEngine({
+    tier: 'lite',
+    onOpen: openOk('lite'),
+    onConfigure: needsFull
+  })
+  const fullEngine = makeMockEngine({
+    tier: 'full',
+    onOpen: openOk('full'),
+    onConfigure: () => {
+      fullConfigured++
+      return 0
+    }
+  })
+  const { selfObj, posted } = createWorkerHarness({
+    fetchImpl: async (url) => {
+      if (url.startsWith('/stream/')) {
+        return {
+          ok: true,
+          status: 206,
+          headers: { get: (n) => (n === 'Content-Range' ? 'bytes 0-15/1024' : null) },
+          arrayBuffer: async () => new Uint8Array(16).buffer
+        }
+      }
+      const tag = url.includes('peartube_web_lite.wasm')
+        ? 1
+        : url.includes('peartube_web_h264.wasm')
+          ? 2
+          : 3
+      if (tag > 1) fetchedWasm.push(url)
+      if (tag === 2 && !pack)
+        return { ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0) }
+      return { ok: true, status: 200, arrayBuffer: async () => new Uint8Array([tag]).buffer }
+    },
+    instantiateImpl: async (bytes) => {
+      const tag = new Uint8Array(bytes)[0]
+      return { instance: { exports: tag === 1 ? liteEngine : tag === 2 ? pack : fullEngine } }
+    }
+  })
+  selfObj.onmessage({
+    data: {
+      cmd: 'open',
+      seq: 1,
+      streamUrl: '/stream/video.mp4',
+      ext: 'mp4',
+      wasmUrl: '/web/peartube_web.wasm?v=test'
+    }
+  })
+  await tick(40)
+  assert.ok(
+    posted.find((m) => m.type === 'manifest' && m.seq === 1),
+    'lite opened the MP4'
+  )
+  selfObj.onmessage({
+    data: {
+      cmd: 'start',
+      seq: 1,
+      videoStream: 0,
+      audioStream: -1,
+      subStream: -1,
+      useMse: false,
+      allowWebCodecs: false,
+      time: 0
+    }
+  })
+  await tick(80)
+  return { fetchedWasm, posted, fullConfigured: () => fullConfigured }
+}
+
+test('player-worker: a codec pack that fails to load (HTTP 404) falls back to the full engine', async () => {
+  const { fetchedWasm, posted, fullConfigured } = await softwareSelectThroughPack({ pack: null })
+  assert.deepEqual(fetchedWasm, [
+    '/web/peartube_web_h264.wasm?v=test',
+    '/web/peartube_web.wasm?v=test'
+  ])
+  assert.equal(fullConfigured(), 1, 'the full engine must configure the stream after the pack 404')
+  assert.equal(
+    posted.find((m) => m.type === 'error'),
+    undefined,
+    'a missing codec pack must not surface as a playback error'
+  )
+})
+
+test('player-worker: a close during the codec pack fallback stops the stale open from posting a manifest', async () => {
+  const tracks = [{ stream: 0, kind: 'video', codec: 'h264', language: null }]
+  const opened =
+    (tier, extra = {}) =>
+    (writeJson) => {
+      writeJson({
+        tier,
+        needsFull: false,
+        container: 'mp4',
+        duration: 10,
+        tracks,
+        defaultVideo: 0,
+        defaultAudio: -1,
+        ...extra
+      })
+      return 0
+    }
+  const liteEngine = makeMockEngine({
+    tier: 'lite',
+    onOpen: opened('lite', { needsFull: true, upgrade: 'h264' })
+  })
+  const fullEngine = makeMockEngine({ tier: 'full', onOpen: opened('full') })
+  let releasePack
+  const packGate = new Promise((resolve) => {
+    releasePack = resolve
+  })
+  const { selfObj, posted } = createWorkerHarness({
+    fetchImpl: async (url) => {
+      if (url.startsWith('/stream/')) {
+        return {
+          ok: true,
+          status: 206,
+          headers: { get: (n) => (n === 'Content-Range' ? 'bytes 0-15/1024' : null) },
+          arrayBuffer: async () => new Uint8Array(16).buffer
+        }
+      }
+      if (url.includes('peartube_web_h264.wasm')) {
+        await packGate
+        return { ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0) }
+      }
+      const tag = url.includes('peartube_web_lite.wasm') ? 1 : 3
+      return { ok: true, status: 200, arrayBuffer: async () => new Uint8Array([tag]).buffer }
+    },
+    instantiateImpl: async (bytes) => ({
+      instance: { exports: new Uint8Array(bytes)[0] === 1 ? liteEngine : fullEngine }
+    })
+  })
+  selfObj.onmessage({
+    data: {
+      cmd: 'open',
+      seq: 1,
+      streamUrl: '/stream/video.mp4',
+      ext: 'mp4',
+      wasmUrl: '/web/peartube_web.wasm?v=test'
+    }
+  })
+  await tick(40)
+  assert.ok(
+    posted.some((m) => m.type === 'stage' && m.status === 'Loading full codec pack…'),
+    'the open is waiting on the h264 pack'
+  )
+  selfObj.onmessage({ data: { cmd: 'close' } })
+  releasePack()
+  await tick(80)
+  assert.equal(
+    posted.find((m) => m.type === 'manifest'),
+    undefined,
+    'a closed open must not post its manifest after the pack fallback'
+  )
+})
+
+test('player-worker: a codec pack that cannot configure the selected track upgrades to the full engine', async () => {
+  // The pack opens the file but returns needsFull on configure with no upgrade hint, so the
+  // worker maps the track to the same h264 pack; it must go to the full engine instead.
+  const tracks = [{ stream: 0, kind: 'video', codec: 'h264', language: null }]
+  const pack = makeMockEngine({
+    tier: 'full',
+    onOpen: (writeJson) => {
+      writeJson({
+        tier: 'full',
+        needsFull: false,
+        container: 'mp4',
+        duration: 10,
+        tracks,
+        defaultVideo: 0,
+        defaultAudio: -1
+      })
+      return 0
+    },
+    onConfigure: (writeJson) => {
+      writeJson({ error: 'Selected tracks require full codec engine', needsFull: true })
+      return -2
+    }
+  })
+  const { fetchedWasm, posted, fullConfigured } = await softwareSelectThroughPack({ pack })
+  assert.deepEqual(fetchedWasm, [
+    '/web/peartube_web_h264.wasm?v=test',
+    '/web/peartube_web.wasm?v=test'
+  ])
+  assert.equal(fullConfigured(), 1, 'the full engine must configure the stream the pack could not')
+  assert.equal(
+    posted.find((m) => m.type === 'error'),
+    undefined
+  )
+})
+
 test('HTTP server serves Brotli > Gzip > Raw for lite & full WASM and immutable caching only with ?v=', async (t) => {
   const api = createApi({
     node: {
@@ -497,7 +1044,14 @@ test('HTTP server serves Brotli > Gzip > Raw for lite & full WASM and immutable 
       req.end()
     })
 
-  for (const route of ['/web/peartube_web_lite.wasm', '/web/peartube_web.wasm']) {
+  for (const route of [
+    '/web/peartube_web_lite.wasm',
+    '/web/peartube_web.wasm',
+    '/web/peartube_web_h264.wasm',
+    '/web/peartube_web_h265.wasm',
+    '/web/peartube_web_vp9.wasm',
+    '/web/peartube_web_av1.wasm'
+  ]) {
     const brRes = await getRaw(route + '?v=abc123', { 'accept-encoding': 'gzip, deflate, br' })
     assert.equal(brRes.status, 200)
     assert.equal(brRes.headers['content-type'], 'application/wasm')

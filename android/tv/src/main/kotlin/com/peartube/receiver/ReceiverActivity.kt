@@ -76,6 +76,7 @@ import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -378,7 +379,7 @@ private fun TvHudButton(
             .background(bg)
             .border(if (focused) TvStrokeFocus else TvStrokeHairline, borderCol, CircleShape)
             .tvClickable(
-                enabled = !busy,
+                busy = busy,
                 onFocused = onInteraction,
                 onFocusChange = { focused = it },
                 onClick = {
@@ -1059,6 +1060,7 @@ private fun TvAppRoot(
                 model.recoverFromPlaybackError(play, errMsg, play.startPositionMs)
             } else {
                 openError = errMsg
+                model.lanLoadFailed(play.castCommandSeq, errMsg)
                 // The cast ends here: tell the receiver, so it stops reading for this load.
                 val loadSeq = play.castCommandSeq
                 scope.launch {
@@ -1832,6 +1834,14 @@ private fun TvAppRoot(
             ) {
                 Text("Playback Error", color = TvDanger, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                 Text(errTxt, color = TvInk, fontSize = 14.sp)
+                if (playbackRecovery.exhaustedMessage.isNotBlank()) {
+                    Text(
+                        playbackRecovery.exhaustedMessage,
+                        color = TvInk.copy(alpha = 0.78f),
+                        fontSize = 13.sp,
+                        textAlign = TextAlign.Center,
+                    )
+                }
                 if (curPlay != null) {
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(12.dp),

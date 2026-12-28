@@ -199,7 +199,8 @@ fun App(model: AppModel, player: PlayerHost) {
     }
     val vaultLockedGate = vaultStatus.configured && vaultStatus.locked
 
-    LaunchedEffect(vaultLockedGate, autoUnlockRequested, lifecycleOwner) {
+    // vaultBusy is a key so a request made while an unlock or lock was in flight runs once it clears.
+    LaunchedEffect(vaultLockedGate, autoUnlockRequested, vaultBusy, lifecycleOwner) {
         if (vaultLockedGate && autoUnlockRequested && !vaultBusy) {
             lifecycleOwner.lifecycle.withResumed {
                 if (model.vaultStatus.value.configured && model.vaultStatus.value.locked && model.autoUnlockRequested.value && !model.vaultBusy.value) {

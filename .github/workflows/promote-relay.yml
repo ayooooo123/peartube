@@ -1,0 +1,42 @@
+name: Promote relay image
+
+# Moves the shared tags of the relay image to one commit. Relays that follow a shared tag update to it, so only a
+# person starts this. CI makes `:sha-<commit>` only after its checks pass, so any other commit has no image here.
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Full SHA of a main commit that has a relay image
+        required: true
+      engine:
+        description: Engine that this image runs (its own tag moves too)
+        required: true
+        type: choice
+        options: [js, rust]
+
+permissions:
+  packages: write
+
+concurrency:
+  group: promote-relay
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Move the shared tags
+        env:
+          COMMIT: ${{ inputs.commit }}
+          ENGINE: ${{ inputs.engine }}
+        run: |
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit must be a full SHA"; exit 1; }
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/peartube-relay"
+          docker buildx imagetools create \
+            -t "$image:latest" -t "$image:main" -t "$image:$ENGINE" "$image:sha-$COMMIT"

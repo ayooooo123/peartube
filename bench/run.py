@@ -29,7 +29,9 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from bench.cases import p2p_range_16m
+from bench.cases.playback_cases import DEFAULT_NETWORK_PROFILE, DEFAULT_SEED, PLAYBACK_PROFILES
 from bench.lib import hostguard
+from bench.lib.playback_runner import run_playback_controls, run_playback_suite
 from bench.lib.schema_check import compute_summary, verify_bench_record
 from bench.lib.stats import (
     DEFAULT_BOOTSTRAP_RESAMPLES,
@@ -742,6 +744,67 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return 0 if audit["ok"] else 1
 
 
+def cmd_playback_run(args: argparse.Namespace) -> int:
+    result = run_playback_suite(
+        out_dir=Path(args.out),
+        profile=args.profile,
+        seed=args.seed,
+        network_profile=args.network_profile,
+        baseline_path=Path(args.baseline) if args.baseline else None,
+        update_baseline_path=Path(args.update_baseline) if args.update_baseline else None,
+        case_timeout_s=args.case_timeout,
+    )
+    record = result["record"]
+    baseline = result.get("baseline_result")
+    print(
+        json.dumps(
+            {
+                "ok": result["ok"],
+                "profile": record["profile"],
+                "outcome": record["outcome"],
+                "record_path": result["record_path"],
+                "summary_path": result["summary_path"],
+                "baseline_ok": None if baseline is None else baseline["ok"],
+                "baseline_errors": [] if baseline is None else baseline["errors"],
+                "baseline_written": result["baseline_written"],
+                "failed_cases": {
+                    t["case"]: t["errors"]
+                    for t in record["trials"]
+                    if not t["ok"] or t["errors"]
+                },
+            },
+            indent=2,
+        )
+    )
+    return 0 if result["ok"] else 1
+
+
+def cmd_playback_controls(args: argparse.Namespace) -> int:
+    result = run_playback_controls(
+        out_dir=Path(args.out),
+        seed=args.seed,
+        network_profile=args.network_profile,
+    )
+    payload = result["payload"]
+    print(
+        json.dumps(
+            {
+                "ok": result["ok"],
+                "passed": payload["passed"],
+                "controls_json": result["controls_json"],
+                "controls_md": result["controls_md"],
+                "failed_controls": [
+                    {"name": c["name"], "reason": c["reason"]}
+                    for c in payload["controls"]
+                    if not c["passed"]
+                ],
+            },
+            indent=2,
+        )
+    )
+    return 0 if result["ok"] else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="PearTube Rust vs Bare/JS benchmark & differential evaluation CLI."
@@ -790,6 +853,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--skip-verifier-sha-match", action="store_true", help="Do not require verifier_sha256 to match current working tree.")
     p_ver.add_argument("--resamples", type=int, default=DEFAULT_BOOTSTRAP_RESAMPLES)
     p_ver.set_defaults(func=cmd_verify)
+
+    p_pb = sub.add_parser(
+        "playback-run",
+        help="Run the offline multi-source playback & chaos benchmark and emit BENCH.v1.json + summary.md.",
+    )
+    p_pb.add_argument("--out", required=True, help="Output directory for artifacts.")
+    p_pb.add_argument("--profile", choices=PLAYBACK_PROFILES, default="playback-pr")
+    p_pb.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    p_pb.add_argument("--network-profile", default=DEFAULT_NETWORK_PROFILE)
+    p_pb.add_argument("--baseline", default=None, help="Committed baseline JSON for latency regression check.")
+    p_pb.add_argument("--update-baseline", default=None, help="Write baseline JSON from this successful run.")
+    p_pb.add_argument("--case-timeout", type=float, default=180.0)
+    p_pb.set_defaults(func=cmd_playback_run)
+
+    p_ctrl = sub.add_parser(
+        "playback-controls",
+        help="Run positive and fault-injected negative controls for the playback & chaos harness.",
+    )
+    p_ctrl.add_argument("--out", required=True, help="Output directory for control artifacts.")
+    p_ctrl.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    p_ctrl.add_argument("--network-profile", default=DEFAULT_NETWORK_PROFILE)
+    p_ctrl.set_defaults(func=cmd_playback_controls)
 
     return parser
 

@@ -1,0 +1,15 @@
+{
+  "tracker": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+  "sources": [
+    {
+      "key": "abababababababababababababababababababababababababababababababab",
+      "kind": "channel",
+      "alias": "Old follow"
+    }
+  ],
+  "relayThrough": [],
+  "bootstrap": [],
+  "lanDiscovery": true,
+  "privateRouting": false,
+  "cacheMaxGb": 10
+}

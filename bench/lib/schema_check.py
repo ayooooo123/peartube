@@ -96,6 +96,10 @@ def validate_record_structure(record: dict[str, Any]) -> list[str]:
     errors: list[str] = []
     if not isinstance(record, dict):
         return ["record must be a JSON object"]
+    if record.get("kind") == "playback":
+        from bench.lib.playback_eval import validate_playback_structure
+
+        return validate_playback_structure(record)
 
     for key in REQUIRED_TOP_LEVEL:
         if key not in record:
@@ -843,6 +847,10 @@ def verify_bench_record(
     bootstrap_resamples: int = DEFAULT_BOOTSTRAP_RESAMPLES,
 ) -> dict[str, Any]:
     """Full independent audit of a `BENCH.v1.json` document."""
+    if isinstance(record, dict) and record.get("kind") == "playback":
+        from bench.lib.playback_eval import verify_playback_record
+
+        return verify_playback_record(record)
     errors = validate_record_structure(record)
     if errors:
         return {"ok": False, "errors": errors, "gates": {}}

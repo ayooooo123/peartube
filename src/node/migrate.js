@@ -254,7 +254,19 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
     return report
   }
 
-  const v2Log = marker.legacyV2 ? await readPrimaryAnnounceHistory(ctx) : null
+  // A version 3 marker with `checkLog` waits for a complete log. A real version 2 marker does not: its new titles are
+  // then listed as unknown.
+  const waits = marker.legacyV2 && marker.version !== 2
+  let v2Log = null
+  try {
+    if (marker.legacyV2) v2Log = await readPrimaryAnnounceHistory(ctx)
+  } catch (err) {
+    if (!waits) throw err
+  }
+  if (waits && !v2Log?.complete) {
+    report.errors.push('the channel log is not complete, so an old folder waits for a later start')
+    return report
+  }
 
   const { founded, formerFounded, errors } = readLegacyIdentity(legacyDir)
   report.errors.push(...errors)
@@ -315,6 +327,8 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
     }
     report.skipped = work.skipped
 
+    // The whole folder was read with the channel log. Until then each marker save asks for the log again.
+    if (!ctx.life.closing && report.errors.length === 0) marker.legacyV2 = false
     // Saved before the first copy, so a title that the user deletes during the copy is known. It runs also when
     // every title is in the library already: that is the same knowledge, and a refused write must keep it.
     if (work.unsaved) {

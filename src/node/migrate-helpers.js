@@ -155,9 +155,12 @@ export function readStoreStamp(dir) {
 // the folder needs no scan on this start: v3 with `unmigrated === 0` and a matching post-close corestore stamp.
 // Every v3 marker keeps `titles` so a rescan never copies back a title the user deleted.
 // `follows` records whether the folder's Discover follows were imported.
+// `legacyV2`: a version 2 marker named no titles, so the channel log must be read before a copy. A version 3 marker
+// that is saved before the whole folder was read keeps that as `checkLog`.
 export function readMarker(dir, to) {
   const marker = {
     path: join(dir, `.migrated-to-${to.slice(0, 16)}`),
+    version: 0,
     to,
     result: null,
     store: null,
@@ -176,7 +179,9 @@ export function readMarker(dir, to) {
   if (saved?.to !== to) return marker
   const { version, copied = 0, locked = 0, unmigrated, missing = [] } = saved
   const current = version === MIGRATION_MARKER_VERSION
+  marker.version = version
   if (current) {
+    marker.legacyV2 = saved.checkLog === true
     if (Array.isArray(saved.titles)) {
       for (const fp of saved.titles) if (typeof fp === 'string') marker.titles.add(fp)
     }
@@ -188,7 +193,12 @@ export function readMarker(dir, to) {
         unmigrated,
         missing: Array.isArray(missing) ? missing : []
       }
-      if (unmigrated === 0 && typeof saved.store === 'string' && saved.store.length > 0) {
+      if (
+        !marker.legacyV2 &&
+        unmigrated === 0 &&
+        typeof saved.store === 'string' &&
+        saved.store.length > 0
+      ) {
         const stamp = readStoreStamp(dir)
         if (stamp && stamp.hash === saved.store) {
           marker.store = saved.store
@@ -203,7 +213,7 @@ export function readMarker(dir, to) {
   return marker
 }
 
-export function saveMarker({ path, to, result, store, titles, follows }) {
+export function saveMarker({ path, to, result, store, titles, follows, legacyV2 }) {
   writeJsonState(
     path,
     {
@@ -213,7 +223,8 @@ export function saveMarker({ path, to, result, store, titles, follows }) {
       ...result,
       ...(result && result.unmigrated === 0 && store ? { store } : {}),
       titles: [...titles],
-      ...(follows ? { follows } : {})
+      ...(follows ? { follows } : {}),
+      ...(legacyV2 ? { checkLog: true } : {})
     },
     { mode: 0o600 }
   )

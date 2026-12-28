@@ -19,6 +19,7 @@ import { dirname, join } from 'node:path'
 import { Readable } from 'node:stream'
 import Corestore from 'corestore'
 import CoreStorage from 'hypercore-storage'
+import { createDiscover } from '../src/discover.js'
 import { createNode } from '../src/index.js'
 import { LOCAL_DB_CF } from '../src/node/local-db.js'
 import * as migrateHelpers from '../src/node/migrate-helpers.js'
@@ -33,8 +34,9 @@ const readStoreStamp = (dir) => {
   return migrateHelpers.readStoreStamp(dir)
 }
 
-// Synthetic account seed.
+// Synthetic account seeds.
 const ACCOUNT = '44'.repeat(32)
+const FORMER_ACCOUNT = '55'.repeat(32)
 const CORE = 'ab'.repeat(32)
 const FILMS = ['imdb:tt9400001', 'imdb:tt9400002']
 const { legacy } = JSON.parse(
@@ -48,10 +50,27 @@ const tmp = (t, name) => {
 }
 
 // An old store with the films of the account, then `files` as an older build left them beside it. `cloud` is a title
-// that the old library lists while its bytes are on another device.
-async function oldFolder(t, { ids = FILMS, files = {}, cloud = null } = {}) {
+// that the old library lists while its bytes are on another device. `second` are the titles in an older channel, which
+// the folder used before the channel of `ids`.
+async function oldFolder(t, { ids = FILMS, files = {}, cloud = null, second = [] } = {}) {
   const dir = tmp(t, 'old')
-  const old = await createNode({ storage: dir, bootstrap: [] })
+  let old = await createNode({ storage: dir, bootstrap: [] })
+  const secondOps = []
+  if (second.length > 0) {
+    for (const id of second) {
+      const op = await old.put({ id, title: 'Second' }, Readable.from([randomBytes(9000)]))
+      await old.append(op)
+      secondOps.push(op)
+    }
+    const firstChannel = old.status().channel
+    const { channel: tracker } = await old.claimWithSeed(FORMER_ACCOUNT)
+    await old.close()
+    // Founds the channel of the new account. Without `found` it opens as a writer that nobody admits.
+    old = await createNode({ storage: dir, bootstrap: [], tracker, found: true })
+    const { founded } = JSON.parse(readFileSync(join(dir, 'identity.json'), 'utf8'))
+    assert.notEqual(tracker, firstChannel)
+    assert.deepEqual([old.status().channel, founded], [tracker, tracker])
+  }
   const ops = []
   for (const id of ids) {
     const op = await old.put({ id, title: `Old ${id}` }, Readable.from([randomBytes(9000)]))
@@ -67,7 +86,7 @@ async function oldFolder(t, { ids = FILMS, files = {}, cloud = null } = {}) {
     mkdirSync(dirname(join(dir, name)), { recursive: true })
     writeFileSync(join(dir, name), body)
   }
-  return { dir, ops, channel, former, accountChannel }
+  return { dir, ops, secondOps, channel, former, accountChannel }
 }
 
 // Adds a guest channel, which the reclaim reads after the channels of the account, with a head record that cannot be
@@ -132,11 +151,13 @@ function activeStore(t) {
   const storage = tmp(t, 'new')
   let node = null
   t.after(() => node?.close().catch(() => {}))
-  return async () => {
+  const start = async () => {
     await node?.close()
     node = await createNode({ storage, bootstrap: [], masterSeed: ACCOUNT })
     return node
   }
+  start.storage = storage
+  return start
 }
 
 const markerOf = (node, dir) => join(dir, `.migrated-to-${node.status().channel.slice(0, 16)}`)
@@ -872,6 +893,431 @@ test(
     writeFileSync(join(folder.dir, 'identity.json'), '{')
     node = await start()
     assert.equal((await node.migrateLocalLibrary({ legacyDirs: [folder.dir] })).failed, 0)
+  }
+)
+
+const CREATOR = 'youtube:UCSJ4gkVC6NrvII8umztf0Ow'
+const LATE = 'imdb:tt9400018'
+const SECOND = 'imdb:tt9400019'
+const HELD = 'imdb:tt9400020'
+const SHOWN = [...FILMS, LATE, SECOND]
+
+// An old folder that an older build copied before: the library had both films, and the user then deleted the first.
+// LATE was saved in the folder after that copy, and SECOND is in another old channel of it; neither was ever copied.
+// HELD is in that other channel too, and the library has it. The folder also follows a creator that no import took yet.
+async function copiedFolder(t, { version = 2, ids = [...FILMS, LATE], second = [] } = {}) {
+  const folder = await oldFolder(t, { ids, second })
+  const { dir, ops, secondOps, former } = folder
+  const start = activeStore(t)
+  let node = await start()
+  const copied = ops.filter((op) => FILMS.includes(op.id))
+  for (const op of copied) await node.append(op)
+  for (const op of secondOps) if (op.id === HELD) await node.append(op)
+  if (copied.length > 0) await deleteFilm(node, FILMS[0])
+  const path = markerOf(node, dir)
+  const to = node.status().channel
+  writeFileSync(
+    path,
+    JSON.stringify({
+      version,
+      to,
+      at: 1,
+      copied: copied.length,
+      locked: 0,
+      unmigrated: 0,
+      ...(version === 3 ? { titles: copied.map(migrateHelpers.entryFingerprint) } : {})
+    })
+  )
+  const discoverIn = (storage) =>
+    createDiscover({
+      storage,
+      fetchBytes: async () => {
+        throw new Error('unexpected network fetch')
+      }
+    })
+  const channelId = CREATOR.slice('youtube:'.length)
+  const followIn = (storage) =>
+    discoverIn(storage).followCreator({
+      source: 'youtube',
+      channelId,
+      name: 'Old Creator',
+      url: `https://www.youtube.com/channel/${channelId}`
+    })
+  await followIn(dir)
+  const discover = discoverIn(tmp(t, 'discover'))
+  let imports = 0
+  let brokenReads = 0
+  return {
+    folder,
+    dir,
+    path,
+    to,
+    start,
+    formerKey: JSON.parse(former).founded,
+    followIn,
+    marker: () => JSON.parse(readFileSync(path, 'utf8')),
+    // A version 3 marker that still needs the channel log.
+    flag: (fields) =>
+      writeFileSync(
+        path,
+        JSON.stringify({ version: 3, to, at: 1, titles: [], checkLog: true, ...fields })
+      ),
+    unfollow: () => discover.unfollowCreator(CREATOR),
+    // `gap`: this device does not hold every block of the channel log during this start. `broken`: it cannot be read.
+    async reclaim({ gap = false, broken = false, dirs = [dir] } = {}) {
+      node = await start()
+      if (gap) node.channel.local.has = async () => false
+      if (broken) {
+        node.channel.system.bee.core.has = async () => {
+          brokenReads++
+          throw new Error('the log cannot be read')
+        }
+      }
+      const { migrated } = await node.reclaimLegacyStorage({
+        legacyDirs: dirs,
+        importDiscoverFollows: (oldDir) => {
+          imports++
+          return discover.importLegacyFollows(oldDir)
+        }
+      })
+      return {
+        migrated,
+        titles: await titlesOf(node, SHOWN),
+        imports,
+        follows: discover.listCreators().creators.length
+      }
+    },
+    brokenReads: () => brokenReads,
+    // What the running node reports for one more copy of the folder.
+    errors: async () => (await node.migrateLocalLibrary({ legacyDirs: [dir] })).errors
+  }
+}
+
+const noSpace = (t) => freeSpace(t, () => MARGIN - 1)
+// The store refuses to open while its device file names another platform.
+const noOpen = (t, { dir }) => {
+  const file = join(dir, 'corestore', 'CORESTORE')
+  const aside = join(dir, 'CORESTORE.aside')
+  renameSync(file, aside)
+  writeFileSync(file, 'device/platform=other\n')
+  return () => renameSync(aside, file)
+}
+const noMarkerWrite = (t, { path }) =>
+  patchFs(t, 'renameSync', (real, from, to) => {
+    if (String(to) === path) throw new Error('the marker cannot be written')
+    return real(from, to)
+  })
+// Every marker that is saved in the old folder from now on.
+const markerSaves = (t, { path }) => {
+  const saves = []
+  patchFs(t, 'renameSync', (real, from, to) => {
+    if (String(to) === path) saves.push(JSON.parse(readFileSync(from, 'utf8')))
+    return real(from, to)
+  })
+  return saves
+}
+// The channel with the films has a head record that cannot be decoded.
+const noChannel = async ({ dir, formerKey }) => {
+  const setHead = async (value) => {
+    const store = new Corestore(
+      new CoreStorage(join(dir, 'corestore'), { columnFamilies: [LOCAL_DB_CF] })
+    )
+    const core = store.get({ key: Buffer.from(formerKey, 'hex'), active: false })
+    await core.ready()
+    const before = await core.getUserData('autobee/head')
+    await core.setUserData('autobee/head', value)
+    await store.close()
+    return before
+  }
+  const head = await setHead(Buffer.from([0xff]))
+  assert.ok(head, 'control: the channel had a head record')
+  return () => setHead(head)
+}
+
+for (const [name, block, starts] of [
+  ['one start without free space', noSpace, 1],
+  ['two starts without free space', noSpace, 2],
+  ['one start in which the old folder does not open', noOpen, 1]
+]) {
+  test(
+    `a deleted title of a version 2 folder stays deleted after its follows came in first: ${name}`,
+    { timeout: 120_000 },
+    async (t) => {
+      const old = await copiedFolder(t)
+      const unblock = block(t, old)
+      const flags = []
+      for (let i = 0; i < starts; i++) {
+        assert.deepEqual(await old.reclaim(), {
+          migrated: 0,
+          titles: [0, 1, 0, 0],
+          imports: 1,
+          follows: 1
+        })
+        flags.push(old.marker().checkLog)
+      }
+      unblock()
+      const copied = await old.reclaim()
+      assert.deepEqual(copied, { migrated: 1, titles: [0, 1, 1, 0], imports: 1, follows: 1 })
+      assert.deepEqual(flags, Array(starts).fill(true))
+      const { store, checkLog } = old.marker()
+      assert.ok(store, 'the folder is finished')
+      assert.equal(checkLog, undefined)
+    }
+  )
+}
+
+test(
+  'a deleted title of an unreadable old channel stays deleted after another channel was copied',
+  { timeout: 120_000 },
+  async (t) => {
+    const old = await copiedFolder(t, { second: [HELD, SECOND] })
+    const repair = await noChannel(old)
+    const saves = markerSaves(t, old)
+    const first = await old.reclaim()
+    const flags = saves.map((marker) => marker.checkLog)
+    assert.deepEqual([first.migrated, first.titles], [1, [0, 1, 0, 1]])
+    await repair()
+    const second = await old.reclaim()
+    assert.deepEqual([second.migrated, second.titles], [1, [0, 1, 1, 1]])
+    // Before the copy, after it, and with the follows.
+    assert.deepEqual(flags, [true, true, true])
+  }
+)
+
+test(
+  'a version 2 folder that was read whole does not need the channel log again',
+  { timeout: 120_000 },
+  async (t) => {
+    const old = await copiedFolder(t)
+    // Room to open the folder, not to copy.
+    const restore = freeSpace(t, () => MARGIN)
+    assert.deepEqual((await old.reclaim()).titles, [0, 1, 0, 0])
+    restore()
+    assert.deepEqual((await old.reclaim({ gap: true })).titles, [0, 1, 1, 0])
+  }
+)
+
+test(
+  'a version 2 folder that was read whole has no log flag after its first copied title',
+  { timeout: 120_000 },
+  async (t) => {
+    const old = await copiedFolder(t, { ids: [LATE] })
+    const saves = markerSaves(t, old)
+    assert.deepEqual((await old.reclaim()).titles, [0, 0, 1, 0])
+    assert.deepEqual(saves[0].titles.length, 1, 'control: the save after the copy')
+    assert.deepEqual(
+      saves.filter((marker) => marker.checkLog !== undefined),
+      []
+    )
+  }
+)
+
+test(
+  'a folder that still needs the channel log waits while that log is incomplete',
+  { timeout: 120_000 },
+  async (t) => {
+    const old = await copiedFolder(t)
+    old.flag({ follows: true })
+    const before = readFileSync(old.path, 'utf8')
+    const waiting = await old.reclaim({ gap: true })
+    const errors = await old.errors()
+    assert.deepEqual([waiting.migrated, waiting.titles], [0, [0, 1, 0, 0]])
+    assert.equal(readFileSync(old.path, 'utf8'), before)
+    assert.equal(errors.length, 1)
+    assert.match(errors[0], /channel log is not complete/)
+    const copied = await old.reclaim()
+    assert.deepEqual([copied.migrated, copied.titles, copied.imports], [1, [0, 1, 1, 0], 0])
+  }
+)
+
+test(
+  'a folder that waits for the channel log still gets its follows, once',
+  { timeout: 120_000 },
+  async (t) => {
+    const old = await copiedFolder(t)
+    old.flag()
+    const waiting = { migrated: 0, titles: [0, 1, 0, 0], imports: 1, follows: 1 }
+    for (let i = 0; i < 2; i++) {
+      assert.deepEqual(await old.reclaim({ gap: true }), waiting)
+      const { checkLog, follows } = old.marker()
+      assert.deepEqual({ checkLog, follows }, { checkLog: true, follows: true })
+    }
+  }
+)
+
+test(
+  'a channel log that cannot be read does not stop the other old folders',
+  { timeout: 120_000 },
+  async (t) => {
+    const old = await copiedFolder(t)
+    old.flag({ follows: true })
+    const other = await oldFolder(t, { ids: [SECOND] })
+    await old.followIn(other.dir)
+    assert.deepEqual(await old.reclaim({ broken: true, dirs: [old.dir, other.dir] }), {
+      migrated: 1,
+      titles: [0, 1, 0, 1],
+      imports: 1,
+      follows: 1
+    })
+    assert.equal(old.brokenReads(), 1, 'control: the read of the log threw')
+    const errors = await old.errors()
+    assert.equal(errors.length, 1)
+    assert.match(errors[0], /channel log is not complete/)
+  }
+)
+
+test(
+  'a title that only a marker with the log flag names stays deleted',
+  { timeout: 120_000 },
+  async (t) => {
+    const old = await copiedFolder(t, { ids: [...FILMS, LATE, SECOND] })
+    const late = old.folder.ops.find((op) => op.id === LATE)
+    // Neither the library nor its log has LATE.
+    old.flag({ follows: true, titles: [migrateHelpers.entryFingerprint(late)] })
+    assert.deepEqual((await old.reclaim({ gap: true })).titles, [0, 1, 0, 0])
+    assert.deepEqual((await old.reclaim()).titles, [0, 1, 0, 1])
+  }
+)
+
+test(
+  'a folder that still needs the channel log is copied, also when its store did not change',
+  { timeout: 120_000 },
+  async (t) => {
+    const old = await copiedFolder(t)
+    old.flag({ follows: true, unmigrated: 0, store: readStoreStamp(old.dir).hash })
+    const { migrated, titles } = await old.reclaim()
+    assert.deepEqual([migrated, titles], [1, [0, 1, 1, 0]])
+  }
+)
+
+test(
+  'the follows of a version 2 folder come in once, also when the folder moves after a failed copy',
+  { timeout: 120_000 },
+  async (t) => {
+    const old = await copiedFolder(t)
+    noSpace(t)
+    const first = await old.reclaim()
+    old.unfollow()
+    const moved = join(tmp(t, 'moved'), 'old')
+    renameSync(old.dir, moved)
+    const second = await old.reclaim({ dirs: [moved] })
+    assert.deepEqual([first.imports, first.follows], [1, 1])
+    assert.deepEqual([second.imports, second.follows], [1, 0])
+  }
+)
+
+test(
+  'an announce that the library replaced still comes in from another folder',
+  { timeout: 120_000 },
+  async (t) => {
+    const old = await copiedFolder(t, { ids: FILMS })
+    const other = await oldFolder(t, { ids: [LATE] })
+    noMarkerWrite(t, old)
+    const node = await old.start()
+    const [op] = other.ops
+    const { blob } = op
+    await node.append(op)
+    // Same id, core and offset, so it takes the place of the first one. The log holds both.
+    await node.append({
+      ...op,
+      size: op.size + 1,
+      sha256: 'ef'.repeat(32),
+      blob: { ...blob, blockLength: blob.blockLength + 1, byteLength: blob.byteLength + 1 }
+    })
+    assert.deepEqual(await titlesOf(node, [LATE]), [1], 'control: one of the two is listed')
+    const refused = await node.migrateLocalLibrary({ legacyDirs: [old.dir] })
+    assert.equal(refused.errors.length, 1)
+    assert.match(refused.errors[0], /the marker cannot be written/)
+    const history = JSON.parse(
+      readFileSync(join(old.start.storage, '.reclaim-history.json'), 'utf8')
+    )
+    assert.deepEqual(
+      history.titles.sort(),
+      old.folder.ops.map(migrateHelpers.entryFingerprint).sort(),
+      'the titles of the first folder, and no other title of the log'
+    )
+    writeFileSync(
+      markerOf(node, other.dir),
+      JSON.stringify({ version: 3, to: old.to, at: 1, titles: [] })
+    )
+    assert.equal((await node.migrateLocalLibrary({ legacyDirs: [other.dir] })).copied, 1)
+  }
+)
+
+test(
+  'a deleted title that came in from another folder does not come back from an old channel that was unreadable',
+  { timeout: 120_000 },
+  async (t) => {
+    const old = await copiedFolder(t, { ids: FILMS })
+    const other = await oldFolder(t, { ids: [] })
+    const bytes = randomBytes(9000)
+    let late
+    for (const folder of [old.folder, other]) {
+      await inOldFormer(folder, async (node) => {
+        late = await node.put({ id: LATE, title: 'Late' }, Readable.from([bytes]))
+        await node.append(late)
+      })
+    }
+    const repair = await noChannel(old)
+    let node = await old.start()
+    const first = await node.migrateLocalLibrary({ legacyDirs: [old.dir, other.dir] })
+    assert.equal(first.errors.length, 1)
+    assert.ok(
+      first.errors[0].startsWith(`legacy channel ${old.formerKey.slice(0, 12)} read failed`),
+      first.errors[0]
+    )
+    assert.equal(first.copied, 1)
+    assert.deepEqual(
+      [old.marker().version, readMarker(node, other.dir).titles],
+      [2, [migrateHelpers.entryFingerprint(late)]],
+      'the title came in from the readable folder'
+    )
+    await deleteFilm(node, LATE)
+    await node.close()
+    await repair()
+    node = await old.start()
+    const res = await node.migrateLocalLibrary({ legacyDirs: [old.dir] })
+    assert.deepEqual([res.copied, res.errors], [0, []])
+    assert.deepEqual(await titlesOf(node, SHOWN), [0, 1, 0, 0])
+  }
+)
+
+for (const [name, opts, titles, block] of [
+  ['a finished version 2 folder with nothing left to copy', { ids: FILMS }, [0, 1, 0, 0]],
+  ['a finished version 2 folder without titles', { ids: [] }, [0, 0, 0, 0]],
+  ['a version 2 folder with a title to copy', {}, [0, 1, 1, 0]],
+  ['a version 2 folder that refuses writes', { ids: FILMS }, [0, 1, 0, 0], noMarkerWrite],
+  ['a version 3 folder that is not copied for free space', { version: 3 }, [0, 1, 0, 0], noSpace]
+]) {
+  test(
+    `${name} gets its follows on the first start, only once, and becomes finished`,
+    { timeout: 120_000 },
+    async (t) => {
+      const old = await copiedFolder(t, opts)
+      const unblock = block?.(t, old)
+      const first = await old.reclaim()
+      assert.deepEqual([first.titles, first.imports, first.follows], [titles, 1, 1])
+      // A creator that the user unfollows does not come back.
+      old.unfollow()
+      const second = await old.reclaim()
+      assert.deepEqual([second.titles, second.imports, second.follows], [titles, 1, 0])
+      unblock?.()
+      const third = await old.reclaim()
+      assert.deepEqual([third.titles[0], third.imports, third.follows], [0, 1, 0])
+      assert.ok(old.marker().store, 'the folder is finished')
+    }
+  )
+}
+
+test(
+  'a version 2 folder that refuses writes still gives a title that was never copied',
+  { timeout: 120_000 },
+  async (t) => {
+    const old = await copiedFolder(t)
+    noMarkerWrite(t, old)
+    // The first start keeps the titles that it read beside the store, and the next one copies.
+    assert.deepEqual((await old.reclaim()).titles, [0, 1, 0, 0])
+    assert.deepEqual((await old.reclaim()).titles, [0, 1, 1, 0])
   }
 )
 

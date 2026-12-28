@@ -336,7 +336,8 @@ class VaultStateKeptTest {
     private fun startRemovingAll(model: AppModel): () -> String? {
         var ended = false
         var problem: String? = null
-        CoroutineScope(Dispatchers.Main).launch {
+        // At once, as a tap does: a later tap must not get ahead of it.
+        CoroutineScope(Dispatchers.Main.immediate).launch {
             problem = runCatching { model.save(model.settings.value.copy(sources = emptyList())) }.exceptionOrNull()?.message
             ended = true
         }

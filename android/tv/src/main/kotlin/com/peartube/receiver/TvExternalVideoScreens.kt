@@ -1464,7 +1464,7 @@ fun TvDirectVideoUrlCard(
                     background = accent.copy(alpha = 0.18f),
                 )
                 Text(
-                    text = "Direct $sourceLabel video link detected",
+                    text = "$sourceLabel video link",
                     color = TvInk,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Bold,

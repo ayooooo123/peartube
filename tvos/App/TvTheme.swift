@@ -44,10 +44,10 @@ enum TvColor {
     static var heroSideScrim: LinearGradient {
         LinearGradient(
             stops: [
-                .init(color: bg.opacity(0.84), location: 0.0),
-                .init(color: bg.opacity(0.56), location: 0.26),
-                .init(color: bg.opacity(0.14), location: 0.48),
-                .init(color: .clear, location: 0.68)
+                .init(color: bg.opacity(0.96), location: 0.0),
+                .init(color: bg.opacity(0.86), location: 0.28),
+                .init(color: bg.opacity(0.58), location: 0.5),
+                .init(color: .clear, location: 0.76)
             ],
             startPoint: .leading,
             endPoint: .trailing
@@ -69,6 +69,11 @@ enum TvColor {
         let hue = Double(abs(seed % 360)) / 360.0
         return Color(hue: hue, saturation: 0.42, brightness: 0.28)
     }
+}
+
+enum TvLayout {
+    /// Side margin measured from the screen edge, not from the safe area.
+    static let gutter: CGFloat = 108
 }
 
 enum TvStroke {

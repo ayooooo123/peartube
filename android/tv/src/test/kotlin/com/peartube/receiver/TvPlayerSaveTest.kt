@@ -57,10 +57,11 @@ class TvPlayerSaveTest {
 
     // A saved channel makes the TV start as a linked TV, which can save. The TV searches the library of the engine
     // below (searchTheLibrary).
-    private val model = ApplicationProvider.getApplicationContext<Context>().let { ctx ->
+    private val context = ApplicationProvider.getApplicationContext<Context>().also { ctx ->
         Settings(tracker = "a".repeat(64)).save(File(ctx.noBackupFilesDir, "cast"))
-        TvModel(ctx, ReceiverWorker(ctx), librarySearch = { searchTheLibrary() })
     }
+    private val worker = ReceiverWorker(context)
+    private val model = TvModel(context, worker, librarySearch = { searchTheLibrary() })
 
     // Reads the video page that onThePage renders.
     @get:Rule val compose = createEmptyComposeRule()
@@ -200,11 +201,13 @@ class TvPlayerSaveTest {
 
     // The engine runs the relay above.
     @Before fun useTheRelay() {
+        worker.resume()
         @Suppress("UNCHECKED_CAST")
         (model.field("_apiUrl") as MutableStateFlow<String?>).value = "http://127.0.0.1:${relay.localPort}"
     }
 
     @After fun closeTheRelay() {
+        worker.suspend()
         relay.close()
         relayThread.join(3_000)
     }

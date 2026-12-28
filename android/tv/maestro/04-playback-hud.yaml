@@ -34,14 +34,14 @@ tags:
 # Start live native playback and verify redesigned glass Player HUD + live clock
 - tapOn: "Watch Now"
 - extendedWaitUntil:
-    visible: "Stop"
+    visible: "More"
     timeout: 25000
 - assertVisible:
     text: ".*\\d{1,2}:\\d{2}.*"
 - takeScreenshot: "14-player-hud"
 # Hide full HUD via Back, then rapidly click Right x4 to verify YouTube-style Quick-Seek overlay
 - pressKey: "Back"
-- assertNotVisible: "Stop"
+- assertNotVisible: "More"
 - pressKey: "Remote Dpad Right"
 - pressKey: "Remote Dpad Right"
 - pressKey: "Remote Dpad Right"
@@ -53,8 +53,9 @@ tags:
 # Press Down to reveal full controls cleanly and Stop
 - pressKey: "Remote Dpad Down"
 - extendedWaitUntil:
-    visible: "Stop"
+    visible: "More"
     timeout: 8000
+- tapOn: "More"
 - tapOn: "Stop"
 - extendedWaitUntil:
     visible: "Watch Now"

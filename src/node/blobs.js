@@ -993,6 +993,20 @@ export async function createBlobs(ctx) {
   const isOwnedBlob = (hex) => ownedBlobs.has(hex) || slotSet.has(hex)
   const blobsKey = blobSlots[0].key
 
+  // Whether adoptOwned would take the title. It registers and announces nothing.
+  async function canAdopt(op) {
+    if (!op?.blobs || !HEX64.test(op.blobs)) return false
+    const hex = op.blobs.toLowerCase()
+    if (isOwnedBlob(hex)) return true
+    const c = ctx.storage.store.get({ key: b4a.from(hex, 'hex'), active: false })
+    try {
+      await c.ready()
+      return c.writable && c.length > 0
+    } finally {
+      await c.close().catch(() => {})
+    }
+  }
+
   async function adoptOwned(op) {
     if (!op?.blobs || !HEX64.test(op.blobs)) return false
     const hex = op.blobs.toLowerCase()
@@ -3169,6 +3183,7 @@ export async function createBlobs(ctx) {
     lastHttpViewAt: () => lastHttpViewAt,
     isOwnedBlob,
     adoptOwned,
+    canAdopt,
     resolveVideoKey,
     hydrateOwned,
     get server() {

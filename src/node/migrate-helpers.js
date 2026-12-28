@@ -151,6 +151,21 @@ export function readStoreStamp(dir) {
   return { hash: hashStoreEntries(entries), maxMtimeMs }
 }
 
+export const isUnreadable = (err) => err?.code === 'STATE_FILE_UNREADABLE'
+
+// A marker or a history. Null when the file is not there or is damaged. Throws when the read failed: such a file can
+// name titles that the user deleted, so it must not count as empty, and its write block stays until a good read.
+function readRecord(path) {
+  try {
+    return readJsonState(path, { quarantine: false })
+  } catch (err) {
+    if (isUnreadable(err)) throw err
+    logger.warn('damaged old folder record ignored:', err?.message || err)
+    clearStateFileBlock(path)
+    return null
+  }
+}
+
 // What the copy of an old folder into the channel `to` has done, saved in that folder. `finished` is true only when
 // the folder needs no scan on this start: v3 with `unmigrated === 0` and a matching post-close corestore stamp.
 // Every v3 marker keeps `titles` so a rescan never copies back a title the user deleted.
@@ -169,13 +184,7 @@ export function readMarker(dir, to) {
     finished: false,
     legacyV2: false
   }
-  let saved = null
-  try {
-    saved = readJsonState(marker.path, { quarantine: false })
-  } catch (err) {
-    logger.warn('migration marker read failed; rescanning:', err?.message || err)
-    clearStateFileBlock(marker.path)
-  }
+  const saved = readRecord(marker.path)
   if (saved?.to !== to) return marker
   const { version, copied = 0, locked = 0, unmigrated, missing = [] } = saved
   const current = version === MIGRATION_MARKER_VERSION
@@ -236,17 +245,8 @@ export function saveMarker({ path, to, result, store, titles, follows, legacyV2 
 const RECLAIM_HISTORY_FILE = '.reclaim-history.json'
 
 export function readReclaimHistory(storageDir, to) {
-  const empty = { titles: new Set(), follows: new Set() }
-  const path = join(storageDir, RECLAIM_HISTORY_FILE)
-  let saved = null
-  try {
-    saved = readJsonState(path, { quarantine: false })
-  } catch (err) {
-    logger.warn('reclaim history read failed; ignoring it:', err?.message || err)
-    clearStateFileBlock(path)
-    return empty
-  }
-  if (saved?.version !== 1 || saved?.to !== to) return empty
+  const saved = readRecord(join(storageDir, RECLAIM_HISTORY_FILE))
+  if (saved?.version !== 1 || saved?.to !== to) return { titles: new Set(), follows: new Set() }
   const strings = (list) =>
     new Set(Array.isArray(list) ? list.filter((v) => typeof v === 'string') : [])
   return { titles: strings(saved.titles), follows: strings(saved.follows) }
@@ -259,10 +259,10 @@ export function saveMarkerOrHistory(marker, storageDir, keep) {
     saveMarker(marker)
     return null
   } catch (err) {
-    const history = readReclaimHistory(storageDir, marker.to)
-    for (const fp of keep.titles || []) history.titles.add(fp)
-    for (const dir of keep.follows || []) history.follows.add(dir)
     try {
+      const history = readReclaimHistory(storageDir, marker.to)
+      for (const fp of keep.titles || []) history.titles.add(fp)
+      for (const dir of keep.follows || []) history.follows.add(dir)
       writeJsonState(
         join(storageDir, RECLAIM_HISTORY_FILE),
         {
@@ -408,6 +408,57 @@ export function streamCoreRange(core, blob, isClosing) {
       }, cb)
     }
   })
+}
+
+// `own`: this device made the channel. An older build also kept the channel of another person under `tracker`.
+export async function discoverCandidateChannels(store, foundedKeys, primaryKey) {
+  const found = []
+  const seen = new Set()
+  const add = (nsName, keyHex, own = true) => {
+    if (!HEX64.test(keyHex) || keyHex === primaryKey || seen.has(keyHex)) return
+    seen.add(keyHex)
+    found.push({ nsName, keyHex, own })
+  }
+
+  for (const foundedHex of foundedKeys) {
+    if (!HEX64.test(foundedHex) || foundedHex === primaryKey || seen.has(foundedHex)) continue
+    for (const nsName of ['tracker', `channel:${foundedHex}`]) {
+      const ns = store.namespace(nsName)
+      const core = ns.get({ key: b4a.from(foundedHex, 'hex'), active: false })
+      try {
+        await core.ready()
+        if (core.length > 0) add(nsName, foundedHex)
+      } finally {
+        await core.close().catch(() => {})
+        await ns.close().catch(() => {})
+      }
+      if (seen.has(foundedHex)) break
+    }
+  }
+
+  const legacyNs = store.namespace('tracker')
+  const probe = legacyNs.get({ name: 'local', active: false })
+  try {
+    await probe.ready()
+    const ref = await probe.getUserData('referrer')
+    if (ref) add('tracker', b4a.toString(ref, 'hex'), b4a.equals(ref, probe.key))
+    else if (probe.length > 0) add('tracker', b4a.toString(probe.key, 'hex'))
+  } finally {
+    await probe.close().catch(() => {})
+    await legacyNs.close().catch(() => {})
+  }
+
+  const guestNs = store.namespace('channel:guest')
+  const guestProbe = guestNs.get({ name: 'local', active: false })
+  try {
+    await guestProbe.ready()
+    if (guestProbe.length > 0) add('channel:guest', b4a.toString(guestProbe.key, 'hex'))
+  } finally {
+    await guestProbe.close().catch(() => {})
+    await guestNs.close().catch(() => {})
+  }
+
+  return found
 }
 
 // Bytes of regular files under `dir`, never following links.

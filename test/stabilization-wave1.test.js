@@ -1140,6 +1140,7 @@ test('JS #6: migrateLocalLibrary does not delete ghost source or write marker wh
     },
     storage: { store: activeNode.store },
     channel: {
+      channel: activeNode.channel,
       primaryKey: activeNode.status().channel,
       primaryCache: { entries: [] },
       refreshPrimaryCache: async () => {},
@@ -1219,6 +1220,7 @@ test('JS #6: migration propagates bee.update() failure, founded-key lookup failu
       },
       storage: { store: activeNode.store },
       channel: {
+        channel: activeNode.channel,
         primaryKey: activeKey,
         primaryCache: { entries: [] },
         refreshPrimaryCache: async () => {},

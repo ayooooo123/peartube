@@ -180,6 +180,8 @@ fun SettingsScreen(model: AppModel) {
     var activeTray by remember { mutableStateOf<SettingsTray?>(null) }
 
     var sources by rememberSaveable { mutableStateOf(settings.sources.joinToString("\n") { it.key }) }
+    // The channels that were followed when `sources` was filled.
+    var sourcesRead by rememberSaveable { mutableStateOf(sources) }
     var relays by rememberSaveable { mutableStateOf(settings.relayThrough.joinToString(", ")) }
     var bootstrap by rememberSaveable { mutableStateOf(settings.bootstrap.joinToString(", ")) }
     var lan by rememberSaveable { mutableStateOf(settings.lanDiscovery) }
@@ -290,8 +292,9 @@ fun SettingsScreen(model: AppModel) {
                     p2pOnlyMetadata = normalized.p2pOnlyMetadata || currentP2pOnly,
                     seedFullMetadata = normalized.seedFullMetadata || currentSeedFull,
                 )
-                model.save(merged)
-                sources = merged.sources.joinToString("\n") { it.key }
+                model.save(merged, read = sourcesRead.lines().filter { it.isNotBlank() })
+                sources = model.settings.value.sources.joinToString("\n") { it.key }
+                sourcesRead = sources
                 relays = merged.relayThrough.joinToString(", ")
                 bootstrap = merged.bootstrap.joinToString(", ")
                 lan = merged.lanDiscovery

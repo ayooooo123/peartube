@@ -11,13 +11,14 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use peartube::settings::Settings;
+use peartube::settings::{Settings, SourceSpec};
 use peartube::soundfont;
+use peartube::unfollow;
 use peartube::worker::worker;
 use serde_json::json;
 
 use crate::api::{MetaSourceInfo, run_blocking};
-use crate::app::{PearTube, Screen};
+use crate::app::{AppFollows, PearTube, Screen};
 use crate::external_settings::ExternalSettingsState;
 use crate::list::{column, format_bytes};
 use crate::theme::{ACCENT, CARD, CARD_ELEVATED, DANGER, DIM, INK, WARN, card_surface, divider};
@@ -25,6 +26,8 @@ use crate::theme::{ACCENT, CARD, CARD_ELEVATED, DANGER, DIM, INK, WARN, card_sur
 pub struct SettingsForm {
     tracker: Entity<InputState>,
     sources: Entity<TextareaState>,
+    /// The followed channels when this form was filled.
+    read_sources: Vec<SourceSpec>,
     relays: Entity<TextareaState>,
     bootstrap: Entity<TextareaState>,
     slsk_user: Entity<InputState>,
@@ -111,6 +114,7 @@ impl SettingsForm {
         SettingsForm {
             tracker: cx.new(|cx| InputState::new(window, cx).placeholder("Paste a 64-character channel key or peartube://channel/…").default_value(settings.tracker.clone())),
             sources: cx.new(|cx| TextareaState::new(window, cx).rows(4).placeholder("One peartube://channel/… link per line").default_value(settings.format_sources())),
+            read_sources: settings.sources.clone(),
             relays: cx.new(|cx| TextareaState::new(window, cx).rows(2).default_value(settings.relay_through.join(", "))),
             bootstrap: cx.new(|cx| TextareaState::new(window, cx).rows(2).default_value(settings.bootstrap.join(", "))),
             slsk_user: cx.new(|cx| InputState::new(window, cx).placeholder("Soulseek username")),
@@ -576,9 +580,10 @@ impl PearTube {
 
     fn save_settings(&mut self, cx: &mut Context<Self>) {
         let require_channel = !self.settings.is_onboarded();
-        let prev_sources = self.settings.sources.clone();
+        let account = self.account_mark();
         let prev_meta = self.settings.meta_sources.clone();
         let Screen::Settings(form) = &mut self.screen else { return };
+        let read_sources = form.read_sources.clone();
         let tracker = form.tracker.read(cx).value();
         let sources = form.sources.read(cx).value();
         let relay_through = form.relays.read(cx).value();
@@ -604,37 +609,51 @@ impl PearTube {
         });
 
         cx.spawn(async move |this, cx| {
-            let normalized = match worker() {
-                Ok(w) => w.normalize_settings(raw, require_channel).await,
+            let saved = match worker() {
+                Ok(w) => match w.normalize_settings(raw, require_channel).await {
+                    Ok(mut new) => {
+                        let form_sources = std::mem::take(&mut new.sources);
+                        let mut app = AppFollows::new(&this, cx, w, account);
+                        unfollow::save(&mut app, &read_sources, &form_sources, |app, next| {
+                            new.sources = next;
+                            app.update(|this, cx| this.commit_settings(new, &prev_meta, cx))?
+                        })
+                        .await
+                    }
+                    Err(err) => Err(err),
+                },
                 Err(err) => Err(err),
             };
-            let _ = this.update(cx, |this, cx| {
-                let vaulted = this.vault.configured;
-                let saved = normalized.and_then(|mut new| {
-                    new.onboarding_completed = true;
-                    new.save_for_vault(vaulted).map(|()| new)
+            if let Err(err) = saved {
+                let _ = this.update(cx, |this, cx| {
+                    if let Screen::Settings(form) = &mut this.screen {
+                        form.error = Some(err.into());
+                        cx.notify();
+                    }
                 });
-                match saved {
-                    Err(err) => {
-                        if let Screen::Settings(form) = &mut this.screen {
-                            form.error = Some(err.into());
-                            cx.notify();
-                        }
-                    }
-                    Ok(new) => {
-                        this.push_settings_to_account(&prev_sources, &prev_meta, &new, cx);
-                        let new_channel = !new.tracker.is_empty() && new.tracker != this.settings.tracker;
-                        this.settings = new.clone();
-                        this.status = None;
-                        this.entries.clear();
-                        this.catalog = crate::catalog::Catalog::default();
-                        this.show_list(cx);
-                        this.start_on(new, new_channel, cx);
-                    }
-                }
-            });
+            }
         })
         .detach();
+    }
+
+    /// `prev_meta`: the metadata channels when the person saved. One that was followed since then stays.
+    fn commit_settings(&mut self, mut new: Settings, prev_meta: &[String], cx: &mut Context<Self>) -> Result<(), String> {
+        new.sources.retain(|s| !s.key.eq_ignore_ascii_case(&new.tracker));
+        for meta in self.settings.meta_sources.iter().filter(|m| !prev_meta.contains(m)) {
+            new.add_meta_source(meta);
+        }
+        new.onboarding_completed = true;
+        new.save_for_vault(self.vault.configured)?;
+        self.push_settings_to_account(&self.settings.sources, &self.settings.meta_sources, &new, cx);
+        let new_channel = !new.tracker.is_empty() && new.tracker != self.settings.tracker;
+        self.settings = new.clone();
+        self.follow_changes += 1;
+        self.status = None;
+        self.entries.clear();
+        self.catalog = crate::catalog::Catalog::default();
+        self.show_list(cx);
+        self.start_on(new, new_channel, cx);
+        Ok(())
     }
 
     fn choose_soundfont(&mut self, cx: &mut Context<Self>) {

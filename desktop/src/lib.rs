@@ -36,6 +36,8 @@ mod test_files;
 pub mod thumbhash;
 #[forbid(unsafe_code)]
 pub mod tv_music;
+#[forbid(unsafe_code)]
+pub mod unfollow;
 pub mod update;
 pub mod video_queue;
 pub mod worker;

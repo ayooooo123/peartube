@@ -63,7 +63,7 @@ async function vaultNodeOfB(t) {
   const app = {
     node: await createNode({ storage, mnemonic: PHRASE_B, found: true, bootstrap: [] }),
     // The worklet's IPC methods over the current node, as the app calls them.
-    methods: createNodeMethods({ current: async () => app.node }),
+    methods: createNodeMethods({ current: async () => app.node, send: () => {} }),
     // Starts the write and the delete together: both wait for the account store.
     writes: () =>
       Promise.all([
@@ -90,6 +90,22 @@ async function vaultNodeOfB(t) {
     await app.node.accountPut(`watch:${key}`, progress(key, 7_000))
   return app
 }
+
+test('a delete that names another account is refused, and one that names this account lands', async (t) => {
+  const app = await vaultNodeOfB(t)
+  const ownerB = app.node.vaultStatus().sealPublicKey
+  await app.node.claimWithMnemonic(PHRASE_A)
+  const ownerA = app.node.vaultStatus().sealPublicKey
+  await app.node.claimWithMnemonic(PHRASE_B)
+  const key = `watch:${REMOVED}`
+  assert.equal(
+    await refusal(app.methods.accountDelete({ key, owner: ownerA })),
+    'Account changed since the write began'
+  )
+  assert.equal(await position(app.node, REMOVED), 7_000, "A's delete does not remove B's progress")
+  assert.equal(await refusal(app.methods.accountDelete({ key, owner: ownerB })), null)
+  assert.equal(await position(app.node, REMOVED), null)
+})
 
 test('a write refused by an account switch is not sealed for the account that replaced it', async (t) => {
   const app = await vaultNodeOfB(t)

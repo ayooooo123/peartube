@@ -431,6 +431,8 @@ final class AppModel: ObservableObject {
     private var evidenceSaved = Date.distantPast
     private var tickCount = 0
     private var applyingRemoteAccountSync = false
+    private var followsLocked = false
+    private var followWaiters: [CheckedContinuation<Void, Never>] = []
     private var watchSyncTasks: [String: Task<Void, Never>] = [:]
     private var watchSyncLastPush: [String: Date] = [:]
     private var musicSyncTask: Task<Void, Never>?
@@ -793,17 +795,18 @@ final class AppModel: ObservableObject {
             await pullAccountSync()
         }
     }
-    func save(_ next: Settings) async {
+    /// `shown`: the channels in the form that the person saves; one followed after the form was read stays.
+    /// `owner`: the vault's seal key when the person asked.
+    func save(_ next: Settings, shown: [String]? = nil, owner: String? = nil) async {
         guard !busy else { return }
-        let previous = settings
+        let owner = owner ?? vault.sealPublicKey
+        let shown = Set((shown ?? settings.sources.map(\.key)).map(Self.followKey))
         do {
-            var sanitized = next
-            sanitized.mnemonic = ""
-            try saveSettingsToDisk(sanitized)
-            recordProgress(force: true); clearVideoQueueState(); clearActiveExternalPlayback(); player.close(); music.stop()
-            settings = sanitized; entries = []; status = [:]; downBpsHistory = []; upBpsHistory = []; sourceFilter = ""; showSettings = false
+            let (previous, sanitized) = try await saveInTurn(next, shown: shown, owner: owner)
             if sanitized.configured || sanitized.hasSources { markOnboardingCompleted() }
             workerRestartsLeft = Self.workerRestartLimit
+            // A start that is under way may have read the old settings, so this save needs one of its own.
+            while case .starting(let current) = node { await current.value }
             await start()
             if !applyingRemoteAccountSync,
                sanitized.privateRouting != previous.privateRouting ||
@@ -812,6 +815,30 @@ final class AppModel: ObservableObject {
                 await syncNetworkPrefs(sanitized)
             }
         } catch { self.error = error.localizedDescription }
+    }
+    /// The part of a save that holds the follow lock. The start comes after it, because a start takes the lock too.
+    private func saveInTurn(_ next: Settings, shown: Set<String>, owner: String) async throws -> (Settings, Settings) {
+        let dropped = shown.subtracting(next.sources.map { Self.followKey($0.key) })
+        if dropped.isEmpty { await lockFollows() } else { await lockFollowsWithNode() }
+        defer { unlockFollows() }
+        if !dropped.isEmpty {
+            try await dropFollows(dropped, owner: owner)
+            try await checkOwner(owner)
+        }
+        let previous = settings
+        let followed = Set(previous.sources.map { Self.followKey($0.key) })
+        let added = next.sources.filter {
+            let key = Self.followKey($0.key)
+            return !shown.contains(key) && !followed.contains(key)
+        }
+        var sanitized = next
+        sanitized.mnemonic = ""
+        sanitized.sources = previous.sources + added
+        try saveSettingsToDisk(sanitized)
+        recordProgress(force: true); clearVideoQueueState(); clearActiveExternalPlayback(); player.close(); music.stop()
+        settings = sanitized; entries = []; status = [:]; downBpsHistory = []; upBpsHistory = []; sourceFilter = ""; showSettings = false
+        for spec in added { await syncSourcePut(spec) }
+        return (previous, sanitized)
     }
     private func receive(_ event: [String: Any]) {
         switch event.string("event") {
@@ -2006,15 +2033,11 @@ final class AppModel: ObservableObject {
         let input = trimmed
         do {
             guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
-            if !running { await start() }
-            guard running else { throw AppFailure("The P2P worker has not started.") }
-            let result = try await worker.openUri(input)
-            if let spec = result.source {
-                settings.add(spec); settings.configured = true
-                markOnboardingCompleted()
-                try saveSettingsToDisk(settings); showSettings = false; showAdd = false
-                await syncSourcePut(spec)
-            }
+            // A video link follows nothing and can take long, so it does not hold up the follows.
+            let lower = input.lowercased()
+            let isVideo = lower.hasPrefix("magnet:") || lower.hasPrefix("peartube://watch")
+            if isVideo, !running { await start() }
+            let result = try await (isVideo ? openVideoLink(input, worker) : openLinkInTurn(input, worker))
             if result.action == "access" {
                 let channel = result.channel.lowercased()
                 let epoch = result.epoch
@@ -2037,6 +2060,25 @@ final class AppModel: ObservableObject {
             }
             query = ""; await refresh()
         } catch { self.error = error.localizedDescription }
+    }
+
+    private func openVideoLink(_ input: String, _ worker: Worker) async throws -> OpenURIResult {
+        guard running else { throw AppFailure("The P2P worker has not started.") }
+        return try await worker.openUri(input)
+    }
+
+    /// Opens a link that can follow a channel. The engine follows it at once, so the call itself waits its turn.
+    private func openLinkInTurn(_ input: String, _ worker: Worker) async throws -> OpenURIResult {
+        await lockFollowsWithNode()
+        defer { unlockFollows() }
+        let result = try await openVideoLink(input, worker)
+        if let spec = result.source {
+            settings.add(spec); settings.configured = true
+            markOnboardingCompleted()
+            try saveSettingsToDisk(settings); showSettings = false; showAdd = false
+            await syncSourcePut(spec)
+        }
+        return result
     }
 
     func openAddSheet(with url: String) {
@@ -4544,29 +4586,58 @@ final class AppModel: ObservableObject {
         } catch { if globalQuery == q { globalError = error.localizedDescription } }
     }
     func addSource(_ spec: SourceSpec) async {
+        guard let worker else { return }
+        await lockFollowsWithNode()
         do {
-            guard let worker else { return }
-            if !running { await start() }
             _ = try await worker.request("addSource", spec.json)
             settings.add(spec); settings.configured = true
             markOnboardingCompleted()
-            try saveSettingsToDisk(settings); await refresh()
-            if !applyingRemoteAccountSync {
-                await syncSourcePut(spec)
-            }
+            try saveSettingsToDisk(settings)
+            await syncSourcePut(spec)
         } catch { self.error = error.localizedDescription }
+        unlockFollows()
+        await refresh()
     }
     func removeSource(_ key: String) async {
+        let owner = vault.sealPublicKey
         if settings.tracker == key {
-            var next = settings; next.tracker = ""; await save(next); return
+            var next = settings; next.tracker = ""; await save(next, owner: owner); return
         }
+        await lockFollowsWithNode()
         do {
-            _ = try await worker?.request("removeSource", ["key": key])
-            settings.sources.removeAll { $0.key == key }; try saveSettingsToDisk(settings); await refresh()
-            if !applyingRemoteAccountSync {
-                await syncSourceDelete(key)
-            }
+            try await dropFollows([Self.followKey(key)], owner: owner)
         } catch { self.error = error.localizedDescription }
+        unlockFollows()
+        await refresh()
+    }
+
+    // MARK: Follow lock
+
+    /// Changes of the followed channels run one after another, in the order they were asked. The holder must not call
+    /// `start`, `save` or `pullAccountSync`: they take the lock too.
+    private func lockFollows() async {
+        guard followsLocked else { followsLocked = true; return }
+        await withCheckedContinuation { followWaiters.append($0) }
+    }
+
+    /// Hands the lock to the one that waits longest.
+    private func unlockFollows() {
+        if followWaiters.isEmpty { followsLocked = false } else { followWaiters.removeFirst().resume() }
+    }
+
+    /// Takes the lock while no start is under way. When the node did not open, the caller's own request fails.
+    private func lockFollowsWithNode() async {
+        if !running { await start() }
+        await lockFollows()
+        while busy {
+            unlockFollows()
+            await start()
+            await lockFollows()
+        }
+    }
+
+    private static func followKey(_ key: String) -> String {
+        key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
     func clearCache(_ key: String? = nil) async {
         do {
@@ -4722,14 +4793,7 @@ final class AppModel: ObservableObject {
         guard running, vault.configured, !vault.locked, !vaultMigrationCompleted else { return }
         guard let storage else { return }
 
-        let ownChannel = status.string("channel").lowercased()
-        let trackerKey = settings.tracker.lowercased()
-
-        for spec in settings.sources {
-            let key = spec.key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard key.count == 64, key != ownChannel, key != trackerKey else { continue }
-            await syncSourcePut(spec)
-        }
+        guard await migrateFollows() else { return }
 
         var mergedHistory = history
         let diskHistory = storage.load("watch-history.json", fallback: [String: WatchProgress]())
@@ -4786,6 +4850,43 @@ final class AppModel: ObservableObject {
         storage.remove("music-state.json")
         try? saveSettingsToDisk(settings)
         vaultMigrationCompleted = true
+    }
+
+    /// Puts the follows of this device into the account. One that this device already unfollowed there leaves the
+    /// device instead: the app stopped before it saved that. False: the account cannot tell yet, so try again later.
+    private func migrateFollows() async -> Bool {
+        guard let worker else { return false }
+        await lockFollows()
+        defer { unlockFollows() }
+        guard let account = try? await worker.accountState() else { return false }
+        let device = status.string("writer")
+        let ownChannel = status.string("channel").lowercased()
+        var ownWriter = account.devices.object(device).string("accountWriterKey")
+        // The device that made the channel has no device record; it writes with the account key.
+        if ownWriter.isEmpty, !device.isEmpty, device.lowercased() == ownChannel {
+            ownWriter = (try? await worker.accountSyncStatus())?.accountKey ?? ""
+        }
+        let trackerKey = settings.tracker.lowercased()
+        let follows = settings.sources.filter {
+            let key = Self.followKey($0.key)
+            return key.count == 64 && key != ownChannel && key != trackerKey
+        }
+        // Who deleted each follow; '' while the deletion waits in this device's queue.
+        func deleter(_ spec: SourceSpec) -> String? {
+            let tombstone = account.tombstones["source:\(Self.followKey(spec.key))"] as? [String: Any]
+            return tombstone?.string("writer")
+        }
+        // The channel is not open yet, so this device does not know its own writer.
+        if device.isEmpty, follows.contains(where: { !(deleter($0) ?? "").isEmpty }) { return false }
+        for spec in follows {
+            if let writer = deleter(spec), writer.isEmpty || writer == ownWriter {
+                settings.sources.removeAll { Self.followKey($0.key) == Self.followKey(spec.key) }
+                _ = try? await worker.request("removeSource", ["key": spec.key])
+            } else {
+                await syncSourcePut(spec)
+            }
+        }
+        return true
     }
 
     func vaultSealPending(_ record: [String: Any]) async {
@@ -4987,21 +5088,49 @@ final class AppModel: ObservableObject {
     }
 
     private func syncSourcePut(_ spec: SourceSpec) async {
-        let key = spec.key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard key.count == 64 else { return }
+        let key = Self.followKey(spec.key)
+        guard key.count == 64, running, let worker else { return }
         let payload: [String: Any] = [
             "key": key,
             "kind": "channel",
             "alias": spec.alias,
             "addedAt": Date().timeIntervalSince1970 * 1000
         ]
-        await syncAccountPut(key: "source:\(key)", value: payload)
+        // Not `syncAccountPut`: it drops a write while a sync applies the account, and an earlier unfollow would win.
+        if let res = try? await worker.accountPut(key: "source:\(key)", value: payload), res.flag("queued") {
+            vault.pendingCount = Int(res.number("pendingCount"))
+        }
     }
 
-    private func syncSourceDelete(_ key: String) async {
-        let clean = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard clean.count == 64 else { return }
-        await syncAccountDelete(key: "source:\(clean)")
+    /// Unfollows these channels (`followKey` form), with the follow lock held. Each leaves this device once the engine
+    /// took its deletion, so a stop in between loses nothing. It throws at the first refused one, which then stays.
+    private func dropFollows(_ keys: Set<String>, owner: String) async throws {
+        let dropped = settings.sources.filter { keys.contains(Self.followKey($0.key)) }
+        guard !dropped.isEmpty else { return }
+        guard running, let worker else { throw AppFailure(error ?? "The embedded worker is unavailable.") }
+        // A device without an account has nothing to delete there, and an engine may refuse the call.
+        let identity = try await worker.request("identity", ["revealMnemonic": false]) as? [String: Any]
+        let hasAccount = identity?.flag("mnemonicSet") ?? true
+        for spec in dropped {
+            let key = Self.followKey(spec.key)
+            if hasAccount && key.count == 64 {
+                // The engine compares `owner` as it writes; this stops earlier, also with an engine that does not.
+                try await checkOwner(owner)
+                let res = try await worker.accountDelete(key: "source:\(key)", owner: owner)
+                if res.flag("queued") { vault.pendingCount = Int(res.number("pendingCount")) }
+                try await checkOwner(owner)
+            }
+            settings.sources.removeAll { Self.followKey($0.key) == key }
+            try saveSettingsToDisk(settings)
+            _ = try await worker.request("removeSource", ["key": spec.key])
+        }
+    }
+
+    /// Throws when another account is open than the one the person saw, so its settings stay as they are.
+    private func checkOwner(_ owner: String) async throws {
+        guard !owner.isEmpty, let worker else { return }
+        let now = VaultStatus(try await worker.vaultStatus()).sealPublicKey
+        guard now == owner else { throw AppFailure("Account changed since the write began") }
     }
 
     private func syncDiscoverCreatorPut(_ creator: DiscoverCreator) async {
@@ -5126,8 +5255,13 @@ final class AppModel: ObservableObject {
         if discoverCreators.isEmpty, let api = loopback, let loaded = try? await api.listDiscoverCreators() {
             discoverCreators = loaded
         }
+        // The plan compares the follows of this moment, so none may change until its channels are applied.
+        await lockFollows()
         let snapshot = buildAccountLocalSnapshot()
-        guard let rawPlan = try? await worker.accountMergePlan(localSnapshot: snapshot) else { return }
+        guard let rawPlan = try? await worker.accountMergePlan(localSnapshot: snapshot) else {
+            unlockFollows()
+            return
+        }
         let plan = AccountMergePlan(rawPlan)
 
         applyingRemoteAccountSync = true
@@ -5160,6 +5294,7 @@ final class AppModel: ObservableObject {
             markOnboardingCompleted()
             try? saveSettingsToDisk(settings)
         }
+        unlockFollows()
 
         // 2. Watch history (keyed by entryKey, ms timestamps)
         var historyChanged = false

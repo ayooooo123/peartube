@@ -10,8 +10,10 @@ import com.peartube.shared.SealedFurthest
 import com.peartube.shared.SealedPersonalBlob
 import com.peartube.shared.WorkerException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
@@ -76,12 +78,19 @@ class VaultStateKeptTest {
             @Volatile var only: String? = null
             @Volatile var forget = false
             @Volatile var queue = false
+            @Volatile var guest = false
             @Volatile var during: (key: String) -> Unit = {}
             @Volatile var accountKey = "a1".repeat(32)
+            /** The seal key of the open account, '' when the test names none. */
+            @Volatile var owner = ""
+            @Volatile var link = ""
+            val deletions = CopyOnWriteArrayList<String>()
+            val tombstones = ConcurrentHashMap<String, JSONObject>()
             val account = ConcurrentHashMap<String, JSONObject>()
             val writes = CopyOnWriteArrayList<String>()
 
             fun store(key: String, value: JSONObject) {
+                tombstones.remove(key)
                 val rev = (account[key]?.getInt("rev") ?: 0) + 1
                 account[key] = JSONObject().put("value", value).put("rev", rev).put("ts", System.currentTimeMillis())
             }
@@ -99,8 +108,24 @@ class VaultStateKeptTest {
                 writes += key
                 JSONObject().put("key", key).apply { if (queue) put("queued", true).put("pendingCount", 1) }
             }
+            "identity" -> JSONObject().put("mnemonicSet", !guest)
+            "accountDelete" -> {
+                val key = params.getString("key")
+                if (params.optString("owner").let { it.isNotEmpty() && it != owner }) {
+                    throw WorkerException("Account changed since the write began")
+                }
+                during(key)
+                if (refuse && (only == null || only == key)) throw WorkerException("no answer")
+                deletions += key
+                account.remove(key)
+                tombstones[key] = JSONObject().put("rev", 2)
+                JSONObject().put("key", key).put("deleted", true).put("queued", false)
+            }
             "accountSyncStatus" -> JSONObject().put("open", true).put("accountKey", accountKey)
-            "accountState" -> JSONObject().put("raw", JSONObject(account as Map<*, *>)).put("tombstones", JSONObject())
+            "accountState" -> JSONObject().put("raw", JSONObject(account as Map<*, *>))
+                .put("tombstones", JSONObject(tombstones as Map<*, *>))
+            "vaultStatus" -> JSONObject().put("configured", true).put("locked", false).put("sealPublicKey", owner)
+            "openUri" -> JSONObject().put("source", JSONObject().put("key", link).put("kind", "channel").put("alias", "A"))
             else -> throw WorkerException("not in this test: $method")
         }
     }
@@ -144,8 +169,13 @@ class VaultStateKeptTest {
         Engine.only = null
         Engine.forget = false
         Engine.queue = false
+        Engine.guest = false
         Engine.during = {}
         Engine.accountKey = "a1".repeat(32)
+        Engine.owner = ""
+        Engine.link = ""
+        Engine.deletions.clear()
+        Engine.tombstones.clear()
         Engine.account.clear()
         Engine.writes.clear()
         FakeKeyStore.down = false
@@ -243,6 +273,126 @@ class VaultStateKeptTest {
         settle()
         setLocked(model, false)
         settle()
+    }
+
+    @Test
+    fun aRemovedChannelLeavesThePhoneOnlyAfterTheEngineHasItsDeletion() {
+        plainShelvesAndSettings()
+        Engine.refuse = true
+        val model = unlocked()
+        settle()
+        fun onPhone() = listOf(
+            model.settings.value.sources.any { it.key == channel },
+            file("settings.json").readText().contains(channel),
+        )
+        val both = listOf(true, true)
+        assertEquals("the channel starts on the screen and in the file", both, onPhone())
+        fun remove(): String? {
+            var ended = false
+            var problem: String? = null
+            CoroutineScope(Dispatchers.Main).launch {
+                problem = runCatching { model.save(model.settings.value.copy(sources = emptyList())) }.exceptionOrNull()?.message
+                ended = true
+            }
+            until("the save ends") { ended }
+            settle()
+            return problem
+        }
+
+        assertEquals("the settings screen shows the error", "no answer", remove())
+        assertEquals("a refused deletion keeps the channel", both, onPhone())
+
+        Engine.refuse = false
+        var atDeletion: List<Boolean>? = null
+        Engine.during = { key -> if (key == "source:$channel") atDeletion = onPhone() }
+        assertEquals(null, remove())
+        assertEquals("the channel is still here while the engine takes the deletion", both, atDeletion)
+        assertEquals("then it goes", listOf(false, false), onPhone())
+
+        model.settings.value = model.settings.value.copy(sources = listOf(SourceSpec(channel)))
+        Engine.guest = true
+        Engine.refuse = true
+        assertEquals("a phone without an account can unfollow", null, remove())
+        assertEquals(listOf(false, false), onPhone())
+    }
+
+    private val other = "ef".repeat(32)
+
+    /** An unlocked app of the account A that follows [channel] and [other]. */
+    private fun followingTwo(): AppModel {
+        Engine.owner = "A"
+        val model = unlocked()
+        settle()
+        call(model, "updateVaultStatus", VaultStatus(configured = true, sealPublicKey = "A"), false, -1L)
+        settle()
+        model.settings.value = model.settings.value.copy(sources = listOf(SourceSpec(channel), SourceSpec(other)))
+        listOf(channel, other).forEach { Engine.store("source:$it", JSONObject().put("key", it)) }
+        return model
+    }
+
+    private fun followed(model: AppModel) = model.settings.value.sources.map { it.key }
+
+    /** Saves the settings without any channel and gives the error text once the save ends. */
+    private fun startRemovingAll(model: AppModel): () -> String? {
+        var ended = false
+        var problem: String? = null
+        // At once, as a tap does: a later tap must not get ahead of it.
+        CoroutineScope(Dispatchers.Main.immediate).launch {
+            problem = runCatching { model.save(model.settings.value.copy(sources = emptyList())) }.exceptionOrNull()?.message
+            ended = true
+        }
+        return {
+            until("the save ends") { ended }
+            settle()
+            problem
+        }
+    }
+
+    @Test
+    fun anUnfollowDoesNotReachTheAccountThatReplacedItsOwn() {
+        val model = followingTwo()
+        Engine.during = { Engine.owner = "B" }
+        assertEquals("Account changed since the write began", startRemovingAll(model)())
+        assertEquals("B gets no deletion", listOf("source:$channel"), Engine.deletions)
+        assertEquals("the settings of A are not saved for B", listOf(channel, other), followed(model))
+    }
+
+    @Test
+    fun aRefusedDeletionKeepsOnlyItsOwnChannel() {
+        val model = followingTwo()
+        Engine.refuse = true
+        Engine.only = "source:$other"
+        assertEquals("no answer", startRemovingAll(model)())
+        assertEquals("the phone and the account agree", listOf(other), followed(model))
+        assertEquals(setOf("source:$other"), Engine.account.keys.filter { it.startsWith("source:") }.toSet())
+    }
+
+    @Test
+    fun aFollowThatIsTappedDuringItsUnfollowStays() {
+        val model = followingTwo()
+        Engine.link = channel
+        Engine.during = { key ->
+            if (key == "source:$channel" && Engine.deletions.isEmpty()) {
+                Engine.during = {}
+                // A second tap on the same unfollow, and then the follow.
+                startRemovingAll(model)
+                model.openUriOrKey("peartube://channel/$channel")
+            }
+        }
+        startRemovingAll(model)()
+        until("the follow is back in the account") { Engine.account.containsKey("source:$channel") }
+        assertEquals("on the phone", listOf(channel), followed(model))
+        assertEquals("each channel is deleted once", listOf("source:$channel", "source:$other"), Engine.deletions)
+    }
+
+    @Test
+    fun anUnfollowThatThisPhoneDidNotSaveIsNotUndoneByARestart() {
+        plainShelvesAndSettings()
+        Engine.tombstones["source:$channel"] = JSONObject().put("rev", 2)
+        unlocked()
+        until("the other files move") { Engine.account.containsKey("shelf:anna") }
+        settle()
+        assertEquals("the follow is not sent again", false, "source:$channel" in Engine.writes)
     }
 
     @Test

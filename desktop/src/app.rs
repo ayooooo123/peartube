@@ -28,6 +28,7 @@ use peartube::personal_files::{self, AccountCopy, normalize_meta_key, normalize_
 use peartube::refresh_pace::{RefreshPace, Usage};
 use peartube::settings::{Settings, SourceSpec};
 use peartube::soundfont;
+use peartube::unfollow;
 use peartube::update;
 use peartube::worker::{
     AccountAccessKeysPlan, AccountDiscoverCreatorsPlan, AccountMergePlan, AccountMusicMergePlan,
@@ -373,6 +374,8 @@ pub struct PearTube {
     sealed_keys: HashSet<String>,
     /// Counts the switches to another account.
     account_links: u64,
+    /// Counts the changes of the followed channels by the person, so that an account plan from before one is not used.
+    pub(crate) follow_changes: u64,
     last_synced_slsk_sig: String,
     pub entries: Vec<Entry>,
     pub catalog: Catalog,
@@ -1039,6 +1042,7 @@ impl PearTube {
             rename_writer_target: None,
             rename_writer_input: inputs.rename_writer_input,
             pending_local_migration: None,
+            follow_changes: 0,
             onboarding_phrase: None,
             onboarding_phrase_confirmed: false,
             onboarding_has_channel: false,
@@ -3541,17 +3545,24 @@ impl PearTube {
         self.open_uri_or_key(uri, cx);
     }
 
+    /// The account that this window holds. Read it before the first await of an action.
+    pub(crate) fn account_mark(&self) -> AccountMark {
+        AccountMark { owner: self.vault.seal_public_key.clone(), links: self.account_links }
+    }
+
     pub fn remove_subscribed_source(&mut self, key: String, cx: &mut Context<Self>) {
-        self.settings.sources.retain(|s| s.key != key);
-        if self.watch_source_filter.as_deref() == Some(key.as_str()) {
-            self.watch_source_filter = None;
-        }
-        let _ = self.settings.save_for_vault(self.vault.configured);
-        self.push_account_delete(format!("source:{}", key.to_ascii_lowercase()), cx);
+        let account = self.account_mark();
         cx.spawn(async move |this, cx| {
-            if let Ok(w) = worker() {
-                let _ = w.remove_source(&key).await;
-                refresh(&this, cx).await;
+            let removed = match worker() {
+                Ok(w) => unfollow::unfollow(&mut AppFollows::new(&this, cx, w, account), &key).await,
+                Err(err) => Err(err),
+            };
+            match removed {
+                Ok(true) => refresh(&this, cx).await,
+                Ok(false) => {}
+                Err(err) => {
+                    let _ = this.update(cx, |this, cx| this.fail(err, cx));
+                }
             }
         })
         .detach();
@@ -3612,31 +3623,9 @@ impl PearTube {
                     self.refresh_meta_sources(cx);
                 }
             }
-        } else if let Some(src) = res.source {
-            let sync_key = src.key.to_ascii_lowercase();
-            let sync_alias = src.alias.clone();
-            self.settings.add_or_update_source(SourceSpec {
-                key: src.key,
-                kind: src.kind,
-                alias: src.alias,
-            });
-            self.settings.onboarding_completed = true;
-            let _ = self.settings.save_for_vault(self.vault.configured);
-            self.push_account_put(
-                format!("source:{sync_key}"),
-                json!({
-                    "key": sync_key,
-                    "kind": "channel",
-                    "alias": sync_alias,
-                    "addedAt": now_epoch_ms(),
-                }),
-                cx,
-            );
-            self.hood_open = false;
-            self.show_list(cx);
-            if self.status.is_none() {
-                needs_start = true;
-            }
+        } else if res.source.is_some() {
+            // `unfollow::follow` has added it.
+            needs_start = self.status.is_none();
         }
         if let Some(entry) = res.entry {
             let resume = self.resume_position_for(&entry);
@@ -3666,10 +3655,18 @@ impl PearTube {
             return;
         }
         let pending_cast = self.cast_modal.as_ref().and_then(|f| f.pending_entry.clone());
+        let account = self.account_mark();
         cx.spawn(async move |this, cx| {
             let Ok(w) = worker() else { return };
             match w.open_uri(&trimmed).await {
                 Ok(res) => {
+                    if res.action != "meta"
+                        && let Some(src) = &res.source
+                    {
+                        let source =
+                            SourceSpec { key: src.key.clone(), kind: src.kind.clone(), alias: src.alias.clone() };
+                        unfollow::follow(&mut AppFollows::new(&this, cx, w, account), &source).await;
+                    }
                     let receiver_id = res
                         .receiver
                         .as_ref()
@@ -6130,7 +6127,6 @@ impl PearTube {
         self.vault_error = None;
         cx.notify();
 
-        let snapshot_sources = self.settings.sources.clone();
         let snapshot_meta = self.settings.meta_sources.clone();
         let snapshot_watch = self.watch_history.clone();
         let snapshot_shelves = self.visited_shelves.clone();
@@ -6195,24 +6191,9 @@ impl PearTube {
                         .await;
                     if res.is_ok() {
                         // Migrate existing personal state into the encrypted Private Account Autobee.
-                        // `sync_from_account` reads it back before it touches the plain files.
+                        // `sync_from_account` reads it back before it touches the plain files. It also writes the
+                        // follows, after those that the account holds as deleted have left this Mac.
                         let now_ms = now_epoch_ms();
-                        for src in &snapshot_sources {
-                            let k = src.key.to_ascii_lowercase();
-                            if k.len() == 64 {
-                                let _ = w
-                                    .account_put(
-                                        &format!("source:{k}"),
-                                        json!({
-                                            "key": k,
-                                            "kind": "channel",
-                                            "alias": src.alias,
-                                            "addedAt": now_ms,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
                         for raw_meta in &snapshot_meta {
                             if let Some(k) = normalize_meta_key(raw_meta) {
                                 let _ = w
@@ -7343,6 +7324,7 @@ impl PearTube {
         }
     }
 
+    /// Sends what `next` adds or changes. Channels that it drops were deleted before the save (`unfollow`).
     pub fn push_settings_to_account(
         &self,
         prev_sources: &[SourceSpec],
@@ -7350,11 +7332,6 @@ impl PearTube {
         next: &Settings,
         cx: &mut Context<Self>,
     ) {
-        let next_keys: HashSet<String> = next
-            .sources
-            .iter()
-            .map(|s| s.key.to_ascii_lowercase())
-            .collect();
         let prev_keys: HashSet<String> = prev_sources
             .iter()
             .map(|s| s.key.to_ascii_lowercase())
@@ -7373,12 +7350,6 @@ impl PearTube {
                     }),
                     cx,
                 );
-            }
-        }
-        for old in prev_sources {
-            let k = old.key.to_ascii_lowercase();
-            if !next_keys.contains(&k) {
-                self.push_account_delete(format!("source:{k}"), cx);
             }
         }
         self.push_meta_sources_to_account(prev_meta, &next.meta_sources, cx);
@@ -7420,6 +7391,7 @@ impl PearTube {
             self.load_unsealed_history();
         }
         let links = self.account_links;
+        let follow_changes = self.follow_changes;
         let local_snapshot = self.build_account_local_snapshot();
         let sent = local_snapshot.clone();
         cx.spawn(async move |this, cx| {
@@ -7436,14 +7408,19 @@ impl PearTube {
                 .zip(plan.as_ref())
                 .map(|(state, plan)| AccountCopy::read(state, plan, &sent));
             let Ok((records, mut held_changed)) = this.update(cx, |this, cx| {
-                if this.account_links != links {
+                // The person followed or unfollowed since the snapshot: the plan would undo that.
+                let old_follows = this.follow_changes != follow_changes;
+                if this.account_links != links || old_follows {
                     copy = None;
                 }
                 let held_changed = copy.as_ref().is_some_and(personal_files::note_held);
                 if let Some(st) = status {
                     this.account_sync = st;
                 }
-                if let Some(merge_plan) = plan.clone() {
+                if let Some(mut merge_plan) = plan.clone() {
+                    if old_follows {
+                        merge_plan.sources = AccountSourcesPlan::default();
+                    }
                     this.apply_account_merge_plan(merge_plan, &sent["watchHistory"], cx);
                 }
                 cx.notify();
@@ -7485,6 +7462,9 @@ impl PearTube {
                         "Vault encrypted with Touch ID / macOS Keychain."
                     };
                     this.show_notice(text.into(), cx);
+                }
+                if this.follow_changes != follow_changes {
+                    this.sync_from_account(cx);
                 }
             });
         })
@@ -10183,18 +10163,147 @@ async fn follow(this: WeakEntity<PearTube>, mut window_shown: UnboundedReceiver<
     }
 }
 
+/// The account that the app held when the person asked for something.
+pub(crate) struct AccountMark {
+    owner: String,
+    links: u64,
+}
+
+/// This window and its engine, for the changes in `unfollow`.
+pub(crate) struct AppFollows {
+    this: WeakEntity<PearTube>,
+    cx: AsyncApp,
+    w: &'static peartube::worker::Worker,
+    account: AccountMark,
+}
+
+impl AppFollows {
+    pub(crate) fn new(
+        this: &WeakEntity<PearTube>,
+        cx: &AsyncApp,
+        w: &'static peartube::worker::Worker,
+        account: AccountMark,
+    ) -> Self {
+        AppFollows { this: this.clone(), cx: cx.clone(), w, account }
+    }
+
+    pub(crate) fn update<R>(
+        &mut self,
+        change: impl FnOnce(&mut PearTube, &mut Context<PearTube>) -> R,
+    ) -> Result<R, String> {
+        self.this.update(&mut self.cx, change).map_err(|err| err.to_string())
+    }
+}
+
+impl unfollow::Follows for AppFollows {
+    fn owner(&self) -> &str {
+        &self.account.owner
+    }
+
+    fn followed(&mut self) -> Result<Vec<SourceSpec>, String> {
+        let links = self.account.links;
+        self.update(|this, _| {
+            // A device link shows the settings of the next account before the engine holds it.
+            if this.account_links != links {
+                return Err(unfollow::ACCOUNT_CHANGED.to_string());
+            }
+            Ok(this.settings.sources.clone())
+        })?
+    }
+
+    fn remove(&mut self, key: &str, pending: Option<u64>) -> Result<(), String> {
+        let links = self.account.links;
+        self.update(|this, cx| {
+            if this.account_links != links {
+                return Err(unfollow::ACCOUNT_CHANGED.to_string());
+            }
+            this.settings.sources.retain(|s| !s.key.eq_ignore_ascii_case(key));
+            this.follow_changes += 1;
+            if this.watch_source_filter.as_deref().is_some_and(|k| k.eq_ignore_ascii_case(key)) {
+                this.watch_source_filter = None;
+            }
+            if let Some(count) = pending {
+                this.vault.pending_count = count;
+            }
+            cx.notify();
+            this.settings.save_for_vault(this.vault.configured)
+        })?
+    }
+
+    fn add(&mut self, source: &SourceSpec) {
+        let _ = self.update(|this, cx| {
+            this.settings.add_or_update_source(source.clone());
+            this.settings.onboarding_completed = true;
+            this.follow_changes += 1;
+            let _ = this.settings.save_for_vault(this.vault.configured);
+            this.hood_open = false;
+            this.show_list(cx);
+        });
+    }
+
+    async fn has_account(&mut self) -> Result<bool, String> {
+        Ok(self.w.identity(false).await?.mnemonic_set)
+    }
+
+    async fn engine_owner(&mut self) -> Result<String, String> {
+        Ok(self.w.vault_status().await?.seal_public_key)
+    }
+
+    async fn delete(&mut self, record: &str) -> Result<Value, String> {
+        self.w.account_delete_for(record, &self.account.owner).await
+    }
+
+    async fn put(&mut self, source: &SourceSpec) {
+        let key = source.key.to_ascii_lowercase();
+        let record = format!("source:{key}");
+        let value = json!({ "key": key, "kind": "channel", "alias": source.alias, "addedAt": now_epoch_ms() });
+        if !self.update(|this, _| this.status.is_some()).unwrap_or(false) {
+            // The caller starts the engine after this, so do not wait for an answer.
+            let _ = self.update(|this, cx| this.push_account_put(record, value, cx));
+            return;
+        }
+        let res = self.w.account_put(&record, value).await;
+        let _ = self.update(|this, cx| {
+            this.follow_changes += 1;
+            if let Ok(res) = res
+                && res["queued"].as_bool() == Some(true)
+                && let Some(count) = res["pendingCount"].as_u64()
+            {
+                this.vault.pending_count = count;
+                cx.notify();
+            }
+        });
+    }
+
+    /// An earlier unfollow can have taken the channel out of the engine after the link was opened.
+    async fn engine_add(&mut self, source: &SourceSpec) {
+        let started = self.update(|this, _| this.status.is_some() && this.settings.tracker != source.key);
+        if started.unwrap_or(false) {
+            let _ = self.w.add_source(&source.key, &source.alias).await;
+        }
+    }
+
+    async fn engine_remove(&mut self, key: &str) {
+        let _ = self.w.remove_source(key).await;
+    }
+}
+
 /// Writes plain records to the account. One that the account refuses stays in its plain file for the next sync.
 async fn seal_records(this: &WeakEntity<PearTube>, records: HashMap<String, Value>, cx: &mut AsyncApp) {
     let Ok(w) = worker() else { return };
     let mut refused = 0;
     for (key, value) in records {
+        let channel = key.strip_prefix("source:");
+        let _one = if channel.is_some() { Some(unfollow::one_at_a_time().await) } else { None };
         let Ok((locked, newer)) = this.read_with(cx, |this, _| {
+            // An unfollow since the read must not be written over.
+            let gone = channel.is_some_and(|c| !this.settings.sources.iter().any(|s| s.key.eq_ignore_ascii_case(c)));
             // Playback in this run writes its own, newer record.
             let newer = key
                 .strip_prefix("watch:")
                 .and_then(|entry_key| this.watch_history.get(entry_key))
                 .is_some_and(|progress| Some(progress.updated_at) > value["updatedAt"].as_u64());
-            (this.vault.locked, newer)
+            (this.vault.locked, newer || gone)
         }) else {
             return;
         };

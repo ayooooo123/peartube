@@ -428,10 +428,16 @@ struct AccountState {
     var visitedShelves: [[String: Any]] = []
     var networkPrefs: [String: Any]?
     var albumArt: [String: [String: Any]] = [:]
+    /// The account's devices, by channel writer key.
+    var devices: [String: Any] = [:]
+    /// The deleted records, by record key; each names the account writer that deleted it.
+    var tombstones: [String: Any] = [:]
     var raw: [String: Any] = [:]
 
     init() {}
     init(_ j: [String: Any]) {
+        devices = j.object("devices")
+        tombstones = j.object("tombstones")
         sources = j.objects("sources").map(SourceSpec.init).filter { !$0.key.isEmpty }
         var wh: [String: WatchProgress] = [:]
         for (k, rawVal) in j.object("watchHistory") {

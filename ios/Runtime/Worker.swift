@@ -128,9 +128,11 @@ final class Worker {
         try await request("accountPut", ["key": key, "value": value]) as? [String: Any] ?? [:]
     }
 
+    /// `owner`: the vault's seal key when the person asked. The engine refuses the deletion when another account is open.
     @discardableResult
-    func accountDelete(key: String) async throws -> [String: Any] {
-        try await request("accountDelete", ["key": key]) as? [String: Any] ?? [:]
+    func accountDelete(key: String, owner: String = "") async throws -> [String: Any] {
+        let params = owner.isEmpty ? ["key": key] : ["key": key, "owner": owner]
+        return try await request("accountDelete", params) as? [String: Any] ?? [:]
     }
 
     func pairStart(deviceName: String, ttlMs: Int = 300_000) async throws -> PairStatus {

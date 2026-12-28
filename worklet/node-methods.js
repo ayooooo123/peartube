@@ -153,8 +153,11 @@ export function createNodeMethods({
       else send({ event: 'account' })
       return res
     },
-    accountDelete: async ({ key } = {}) => {
+    // `owner`: the seal key of the account that the person changed ('': not known), as for vaultSealPending.
+    accountDelete: async ({ key, owner = '' } = {}) => {
       const n = await current()
+      if (owner && owner !== n.vaultStatus().sealPublicKey)
+        throw new Error('Account changed since the write began')
       const res = await n.accountDelete(key)
       if (res?.queued) send({ event: 'vault', vault: n.vaultStatus() })
       else send({ event: 'account' })

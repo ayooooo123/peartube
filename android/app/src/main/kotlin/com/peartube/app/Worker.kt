@@ -202,14 +202,19 @@ class Worker(context: Context) {
     /** The account's records by key, each with its `value` and `rev`, as they read back now. */
     suspend fun accountRecords(): JSONObject = (call("accountState") as JSONObject).getJSONObject("raw")
 
+    /** The keys that the account records as deleted. */
+    suspend fun accountDeletions(): Set<String> =
+        (call("accountState") as JSONObject).optJSONObject("tombstones")?.keys()?.asSequence()?.toSet().orEmpty()
+
     suspend fun accountMergePlan(localSnapshot: JSONObject): AccountMergePlan =
         AccountMergePlan.from(call("accountMergePlan", JSONObject().put("localSnapshot", localSnapshot)) as? JSONObject)
 
     suspend fun accountPut(key: String, value: JSONObject): JSONObject =
         (call("accountPut", JSONObject().put("key", key).put("value", value)) as? JSONObject) ?: JSONObject()
 
-    suspend fun accountDelete(key: String): JSONObject =
-        (call("accountDelete", JSONObject().put("key", key)) as? JSONObject) ?: JSONObject()
+    /** The engine refuses the deletion when [owner], a seal key as in [vaultSealPending], is not its account. */
+    suspend fun accountDelete(key: String, owner: String = ""): JSONObject =
+        (call("accountDelete", JSONObject().put("key", key).put("owner", owner)) as? JSONObject) ?: JSONObject()
 
     suspend fun ensureVault(): JSONObject =
         (call("ensureVault", JSONObject()) as? JSONObject) ?: JSONObject()

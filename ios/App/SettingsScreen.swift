@@ -27,6 +27,8 @@ struct SettingsScreen: View {
     @State private var workspace: PTSettingsWorkspace = .streaming
     @State private var tracker: String
     @State private var sources: String
+    /// The channels that `sources` was filled with, so a save can tell a removed one from one followed later.
+    @State private var shownSources: [String]
     @State private var relay: String
     @State private var bootstrap: String
     @State private var lan: Bool
@@ -51,6 +53,7 @@ struct SettingsScreen: View {
         self.model = model
         _tracker = State(initialValue: model.settings.tracker)
         _sources = State(initialValue: model.settings.sources.map(\.key).joined(separator: "\n"))
+        _shownSources = State(initialValue: model.settings.sources.map(\.key))
         _relay = State(initialValue: model.settings.relayThrough.joined(separator: "\n"))
         _bootstrap = State(initialValue: model.settings.bootstrap.joined(separator: "\n"))
         _lan = State(initialValue: model.settings.lanDiscovery)
@@ -1009,6 +1012,8 @@ struct SettingsScreen: View {
     }
 
     private func saveNodeSettings() async {
+        let owner = model.vault.sealPublicKey
+        let shown = shownSources
         do {
             let raw: [String: Any] = [
                 "tracker": tracker,
@@ -1021,7 +1026,7 @@ struct SettingsScreen: View {
             ]
             var next = try await model.normalizeSettings(raw)
             next.configured = true
-            await model.save(next)
+            await model.save(next, shown: shown, owner: owner)
             syncFields()
         } catch {
             model.error = error.localizedDescription
@@ -1030,7 +1035,8 @@ struct SettingsScreen: View {
 
     private func syncFields() {
         tracker = model.settings.tracker
-        sources = model.settings.sources.map(\.key).joined(separator: "\n")
+        shownSources = model.settings.sources.map(\.key)
+        sources = shownSources.joined(separator: "\n")
         relay = model.settings.relayThrough.joined(separator: "\n")
         bootstrap = model.settings.bootstrap.joined(separator: "\n")
     }

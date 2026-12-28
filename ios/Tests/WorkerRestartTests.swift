@@ -106,7 +106,8 @@ final class WorkerRestartTests: XCTestCase {
         let (model, _) = try await followingModel(refusesDelete: true, hasAccount: false)
         await model.removeSource(followed)
         await model.refresh()
-        XCTAssertEqual(calls(of: model), ["removeSource \(followed)"])
+        XCTAssertEqual(calls(of: model).last, "removeSource \(followed)")
+        XCTAssertFalse(calls(of: model).contains("accountDelete source:\(followed)"))
         XCTAssertEqual(model.settings.sources.map(\.key), [])
         XCTAssertNil(model.error)
     }
@@ -123,11 +124,124 @@ final class WorkerRestartTests: XCTestCase {
         XCTAssertEqual(model.error, "no answer")
     }
 
+    func testAccountSwitchBetweenTwoDeletionsStopsTheSecond() async throws {
+        try await checkSwitch(after: "removeSource", staying: [other])
+    }
+
+    func testAccountSwitchDuringADeletionSavesNothing() async throws {
+        try await checkSwitch(after: "accountDelete", staying: [followed, other])
+    }
+
+    /// Removes both channels in Settings; the engine opens another account after the first call named `call`.
+    private func checkSwitch(after call: String, staying: [String]) async throws {
+        let (model, storage) = try await followingModel(refusesDelete: false, switchesAfter: call)
+        await model.addSource(SourceSpec(key: other))
+        await waitUntil { model.vault.sealPublicKey == "A" }
+        var next = model.settings
+        next.sources = []
+        next.cacheMaxGb += 1
+        await model.save(next)
+        await model.refresh()
+        XCTAssertFalse(calls(of: model).contains("accountDelete source:\(other)"), "The other account got the deletion")
+        XCTAssertEqual(model.status["owners"] as? [String], ["A"], "The engine must get the account the person saw")
+        let saved = storage.load("settings.json", fallback: Settings())
+        XCTAssertEqual(model.settings.sources.map(\.key), staying)
+        XCTAssertEqual(saved.sources.map(\.key), staying)
+        XCTAssertEqual(saved.cacheMaxGb, next.cacheMaxGb - 1)
+        XCTAssertEqual(model.error, "Account changed since the write began")
+    }
+
+    func testFollowMadeWhileTheUnfollowWaitsStaysAndReachesTheAccountLast() async throws {
+        let (model, storage) = try await followingModel(refusesDelete: false, deleteMs: 1000)
+        let unfollow = Task { await model.removeSource(followed) }
+        try await Task.sleep(for: .milliseconds(100))
+        await model.addSource(SourceSpec(key: followed))
+        await unfollow.value
+        await model.refresh()
+        XCTAssertEqual(model.settings.sources.map(\.key), [followed])
+        XCTAssertEqual(storage.load("settings.json", fallback: Settings()).sources.map(\.key), [followed])
+        XCTAssertEqual(
+            calls(of: model).suffix(3),
+            ["accountDelete source:\(followed)", "removeSource \(followed)", "accountPut source:\(followed)"]
+        )
+        XCTAssertNil(model.error)
+    }
+
+    func testSecondUnfollowTapSendsNothing() async throws {
+        let (model, _) = try await followingModel(refusesDelete: false, deleteMs: 1000)
+        let first = Task { await model.removeSource(followed) }
+        try await Task.sleep(for: .milliseconds(100))
+        await model.removeSource(followed)
+        await first.value
+        await model.refresh()
+        XCTAssertEqual(calls(of: model).filter { $0.hasPrefix("accountDelete") }.count, 1)
+        XCTAssertEqual(model.settings.sources.map(\.key), [])
+        XCTAssertNil(model.error)
+    }
+
+    func testFollowMadeWhileSettingsSaveStays() async throws {
+        let (model, storage) = try await followingModel(refusesDelete: false, deleteMs: 1000)
+        var next = model.settings
+        next.sources = []
+        let save = Task { [next] in await model.save(next) }
+        try await Task.sleep(for: .milliseconds(100))
+        await model.addSource(SourceSpec(key: other))
+        await save.value
+        XCTAssertEqual(model.settings.sources.map(\.key), [other])
+        XCTAssertEqual(storage.load("settings.json", fallback: Settings()).sources.map(\.key), [other])
+        XCTAssertNil(model.error)
+    }
+
+    func testOnlyTheRefusedChannelStaysWhenSettingsRemovesTwo() async throws {
+        let (model, storage) = try await followingModel(refusesDelete: false, refusedKey: other)
+        await model.addSource(SourceSpec(key: other))
+        var next = model.settings
+        next.sources = []
+        next.cacheMaxGb += 1
+        await model.save(next)
+        let saved = storage.load("settings.json", fallback: Settings())
+        XCTAssertEqual(model.settings.sources.map(\.key), [other])
+        XCTAssertEqual(saved.sources.map(\.key), [other])
+        XCTAssertEqual(saved.cacheMaxGb, next.cacheMaxGb - 1)
+        XCTAssertEqual(model.error, "no answer")
+    }
+
+    /// The account took the unfollow, and the app stopped before it saved its settings.
+    func testUnfollowThatWasNotSavedDoesNotComeBackAtTheNextStart() async throws {
+        let storage = try AppStorage(suffix: nil)
+        let saved = storage.load("settings.json", fallback: Settings())
+        addTeardownBlock { try? storage.save(saved, name: "settings.json") }
+        // The deletion is in the account under this device's writer, or still in its queue without one.
+        for writer in [String(repeating: "e", count: 64), ""] {
+            var old = Settings()
+            old.configured = true
+            old.sources = [SourceSpec(key: followed), SourceSpec(key: other)]
+            try storage.save(old, name: "settings.json")
+            try hooks.use(script: FakeWorker.unfollowing(
+                refusesDelete: false, hasAccount: true, deleted: (key: followed, writer: writer)
+            ))
+            let model = try await runningModel()
+            await model.refresh()
+            await waitUntil { self.calls(of: model).contains("accountPut source:\(self.other)") }
+            XCTAssertTrue(calls(of: model).contains("accountPut source:\(other)"))
+            XCTAssertFalse(calls(of: model).contains("accountPut source:\(followed)"), "The follow came back")
+            XCTAssertEqual(model.settings.sources.map(\.key), [other])
+            model.onboardingCompleted = false
+            WorkerRPCTransport.current?.close()
+        }
+    }
+
     private let followed = String(repeating: "b", count: 64)
+    private let other = String(repeating: "a", count: 64)
 
     /// A running model that follows one channel.
-    private func followingModel(refusesDelete: Bool, hasAccount: Bool = true) async throws -> (AppModel, AppStorage) {
-        try hooks.use(script: FakeWorker.unfollowing(refusesDelete: refusesDelete, hasAccount: hasAccount))
+    private func followingModel(
+        refusesDelete: Bool, hasAccount: Bool = true, refusedKey: String = "", deleteMs: Int = 0, switchesAfter: String = ""
+    ) async throws -> (AppModel, AppStorage) {
+        try hooks.use(script: FakeWorker.unfollowing(
+            refusesDelete: refusesDelete, hasAccount: hasAccount, refusedKey: refusedKey, deleteMs: deleteMs,
+            switchesAfter: switchesAfter
+        ))
         let model = try await runningModel()
         let storage = try XCTUnwrap(model.storage)
         let saved = storage.load("settings.json", fallback: Settings())
@@ -597,21 +711,46 @@ enum FakeWorker {
             )
     }
 
-    /// A worker that records, in order, the calls of an unfollow.
-    static func unfollowing(refusesDelete: Bool, hasAccount: Bool) -> String {
-        healthy
+    /// A worker that records, in order, the calls of a follow or an unfollow. It refuses the deletion of `refusedKey`,
+    /// answers each deletion after `deleteMs`, and goes from account A to B after the first call named `switchesAfter`.
+    /// `deleted`: a follow that its account holds as deleted by `writer`; this device's own account writer is "eee…".
+    static func unfollowing(
+        refusesDelete: Bool, hasAccount: Bool, refusedKey: String = "", deleteMs: Int = 0, switchesAfter: String = "",
+        deleted: (key: String, writer: String)? = nil
+    ) -> String {
+        let account = deleted.map {
+            "{ devices: { [device]: { accountWriterKey: 'e'.repeat(64) } }, "
+                + "tombstones: { 'source:\($0.key)': { rev: 2, ts: 1, writer: '\($0.writer)' } } }"
+        } ?? "{}"
+        return healthy
             .replacingOccurrences(of: "const results = {", with: """
             const calls = []
+            const device = 'd'.repeat(64)
+            let seal = 'A'
+            const owners = []
             const results = {
-              accountDelete: ({ key }) => {
+              accountDelete: ({ key, owner }) => {
                 calls.push('accountDelete ' + key)
-                if (\(refusesDelete)) throw new Error('no answer')
+                owners.push(owner || '')
+                if (\(refusesDelete) || key === 'source:\(refusedKey)') throw new Error('no answer')
+                if ('\(switchesAfter)' === 'accountDelete') seal = 'B'
                 return { key, deleted: true, queued: false }
               },
-              removeSource: ({ key }) => { calls.push('removeSource ' + key); return {} },
+              removeSource: ({ key }) => {
+                calls.push('removeSource ' + key)
+                if ('\(switchesAfter)' === 'removeSource') seal = 'B'
+                return {}
+              },
+              accountPut: ({ key }) => { calls.push('accountPut ' + key); return {} },
+              accountState: () => (\(account)),
+              vaultStatus: () => ({ configured: \(deleted != nil), locked: false, sealPublicKey: seal }),
               identity: () => ({ mnemonicSet: \(hasAccount) }),
             """)
-            .replacingOccurrences(of: "status: () => ({", with: "status: () => ({ calls,")
+            .replacingOccurrences(of: "status: () => ({", with: "status: () => ({ calls, owners, writer: device,")
+            .replacingOccurrences(of: "if (method !== 'external.play') return answer()", with: """
+            if (method === 'accountDelete') return setTimeout(answer, \(deleteMs))
+                  if (method !== 'external.play') return answer()
+            """)
     }
 
     /// A worker with these library rows. It answers a play request with the library row of that id if the id is in

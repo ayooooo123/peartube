@@ -63,6 +63,8 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
@@ -1107,6 +1109,9 @@ class AppModel(private val app: Application) {
     /** Plain files move into the account once per unlock; what the account refused waits for the next unlock. */
     private var vaultMoveTried = false
     private val settingsFileLock = Any()
+
+    /** Held while the person's follow or unfollow runs, in the order of the taps. The code that takes it never nests. */
+    private val followLock = Mutex()
     private var phraseConflictShown = false
     private var onboardingReplaces = false
 
@@ -6321,17 +6326,41 @@ class AppModel(private val app: Application) {
     }
 
     /**
-     * Saves [next]. The engine takes the deletion of each removed channel before the channel leaves this phone, so a
-     * kill in between does not lose the unfollow. When it takes one not, this throws and changes nothing here.
+     * Saves [next], which the person made from the channels [read]. The engine takes the deletion of each removed
+     * channel before that channel leaves this phone, so a kill in between does not lose the unfollow. When it refuses
+     * one, this throws: the channels before it are gone here and in the account, and the rest stays as it was.
      */
-    suspend fun save(next: Settings) = withContext(NonCancellable) {
-        val kept = next.sources.mapTo(HashSet()) { sourceAccountKey(it.key) }
-        val gone = settings.value.sources.filter { it.key.length == 64 }.map { sourceAccountKey(it.key) }.filter { it !in kept }
-        // A phone without an account has nothing to delete there, and the engine refuses the call.
-        if (gone.isNotEmpty() && worker.identity().mnemonicSet) {
-            gone.forEach { deleteFromAccount(it, vaultStatus.value.sealPublicKey) }
+    suspend fun save(next: Settings, read: List<String> = settings.value.sources.map { it.key }) {
+        val owner = vaultStatus.value.sealPublicKey
+        val before = read.mapTo(HashSet(), ::sourceAccountKey)
+        val form = next.sources.associateBy { sourceAccountKey(it.key) }
+        val removed = before - form.keys
+        withContext(NonCancellable) {
+            followLock.withLock {
+                val gone = settings.value.sources.filter { sourceAccountKey(it.key) in removed }
+                // A phone without an account has nothing to delete there, and the engine refuses the call.
+                val inAccount = gone.any { it.key.length == 64 } && worker.identity().mnemonicSet
+                for (spec in gone) {
+                    if (inAccount && spec.key.length == 64) deleteFromAccount(sourceAccountKey(spec.key), owner)
+                    checkAccount(owner)
+                    val left = settings.value.copy(sources = settings.value.sources.filterNot { it.key.equals(spec.key, true) })
+                    saveSettingsToDisk(left)
+                    settings.value = left
+                }
+                checkAccount(owner)
+                // Channels that came or went while the form was open or a deletion ran stay as they are now.
+                val now = settings.value.sources.associateBy { sourceAccountKey(it.key) }
+                val sources = form.filterKeys { it in now || it !in before } + now.filterKeys { it !in form && it !in removed }
+                applySaved(next.copy(sources = sources.values.toList()))
+            }
         }
-        applySaved(next)
+    }
+
+    /** Throws when the engine no longer holds the account [owner] ('': not known), whose settings these are. */
+    private suspend fun checkAccount(owner: String) {
+        if (owner.isNotEmpty() && worker.vaultStatus().sealPublicKey != owner) {
+            throw IllegalStateException("Account changed since the write began")
+        }
     }
 
     private fun applySaved(next: Settings) {
@@ -6681,18 +6710,22 @@ class AppModel(private val app: Application) {
             try {
                 val res = worker.openUri(trimmed)
                 res.source?.let { src ->
-                    val next = settings.value.withSource(SourceSpec(src.key, src.kind, src.alias))
-                    saveSettingsToDisk(next)
-                    settings.value = next
-                    markOnboardingCompleted()
-                    pushAccountPut(
-                        "source:${src.key.lowercase(Locale.ROOT)}",
-                        JSONObject()
-                            .put("key", src.key.lowercase(Locale.ROOT))
-                            .put("kind", src.kind.ifBlank { "channel" })
-                            .put("alias", src.alias)
-                            .put("addedAt", System.currentTimeMillis()),
-                    )
+                    // An unfollow that was tapped earlier ends first, so that this follow is the one that counts.
+                    val next = followLock.withLock {
+                        val next = settings.value.withSource(SourceSpec(src.key, src.kind, src.alias))
+                        saveSettingsToDisk(next)
+                        settings.value = next
+                        markOnboardingCompleted()
+                        pushAccountPut(
+                            "source:${src.key.lowercase(Locale.ROOT)}",
+                            JSONObject()
+                                .put("key", src.key.lowercase(Locale.ROOT))
+                                .put("kind", src.kind.ifBlank { "channel" })
+                                .put("alias", src.alias)
+                                .put("addedAt", System.currentTimeMillis()),
+                        )
+                        next
+                    }
                     navStack.value = listOf(Screen.Main)
                     notice.value = "Followed ${src.alias.ifBlank { "channel" }}"
                     // The worklet only parsed the link: no node is running, so start one, whatever was followed before.
@@ -7805,6 +7838,8 @@ class AppModel(private val app: Application) {
         if (vaultScrubInFlight) return
         if (!vaultStatus.value.configured || vaultStatus.value.locked) return
         vaultScrubInFlight = true
+        // An unfollow must not run between the read of the file and the writes to the account.
+        followLock.lock()
         try {
             val diskSettings = withContext(Dispatchers.IO) { Settings.load(dataDir) }
             val diskWatch = withContext(Dispatchers.IO) { readPlainHistory(historyFile) }
@@ -7848,8 +7883,11 @@ class AppModel(private val app: Application) {
             val effectiveBootstrap = settings.value.bootstrap.ifEmpty { diskSettings.bootstrap }
             val effectivePrivate = settings.value.privateRouting || diskSettings.privateRouting
 
-            val moved = migrateLocalStateToAccount(
-                sources = mergedSources.values.toList(),
+            // The app can stop after the account took an unfollow and before this phone saved it. Such a channel does
+            // not go back to the account: the next sync takes it off this phone.
+            val deleted = runCatching { worker.accountDeletions() }.getOrNull()
+            val moved = if (deleted == null) emptySet() else migrateLocalStateToAccount(
+                sources = mergedSources.values.filter { sourceAccountKey(it.key) !in deleted },
                 watch = mergedWatch,
                 creators = effectiveCreators,
                 shelves = mergedShelves.values.toList(),
@@ -7892,6 +7930,7 @@ class AppModel(private val app: Application) {
                 runCatching { saveSettingsToDisk(unmoved, vaultConfigured = true, moved = moved) }
             }
         } finally {
+            followLock.unlock()
             vaultScrubInFlight = false
         }
     }
@@ -10659,7 +10698,7 @@ class AppModel(private val app: Application) {
      */
     private suspend fun deleteFromAccount(key: String, owner: String) {
         val pending = try {
-            val res = worker.accountDelete(key)
+            val res = worker.accountDelete(key, owner)
             if (res.optBoolean("queued", false)) res.optInt("pendingCount", -1) else -1
         } catch (e: Exception) {
             if (!vaultStatus.value.configured) throw e

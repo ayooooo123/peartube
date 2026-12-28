@@ -1355,6 +1355,10 @@ impl Worker {
     pub async fn account_delete(&self, key: &str) -> Result<Value, String> {
         self.call("accountDelete", json!({ "key": key })).await
     }
+    /// `owner`: the seal key of the account that the person changed. The engine refuses when it now holds another one.
+    pub async fn account_delete_for(&self, key: &str, owner: &str) -> Result<Value, String> {
+        self.call("accountDelete", json!({ "key": key, "owner": owner })).await
+    }
     pub async fn pair_start(&self, params: Value) -> Result<PairStatus, String> {
         self.call_as("pairStart", params).await
     }

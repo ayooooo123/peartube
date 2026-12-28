@@ -379,7 +379,7 @@ class VaultStateKeptTest {
             }
         }
         startRemovingAll(model)()
-        until("the follow is back in the account") { "source:$channel" in Engine.account }
+        until("the follow is back in the account") { Engine.account.containsKey("source:$channel") }
         assertEquals("on the phone", listOf(channel), followed(model))
         assertEquals("each channel is deleted once", listOf("source:$channel", "source:$other"), Engine.deletions)
     }
@@ -389,7 +389,7 @@ class VaultStateKeptTest {
         plainShelvesAndSettings()
         Engine.tombstones["source:$channel"] = JSONObject().put("rev", 2)
         unlocked()
-        until("the other files move") { "shelf:anna" in Engine.account }
+        until("the other files move") { Engine.account.containsKey("shelf:anna") }
         settle()
         assertEquals("the follow is not sent again", false, "source:$channel" in Engine.writes)
     }

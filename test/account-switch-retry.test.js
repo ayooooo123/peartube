@@ -63,7 +63,7 @@ async function vaultNodeOfB(t) {
   const app = {
     node: await createNode({ storage, mnemonic: PHRASE_B, found: true, bootstrap: [] }),
     // The worklet's IPC methods over the current node, as the app calls them.
-    methods: createNodeMethods({ current: async () => app.node }),
+    methods: createNodeMethods({ current: async () => app.node, send: () => {} }),
     // Starts the write and the delete together: both wait for the account store.
     writes: () =>
       Promise.all([

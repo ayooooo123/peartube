@@ -708,6 +708,16 @@ pub fn watch_row(entry: &Entry, position_ms: u64, duration_ms: u64, updated_at: 
     }
 }
 
+/// The time of the history row of `entry`.
+pub fn row_time(history: &HashMap<String, TvWatchProgress>, entry: &Entry) -> Option<u64> {
+    history.get(&watch_row(entry, 0, 0, 0).id).map(|w| w.updated_at)
+}
+
+/// The time for a new row that replaces `row`.
+pub fn next_row_time(now: u64, cleared_at: u64, _row: Option<u64>) -> u64 {
+    now.max(cleared_at + 1)
+}
+
 /// Adds the rows of the account that are newer. Returns whether there were any.
 pub fn add_account_history(history: &mut HashMap<String, TvWatchProgress>, rows: &HashMap<String, Value>) -> bool {
     let mut changed = false;
@@ -766,6 +776,12 @@ impl FilmSaves {
         self.resume = 0;
     }
 
+    /// The player was at `position` when it was told to go where the film resumes.
+    pub fn seek_sent(&mut self, _position: u64) {}
+
+    /// The account was read: the row of the film had the time `before`, and has the time `now`.
+    pub fn account_read(&mut self, _before: Option<u64>, _now: Option<u64>, _position: u64) {}
+
     /// Whether to save `position`: the film moved, and it is where it resumes. If that seek failed, the film plays
     /// from its start, and the saves begin after 10 seconds of it.
     pub fn is_new(&mut self, position: u64) -> bool {
@@ -773,6 +789,9 @@ impl FilmSaves {
         arrived && position != std::mem::replace(&mut self.saved, position)
     }
 }
+
+/// Ends the saves for the old account before another one opens.
+pub async fn finish_saves(_saves: Vec<impl Future<Output = ()>>, _limit: impl Future<Output = ()>) {}
 
 /// The history to go on with when the vault is gone: only what the plain file holds. The next save would write the
 /// rows of the vault there.
@@ -1036,6 +1055,89 @@ mod tests {
         assert!(!film.is_new(0));
         film.person_seeked();
         assert!(film.is_new(3_000), "the person chose another place");
+    }
+
+    #[test]
+    fn the_position_from_before_the_resume_seek_is_not_saved() {
+        let mut film = FilmSaves::start(600_000);
+        film.seek_sent(10_000);
+        assert!(!film.is_new(10_000), "the save of the same tick");
+        assert!(!film.is_new(19_000), "the player did not get there yet");
+        assert!(film.is_new(20_000), "the seek failed, and the film plays on");
+    }
+
+    #[test]
+    fn a_paused_film_does_not_replace_what_another_device_did_later() {
+        let entry = Entry { key: "one".into(), id: "one".into(), ..Default::default() };
+        let start = || {
+            let mut film = FilmSaves::start(0);
+            assert!(film.is_new(20_000));
+            (film, HashMap::from([("one".to_string(), watch_row(&entry, 20_000, 60_000, 1_000))]))
+        };
+
+        let (mut film, mut history) = start();
+        let before = row_time(&history, &entry);
+        assert!(add_account_history(&mut history, &account_with(&[("one", 9_000)]).watch_history));
+        film.account_read(before, row_time(&history, &entry), 21_000);
+        assert!(!film.is_new(21_000), "it was paused before the other device went on");
+        assert!(film.is_new(22_000), "it plays on here");
+
+        let (mut film, mut history) = start();
+        let before = row_time(&history, &entry);
+        history.clear();
+        film.account_read(before, row_time(&history, &entry), 21_000);
+        assert!(!film.is_new(21_000), "another device removed it");
+
+        let (mut film, mut history) = start();
+        let before = row_time(&history, &entry);
+        add_account_history(&mut history, &account_with(&[("two", 9_000)]).watch_history);
+        film.account_read(before, row_time(&history, &entry), 21_000);
+        assert!(film.is_new(21_000), "only another film changed");
+
+        let mut film = FilmSaves::start(600_000);
+        film.account_read(None, Some(9_000), 0);
+        assert!(!film.is_new(600_000), "it only got to where it resumes");
+    }
+
+    #[test]
+    fn a_new_row_is_later_than_the_one_it_replaces() {
+        assert_eq!(next_row_time(5_000, 0, None), 5_000);
+        assert_eq!(next_row_time(5_000, 7_000, Some(1_000)), 7_001);
+        assert_eq!(next_row_time(5_000, 0, Some(9_000)), 9_001, "the clock of the other device is ahead");
+    }
+
+    #[test]
+    fn the_saves_for_the_old_account_end_before_the_next_one_opens() {
+        let log = std::cell::RefCell::new(Vec::new());
+        let save = |name: &'static str, mut turns: u32| {
+            let log = &log;
+            async move {
+                std::future::poll_fn(|cx| {
+                    if turns == 0 {
+                        return std::task::Poll::Ready(());
+                    }
+                    turns -= 1;
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                })
+                .await;
+                log.borrow_mut().push(name);
+            }
+        };
+        futures_executor::block_on(async {
+            finish_saves(vec![save("slow", 3), save("quick", 1)], std::future::pending()).await;
+            log.borrow_mut().push("next account");
+        });
+        assert_eq!(*log.borrow(), ["quick", "slow", "next account"]);
+
+        let sent = std::rc::Rc::new(());
+        let held = sent.clone();
+        let stuck = async move {
+            std::future::pending::<()>().await;
+            drop(held);
+        };
+        futures_executor::block_on(finish_saves(vec![stuck], std::future::ready(())));
+        assert_eq!(std::rc::Rc::strong_count(&sent), 1, "after the limit it is dropped, and can't be sent later");
     }
 
     #[test]

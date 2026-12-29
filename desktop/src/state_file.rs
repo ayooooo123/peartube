@@ -127,14 +127,14 @@ pub fn clear_state_file_block(path: &Path) {
     guard.remove(&key);
 }
 
-fn unix_timestamp_ms() -> u128 {
+pub(crate) fn unix_timestamp_ms() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0)
 }
 
-fn sync_parent_dir(path: &Path) -> io::Result<()> {
+pub(crate) fn sync_parent_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         if let Some(parent) = path.parent() {

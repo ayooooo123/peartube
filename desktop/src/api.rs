@@ -74,6 +74,36 @@ pub async fn run_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'sta
     rx.await.map_err(|_| "Local API request cancelled".to_string())
 }
 
+/// The changes to the open account or its channel that wait for the engine. Each holds a clone until its last answer.
+#[derive(Default)]
+pub struct AccountWrites(std::rc::Rc<()>);
+
+impl AccountWrites {
+    /// For what the user asks for. Only `PearTube::begin_change` calls it, because it knows when to refuse.
+    pub fn change(&self, refused: bool) -> Option<std::rc::Rc<()>> {
+        (!refused).then(|| self.0.clone())
+    }
+
+    /// For positions, records that follow a change, and the sync. These must also reach the account while records wait.
+    pub fn background(&self) -> std::rc::Rc<()> {
+        self.0.clone()
+    }
+
+    pub fn waiting(&self) -> bool {
+        std::rc::Rc::strong_count(&self.0) > 1
+    }
+}
+
+/// `run_blocking` for a call that changes the account or its channel: `writing` is held until the engine has answered.
+pub async fn run_saving<T: Send + 'static>(
+    writing: std::rc::Rc<()>,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let res = run_blocking(f).await;
+    drop(writing);
+    res
+}
+
 /// Client talking to the local peer engine over HRPC (`local_ipc`) or an explicit
 /// HTTP base URL (`new`, used by mock-server tests and remote relays).
 #[derive(Clone, Debug)]
@@ -2899,7 +2929,7 @@ pub fn save_visited_shelves(dir: &Path, list: &[VisitedShelf]) {
     let _ = crate::personal_files::save_file(&dir.join("visited-shelves.json"), &list);
 }
 
-pub fn record_visited_shelf(list: &mut Vec<VisitedShelf>, peer: &str, tracks: usize, size: u64, persist_plaintext: bool) {
+pub fn record_visited_shelf(list: &mut Vec<VisitedShelf>, peer: &str, tracks: usize, size: u64) {
     let clean = peer.trim();
     if clean.is_empty() {
         return;
@@ -2919,9 +2949,6 @@ pub fn record_visited_shelf(list: &mut Vec<VisitedShelf>, peer: &str, tracks: us
         },
     );
     list.truncate(24);
-    if persist_plaintext {
-        save_visited_shelves(&DATA_DIR, list);
-    }
 }
 
 // ---- Display helpers ----

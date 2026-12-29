@@ -16,7 +16,7 @@ use peartube::soundfont;
 use peartube::worker::worker;
 use serde_json::json;
 
-use crate::api::{MetaSourceInfo, run_blocking};
+use crate::api::{MetaSourceInfo, run_blocking, run_saving};
 use crate::app::{PearTube, Screen};
 use crate::external_settings::ExternalSettingsState;
 use crate::list::{column, format_bytes};
@@ -575,9 +575,11 @@ impl PearTube {
     }
 
     fn save_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(writing) = self.begin_change(cx) else { return };
         let require_channel = !self.settings.is_onboarded();
         let prev_sources = self.settings.sources.clone();
         let prev_meta = self.settings.meta_sources.clone();
+        let left = self.accounts_left;
         let Screen::Settings(form) = &mut self.screen else { return };
         let tracker = form.tracker.read(cx).value();
         let sources = form.sources.read(cx).value();
@@ -609,6 +611,10 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update(cx, |this, cx| {
+                // The form is about an account that was left, or was open before its records came back.
+                if this.accounts_left != left {
+                    return;
+                }
                 let vaulted = this.vault.configured;
                 let saved = normalized.and_then(|mut new| {
                     new.onboarding_completed = true;
@@ -633,6 +639,7 @@ impl PearTube {
                     }
                 }
             });
+            drop(writing);
         })
         .detach();
     }
@@ -692,6 +699,7 @@ impl PearTube {
     }
 
     pub fn save_soulseek_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(writing) = self.begin_change(cx) else { return };
         let Some(client) = self.api_client() else {
             if let Screen::Settings(form) = &mut self.screen {
                 form.slsk_error = Some("Local engine is still starting — wait a moment and try again.".into());
@@ -723,7 +731,7 @@ impl PearTube {
         let sync_user = user.clone();
         let sync_pass = password.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = run_blocking(move || {
+            let res = run_saving(writing, move || {
                 client.save_soulseek_settings(&user, password.as_deref(), share, uses_legacy)
             })
             .await;
@@ -895,12 +903,16 @@ impl PearTube {
         let Some(client) = self.api_client() else {
             return;
         };
+        let left = self.accounts_left;
         cx.spawn(async move |this, cx| {
             let res = run_blocking(move || client.meta_sources()).await;
             let Ok(Ok(state)) = res else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
+                if this.accounts_left != left {
+                    return;
+                }
                 if let Screen::Settings(form) = &mut this.screen {
                     form.meta_sources = state.sources;
                     if !this.settings.private_routing {
@@ -915,6 +927,7 @@ impl PearTube {
     }
 
     pub fn add_meta_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(writing) = self.begin_change(cx) else { return };
         let Some(client) = self.api_client() else {
             if let Screen::Settings(form) = &mut self.screen {
                 form.meta_error = Some("Local engine is still starting — wait a moment and try again.".into());
@@ -940,13 +953,17 @@ impl PearTube {
         };
         cx.notify();
 
+        let left = self.accounts_left;
         cx.spawn_in(window, async move |this, cx| {
-            let res = run_blocking(move || client.add_meta_source(&raw, "", seed_full)).await;
+            let res = run_saving(writing, move || client.add_meta_source(&raw, "", seed_full)).await;
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),
             };
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.accounts_left != left {
+                    return;
+                }
                 if let Screen::Settings(form) = &mut this.screen {
                     form.meta_busy = false;
                     match outcome {
@@ -982,6 +999,7 @@ impl PearTube {
     }
 
     pub fn remove_meta_source(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(writing) = self.begin_change(cx) else { return };
         let Some(client) = self.api_client() else {
             if let Screen::Settings(form) = &mut self.screen {
                 form.meta_error = Some("Local engine is still starting — wait a moment and try again.".into());
@@ -996,13 +1014,17 @@ impl PearTube {
         }
         cx.notify();
 
+        let left = self.accounts_left;
         cx.spawn_in(window, async move |this, cx| {
-            let res = run_blocking(move || client.remove_meta_source(&key)).await;
+            let res = run_saving(writing, move || client.remove_meta_source(&key)).await;
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),
             };
             let _ = this.update_in(cx, |this, _window, cx| {
+                if this.accounts_left != left {
+                    return;
+                }
                 if let Screen::Settings(form) = &mut this.screen {
                     form.meta_busy = false;
                     match outcome {
@@ -1036,6 +1058,7 @@ impl PearTube {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(writing) = self.begin_change(cx) else { return };
         if let Screen::Settings(form) = &mut self.screen {
             if let Some(p) = p2p_only {
                 form.p2p_only_metadata = p;
@@ -1062,13 +1085,17 @@ impl PearTube {
         if let Screen::Settings(form) = &mut self.screen {
             form.meta_busy = true;
         }
+        let left = self.accounts_left;
         cx.spawn_in(window, async move |this, cx| {
-            let res = run_blocking(move || client.set_meta_toggles(p2p_only, seed_full)).await;
+            let res = run_saving(writing, move || client.set_meta_toggles(p2p_only, seed_full)).await;
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),
             };
             let _ = this.update_in(cx, |this, _window, cx| {
+                if this.accounts_left != left {
+                    return;
+                }
                 if let Screen::Settings(form) = &mut this.screen {
                     form.meta_busy = false;
                     match outcome {

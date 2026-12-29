@@ -11,7 +11,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{Value, json};
 
-use crate::api::run_blocking;
+use crate::api::{run_blocking, run_saving};
 use crate::app::{PearTube, Screen};
 use crate::external_api::{
     DEBRID_PROVIDERS, DebridProviderView, ExternalCapabilities, ExternalConfig, INDEXER_TYPES,
@@ -424,6 +424,7 @@ impl PearTube {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(writing) = self.begin_change(cx) else { return };
         let Some(client) = self.api_client() else {
             if let Screen::Settings(form) = &mut self.screen {
                 form.external.error = Some("Local engine is still starting — wait a moment and try again.".into());
@@ -439,7 +440,7 @@ impl PearTube {
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
-            let res = run_blocking(move || client.external_update_config(&patch)).await;
+            let res = run_saving(writing, move || client.external_update_config(&patch)).await;
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),

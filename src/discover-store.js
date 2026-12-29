@@ -152,6 +152,11 @@ export function createDiscoverStore({
   // Only allow unlinking discover.json after plaintext was successfully read and merged into a durable discover.enc save.
   let plaintextMerged = false
 
+  // An empty list needs no new file: that would be in the way of a list that was set aside.
+  const storeMerged = (merged) =>
+    (merged.length === 0 && !existsSync(encFile) && !existsSync(file)) ||
+    saveEncryptedCreators(encFile, merged, encryptAtRest)
+
   function loadInitial() {
     if (!isVaultConfigured()) return loadPlaintextCreators(file).creators
     if (isVaultLocked()) {
@@ -168,7 +173,7 @@ export function createDiscoverStore({
     }
     encryptedBlocked = false
     const merged = mergeCreatorLists(encRes.creators, plainRes.creators)
-    if (saveEncryptedCreators(encFile, merged, encryptAtRest)) {
+    if (storeMerged(merged)) {
       plaintextMerged = true
       removePlaintext()
     } else {
@@ -210,7 +215,7 @@ export function createDiscoverStore({
       currentCreators,
       mergeCreatorLists(encRes.creators, plainRes.creators)
     )
-    if (saveEncryptedCreators(encFile, merged, encryptAtRest)) {
+    if (storeMerged(merged)) {
       plaintextMerged = true
       removePlaintext()
     } else {

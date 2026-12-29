@@ -21,7 +21,7 @@ use crate::api::{
     AcquireRequest, ApiClient, DiscoverChannelResult, DiscoverFollowRequest, DiscoverItem,
     DiscoverWatchCreator, DiscoverWatchResult, VideoChapter, VideoQualityOption,
     discover_source_label, fetch_discover_channel_page, fetch_discover_watch, format_duration,
-    run_blocking,
+    run_blocking, run_saving,
 };
 use crate::app::{ChannelSort, DetailView, DiscoverItemStatus, ExternalPlayLaunch, PearTube};
 use crate::catalog::monogram;
@@ -694,6 +694,7 @@ impl PearTube {
     }
 
     pub fn save_external_video(&mut self, audio_only: bool, cx: &mut Context<Self>) {
+        let Some(writing) = self.begin_change(cx) else { return };
         let Some(video) = self.ext_video.clone() else {
             return;
         };
@@ -724,7 +725,7 @@ impl PearTube {
         self.show_notice(format!("Saving “{title}” ({kind_label}) to your library…").into(), cx);
 
         cx.spawn(async move |this, cx| {
-            let res = run_blocking(move || client.acquire(&req)).await;
+            let res = run_saving(writing, move || client.acquire(&req)).await;
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),

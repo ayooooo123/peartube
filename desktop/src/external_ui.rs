@@ -16,7 +16,7 @@ use gpui_kit::base::InteractiveElementExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::api::{AcquireRequest, fetch_art_bytes, imdb_poster_url, run_blocking};
+use crate::api::{AcquireRequest, fetch_art_bytes, imdb_poster_url, run_blocking, run_saving};
 use crate::app::{
     DetailView, DiscoverTab, PearTube, Place, Room, Screen, WatchKind, WatchProgress, last_watched, resume_ms,
 };
@@ -2795,6 +2795,7 @@ impl PearTube {
     }
 
     pub fn save_sources_candidate(&mut self, candidate_id: String, home_relay: bool, cx: &mut Context<Self>) {
+        let Some(writing) = self.begin_change(cx) else { return };
         let Some(client) = self.api_client() else {
             return;
         };
@@ -2814,7 +2815,7 @@ impl PearTube {
         let save_req = build_external_save_request(None, Some(candidate_id), &meta, target);
 
         cx.spawn(async move |this, cx| {
-            let res = run_blocking(move || client.external_save(&save_req)).await;
+            let res = run_saving(writing, move || client.external_save(&save_req)).await;
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),
@@ -2856,6 +2857,7 @@ impl PearTube {
     }
 
     pub fn save_active_external_stream(&mut self, cx: &mut Context<Self>) {
+        let Some(writing) = self.begin_change(cx) else { return };
         let Some(client) = self.api_client() else {
             return;
         };
@@ -2885,7 +2887,7 @@ impl PearTube {
                 music: None,
             };
             cx.spawn(async move |this, cx| {
-                let res = run_blocking(move || client.acquire(&req)).await;
+                let res = run_saving(writing, move || client.acquire(&req)).await;
                 let outcome = match res {
                     Ok(inner) => inner,
                     Err(err) => Err(err),
@@ -2932,7 +2934,7 @@ impl PearTube {
         let save_req = build_external_save_request(Some(ext.token.clone()), None, &meta, target);
 
         cx.spawn(async move |this, cx| {
-            let res = run_blocking(move || client.external_save(&save_req)).await;
+            let res = run_saving(writing, move || client.external_save(&save_req)).await;
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),

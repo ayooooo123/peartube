@@ -3,14 +3,19 @@ package com.peartube.receiver
 import android.app.Application
 import android.content.Context
 import android.os.Looper
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.requestFocus
 import androidx.test.core.app.ApplicationProvider
+import androidx.test.platform.app.InstrumentationRegistry
+import com.peartube.app.Settings
 import com.peartube.shared.EngineTransport
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -19,6 +24,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -204,13 +211,19 @@ class TvLateGlobalHitsTest {
         return model
     }
 
-    private fun pickerOnScreen(engine: LateHitEngine, api: PickerApi): TvModel {
+    private fun pickerOnScreen(engine: LateHitEngine, api: PickerApi, privately: Boolean = false): TvModel {
         engine.apiUrl = api.url
         val model = TvModel(ctx, workerOn(ctx, engine))
         // An update makes the TV read the engine's status, which names the API.
         engine.emitUpdate()
         pump { model.apiUrl.value != null }
         assertEquals(api.url, model.apiUrl.value)
+        if (privately) {
+            // The setting alone: changing it through the model also restarts the engine.
+            val field = TvModel::class.java.getDeclaredField("_settings").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            (field.get(model) as MutableStateFlow<Settings>).update { it.copy(privateRouting = true) }
+        }
         model.openSourcesPicker(query = "harbour light")
         pump { api.searches > 0 }
         assertEquals(1, api.searches)
@@ -322,8 +335,8 @@ class TvLateGlobalHitsTest {
     }
 
     // The sources picker on screen after its search came back empty.
-    private fun emptyPicker(engine: LateHitEngine, api: PickerApi, check: (TvModel) -> Unit) {
-        val model = pickerOnScreen(engine, api)
+    private fun emptyPicker(engine: LateHitEngine, api: PickerApi, privately: Boolean = false, check: (TvModel) -> Unit) {
+        val model = pickerOnScreen(engine, api, privately)
         pump { !model.externalSearchState.value.busy }
         val controller = Robolectric.buildActivity(ComponentActivity::class.java)
         try {
@@ -341,7 +354,7 @@ class TvLateGlobalHitsTest {
             val engine = LateHitEngine()
             emptyPicker(engine, api) { model ->
                 rule.onAllNodesWithText("No playable releases found").assertCountEquals(0)
-                rule.onAllNodesWithText("Configure Providers").assertCountEquals(0)
+                rule.onAllNodesWithText("Configure Providers").assertCountEquals(1)
                 rule.onAllNodesWithText("Still looking for copies…").assertCountEquals(1)
                 rule.onNodeWithText("Retry").performClick()
                 pump { api.searches == 2 }
@@ -369,17 +382,103 @@ class TvLateGlobalHitsTest {
         }
     }
 
+    // Moves the clock of the main thread to `seconds` after `start`; the reads of the engine run on other threads.
+    private fun passTo(start: Long, seconds: Int) {
+        while (SystemClock.elapsedRealtime() < start + seconds * 1000L) {
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(100))
+            Thread.sleep(5)
+        }
+        rule.waitForIdle()
+    }
+
+    @Test
+    fun aHitIsShownForAsLongAsTheEngineLooks() {
+        for (second in listOf(25, 59)) PickerApi().use { api ->
+            val engine = LateHitEngine()
+            emptyPicker(engine, api) { model ->
+                val start = SystemClock.elapsedRealtime()
+                passTo(start, second)
+                rule.onAllNodesWithText("Still looking for copies…").assertCountEquals(1)
+                engine.late = HARBOUR
+                passTo(start, second + 2)
+                assertEquals("a hit after $second s", listOf("Harbour Light"), pickerTitles(model))
+            }
+        }
+    }
+
     @Test
     fun anEmptyAnswerIsFinalOnceTheLookupEnded() {
+        InstrumentationRegistry.getInstrumentation().setInTouchMode(false)
         PickerApi().use { api ->
             emptyPicker(LateHitEngine(), api) {
+                val start = SystemClock.elapsedRealtime()
+                rule.mainClock.advanceTimeBy(200)
+                rule.onNodeWithText("Retry").requestFocus()
+                passTo(start, 58)
                 rule.onAllNodesWithText("No playable releases found").assertCountEquals(0)
-                repeat(2) { pump { false } }
-                rule.waitForIdle()
+                passTo(start, 61)
                 rule.onAllNodesWithText("Still looking for copies…").assertCountEquals(0)
                 rule.onAllNodesWithText("No playable releases found").assertCountEquals(1)
                 rule.onAllNodesWithText("Configure Providers").assertCountEquals(1)
+                rule.onNodeWithText("Retry").assertIsFocused()
                 assertEquals(1, api.searches)
+            }
+        }
+    }
+
+    @Test
+    fun withPrivateRoutingAnEmptyAnswerIsFinalAtOnce() {
+        PickerApi().use { api ->
+            emptyPicker(LateHitEngine(), api, privately = true) {
+                rule.onAllNodesWithText("Still looking for copies…").assertCountEquals(0)
+                rule.onAllNodesWithText("No playable releases found").assertCountEquals(1)
+            }
+        }
+    }
+
+    @Test
+    fun theRemoteKeepsAFocusedControlWhenTheEmptyViewLeaves() {
+        InstrumentationRegistry.getInstrumentation().setInTouchMode(false)
+        PickerApi().use { api ->
+            val engine = LateHitEngine()
+            emptyPicker(engine, api) { model ->
+                // The picker first gives the focus to Close.
+                rule.mainClock.advanceTimeBy(200)
+                rule.onNodeWithText("Retry").requestFocus()
+                rule.onNodeWithText("Retry").assertIsFocused()
+                engine.late = HARBOUR
+                pump { pickerTitles(model).isNotEmpty() }
+                rule.mainClock.advanceTimeBy(200)
+                rule.waitForIdle()
+                rule.onNodeWithText("Play").assertIsFocused()
+            }
+        }
+        PickerApi().use { api ->
+            emptyPicker(LateHitEngine(), api) { model ->
+                rule.mainClock.advanceTimeBy(200)
+                rule.onNodeWithText("Retry").requestFocus()
+                api.gate = CountDownLatch(1)
+                rule.onNodeWithText("Retry").performClick()
+                pump { model.externalSearchState.value.busy }
+                rule.mainClock.advanceTimeBy(200)
+                rule.onNodeWithText("Refresh").assertIsFocused()
+                api.gate.countDown()
+            }
+        }
+    }
+
+    @Test
+    fun leavingThePickerEndsItsWait() {
+        PickerApi().use { api ->
+            val engine = LateHitEngine()
+            emptyPicker(engine, api) { model ->
+                model.closeSourcesPicker()
+                settle()
+                val reads = engine.searches.size
+                engine.late = HARBOUR
+                passTo(SystemClock.elapsedRealtime(), 5)
+                assertEquals(reads, engine.searches.size)
+                assertEquals(TvExternalSearchState(), model.externalSearchState.value)
             }
         }
     }

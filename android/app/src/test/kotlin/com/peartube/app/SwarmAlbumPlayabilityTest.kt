@@ -277,6 +277,10 @@ class SwarmAlbumPlayabilityTest {
 
         val film = deadSettled.copy(key = "film", id = "imdb:tt0133093", season = null, episode = null, music = null)
         assertTrue("a film that nobody has stays hidden", LibraryCatalog.build(listOf(film)).movies.isEmpty())
+        val episode = deadSettled.copy(key = "episode", id = "imdb:tt0944947:s01e01", music = null)
+        assertTrue("so does a series", LibraryCatalog.build(listOf(episode)).series.isEmpty())
+        val found = episode.copy(swarmState = "idle")
+        assertEquals("a series nobody looked up is listed", 1, LibraryCatalog.build(listOf(found)).series.size)
     }
 
     @Test

@@ -47,6 +47,15 @@ class ListenLibraryTest {
     }
 
     @Test
+    fun anAlbumThatNoDeviceHasDoesNotHideTheSuggestedCopy() {
+        val gone = track("t1", 1, "So What", local = false).copy(swarmState = "settled", playable = false)
+        val here = track("t2", 2, "Freddie Freeloader")
+        fun suggested(vararg owned: Entry) = suggestedAlbumsNotOwned(LibraryCatalog.build(owned.toList()).albums, listOf(kindOfBlue))
+        assertEquals("the library cannot play it", listOf(kindOfBlue), suggested(gone))
+        assertEquals("one song of it is here", emptyList<SuggestedAlbum>(), suggested(gone, here))
+    }
+
+    @Test
     fun ownedTracksStillListAndSuggestionsFollowThemWithoutDuplicates() {
         val catalog = LibraryCatalog.build(listOf(track("t1", 1, "So What"), track("t2", 2, "Freddie Freeloader")))
         val suggested = suggestedAlbumsNotOwned(catalog.albums, listOf(kindOfBlue, okComputer))

@@ -595,6 +595,7 @@ fun MusicPlayerFullScreen(
     lyricsByTrackKey: Map<String, String> = emptyMap(),
 ) {
     val state by model.musicState.collectAsState()
+    val notice by model.notice.collectAsState()
     val libraryEntries by model.entries.collectAsState()
     val catalog by model.catalog.collectAsState()
     val acquireJobs by model.acquireJobs.collectAsState()
@@ -1058,10 +1059,11 @@ fun MusicPlayerFullScreen(
                             RipenessLabel(ripeness, color = Ink, fontSize = 14.sp)
                         }
                     }
-                    state.error?.let { err ->
+                    // The player covers the app's own notice, such as the one about Next with no song left to play.
+                    (state.error ?: notice)?.let { message ->
                         Text(
-                            text = err,
-                            color = Danger,
+                            text = message,
+                            color = if (state.error != null) Danger else Ink,
                             fontSize = 12.sp,
                             textAlign = TextAlign.Center,
                             maxLines = 3,
@@ -1070,7 +1072,7 @@ fun MusicPlayerFullScreen(
                         )
                         // A finished queue can stop at a song that played well: its message is about the songs left.
                         val song = live ?: track.entry
-                        if (!track.isExternalStream && !isSaved(song) && (!state.finished || noDeviceHasIt(song))) {
+                        if (state.error != null && !track.isExternalStream && !isSaved(song) && (!state.finished || noDeviceHasIt(song))) {
                             TextButton(
                                 onClick = { model.findAnotherCopy(track) },
                                 modifier = Modifier.align(Alignment.CenterHorizontally),

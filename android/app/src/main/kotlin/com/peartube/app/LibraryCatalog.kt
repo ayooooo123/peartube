@@ -111,6 +111,9 @@ data class LibraryCatalog(
     val artists: List<ArtistGroup>,
     val allTracks: List<TrackRow>,
 ) {
+    /** The tracks that some device may have. A song that no device has is listed, but it must not stand in for a copy. */
+    val reachableTracks: List<TrackRow> by lazy { allTracks.filter { !noDeviceHasIt(it.entry) } }
+
     // Keep persisted ids intact. Untagged tracks use entry keys, so a different winning
     // copy can change the id a heart asks about without changing the song.
     private val likeAliases by lazy {

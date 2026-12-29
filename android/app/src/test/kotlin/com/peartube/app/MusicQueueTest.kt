@@ -351,27 +351,27 @@ class MusicQueueTest {
         )
 
         // Present in library catalog -> Saved even without tracked job
-        val libCatalog = LibraryCatalog.build(
-            listOf(
-                Entry(
-                    key = "lib-1",
-                    id = "yt:0123456789abcdef0123:s01e01",
-                    title = "Kind of Blue",
-                    size = 9_000_000L,
-                    sha256 = "sha1",
-                    local = true,
-                    streamUrl = "http://127.0.0.1:8175/blob/lib-1",
-                    season = 1,
-                    episode = 1,
-                    seriesKey = "yt:0123456789abcdef0123",
-                    music = MusicMeta(title = "So What", artist = "Miles Davis"),
-                ),
-            ),
+        val libEntry = Entry(
+            key = "lib-1",
+            id = "yt:0123456789abcdef0123:s01e01",
+            title = "Kind of Blue",
+            size = 9_000_000L,
+            sha256 = "sha1",
+            local = true,
+            streamUrl = "http://127.0.0.1:8175/blob/lib-1",
+            season = 1,
+            episode = 1,
+            seriesKey = "yt:0123456789abcdef0123",
+            music = MusicMeta(title = "So What", artist = "Miles Davis"),
         )
-        assertEquals(
-            StreamSaveState.Saved,
-            resolveStreamSaveState(streamingTrack, libCatalog, emptyList(), emptyMap(), emptySet(), emptySet()),
+        fun stateWith(entry: Entry) = resolveStreamSaveState(
+            streamingTrack, LibraryCatalog.build(listOf(entry)), emptyList(), emptyMap(), emptySet(), emptySet(),
         )
+        assertEquals(StreamSaveState.Saved, stateWith(libEntry))
+
+        // A library copy that no device has does not block saving another one.
+        assertEquals(StreamSaveState.Unsaved, stateWith(libEntry.copy(local = false, swarmState = "settled", playable = false)))
+        assertEquals("nobody looked it up", StreamSaveState.Saved, stateWith(libEntry.copy(local = false)))
     }
 
     @Test

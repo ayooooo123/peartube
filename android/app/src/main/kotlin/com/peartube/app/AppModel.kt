@@ -165,7 +165,7 @@ internal fun resolveStreamSaveState(
     val keys = streamSaveLookupKeys(track.key, track.externalVideoId, track.artist, track.title)
     if (keys.any { it in savedKeys }) return StreamSaveState.Saved
     val sig = "${fold(track.artist)}|${fold(track.title)}"
-    if (sig != "|" && catalog.allTracks.any { "${fold(it.artist)}|${fold(it.name)}" == sig }) {
+    if (sig != "|" && catalog.reachableTracks.any { "${fold(it.artist)}|${fold(it.name)}" == sig }) {
         return StreamSaveState.Saved
     }
     val jobsById = jobs.associateBy { it.jobId }
@@ -1604,15 +1604,8 @@ class AppModel(private val app: Application) {
             handleMusicTrackFeedback(track, kind)
         },
         online = ::isOnline,
-        onLibrarySongRead = { key, answered ->
-            if (answered) {
-                if (noDevice.answered(key)) refreshes.trySend(Unit)
-            } else if (isOnline()) {
-                // The lookup of this try has a verdict by now, and the engine does not announce it.
-                noDevice.tried(key)
-                refreshes.trySend(Unit)
-            }
-        },
+        refreshLibrary = { refreshes.trySend(Unit) },
+        onNotice = { notice.value = it },
     )
     val musicState: StateFlow<MusicState> = music.state
 
@@ -1858,7 +1851,7 @@ class AppModel(private val app: Application) {
         val allTracks = catalog.value.allTracks
         if (allTracks.isEmpty()) return false
         val saved = allTracks.filter { isSaved(it.entry) }
-        val pool = saved.ifEmpty { allTracks }
+        val pool = saved.ifEmpty { catalog.value.reachableTracks }.ifEmpty { allTracks }
         val label = if (saved.isNotEmpty()) "Saved on Device" else "Library Music"
         music.playTrackList(
             items = pool.map { it.toTrackItem() },
@@ -3850,7 +3843,7 @@ class AppModel(private val app: Application) {
         val out = radioTrackItemsFromSuggestions(radioPicks, streamSource = "Autoplay · Radio")
         // Offline fallback: continue seamlessly from unqueued tracks in the local library.
         if (out.isEmpty()) {
-            val libraryTracks = catalog.value.allTracks
+            val libraryTracks = catalog.value.reachableTracks
             if (libraryTracks.isNotEmpty()) {
                 val seedKey = seed.artist.takeIf { it.isNotBlank() }?.let(::libraryArtistKey)
                 val sameArtist = libraryTracks.filter { seedKey != null && libraryArtistKey(it.artist) == seedKey }
@@ -3987,7 +3980,7 @@ class AppModel(private val app: Application) {
                 var stationItems = radioTrackItemsFromSuggestions(picks, streamSource = label)
                 if (stationItems.isEmpty()) {
                     val topSeed = songsPool.firstOrNull { it.videoId.length == 11 }
-                    val localSeed = artistKey?.let { key -> catalog.value.allTracks.firstOrNull { libraryArtistKey(it.artist) == key } }
+                    val localSeed = artistKey?.let { key -> catalog.value.reachableTracks.firstOrNull { libraryArtistKey(it.artist) == key } }
                     val seedItem = topSeed?.let {
                         SavedSongRecord.fromYtmSong(it, fallbackArtist = cleanName)?.toPlayableTrackItem(catalog.value)
                     } ?: localSeed?.let { trackItemFromRow(it) }
@@ -4004,7 +3997,7 @@ class AppModel(private val app: Application) {
                     }
                 }
                 if (stationItems.isEmpty()) {
-                    val localArtistTracks = catalog.value.allTracks
+                    val localArtistTracks = catalog.value.reachableTracks
                         .filter { artistKey != null && libraryArtistKey(it.artist) == artistKey }
                         .shuffled()
                         .map { trackItemFromRow(it) }
@@ -6199,13 +6192,19 @@ class AppModel(private val app: Application) {
         starts.trySend(settings.value)
         registerNetworkRecoveryCallback()
         registerScreenOffReceiver()
+        scope.launch {
+            combine(identity, accountSyncStatus, vaultStatus) { id, account, vault ->
+                Triple(id?.channel, account.accountKey, vault.locked)
+            }.distinctUntilChanged().collect { clearNoDevice() }
+        }
     }
 
     private fun isOnline(): Boolean =
         runCatching { app.getSystemService(ConnectivityManager::class.java)?.activeNetwork != null }.getOrDefault(true)
 
-    private fun networkChanged() {
-        if (noDevice.networkChanged()) publish(noDevice.shown(entries.value))
+    /** What a lookup found before the network, the account or the vault lock changed says nothing now. */
+    private fun clearNoDevice() {
+        if (noDevice.clear()) publish(noDevice.shown(entries.value))
     }
 
     private fun registerNetworkRecoveryCallback() {
@@ -6213,12 +6212,12 @@ class AppModel(private val app: Application) {
             val cm = app.getSystemService(ConnectivityManager::class.java) ?: return
             cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
                 override fun onLost(network: Network) {
-                    scope.launch { networkChanged() }
+                    scope.launch { clearNoDevice() }
                 }
 
                 override fun onAvailable(network: Network) {
                     scope.launch {
-                        networkChanged()
+                        clearNoDevice()
                         if (!status.value?.apiUrl.isNullOrBlank()) {
                             loopbackApi.resumeJobs()
                             refreshAcquireJobs()

@@ -192,6 +192,8 @@ class SongFailureShownTest {
             local = false, cachedBytes = cachedBytes, pinned = pinned,
             streamUrl = "", sourceKind = "channel", season = 1, episode = 1,
             music = MusicMeta(title = "Song A1", artist = "Artist A"),
+            // A lookup of it ended and found no device.
+            healthOpen = true, swarmState = "settled", playable = false,
         )
         model.entries.value = listOf(song)
         val host = PlayerHost(activity)

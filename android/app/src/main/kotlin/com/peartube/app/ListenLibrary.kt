@@ -25,6 +25,9 @@ fun listenTrackRows(
     return if (savedOnly) rows.filter { isSaved(it.entry) } else rows
 }
 
+/** False when no device has any song of this album. */
+fun LibraryTile.isReachable(): Boolean = items.any { !noDeviceHasIt(it.entry) }
+
 /** Where Play starts in a list: its first song that some device may have, or its first song when none has any. */
 fun List<TrackItem>.firstToPlay(): Int = indexOfFirst { !noDeviceHasIt(it.entry) }.coerceAtLeast(0)
 
@@ -50,7 +53,7 @@ fun suggestedAlbumsNotOwned(
     suggestions: List<SuggestedAlbum>,
     limit: Int = 12,
 ): List<SuggestedAlbum> {
-    val ownedSigs = owned.mapTo(HashSet()) { "${fold(it.artist)}|${fold(it.album.ifBlank { it.title })}" }
+    val ownedSigs = owned.filter { it.isReachable() }.mapTo(HashSet()) { "${fold(it.artist)}|${fold(it.album.ifBlank { it.title })}" }
     return suggestions.filter { "${fold(it.artist)}|${fold(it.title)}" !in ownedSigs }.take(limit)
 }
 

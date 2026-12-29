@@ -21,6 +21,7 @@ import androidx.compose.ui.unit.Density
 import com.peartube.app.AppModel
 import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.ListenTab
+import com.peartube.app.PeekTarget
 import com.peartube.app.RepeatMode
 import com.peartube.app.Room
 import com.peartube.app.Screen
@@ -63,6 +64,7 @@ import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowNetwork
 import java.io.File
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
@@ -95,8 +97,10 @@ class SongWithNoDeviceTest {
         @Suppress("UNUSED_PARAMETER")
         fun call(method: String, params: JSONObject, continuation: Continuation<Any?>): Any? {
             calls += method
+            if (method == "warm") warmed += params.getString("key")
             return when (method) {
                 "status", "start" -> JSONObject()
+                "identity" -> JSONObject().put("channel", account ?: throw WorkerException("no account in this test"))
                 "search" -> JSONArray(library)
                 else -> throw WorkerException("not in this test: $method")
             }
@@ -105,6 +109,10 @@ class SongWithNoDeviceTest {
         companion object {
             @Volatile var library: List<JSONObject> = emptyList()
             val calls = CopyOnWriteArrayList<String>()
+            @Volatile var account: String? = null
+
+            /** The songs that the app asked the engine to load ahead. */
+            val warmed = CopyOnWriteArrayList<String>()
         }
     }
 
@@ -194,13 +202,16 @@ class SongWithNoDeviceTest {
         ExternalDiscoveryApi.clearnetRequestHook = null
         Engine.library = emptyList()
         Engine.calls.clear()
+        Engine.warmed.clear()
+        Engine.account = null
     }
 
-    // What the engine can say about a song that is not saved here.
+    // What the engine can say about a song that is not saved here. A lookup that found nobody began just now.
     private fun notLookedUp(n: Int, album: String = "A") = song(n, album, open = false, swarm = "idle", seeders = 0)
     private fun lookupRuns(n: Int) = song(n, "A", open = true, swarm = "discovering", seeders = 0)
     private fun lookupFailed(n: Int) = song(n, "A", open = true, swarm = "idle", seeders = 0)
-    private fun nobodyHasIt(n: Int, album: String = "A") = song(n, album, open = true, swarm = "settled", seeders = 0)
+    private fun nobodyHasIt(n: Int, album: String = "A") =
+        song(n, album, open = true, swarm = "settled", seeders = 0).put("lookedUpAt", System.currentTimeMillis())
     private fun devicesHaveIt(n: Int, seeders: Int) = song(n, "A", open = true, swarm = "settled", seeders = seeders)
     private fun saved(n: Int) = notLookedUp(n).put("local", true).put("cachedBytes", 1_000_000L).put("playable", true)
 
@@ -235,6 +246,8 @@ class SongWithNoDeviceTest {
             CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, fontScale)) { App(model, host) }
         }
         model.openMusicLibrary(ListenTab.Tracks)
+        pass(20)
+        for (song in songs) if (song.has("lookedUpAt")) song.put("lookedUpAt", System.currentTimeMillis())
         library(*songs)
     }
 
@@ -276,6 +289,9 @@ class SongWithNoDeviceTest {
         await("the song fails", seconds = 40) { model.musicState.value.error != null }
     }
 
+    private val noneHere = "No device has these songs right now"
+    private val noneLeft = "No device has the songs left in this queue right now"
+    private val nobodyAnswered = "Not on this phone, and no device that has it answered"
     private val noDevice = "No device has it right now."
     private val checking = "Still checking who has a copy."
 
@@ -325,21 +341,50 @@ class SongWithNoDeviceTest {
 
     @Test fun aFailedSongKeepsItsMarkUntilADeviceAnswers() {
         start(notLookedUp(1), notLookedUp(2))
-        Engine.library = listOf(nobodyHasIt(1), notLookedUp(2))
+        val old = nobodyHasIt(1)
+        Engine.library = listOf(old, notLookedUp(2))
         failSong1()
-        assertEquals("Not on this phone, and no device that has it answered", model.musicState.value.error)
         pass(600)
+        assertEquals(nobodyAnswered, model.musicState.value.error)
         assertTrue("the list marks the song without being asked", exists(row(1, noDevice)))
         library(notLookedUp(1), notLookedUp(2))
         assertTrue("the mark outlives the engine's memory", exists(row(1, noDevice)))
 
         // A device came back, but the engine has not looked again: only a tap finds out.
         holders += "A-1"
+        Engine.library = listOf(notLookedUp(1).put("cachedBytes", 100_000L), notLookedUp(2))
         tapSong(1)
         await("a marked song opens on a tap") { opened.size == 2 }
         await("and plays") { playing("A-1") }
         pass(600)
         assertFalse("the device that answered ends the mark", exists(row(1, noDevice)))
+        library(old.put("cachedBytes", 100_000L), notLookedUp(2))
+        assertFalse("a lookup from before it answered does not count", exists(row(1, noDevice)))
+        library(nobodyHasIt(1).put("cachedBytes", 100_000L), notLookedUp(2))
+        assertTrue("a later one does", exists(row(1, noDevice)))
+    }
+
+    @Test fun aTimeoutAloneBlamesNoDevice() {
+        start(notLookedUp(1))
+        failSong1()
+        pass(600)
+        assertEquals("Could not read this song in time", model.musicState.value.error)
+        assertFalse("a slow read makes no mark", exists(row(1, noDevice)))
+        library(nobodyHasIt(1))
+        assertEquals("the finished lookup gives the reason", nobodyAnswered, model.musicState.value.error)
+        assertTrue(exists(row(1, noDevice)))
+    }
+
+    @Test fun aSongThatIsPartlyHereLosesItsMarkOnlyWhenBytesArrive() {
+        holders += "A-1"
+        start(nobodyHasIt(1).put("cachedBytes", 400_000L))
+        assertTrue(exists(row(1, noDevice)))
+        tapSong(1)
+        await("the part that is here plays") { playing("A-1") }
+        pass(6_000)
+        assertTrue("playing it proves nothing", exists(row(1, noDevice)))
+        Engine.library = listOf(nobodyHasIt(1).put("cachedBytes", 500_000L))
+        await("new bytes end the mark") { !exists(row(1, noDevice)) }
     }
 
     @Test fun aDeviceThatShowsUpEndsTheMark() {
@@ -352,16 +397,36 @@ class SongWithNoDeviceTest {
     }
 
     @Test fun anotherNetworkEndsTheMarkUntilANewLookup() {
-        start(nobodyHasIt(1))
+        val old = nobodyHasIt(1)
+        start(old)
         assertTrue(exists(row(1, noDevice)))
         val network = shadowOf(activity.getSystemService(ConnectivityManager::class.java))
         assertTrue("the app watches the network", network.networkCallbacks.isNotEmpty())
         network.networkCallbacks.forEach { it.onAvailable(ShadowNetwork.newInstance(9)) }
         pass(600)
         assertFalse("another network may reach the song", exists(row(1, noDevice)))
-        library(nobodyHasIt(1))
+        library(old)
         assertFalse("the verdict from the old network does not count", exists(row(1, noDevice)))
         library(lookupRuns(1))
+        library(old)
+        assertFalse("also when it is reported again after a new lookup began", exists(row(1, noDevice)))
+        library(nobodyHasIt(1))
+        assertTrue("a new lookup does", exists(row(1, noDevice)))
+    }
+
+    @Test fun anotherAccountEndsTheMarkUntilANewLookup() {
+        Engine.account = "one"
+        start(notLookedUp(1))
+        val old = nobodyHasIt(1)
+        library(old)
+        assertTrue(exists(row(1, noDevice)))
+        library(old)
+        assertTrue("the same account keeps it", exists(row(1, noDevice)))
+        Engine.account = "two"
+        library(old)
+        assertFalse("the old account's lookup does not count", exists(row(1, noDevice)))
+        library(old)
+        assertFalse("also when it is reported again", exists(row(1, noDevice)))
         library(nobodyHasIt(1))
         assertTrue("a new lookup does", exists(row(1, noDevice)))
     }
@@ -394,8 +459,8 @@ class SongWithNoDeviceTest {
         assertFalse("the player makes room for the search", model.showMusicPlayer.value)
         pass(1_000)
         assertEquals("nothing plays by itself", opens, opened.size)
-        val writes = listOf("acquire", "pin", "save", "import", "add", "publish")
-        assertEquals("nothing is saved by itself", emptyList<String>(), Engine.calls.filter { c -> writes.any { c.startsWith(it, ignoreCase = true) } })
+        val writes = listOf("acquire", "pin", "save", "import", "add", "publish", "remove", "unpin", "delete", "clear")
+        assertEquals("nothing is saved or deleted by itself", emptyList<String>(), Engine.calls.filter { c -> writes.any { c.startsWith(it, ignoreCase = true) } })
     }
 
     @Test fun theNextSongIsOneThatADeviceMayHave() {
@@ -410,6 +475,88 @@ class SongWithNoDeviceTest {
         await("Song 3 plays") { playing("A-3") }
     }
 
+    @Test fun nextPassesOverASongThatNobodyHas() {
+        holders += listOf("A-1", "A-3")
+        start(notLookedUp(1), notLookedUp(2), notLookedUp(3))
+        tapSong(1)
+        await("Song 1 plays") { playing("A-1") }
+        library(devicesHaveIt(1, 1), nobodyHasIt(2), notLookedUp(3))
+        model.music.next()
+        await("Song 3 plays") { playing("A-3") }
+        assertEquals(listOf("A-1", "A-3"), opened)
+    }
+
+    @Test fun nextLeavesTheSongPlayingWhenNobodyHasTheRest() {
+        holders += "A-1"
+        start(notLookedUp(1), notLookedUp(2))
+        tapSong(1)
+        await("Song 1 plays") { playing("A-1") }
+        library(devicesHaveIt(1, 1), nobodyHasIt(2))
+        // Autoplay looks for other songs first, and finds none.
+        ExternalDiscoveryApi.clearnetRequestHook = { throw IOException("no network in this test") }
+        for ((autoplay, repeat) in listOf(true to RepeatMode.Off, true to RepeatMode.One, false to RepeatMode.Off)) {
+            if (model.musicState.value.autoplay != autoplay) model.music.toggleAutoplay()
+            while (model.musicState.value.repeat != repeat) model.music.cycleRepeat()
+            model.notice.value = null
+            model.music.next()
+            await("autoplay $autoplay, repeat $repeat: the app says why", seconds = 30) { model.notice.value == noneLeft }
+            assertTrue("autoplay $autoplay, repeat $repeat: the song plays on", playing("A-1") && model.musicState.value.playing)
+            assertEquals(null, model.musicState.value.error)
+            assertEquals(listOf("A-1"), opened)
+        }
+    }
+
+    @Test fun aSongIsNotLoadedAheadOnceNobodyHasIt() {
+        holders += listOf("A-1", "A-2")
+        start(notLookedUp(1), notLookedUp(2), notLookedUp(3))
+        tapSong(1)
+        await("Song 1 plays") { playing("A-1") }
+        await("the next song is loaded ahead") { "A-2" in Engine.warmed }
+        model.music.next()
+        await("Song 2 plays") { playing("A-2") }
+        library(devicesHaveIt(1, 1), devicesHaveIt(2, 1), nobodyHasIt(3))
+        pass(6_000)
+        assertFalse("the lookup ended before the load began", "A-3" in Engine.warmed)
+    }
+
+    @Test fun aShuffleOfSongsThatNobodyHasLeavesTheMusicPlaying() {
+        holders += "A-1"
+        start(notLookedUp(1), notLookedUp(2), notLookedUp(3, album = "B"))
+        tapSong(1)
+        await("Song 1 plays") { playing("A-1") }
+        library(nobodyHasIt(1), nobodyHasIt(2), nobodyHasIt(3, album = "B"))
+        val queue = model.musicState.value.orderedTracks.map { it.key }
+        press("Shuffle all", hasTestTag("library.shuffleAll"))
+        assertEquals(noneHere, model.notice.value)
+        assertTrue("the message is on screen", exists(hasText(noneHere)))
+        pass(1_000)
+        assertTrue("the song plays on", playing("A-1") && model.musicState.value.playing)
+        assertEquals("the queue is unchanged", queue, model.musicState.value.orderedTracks.map { it.key })
+        assertEquals(listOf("A-1"), opened)
+    }
+
+    @Test fun shuffleInThePreviewIsNotATapOnItsFirstSong() {
+        start(nobodyHasIt(1), nobodyHasIt(2))
+        model.openPeek(PeekTarget.LibraryAlbum(model.catalog.value.albums.single()))
+        pass(600)
+        press("Shuffle", hasText("Shuffle") and hasClickAction())
+        assertEquals(noneHere, model.notice.value)
+        pass(1_000)
+        assertEquals("nothing opens", emptyList<String>(), opened)
+    }
+
+    @Test fun shuffleOnTheArtistInSearchIsNotATapOnTheFirstSong() {
+        start(nobodyHasIt(1), nobodyHasIt(2))
+        model.selectRoom(Room.Search)
+        model.query.value = "Artist A"
+        val shuffle = hasContentDescription("Shuffle") and hasClickAction()
+        await("the artist is found") { exists(shuffle) }
+        press("Shuffle", shuffle)
+        assertEquals(noneHere, model.notice.value)
+        pass(1_000)
+        assertEquals("nothing opens", emptyList<String>(), opened)
+    }
+
     @Test fun shuffleStartsWithASongThatADeviceMayHave() {
         holders += "A-3"
         start(nobodyHasIt(1), nobodyHasIt(2), notLookedUp(3), nobodyHasIt(4))
@@ -420,16 +567,17 @@ class SongWithNoDeviceTest {
     }
 
     @Test fun aQueueThatNobodyHasStopsAndSaysSo() {
-        val message = "No device has the songs left in this queue right now"
         holders += "A-1"
         start(notLookedUp(1), notLookedUp(2), notLookedUp(3))
+        // Autoplay would look for other songs instead.
+        if (model.musicState.value.autoplay) model.music.toggleAutoplay()
         tapSong(1)
         await("Song 1 plays") { playing("A-1") }
         library(devicesHaveIt(1, 1), nobodyHasIt(2), nobodyHasIt(3))
         Player.endSong()
         await("the queue goes on or stops") { opened.size > 1 || model.musicState.value.error != null }
         assertEquals("no song is left to open", listOf("A-1"), opened)
-        assertEquals(message, model.musicState.value.error)
+        assertEquals(noneLeft, model.musicState.value.error)
 
         // Every song is marked, and the queue repeats.
         library(nobodyHasIt(1), nobodyHasIt(2), nobodyHasIt(3))
@@ -437,12 +585,12 @@ class SongWithNoDeviceTest {
         press("Shuffle all", hasTestTag("library.shuffleAll"))
         pass(2_000)
         assertEquals("Shuffle opens nothing", listOf("A-1"), opened)
-        assertEquals(message, model.musicState.value.error)
+        assertEquals(noneLeft, model.musicState.value.error)
         assertFalse(model.musicState.value.playing || model.musicState.value.buffering)
         model.music.next()
         pass(2_000)
         assertEquals("Next opens nothing", listOf("A-1"), opened)
-        assertEquals(message, model.musicState.value.error)
+        assertEquals(noneLeft, model.musicState.value.error)
 
         tapSong(2)
         await("a tap still tries its song") { opened.last() == "A-2" }

@@ -506,7 +506,7 @@ private fun LibraryAlbumPeekContent(
                     enabled = tracks.isNotEmpty(),
                     onClick = {
                         if (tracks.isNotEmpty()) {
-                            model.music.playTrackList(tracks, tracks.firstToPlay(), albumTitle, shuffleOn = true)
+                            model.music.playTrackList(tracks, -1, albumTitle, shuffleOn = true)
                         }
                         onDismiss()
                     },

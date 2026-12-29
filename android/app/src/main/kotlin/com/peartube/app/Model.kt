@@ -486,6 +486,8 @@ data class Entry(
     val seeders: Int = 0,
     val swarmState: String = "idle",
     val healthOpen: Boolean = false,
+    // When the lookup behind a 'settled' answer began, by this phone's clock; 0 when the engine does not say.
+    val lookedUpAt: Long = 0L,
 ) {
     val isEpisode: Boolean get() = season != null && episode != null
     val episodeLabel: String get() = if (season != null && episode != null) "S%02dE%02d".format(Locale.ROOT, season, episode) else "Movie"
@@ -519,6 +521,7 @@ data class Entry(
             seeders = json.optInt("seeders", 0),
             swarmState = json.optString("swarmState", "idle"),
             healthOpen = json.optBoolean("open", false),
+            lookedUpAt = json.optLong("lookedUpAt", 0L),
         )
     }
 }

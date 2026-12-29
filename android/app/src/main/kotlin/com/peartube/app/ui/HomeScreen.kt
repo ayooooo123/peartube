@@ -98,6 +98,7 @@ import com.peartube.app.imdbHeroBackdropUrl
 import com.peartube.app.imdbLogoUrl
 import com.peartube.app.imdbPosterUrl
 import com.peartube.app.resolveCinemaHeroImageCandidates
+import com.peartube.app.isReachable
 import com.peartube.app.isSaved
 import com.peartube.app.plural
 import com.peartube.app.primaryEntryForVideo
@@ -251,7 +252,7 @@ fun HomeScreen(
     val showingClipsOnly = films.isEmpty() && catalog.clips.isNotEmpty()
     val homeAlbums = remember(catalog.albums) { catalog.albums.take(12) }
     val discoverAlbums = remember(musicDiscover, homeAlbums) {
-        val ownedSigs = homeAlbums.map { "${fold(it.artist)}|${fold(it.album.ifBlank { it.title })}" }.toHashSet()
+        val ownedSigs = homeAlbums.filter { it.isReachable() }.map { "${fold(it.artist)}|${fold(it.album.ifBlank { it.title })}" }.toHashSet()
         musicDiscover?.albums.orEmpty()
             .filter { "${fold(it.artist)}|${fold(it.title)}" !in ownedSigs }
             .take(10)

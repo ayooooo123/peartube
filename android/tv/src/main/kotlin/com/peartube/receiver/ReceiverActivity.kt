@@ -96,6 +96,7 @@ import com.peartube.app.ChapterFrameSource
 import com.peartube.app.shownChapterIndex
 import com.peartube.app.normalizePlaybackChapters
 import com.peartube.app.player.Chapter
+import com.peartube.app.player.ChosenAudio
 import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerHost
 import com.peartube.app.player.PlayerState
@@ -991,6 +992,7 @@ private fun TvAppRoot(
                 val h = handle
                 if (h == 0L) return
                 NativePlayer.selectAudio(h, stream)
+                loadedPlayback?.let { ChosenAudio.choose(it.audioFile, stream) }
                 val next = state.copy(audio = stream)
                 state = next
                 loadedPlayback?.let { model.updateRemoteVideoSnapshot(it, next) }
@@ -1085,6 +1087,7 @@ private fun TvAppRoot(
             return@LaunchedEffect
         }
         if (opened != 0L) {
+            ChosenAudio.of(play.audioFile)?.let { NativePlayer.selectAudio(opened, it) }
             loadedPlayback = play
             handle = opened
             val lifecycle = (activity as? ReceiverActivity)?.playerLifecycle
@@ -2539,6 +2542,7 @@ private fun TvAppRoot(
                                                 onInteraction = ::touchHud,
                                                 onClick = {
                                                     NativePlayer.selectAudio(handle, track.stream)
+                                                    loadedPlayback?.let { ChosenAudio.choose(it.audioFile, track.stream) }
                                                     overlaySheet = null
                                                     syncStateSoon()
                                                 },

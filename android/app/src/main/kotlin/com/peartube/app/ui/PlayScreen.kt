@@ -181,7 +181,9 @@ import com.peartube.app.p2pSummary
 import com.peartube.app.ChapterSegment
 import com.peartube.app.StoryboardFrameSource
 import com.peartube.app.chapterSegments
+import com.peartube.app.player.AudioFile
 import com.peartube.app.player.Chapter
+import com.peartube.app.player.ChosenAudio
 import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerHost
 import com.peartube.app.player.PlayerState
@@ -328,6 +330,7 @@ fun VideoSessionHost(
             }
             withContext(Dispatchers.Main.immediate + NonCancellable) {
                 if (active.get()) {
+                    if (opened != 0L) ChosenAudio.of(liveEntry.audioFile)?.let { NativePlayer.selectAudio(opened, it) }
                     if (opened != 0L && (vaultLocked || latestMode == VideoDisplayMode.BackgroundAudio)) {
                         runCatching { NativePlayer.setBackgroundAudio(opened, true) }
                             .onFailure { Log.w("PearTubePlayer", "initial setBackgroundAudio(true) failed", it) }
@@ -1006,7 +1009,12 @@ fun VideoSessionHost(
             length.takeIf { it > 0L }?.let { clock(it) },
         ).joinToString(" · ")
     }
-    val selectAudio: (Int) -> Unit = { if (handle != 0L) NativePlayer.selectAudio(handle, it) }
+    val selectAudio: (Int) -> Unit = {
+        if (handle != 0L) {
+            NativePlayer.selectAudio(handle, it)
+            ChosenAudio.choose(liveEntry.audioFile, it)
+        }
+    }
     val selectSubtitle: (Int) -> Unit = if (externalCaptions) {
         { captions.select(captions.tracks.getOrNull(it)) }
     } else {
@@ -3223,6 +3231,8 @@ private fun VideoRow(
 }
 
 private data class Option(val label: String, val stream: Int, val selected: Boolean)
+
+private val Entry.audioFile get() = AudioFile(id, size, key)
 
 private fun Track.option(active: Int?): Option {
     val lang = language?.takeIf { it.isNotBlank() && it != "und" }?.let {

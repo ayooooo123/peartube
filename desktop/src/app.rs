@@ -23,6 +23,7 @@ use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use peartube::keychain;
+use peartube::library_reload::draw_each;
 use peartube::media_source::{DownloadSource, download_source};
 use peartube::personal_files::{self, AccountCopy, normalize_meta_key, normalize_ts_ms};
 use peartube::refresh_pace::{RefreshPace, Usage};
@@ -10389,35 +10390,18 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
         return;
     }
     let vault_epoch_before = this.read_with(cx, |this, _| this.vault_epoch).unwrap_or(0);
-    let result = futures_util::join!(
-        w.status(),
-        w.search(None),
-        w.identity(false),
-        w.vault_status(),
-        w.account_sync_status(),
-        w.pair_status()
-    );
+    let library = async { futures_util::join!(w.status(), w.search(None), w.vault_status()) };
+    let account = async { futures_util::join!(w.identity(false), w.account_sync_status(), w.pair_status()) };
+    let mut account_cx = cx.clone();
     let mut count_changed = false;
-    let _ = this.update(cx, |this, cx| {
-        if let Ok(ident) = result.2 {
-            this.identity = Some(ident);
-        }
-        if let Ok(vs) = result.3
+    draw_each(library, |(status, entries, vault)| this.update(cx, |this, cx| {
+        // Before the titles: a locked vault shows none.
+        if let Ok(vs) = vault
             && this.vault_epoch == vault_epoch_before
         {
             this.set_vault(vs);
         }
-        if let Ok(acc) = result.4 {
-            this.account_sync = acc;
-        }
-        if let Ok(ps) = result.5 {
-            let active = ps.active;
-            this.pair_status = ps;
-            if active {
-                this.ensure_pair_ttl_ticker(cx);
-            }
-        }
-        match (result.0, result.1) {
+        match (status, entries) {
             (Ok(status), Ok(entries)) => {
                 if this.error.as_deref().is_some_and(|e| e.eq_ignore_ascii_case("Not started")) {
                     this.error = None;
@@ -10487,7 +10471,22 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
             }
         }
         cx.notify();
-    });
+    }).unwrap_or(()), account, |(identity, account_sync, pair_status)| this.update(&mut account_cx, |this, cx| {
+        if let Ok(ident) = identity {
+            this.identity = Some(ident);
+        }
+        if let Ok(acc) = account_sync {
+            this.account_sync = acc;
+        }
+        if let Ok(ps) = pair_status {
+            let active = ps.active;
+            this.pair_status = ps;
+            if active {
+                this.ensure_pair_ttl_ticker(cx);
+            }
+        }
+        cx.notify();
+    }).unwrap_or(())).await;
     if count_changed {
         std::thread::spawn(peartube::worker::release_unused_memory);
     }

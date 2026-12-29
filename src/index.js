@@ -405,6 +405,7 @@ async function openNode(
         ? rows
         : rows.filter((row) => !parseUri(row.magnetUrl).entry.synthetic)
     },
+    searchRun: ctx.search.searchRun,
     serveSearch: ctx.search.serve,
     searchHolders: ctx.search.holdersOf,
     joinHolder,

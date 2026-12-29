@@ -447,15 +447,18 @@ export function createGlobalSearch({
     }
   }
 
-  async function fallbackRefresh(run) {
-    const now = Date.now()
-    const canRefresh =
-      !closed && Boolean(session) && (!lastRefresh || now - lastRefresh >= refreshCooldownMs)
-    if (!canRefresh) return !closed && Boolean(session)
-    lastRefresh = now
+  // Looks for relays once more, and lets `run` ask ASK_TOPIC more of them: none that it asked before.
+  function widen(run) {
     run.topicBudget += ASK_TOPIC
     refreshSession()
-    askCurrentPeers(run, eligibleTopicConns(now))
+    askCurrentPeers(run, eligibleTopicConns())
+  }
+
+  async function fallbackRefresh(run) {
+    if (closed || !session) return false
+    if (lastRefresh && Date.now() - lastRefresh < refreshCooldownMs) return true
+    lastRefresh = Date.now()
+    widen(run)
     if (run.rows.size === 0) await waitForAsks(run, true)
     if (closed) throw new Error('Node is closing')
     return Boolean(session)
@@ -548,6 +551,8 @@ export function createGlobalSearch({
 
   return {
     searchGlobal,
+    // `current`: the user's newest search. Null once its lookup ended, also when a later search goes on with that run.
+    searchRun: { current: () => (current?.gen === gen ? current : null), widen },
     holdersOf,
     askFile,
     serve,

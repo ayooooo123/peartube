@@ -36,6 +36,7 @@ export function evictPlan(free, rate) {
 }
 
 // A player that has hardly begun reads the end of the film for its index. That read says nothing about its place.
+// Limit: on a full disk a resume inside this last part stays refused until something else frees space.
 export function isTailProbe({ total, start, length, place }) {
   const tailZone = Math.min(16 * 1024 * 1024, Math.floor(total * 0.1))
   return (
@@ -45,28 +46,6 @@ export function isTailProbe({ total, start, length, place }) {
     length <= tailZone &&
     place < total * 0.25
   )
-}
-
-// Where the last player of each film stopped, by core key. A trim starts there between two requests.
-export function createStops() {
-  const stoppedAt = new Map()
-  const refusedAt = new Map() // the block near the end that had no room, since the last read that got its data
-  return {
-    get: (hex) => stoppedAt.get(hex),
-    forget(hex) {
-      stoppedAt.delete(hex)
-      refusedAt.delete(hex)
-    },
-    // A request ended at `position`. `refused`: the block that had no room for it, or null. That counts too: only a trim
-    // behind the place it asked for makes room for the next try. A request that does not play may be a look for the
-    // index: only the second refusal of the same block counts, with no read served in between.
-    leave(hex, { plays, position, refused }) {
-      const again = refused !== null && refusedAt.get(hex) === refused
-      if (plays || again) stoppedAt.set(hex, position)
-      if (plays || refused === null) refusedAt.delete(hex)
-      else refusedAt.set(hex, refused)
-    }
-  }
 }
 
 // A disk inside the reserve trims every three seconds instead of every fifteen.

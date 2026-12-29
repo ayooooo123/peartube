@@ -9,7 +9,7 @@ import hypercoreCrypto from 'hypercore-crypto'
 import ByteStream from 'hypercore-byte-stream'
 import b4a from 'b4a'
 import { BLOB_BLOCK_SIZE, isUniform512 } from './protocol.js'
-import { createStops, isTailProbe } from './stream-trim.js'
+import { isTailProbe } from './stream-trim.js'
 
 const noop = () => {}
 
@@ -108,7 +108,7 @@ export function createBlobRangeServer(store, opts = {}) {
   const activeStreams = new Set()
   const opening = new Set() // requests whose film is not open yet: { hex, position }
   const progress = new Map() // hex -> farthest byte read
-  const stops = createStops()
+  const stoppedAt = new Map() // hex -> where the last player of a film stopped
   let listeningPromise = null
   let closingPromise = null
   let suspended = false
@@ -144,11 +144,13 @@ export function createBlobRangeServer(store, opts = {}) {
     // An arriving request may still be refused: it can only hold the trim back. Without a player: null.
     trimPosition(hex) {
       const live = [...activeStreams].some((rec) => rec.hex === hex && rec.plays)
-      const stopped = live ? undefined : stops.get(hex)
+      const stopped = live ? undefined : stoppedAt.get(hex)
       if (!live && stopped === undefined) return null
       return { position: Math.min(stopped ?? Infinity, ...server.readPositions(hex)), live }
     },
-    forgetPosition: stops.forget,
+    forgetPosition(hex) {
+      stoppedAt.delete(hex)
+    },
     listen() {
       if (listeningPromise) return listeningPromise
       listeningPromise = (async () => {
@@ -294,7 +296,7 @@ export function createBlobRangeServer(store, opts = {}) {
     let resolved = null
     let core = null
     let onEarlyClose = null
-    let refused = null // the block that this request needs and that had no room
+    let refused = false // there was no room for a block that this request needs
     try {
       resolved = await resolve(info.key, info.probe ? { ...info, head: true } : info)
       if (!resolved) {
@@ -315,7 +317,7 @@ export function createBlobRangeServer(store, opts = {}) {
           try {
             opts.onwait(...args)
           } catch (err) {
-            if (err.status === 507) refused = args[0]
+            refused = err.status === 507
             throw err
           }
         }
@@ -503,9 +505,10 @@ export function createBlobRangeServer(store, opts = {}) {
     }
     activeStreams.add(streamRec)
     let served = 0
+    // A refused request counts too: only a trim behind the place it asked for makes room for the next try.
     const leave = () => {
-      if (!activeStreams.delete(streamRec) || info.probe || info.range?.suffix > 0) return
-      if (refused !== null || served > 0) stops.leave(hex, { ...streamRec, refused })
+      if (activeStreams.delete(streamRec) && (served > 0 || refused) && plays)
+        stoppedAt.set(hex, streamRec.position)
     }
     advanceWindow()
 

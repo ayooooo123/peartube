@@ -409,12 +409,8 @@ const lessRoom = {
   'a lower cap': ({ node }) => node.setCacheMaxBytes(48 * MiB),
   'a disk that another app filled': ({ disk }) => (disk.free = 2040 * MiB)
 }
-const resumes = Object.entries(lessRoom).flatMap(([what, shrink]) => [
-  [`a film plays on after ${what}`, shrink, null],
-  [`a film plays on near its end after ${what}`, shrink, 496]
-])
-for (const [name, shrink, place] of resumes) {
-  test(name, { timeout: 180_000 }, async (t) => {
+for (const [what, shrink] of Object.entries(lessRoom)) {
+  test(`a film plays on after ${what}`, { timeout: 180_000 }, async (t) => {
     const tv = await openTv(t, { film: 512 }, { streamServer: true })
     const { node, refs, connect } = tv
     const { film } = refs
@@ -425,7 +421,7 @@ for (const [name, shrink, place] of resumes) {
     assert.equal(await ask(node, film, `0-${watched - 1}`), watched)
     assert.equal(await ask(node, film, '0-0'), 1, 'the player reads the header again')
     const core = await node.blobCore(film.blobs)
-    let next = place || 256
+    let next = 256
     while (await core.has(next)) next++
     // Blocks that are only in the log of the store give no disk space back.
     await node.gcStorage()
@@ -447,6 +443,9 @@ const end = `${512 * BLOB_BLOCK_SIZE - 4096}-`
 const looks = {
   'is refused': { here: false, ranges: [end] },
   'is refused again after the header': { here: false, ranges: [end, '0-0', end] },
+  // The web player asks for the same range again and again (web/assets/player-worker.js).
+  'is refused three times': { here: false, ranges: [end, end, end] },
+  'is refused as a suffix': { here: false, ranges: ['-4096'] },
   'is refused again and again as a suffix': { here: false, ranges: ['-4096', '-4096', '-4096'] },
   'is served': { here: true, ranges: ['-4096', end, end] }
 }

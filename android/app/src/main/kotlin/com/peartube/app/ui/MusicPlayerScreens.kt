@@ -109,6 +109,7 @@ import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.ExternalImageCache
 import com.peartube.app.GLOBAL_RADIO_SOURCE_LABEL
 import com.peartube.app.MusicState
+import com.peartube.app.NONE_LEFT
 import com.peartube.app.RepeatMode
 import com.peartube.app.StreamSaveState
 import com.peartube.app.ThumbHash
@@ -1059,8 +1060,8 @@ fun MusicPlayerFullScreen(
                             RipenessLabel(ripeness, color = Ink, fontSize = 14.sp)
                         }
                     }
-                    // The player covers the app's own notice, such as the one about Next with no song left to play.
-                    (state.error ?: notice)?.let { message ->
+                    // The player covers the app's notices. This one answers its own Next and Previous.
+                    (state.error ?: notice?.takeIf { it == NONE_LEFT })?.let { message ->
                         Text(
                             text = message,
                             color = if (state.error != null) Danger else Ink,

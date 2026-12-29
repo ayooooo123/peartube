@@ -154,7 +154,7 @@ internal fun SearchRoomHint(target: SearchScope, match: String?, onSelect: (Sear
 internal fun SearchArtistCard(artist: ArtistGroup, model: AppModel) {
     val playable = remember(artist) { shuffleAllPool(artist.tracks) }
     fun play(shuffle: Boolean) {
-        model.music.playTrackList(playable.map { it.toTrackItem() }, if (shuffle) -1 else 0, artist.name, shuffleOn = shuffle)
+        model.music.playTrackList(playable.map { it.toTrackItem() }, -1, artist.name, shuffleOn = shuffle)
     }
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 20.dp).cardSurface(CardShape)

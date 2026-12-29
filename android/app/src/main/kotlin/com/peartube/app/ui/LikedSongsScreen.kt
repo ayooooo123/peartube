@@ -444,7 +444,7 @@ fun LikedSongsContent(
                                     onClick = {
                                         model.playSavedSongsList(
                                             songs = visibleSongs,
-                                            startIndex = 0,
+                                            startIndex = -1,
                                             sourceLabel = "Liked Songs",
                                             shuffleOn = false,
                                         )

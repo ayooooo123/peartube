@@ -55,6 +55,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.runningFold
@@ -1605,7 +1606,7 @@ class AppModel(private val app: Application) {
         },
         online = ::isOnline,
         refreshLibrary = { refreshes.trySend(Unit) },
-        onNotice = { notice.value = it },
+        onNotice = { if (it != null) notice.value = it else dismissNotice(expected = NONE_LEFT) },
     )
     val musicState: StateFlow<MusicState> = music.state
 
@@ -1851,11 +1852,11 @@ class AppModel(private val app: Application) {
         val allTracks = catalog.value.allTracks
         if (allTracks.isEmpty()) return false
         val saved = allTracks.filter { isSaved(it.entry) }
-        val pool = saved.ifEmpty { catalog.value.reachableTracks }.ifEmpty { allTracks }
+        val pool = saved.ifEmpty { allTracks }
         val label = if (saved.isNotEmpty()) "Saved on Device" else "Library Music"
         music.playTrackList(
             items = pool.map { it.toTrackItem() },
-            startIndex = if (shuffle) -1 else 0,
+            startIndex = -1,
             sourceLabel = label,
             shuffleOn = shuffle,
         )
@@ -2779,9 +2780,9 @@ class AppModel(private val app: Application) {
         }.getOrNull()
         if (current != null) {
             if (current.key != entry.key) {
-                entries.value = entries.value.map {
-                    if (it.id == current.id && it.sha256 == current.sha256) current else it
-                }
+                entries.value = noDevice.shown(
+                    entries.value.map { if (it.id == current.id && it.sha256 == current.sha256) current else it },
+                )
             }
             return current
         }
@@ -3501,7 +3502,7 @@ class AppModel(private val app: Application) {
                     recordGlobalRadioPlayed(batch.first())
                     music.playTrackList(
                         items = batch,
-                        startIndex = 0,
+                        startIndex = -1,
                         sourceLabel = GLOBAL_RADIO_SOURCE_LABEL,
                         shuffleOn = false,
                     )
@@ -4004,7 +4005,7 @@ class AppModel(private val app: Application) {
                     stationItems = localArtistTracks
                 }
                 if (stationItems.isNotEmpty()) {
-                    music.playTrackList(stationItems, 0, label, shuffleOn = false)
+                    music.playTrackList(stationItems, -1, label, shuffleOn = false)
                     music.ensureAutoplayEnabled(refillNow = false)
                     notice.value = "Playing $label"
                 } else {
@@ -5952,6 +5953,10 @@ class AppModel(private val app: Application) {
     private val refreshes = Channel<Unit>(Channel.CONFLATED)
     private val lookups = RunningLookups()
     private val noDevice = NoDeviceSongs()
+
+    /** Lists of the engine are numbered when they are asked for. One older than [newestList] that comes late is dropped. */
+    private var listsAsked = 0
+    private var newestList = 0
     private var lookupEnds: Job? = null
 
     init {
@@ -6195,7 +6200,7 @@ class AppModel(private val app: Application) {
         scope.launch {
             combine(identity, accountSyncStatus, vaultStatus) { id, account, vault ->
                 Triple(id?.channel, account.accountKey, vault.locked)
-            }.distinctUntilChanged().collect { clearNoDevice() }
+            }.distinctUntilChanged().drop(1).collect { clearNoDevice() }
         }
     }
 
@@ -6204,6 +6209,8 @@ class AppModel(private val app: Application) {
 
     /** What a lookup found before the network, the account or the vault lock changed says nothing now. */
     private fun clearNoDevice() {
+        newestList = listsAsked
+        refreshes.trySend(Unit)
         if (noDevice.clear()) publish(noDevice.shown(entries.value))
     }
 
@@ -6315,7 +6322,7 @@ class AppModel(private val app: Application) {
             resetCatalogShelvesForPrivacy()
         }
         syncLocalMetaConfig()
-        entries.value = emptyList()
+        publish(emptyList())
         navStack.value = listOf(Screen.Main)
         starts.trySend(clean)
     }
@@ -13151,6 +13158,7 @@ class AppModel(private val app: Application) {
             } else {
                 coroutineScope {
                     val epochBefore = vaultEpoch.get()
+                    val number = ++listsAsked
                     val st = async { worker.status() }
                     val en = async { worker.search() }
                     val id = async { runCatching { worker.identity(false) }.getOrNull() }
@@ -13158,7 +13166,10 @@ class AppModel(private val app: Application) {
                     val ac = async { runCatching { worker.accountSyncStatus() }.getOrNull() }
                     recordStatus(st.await())
                     val loaded = en.await()
-                    showEntries(loaded)
+                    if (number > newestList) {
+                        newestList = number
+                        showEntries(loaded)
+                    }
                     id.await()?.let { identity.value = it }
                     vt.await()?.let {
                         val effective = if (pendingVaultLock && !it.locked) it.copy(locked = true) else it

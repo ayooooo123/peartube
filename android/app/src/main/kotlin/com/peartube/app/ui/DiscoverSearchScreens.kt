@@ -4991,7 +4991,7 @@ fun SearchScreen(
                                                                         if (list.isNotEmpty()) {
                                                                             model.music.playTrackList(
                                                                                 list,
-                                                                                0,
+                                                                                -1,
                                                                                 album.album.ifBlank { album.title },
                                                                                 shuffleOn = false,
                                                                             )
@@ -5757,7 +5757,7 @@ fun SearchScreen(
                                                             if (list.isNotEmpty()) {
                                                                 model.music.playTrackList(
                                                                     list,
-                                                                    0,
+                                                                    -1,
                                                                     album.album.ifBlank { album.title },
                                                                     shuffleOn = false,
                                                                 )

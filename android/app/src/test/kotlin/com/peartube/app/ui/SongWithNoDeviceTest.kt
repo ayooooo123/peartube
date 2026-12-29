@@ -26,6 +26,7 @@ import com.peartube.app.RepeatMode
 import com.peartube.app.Room
 import com.peartube.app.Screen
 import com.peartube.app.SearchScope
+import com.peartube.app.toTrackItem
 import com.peartube.app.player.ByteSourceCallback
 import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerHost
@@ -72,6 +73,8 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 import kotlin.coroutines.Continuation
+import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
+import kotlin.coroutines.resume
 
 /**
  * A library song that no device has right now: what the lists say, what the player offers, and what Shuffle does.
@@ -101,7 +104,10 @@ class SongWithNoDeviceTest {
             return when (method) {
                 "status", "start" -> JSONObject()
                 "identity" -> JSONObject().put("channel", account ?: throw WorkerException("no account in this test"))
-                "search" -> JSONArray(library)
+                "search" -> if (!holdLists) JSONArray(library) else {
+                    heldLists += continuation
+                    COROUTINE_SUSPENDED
+                }
                 else -> throw WorkerException("not in this test: $method")
             }
         }
@@ -110,6 +116,10 @@ class SongWithNoDeviceTest {
             @Volatile var library: List<JSONObject> = emptyList()
             val calls = CopyOnWriteArrayList<String>()
             @Volatile var account: String? = null
+
+            /** While true, a call for the list waits in [heldLists] until the test answers it. */
+            @Volatile var holdLists = false
+            val heldLists = CopyOnWriteArrayList<Continuation<Any?>>()
 
             /** The songs that the app asked the engine to load ahead. */
             val warmed = CopyOnWriteArrayList<String>()
@@ -204,6 +214,8 @@ class SongWithNoDeviceTest {
         Engine.calls.clear()
         Engine.warmed.clear()
         Engine.account = null
+        Engine.holdLists = false
+        Engine.heldLists.clear()
     }
 
     // What the engine can say about a song that is not saved here. A lookup that found nobody began just now.
@@ -226,10 +238,14 @@ class SongWithNoDeviceTest {
     private fun library(vararg songs: JSONObject) {
         Engine.library = songs.toList()
         val before = Engine.calls.count { it == "search" }
-        model.worker.javaClass.getDeclaredMethod("dispatchEvent", String::class.java, JSONObject::class.java)
-            .apply { isAccessible = true }.invoke(model.worker, "update", JSONObject())
+        engineEvent("update", JSONObject())
         await("the app reads the list again") { Engine.calls.count { it == "search" } > before }
         pass(600)
+    }
+
+    private fun engineEvent(name: String, message: JSONObject) {
+        model.worker.javaClass.getDeclaredMethod("dispatchEvent", String::class.java, JSONObject::class.java)
+            .apply { isAccessible = true }.invoke(model.worker, name, message)
     }
 
     private fun start(vararg songs: JSONObject, fontScale: Float = 1f) {
@@ -431,6 +447,42 @@ class SongWithNoDeviceTest {
         assertTrue("a new lookup does", exists(row(1, noDevice)))
     }
 
+    @Test fun aVaultLockEndsTheMarkUntilANewLookup() {
+        fun vault(locked: Boolean) {
+            engineEvent("vault", JSONObject().put("vault", JSONObject().put("configured", true).put("locked", locked)))
+            await("the vault is ${if (locked) "locked" else "open"}") { model.vaultStatus.value.let { it.configured && it.locked == locked } }
+            pass(600)
+        }
+        start(notLookedUp(1))
+        vault(locked = false)
+        val old = nobodyHasIt(1)
+        library(old)
+        assertTrue(exists(row(1, noDevice)))
+        vault(locked = true)
+        vault(locked = false)
+        model.openMusicLibrary(ListenTab.Tracks)
+        library(old)
+        assertTrue("the song is listed again", exists(hasText("Song 1") and hasClickAction()))
+        assertFalse("a lookup from before the lock does not count", exists(row(1, noDevice)))
+        library(nobodyHasIt(1))
+        assertTrue("a new lookup does", exists(row(1, noDevice)))
+    }
+
+    @Test fun aListFromBeforeAVaultLockThatComesLateIsDropped() {
+        start(notLookedUp(1))
+        Engine.holdLists = true
+        engineEvent("update", JSONObject())
+        await("the app asks for the list") { Engine.heldLists.size == 1 }
+        engineEvent("vault", JSONObject().put("vault", JSONObject().put("configured", true).put("locked", true)))
+        await("the vault is locked") { model.vaultStatus.value.locked }
+        Engine.heldLists[0].resume(JSONArray(listOf(notLookedUp(1), notLookedUp(9))))
+        await("the app asks again") { Engine.heldLists.size == 2 }
+        assertFalse("the late list is not shown", "Song 9" in titles())
+        Engine.holdLists = false
+        Engine.heldLists[1].resume(JSONArray(listOf(notLookedUp(1), notLookedUp(2))))
+        await("the new list is shown") { "Song 2" in titles() }
+    }
+
     @Test fun offlineIsNotTheSameAsNobodyHasIt() {
         start(notLookedUp(1))
         shadowOf(activity.getSystemService(ConnectivityManager::class.java)).setActiveNetworkInfo(null)
@@ -504,6 +556,73 @@ class SongWithNoDeviceTest {
             assertEquals(null, model.musicState.value.error)
             assertEquals(listOf("A-1"), opened)
         }
+    }
+
+    @Test fun theMessageThatNothingIsLeftEndsWhenADeviceShowsUp() {
+        holders += "A-1"
+        start(notLookedUp(1), notLookedUp(2))
+        if (model.musicState.value.autoplay) model.music.toggleAutoplay()
+        tapSong(1)
+        await("Song 1 plays") { playing("A-1") }
+        library(devicesHaveIt(1, 1), nobodyHasIt(2))
+        model.music.next()
+        assertEquals(noneLeft, model.notice.value)
+        library(devicesHaveIt(1, 1), devicesHaveIt(2, 1))
+        assertEquals("the message goes", null, model.notice.value)
+
+        library(devicesHaveIt(1, 1), nobodyHasIt(2))
+        Player.endSong()
+        await("the queue stops") { model.musicState.value.error == noneLeft }
+        library(devicesHaveIt(1, 1), devicesHaveIt(2, 1))
+        assertEquals("the reason goes", null, model.musicState.value.error)
+    }
+
+    @Test fun previousPassesOverASongThatNobodyHas() {
+        holders += listOf("A-1", "A-3")
+        start(notLookedUp(1), notLookedUp(2), notLookedUp(3))
+        tapSong(3)
+        await("Song 3 plays") { playing("A-3") }
+        library(notLookedUp(1), nobodyHasIt(2), devicesHaveIt(3, 1))
+        model.music.previous()
+        await("Song 1 plays") { playing("A-1") }
+        assertEquals(listOf("A-3", "A-1"), opened)
+    }
+
+    @Test fun removingTheCurrentSongPassesOverASongThatNobodyHas() {
+        holders += listOf("A-1", "A-3")
+        start(notLookedUp(1), notLookedUp(2), notLookedUp(3))
+        tapSong(1)
+        await("Song 1 plays") { playing("A-1") }
+        library(devicesHaveIt(1, 1), nobodyHasIt(2), notLookedUp(3))
+        model.music.removeFromQueue(0)
+        await("Song 3 plays") { playing("A-3") }
+        assertEquals(listOf("A-1", "A-3"), opened)
+    }
+
+    @Test fun playOnAListPassesOverSongsThatNobodyHasAndATapDoesNot() {
+        holders += "A-2"
+        start(notLookedUp(1), notLookedUp(2))
+        // A screen can hold the songs as they were when it opened.
+        val songs = model.catalog.value.allTracks.map { it.toTrackItem() }
+        library(nobodyHasIt(1), notLookedUp(2))
+        val starts = listOf<Pair<String, () -> Unit>>(
+            "Play in the preview" to {
+                model.openPeek(PeekTarget.LibraryAlbum(model.catalog.value.albums.single()))
+                pass(600)
+                press("Play Now", hasText("Play Now") and hasClickAction())
+            },
+            "the saved library in order" to { model.playSavedLibraryMusic(shuffle = false) },
+            "a list from before the lookup" to { model.music.playTrackList(songs, -1, "Album A", shuffleOn = false) },
+        )
+        for ((name, start) in starts) {
+            val before = opened.size
+            start()
+            await("$name opens a song") { opened.size > before }
+            assertEquals(name, listOf("A-2"), opened.drop(before))
+            await("$name plays") { playing("A-2") }
+        }
+        model.music.playTrackList(songs, 0, "Album A", shuffleOn = false)
+        await("a tap tries its song") { opened.last() == "A-1" }
     }
 
     @Test fun aSongIsNotLoadedAheadOnceNobodyHasIt() {

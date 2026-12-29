@@ -465,7 +465,7 @@ fun HomeScreen(
                     onPlay = { shuffle ->
                         val tracks = jumpBack.toTrackItems()
                         if (tracks.isNotEmpty()) {
-                            model.music.playTrackList(tracks, if (shuffle) -1 else 0, jumpBack.album.ifBlank { jumpBack.title }, shuffleOn = shuffle)
+                            model.music.playTrackList(tracks, -1, jumpBack.album.ifBlank { jumpBack.title }, shuffleOn = shuffle)
                         }
                     },
                     modifier = Modifier.padding(horizontal = 20.dp),
@@ -500,7 +500,7 @@ fun HomeScreen(
                                     onPlay = {
                                         val tracks = album.toTrackItems()
                                         if (tracks.isNotEmpty()) {
-                                            model.music.playTrackList(tracks, 0, album.album.ifBlank { album.title }, shuffleOn = false)
+                                            model.music.playTrackList(tracks, -1, album.album.ifBlank { album.title }, shuffleOn = false)
                                         }
                                     },
                                     onLongClick = {
@@ -542,7 +542,7 @@ fun HomeScreen(
                     onPlayAll = {
                         model.playSavedSongsList(
                             songs = quickPickTracks.map { it.record },
-                            startIndex = 0,
+                            startIndex = -1,
                             sourceLabel = "Quick Picks",
                             shuffleOn = false,
                         )
@@ -620,7 +620,7 @@ fun HomeScreen(
                         if (recentSongs.isNotEmpty()) {
                             model.playSavedSongsList(
                                 songs = recentSongs.take(12),
-                                startIndex = 0,
+                                startIndex = -1,
                                 sourceLabel = "Listen Again",
                                 shuffleOn = false,
                             )
@@ -748,7 +748,7 @@ fun HomeScreen(
                                 onPlay = {
                                     val tracks = album.toTrackItems()
                                     if (tracks.isNotEmpty()) {
-                                        model.music.playTrackList(tracks, 0, album.album.ifBlank { album.title }, shuffleOn = false)
+                                        model.music.playTrackList(tracks, -1, album.album.ifBlank { album.title }, shuffleOn = false)
                                     }
                                 },
                                 onLongClick = {

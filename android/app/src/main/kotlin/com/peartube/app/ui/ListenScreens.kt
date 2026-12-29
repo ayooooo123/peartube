@@ -105,7 +105,6 @@ import com.peartube.app.canonicalSongId
 import com.peartube.app.downloadingLabel
 import com.peartube.app.isDownloading
 import com.peartube.app.isListedSong
-import com.peartube.app.firstToPlay
 import com.peartube.app.noDeviceHasIt
 import com.peartube.app.unsavedLabel
 import com.peartube.app.isSaved
@@ -529,7 +528,7 @@ fun ListenScreen(
                                 if (recentSongs.isNotEmpty()) {
                                     model.playSavedSongsList(
                                         songs = recentSongs.take(12),
-                                        startIndex = 0,
+                                        startIndex = -1,
                                         sourceLabel = "Listen Again",
                                         shuffleOn = false,
                                     )
@@ -545,7 +544,7 @@ fun ListenScreen(
                             onPlay = {
                                 model.playSavedSongsList(
                                     songs = likedSongs,
-                                    startIndex = 0,
+                                    startIndex = -1,
                                     sourceLabel = "Liked Songs",
                                     shuffleOn = false,
                                 )
@@ -615,7 +614,7 @@ fun ListenScreen(
                                 onPlayAll = {
                                     model.playSavedSongsList(
                                         songs = quickPickTracks.map { it.record },
-                                        startIndex = 0,
+                                        startIndex = -1,
                                         sourceLabel = "Quick Picks",
                                         shuffleOn = false,
                                     )
@@ -701,7 +700,7 @@ fun ListenScreen(
                                             onPlay = {
                                                 val list = album.toTrackItems()
                                                 if (list.isNotEmpty()) {
-                                                    model.music.playTrackList(list, list.firstToPlay(), album.album.ifBlank { album.title }, shuffleOn = false)
+                                                    model.music.playTrackList(list, -1, album.album.ifBlank { album.title }, shuffleOn = false)
                                                 }
                                             },
                                             onLongClick = {
@@ -1415,7 +1414,7 @@ fun AlbumDetailScreen(
                                 shape = PillShape,
                                 onClick = {
                                     if (trackItems.isNotEmpty()) {
-                                        model.music.playTrackList(trackItems, trackItems.firstToPlay(), albumTitle, shuffleOn = false)
+                                        model.music.playTrackList(trackItems, -1, albumTitle, shuffleOn = false)
                                     }
                                 },
                                 modifier = Modifier.heightIn(min = 48.dp),
@@ -1707,7 +1706,7 @@ fun AlbumDetailScreen(
                                     onPlay = {
                                         val list = sibling.toTrackItems()
                                         if (list.isNotEmpty()) {
-                                            model.music.playTrackList(list, list.firstToPlay(), sibling.album.ifBlank { sibling.title }, shuffleOn = false)
+                                            model.music.playTrackList(list, -1, sibling.album.ifBlank { sibling.title }, shuffleOn = false)
                                         }
                                     },
                                     onLongClick = {
@@ -1891,7 +1890,7 @@ fun ArtistDetailScreen(
                                 shape = PillShape,
                                 onClick = {
                                     if (allItems.isNotEmpty()) {
-                                        model.music.playTrackList(allItems, 0, artist.name, shuffleOn = false)
+                                        model.music.playTrackList(allItems, -1, artist.name, shuffleOn = false)
                                     }
                                 },
                                 modifier = Modifier.weight(1f).heightIn(min = 46.dp),
@@ -2005,7 +2004,7 @@ fun ArtistDetailScreen(
                                 onPlay = {
                                     val list = album.toTrackItems()
                                     if (list.isNotEmpty()) {
-                                        model.music.playTrackList(list, 0, album.album.ifBlank { album.title }, shuffleOn = false)
+                                        model.music.playTrackList(list, -1, album.album.ifBlank { album.title }, shuffleOn = false)
                                     }
                                 },
                                 onLongClick = {

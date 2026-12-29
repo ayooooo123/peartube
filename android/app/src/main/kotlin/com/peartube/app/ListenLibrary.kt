@@ -28,9 +28,6 @@ fun listenTrackRows(
 /** False when no device has any song of this album. */
 fun LibraryTile.isReachable(): Boolean = items.any { !noDeviceHasIt(it.entry) }
 
-/** Where Play starts in a list: its first song that some device may have, or its first song when none has any. */
-fun List<TrackItem>.firstToPlay(): Int = indexOfFirst { !noDeviceHasIt(it.entry) }.coerceAtLeast(0)
-
 /**
  * What Shuffle all plays from the [listed] rows: every track that can play, whether it is on this phone or
  * streams from a peer. Locked and unavailable tracks drop out. When no device has any of them, the pool keeps

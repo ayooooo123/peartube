@@ -499,6 +499,26 @@ class TvLateGlobalHitsTest {
         }
     }
 
+    @Test
+    fun aPickerOpenedRightAfterAResumeIsSearchedOnce() {
+        PickerApi().use { api ->
+            val engine = LateHitEngine()
+            emptyPicker(engine, api) { model ->
+                engine.awake.value = false
+                shadowOf(Looper.getMainLooper()).idle()
+                engine.awake.value = true
+                shadowOf(Looper.getMainLooper()).idle()
+                engine.lateFor = "quiet river"
+                engine.late = HARBOUR
+                model.openSourcesPicker(query = "quiet river")
+                pump { pickerTitles(model).isNotEmpty() }
+                passTo(SystemClock.elapsedRealtime(), 3)
+                assertEquals("one search for each picker", 2, api.searches)
+                assertEquals(listOf("Harbour Light"), pickerTitles(model))
+            }
+        }
+    }
+
     // A cast from a phone closes the picker this way.
     @Test
     fun aPickerClosedByACastEndsItsWait() {

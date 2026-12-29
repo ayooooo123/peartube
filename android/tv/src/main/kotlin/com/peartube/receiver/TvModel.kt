@@ -2847,17 +2847,17 @@ class TvModel(
         }
         scope.launch {
             // A suspend ends the engine's lookup, so the open picker searches again once the engine is back.
-            var cut = false
+            var cut: Job? = null
             worker.available.collectLatest { awake ->
                 val state = _externalSearchState.value
                 if (!awake && (state.busy || state.stillLooking)) {
-                    cut = true
-                    externalSourcesJob?.cancel()
+                    cut = externalSourcesJob?.also { it.cancel() }
                     _externalSearchState.value = state.copy(busy = true, stillLooking = false)
-                } else if (awake && cut) {
+                } else if (awake && cut != null) {
                     delay(1_000) // its server needs a moment to listen again
-                    cut = false
-                    if (_navState.value.overlay == TvOverlay.SourcesPicker) refreshSourcesPicker()
+                    // Another picker, or Retry, has started its own search by now.
+                    if (externalSourcesJob === cut && _navState.value.overlay == TvOverlay.SourcesPicker) refreshSourcesPicker()
+                    cut = null
                 }
             }
         }

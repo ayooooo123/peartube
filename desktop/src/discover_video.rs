@@ -352,6 +352,7 @@ impl PearTube {
                 ctx: Some(ext_ctx),
                 formats: formats_arg,
                 chapters: video.chapters,
+                from_other_copy: false,
             },
             window,
             cx,

@@ -964,6 +964,23 @@ mod tests {
     }
 
     #[test]
+    fn an_old_plain_row_survives_an_account_row_that_is_not_shown() {
+        const AT: u64 = 1_760_000_000_000;
+        let row = json!({ "entryKey": "one", "id": "one", "positionMs": 20_000, "durationMs": 60_000, "updatedAt": AT });
+        let dir = crate::test_files::TestDir::with("watch-history.json", json!({ "one": row }).to_string().as_bytes());
+        let empty = json!({ "key": "one", "id": "one", "positionMs": 0, "durationMs": 0, "updatedAt": AT });
+        let mut state = AccountState::default();
+        state.watch_history.insert("one".into(), empty.clone());
+        state.raw.insert("watch:one".into(), json!({ "value": empty }));
+
+        assert!(!add_account_history(&mut load_watch_history(&dir.0), &state.watch_history), "not shown");
+        let sent = json!({ "one": { "updatedAt": AT } });
+        remove_sealed_history(&dir.0, Some(&state), &AccountMergePlan::default(), &sent);
+
+        assert_eq!(load_watch_history(&dir.0).get("one").map(|w| w.position_ms), Some(20_000));
+    }
+
+    #[test]
     fn an_old_plain_row_leaves_once_the_account_holds_it_or_removed_it() {
         let sent = json!({ "one": { "updatedAt": 1_760_000_000_000u64 }, "two": { "updatedAt": 1_760_000_000_000u64 } });
 

@@ -424,6 +424,10 @@ mod tests {
         AccountCopy::read(AccountState { raw, ..Default::default() }, plan, sent)
     }
 
+    fn watched(position_ms: u64, duration_ms: u64, updated_at: u64) -> Value {
+        json!({ "positionMs": position_ms, "durationMs": duration_ms, "updatedAt": updated_at })
+    }
+
     fn settings() -> Settings {
         Settings {
             mnemonic: "never on disk".into(),
@@ -454,7 +458,7 @@ mod tests {
     #[test]
     fn a_history_record_that_the_account_refused_stays_in_the_file() {
         let dir = TempDir::with_records();
-        let copy = account(&[("watch:chA/one", json!({ "key": "chA/one", "updatedAt": 1_700_000_000_000u64 }))]);
+        let copy = account(&[("watch:chA/one", watched(5000, 60000, 1_700_000_000_000))]);
         remove_sealed(&dir.0, &copy);
         let left = dir.json(WATCH_FILE).expect("history file stays");
         assert_eq!(left.as_object().expect("object").keys().collect::<Vec<_>>(), ["chA/two"]);
@@ -465,12 +469,35 @@ mod tests {
     fn a_history_record_newer_than_the_account_copy_stays_in_the_file() {
         let dir = TempDir::with_records();
         let copy = account(&[
-            ("watch:chA/one", json!({ "updatedAt": 1_600_000_000_000u64 })),
-            ("watch:chA/two", json!({ "updatedAt": 1_700_000_100_000u64 })),
+            ("watch:chA/one", watched(5000, 60000, 1_600_000_000_000)),
+            ("watch:chA/two", watched(7000, 0, 1_700_000_100_000)),
         ]);
         remove_sealed(&dir.0, &copy);
         let left = dir.json(WATCH_FILE).expect("history file stays");
         assert_eq!(left.as_object().expect("object").keys().collect::<Vec<_>>(), ["chA/one"]);
+    }
+
+    #[test]
+    fn a_position_leaves_the_file_only_for_one_that_the_apps_can_use() {
+        const AT: u64 = 1_700_000_000_000;
+        for (local, copy, stays) in [
+            ((20_000, 60_000), watched(0, 0, AT), true),
+            ((20_000, 60_000), watched(0, 0, AT + 1), true),
+            ((20_000, 60_000), watched(30_000, 60_000, AT), true),
+            ((20_000, 60_000), watched(20_000, 60_000, AT), false),
+            ((20_000, 60_000), watched(30_000, 60_000, AT + 1), false),
+            // The account stores no position after the end.
+            ((61_000, 60_000), watched(60_000, 60_000, AT), false),
+        ] {
+            let dir = TempDir::new();
+            let watch = json!({ "chA/one": watched(local.0, local.1, AT) });
+            fs::write(dir.0.join(WATCH_FILE), watch.to_string()).expect("write history");
+            let copy = account(&[("watch:chA/one", copy)]);
+            let sent = unsealed(&dir.0, &Settings::default(), &copy).contains_key("watch:chA/one");
+            remove_sealed(&dir.0, &copy);
+            let kept = dir.json(WATCH_FILE).is_some_and(|left| left == watch);
+            assert_eq!((kept, sent), (stays, stays), "{local:?} with {:?}", copy.values);
+        }
     }
 
     #[test]
@@ -559,7 +586,7 @@ mod tests {
     fn records_that_the_account_does_not_hold_are_listed_for_the_next_write() {
         let dir = TempDir::with_records();
         let copy = account(&[
-            ("watch:chA/one", json!({ "updatedAt": 1_700_000_000_000u64 })),
+            ("watch:chA/one", watched(5000, 60000, 1_700_000_000_000)),
             ("shelf:alpha", json!({ "visitedAt": 1_700_000_000_000u64 })),
         ]);
         let mut keys: Vec<_> = unsealed(&dir.0, &Settings::default(), &copy).into_keys().collect();

@@ -2,16 +2,16 @@
 
 #![forbid(unsafe_code)]
 
-/// Ends when both halves are drawn.
+/// Draws each half when its answer is there, and ends when both are drawn.
 pub async fn draw_each<L, A>(
     library: impl Future<Output = L>,
     draw_library: impl FnOnce(L),
     account: impl Future<Output = A>,
     draw_account: impl FnOnce(A),
 ) {
-    let (library, account) = futures_util::join!(library, account);
-    draw_library(library);
-    draw_account(account);
+    futures_util::join!(async { draw_library(library.await) }, async {
+        draw_account(account.await)
+    });
 }
 
 #[cfg(test)]

@@ -375,6 +375,8 @@ pub struct PearTube {
     last_synced_slsk_sig: String,
     pub entries: Vec<Entry>,
     pub catalog: Catalog,
+    /// A list was drawn since `entries` and `catalog` were last cleared.
+    titles_read: bool,
     pub error: Option<SharedString>,
     pub screen: Screen,
     pub room: Room,
@@ -1114,6 +1116,7 @@ impl PearTube {
             last_synced_slsk_sig: String::new(),
             entries: Vec::new(),
             catalog: Catalog::default(),
+            titles_read: false,
             error: None,
             screen,
             room: Room::Home,
@@ -6143,6 +6146,17 @@ impl PearTube {
         }
     }
 
+    pub(crate) fn forget_titles(&mut self) {
+        self.entries.clear();
+        self.catalog = Catalog::default();
+        self.titles_read = false;
+    }
+
+    /// `text` tells how many titles there are, which nobody knows before the first list.
+    pub(crate) fn titles_or_loading(&self, text: impl Into<String>) -> String {
+        if self.titles_read { text.into() } else { "Loading titles...".into() }
+    }
+
     fn clear_personal_memory_on_lock(&mut self) {
         self.watch_history.clear();
         self.visited_shelves.clear();
@@ -6150,8 +6164,7 @@ impl PearTube {
         self.synced_album_art.clear();
         self.discover_creators.clear();
         self.discover_feed = None;
-        self.entries.clear();
-        self.catalog = Catalog::default();
+        self.forget_titles();
         self.settings_link_open = false;
         self.rename_writer_target = None;
         self.add_modal = None;
@@ -7080,8 +7093,7 @@ impl PearTube {
         }
         self.settings = next_settings.clone();
         self.status = None;
-        self.entries.clear();
-        self.catalog = crate::catalog::Catalog::default();
+        self.forget_titles();
         self.show_list(cx);
 
         let dev_name = local_device_name();
@@ -10411,6 +10423,7 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
                 if this.vault.configured && this.vault.locked {
                     this.clear_personal_memory_on_lock();
                 } else {
+                    this.titles_read = true;
                     count_changed = this.entries.len() != entries.len();
                     // The catalog is a pure function of the entries, and every other writer
                     // clears both together: an unchanged reply keeps the catalog it built.

@@ -1036,7 +1036,7 @@ impl PearTube {
                 .gap_4()
                 .items_center()
                 .text_center()
-                .child(div().text_2xl().font_weight(FontWeight::BOLD).child("Nothing in your library yet."))
+                .child(div().text_2xl().font_weight(FontWeight::BOLD).child(self.titles_or_loading("Nothing in your library yet.")))
                 .child(div().text_sm().text_color(rgb(DIM)).child(sub))
                 .child(
                     h_flex()
@@ -1675,7 +1675,7 @@ impl PearTube {
                                 (a, v) if a > 0 && v > 0 => {
                                     format!("{} · {}", plural(a, "album", "albums"), plural(v, "title", "titles"))
                                 }
-                                _ => "Empty channel".to_string(),
+                                _ => self.titles_or_loading("Empty channel"),
                             };
                             let drop_label = feat_album
                                 .as_ref()

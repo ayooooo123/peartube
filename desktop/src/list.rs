@@ -1128,7 +1128,7 @@ impl PearTube {
                                                                             div()
                                                                                 .text_xs()
                                                                                 .text_color(rgb(DIM))
-                                                                                .child(plural(count, "item", "items")),
+                                                                                .child(self.titles_or_loading(plural(count, "item", "items"))),
                                                                         ),
                                                                 ),
                                                         )
@@ -1448,7 +1448,7 @@ impl PearTube {
                             .items_center()
                             .gap_2()
                             .flex_wrap()
-                            .child(tab_pill("ch-tab-all", format!("All ({total_items})"), ChannelLibraryTab::All, cx))
+                            .child(tab_pill("ch-tab-all", self.titles_or_loading(format!("All ({total_items})")), ChannelLibraryTab::All, cx))
                             .when(movies_count > 0, |r| {
                                 r.child(tab_pill("ch-tab-mov", format!("Movies ({movies_count})"), ChannelLibraryTab::Movies, cx))
                             })

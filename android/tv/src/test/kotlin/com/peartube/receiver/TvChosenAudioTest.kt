@@ -1,5 +1,6 @@
 package com.peartube.receiver
 
+import com.peartube.app.Entry
 import com.peartube.app.player.ChosenAudio
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -12,6 +13,28 @@ class TvChosenAudioTest {
         streamUrl = "http://127.0.0.1:1/stream/$token",
         external = ActiveExternalPlayback(token = token, id = "imdb:tt0000002", currentCandidateId = candidate, currentSizeBytes = size),
     )
+
+    private fun library(key: String) = TvActivePlayback(
+        kind = TvPlaybackKind.Local,
+        title = "Harbour Light",
+        streamUrl = "http://127.0.0.1:1/stream/$key",
+        entry = Entry(
+            key = key,
+            id = "imdb:tt0000001",
+            title = "Harbour Light",
+            size = 5000,
+            sha256 = "",
+            local = false,
+            streamUrl = "http://127.0.0.1:1/stream/$key",
+        ),
+    )
+
+    @Test
+    fun aLibraryCopyGoesByItsKeyAlsoWhenAnotherHasItsTitleAndSize() {
+        ChosenAudio.choose(library("aa/one").audioFile, 3)
+        assertEquals(3, ChosenAudio.of(library("aa/one").audioFile))
+        assertNull(ChosenAudio.of(library("bb/two").audioFile))
+    }
 
     @Test
     fun aRecoveredStreamKeepsTheChosenTrackAndAnotherCopyDoesNot() {

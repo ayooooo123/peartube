@@ -1012,7 +1012,7 @@ fun VideoSessionHost(
     val selectAudio: (Int) -> Unit = {
         if (handle != 0L) {
             NativePlayer.selectAudio(handle, it)
-            ChosenAudio.choose(liveEntry.audioFile(model.activeExternalPlayback.value), it)
+            ChosenAudio.ask(handle, liveEntry.audioFile(model.activeExternalPlayback.value), it)
         }
     }
     val selectSubtitle: (Int) -> Unit = if (externalCaptions) {

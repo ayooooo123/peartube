@@ -19,9 +19,11 @@ data class AudioFile(val key: String, val externalId: String?, val candidateId: 
 object ChosenAudio {
     private val streams = ConcurrentHashMap<String, Int>()
 
-    fun choose(file: AudioFile, stream: Int) {
+    fun ask(handle: Long, file: AudioFile, stream: Int) {
         streams[file.identity] = stream
     }
+
+    fun playing(handle: Long, file: AudioFile, audio: Int?) {}
 
     fun of(file: AudioFile): Int? = streams[file.identity]
 }

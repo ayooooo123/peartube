@@ -992,7 +992,7 @@ private fun TvAppRoot(
                 val h = handle
                 if (h == 0L) return
                 NativePlayer.selectAudio(h, stream)
-                loadedPlayback?.let { ChosenAudio.choose(it.audioFile, stream) }
+                loadedPlayback?.let { ChosenAudio.ask(h, it.audioFile, stream) }
                 val next = state.copy(audio = stream)
                 state = next
                 loadedPlayback?.let { model.updateRemoteVideoSnapshot(it, next) }
@@ -2542,7 +2542,7 @@ private fun TvAppRoot(
                                                 onInteraction = ::touchHud,
                                                 onClick = {
                                                     NativePlayer.selectAudio(handle, track.stream)
-                                                    loadedPlayback?.let { ChosenAudio.choose(it.audioFile, track.stream) }
+                                                    loadedPlayback?.let { ChosenAudio.ask(handle, it.audioFile, track.stream) }
                                                     overlaySheet = null
                                                     syncStateSoon()
                                                 },

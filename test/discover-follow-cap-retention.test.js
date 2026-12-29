@@ -65,6 +65,21 @@ test('boot merge past the follow cap keeps every follow encrypted', (t) => {
   assertKeptEncrypted(fx, fx.store.loadInitial())
 })
 
+// The desktop app sets the list of an account aside and puts it back later, but never over another file.
+test('an empty list makes no new file, and an existing one is still replaced', (t) => {
+  const { dir, vault, store } = fixture(t)
+  const enc = join(dir, 'discover.enc')
+  rmSync(enc)
+  rmSync(join(dir, 'discover.json'))
+  assert.deepEqual(store.loadInitial(), [])
+  assert.deepEqual(store.loadForVaultUnlock([]), [])
+  assert.equal(vault.locked, false)
+  assert.equal(existsSync(enc), false)
+  writeFileSync(join(dir, 'discover.json'), JSON.stringify({ version: 1, creators: [] }))
+  store.loadInitial()
+  assert.deepEqual([existsSync(enc), existsSync(join(dir, 'discover.json'))], [true, false])
+})
+
 test('unlock merge past the follow cap keeps every follow encrypted', (t) => {
   const fx = fixture(t)
   fx.vault.locked = true

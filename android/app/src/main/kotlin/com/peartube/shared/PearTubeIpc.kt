@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -552,6 +553,9 @@ private fun decodeUrlPart(raw: String): String =
  * immediately with `bare-rpc` `CANCEL = 4` + `STREAM_DESTROY` when [cancel] runs.
  *
  * The native player learns only that a read failed; [failure] keeps the reason for the screen.
+ *
+ * Two failures are not the film's: a read that the engine's suspend stopped waits for the resume, and a
+ * handle that the engine no longer knows is opened again, a few times at most, at the same offset.
  */
 class IpcByteSource(
     private val bridge: EngineBridge,
@@ -582,6 +586,10 @@ class IpcByteSource(
     @Volatile private var activeJob: Job? = null
     private var streamPos: Long = -1L
 
+    /** Where new handles kept getting lost, and when. Reads there fail at once until the viewer moves, or [GIVE_UP_NANOS]. */
+    private var givenUpAt: Long = -1L
+    private var givenUpNanos: Long = 0L
+
     private fun resetStreamLocked() {
         activeStream?.cancel()
         activeStream = null
@@ -591,28 +599,91 @@ class IpcByteSource(
     private fun ensureHandle(): Long? {
         if (cancelled.get()) return null
         handle?.let { return it }
-        synchronized(lock) {
-            if (cancelled.get()) return null
-            handle?.let { return it }
-            val opened = runBlocking {
-                withTimeout(MEDIA_OPEN_TIMEOUT_MS) {
-                    bridge.mediaOpen(MediaOpenReq(kind = "p2p", key = entryKey, purpose = purpose))
+        // Without the lock: cancel() takes it, and must not wait for the engine.
+        var answer: MediaOpenRes? = null
+        try {
+            runBlocking {
+                activeJob = coroutineContext[Job]
+                if (!cancelled.get()) {
+                    withTimeout(MEDIA_OPEN_TIMEOUT_MS) {
+                        answer = bridge.mediaOpen(MediaOpenReq(kind = "p2p", key = entryKey, purpose = purpose))
+                    }
                 }
             }
-            if (cancelled.get() || released.get()) {
-                closeScope.launch { runCatching { bridge.mediaClose(opened.handle) } }
-                return null
-            }
-            mediaSize = opened.size
-            handle = opened.handle
-            return opened.handle
+        } catch (e: CancellationException) {
+            // The limit or a cancel can still hit after the answer: the handle is this source's then.
+            if (answer == null) throw e
+        } finally {
+            activeJob = null
         }
+        val opened = answer ?: return null
+        synchronized(lock) {
+            if (!cancelled.get() && !released.get()) {
+                mediaSize = opened.size
+                handle = opened.handle
+                return opened.handle
+            }
+        }
+        closeScope.launch { runCatching { bridge.mediaClose(opened.handle) } }
+        return null
     }
 
     override fun readAt(offset: Long, dest: ByteBuffer, len: Int): Int {
         if (len <= 0) return 0
         if (cancelled.get()) return -2
-        val started = System.nanoTime()
+        if (offset == givenUpAt && System.nanoTime() - givenUpNanos < GIVE_UP_NANOS) return -1
+        givenUpAt = -1L
+        var lost = 0
+        var suspended = 0
+        while (true) {
+            val started = System.nanoTime()
+            val e = try {
+                return readOnce(offset, dest, len, started)
+            } catch (e: BareRpcRemoteException) {
+                e
+            }
+            if (cancelled.get()) return -2
+            val retryInMs = when {
+                e.message == UNKNOWN_HANDLE -> {
+                    synchronized(lock) { handle = null }
+                    if (++lost > MAX_REOPENS) {
+                        givenUpAt = offset
+                        givenUpNanos = System.nanoTime()
+                    }
+                    (lost - 1) * REOPEN_STEP_MS
+                }
+                e.code == MEDIA_SUSPENDED && ++suspended <= MAX_SUSPENDED_READS ->
+                    minOf(suspended * SUSPENDED_STEP_MS, SUSPENDED_STEP_MAX_MS)
+                else -> null
+            }
+            if (retryInMs == null || givenUpAt == offset) {
+                failed(started, timedOut = false, reason = e.message)
+                runCatching { Log.e("PearTube", "IpcByteSource.readAt($entryKey, off=$offset) remote error: ${e.message}", e) }
+                return -1
+            }
+            if (!waitToRetry(retryInMs)) return -2
+        }
+    }
+
+    /** Waits until the app is back, then [delayMs]. False when the source was cancelled meanwhile. */
+    private fun waitToRetry(delayMs: Long): Boolean =
+        try {
+            runBlocking {
+                activeJob = coroutineContext[Job]
+                if (!cancelled.get()) {
+                    bridge.awaitResumed()
+                    delay(delayMs)
+                }
+                !cancelled.get()
+            }
+        } catch (_: CancellationException) {
+            false
+        } finally {
+            activeJob = null
+        }
+
+    /** One read on the current handle. Throws what the engine answered instead of bytes. */
+    private fun readOnce(offset: Long, dest: ByteBuffer, len: Int, started: Long): Int {
         val h = try {
             ensureHandle()
         } catch (e: TimeoutCancellationException) {
@@ -685,11 +756,7 @@ class IpcByteSource(
             return -2
         } catch (e: BareRpcRemoteException) {
             synchronized(lock) { resetStreamLocked() }
-            failed(started, timedOut = false, reason = e.message)
-            if (!cancelled.get()) {
-                runCatching { Log.e("PearTube", "IpcByteSource.readAt($entryKey, off=$offset) remote error: ${e.message}", e) }
-            }
-            return if (cancelled.get()) -2 else -1
+            throw e
         } catch (e: Exception) {
             synchronized(lock) { resetStreamLocked() }
             failed(started, timedOut = false, reason = e.message.orEmpty())
@@ -724,6 +791,20 @@ class IpcByteSource(
     private companion object {
         const val MEDIA_OPEN_TIMEOUT_MS = 15_000L
         const val MEDIA_READ_CHUNK_TIMEOUT_MS = 20_000L
+
+        // The engine's own answers: `src/media-session.js` and peartube-native's `media_session.rs`.
+        const val UNKNOWN_HANDLE = "Unknown media handle"
+        const val MEDIA_SUSPENDED = "MEDIA_SUSPENDED"
+        const val MAX_REOPENS = 3
+        const val REOPEN_STEP_MS = 500L
+
+        // As long as the player itself asks again before it shows the error (peartube-media READ_RETRY_BUDGET).
+        const val GIVE_UP_NANOS = 30_000_000_000L
+
+        // The engine reopens its store after the app is back: about 8 s of tries.
+        const val MAX_SUSPENDED_READS = 12
+        const val SUSPENDED_STEP_MS = 100L
+        const val SUSPENDED_STEP_MAX_MS = 1_000L
         val closeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     }
 }

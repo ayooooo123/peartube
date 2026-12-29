@@ -29,7 +29,7 @@ import {
 import { basename, dirname, extname, join, resolve, sep } from 'node:path'
 import { createHash } from 'node:crypto'
 import b4a from 'b4a'
-import TaskBackoff from 'task-backoff'
+import { createLazyBackoff } from './node/runtime-guards.js'
 import { ID, MAX_TITLE, MEDIA_FILE, mediaFormat, parseUri } from './protocol.js'
 import { albumKey, parseTags } from './tags.js'
 import { createHiverelaySeeder } from './hiverelay.js'
@@ -307,7 +307,7 @@ export async function createMirrorHost({
 }) {
   const plugins = new Map()
   const stats = new Map()
-  const loopBackoff = new TaskBackoff({ maxDelay: 100, ref: false })
+  const loopBackoff = createLazyBackoff({ maxDelay: 100 })
   const watchStateFile = join(storage, 'mirror-watch.json')
   let watchLedger = {}
   try {

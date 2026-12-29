@@ -149,15 +149,16 @@ class WatchRoomTest {
         val wrong = mutableListOf<String>()
         for ((chip, shown) in cases) {
             if (!exists(hasText(chip))) { wrong += "no $chip chip"; continue }
-            rule.onAllNodes(hasText(chip)).onFirst().performClick()
-            rule.waitForIdle()
+            tapChip(chip)
             val seen = all.filter { reveal(hasText(it)) }
             if (seen != shown) wrong += "$chip shows $seen, not $shown"
         }
         // TV Shows with Watched leaves nothing, and the empty state says why.
         if (exists(hasText("Watched"))) {
-            rule.onAllNodes(hasText("Watched")).onFirst().performClick()
+            tapChip("Watched")
             tapControl("TV Shows")
+            // The checks below name what is wrong when the text never comes.
+            runCatching { rule.waitUntil(5_000) { exists(hasText("Nothing watched yet.")) } }
             if (all.any { exists(hasText(it)) }) wrong += "TV Shows + Watched still shows a title"
             if (!exists(hasText("Nothing watched yet."))) wrong += "TV Shows + Watched does not say \"Nothing watched yet.\""
         }
@@ -485,6 +486,13 @@ class WatchRoomTest {
         val bar = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab) and hasContentDescription(label)
         assertTrue("the bar has no $label", exists(bar))
         rule.onAllNodes(bar).onFirst().performClick()
+        rule.waitForIdle()
+    }
+
+    /** Taps a state chip and waits until it shows as selected: idle alone can still show the rows of the last chip. */
+    private fun tapChip(label: String) {
+        rule.onAllNodes(hasText(label)).onFirst().performClick()
+        rule.waitUntil(5_000) { exists(hasText(label) and isSelected()) }
         rule.waitForIdle()
     }
 

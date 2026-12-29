@@ -3742,6 +3742,10 @@ impl PearTube {
             cx.notify();
             return;
         }
+        // macOS can send a link at any time.
+        if self.account_moving() {
+            return self.fail("PearTube changes the account. Open the link again in a moment.".into(), cx);
+        }
         let pending_cast = self.cast_modal.as_ref().and_then(|f| f.pending_entry.clone());
         let writing = self.account_writes.clone();
         cx.spawn(async move |this, cx| {
@@ -7187,7 +7191,8 @@ impl PearTube {
             return false;
         }
         self.account_sync = status;
-        if self.pair_busy || self.vault_busy || self.account_sync.blind_mirror || self.film_open() {
+        let busy = self.pair_busy || self.vault_busy || self.film_open() || self.account_saving();
+        if busy || self.account_sync.blind_mirror {
             return false;
         }
         let (key, vaulted) = (&self.account_sync.account_key, self.vault.configured);

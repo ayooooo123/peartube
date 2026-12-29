@@ -77,24 +77,29 @@ class VideoPageTest {
             var position = 5_000L
             var background = false
             var waitingForPeers = false
+            @Volatile var opened = 0L
+            @Volatile var read = 0L
 
             @JvmStatic @Implementation fun __staticinitialize__() {}
             // The proof also exercises the old five-argument call.
             @JvmStatic @JvmOverloads @Implementation
             fun openWithOptions(url: String, font: String?, audioMode: String?, frameMode: String?, fel: Boolean, isBitTorrent: Boolean = false): Long {
                 waitingForPeers = isBitTorrent
-                return 1L
+                audio = 5 // Each player starts on the file's own track.
+                return ++opened
             }
             @JvmStatic @Implementation fun close(handle: Long) {}
             @JvmStatic @Implementation fun setDisplayVsync(time: Long, period: Long) {}
             @JvmStatic @Implementation fun setBackgroundAudio(handle: Long, enabled: Boolean) { background = enabled }
-            @JvmStatic @Implementation fun selectAudio(handle: Long, stream: Int) { audio = stream }
+            @JvmStatic @Implementation fun selectAudio(handle: Long, stream: Int) { if (handle == opened) audio = stream }
             @JvmStatic @Implementation fun selectSubtitle(handle: Long, stream: Int) { subtitle = stream }
             @JvmStatic @Implementation fun seek(handle: Long, ms: Long) { position = ms }
             // Leave aspect unknown: Robolectric's SurfaceHolder has no decoded frame for PixelCopy.
-            @JvmStatic @Implementation fun state(handle: Long) = if (position == 0L) {
-                """{"positionMs":0,"playing":false,"buffering":true,"ended":false,"tracks":[]}"""
-            } else """{
+            @JvmStatic @Implementation fun state(handle: Long): String {
+                read = handle
+                return if (position == 0L) {
+                    """{"positionMs":0,"playing":false,"buffering":true,"ended":false,"tracks":[]}"""
+                } else """{
                 "positionMs":$position,"durationMs":120000,"playing":false,"buffering":false,"ended":false,
                 "videoWidth":1280,"audio":$audio,"subtitle":$subtitle,
                 "tracks":[{"kind":"audio","stream":3,"title":"Main","codec":"aac"},
@@ -103,6 +108,7 @@ class VideoPageTest {
                 "chapters":[{"title":"Opening","startMs":0,"endMs":60000},
                             {"title":"Second part","startMs":60000,"endMs":120000}]
             }"""
+            }
         }
     }
 
@@ -215,6 +221,30 @@ class VideoPageTest {
         rule.onNode(hasText("Decoder")).assertExists()
         back()
         assertEquals(VideoDisplayMode.Fullscreen, model.videoMode.value)
+    }
+
+    /** Shows a file in a new player and waits until the screen reads that player. */
+    private fun open(key: String, playbackId: Long) {
+        val before = Player.opened
+        show(ActiveVideo(video.entry.copy(key = key), playbackId = playbackId))
+        rule.waitUntil(5_000) {
+            rule.waitForIdle()
+            Player.opened > before && Player.read == Player.opened
+        }
+    }
+
+    @Test fun aFileOpenedAgainPlaysTheAudioTrackThePersonChose() {
+        open("harbour", 1L)
+        icon("Audio").performClick()
+        action("Main · AAC").performClick()
+        assertEquals(3, Player.audio)
+        samplePlayer()
+
+        open("harbour", 2L)
+        assertEquals("The new player must be asked for the chosen track", 3, Player.audio)
+
+        open("river", 3L)
+        assertEquals("Another file keeps its own track", 5, Player.audio)
     }
 
     @Test fun chapterSelectionSeeksAndSoundOnlyKeepsTheSession() {

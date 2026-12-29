@@ -69,10 +69,10 @@ use crate::receiver_state::{
     TvWatchProgress, add_account_history, build_home_relay_test_config, build_save_request,
     build_sources_overlay_actions, canonical_media_id, detect_image_format, discover_browse_args,
     first_episode_for_season, guest_settings, imdb_from_entry, load_watch_history, remove_watched,
-    network_apply_notice, now_epoch_ms, player_hud_should_show, prepare_post_pair_settings, remove_sealed_history,
+    network_apply_notice, now_epoch_ms, player_hud_should_show, position_due, prepare_post_pair_settings, remove_sealed_history,
     resolve_escape_action, resolve_search_content_slot, save_watch_history, search_content_len,
     seasons_for_episodes, sends_history, should_report_cast_state, should_reopen_after_pair, start_mode,
-    step_overlay_index, tv_link, vault_at_start, watch_row,
+    step_overlay_index, switch_film, tv_link, vault_at_start, watch_row,
 };
 use crate::theme::{ACCENT, BG, DANGER, INK};
 use crate::video::VideoView;
@@ -86,6 +86,8 @@ struct VideoOpenArgs {
     mode: String,
     start_ms: u64,
     ext_ctx: Option<ExternalPlayContext>,
+    entry: Option<Entry>,
+    cast_entry: Option<CastEntryMeta>,
 }
 
 struct JoinedPairCreds {
@@ -233,6 +235,7 @@ pub(crate) struct TvReceiverApp {
     pub(crate) transparent_applied: bool,
     pub(crate) last_reported: Instant,
     pub(crate) last_watch_saved: Instant,
+    pub(crate) last_watch_sent: Option<Instant>,
     pub(crate) music: TvMusicPlayer,
     pub(crate) focus: FocusHandle,
     pub(crate) _subs: Vec<Subscription>,
@@ -416,6 +419,7 @@ impl TvReceiverApp {
             transparent_applied: false,
             last_reported: Instant::now(),
             last_watch_saved: Instant::now(),
+            last_watch_sent: None,
             music: TvMusicPlayer::default(),
             focus,
             _subs: vec![sub_search, sub_pair, sub_vault],
@@ -1203,8 +1207,6 @@ impl TvReceiverApp {
             "p2p".into()
         };
         let url = entry.stream_url.clone();
-        self.active_entry = Some(entry);
-        self.cast_entry = None;
         self.open_video_player(
             VideoOpenArgs {
                 url,
@@ -1212,6 +1214,8 @@ impl TvReceiverApp {
                 mode,
                 start_ms,
                 ext_ctx,
+                entry: Some(entry),
+                cast_entry: None,
             },
             window,
             cx,
@@ -1505,7 +1509,14 @@ impl TvReceiverApp {
         cx: &mut Context<Self>,
     ) {
         self.music.pause_for_video();
-        self.stop_playback(window);
+        switch_film(
+            self,
+            |app| app.stop_playback(window),
+            |app| {
+                app.active_entry = args.entry;
+                app.cast_entry = args.cast_entry;
+            },
+        );
         self.playback_origin = args.origin;
         self.play_mode = args.mode;
         self.external_ctx = args.ext_ctx;
@@ -1602,8 +1613,6 @@ impl TvReceiverApp {
             let Some(url) = cmd.stream_url.or(cmd.http_stream_url) else { return };
             self.overlay = None;
             self.reset_video_queue_state();
-            self.active_entry = None;
-            self.cast_entry = cmd.entry;
             window.focus(&self.focus, cx);
             let mode = cmd.mode.unwrap_or_else(|| "http".into());
             self.open_video_player(
@@ -1613,6 +1622,8 @@ impl TvReceiverApp {
                     mode,
                     start_ms: cmd.start_position_ms,
                     ext_ctx: None,
+                    entry: None,
+                    cast_entry: cmd.entry,
                 },
                 window,
                 cx,
@@ -1754,7 +1765,8 @@ impl TvReceiverApp {
         let (key, id) = (row.entry_key.clone(), row.id.clone());
         self.watch_history.insert(id.clone(), row);
         save_watch_history(&DATA_DIR, &self.watch_history, &self.vault);
-        if sends_history(self.link, &self.vault) {
+        if sends_history(self.link, &self.vault) && position_due(self.last_watch_sent, self.last_watch_saved) {
+            self.last_watch_sent = Some(self.last_watch_saved);
             cx.background_executor()
                 .spawn(async move {
                     if let Ok(w) = worker() {

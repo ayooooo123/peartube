@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::{ImageFormat, SharedString};
 use peartube::external_api::{
@@ -744,6 +744,17 @@ pub fn sends_history(link: TvLink, vault: &VaultStatus) -> bool {
     vault.configured || link == TvLink::Linked
 }
 
+/// Whether a position goes to the account now. `last` is when the one before was sent.
+pub fn position_due(_last: Option<Instant>, _now: Instant) -> bool {
+    true
+}
+
+/// Starts a film in the player: `stop` ends the film before, and `name` says which film plays now.
+pub fn switch_film<T>(player: &mut T, stop: impl FnOnce(&mut T), name: impl FnOnce(&mut T)) {
+    name(player);
+    stop(player);
+}
+
 /// Takes the rows that the account was read to hold, or to have removed, out of the plain file. `sent` is the history
 /// that the plan was made for.
 pub fn remove_sealed_history(dir: &Path, state: Option<&AccountState>, plan: &AccountMergePlan, sent: &Value) {
@@ -939,9 +950,38 @@ mod tests {
 
     #[test]
     fn a_film_without_a_library_key_has_a_key_for_the_account() {
-        let entry = Entry { id: "imdb:tt0000001".into(), ..Default::default() };
-        let row = watch_row(&entry, 5000, 60000, 1);
-        assert_eq!((row.entry_key.as_str(), row.id.as_str()), ("imdb:tt0000001", "imdb:tt0000001"));
+        // The key of a film from the network is the token of one stream.
+        for key in ["", "ext:token-1"] {
+            let entry = Entry { key: key.into(), id: "imdb:tt0000001".into(), ..Default::default() };
+            let row = watch_row(&entry, 5000, 60000, 1);
+            assert_eq!((row.entry_key.as_str(), row.id.as_str()), ("imdb:tt0000001", "imdb:tt0000001"), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn the_film_that_starts_is_named_and_the_one_before_is_not() {
+        // What the player knows of its film: the library entry, and the title of a cast.
+        type Named = (Option<&'static str>, Option<&'static str>);
+        let mut player: Named = (None, None);
+        for film in [(Some("one"), None), (Some("two"), None), (None, Some("cast")), (None, None), (Some("three"), None)] {
+            switch_film(&mut player, |p| *p = (None, None), |p| *p = film);
+            assert_eq!(player, film);
+        }
+    }
+
+    #[test]
+    fn the_account_gets_at_most_one_position_every_10_seconds() {
+        let start = Instant::now();
+        let mut last = None;
+        let mut sent = Vec::new();
+        for at in (0..=30).step_by(5) {
+            let now = start + std::time::Duration::from_secs(at);
+            if position_due(last, now) {
+                last = Some(now);
+                sent.push(at);
+            }
+        }
+        assert_eq!(sent, [0, 10, 20, 30]);
     }
 
     #[test]

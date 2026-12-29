@@ -25,7 +25,6 @@ import com.peartube.app.RepeatMode
 import com.peartube.app.Room
 import com.peartube.app.Screen
 import com.peartube.app.SearchScope
-import com.peartube.app.WorkerException
 import com.peartube.app.player.ByteSourceCallback
 import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerHost
@@ -37,6 +36,7 @@ import com.peartube.shared.EngineBridge
 import com.peartube.shared.EngineTransport
 import com.peartube.shared.MediaOpenRes
 import com.peartube.shared.PearTubeIpcCommands
+import com.peartube.shared.WorkerException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope

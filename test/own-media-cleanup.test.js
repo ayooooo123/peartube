@@ -17,6 +17,7 @@ import { syncBuiltinESMExports } from 'node:module'
 import { Readable } from 'node:stream'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import Corestore from 'corestore'
 import Hypercore from 'hypercore'
 import createTestnet from 'hyperdht/testnet.js'
 import Hyperbee from 'hyperbee2'
@@ -934,5 +935,101 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
       })
     }
   }
+
+  // True once the block is here, false when the engine refuses to load it.
+  const read = (core, block) =>
+    core.get(block, { timeout: 10_000 }).then(
+      () => true,
+      (err) => {
+        assert.equal(err.status, 507, err.message)
+        return false
+      }
+    )
+  // Loads a new film from another device.
+  const load = {
+    'a new film': async (node, { blobs }) => read(await node.blobCore(blobs), 0),
+    'the start of the next film': async (node, film) => {
+      await node.warm(film)
+      const core = await node.blobCore(film.blobs)
+      for (let i = 0; i < 30 && !(await core.has(0)); i++)
+        await new Promise((r) => setTimeout(r, 100))
+      return core.has(0)
+    }
+  }
+  async function loads(t, storage, run, { cap = BYTES, low = false } = {}) {
+    const writer = new Corestore(folder())
+    const film = writer.get({ name: 'film' })
+    await film.append([randomBytes(BLOB_BLOCK_SIZE), randomBytes(BLOB_BLOCK_SIZE)])
+    const blob = { blockOffset: 0, blockLength: 2, byteOffset: 0, byteLength: film.byteLength }
+    const node = await open(storage)
+    const from = writer.replicate(true)
+    const to = node.store.replicate(false)
+    for (const stream of [from, to]) stream.on('error', () => {})
+    from.pipe(to).pipe(from)
+    const fillDisk = () => {
+      t.mock.method(fs, 'statfsSync', () => ({ bavail: 1, bsize: 4096 }))
+      syncBuiltinESMExports()
+    }
+    try {
+      node.setCacheMaxBytes(cap)
+      await node.enforceCacheCeiling()
+      if (low) fillDisk()
+      return await run(node, { blobs: film.key.toString('hex'), blob }, fillDisk)
+    } finally {
+      t.mock.restoreAll()
+      syncBuiltinESMExports()
+      from.destroy()
+      to.destroy()
+      await close()
+      await writer.close()
+    }
+  }
+  for (const [how, run] of Object.entries(load)) {
+    for (const [what, damage] of Object.entries(bad)) {
+      await t.test(`${how} loads with downloads over the cap and ${what}`, async (t) => {
+        const storage = copy()
+        const path = join(storage, 'pins.json')
+        writeFileSync(path, damage(JSON.parse(readFileSync(path, 'utf8'))))
+        assert.equal(await loads(t, storage, run), true, 'the first start')
+        if (what === 'a cut file') {
+          const left = readdirSync(storage).filter((name) => name.startsWith('pins.json'))
+          assert.match(
+            left.join(),
+            /^pins\.json\.corrupt-[^,]*$/,
+            'only the copy set aside is left'
+          )
+        }
+        assert.equal(await loads(t, storage, run), true, 'the next start')
+        assert.equal(await loads(t, storage, run, { low: true }), false, 'a full disk')
+        const state = await deletesNothing(storage, clean['Clear cache'])
+        assert.deepEqual(state, { complete: false, reason: 'downloads' })
+      })
+    }
+    await t.test(`${how} over the cap is refused with a whole list of downloads`, async (t) => {
+      assert.equal(await loads(t, copy(), run, { cap: 1 }), false)
+    })
+  }
+  await t.test(
+    'with a damaged list, an open film stops loading once the disk is full',
+    async (t) => {
+      const storage = copy()
+      writeFileSync(join(storage, 'pins.json'), '[{}]')
+      await loads(t, storage, async (node, { blobs }, fillDisk) => {
+        const film = await node.blobCore(blobs)
+        const local = await node.blobCore(cached.streamed)
+        const player = film.session() // each player reads the film through a session of its own
+        try {
+          assert.equal(await read(player, 0), true, 'before the disk is full')
+          fillDisk()
+          assert.equal(await read(player, 1), false, 'the next missing block')
+          assert.equal(await read(player, 0), true, 'the block that is here')
+          for (let i = 0; i < local.length; i++)
+            assert.equal(await read(local, i), true, 'a local film')
+        } finally {
+          await player.close()
+        }
+      })
+    }
+  )
   assert.ok(existsSync(join(original, torrentPiece)))
 })

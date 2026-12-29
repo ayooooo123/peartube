@@ -932,9 +932,11 @@ export async function createBlobs(ctx) {
     return freeDiskBytes(storage) - CACHE_DISK_RESERVE
   }
   const diskIsLow = () => cacheFloorBytes() < BLOB_BLOCK_SIZE
-  // A failed eviction makes no room. Only credit observed free space and the remaining cache budget.
+  // A failed eviction makes no room. Only credit observed free space and the remaining cache budget. While the
+  // downloads are unknown they count as streamed and cleanup is off, so only the disk may refuse a new film.
   function cacheRoomBytes() {
-    const budget = cacheMaxBytes > 0 ? cacheMaxBytes - streamedTotalBytes() : Infinity
+    const capped = cacheMaxBytes > 0 && !pinsDamaged
+    const budget = capped ? cacheMaxBytes - streamedTotalBytes() : Infinity
     return Math.max(0, Math.min(cacheFloorBytes(), budget))
   }
   function requireCacheRoom() {

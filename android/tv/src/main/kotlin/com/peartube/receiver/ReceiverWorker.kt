@@ -166,7 +166,7 @@ class ReceiverWorkletSession(
     private val listExternalPeerDirs: () -> List<File> = { listOf(pickPeerDir()) },
     private val onCommandWake: ((TvCommand) -> Unit)? = null,
     private val autoRead: Boolean = false,
-    private val available: StateFlow<Boolean> = MutableStateFlow(true),
+    internal val available: StateFlow<Boolean> = MutableStateFlow(true),
 ) {
     private val castDir = File(storeDir, "cast").path
 
@@ -1034,6 +1034,7 @@ class ReceiverWorker(
 
     suspend fun reportState(state: JSONObject) = session.reportState(state)
 
+    internal val available: StateFlow<Boolean> get() = session.available
     internal val isActive: Boolean get() = active.value
     internal suspend fun awaitActive() = session.awaitActive()
 

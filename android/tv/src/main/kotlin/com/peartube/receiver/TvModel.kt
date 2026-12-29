@@ -287,10 +287,10 @@ data class TvActivePlayback(
     val shouldReportCastState: Boolean get() = kind == TvPlaybackKind.Cast
     internal val audioFile: AudioFile
         get() = AudioFile(
-            titleId = external?.id ?: entry?.id.orEmpty(),
-            size = external?.currentSizeBytes ?: entry?.size ?: 0L,
             key = entry?.key ?: castSource?.key ?: streamUrl,
-            candidateId = external?.currentCandidateId.orEmpty(),
+            externalId = external?.id,
+            candidateId = external?.currentCandidateId,
+            externalSize = external?.currentSizeBytes,
         )
 }
 

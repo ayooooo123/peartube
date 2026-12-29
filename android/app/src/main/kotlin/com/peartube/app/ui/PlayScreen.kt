@@ -3234,7 +3234,7 @@ private data class Option(val label: String, val stream: Int, val selected: Bool
 
 internal fun Entry.audioFile(session: ActiveExternalPlayback?): AudioFile {
     val external = session?.takeIf { sourceKind == "external" }
-    return AudioFile(id, external?.currentSizeBytes ?: size, key, external?.currentCandidateId.orEmpty())
+    return AudioFile(key, external?.id, external?.currentCandidateId, external?.currentSizeBytes)
 }
 
 private fun Track.option(active: Int?): Option {

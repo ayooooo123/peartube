@@ -3,7 +3,7 @@ import { formatPlayResponse } from './search-request.js'
 
 const LATE_MS = 3000 // how long Play waits for a late relay once nothing else plays the title
 const POLL_MS = 50
-const widened = new WeakSet() // the searches that had their one extra lookup
+const lookedAgain = new WeakSet() // the searches that had their one extra lookup
 
 export function createPeerPlay({ node, id, title, background, cancelled }) {
   let run = null
@@ -35,13 +35,22 @@ export function createPeerPlay({ node, id, title, background, cancelled }) {
   // reads it, after one more lookup. A newer search, a suspend and a close replace that search, which ends the wait.
   async function late() {
     const until = Date.now() + LATE_MS
-    for (;;) {
-      const rows = await search(true)
-      if (cancelled() || !run || node.searchRun.current() !== run) return null
-      if (exact(rows) || Date.now() >= until) return play(rows)
-      if (!widened.has(run)) node.searchRun.widen(run)
-      widened.add(run)
-      await new Promise((resolve) => setTimeout(resolve, POLL_MS))
+    let waits = false
+    try {
+      for (;;) {
+        const rows = await search(true)
+        if (cancelled() || !run || node.searchRun.current() !== run) return null
+        if (exact(rows) || Date.now() >= until) return play(rows)
+        if (!waits) {
+          waits = true
+          run.late++
+          node.searchRun.askMore(run, !lookedAgain.has(run))
+          lookedAgain.add(run)
+        }
+        await new Promise((resolve) => setTimeout(resolve, POLL_MS))
+      }
+    } finally {
+      if (waits) run.late--
     }
   }
 

@@ -294,7 +294,7 @@ export function createGlobalSearch({
     if (!hex || conn.destroyed || run.asked.has(hex) || isRefused(conn)) return null
     let bucket = ''
     if (fromTopic) {
-      if (run.topicAsked >= run.topicBudget) return null
+      if (run.topicAsked >= run.topicBudget + (run.late ? ASK_TOPIC : 0)) return null
       const raw = conn.rawStream
       bucket = diversityBucketForAddress(raw?.remoteHost, raw?.remotePort, true) || hex
       if ((run.buckets.get(bucket) || 0) >= PER_BUCKET) return null
@@ -447,10 +447,9 @@ export function createGlobalSearch({
     }
   }
 
-  // Looks for relays once more, and lets `run` ask ASK_TOPIC more of them: none that it asked before.
-  function widen(run) {
-    run.topicBudget += ASK_TOPIC
-    refreshSession()
+  // Asks the connected relays that `run` has not asked yet, and with `look` finds more of them.
+  function askMore(run, look = true) {
+    if (look) refreshSession()
     askCurrentPeers(run, eligibleTopicConns())
   }
 
@@ -458,7 +457,8 @@ export function createGlobalSearch({
     if (closed || !session) return false
     if (lastRefresh && Date.now() - lastRefresh < refreshCooldownMs) return true
     lastRefresh = Date.now()
-    widen(run)
+    run.topicBudget += ASK_TOPIC
+    askMore(run)
     if (run.rows.size === 0) await waitForAsks(run, true)
     if (closed) throw new Error('Node is closing')
     return Boolean(session)
@@ -552,7 +552,7 @@ export function createGlobalSearch({
   return {
     searchGlobal,
     // `current`: the user's newest search. Null once its lookup ended, also when a later search goes on with that run.
-    searchRun: { current: () => (current?.gen === gen ? current : null), widen },
+    searchRun: { current: () => (current?.gen === gen ? current : null), askMore },
     holdersOf,
     askFile,
     serve,

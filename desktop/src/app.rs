@@ -226,11 +226,20 @@ pub enum WelcomeMode {
 
 const HISTORY_KEPT: &str = " The history of the earlier account stays on this Mac and is not shown here.";
 
-/// What a switch without import left behind. A switch that fails takes it back.
+/// The account that a switch without import leaves.
 struct LeftAccount {
-    aside: Option<personal_files::Aside>,
-    settings: Settings,
+    /// Whether records of it were set aside.
+    aside: bool,
     account_key: String,
+    tracker: String,
+    meta_sources: Vec<String>,
+}
+
+impl LeftAccount {
+    /// Whether the engine still has this account.
+    fn is_open(&self, now: &AccountSyncStatus) -> bool {
+        !now.account_key.is_empty() && now.account_key.eq_ignore_ascii_case(&self.account_key)
+    }
 }
 
 pub struct PendingLocalMigration {
@@ -380,8 +389,10 @@ pub struct PearTube {
     sealed_keys: HashSet<String>,
     /// Counts the switches to another account.
     account_links: u64,
-    /// Counts the switches without import. An answer that was asked for before one is about the account that was left.
+    /// Goes up when a switch starts and ends. An answer that was asked for before that can be about another account.
     accounts_left: u64,
+    /// A switch without import runs: nothing is sent, and no answer counts, since nobody knows whose account it is about.
+    switching: bool,
     last_synced_slsk_sig: String,
     pub entries: Vec<Entry>,
     pub catalog: Catalog,
@@ -1122,6 +1133,7 @@ impl PearTube {
             sealed_keys: HashSet::new(),
             account_links: 0,
             accounts_left: 0,
+            switching: false,
             last_synced_slsk_sig: String::new(),
             entries: Vec::new(),
             catalog: Catalog::default(),
@@ -6525,10 +6537,11 @@ impl PearTube {
         if self.settings.is_onboarded() {
             cx.spawn(async move |this, cx| {
                 let Ok(w) = worker() else { return };
+                let left = this.read_with(cx, |this, _| this.accounts_left).unwrap_or(0);
                 let (acc, pair) = futures_util::join!(w.account_sync_status(), w.pair_status());
                 let _ = this.update(cx, |this, cx| {
                     if let Ok(st) = acc {
-                        this.account_sync = st;
+                        this.account_reported(st, left, cx);
                     }
                     if let Ok(ps) = pair {
                         this.pair_status = ps;
@@ -7050,48 +7063,90 @@ impl PearTube {
         if self.vault_busy || (self.vault.configured && self.vault.locked) {
             return Err("Unlock the vault before you replace this account.".into());
         }
-        // An open player would write its position into the next account.
+        // An open player would write its position into the next account. This one goes to the file of this account only.
+        self.switching = true;
         self.save_active_video_progress(cx);
         self.close_player(window, cx);
         let mut settings = self.settings.clone();
         keychain::zeroize_string(&mut settings.mnemonic);
         let vaulted = self.vault.configured;
         let plain = if vaulted { personal_files::strip_for_vault(&settings) } else { settings.clone() };
-        let aside = personal_files::set_aside(&DATA_DIR, &node_storage_dir(), &self.account_sync.account_key, &plain)?;
+        let account_key = self.account_sync.account_key.clone();
+        let aside = personal_files::set_aside(&DATA_DIR, &node_storage_dir(), &account_key, &plain)
+            .inspect_err(|_| self.switching = false)?;
         self.watch_history.clear();
         self.visited_shelves.clear();
         self.shelf = ShelfState::default();
         self.settings.meta_sources.clear();
         self.settings.relay_through.clear();
         self.settings.bootstrap.clear();
-        self.forget_answers();
-        // No sync until the switch ends: the engine still has the account that is left.
-        self.account_syncing = true;
-        Ok(LeftAccount { aside, settings, account_key: self.account_sync.account_key.clone() })
+        Ok(LeftAccount { aside, account_key, tracker: settings.tracker, meta_sources: settings.meta_sources })
     }
 
-    /// Drops what the account that is left can still answer, and lets the next sync run.
+    /// Drops the answers that are still on their way, and lets the next sync run.
     fn forget_answers(&mut self) {
         self.accounts_left += 1;
         self.account_syncing = false;
-        self.discover_creators.clear();
-        (self.discover_feed, self.discover_loading) = (None, false);
+        self.discover_loading = false;
     }
 
-    /// Takes back what `leave_account` set aside. Only for an engine that still has that account.
-    fn return_to_account(&mut self, left: LeftAccount, mut err: String, cx: &mut Context<Self>) {
+    fn end_switch(&mut self) {
+        self.pair_busy = false;
+        if std::mem::take(&mut self.switching) {
+            (self.discover_creators, self.discover_feed) = (Vec::new(), None);
+        }
+        // The next report says which account is open now.
+        self.account_sync = AccountSyncStatus::default();
         self.forget_answers();
-        self.settings = left.settings;
-        let saved = self.settings.save_for_vault(self.vault.configured);
-        let back = left.aside.map_or(Ok(()), |aside| aside.put_back(saved.is_ok()));
-        if !self.vault.configured {
+    }
+
+    /// `now`: what the engine reports after the failure, or None if it was not asked to change the account.
+    fn switch_failed(
+        &mut self,
+        left: Option<LeftAccount>,
+        now: Option<AccountSyncStatus>,
+        err: String,
+        cx: &mut Context<Self>,
+    ) {
+        let now = now.unwrap_or_else(|| self.account_sync.clone());
+        self.end_switch();
+        let Some(left) = left else { return self.fail(err, cx) };
+        if !left.is_open(&now) {
+            return self.fail(err + if left.aside { HISTORY_KEPT } else { "" }, cx);
+        }
+        self.settings.tracker = left.tracker;
+        let _ = self.settings.save_for_vault(self.vault.configured);
+        self.fail(err, cx);
+        if !self.account_reported(now, self.accounts_left, cx) {
+            self.start(self.settings.clone(), cx);
+        }
+    }
+
+    /// Takes the engine's word on the open account, asked for at `left`. Records that were set aside for exactly this
+    /// account come back. Then the engine starts again, to read them, and this returns true.
+    fn account_reported(&mut self, status: AccountSyncStatus, left: u64, cx: &mut Context<Self>) -> bool {
+        if self.accounts_left != left || self.switching {
+            return false;
+        }
+        self.account_sync = status;
+        if self.pair_busy || self.account_sync.blind_mirror || matches!(self.screen, Screen::Play(_)) {
+            return false;
+        }
+        let (key, vaulted) = (&self.account_sync.account_key, self.vault.configured);
+        let Some(all) =
+            personal_files::bring_back(&DATA_DIR, &node_storage_dir(), key, &mut self.settings, vaulted)
+        else {
+            return false;
+        };
+        if !all {
+            self.show_notice("Some of the earlier history of this account stays aside on this Mac.".into(), cx);
+        }
+        if !vaulted {
             self.load_unsealed_history();
         }
-        if let Err(kept) = back {
-            err = format!("{err} {kept}{HISTORY_KEPT}");
-        }
-        self.fail(err, cx);
+        self.forget_answers();
         self.start(self.settings.clone(), cx);
+        true
     }
 
     pub fn cancel_local_migration(&mut self, cx: &mut Context<Self>) {
@@ -7119,6 +7174,7 @@ impl PearTube {
         self.pair_error = None;
         self.settings_link_open = false;
         self.account_links += 1;
+        self.forget_answers();
         self.sealed_keys.clear();
         personal_files::forget_all_held();
 
@@ -7152,13 +7208,8 @@ impl PearTube {
         if let Err(err) = next_settings.save_for_vault(self.vault.configured) {
             keychain::zeroize_string(&mut master_seed);
             keychain::zeroize_string(&mut mnemonic);
-            self.pair_busy = false;
             self.pair_error = Some(err.clone().into());
-            if let Some(left) = left {
-                self.return_to_account(left, err, cx);
-            }
-            cx.notify();
-            return;
+            return self.switch_failed(left, None, err, cx);
         }
         self.settings = next_settings.clone();
         self.status = None;
@@ -7186,13 +7237,7 @@ impl PearTube {
                 Err(err) => {
                     keychain::zeroize_string(&mut master_seed);
                     keychain::zeroize_string(&mut mnemonic);
-                    let _ = this.update(cx, |this, cx| {
-                        this.pair_busy = false;
-                        match left {
-                            Some(left) => this.return_to_account(left, err, cx),
-                            None => this.fail(err, cx),
-                        }
-                    });
+                    let _ = this.update(cx, |this, cx| this.switch_failed(left, None, err, cx));
                     return;
                 }
             };
@@ -7211,8 +7256,10 @@ impl PearTube {
 
             match start_res {
                 Ok(st) => {
+                    let now = w.account_sync_status().await.unwrap_or_default();
+                    let left = left.filter(|left| !left.is_open(&now));
                     if let Some(left) = &left {
-                        drop_meta_sources(left.settings.meta_sources.clone()).await;
+                        drop_meta_sources(left.meta_sources.clone()).await;
                     }
                     let _ = w.claim_device(&master_seed, &mnemonic, &dev_name).await;
                     if keep_local_channel {
@@ -7317,7 +7364,7 @@ impl PearTube {
                     let linked_channel = st.channel.clone();
                     let opened_explicit_tracker = !next_settings.tracker.is_empty();
                     let _ = this.update(cx, |this, cx| {
-                        this.pair_busy = false;
+                        this.end_switch();
                         // Keep `tracker` empty when we opened `trackers/linked/` (e.g. recovery phrase)
                         // so subsequent restarts reopen `trackers/linked/` instead of creating an empty
                         // read-only `trackers/<channel>/` folder.
@@ -7331,9 +7378,8 @@ impl PearTube {
                         } else {
                             "Device linked — Account Sync active.".to_string()
                         };
-                        if let Some(left) = left {
-                            this.forget_answers();
-                            label += left.aside.map_or("", |_| HISTORY_KEPT);
+                        if left.is_some_and(|left| left.aside) {
+                            label += HISTORY_KEPT;
                         }
                         this.show_notice(label.into(), cx);
                         this.sync_from_account(cx);
@@ -7343,28 +7389,17 @@ impl PearTube {
                 Err(err) => {
                     keychain::zeroize_string(&mut master_seed);
                     keychain::zeroize_string(&mut mnemonic);
-                    let mut stayed = false;
+                    let mut now = AccountSyncStatus::default();
                     if let Some(left) = &left
                         && w.start(&next_settings).await.is_ok()
                     {
                         // The start can fail before or after the engine took the new account. Only its key tells.
-                        let now = w.account_sync_status().await.unwrap_or_default().account_key;
-                        stayed = !now.is_empty() && now.eq_ignore_ascii_case(&left.account_key);
-                        if !stayed {
-                            drop_meta_sources(left.settings.meta_sources.clone()).await;
+                        now = w.account_sync_status().await.unwrap_or_default();
+                        if !left.is_open(&now) {
+                            drop_meta_sources(left.meta_sources.clone()).await;
                         }
                     }
-                    let _ = this.update(cx, |this, cx| {
-                        this.pair_busy = false;
-                        match left {
-                            Some(left) if stayed => this.return_to_account(left, err, cx),
-                            Some(left) => {
-                                this.forget_answers();
-                                this.fail(err + left.aside.map_or("", |_| HISTORY_KEPT), cx);
-                            }
-                            None => this.fail(err, cx),
-                        }
-                    });
+                    let _ = this.update(cx, |this, cx| this.switch_failed(left, Some(now), err, cx));
                 }
             }
         })
@@ -7372,7 +7407,7 @@ impl PearTube {
     }
 
     pub fn push_account_put(&self, logical_key: String, value: Value, cx: &mut Context<Self>) {
-        if !self.settings.is_onboarded() {
+        if !self.settings.is_onboarded() || self.switching {
             return;
         }
         // Another device can have removed this channel from the account since the note was made.
@@ -7395,7 +7430,7 @@ impl PearTube {
     }
 
     pub fn push_account_delete(&self, logical_key: String, cx: &mut Context<Self>) {
-        if !self.settings.is_onboarded() {
+        if !self.settings.is_onboarded() || self.switching {
             return;
         }
         personal_files::forget_held(&logical_key);
@@ -7516,7 +7551,7 @@ impl PearTube {
     }
 
     pub fn sync_from_account(&mut self, cx: &mut Context<Self>) {
-        if self.account_syncing || !self.settings.is_onboarded() {
+        if self.account_syncing || self.switching || !self.settings.is_onboarded() {
             return;
         }
         self.account_syncing = true;
@@ -7543,16 +7578,14 @@ impl PearTube {
                 .zip(plan.as_ref())
                 .map(|(state, plan)| AccountCopy::read(state, plan, &sent));
             let Ok(Some((records, mut held_changed))) = this.update(cx, |this, cx| {
-                if this.accounts_left != left {
+                // What comes back is not in this plan, so the restart syncs again.
+                if this.accounts_left != left || status.is_some_and(|st| this.account_reported(st, left, cx)) {
                     return None;
                 }
                 if this.account_links != links {
                     copy = None;
                 }
                 let held_changed = copy.as_ref().is_some_and(personal_files::note_held);
-                if let Some(st) = status {
-                    this.account_sync = st;
-                }
                 if let Some(merge_plan) = plan.clone() {
                     this.apply_account_merge_plan(merge_plan, &sent["watchHistory"], cx);
                 }
@@ -10229,7 +10262,9 @@ async fn follow(this: WeakEntity<PearTube>, mut window_shown: UnboundedReceiver<
                     needs_refresh = true;
                     pace.hurry();
                     let _ = this.update(cx, |this, _| {
-                        sync_sources_from_daemon(&mut this.settings, list, this.vault.configured)
+                        if !this.switching {
+                            sync_sources_from_daemon(&mut this.settings, list, this.vault.configured)
+                        }
                     });
                 }
                 Event::Cast(st) => {
@@ -10492,15 +10527,20 @@ async fn poll_network_status(
 
 async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
     let Ok(w) = worker() else { return };
-    let (onboarded, playing) = this
-        .read_with(cx, |this, _| (this.settings.is_onboarded(), matches!(this.screen, Screen::Play(_))))
-        .unwrap_or((false, false));
+    let (onboarded, playing, left) = this
+        .read_with(cx, |this, _| {
+            (this.settings.is_onboarded(), matches!(this.screen, Screen::Play(_)), this.accounts_left)
+        })
+        .unwrap_or((false, false, 0));
     if !onboarded {
         return;
     }
     if playing {
         let st = w.status().await;
         let _ = this.update(cx, |this, cx| {
+            if this.accounts_left != left || this.switching {
+                return;
+            }
             let prev_err = this.error.clone();
             match st {
                 Ok(status) => {
@@ -10530,6 +10570,9 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
     );
     let mut count_changed = false;
     let _ = this.update(cx, |this, cx| {
+        if this.accounts_left != left || this.switching {
+            return;
+        }
         if let Ok(ident) = result.2 {
             this.identity = Some(ident);
         }
@@ -10538,8 +10581,10 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
         {
             this.set_vault(vs);
         }
-        if let Ok(acc) = result.4 {
-            this.account_sync = acc;
+        if let Ok(acc) = result.4
+            && this.account_reported(acc, left, cx)
+        {
+            return;
         }
         if let Ok(ps) = result.5 {
             let active = ps.active;

@@ -105,7 +105,7 @@ impl Settings {
         self.save_in(&DATA_DIR, vault_configured)
     }
 
-    fn save_in(&self, dir: &Path, vault_configured: bool) -> Result<(), String> {
+    pub(crate) fn save_in(&self, dir: &Path, vault_configured: bool) -> Result<(), String> {
         let to_write = if vault_configured {
             personal_files::strip_for_vault(self)
         } else {

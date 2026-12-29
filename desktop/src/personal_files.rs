@@ -130,16 +130,31 @@ fn holds(account: &HashMap<String, Value>, key: &str, local: &Value) -> bool {
     let Some(copy) = account.get(key) else {
         return false;
     };
-    let as_new = |field: &str| stamp(copy, field).unwrap_or(0) >= stamp(local, field).unwrap_or(0);
     if key.starts_with("watch:") {
-        as_new("updatedAt")
+        holds_position(copy, local)
     } else if key.starts_with("shelf:") {
-        as_new("visitedAt")
+        stamp(copy, "visitedAt").unwrap_or(0) >= stamp(local, "visitedAt").unwrap_or(0)
     } else if key.starts_with("source:") {
         local["alias"].as_str().is_none_or(|alias| alias.is_empty() || copy["alias"] == alias)
     } else {
         true
     }
+}
+
+/// Whether nothing is lost when the watch row `copy` of the account replaces the plain row `local`: it is newer, or as
+/// old with the same position. The apps do not show a row without a duration, so that one replaces only its own kind.
+fn holds_position(copy: &Value, local: &Value) -> bool {
+    let read = |row: &Value| {
+        let field = |name: &str| row[name].as_u64().unwrap_or(0);
+        let duration = field("durationMs");
+        // The account stores no position after the end.
+        let position = if duration > 0 { field("positionMs").min(duration) } else { field("positionMs") };
+        (stamp(row, "updatedAt").unwrap_or(0), position, duration)
+    };
+    let (copy_at, copy_position, copy_duration) = read(copy);
+    let (local_at, local_position, local_duration) = read(local);
+    (copy_duration > 0 || local_duration == 0)
+        && (copy_at > local_at || (copy_at == local_at && copy_position == local_position))
 }
 
 fn source_record(source: &SourceSpec) -> (String, Value) {

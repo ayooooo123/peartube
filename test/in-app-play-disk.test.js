@@ -225,7 +225,7 @@ function movableClock(t) {
   let skew = 0
   t.mock.method(Date, 'now', () => now() + skew)
   return {
-    skip: (ms) => (skew += ms),
+    advance: (ms) => (skew += ms),
     async pass(done, ms = 20_000) {
       const end = now() + ms
       while (!(await done()) && now() < end) {
@@ -344,7 +344,7 @@ test('a resume gives the player its time to settle again', { timeout: 180_000 },
   const { node, media, refs, disk } = await openTv(t, { film: blocks })
   const clock = movableClock(t)
   await play(media, refs.film)
-  clock.skip(60_000)
+  clock.advance(60_000)
   media.suspend()
   disk.free = 900 * MiB
   media.resume()
@@ -457,7 +457,7 @@ test(
     disk.free = 1900 * MiB
     await media.close(handle)
     await sleep(3000)
-    clock.skip(11 * 60_000)
+    clock.advance(11 * 60_000)
     await sleep(2000)
     assert.equal(await held(node, refs.film), blocks, 'the cast still reads the film')
     endCast()
@@ -501,7 +501,7 @@ test('a close counts for ten minutes, not for ever', { timeout: 180_000 }, async
   await media.close(await play(media, refs.old))
   await sleep(2500)
   const handle = await play(media, refs.film)
-  clock.skip(11 * 60_000)
+  clock.advance(11 * 60_000)
   await sleep(1500)
   // Something other than a player reads the old film now.
   await node.resolveBlob(Buffer.from(refs.old.blobs, 'hex'), { blob: refs.old.blob })

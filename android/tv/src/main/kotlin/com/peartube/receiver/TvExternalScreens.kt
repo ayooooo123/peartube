@@ -293,15 +293,29 @@ fun TvSourcesPickerOverlay(model: TvModel) {
                             .padding(18.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text("No playable releases found", color = TvInk, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        val looking = searchState.stillLooking
                         Text(
-                            "Embedded BitTorrent and PearTube's P2P magnet index work out of the box. Configure a Debrid provider, Indexer, or Usenet bridge in Providers for additional releases.",
+                            if (looking) "Still looking for copies…" else "No playable releases found",
+                            color = TvInk,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            if (looking) {
+                                "PearTube is still connecting to relays. This can take a few seconds after the app starts."
+                            } else {
+                                "Embedded BitTorrent and PearTube's P2P magnet index work out of the box. Configure a Debrid provider, Indexer, or Usenet bridge in Providers for additional releases."
+                            },
                             color = TvDim,
                             fontSize = 13.sp,
                         )
-                        TvFocusButton("Configure Providers", primary = true, onClick = {
-                            model.openTabFromOverlay(TvTab.Providers)
-                        })
+                        if (looking) {
+                            TvFocusButton("Retry", primary = true, onClick = model::refreshSourcesPicker)
+                        } else {
+                            TvFocusButton("Configure Providers", primary = true, onClick = {
+                                model.openTabFromOverlay(TvTab.Providers)
+                            })
+                        }
                     }
                 }
             }

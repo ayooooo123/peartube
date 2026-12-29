@@ -410,9 +410,14 @@ data class TvPromptReadinessStep(
     val promptReady: Boolean = false,
 )
 
+/** How long an empty sources answer waits for relays that connect late, as after a cold start. */
+private const val LATE_RELAY_SECONDS = 20
+
 data class TvExternalSearchState(
     val target: TvExternalSourcesTarget? = null,
     val busy: Boolean = false,
+    /** The answer was empty, but the engine still asks each relay that connects. */
+    val stillLooking: Boolean = false,
     val result: ExternalSearchResult? = null,
     val error: String? = null,
     val resolvingCandidateId: String? = null,
@@ -4729,7 +4734,9 @@ class TvModel(
                         explicitStartPositionMs = explicitStartPositionMs,
                     )
                 }.onFailure { err ->
-                    _notice.value = err.message ?: "No instant match; checking all sources…"
+                    // Finding no stream ends only this quick look: the picker below searches on.
+                    _notice.value = err.message?.takeUnless { it.startsWith("No streams found") }
+                        ?: "No instant match; checking all sources…"
                     openSourcesPicker(
                         id = id,
                         imdbId = imdbId,
@@ -4778,7 +4785,7 @@ class TvModel(
 
     fun refreshSourcesPicker() {
         val target = _externalSearchState.value.target ?: return
-        _externalSearchState.value = _externalSearchState.value.copy(busy = true, error = null)
+        _externalSearchState.value = _externalSearchState.value.copy(busy = true, stillLooking = false, error = null)
         runExternalSourcesSearch(target)
     }
 
@@ -4806,8 +4813,19 @@ class TvModel(
             )
             if (_externalSearchState.value.target != target) return@launch
             res.onSuccess { sr ->
+                val empty = { state: TvExternalSearchState ->
+                    state.result?.let { it.peartube.isEmpty && it.candidates.all { c -> c.rejected } } == true
+                }
                 _externalSearchState.value = _externalSearchState.value.copy(busy = false, result = sr, error = null)
+                    .let { it.copy(stillLooking = empty(it)) }
                 showLatePickerHits()
+                // A relay that connects now answers the same lookup, and no update has to tell of it.
+                for (second in 1..LATE_RELAY_SECONDS) {
+                    if (!empty(_externalSearchState.value)) break
+                    delay(1_000)
+                    showLatePickerHits()
+                }
+                _externalSearchState.value = _externalSearchState.value.copy(stillLooking = false)
             }.onFailure { err ->
                 _externalSearchState.value = _externalSearchState.value.copy(
                     busy = false,

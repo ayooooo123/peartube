@@ -378,10 +378,16 @@ private fun LibraryAlbumPeekContent(
 ) {
     val haptics = LocalHapticFeedback.current
     val albumTitle = album.album.ifBlank { album.title }
-    val (stateLabel, savedAll) = remember(album, catalog) { tileStateLabel(catalog.albumByKey(album.key) ?: album) }
+    val tracks = remember(album, catalog) { catalog.asListed(album.toTrackItems()) }
+    // About the songs that the buttons play: the album can have other rows by now.
+    val (stateLabel, savedAll) = remember(album, tracks) {
+        val songs = tracks.map { it.entry }
+        val shown = album.items.zip(songs) { item, song -> item.copy(entry = song) }
+        val isPartial = songs.any { !isSaved(it) && it.cachedBytes > 0L }
+        tileStateLabel(album.copy(items = shown, saved = songs.count(::isSaved), partial = isPartial))
+    }
     val glowHue = ((album.hue % 360) + 360) % 360
     val topGlow = Color.hsl(glowHue.toFloat(), 0.56f, 0.24f, alpha = 0.45f)
-    val tracks = remember(album, catalog) { catalog.asListed(album.toTrackItems()) }
 
     Column(modifier = Modifier.fillMaxWidth()) {
         Box(

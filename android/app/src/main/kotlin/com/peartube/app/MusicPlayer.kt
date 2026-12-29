@@ -1157,12 +1157,16 @@ class MusicPlayerController(
     private fun asInLibrary(items: List<TrackItem>): List<TrackItem> =
         items.map { item -> if (item.isExternalStream) item else library.find(item.entry)?.let { item.copy(entry = it) } ?: item }
 
-    /** [startIndex] is the song that the user tapped, or -1 when the user started the whole list. */
+    /**
+     * [startIndex] is the song that the user tapped, or -1 when the user started the whole list. Without [isTap] it is
+     * only the song to start at.
+     */
     fun playTrackList(
         items: List<TrackItem>,
         startIndex: Int = 0,
         sourceLabel: String = "",
         shuffleOn: Boolean? = null,
+        isTap: Boolean = startIndex >= 0,
     ) {
         if (items.isEmpty()) return
         val step = MusicQueue.playList(_state.value, asInLibrary(items), startIndex, sourceLabel, shuffleOn, random = shuffleRandom)
@@ -1179,7 +1183,7 @@ class MusicPlayerController(
         _state.value = step.state.copy(autoplayLoading = false)
         persist(step.state)
         if (step.openTrack != null) {
-            val isExplicitTrackPick = sourceLabel != GLOBAL_RADIO_SOURCE_LABEL && startIndex >= 0
+            val isExplicitTrackPick = sourceLabel != GLOBAL_RADIO_SOURCE_LABEL && isTap
             openAndPlay(
                 track = step.openTrack,
                 seekMs = 0L,
@@ -1205,11 +1209,13 @@ class MusicPlayerController(
         add: (MusicState, List<TrackItem>) -> QueueStep,
     ): Boolean {
         if (items.isEmpty()) return false
+        val songs = asInLibrary(items)
         if (!_state.value.hasQueue) {
-            playTrackList(items, -1, sourceLabel.ifBlank { items.first().album })
+            // Shuffle mixes only the songs after the first one that a device may have.
+            val first = songs.indexOfFirst { !noDeviceHasIt(it.entry) }
+            playTrackList(songs, first, sourceLabel.ifBlank { items.first().album }, isTap = false)
             return _state.value.hasQueue
         }
-        val songs = asInLibrary(items)
         showAdded(add(_state.value, songs).state)
         val canPlay = songs.any { !noDeviceHasIt(it.entry) }
         if (!canPlay) onNotice(NONE_HERE)
@@ -1232,9 +1238,7 @@ class MusicPlayerController(
      * as it is; a queue that has nothing open stops and says why.
      */
     private fun advance(step: QueueStep, byUser: Boolean) {
-        // A song that ended keeps its handle, but nothing polls it any more.
-        val isSongOpen = pollJob?.isActive == true || openJob?.isActive == true
-        if (byUser && step.noneLeft && isSongOpen && _state.value.error == null) {
+        if (byUser && step.noneLeft && isSongOpen() && _state.value.error == null) {
             onNotice(NONE_LEFT)
             return
         }
@@ -1249,6 +1253,19 @@ class MusicPlayerController(
             closeHandle()
             onPlaybackActiveChanged(false)
         }
+    }
+
+    /** A song that ended keeps its handle, but nothing polls it any more. */
+    private fun isSongOpen() = pollJob?.isActive == true || openJob?.isActive == true
+
+    /**
+     * The search for more songs was called off. When a song had ended and the player waited for the search, the queue
+     * now ends as it does without autoplay.
+     */
+    private fun endRefillWait() {
+        val waited = goOnAfterRefill && _state.value.playing && !isSongOpen()
+        goOnAfterRefill = false
+        if (waited) advance(MusicQueue.next(_state.value, userTriggered = false), byUser = false)
     }
 
     fun togglePlayPause() {
@@ -1377,6 +1394,7 @@ class MusicPlayerController(
         } else {
             autoplayJob?.cancel()
             autoplayJob = null
+            endRefillWait()
         }
     }
 
@@ -1430,6 +1448,7 @@ class MusicPlayerController(
         val next = MusicQueue.clearUpNext(_state.value).copy(autoplayLoading = false)
         _state.value = next
         persist(next)
+        endRefillWait()
     }
 
     /**
@@ -1763,13 +1782,15 @@ class MusicPlayerController(
             val fetched = try {
                 fetchAutoplayTracks(seed, existingIds)
             } catch (e: Exception) {
-                if (e is CancellationException) throw e
+                // A search that gave up by itself, such as at a time limit, found nothing.
+                ensureActive()
                 emptyList()
             }
             withContext(Dispatchers.Main.immediate + NonCancellable) {
                 val latest = _state.value
                 if (!latest.hasQueue || !latest.autoplay) {
                     _state.value = latest.copy(autoplayLoading = false)
+                    endRefillWait()
                     return@withContext
                 }
                 showAdded(MusicQueue.appendAutoplay(latest, asInLibrary(fetched)).copy(autoplayLoading = false))

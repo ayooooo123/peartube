@@ -83,6 +83,7 @@ import kotlin.concurrent.thread
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
 import kotlin.coroutines.resume
+import kotlin.random.Random
 
 /**
  * A library song that no device has right now: what the lists say, what the player offers, and what Shuffle does.
@@ -109,6 +110,7 @@ class SongWithNoDeviceTest {
         fun call(method: String, params: JSONObject, continuation: Continuation<Any?>): Any? {
             calls += method
             if (method == "warm") warmed += params.getString("key")
+            if (method == "setPlayerActive") playerActive = params.getBoolean("active")
             return when (method) {
                 "status", "start" -> JSONObject()
                 "identity" -> JSONObject().put("channel", account ?: throw WorkerException("no account in this test"))
@@ -124,6 +126,9 @@ class SongWithNoDeviceTest {
             @Volatile var library: List<JSONObject> = emptyList()
             val calls = CopyOnWriteArrayList<String>()
             @Volatile var account: String? = null
+
+            /** Whether the app last said that music plays. The phone may sleep when it does not. */
+            @Volatile var playerActive = false
 
             /** While true, a call for the list waits in [heldLists] until the test answers it. */
             @Volatile var holdLists = false
@@ -801,8 +806,20 @@ class SongWithNoDeviceTest {
         assertTrue("the device left", exists(nobody) && !exists(notHere))
     }
 
-    /** Song 1 plays and no device has Song 2. Only after the [presses] does autoplay find Song 3, or nothing. */
-    private fun whileAutoplayLooksForSongs(vararg presses: () -> Unit, finds: Boolean = true) {
+    @Test fun thePreviewSpeaksOfTheSongsThatItPlays() {
+        start(devicesHaveIt(1, 1))
+        model.openPeek(PeekTarget.LibraryAlbum(model.catalog.value.albums.single()))
+        pass(600)
+        fun savedRelease() = otherRelease(1).put("local", true).put("cachedBytes", 1_000_000L).put("playable", true)
+        library(devicesHaveIt(1, 1), savedRelease(), notLookedUp(2))
+        assertEquals("the album has another song now", 2, model.catalog.value.albums.single().items.size)
+        assertTrue("Play opens the song that is not here", exists(hasText("1 track · Not on this phone")))
+        library(nobodyHasIt(1), savedRelease(), notLookedUp(2))
+        assertTrue("Play opens the saved release", exists(hasText("1 track · Saved on device")))
+    }
+
+    /** Song 1 plays, no device has Song 2, and autoplay looks for songs. It finds Song 3, or nothing, at the count down. */
+    private fun startAutoplaySearch(finds: Boolean): CountDownLatch {
         holders += listOf("A-1", "B-3")
         start(notLookedUp(1), notLookedUp(2), notLookedUp(3, album = "B"))
         if (model.musicState.value.autoplay) model.music.toggleAutoplay()
@@ -816,6 +833,12 @@ class SongWithNoDeviceTest {
             throw IOException("no network in this test")
         }
         model.music.toggleAutoplay()
+        return answer
+    }
+
+    /** Only after the [presses] does autoplay find Song 3, or nothing. */
+    private fun whileAutoplayLooksForSongs(vararg presses: () -> Unit, finds: Boolean = true) {
+        val answer = startAutoplaySearch(finds)
         presses.forEach { it() }
         assertTrue("autoplay looks for songs", model.musicState.value.autoplayLoading)
         answer.countDown()
@@ -835,6 +858,75 @@ class SongWithNoDeviceTest {
         assertEquals("the queue says why it stops", noneLeft, model.musicState.value.error)
         assertFalse("nothing plays or loads", model.musicState.value.playing || model.musicState.value.buffering)
         assertEquals(listOf("A-1"), opened)
+    }
+
+    /** Song 1 has ended and the player waits for autoplay when [callOff] ends the search. */
+    private fun assertTheQueueStops(why: String?, callOff: () -> Unit) {
+        val answer = startAutoplaySearch(finds = true)
+        endSong1()
+        pass(600)
+        assertTrue("autoplay looks for songs", model.musicState.value.autoplayLoading)
+        assertTrue("the phone stays awake", Engine.playerActive)
+        callOff()
+        answer.countDown()
+        pass(1_000)
+        assertFalse("nothing plays or loads", model.musicState.value.playing || model.musicState.value.buffering)
+        assertTrue("the queue is at its end", model.musicState.value.finished)
+        assertEquals(why, model.musicState.value.error)
+        assertFalse("the phone may sleep", Engine.playerActive)
+        assertEquals(listOf("A-1"), opened)
+    }
+
+    @Test fun clearAfterTheLastSongEndedStopsTheQueue() = assertTheQueueStops(why = null) { model.music.clearUpNext() }
+
+    @Test fun autoplayOffAfterTheLastSongEndedStopsTheQueue() =
+        assertTheQueueStops(why = noneLeft) { model.music.toggleAutoplay() }
+
+    @Test fun clearWhileASongPlaysOnlyEmptiesTheList() {
+        val answer = startAutoplaySearch(finds = true)
+        model.music.clearUpNext()
+        assertEquals("nothing is up next", 0, model.musicState.value.upNextCount)
+        answer.countDown()
+        pass(1_000)
+        assertTrue("Song 1 plays on", playing("A-1") && model.musicState.value.playing)
+        assertFalse(model.musicState.value.finished)
+        assertTrue("the phone stays awake", Engine.playerActive)
+        assertEquals(listOf("A-1"), opened)
+    }
+
+    /** What plays, and then what follows, after [play] on an empty player with Shuffle on, for ten fixed seeds. */
+    private fun ordersWithShuffleOn(play: () -> Unit): List<List<String>> = (0 until 10).map { seed ->
+        model.music.stopMusic()
+        if (!model.musicState.value.shuffle) model.music.toggleShuffle()
+        model.music.shuffleRandom = Random(seed)
+        play()
+        model.musicState.value.let { state -> state.orderedTracks.drop(state.index).map { it.key } }
+    }
+
+    @Test fun playNextOnAnEmptyPlayerStartsAtTheFirstSongAlsoWithShuffleOn() {
+        start(notLookedUp(1), notLookedUp(2), notLookedUp(3), notLookedUp(4), notLookedUp(5))
+        val songs = model.catalog.value.allTracks.map { it.toTrackItem() }.sortedBy { it.key }
+        fun assertStartsAt(first: String) {
+            val adds = listOf(
+                "Play next" to { model.music.playNext(songs, "Album A"); Unit },
+                "Add to queue" to { model.music.playLast(songs, "Album A"); Unit },
+            )
+            for ((name, add) in adds) {
+                val orders = ordersWithShuffleOn(add)
+                assertEquals("$name starts at", List(10) { first }, orders.map { it.first() })
+                assertTrue("$name shuffles the rest", orders.distinct().size > 1)
+            }
+        }
+        assertStartsAt("A-1")
+        library(nobodyHasIt(1), notLookedUp(2), notLookedUp(3), notLookedUp(4), notLookedUp(5))
+        assertStartsAt("A-2")
+    }
+
+    @Test fun shufflePlayStillStartsAtAnySong() {
+        start(notLookedUp(1), notLookedUp(2), notLookedUp(3), notLookedUp(4), notLookedUp(5))
+        val songs = model.catalog.value.allTracks.map { it.toTrackItem() }.sortedBy { it.key }
+        val orders = ordersWithShuffleOn { model.music.playTrackList(songs, -1, "Album A", shuffleOn = true) }
+        assertTrue("the first song differs: $orders", orders.map { it.first() }.distinct().size > 1)
     }
 
     @Test fun nextWhileASongPlaysKeepsItWhenAutoplayFindsNothing() {

@@ -206,7 +206,8 @@ class IpcByteSourceLostHandleTest {
     /** Cancels the read whose open [number] is still without a reply, then lets the reply come. */
     private suspend fun cancelDuringOpen(number: Int, engine: FakeEngine, bridge: EngineBridge, source: IpcByteSource) = coroutineScope {
         val read = async(Dispatchers.IO) { source.chunkAt(9) }
-        val reply = withTimeout(GUARD_MS) { engine.heldReply.await() }
+        val reply = withTimeoutOrNull(GUARD_MS) { engine.heldReply.await() }
+            ?: throw AssertionError("the source did not send open $number")
         val cancel = async(Dispatchers.IO) { source.cancel() }
         val answer = withTimeoutOrNull(GUARD_MS) {
             cancel.await()

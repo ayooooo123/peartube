@@ -79,6 +79,7 @@ import com.peartube.app.WatchProgress
 import com.peartube.app.imdbBackdropUrl
 import com.peartube.app.imdbPosterUrl
 import com.peartube.app.isDownloading
+import com.peartube.app.firstToPlay
 import com.peartube.app.isSaved
 import com.peartube.app.plural
 import com.peartube.app.primaryEntryForVideo
@@ -473,7 +474,7 @@ private fun LibraryAlbumPeekContent(
                 onClick = {
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                     if (tracks.isNotEmpty()) {
-                        model.music.playTrackList(tracks, 0, albumTitle, shuffleOn = false)
+                        model.music.playTrackList(tracks, tracks.firstToPlay(), albumTitle, shuffleOn = false)
                     }
                     onDismiss()
                 },
@@ -505,7 +506,7 @@ private fun LibraryAlbumPeekContent(
                     enabled = tracks.isNotEmpty(),
                     onClick = {
                         if (tracks.isNotEmpty()) {
-                            model.music.playTrackList(tracks, 0, albumTitle, shuffleOn = true)
+                            model.music.playTrackList(tracks, tracks.firstToPlay(), albumTitle, shuffleOn = true)
                         }
                         onDismiss()
                     },
@@ -1462,7 +1463,7 @@ private fun TonightsPickCardBody(
                         is PickCandidate.LibAlbum -> {
                             val tracks = pick.album.toTrackItems()
                             if (tracks.isNotEmpty()) {
-                                model.music.playTrackList(tracks, 0, titleText, shuffleOn = false)
+                                model.music.playTrackList(tracks, tracks.firstToPlay(), titleText, shuffleOn = false)
                             } else {
                                 onOpenAlbum(pick.album.key)
                             }

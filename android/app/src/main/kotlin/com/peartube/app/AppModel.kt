@@ -1603,6 +1603,16 @@ class AppModel(private val app: Application) {
         onTrackFeedback = { track, kind ->
             handleMusicTrackFeedback(track, kind)
         },
+        online = ::isOnline,
+        onLibrarySongRead = { key, answered ->
+            if (answered) {
+                if (noDevice.answered(key)) refreshes.trySend(Unit)
+            } else if (isOnline()) {
+                // The lookup of this try has a verdict by now, and the engine does not announce it.
+                noDevice.tried(key)
+                refreshes.trySend(Unit)
+            }
+        },
     )
     val musicState: StateFlow<MusicState> = music.state
 
@@ -2170,11 +2180,15 @@ class AppModel(private val app: Application) {
         recentSearches.value = emptyList()
     }
 
-    fun openSearchFor(term: String, askRelays: Boolean = false) {
+    /** Searches for the song [track] by its artist and title. It only searches: the user picks what to play or save. */
+    fun findAnotherCopy(track: TrackItem) =
+        openSearchFor("${track.artist} ${track.title}".trim(), askRelays = true, scope = SearchScope.Music)
+
+    fun openSearchFor(term: String, askRelays: Boolean = false, scope: SearchScope? = null) {
         previewPlayer.stop()
         query.value = term
         recordRecentSearch(term)
-        searchScope.value = if (term.trim().startsWith("@")) SearchScope.Creators else scopeForSearchEntry()
+        searchScope.value = scope ?: if (term.trim().startsWith("@")) SearchScope.Creators else scopeForSearchEntry()
         currentRoom.value = Room.Search
         showMusicPlayer.value = false
         cinemaDetailItem.value = null
@@ -5944,6 +5958,7 @@ class AppModel(private val app: Application) {
     private val starts = Channel<Settings>(Channel.UNLIMITED)
     private val refreshes = Channel<Unit>(Channel.CONFLATED)
     private val lookups = RunningLookups()
+    private val noDevice = NoDeviceSongs()
     private var lookupEnds: Job? = null
 
     init {
@@ -6186,12 +6201,25 @@ class AppModel(private val app: Application) {
         registerScreenOffReceiver()
     }
 
+    private fun isOnline(): Boolean =
+        runCatching { app.getSystemService(ConnectivityManager::class.java)?.activeNetwork != null }.getOrDefault(true)
+
+    private fun networkChanged() {
+        noDevice.networkChanged()
+        publish(noDevice.shown(entries.value))
+    }
+
     private fun registerNetworkRecoveryCallback() {
         runCatching {
             val cm = app.getSystemService(ConnectivityManager::class.java) ?: return
             cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onLost(network: Network) {
+                    scope.launch { networkChanged() }
+                }
+
                 override fun onAvailable(network: Network) {
                     scope.launch {
+                        networkChanged()
                         if (!status.value?.apiUrl.isNullOrBlank()) {
                             loopbackApi.resumeJobs()
                             refreshAcquireJobs()
@@ -13100,19 +13128,20 @@ class AppModel(private val app: Application) {
     /** Puts a list from the engine on screen. When a lookup in it is overdue, ends it and asks the engine again. */
     private fun showEntries(loaded: List<Entry>) {
         fun now() = android.os.SystemClock.elapsedRealtime()
-        fun publish(list: List<Entry>) {
-            entries.value = list
-            music.refreshEntries(list)
-        }
-        publish(lookups.read(loaded, now()))
+        publish(noDevice.read(lookups.read(loaded, now())))
         lookupEnds?.cancel()
         lookupEnds = scope.launch {
             while (true) {
                 delay(lookups.nextEndIn(now()) ?: break)
-                publish(lookups.ended(entries.value, now()))
+                publish(noDevice.shown(lookups.ended(entries.value, now())))
                 refreshes.trySend(Unit)
             }
         }
+    }
+
+    private fun publish(list: List<Entry>) {
+        entries.value = list
+        music.refreshEntries(list)
     }
 
     private suspend fun refresh() {

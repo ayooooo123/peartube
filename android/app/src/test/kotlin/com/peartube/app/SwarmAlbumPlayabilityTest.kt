@@ -172,7 +172,7 @@ class SwarmAlbumPlayabilityTest {
         assertEquals("The Matrix", catalog.movies[0].title)
 
         val remoteAlbumTile = catalog.albums.first { it.album == "Steal This Album!" }
-        assertEquals("Streams over swarm" to false, tileStateLabel(remoteAlbumTile))
+        assertEquals("Not on this phone" to false, tileStateLabel(remoteAlbumTile))
 
         // Saved song lookup must NOT bind to excluded locked/unplayable Toxicity track.
         val savedSong = SavedSongRecord(
@@ -241,7 +241,7 @@ class SwarmAlbumPlayabilityTest {
     }
 
     @Test
-    fun hidesSettledUnseededSwarmAlbumsAndNeverBadgesThemSwarm() {
+    fun listsSettledUnseededSwarmAlbumsAndSaysThatNoDeviceHasThem() {
         val deadSettled = albumEntry(
             key = "channel:${"a".repeat(64)}/mb:soadtox:s01e01",
             id = "mb:soadtox:s01e01",
@@ -272,23 +272,11 @@ class SwarmAlbumPlayabilityTest {
         )
 
         val catalog = LibraryCatalog.build(listOf(deadSettled, partialCacheSettled))
-        val albumNames = catalog.albums.map { it.album }
-        assertFalse("Settled 0-seeder album must not appear in library albums", "Toxicity" in albumNames)
-        assertFalse("Settled partial-cache 0-seeder album must not appear", "Mezmerize" in albumNames)
-        assertTrue(catalog.allTracks.none { it.item.entry.id == deadSettled.id })
-        assertTrue(catalog.allTracks.none { it.item.entry.id == partialCacheSettled.id })
+        assertEquals(setOf("Toxicity", "Mezmerize"), catalog.albums.map { it.album }.toSet())
+        for (album in catalog.albums) assertEquals("No device has it right now" to false, tileStateLabel(album))
 
-        val deadTile = LibraryTile(
-            key = "album:mb:soadtox",
-            kind = LibraryKind.Album,
-            title = "System of a Down · Toxicity",
-            artist = "System of a Down",
-            album = "Toxicity",
-            items = listOf(TileItem(entry = deadSettled, season = 1, episode = 1)),
-        )
-        val (state, saved) = tileStateLabel(deadTile)
-        assertEquals("Unavailable", state)
-        assertFalse(saved)
+        val film = deadSettled.copy(key = "film", id = "imdb:tt0133093", season = null, episode = null, music = null)
+        assertTrue("a film that nobody has stays hidden", LibraryCatalog.build(listOf(film)).movies.isEmpty())
     }
 
     @Test
@@ -313,7 +301,7 @@ class SwarmAlbumPlayabilityTest {
             "Steal This Album!" in catalog.albums.map { it.album },
         )
         val tile = catalog.albums.first { it.album == "Steal This Album!" }
-        assertEquals("Streams over swarm" to false, tileStateLabel(tile))
+        assertEquals("Not on this phone" to false, tileStateLabel(tile))
     }
 
     @Test
@@ -355,7 +343,7 @@ class SwarmAlbumPlayabilityTest {
             tileStateLabel(catalog.albums.first { it.album == "Local Album" }),
         )
         assertEquals(
-            "Streams over swarm" to false,
+            "Not on this phone" to false,
             tileStateLabel(catalog.albums.first { it.album == "Seeded Album" }),
         )
     }

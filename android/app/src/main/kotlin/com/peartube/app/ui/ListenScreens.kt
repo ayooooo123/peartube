@@ -104,7 +104,10 @@ import com.peartube.app.MUSIC_MOODS
 import com.peartube.app.canonicalSongId
 import com.peartube.app.downloadingLabel
 import com.peartube.app.isDownloading
-import com.peartube.app.isPlayableMusicEntry
+import com.peartube.app.isListedSong
+import com.peartube.app.firstToPlay
+import com.peartube.app.noDeviceHasIt
+import com.peartube.app.unsavedLabel
 import com.peartube.app.isSaved
 import com.peartube.app.isYt
 import com.peartube.app.plural
@@ -159,7 +162,7 @@ private fun albumSongId(track: TrackItem) =
  */
 internal fun isAlbumLiked(album: LibraryTile, likedIds: Set<String>): Boolean {
     return likedIds.isNotEmpty() && album.items.any {
-        isPlayableMusicEntry(it.entry) && albumSongId(TrackRow(album, it).toTrackItem()) in likedIds
+        isListedSong(it.entry) && albumSongId(TrackRow(album, it).toTrackItem()) in likedIds
     }
 }
 
@@ -308,7 +311,9 @@ private fun MusicAlbumRow(album: LibraryTile, onOpen: () -> Unit, onLongClick: (
     val (state, _) = tileStateLabel(album)
     // One state per row: the pear, except for a locked or unavailable album, which says so instead.
     val ripeness = albumRipeness(album, state)
+    val noDevice = album.items.count { noDeviceHasIt(it.entry) }
     val subLine = listOfNotNull(
+        "$noDevice of ${album.items.size} with no device right now".takeIf { noDevice in 1 until album.items.size },
         album.artist.takeIf { it.isNotBlank() },
         album.year?.takeIf { it.isNotBlank() },
         state.takeIf { ripeness == null },
@@ -696,7 +701,7 @@ fun ListenScreen(
                                             onPlay = {
                                                 val list = album.toTrackItems()
                                                 if (list.isNotEmpty()) {
-                                                    model.music.playTrackList(list, 0, album.album.ifBlank { album.title }, shuffleOn = false)
+                                                    model.music.playTrackList(list, list.firstToPlay(), album.album.ifBlank { album.title }, shuffleOn = false)
                                                 }
                                             },
                                             onLongClick = {
@@ -1026,6 +1031,15 @@ fun ListenScreen(
                             modifier = Modifier.padding(horizontal = edgePad, vertical = 6.dp),
                         )
                     }
+                    val noDevice = remember(tracks) { tracks.count { noDeviceHasIt(it.entry) } }
+                    if (noDevice > 0) {
+                        Text(
+                            text = "$noDevice with no device right now",
+                            color = Dim,
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(horizontal = edgePad, vertical = 6.dp),
+                        )
+                    }
                     if (tracks.isEmpty()) {
                         Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                             Text(
@@ -1113,6 +1127,15 @@ fun ListenScreen(
     }
 }
 
+/** Where the song [entry] is, in words. The pear beside it already says that a song is not here, so this does not. */
+private fun songStateLabel(entry: Entry, ripeness: Ripeness?): String? = when {
+    entry.locked -> "Subscriber pass needed"
+    !isListedSong(entry) -> "Unavailable"
+    isDownloading(entry) -> downloadingLabel(listOf(entry))
+    isSaved(entry) -> null
+    else -> unsavedLabel(entry).takeIf { ripeness == null || it != "Not on this phone" }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FlatTrackRow(
@@ -1177,18 +1200,12 @@ private fun FlatTrackRow(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+            val ripeness = musicRipeness(row.entry)
             val metaLine = listOfNotNull(
                 row.effectiveQualityLabel,
                 row.size.takeIf { it > 0L }?.let { formatBytes(it) },
-                when {
-                    row.entry.locked -> "Subscriber pass needed"
-                    !isPlayableMusicEntry(row.entry) -> "Unavailable"
-                    isDownloading(row.entry) -> downloadingLabel(listOf(row.entry))
-                    !isSaved(row.entry) -> "Streams over swarm"
-                    else -> null
-                },
+                songStateLabel(row.entry, ripeness),
             ).joinToString(" · ")
-            val ripeness = musicRipeness(row.entry)
             if (metaLine.isNotEmpty() || ripeness != null) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (metaLine.isNotEmpty()) {
@@ -1287,7 +1304,7 @@ fun AlbumDetailScreen(
         }
     }
 
-    val playableItems = remember(album) { album.items.filter { isPlayableMusicEntry(it.entry) } }
+    val playableItems = remember(album) { album.items.filter { isListedSong(it.entry) } }
     val trackItems = remember(album, playableItems) { playableItems.map { TrackRow(album, it).toTrackItem() } }
     val albumEntries = remember(playableItems) { playableItems.map { it.entry } }
     val albumDownloading = albumEntries.filter { isDownloading(it) }
@@ -1398,7 +1415,7 @@ fun AlbumDetailScreen(
                                 shape = PillShape,
                                 onClick = {
                                     if (trackItems.isNotEmpty()) {
-                                        model.music.playTrackList(trackItems, 0, albumTitle, shuffleOn = false)
+                                        model.music.playTrackList(trackItems, trackItems.firstToPlay(), albumTitle, shuffleOn = false)
                                     }
                                 },
                                 modifier = Modifier.heightIn(min = 48.dp),
@@ -1517,15 +1534,10 @@ fun AlbumDetailScreen(
                 val isPlaying = item.matches(activeKey)
                 val isDl = downloads.containsKey(e.key)
                 val canDelete = status?.let { it.writable && it.channel.isNotEmpty() && it.channel == e.source } == true
+                val rowRipeness = musicRipeness(e)
                 val metaParts = listOfNotNull(
                     e.music?.artist?.takeIf { it.isNotBlank() && it != album.artist },
-                    when {
-                        e.locked -> "Subscriber pass needed"
-                        !isPlayableMusicEntry(e) -> "Unavailable"
-                        isDownloading(e) -> downloadingLabel(listOf(e))
-                        !isSaved(e) -> "Streams over swarm"
-                        else -> null
-                    },
+                    songStateLabel(e, rowRipeness),
                     if (isYt(e) && !album.isYoutubeOnly) "YouTube" else null,
                     if (item.copies > 1) "${item.copies} versions" else null,
                 ).joinToString(" · ")
@@ -1583,7 +1595,6 @@ fun AlbumDetailScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        val rowRipeness = musicRipeness(e)
                         if (metaParts.isNotEmpty() || rowRipeness != null) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 if (metaParts.isNotEmpty()) {
@@ -1696,7 +1707,7 @@ fun AlbumDetailScreen(
                                     onPlay = {
                                         val list = sibling.toTrackItems()
                                         if (list.isNotEmpty()) {
-                                            model.music.playTrackList(list, 0, sibling.album.ifBlank { sibling.title }, shuffleOn = false)
+                                            model.music.playTrackList(list, list.firstToPlay(), sibling.album.ifBlank { sibling.title }, shuffleOn = false)
                                         }
                                     },
                                     onLongClick = {

@@ -41,7 +41,7 @@ import com.peartube.app.PeekTarget
 import com.peartube.app.Room
 import com.peartube.app.Screen
 import com.peartube.app.SearchScope
-import com.peartube.app.isPlayableMusicEntry
+import com.peartube.app.shuffleAllPool
 import com.peartube.app.monogram
 import com.peartube.app.plural
 import com.peartube.app.primaryEntryForVideo
@@ -152,7 +152,7 @@ internal fun SearchRoomHint(target: SearchScope, match: String?, onSelect: (Sear
 
 @Composable
 internal fun SearchArtistCard(artist: ArtistGroup, model: AppModel) {
-    val playable = remember(artist) { artist.tracks.filter { isPlayableMusicEntry(it.entry) } }
+    val playable = remember(artist) { shuffleAllPool(artist.tracks) }
     fun play(shuffle: Boolean) {
         model.music.playTrackList(playable.map { it.toTrackItem() }, 0, artist.name, shuffleOn = shuffle)
     }

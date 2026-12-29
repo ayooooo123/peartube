@@ -121,6 +121,7 @@ import com.peartube.app.isPlayableMusicEntry
 import com.peartube.app.isSaved
 import com.peartube.app.isSc
 import com.peartube.app.isYt
+import com.peartube.app.noDeviceHasIt
 import com.peartube.app.resolveStreamSaveState
 import com.peartube.shared.clock
 import com.peartube.shared.formatBytes
@@ -1063,10 +1064,18 @@ fun MusicPlayerFullScreen(
                             color = Danger,
                             fontSize = 12.sp,
                             textAlign = TextAlign.Center,
-                            maxLines = 2,
+                            maxLines = 3,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.fillMaxWidth(),
                         )
+                        // A finished queue can stop at a song that played well: its message is about the songs left.
+                        val song = live ?: track.entry
+                        if (!track.isExternalStream && !isSaved(song) && (!state.finished || noDeviceHasIt(song))) {
+                            TextButton(
+                                onClick = { model.findAnotherCopy(track) },
+                                modifier = Modifier.align(Alignment.CenterHorizontally),
+                            ) { Text("Find another copy", color = Ink) }
+                        }
                     }
 
                     // Wave 1 #2 & Law 4: Signal-Weave Scrubber (3dp hairline in 48dp touch target,

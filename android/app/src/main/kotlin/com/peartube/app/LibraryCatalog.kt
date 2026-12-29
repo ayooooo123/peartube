@@ -254,14 +254,15 @@ fun isSaved(e: Entry): Boolean = e.local
  * True when [e] carries a structurally streamable target (local/remote P2P blob or valid external
  * stream). Does not require `local` or `cachedBytes >= size` so genuine remote uncached P2P swarm
  * entries remain visible and streamable.
+ *
+ * A swarm we actually probed that reports no seeders and no complete local copy cannot play now, so the
+ * external/Discover fallback takes over. While the swarm is still 'discovering' or 'idle' (or an older engine
+ * sent no field), the structural rule holds, so a cold boot never flickers the library empty.
  */
-fun isStreamableLibraryEntry(e: Entry): Boolean {
+fun isStreamableLibraryEntry(e: Entry): Boolean = !noDeviceHasIt(e) && hasStreamTarget(e)
+
+private fun hasStreamTarget(e: Entry): Boolean {
     if (e.key.isBlank()) return false
-    // A swarm we actually probed that reports no seeders and no complete local copy is genuinely
-    // unplayable: hide it and let the external/Discover fallback take over. While the swarm is still
-    // 'discovering' or 'idle' (or an older engine sent no field), keep the structural rule so a cold boot never
-    // flickers the library empty.
-    if (e.swarmState.equals("settled", ignoreCase = true) && e.playable == false) return false
     val isP2pSource = e.sourceKind.equals("channel", ignoreCase = true) ||
         e.sourceKind.equals("watch", ignoreCase = true) ||
         // Relay catalog entries surfaced by global search are swarm announces too; treat them like a
@@ -283,6 +284,13 @@ fun isStreamableLibraryEntry(e: Entry): Boolean {
 
 /** True when [e] is playable as a music track (streamable and not encrypted/locked). */
 fun isPlayableMusicEntry(e: Entry): Boolean = !e.locked && isStreamableLibraryEntry(e)
+
+/** True when the library lists [e] as a song. A song that no device has right now stays listed, and a tap tries it. */
+fun isListedSong(e: Entry): Boolean = !e.locked && hasStreamTarget(e)
+
+/** What a list says about a song that is not saved here. It names no device: only a finished lookup knows of one. */
+fun unsavedLabel(e: Entry): String =
+    if (e.size > 0L && e.cachedBytes >= e.size) "Cached on this phone" else "Not on this phone"
 
 /** The user asked to keep this on device and it is still downloading. */
 fun isDownloading(e: Entry): Boolean = e.pinned && !e.local
@@ -368,9 +376,11 @@ fun tileFactsLine(t: LibraryTile): String {
 
 fun tileStateLabel(t: LibraryTile): Pair<String, Boolean> {
     if (t.items.isNotEmpty() && t.items.all { it.entry.locked }) return "Subscriber pass needed" to false
-    if (t.items.isEmpty() || t.items.none { !it.entry.locked && isStreamableLibraryEntry(it.entry) }) {
+    val album = t.kind == LibraryKind.Album
+    if (t.items.none { if (album) isListedSong(it.entry) else !it.entry.locked && isStreamableLibraryEntry(it.entry) }) {
         return "Unavailable" to false
     }
+    if (album && t.items.all { noDeviceHasIt(it.entry) }) return "No device has it right now" to false
     if (t.items.isNotEmpty() && t.saved == t.items.size) return "Saved on device" to true
     if (t.saved > 0 || t.partial) {
         val text = when (t.kind) {
@@ -380,7 +390,7 @@ fun tileStateLabel(t: LibraryTile): Pair<String, Boolean> {
         }
         return text to false
     }
-    return "Streams over swarm" to false
+    return (if (album) "Not on this phone" else "Streams over swarm") to false
 }
 
 /**
@@ -483,27 +493,30 @@ private data class MutableTrackRow(
     val alts: MutableList<Entry> = mutableListOf(),
 )
 
+private fun looksLikeMusic(e: Entry): Boolean =
+    e.season != null ||
+        e.music != null ||
+        e.id.startsWith("yt:") ||
+        e.id.startsWith("sc:") ||
+        e.id.startsWith("album:") ||
+        e.id.startsWith("mb:") ||
+        e.id.startsWith("discogs:")
+
+/** True when the library files [e] under music. */
+internal fun isMusicEntry(e: Entry): Boolean = looksLikeMusic(e) && !IMDB_RE.matches(e.id)
+
 fun buildTiles(entries: List<Entry>): List<LibraryTile> {
     val rawTiles = LinkedHashMap<String, RawTile>()
     for (e in entries) {
-        if (!isStreamableLibraryEntry(e)) continue
+        if (!hasStreamTarget(e)) continue
         val m = IMDB_RE.matchEntire(e.id)
-        val music = m == null && (
-            e.season != null ||
-                e.music != null ||
-                e.id.startsWith("yt:") ||
-                e.id.startsWith("sc:") ||
-                e.id.startsWith("album:") ||
-                e.id.startsWith("mb:") ||
-                e.id.startsWith("discogs:")
-            )
         val kind = when {
-            m == null && music -> LibraryKind.Album
+            m == null && looksLikeMusic(e) -> LibraryKind.Album
             m == null -> LibraryKind.Clip
             m.groupValues[2].isNotEmpty() -> LibraryKind.Series
             else -> LibraryKind.Movie
         }
-        if (kind == LibraryKind.Album && !isPlayableMusicEntry(e)) continue
+        if (if (kind == LibraryKind.Album) e.locked else noDeviceHasIt(e)) continue
         val imdbId = m?.groupValues?.get(1)
         val key = when (kind) {
             LibraryKind.Clip -> "v:${e.id}/${e.sha256}"
@@ -608,7 +621,12 @@ private fun mergeAlbums(rawAlbums: List<RawTile>): List<LibraryTile> {
                 fold(trackName(prev.entry)) == fold(trackName(item.entry))
             ) {
                 prev.copies++
-                prev.alts.add(item.entry)
+                if (noDeviceHasIt(prev.entry) && !noDeviceHasIt(item.entry)) {
+                    prev.alts.add(prev.entry)
+                    prev.entry = item.entry
+                } else {
+                    prev.alts.add(item.entry)
+                }
             } else {
                 deduped.add(MutableTrackRow(item.entry, item.season, item.episode))
             }
@@ -629,7 +647,9 @@ private fun mergeAlbums(rawAlbums: List<RawTile>): List<LibraryTile> {
             if (twin == null) {
                 true
             } else {
-                if (isSaved(row.entry) && !isSaved(twin.entry)) {
+                if ((isSaved(row.entry) && !isSaved(twin.entry)) ||
+                    (noDeviceHasIt(twin.entry) && !noDeviceHasIt(row.entry))
+                ) {
                     val tmp = twin.entry
                     twin.entry = row.entry
                     row.entry = tmp

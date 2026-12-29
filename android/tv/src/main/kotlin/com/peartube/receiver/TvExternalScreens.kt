@@ -28,11 +28,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -167,6 +169,18 @@ fun TvSourcesPickerOverlay(model: TvModel) {
     val playable = remember(result) { result?.candidates.orEmpty().filterNot { it.rejected } }
     val rejected = remember(result) { result?.candidates.orEmpty().filter { it.rejected } }
     var showRejected by remember(target) { mutableStateOf(false) }
+    val nothingFound = !searchState.busy && result != null && result.peartube.isEmpty && playable.isEmpty()
+    val lateHit = result?.peartube?.global?.firstOrNull()?.takeIf { !searchState.busy }
+    val refreshFocus = remember { FocusRequester() }
+    val lateHitFocus = remember { FocusRequester() }
+    // The empty view takes its focused button with it when it leaves: hand the focus on, or the remote loses it.
+    var emptyViewFocused by remember { mutableStateOf(false) }
+    val focusLost = !nothingFound && emptyViewFocused
+    LaunchedEffect(nothingFound) {
+        if (!focusLost) return@LaunchedEffect
+        withFrameNanos {}
+        runCatching { (if (lateHit != null) lateHitFocus else refreshFocus).requestFocus() }
+    }
 
     TvModalOverlay(
         title = "Sources · ${target.displayTitle}",
@@ -178,6 +192,7 @@ fun TvSourcesPickerOverlay(model: TvModel) {
                 label = "Refresh",
                 busy = searchState.busy,
                 onClick = model::refreshSourcesPicker,
+                modifier = Modifier.focusRequester(refreshFocus),
             )
         },
     ) {
@@ -245,7 +260,12 @@ fun TvSourcesPickerOverlay(model: TvModel) {
                             Text(hit.title, color = TvInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(tvSharedLine(hit.title, hit.size, hit.relays), color = TvDim, fontSize = 13.sp)
                         }
-                        TvFocusButton("Play", primary = true, onClick = { model.playExternalGlobalHit(hit) })
+                        TvFocusButton(
+                            "Play",
+                            primary = true,
+                            onClick = { model.playExternalGlobalHit(hit) },
+                            modifier = if (hit == lateHit) Modifier.focusRequester(lateHitFocus) else Modifier,
+                        )
                     }
                 }
             }
@@ -283,25 +303,40 @@ fun TvSourcesPickerOverlay(model: TvModel) {
                         containerColor = TvSurface,
                     )
                 }
-            } else if (!searchState.busy && result != null && result.peartube.isEmpty) {
+            } else if (nothingFound) {
                 item {
                     Column(
                         Modifier
+                            .onFocusChanged { emptyViewFocused = it.hasFocus }
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(14.dp))
                             .background(TvSurface)
                             .padding(18.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text("No playable releases found", color = TvInk, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        val looking = searchState.stillLooking
                         Text(
-                            "Embedded BitTorrent and PearTube's P2P magnet index work out of the box. Configure a Debrid provider, Indexer, or Usenet bridge in Providers for additional releases.",
+                            if (looking) "Still looking for copies…" else "No playable releases found",
+                            color = TvInk,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            if (looking) {
+                                "PearTube is still connecting to relays. This can take a few seconds after the app starts."
+                            } else {
+                                "Embedded BitTorrent and PearTube's P2P magnet index work out of the box. Configure a Debrid provider, Indexer, or Usenet bridge in Providers for additional releases."
+                            },
                             color = TvDim,
                             fontSize = 13.sp,
                         )
-                        TvFocusButton("Configure Providers", primary = true, onClick = {
-                            model.openTabFromOverlay(TvTab.Providers)
-                        })
+                        // The same buttons in both states: a swapped button drops the focus of the remote.
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            TvFocusButton("Retry", primary = true, onClick = model::refreshSourcesPicker)
+                            TvFocusButton("Configure Providers", onClick = {
+                                model.openTabFromOverlay(TvTab.Providers)
+                            })
+                        }
                     }
                 }
             }

@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use futures_util::future::{join_all, select};
 use gpui_kit::{ImageFormat, SharedString};
 use peartube::external_api::{
     CatalogTitleDetail, ExternalCandidate, ExternalSaveRequest, ExternalSearchResult,
@@ -713,9 +714,10 @@ pub fn row_time(history: &HashMap<String, TvWatchProgress>, entry: &Entry) -> Op
     history.get(&watch_row(entry, 0, 0, 0).id).map(|w| w.updated_at)
 }
 
-/// The time for a new row that replaces `row`.
-pub fn next_row_time(now: u64, cleared_at: u64, _row: Option<u64>) -> u64 {
-    now.max(cleared_at + 1)
+/// The time for a new row: later than the one that it replaces, and than the newest Clear History. The clock of
+/// another device can be ahead.
+pub fn next_row_time(now: u64, cleared_at: u64, row: Option<u64>) -> u64 {
+    now.max(cleared_at.max(row.unwrap_or(0)) + 1)
 }
 
 /// Adds the rows of the account that are newer. Returns whether there were any.
@@ -760,16 +762,17 @@ pub fn save_every(link: TvLink, vault: &VaultStatus) -> Duration {
     Duration::from_secs(if sends_history(link, vault) { 10 } else { 5 })
 }
 
-/// The position of the last save, and the place where the film resumes.
+/// The position of the last save, the place where the film resumes, and where the player was when it was sent there.
 #[derive(Default)]
 pub struct FilmSaves {
     saved: u64,
     resume: u64,
+    sent_from: u64,
 }
 
 impl FilmSaves {
     pub fn start(at: u64) -> Self {
-        FilmSaves { saved: at, resume: at }
+        FilmSaves { saved: at, resume: at, sent_from: 0 }
     }
 
     pub fn person_seeked(&mut self) {
@@ -777,21 +780,32 @@ impl FilmSaves {
     }
 
     /// The player was at `position` when it was told to go where the film resumes.
-    pub fn seek_sent(&mut self, _position: u64) {}
+    pub fn seek_sent(&mut self, position: u64) {
+        self.sent_from = position;
+    }
 
-    /// The account was read: the row of the film had the time `before`, and has the time `now`.
-    pub fn account_read(&mut self, _before: Option<u64>, _now: Option<u64>, _position: u64) {}
+    /// The account was read: the row of the film had the time `before`, and has the time `now`. If another device
+    /// changed it, `position` is older than that change, and only a move from there is saved. The engine can't tell:
+    /// it lets the last write win, whatever time the row has.
+    pub fn account_read(&mut self, before: Option<u64>, now: Option<u64>, position: u64) {
+        if before != now {
+            self.saved = position.max(self.resume);
+        }
+    }
 
     /// Whether to save `position`: the film moved, and it is where it resumes. If that seek failed, the film plays
-    /// from its start, and the saves begin after 10 seconds of it.
+    /// on from where it was, and the saves begin after 10 seconds of it.
     pub fn is_new(&mut self, position: u64) -> bool {
-        let arrived = position + 2_000 >= self.resume || position >= 10_000;
+        let arrived = position + 2_000 >= self.resume || position >= self.sent_from + 10_000;
         arrived && position != std::mem::replace(&mut self.saved, position)
     }
 }
 
-/// Ends the saves for the old account before another one opens.
-pub async fn finish_saves(_saves: Vec<impl Future<Output = ()>>, _limit: impl Future<Output = ()>) {}
+/// Ends the saves for the old account before another one opens: a save does not say which account it is for. One that
+/// is not done at the `limit` is dropped, so that it is not sent later.
+pub async fn finish_saves(saves: Vec<impl Future<Output = ()>>, limit: impl Future<Output = ()>) {
+    select(std::pin::pin!(join_all(saves)), std::pin::pin!(limit)).await;
+}
 
 /// The history to go on with when the vault is gone: only what the plain file holds. The next save would write the
 /// rows of the vault there.

@@ -68,9 +68,9 @@ use crate::receiver_state::{
     TvLink, TvMusicPlayer, TvOverlay, TvSourcesPickerState, TvTab, TvTitleDetailState, TvTrackItem,
     TvWatchProgress, add_account_history, build_home_relay_test_config, build_save_request,
     build_sources_overlay_actions, canonical_media_id, detect_image_format, discover_browse_args,
-    first_episode_for_season, guest_settings, imdb_from_entry, load_watch_history, remove_watched,
-    network_apply_notice, now_epoch_ms, player_hud_should_show, prepare_post_pair_settings, remove_sealed_history,
-    resolve_escape_action, resolve_search_content_slot, save_every, save_watch_history, search_content_len,
+    finish_saves, first_episode_for_season, guest_settings, imdb_from_entry, load_watch_history, remove_watched,
+    network_apply_notice, next_row_time, now_epoch_ms, player_hud_should_show, prepare_post_pair_settings, remove_sealed_history,
+    resolve_escape_action, resolve_search_content_slot, row_time, save_every, save_watch_history, search_content_len,
     seasons_for_episodes, sends_history, should_report_cast_state, should_reopen_after_pair, start_mode,
     step_overlay_index, switch_film, tv_link, vault_at_start, watch_row, without_vault,
 };
@@ -238,6 +238,8 @@ pub(crate) struct TvReceiverApp {
     pub(crate) last_reported: Instant,
     pub(crate) last_watch_saved: Instant,
     pub(crate) film_saves: FilmSaves,
+    /// The positions on their way to the account.
+    saves: Vec<Task<()>>,
     pub(crate) music: TvMusicPlayer,
     pub(crate) focus: FocusHandle,
     pub(crate) _subs: Vec<Subscription>,
@@ -423,6 +425,7 @@ impl TvReceiverApp {
             last_reported: Instant::now(),
             last_watch_saved: Instant::now(),
             film_saves: FilmSaves::default(),
+            saves: Vec::new(),
             music: TvMusicPlayer::default(),
             focus,
             _subs: vec![sub_search, sub_pair, sub_vault],
@@ -1743,6 +1746,7 @@ impl TvReceiverApp {
         self.state = player.state();
         if let (Some(ms), Some(_)) = (self.pending_seek_ms, self.state.duration) {
             self.pending_seek_ms = None;
+            self.film_saves.seek_sent(self.state.position.as_millis() as u64);
             player.seek(Duration::from_millis(ms));
         }
         if let (None, Some(duration)) = (&self.seek, self.state.duration) {
@@ -1779,7 +1783,7 @@ impl TvReceiverApp {
         if dur_ms == 0 || !self.film_saves.is_new(pos_ms) {
             return;
         }
-        let now_ms = now_epoch_ms().max(self.watch_cleared_at + 1);
+        let now_ms = next_row_time(now_epoch_ms(), self.watch_cleared_at, row_time(&self.watch_history, entry));
         let row = watch_row(entry, pos_ms, dur_ms, now_ms);
         if row.entry_key.is_empty() {
             return;
@@ -1788,19 +1792,22 @@ impl TvReceiverApp {
         self.watch_history.insert(id.clone(), row);
         save_watch_history(&DATA_DIR, &self.watch_history, &self.vault);
         if sends_history(self.link, &self.vault) {
-            cx.background_executor()
-                .spawn(async move {
-                    if let Ok(w) = worker() {
-                        let _ = w
-                            .account_put(
-                                &format!("watch:{key}"),
-                                json!({ "key": key, "id": id, "positionMs": pos_ms, "durationMs": dur_ms, "updatedAt": now_ms }),
-                            )
-                            .await;
-                    }
-                })
-                .detach();
+            self.saves.retain(|save| !save.is_ready());
+            self.saves.push(cx.background_executor().spawn(async move {
+                if let Ok(w) = worker() {
+                    let _ = w
+                        .account_put(
+                            &format!("watch:{key}"),
+                            json!({ "key": key, "id": id, "positionMs": pos_ms, "durationMs": dur_ms, "updatedAt": now_ms }),
+                        )
+                        .await;
+                }
+            }));
         }
+    }
+
+    fn film_row_time(&self) -> Option<u64> {
+        row_time(&self.watch_history, self.active_entry.as_ref()?)
     }
 
     fn report_now(&self, cx: &Context<Self>) {
@@ -2300,6 +2307,10 @@ impl TvReceiverApp {
                 boot.mnemonic = creds.mnemonic.clone();
             }
             if creds.reopen {
+                // As long as the engine itself waits for one save.
+                let limit = cx.background_executor().timer(Duration::from_secs(15));
+                let saves = this.update(cx, |this, _| std::mem::take(&mut this.saves)).unwrap_or_default();
+                finish_saves(saves, limit).await;
                 let seed_opt = (!creds.master_seed.is_empty()).then_some(creds.master_seed.as_str());
                 if let Err(err) = w.start_with_options(&boot, seed_opt, vault_key.as_deref(), true).await {
                     let _ = this.update(cx, |this, cx| {
@@ -2422,6 +2433,7 @@ impl TvReceiverApp {
                     return;
                 }
                 this.account_syncing = false;
+                let row_before = this.film_row_time();
                 if let Some(st) = status {
                     this.account_sync = st;
                 }
@@ -2437,6 +2449,10 @@ impl TvReceiverApp {
                 }
                 if let Some(acc) = state {
                     this.apply_account_state(acc, window, cx);
+                }
+                if let Some(player) = &this.player {
+                    let at = player.state().position.as_millis() as u64;
+                    this.film_saves.account_read(row_before, this.film_row_time(), at);
                 }
                 cx.notify();
             });

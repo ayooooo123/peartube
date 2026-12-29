@@ -148,7 +148,8 @@ fun PeekCardOverlay(
                         )
                         is PeekTarget.LibraryAlbum -> LibraryAlbumPeekContent(
                             model = model,
-                            album = target.album,
+                            // The album as it is listed now: another release of a song can have taken its row.
+                            album = catalog.albumByKey(target.album.key) ?: target.album,
                             onDismiss = onDismiss,
                             onOpenAlbum = onOpenAlbum,
                         )
@@ -1457,7 +1458,7 @@ private fun TonightsPickCardBody(
                             if (entry != null) model.playEntry(entry) else onOpenTitle(pick.tile.key)
                         }
                         is PickCandidate.LibAlbum -> {
-                            val tracks = pick.album.toTrackItems()
+                            val tracks = (model.catalog.value.albumByKey(pick.album.key) ?: pick.album).toTrackItems()
                             if (tracks.isNotEmpty()) {
                                 model.music.playTrackList(tracks, -1, titleText, shuffleOn = false)
                             } else {

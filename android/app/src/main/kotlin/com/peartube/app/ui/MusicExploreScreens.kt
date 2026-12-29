@@ -78,6 +78,7 @@ import com.peartube.app.fold
 import com.peartube.app.libraryArtistKey
 import com.peartube.app.isMatchingExternalTrack
 import com.peartube.app.isPlayableMusicEntry
+import com.peartube.app.toTrackItem
 import com.peartube.app.trackName
 import com.peartube.app.plural
 import com.peartube.app.sleeveHash
@@ -1495,7 +1496,8 @@ fun TrackDetailActionSheet(
         }
     }
 
-    fun toPlayableTrack() = target.localTrack
+    // The row as it is listed now: another release of the song can have taken its place.
+    fun toPlayableTrack() = target.localTrack?.let { row -> catalog.allTracks.firstOrNull { it.item.matches(row.key) }?.toTrackItem() ?: row }
         ?: target.savedRecord?.toPlayableTrackItem(catalog)
         ?: target.ytmSong?.let { SavedSongRecord.fromYtmSong(it, fallbackArtist = effectiveArtist)?.toPlayableTrackItem(catalog) }
         ?: SavedSongRecord(

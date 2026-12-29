@@ -1028,27 +1028,19 @@ internal class MusicStateStore @JvmOverloads constructor(file: File, private val
 }
 
 internal const val NONE_LEFT = "No device has the songs left in this queue right now"
-private const val NONE_HERE = "No device has these songs right now"
+internal const val NONE_HERE = "No device has these songs right now"
 
 /** The songs in the engine's newest list. */
 private class NewestList(entries: List<Entry>) {
     private val byKey = entries.associateBy { it.key }
 
-    /** By id and content. Of two copies, one that a device may have wins. */
+    /** By id and content: the engine lists each file once, under the key of the copy it prefers now. */
     private val byFile by lazy {
-        val (nowhere, rest) = entries.filter { it.id.isNotBlank() && it.sha256.isNotBlank() }.partition(::noDeviceHasIt)
-        (nowhere + rest).associateBy { "${it.id}|${it.sha256}" }
+        entries.filter { it.id.isNotBlank() && it.sha256.isNotBlank() }.associateBy { "${it.id}|${it.sha256}" }
     }
 
-    /**
-     * [song] as the list has it now. Another copy of the same file stands in when the song is gone, or when no
-     * device has it; a song that plays keeps its own copy while that is listed.
-     */
-    fun find(song: Entry, isPlaying: Boolean = false): Entry? {
-        val same = byKey[song.key]
-        if (same != null && (isPlaying || !noDeviceHasIt(same))) return same
-        return byFile["${song.id}|${song.sha256}"] ?: same
-    }
+    /** [song] as the list has it now, also when it is under another key. */
+    fun find(song: Entry): Entry? = byKey[song.key] ?: byFile["${song.id}|${song.sha256}"]
 }
 
 /** Why the library song [entry] stopped, in words for the screen. Only a finished lookup reads as "nobody has it". */
@@ -1106,6 +1098,9 @@ class MusicPlayerController(
     private var openJob: Job? = null
     private var pollJob: Job? = null
     private var autoplayJob: Job? = null
+
+    /** The next song opens once [autoplayJob] has found more. Pause, or any song that opens first, ends this. */
+    private var goOnAfterRefill = false
     private var prefetchJob: Job? = null
     private var lastPrefetchSignature: String = ""
     private var pinnedCacheKeys: Set<String> = emptySet()
@@ -1215,13 +1210,21 @@ class MusicPlayerController(
             return _state.value.hasQueue
         }
         val songs = asInLibrary(items)
-        val step = add(_state.value, songs)
-        _state.value = step.state
-        persist(step.state)
-        schedulePrefetchUpcoming()
+        showAdded(add(_state.value, songs).state)
         val canPlay = songs.any { !noDeviceHasIt(it.entry) }
         if (!canPlay) onNotice(NONE_HERE)
         return canPlay
+    }
+
+    /** Shows the queue of [after]. The message that no song is left ends when a device may have an added one. */
+    private fun showAdded(after: MusicState) {
+        val before = _state.value
+        val anyLeft = after.queue.drop(before.queue.size).any { !noDeviceHasIt(it.entry) }
+        if (anyLeft) onNotice(null)
+        val next = if (anyLeft && after.error == NONE_LEFT) after.copy(error = null) else after
+        _state.value = next
+        persist(next)
+        schedulePrefetchUpcoming()
     }
 
     /**
@@ -1252,6 +1255,7 @@ class MusicPlayerController(
     }
 
     fun pause() {
+        goOnAfterRefill = false
         val cur = _state.value
         if (!cur.hasQueue || !cur.playing) return
         val h = handle
@@ -1322,6 +1326,7 @@ class MusicPlayerController(
     fun placeAt(orderIndex: Int, ms: Long) {
         val step = MusicQueue.jumpTo(_state.value, orderIndex)
         if (step.openTrack == null) return
+        goOnAfterRefill = false
         closeHandle()
         val placed = step.state.copy(positionMs = ms.coerceAtLeast(0L), playing = false, buffering = false)
         _state.value = placed
@@ -1459,10 +1464,7 @@ class MusicPlayerController(
         val cur = _state.value
         if (!cur.hasQueue || cur.sourceLabel != expectedSourceLabel) return
         val merged = MusicQueue.mergeIntoUpNext(cur, tracks)
-        if (merged == cur) return
-        _state.value = merged
-        persist(merged)
-        schedulePrefetchUpcoming()
+        if (merged != cur) showAdded(merged)
     }
 
     /**
@@ -1524,6 +1526,7 @@ class MusicPlayerController(
 
     /** Rule 3: Music waits for a video. Pauses audio, retains track, position, and queue. */
     fun pauseForVideo() {
+        goOnAfterRefill = false
         val cur = _state.value
         if (!cur.hasQueue) return
         val wasActive = cur.playing || handle != 0L || openJob?.isActive == true
@@ -1556,6 +1559,7 @@ class MusicPlayerController(
     }
 
     private fun parkForVault() {
+        goOnAfterRefill = false
         val cur = _state.value
         if (!cur.playing && !cur.buffering && handle == 0L) return
         openJob?.cancel()
@@ -1599,6 +1603,7 @@ class MusicPlayerController(
     }
 
     fun stopMusic() {
+        goOnAfterRefill = false
         pendingRemoteState = null
         openJob?.cancel()
         openJob = null
@@ -1629,11 +1634,10 @@ class MusicPlayerController(
         }
         val cur = _state.value
         if (cur.queue.isEmpty() || entries.isEmpty()) return
-        val playingKey = cur.currentTrack?.key.takeIf { cur.playing }
         var changed = false
         val updatedQueue = cur.queue.map { item ->
             if (item.isExternalStream) return@map item
-            val fresh = library.find(item.entry, isPlaying = item.key == playingKey)
+            val fresh = library.find(item.entry)
             if (fresh != null && fresh != item.entry) {
                 changed = true
                 item.copy(entry = fresh)
@@ -1751,7 +1755,7 @@ class MusicPlayerController(
         autoplayJob?.cancel()
         lastAutoplaySeedKey = seed.key
         val existingIds = cur.queue.mapNotNull { it.externalVideoId.takeIf { id -> id.isNotBlank() } }.toSet()
-        val opening = openJob
+        goOnAfterRefill = advanceWhenReady
         _state.value = _state.value.copy(autoplayLoading = true)
         autoplayJob = scope.launch {
             val fetched = try {
@@ -1766,12 +1770,8 @@ class MusicPlayerController(
                     _state.value = latest.copy(autoplayLoading = false)
                     return@withContext
                 }
-                val appended = MusicQueue.appendAutoplay(latest, asInLibrary(fetched)).copy(autoplayLoading = false)
-                _state.value = appended
-                persist(appended)
-                schedulePrefetchUpcoming()
-                // A song that was opened meanwhile, such as one the user tapped, plays on.
-                if (advanceWhenReady && openJob === opening) advance(MusicQueue.next(appended, userTriggered = byUser), byUser)
+                showAdded(MusicQueue.appendAutoplay(latest, asInLibrary(fetched)).copy(autoplayLoading = false))
+                if (goOnAfterRefill) advance(MusicQueue.next(_state.value, userTriggered = byUser), byUser)
             }
         }
     }
@@ -1920,6 +1920,7 @@ class MusicPlayerController(
         isInitialStart: Boolean = false,
         isUserSelectedTrack: Boolean = false,
     ) {
+        goOnAfterRefill = false
         openJob?.cancel()
         pollJob?.cancel()
         closeHandle()

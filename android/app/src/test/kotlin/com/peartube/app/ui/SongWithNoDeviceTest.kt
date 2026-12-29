@@ -31,6 +31,7 @@ import com.peartube.app.RepeatMode
 import com.peartube.app.Room
 import com.peartube.app.Screen
 import com.peartube.app.SearchScope
+import com.peartube.app.TrackMenuTarget
 import com.peartube.app.toTrackItem
 import com.peartube.app.player.ByteSourceCallback
 import com.peartube.app.player.NativePlayer
@@ -142,6 +143,7 @@ class SongWithNoDeviceTest {
             private val states = ConcurrentHashMap<Long, String>()
             private const val LOADING = """{"positionMs":0,"playing":true,"buffering":true,"ended":false,"tracks":[]}"""
             private const val PLAYING = """{"positionMs":3000,"durationMs":200000,"playing":true,"buffering":false,"ended":false,"tracks":[]}"""
+            private const val PAUSED = """{"positionMs":3000,"durationMs":200000,"playing":false,"buffering":false,"ended":false,"tracks":[]}"""
             private const val ENDED = """{"positionMs":200000,"durationMs":200000,"playing":false,"buffering":false,"ended":true,"tracks":[]}"""
             private const val FAILED = """{"positionMs":0,"playing":false,"buffering":false,"ended":false,"error":"IPC media read failed","tracks":[]}"""
 
@@ -160,7 +162,7 @@ class SongWithNoDeviceTest {
             }
             @JvmStatic @Implementation fun close(handle: Long) { states.remove(handle) }
             @JvmStatic @Implementation fun play(handle: Long) {}
-            @JvmStatic @Implementation fun pause(handle: Long) {}
+            @JvmStatic @Implementation fun pause(handle: Long) { states.replace(handle, PLAYING, PAUSED) }
             @JvmStatic @Implementation fun setDisplayVsync(time: Long, period: Long) {}
             @JvmStatic @Implementation fun state(handle: Long): String = states[handle] ?: LOADING
         }
@@ -635,22 +637,148 @@ class SongWithNoDeviceTest {
         await("a tap tries its song") { opened.last() == "A-1" }
     }
 
-    /** The same file as Song [n], listed by another channel. */
-    private fun otherCopy(n: Int) = notLookedUp(n).put("key", "B-$n")
-
-    @Test fun anotherCopyOfTheFilePlaysWhenNobodyHasTheListedOne() {
-        holders += listOf("A-1", "B-2")
+    // The engine lists a file once. When it prefers the copy of another channel, the file's key changes.
+    @Test fun aListFromBeforeAFileGotAnotherKeyPlaysTheFile() {
+        holders += "B-2"
         start(notLookedUp(1), notLookedUp(2))
-        val songs = model.catalog.value.allTracks.map { it.toTrackItem() }
+        val songs = model.catalog.value.allTracks.map { it.toTrackItem() }.sortedBy { it.key }
+        library(notLookedUp(1), notLookedUp(2).put("key", "B-2"))
+        model.music.playTrackList(songs.drop(1), -1, "Album A", shuffleOn = false)
+        await("the file plays under its new key") { playing("B-2") }
+        assertEquals(listOf("B-2"), opened)
+    }
+
+    /** Song [n] on another release of Album A: another title and another file, shown in one row with the first. */
+    private fun otherRelease(n: Int) =
+        notLookedUp(n).put("key", "R-$n").put("id", "mb:R:s01e0$n").put("sha256", "sha-R-$n")
+
+    @Test fun thePreviewPlaysTheReleaseThatADeviceMayHave() {
+        holders += "R-1"
+        start(notLookedUp(1), otherRelease(1))
+        fun pressInThePreview(name: String) {
+            library(devicesHaveIt(1, 1), otherRelease(1))
+            val album = model.catalog.value.albums.single()
+            assertEquals("one row, which is the first release", listOf("A-1"), album.items.map { it.entry.key })
+            model.openPeek(PeekTarget.LibraryAlbum(album))
+            pass(600)
+            library(nobodyHasIt(1), otherRelease(1))
+            press(name, hasText(name) and hasClickAction())
+        }
+        for ((idx, name) in listOf("Play Now", "Shuffle").withIndex()) {
+            pressInThePreview(name)
+            pass(600)
+            assertEquals("$name opens the other release", List(idx + 1) { "R-1" }, opened)
+        }
+        pressInThePreview("Play Next")
+        assertEquals("Playing Album A next", model.notice.value)
+        assertEquals("R-1", model.musicState.value.queue.last().key)
+    }
+
+    /** Loads the linked Material sheet strings without packaging the native worklet assets. */
+    private fun loadSheetStrings() {
+        val resources = File("build/intermediates/linked_resources_binary_format/debug/processDebugResources")
+            .listFiles()!!.single { it.extension == "ap_" }
+        activity.assets.javaClass.getMethod("addAssetPath", String::class.java).invoke(activity.assets, resources.absolutePath)
+    }
+
+    @Test fun theSongMenuQueuesTheReleaseThatADeviceMayHave() {
+        holders += "B-3"
+        start(notLookedUp(1), otherRelease(1), notLookedUp(3, album = "B"))
+        loadSheetStrings()
+        val row = model.catalog.value.allTracks.single { it.entry.key == "A-1" }.toTrackItem()
+        tapSong(3)
+        await("Song 3 plays") { playing("B-3") }
+        for (name in listOf("Play Next", "Add to Queue")) {
+            library(devicesHaveIt(1, 1), otherRelease(1), notLookedUp(3, album = "B"))
+            model.openTrackMenu(TrackMenuTarget(title = row.title, artist = row.artist, inLibrary = true, isExternal = false, localTrack = row))
+            pass(600)
+            library(nobodyHasIt(1), otherRelease(1), notLookedUp(3, album = "B"))
+            press(name, hasText(name) and hasClickAction())
+            assertEquals(name, "R-1", model.musicState.value.queue.last().key)
+        }
+    }
+
+    /** Song 1 plays, no device has Song 2, and autoplay finds Song 3 only after the [presses]. */
+    private fun whileAutoplayLooksForSongs(vararg presses: () -> Unit) {
+        holders += listOf("A-1", "B-3")
+        start(notLookedUp(1), notLookedUp(2), notLookedUp(3, album = "B"))
+        if (model.musicState.value.autoplay) model.music.toggleAutoplay()
+        val songs = model.catalog.value.allTracks.map { it.toTrackItem() }.sortedBy { it.key }
+        model.music.playTrackList(songs.take(2), 0, "Album A", shuffleOn = false)
+        await("Song 1 plays") { playing("A-1") }
+        library(devicesHaveIt(1, 1), nobodyHasIt(2), notLookedUp(3, album = "B"))
+        val answer = CountDownLatch(1)
+        ExternalDiscoveryApi.clearnetRequestHook = {
+            if (Looper.myLooper() != Looper.getMainLooper()) answer.await(20, TimeUnit.SECONDS)
+            throw IOException("no network in this test")
+        }
+        model.music.toggleAutoplay()
+        presses.forEach { it() }
+        assertTrue("autoplay looks for songs", model.musicState.value.autoplayLoading)
+        answer.countDown()
+        await("autoplay adds a song", seconds = 30) { model.musicState.value.queue.size == 3 }
+        pass(1_000)
+    }
+
+    @Test fun pauseAfterNextStaysPausedWhenAutoplayFindsASong() {
+        whileAutoplayLooksForSongs({ model.music.next() }, { model.music.pause() })
+        assertEquals("nothing starts after Pause", listOf("A-1"), opened)
+        assertFalse(model.musicState.value.playing)
+    }
+
+    @Test fun nextAfterPausePlaysTheSongThatAutoplayFinds() {
+        whileAutoplayLooksForSongs({ model.music.pause() }, { model.music.next() })
+        await("Song 3 plays") { playing("B-3") }
+        assertEquals(listOf("A-1", "B-3"), opened)
+    }
+
+    @Test fun aSongThatIsAddedEndsOnlyTheMessageThatNothingIsLeft() {
+        holders += "A-1"
+        start(notLookedUp(1), notLookedUp(2), notLookedUp(3, album = "B"))
+        if (model.musicState.value.autoplay) model.music.toggleAutoplay()
+        val songs = model.catalog.value.allTracks.map { it.toTrackItem() }.sortedBy { it.key }
+        model.music.playTrackList(songs.take(2), 0, "Album A", shuffleOn = false)
+        await("Song 1 plays") { playing("A-1") }
+        library(devicesHaveIt(1, 1), nobodyHasIt(2), notLookedUp(3, album = "B"))
+        Player.endSong()
+        await("the queue stops") { model.musicState.value.error == noneLeft }
+        model.music.playLast(songs.subList(1, 2))
+        assertEquals("nobody has the added song either", noneLeft, model.musicState.value.error)
+        model.music.playLast(songs.drop(2))
+        assertEquals("a device may have this one", null, model.musicState.value.error)
+
+        // Song 3 is asked for, and nobody sends it.
+        model.music.playTrackList(songs.drop(2), 0, "Album B", shuffleOn = false)
+        await("the song fails", seconds = 40) { model.musicState.value.error != null }
+        pass(600)
+        val why = model.musicState.value.error
+        model.music.playLast(songs.take(1))
+        assertEquals("a failed song still says why", why, model.musicState.value.error)
+    }
+
+    @Test fun thePlayerAnswersWhenNobodyHasTheSongToQueue() {
+        holders += "A-1"
+        start(notLookedUp(1), notLookedUp(2))
         tapSong(1)
         await("Song 1 plays") { playing("A-1") }
-        library(devicesHaveIt(1, 1), nobodyHasIt(2), otherCopy(2))
-        model.music.next()
-        await("the queue goes on with the other copy") { playing("B-2") }
-
-        model.music.playTrackList(songs.drop(1), -1, "Album A", shuffleOn = false)
-        await("a list from before the lookup plays it too") { opened.size == 3 }
-        assertEquals(listOf("A-1", "B-2", "B-2"), opened)
+        library(nobodyHasIt(1), notLookedUp(2))
+        loadSheetStrings()
+        model.openMusicPlayer()
+        pass(600)
+        // The app's own notice, which the player covers, can be tapped; the player's text cannot.
+        fun inThePlayer(text: String) = exists(hasText(text) and !hasClickAction())
+        for (name in listOf("Play next", "Add to queue")) {
+            model.notice.value = null
+            pass(600)
+            assertFalse("$name: no message yet", inThePlayer(noneHere))
+            press("the song's menu", hasContentDescription("More for Song 1"))
+            pass(600)
+            press(name, hasText(name) and hasClickAction())
+            assertTrue("$name: the player says why", inThePlayer(noneHere))
+        }
+        model.notice.value = "Another message"
+        pass(600)
+        assertFalse("other messages stay out of the player", inThePlayer("Another message"))
     }
 
     @Test fun aSongOnRepeatThatNobodyHasGivesWayToTheNext() {
@@ -699,15 +827,21 @@ class SongWithNoDeviceTest {
         assertEquals("the tapped song plays on", listOf("A-2", "A-1"), opened)
     }
 
-    @Test fun anotherNetworkAlsoEndsTheMarksOfQueuedSongsThatAreNotListed() {
+    // The songs' own channel is still loading.
+    @Test fun anotherNetworkAlsoEndsTheMarksOfQueuedSongsThatAreNotListed() =
+        anotherNetworkEndsQueuedMarksWhileTheListHolds(notLookedUp(9, album = "Z").put("source", "other"))
+
+    @Test fun anotherNetworkAlsoEndsTheMarksOfQueuedSongsWhenTheListIsEmpty() =
+        anotherNetworkEndsQueuedMarksWhileTheListHolds()
+
+    private fun anotherNetworkEndsQueuedMarksWhileTheListHolds(vararg listed: JSONObject) {
         holders += listOf("A-1", "A-2")
         val songs = arrayOf(notLookedUp(1), notLookedUp(2), notLookedUp(3))
         start(*songs)
         tapSong(1)
         await("Song 1 plays") { playing("A-1") }
         library(devicesHaveIt(1, 1), nobodyHasIt(2), notLookedUp(3))
-        // The songs' own channel is still loading.
-        library(notLookedUp(9, album = "Z").put("source", "other"))
+        library(*listed)
         assertEquals("the queue keeps its songs", 3, model.musicState.value.queue.size)
         shadowOf(activity.getSystemService(ConnectivityManager::class.java)).networkCallbacks
             .forEach { it.onAvailable(ShadowNetwork.newInstance(9)) }

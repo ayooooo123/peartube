@@ -109,6 +109,7 @@ import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.ExternalImageCache
 import com.peartube.app.GLOBAL_RADIO_SOURCE_LABEL
 import com.peartube.app.MusicState
+import com.peartube.app.NONE_HERE
 import com.peartube.app.NONE_LEFT
 import com.peartube.app.RepeatMode
 import com.peartube.app.StreamSaveState
@@ -1060,11 +1061,12 @@ fun MusicPlayerFullScreen(
                             RipenessLabel(ripeness, color = Ink, fontSize = 14.sp)
                         }
                     }
-                    // The player covers the app's notices. This one answers its own Next and Previous.
-                    (state.error ?: notice?.takeIf { it == NONE_LEFT })?.let { message ->
+                    // The player covers the app's notices. These two answer its own buttons, also while an error shows.
+                    val answer = notice?.takeIf { it == NONE_LEFT || it == NONE_HERE }
+                    (answer ?: state.error)?.let { message ->
                         Text(
                             text = message,
-                            color = if (state.error != null) Danger else Ink,
+                            color = if (answer == null) Danger else Ink,
                             fontSize = 12.sp,
                             textAlign = TextAlign.Center,
                             maxLines = 3,

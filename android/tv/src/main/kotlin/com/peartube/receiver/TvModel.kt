@@ -120,6 +120,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -410,8 +411,8 @@ data class TvPromptReadinessStep(
     val promptReady: Boolean = false,
 )
 
-/** How long an empty sources answer waits for relays that connect late, as after a cold start. */
-private const val LATE_RELAY_SECONDS = 20
+/** How long an empty sources answer can still change: IDLE_MS of src/search.js, the engine's life of a lookup. */
+private const val LATE_RELAY_MS = 60_000L
 
 data class TvExternalSearchState(
     val target: TvExternalSourcesTarget? = null,
@@ -4813,18 +4814,21 @@ class TvModel(
             )
             if (_externalSearchState.value.target != target) return@launch
             res.onSuccess { sr ->
-                val empty = { state: TvExternalSearchState ->
-                    state.result?.let { it.peartube.isEmpty && it.candidates.all { c -> c.rejected } } == true
+                // Private routing keeps the engine from asking relays, so no later answer comes.
+                val open = { state: TvExternalSearchState ->
+                    !_settings.value.privateRouting &&
+                        state.result?.let { it.peartube.isEmpty && it.candidates.all { c -> c.rejected } } == true
                 }
                 _externalSearchState.value = _externalSearchState.value.copy(busy = false, result = sr, error = null)
-                    .let { it.copy(stillLooking = empty(it)) }
+                    .let { it.copy(stillLooking = open(it)) }
                 showLatePickerHits()
                 // A relay that connects now answers the same lookup, and no update has to tell of it.
-                for (second in 1..LATE_RELAY_SECONDS) {
-                    if (!empty(_externalSearchState.value)) break
-                    delay(1_000)
-                    showLatePickerHits()
-                }
+                withTimeoutOrNull(LATE_RELAY_MS) {
+                    while (open(_externalSearchState.value)) {
+                        delay(1_000)
+                        showLatePickerHits()
+                    }
+                } ?: showLatePickerHits()
                 _externalSearchState.value = _externalSearchState.value.copy(stillLooking = false)
             }.onFailure { err ->
                 _externalSearchState.value = _externalSearchState.value.copy(

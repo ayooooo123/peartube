@@ -30,16 +30,16 @@ async function readOwnLog(core, listed, removed) {
   return true
 }
 
-// Only creation metadata identifies a non-writer: media, views and the announcements for seeding relays
-// (src/hiverelay.js). Block sizes and undecodable bytes prove nothing.
-function isMediaOrView(name) {
-  return (
-    typeof name === 'string' &&
-    /^(?:blobs(?:-[1-9]\d*)?|video:[^/]+|autobee\/[a-z0-9]{52}\/view\/(?:system|view)|hiverelay-beacon-(?:blobs|[0-9a-f]{16}))$/.test(
-      name
-    )
-  )
-}
+// Only creation metadata identifies a core that is no channel log. Block sizes and undecodable bytes prove nothing.
+const NOT_A_LOG = [
+  /^blobs(-[1-9]\d*)?$/, // media
+  /^video:[^/]+$/,
+  /^autobee\/[a-z0-9]{52}\/view\/(system|view)$/,
+  /^hiverelay-beacon-(blobs|[0-9a-f]{16})$/, // announcements for seeding relays (src/hiverelay.js)
+  /^(shard-\d+-\d+|search-snap-\d+)$/, // artwork and search data (meta-shards.js, meta-helpers.js)
+  /^bee$/ // the library of 0.4.42 and older, which could not keep another device's copy
+]
+const isNoLog = (name) => typeof name === 'string' && NOT_A_LOG.some((re) => re.test(name))
 
 // The files of other devices that this device listed in a channel and did not remove. They come from the logs this
 // device wrote, one per channel it ever used. Those are whole on disk, so the answer needs no peer and no vault key,
@@ -62,7 +62,7 @@ export async function listedByThisDevice(ctx) {
       if (ctx.life.closing) return { copies: [], complete: false }
       const info = infos[j]
       if (!info?.auth) return { copies: [], complete: false }
-      if (!info.auth.keyPair || isMediaOrView(info.core?.alias?.name)) continue
+      if (!info.auth.keyPair || isNoLog(info.core?.alias?.name)) continue
       if (info.head?.fork > 0) return { copies: [], complete: false }
       if (!info.head?.length) continue
       const core = store.get({ discoveryKey: batch[j], active: false })

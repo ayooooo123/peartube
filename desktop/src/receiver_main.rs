@@ -1801,18 +1801,18 @@ impl TvReceiverApp {
         if row.entry_key.is_empty() {
             return;
         }
-        let (key, id) = (row.entry_key.clone(), row.id.clone());
-        self.watch_history.insert(id.clone(), row);
+        self.watch_history.insert(row.id.clone(), row.clone());
         save_watch_history(&DATA_DIR, &self.watch_history, &self.vault);
         if sends_history(self.link, &self.vault) {
-            self.unsaved.sent(&id, now_ms);
+            self.unsaved.sent(&row);
             self.saves.retain(|save| !save.is_ready());
             self.saves.push(cx.spawn(async move |this, cx| {
-                let row = json!({ "key": key, "id": id, "positionMs": pos_ms, "durationMs": dur_ms, "updatedAt": now_ms });
+                let key = &row.entry_key;
+                let value = json!({ "key": key, "id": row.id, "positionMs": pos_ms, "durationMs": dur_ms, "updatedAt": now_ms });
                 if let Ok(w) = worker()
-                    && w.account_put(&format!("watch:{key}"), row).await.is_ok()
+                    && w.account_put(&format!("watch:{key}"), value).await.is_ok()
                 {
-                    let _ = this.update(cx, |this, _| this.unsaved.saved(&id, now_ms));
+                    let _ = this.update(cx, |this, _| this.unsaved.saved(&row));
                 }
             }));
         }

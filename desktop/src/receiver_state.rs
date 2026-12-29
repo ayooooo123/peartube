@@ -834,13 +834,13 @@ pub async fn open_after_saves<S: Future<Output = ()> + Unpin>(
 pub struct Unsaved(HashMap<String, u64>);
 
 impl Unsaved {
-    pub fn sent(&mut self, film: &str, at: u64) {
-        self.0.insert(film.to_string(), at);
+    pub fn sent(&mut self, row: &TvWatchProgress) {
+        self.0.insert(row.id.clone(), row.updated_at);
     }
 
     /// The answers can come in another order than the saves, so one for an older position changes nothing.
-    pub fn saved(&mut self, film: &str, at: u64) {
-        self.0.retain(|id, newest| id != film || *newest != at);
+    pub fn saved(&mut self, row: &TvWatchProgress) {
+        self.0.retain(|id, newest| *id != row.id || *newest != row.updated_at);
     }
 
     /// Whether another account may open, now that every save has an answer. What is left here failed. That refuses
@@ -1249,12 +1249,16 @@ mod tests {
         assert_eq!(settings.borrow().tracker, "channel-b");
     }
 
+    fn position(key: &str, id: &str, at: u64) -> TvWatchProgress {
+        watch_row(&Entry { key: key.into(), id: id.into(), ..Default::default() }, 5_000, 60_000, at)
+    }
+
     // A save that fails is one that was sent and is never reported as saved.
     #[test]
     fn a_failed_save_refuses_the_other_account_once() {
         let mut unsaved = Unsaved::default();
         assert!(unsaved.may_switch(), "nothing was sent");
-        unsaved.sent("one", 1_000);
+        unsaved.sent(&position("one", "one", 1_000));
         assert!(!unsaved.may_switch(), "it failed");
         assert!(unsaved.may_switch(), "the person goes on without it");
     }
@@ -1262,24 +1266,39 @@ mod tests {
     #[test]
     fn only_the_newest_save_of_a_film_counts() {
         let mut unsaved = Unsaved::default();
-        unsaved.sent("one", 1_000);
-        unsaved.sent("one", 2_000);
-        unsaved.saved("one", 1_000);
+        unsaved.sent(&position("one", "one", 1_000));
+        unsaved.sent(&position("one", "one", 2_000));
+        unsaved.saved(&position("one", "one", 1_000));
         assert!(!unsaved.may_switch(), "the older one was saved, the newest failed");
 
-        unsaved.sent("one", 3_000);
-        unsaved.sent("one", 4_000);
-        unsaved.saved("one", 4_000);
+        unsaved.sent(&position("one", "one", 3_000));
+        unsaved.sent(&position("one", "one", 4_000));
+        unsaved.saved(&position("one", "one", 4_000));
         assert!(unsaved.may_switch(), "the older one failed, the newest was saved");
     }
 
     #[test]
     fn the_save_of_another_film_does_not_make_up_for_a_failed_one() {
         let mut unsaved = Unsaved::default();
-        unsaved.sent("one", 1_000);
-        unsaved.sent("two", 1_000);
-        unsaved.saved("two", 1_000);
+        unsaved.sent(&position("one", "one", 1_000));
+        unsaved.sent(&position("two", "two", 1_000));
+        unsaved.saved(&position("two", "two", 1_000));
         assert!(!unsaved.may_switch());
+    }
+
+    #[test]
+    fn two_clips_with_one_id_are_saved_apart() {
+        let mut unsaved = Unsaved::default();
+        unsaved.sent(&position("clip-a", "film", 1_000));
+        unsaved.sent(&position("clip-b", "film", 2_000));
+        unsaved.saved(&position("clip-b", "film", 2_000));
+        assert!(!unsaved.may_switch(), "clip-a has its own row in the account, and that save failed");
+
+        unsaved.sent(&position("clip-a", "film", 3_000));
+        unsaved.sent(&position("clip-b", "film", 4_000));
+        unsaved.saved(&position("clip-a", "film", 3_000));
+        unsaved.saved(&position("clip-b", "film", 4_000));
+        assert!(unsaved.may_switch(), "both were saved");
     }
 
     #[test]

@@ -2268,6 +2268,16 @@ mod tests {
     }
 
     #[test]
+    fn a_row_saved_under_the_id_of_a_clip_still_gets_one_card() {
+        let history = HashMap::from([row("clip:sample", "clip:sample", Some("Sample"), 1)]);
+        let library = [
+            ("channel:ab/one", "clip:sample", "sample", false),
+            ("channel:ab/two", "clip:sample", "sample two", false),
+        ];
+        assert_eq!(cards(&history, &library), ["channel:ab/one"]);
+    }
+
+    #[test]
     fn home_and_the_film_page_agree_on_rows_of_the_same_time() {
         let mut finished = row("watch/cd:0", "imdb:tt0000001", Some("Sample Film"), 1);
         finished.1.position_ms = 7_200_000;

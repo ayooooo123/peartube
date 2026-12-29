@@ -908,8 +908,17 @@ export async function createBlobs(ctx) {
   let closingPromise = null
   // The torrent engine's piece cache (src/external/embedded-torrent.js): streamed data under the same cap.
   let torrentCache = { bytes: () => 0, inUse: () => false, clear: async () => 0 }
+  let torrentCounted = 0 // the size of the torrent cache when its growth last started a pass
   const registerTorrentCache = (cache) => {
     torrentCache = cache
+  }
+  const growthStep = () => Math.max(256 * 1024 * 1024, Math.floor(cacheMaxBytes / 50))
+  // The torrent engine reports a size and no downloads.
+  function countTorrentGrowth() {
+    const bytes = torrentCache.bytes()
+    if (bytes - torrentCounted >= growthStep()) scheduleCeiling()
+    else if (bytes >= torrentCounted) return
+    torrentCounted = bytes
   }
   // A torrent plays, or an unfinished save reads its file from one.
   const torrentInUse = () => torrentCache.inUse() || (readJobs()?.some(readsAppStream) ?? true)
@@ -942,6 +951,7 @@ export async function createBlobs(ctx) {
     if (!mgr || ctx.life.closing) return
     const tend = mediaTender(mgr)
     mediaTimer = setInterval(() => {
+      if (cacheMaxBytes > 0) countTorrentGrowth()
       tend().catch((err) => logger.debug('blobs media cache pass failed:', err?.message || err))
     }, 1000)
     mediaTimer.unref?.()
@@ -1360,8 +1370,7 @@ export async function createBlobs(ctx) {
       // A 4K remux pulls gigabytes in seconds, so growth is bounded between
       // passes instead of only when playback starts.
       cacheGrowth += Number.isFinite(byteLength) && byteLength > 0 ? byteLength : 1 << 19
-      const step = Math.max(256 * 1024 * 1024, Math.floor(cacheMaxBytes / 50))
-      if (cacheMaxBytes > 0 && cacheGrowth >= step) {
+      if (cacheMaxBytes > 0 && cacheGrowth >= growthStep()) {
         cacheGrowth = 0
         scheduleCeiling()
       }
@@ -2127,9 +2136,9 @@ export async function createBlobs(ctx) {
     ceilingTimer.unref?.()
   }
 
-  // A film in `closed` was read recently, but its player is gone.
-  async function enforceCacheCeiling({ keepHex = null, closed = null } = {}) {
-    if (ceilingPass) return ceilingPass
+  // A film in `closed` was read recently, but its player is gone. `fresh`: a pass that already runs is not enough.
+  async function enforceCacheCeiling({ keepHex = null, closed = null, fresh = false } = {}) {
+    if (ceilingPass) return fresh ? ceilingPass.then(() => enforceCacheCeiling()) : ceilingPass
     ceilingPass = (async () => {
       await hydrateCachedLru().catch((err) => {
         logger.warn('blobs LRU hydration failed:', err?.message || err)

@@ -27,7 +27,8 @@ export function registerTorrentAddon(mod) {
 function effectiveCacheMaxMb(cfg, cacheMaxGb) {
   const base = Number(cfg?.cacheMaxMb) || 2048
   const gb = Number(cacheMaxGb) || 0
-  if (gb > 0) return Math.max(64, Math.min(base, Math.floor(gb * 1024)))
+  // Half of the cap: a full torrent cache must leave room to stream a film.
+  if (gb > 0) return Math.max(64, Math.min(base, Math.floor((gb * 1e9) / 2 / 1024 ** 2)))
   return base
 }
 
@@ -159,7 +160,7 @@ export function createEmbeddedTorrentResolver({ storage, getConfig = null, getNo
       if (!engine || closed || !sessionId) return
       await engine.releaseSession(sessionId).catch(() => {})
       getNode?.()
-        ?.enforceCacheCeiling?.()
+        ?.enforceCacheCeiling?.({ fresh: true })
         .catch(() => {})
     },
     cacheBytes() {

@@ -16,6 +16,7 @@ import {
 import { Readable } from 'node:stream'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import Hypercore from 'hypercore'
 import createTestnet from 'hyperdht/testnet.js'
 import Hyperbee from 'hyperbee2'
 import {
@@ -24,6 +25,7 @@ import {
 } from '../src/external/embedded-torrent.js'
 import { createExternalStreaming } from '../src/external/manager.js'
 import { createNode } from '../src/index.js'
+import { createMediaSessionManager } from '../src/media-session.js'
 import { BLOB_BLOCK_SIZE } from '../src/protocol.js'
 
 // One store with every kind of file on it. Cleanup frees the streamed films and the torrent cache, and leaves each
@@ -70,6 +72,21 @@ async function digests(node, files) {
   for (const [name, hex] of Object.entries(files)) out[name] = await digest(node, hex)
   return out
 }
+
+test('a full torrent cache leaves half of the cap for films', () => {
+  const limit = (cacheMaxBytes, cfg = { enabled: true }) =>
+    createEmbeddedTorrentResolver({
+      storage: tmpdir(),
+      getConfig: () => cfg,
+      getNode: () => ({ status: () => ({ cacheMaxBytes }) })
+    }).status().cacheMaxBytes
+  for (const cap of [1e9, 2e9]) {
+    assert.ok(limit(cap) <= cap / 2, `a cap of ${cap}: ${limit(cap)}`)
+    assert.ok(limit(cap) > cap / 2 - 1024 ** 2)
+  }
+  for (const cap of [5e9, 10e9, 0]) assert.equal(limit(cap), 2048 * 1024 ** 2)
+  assert.equal(limit(2e9, { enabled: true, cacheMaxMb: 512 }), 512 * 1024 ** 2)
+})
 
 test('cleanup frees streamed films and never a saved or own file', async (t) => {
   const dirs = []
@@ -327,6 +344,7 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
   // The addon is registered at boot, as on a phone, and its torrent starts and ends.
   const openTorrents = async (storage) => {
     const node = await open(storage)
+    const pieces = { bytes: BYTES }
     registerTorrentAddon({
       createTorrentEngine: () => {
         let active = 0
@@ -337,7 +355,7 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
           return 'opened'
         }
         return {
-          status: () => ({ activeTorrents: active, cacheBytes: BYTES }),
+          status: () => ({ activeTorrents: active, cacheBytes: pieces.bytes }),
           updateConfig() {},
           resolveMagnet: start,
           readRange: start,
@@ -358,7 +376,7 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
       nativeTorrentResolver: torrents
     })
     await external.applyNodeState()
-    return { node, torrents }
+    return { node, torrents, pieces }
   }
 
   for (const [what, run] of Object.entries(clean)) {
@@ -384,6 +402,50 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
     // Well before the first pass that a new cap starts by itself, after 5 s.
     for (let i = 0; i < 20 && torrentLeft(); i++) await new Promise((r) => setTimeout(r, 100))
     assert.equal(torrentLeft(), false, 'the torrent cache is empty')
+    await close()
+  })
+
+  await t.test('a torrent that ends during a pass starts one more', async (t) => {
+    const { node, torrents } = await openTorrents(copy())
+    await torrents.resolveMagnet('magnet:')
+    node.setCacheMaxBytes(1)
+    const { clear } = Hypercore.prototype
+    let released = null
+    // The pass left the open torrent alone, and deletes a film now.
+    t.mock.method(Hypercore.prototype, 'clear', function (...args) {
+      released ||= torrents.releaseSession('session')
+      return clear.apply(this, args)
+    })
+    await node.enforceCacheCeiling()
+    assert.ok(released, 'the pass deleted a film')
+    await released
+    for (let i = 0; i < 20 && torrentLeft(); i++) await new Promise((r) => setTimeout(r, 100))
+    assert.equal(torrentLeft(), false, 'the torrent cache is empty')
+    await close()
+  })
+
+  await t.test('a torrent that grows starts the cap', async () => {
+    const { node, torrents, pieces } = await openTorrents(copy())
+    node.registerMediaSessions(
+      createMediaSessionManager({
+        getStore: () => node.openStoreSession(),
+        resolveBlob: node.resolveBlob,
+        findEntry: node.findEntry,
+        windowBytes: node.blobWindowBytes
+      })
+    )
+    await torrents.resolveMagnet('magnet:')
+    node.setCacheMaxBytes(1e9)
+    pieces.bytes = 1e9
+    const film = node.store.get({ key: Buffer.from(cached.streamed, 'hex'), active: false })
+    await film.ready()
+    // Before the first pass that a new cap starts by itself, after 7 s.
+    for (let i = 0; i < 45 && (await film.count(0, film.length)) > 0; i++) {
+      await new Promise((r) => setTimeout(r, 100))
+    }
+    assert.equal(await film.count(0, film.length), 0, 'the pass freed a film')
+    await film.close()
+    assert.ok(torrentLeft(), 'the torrent plays')
     await close()
   })
 

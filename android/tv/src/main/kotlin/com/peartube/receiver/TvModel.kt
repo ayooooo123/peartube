@@ -114,6 +114,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -2845,6 +2846,22 @@ class TvModel(
             }
         }
         scope.launch {
+            // A suspend ends the engine's lookup, so the open picker searches again once the engine is back.
+            var cut = false
+            worker.available.collectLatest { awake ->
+                val state = _externalSearchState.value
+                if (!awake && (state.busy || state.stillLooking)) {
+                    cut = true
+                    externalSourcesJob?.cancel()
+                    _externalSearchState.value = state.copy(busy = true, stillLooking = false)
+                } else if (awake && cut) {
+                    delay(1_000) // its server needs a moment to listen again
+                    cut = false
+                    if (_navState.value.overlay == TvOverlay.SourcesPicker) refreshSourcesPicker()
+                }
+            }
+        }
+        scope.launch {
             worker.commands.collect { cmd ->
                 handleIncomingCastCommandOnMain(cmd)
             }
@@ -4816,20 +4833,24 @@ class TvModel(
             res.onSuccess { sr ->
                 // Private routing keeps the engine from asking relays, so no later answer comes.
                 val open = { state: TvExternalSearchState ->
-                    !_settings.value.privateRouting &&
+                    !_settings.value.privateRouting && _navState.value.overlay == TvOverlay.SourcesPicker &&
                         state.result?.let { it.peartube.isEmpty && it.candidates.all { c -> c.rejected } } == true
                 }
                 _externalSearchState.value = _externalSearchState.value.copy(busy = false, result = sr, error = null)
                     .let { it.copy(stillLooking = open(it)) }
-                showLatePickerHits()
-                // A relay that connects now answers the same lookup, and no update has to tell of it.
-                withTimeoutOrNull(LATE_RELAY_MS) {
-                    while (open(_externalSearchState.value)) {
-                        delay(1_000)
+                try {
+                    // A relay that connects now answers the same lookup, and no update has to tell of it.
+                    withTimeoutOrNull(LATE_RELAY_MS) {
                         showLatePickerHits()
-                    }
-                } ?: showLatePickerHits()
-                _externalSearchState.value = _externalSearchState.value.copy(stillLooking = false)
+                        while (open(_externalSearchState.value)) {
+                            delay(1_000)
+                            showLatePickerHits()
+                        }
+                    } ?: withTimeoutOrNull(1_000) { showLatePickerHits() }
+                } finally {
+                    val state = _externalSearchState.value
+                    if (state.target == target) _externalSearchState.value = state.copy(stillLooking = false)
+                }
             }.onFailure { err ->
                 _externalSearchState.value = _externalSearchState.value.copy(
                     busy = false,

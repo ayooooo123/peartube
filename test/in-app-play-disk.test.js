@@ -321,6 +321,24 @@ test(
   }
 )
 
+test('a trim stops when its player closes', { timeout: 180_000 }, async (t) => {
+  const { node, media, refs } = await openTv(t, { film: 192 })
+  const { blobs, blob } = refs.film
+  const handle = await play(media, refs.film)
+  const core = await node.blobCore(blobs)
+  const { clear } = core
+  // During the first clear a cast takes over from the player.
+  core.clear = async (...args) => {
+    core.clear = clear
+    await media.close(handle)
+    node.trackRead(blobs)
+    return clear.apply(core, args)
+  }
+  const plan = { playheadByte: 192 * BLOB_BLOCK_SIZE, keepBehindBytes: 8 * MiB }
+  await node.evictBehind(blobs, blob, plan)
+  assert.equal(await held(node, refs.film), 128, 'only the first clear')
+})
+
 test('a resume gives the player its time to settle again', { timeout: 180_000 }, async (t) => {
   const blocks = 192
   const { node, media, refs, disk } = await openTv(t, { film: blocks })
@@ -446,6 +464,33 @@ test(
     const end = Date.now() + 15_000
     while (bytesIn(storage) + 48 * MiB > playing && Date.now() < end) await sleep(100)
     assert.equal(await held(node, refs.film), 0, 'the film goes once nothing reads it')
+  }
+)
+
+test(
+  'the cache limit forgets the place of a player that closed',
+  { timeout: 180_000 },
+  async (t) => {
+    const { node, media, refs, disk } = await openTv(t, { other: 24, film: 192 })
+    await play(media, refs.other).then((handle) => media.close(handle))
+    await sleep(2500)
+    // Before the film, which is then the one used last.
+    const other = await node.blobCore(refs.other.blobs)
+    await sleep(10)
+    const handle = await play(media, refs.film)
+    // The cast is at 16 MiB, far behind the player.
+    node.trackRead(refs.film.blobs)
+    // The player closes while the other film is cleared.
+    const { close } = other
+    other.close = async (...args) => {
+      await media.close(handle)
+      return close.apply(other, args)
+    }
+    disk.free = 900 * MiB
+    await node.enforceCacheCeiling()
+    assert.equal(media.activeCount, 0, 'the player closed during the pass')
+    assert.equal(await held(node, refs.other), 0, 'the other film goes')
+    assert.equal(await held(node, refs.film), 192, 'the blocks that the cast reads next')
   }
 )
 

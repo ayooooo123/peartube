@@ -7,6 +7,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync
 } from 'node:fs'
@@ -14,6 +15,7 @@ import { Readable } from 'node:stream'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import createTestnet from 'hyperdht/testnet.js'
+import Hyperbee from 'hyperbee2'
 import { createNode } from '../src/index.js'
 import { BLOB_BLOCK_SIZE } from '../src/protocol.js'
 
@@ -283,8 +285,156 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
     }
   }
 
+  // Runs `act` once, after the check of the logs read the save jobs for the first time.
+  function duringCheck(node, act) {
+    const { storage } = node.store
+    const getInfos = storage.getInfos
+    storage.getInfos = async function (...args) {
+      const infos = await getInfos.apply(this, args)
+      if (args[1]?.auth && args[1]?.head && args[1]?.hints === false && act) {
+        const once = act
+        act = null
+        await once()
+      }
+      return infos
+    }
+  }
+
+  await t.test('a save that finishes during the check keeps its copy', async () => {
+    const storage = withList([])
+    const node = await open(storage)
+    // The logs count as read, and the finished save is no longer an active one.
+    duringCheck(node, () => writeFileSync(join(storage, 'jobs.json'), '[]'))
+    await node.clearCache(null)
+    const left = await digests(node, saved)
+    await close()
+    assert.deepEqual(left, whole)
+  })
+
+  await t.test('a save that the user cancels during the check gives its copy back', async () => {
+    const storage = withList([])
+    const node = await open(storage)
+    let released = null
+    duringCheck(node, () => {
+      const job = { jobId: 'a', status: 'cancelled', existing: ops.unfinished, announce: null }
+      writeFileSync(join(storage, 'jobs.json'), JSON.stringify([job]))
+      released = node.keepCopy(ops.unfinished.blobs, false)
+    })
+    await node.clearCache(null)
+    await released
+    await node.clearCache(null)
+    const left = await digests(node, saved)
+    await close()
+    assert.deepEqual(left, { ...whole, unfinished: 0 })
+  })
+
+  await t.test('the cap counts again after the check found saved files', async () => {
+    const node = await open(withList(['e'.repeat(64)]))
+    // More than the streamed films, less than those and the copies that only the log names.
+    node.setCacheMaxBytes(12 * BLOB_BLOCK_SIZE)
+    const { evicted } = await node.enforceCacheCeiling()
+    const left = await digests(node, everything)
+    await close()
+    assert.deepEqual(left, wholeAll)
+    assert.equal(evicted, 0)
+  })
+
+  // 0.4.42 and older kept a library of their own. A repost could put another device's file in it (src/mirror.js there).
+  const withOldLibrary = async () => {
+    const storage = copy()
+    const node = await open(storage)
+    const bee = new Hyperbee(node.store.namespace('channel'), { writable: true, autoUpdate: false })
+    await bee.ready()
+    const { id, title, size, sha256, blobs, blob } = ops.gone
+    for (const [key, value] of [
+      ['source/x', '{}'],
+      [
+        `entry/${id}/${blobs}:${blob.blockOffset}`,
+        { type: 'announce', id, title, size, sha256, blobs, blob }
+      ]
+    ]) {
+      const w = bee.write()
+      w.tryPut(Buffer.from(key), Buffer.from(JSON.stringify(value)))
+      await w.flush()
+    }
+    await bee.close()
+    return storage
+  }
+  for (const [what, run] of Object.entries(clean)) {
+    for (const [channel, extra] of Object.entries(channels)) {
+      await t.test(
+        `${what} on the ${channel} channel keeps a file of the old library`,
+        async () => {
+          const storage = await withOldLibrary()
+          await close()
+          const node = await open(storage, extra)
+          await run(node)
+          const left = await digests(node, everything)
+          await close()
+          assert.deepEqual(left, { ...wholeAll, streamed: 0 })
+        }
+      )
+    }
+
+    await t.test(`${what} deletes nothing when the old library has a hole`, async () => {
+      const storage = await withOldLibrary()
+      const core = phone.store.namespace('channel').get({ name: 'bee' })
+      await core.ready()
+      await core.clear(0, core.length)
+      await core.close()
+      await close()
+      await deletesNothing(storage, run)
+    })
+
+    await t.test(
+      `${what} deletes nothing when a save names its copy in a damaged way`,
+      async () => {
+        const storage = copy()
+        const existing = { ...ops.unfinished, blobs: [ops.unfinished.blobs] }
+        const job = { jobId: 'a', status: 'copying', existing, announce: null }
+        writeFileSync(join(storage, 'jobs.json'), JSON.stringify([job]))
+        await deletesNothing(storage, run)
+      }
+    )
+
+    await t.test(`${what} works again after one failed read of the downloads`, async () => {
+      const storage = copy()
+      const path = join(storage, 'pins.json')
+      renameSync(path, `${path}.away`)
+      mkdirSync(path) // a read of a folder fails like a read that the disk refuses
+      const node = await open(storage)
+      await Promise.resolve(run(node)).catch((err) => assert.match(err.message, /deleted nothing/))
+      assert.deepEqual(await digests(node, everything), wholeAll)
+      rmSync(path, { recursive: true })
+      renameSync(`${path}.away`, path)
+      await node.clearCache(null).catch((err) => assert.fail(err.message))
+      assert.deepEqual(await digests(node, everything), { ...wholeAll, streamed: 0, gone: 0 })
+      assert.deepEqual(
+        (await node.pins()).map((p) => p.key),
+        [keys.pinned]
+      )
+      await close()
+    })
+  }
+
+  await t.test('a new download works again after one failed read of the downloads', async () => {
+    const storage = copy()
+    const path = join(storage, 'pins.json')
+    renameSync(path, `${path}.away`)
+    mkdirSync(path)
+    const node = await open(storage)
+    rmSync(path, { recursive: true })
+    renameSync(`${path}.away`, path)
+    const result = await node.pin(keys.streamed, true).catch((err) => err.code)
+    const listed = JSON.parse(readFileSync(path, 'utf8')).map((p) => p.key)
+    await close()
+    assert.deepEqual(result, { pinned: true })
+    assert.deepEqual(listed.sort(), [keys.pinned, keys.streamed].sort())
+  })
+
   const bad = {
     'one damaged entry': (pins) => JSON.stringify([{ ...pins[0], blob: null }]),
+    'one damaged file name': (pins) => JSON.stringify([{ ...pins[0], blobs: [pins[0].blobs] }]),
     'a cut file': (pins) => JSON.stringify(pins).slice(0, -20)
   }
   for (const [how, damage] of Object.entries(bad)) {
@@ -296,7 +446,9 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
         await deletesNothing(storage, run)
         // The damage must stay known after the app wrote the list again.
         const node = await open(storage)
-        await node.pin(keys.streamed, true).catch(() => {})
+        const result = await node.pin(keys.streamed, true).catch((err) => err.code)
+        // A cut list is set aside and never replaced, so a new download is refused.
+        assert.deepEqual(result, how === 'a cut file' ? 'STATE_FILE_BLOCKED' : { pinned: true })
         await close()
         await deletesNothing(storage, run)
       })

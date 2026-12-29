@@ -491,10 +491,13 @@ export async function createBlobs(ctx) {
       return null
     }
     if (!validateJobList(jobs)) return null
-    return jobs
+    const copies = jobs
       .filter((job) => job.status !== 'cancelled' && !job.announcedVerified)
       .flatMap((job) => [job.announce?.blobs, job.existing?.blobs])
-      .filter((hex) => HEX64.test(hex) && !isOwnedBlob(hex))
+      .filter((hex) => hex != null)
+    // A damaged name hides which file the save holds.
+    if (!copies.every((hex) => str(hex, HEX64))) return null
+    return copies.filter((hex) => !isOwnedBlob(hex))
   }
 
   // Resolves to true once every saved file is known. Until then nothing may be cleared, so each path that deletes
@@ -524,8 +527,9 @@ export async function createBlobs(ctx) {
   // Automatic cleanup asks every few seconds: after a refusal it waits before it reads all logs again.
   const settleKeptSoon = () => (Date.now() < settleRetryAt ? Promise.resolve(false) : settleKept())
   async function findCleanupBlock() {
+    retryPins()
     if (pinsDamaged) return 'downloads'
-    // A save can finish after we read its writer but before the scan ends.
+    // A save can finish after we read its writer but before the scan ends: only this first read still names its copy.
     const before = jobCopies()
     if (!before) return 'save-jobs'
     if (ownLogsRead) {
@@ -555,6 +559,8 @@ export async function createBlobs(ctx) {
     if (!on) {
       pendingKeep.delete(hex)
       return withHexGate(hex, async () => {
+        // A running check can still write down the copy of the save that ends here.
+        await settlingKept
         if (keepSeq.get(hex) !== seq || !kept.has(hex) || kept.isLost()) return
         // Another job or writer can own a different slice of this same core.
         const before = jobCopies()
@@ -607,7 +613,7 @@ export async function createBlobs(ctx) {
       p &&
       typeof p.key === 'string' &&
       p.key.length > 0 &&
-      HEX64.test(p.blobs) &&
+      str(p.blobs, HEX64) &&
       Number.isSafeInteger(p.blob?.blockOffset) &&
       Number.isSafeInteger(p.blob?.blockLength) &&
       p.blob.blockOffset >= 0 &&
@@ -616,20 +622,33 @@ export async function createBlobs(ctx) {
   }
   // A damaged list no longer names every download, so cleanup stays off (settleKept). The app still opens.
   let pinsDamaged = false
+  let pinsUnread = false // the disk refused the read, so the list itself may be whole
   const damagedPins = [] // written back as they were, or the next start would take the list for a whole one
-  try {
-    for (const p of readJsonState(pinsPath, { onMissing: [], validate: Array.isArray })) {
-      if (!validPin(p)) {
-        damagedPins.push(p)
-        continue
+  function loadPins() {
+    try {
+      for (const p of readJsonState(pinsPath, { onMissing: [], validate: Array.isArray })) {
+        if (!validPin(p)) {
+          damagedPins.push(p)
+          continue
+        }
+        pins.set(p.key, p)
+        indexPin(p)
       }
-      pins.set(p.key, p)
-      indexPin(p)
+      pinsDamaged = damagedPins.length > 0
+      pinsUnread = false
+    } catch (err) {
+      logger.warn('blobs downloads list unreadable:', err?.message || err)
+      pinsDamaged = true
+      pinsUnread = err?.code === 'STATE_FILE_UNREADABLE'
     }
-    pinsDamaged = damagedPins.length > 0
-  } catch (err) {
-    logger.warn('blobs downloads list unreadable:', err?.message || err)
-    pinsDamaged = true
+  }
+  loadPins()
+  // Nothing was indexed or written while the list was unread, so a later read starts from an empty index.
+  function retryPins() {
+    if (!pinsUnread) return
+    loadPins()
+    if (!pinsUnread)
+      resumePins().catch((err) => logger.warn('blobs pin resume failed:', err?.message || err))
   }
   function writePins(next) {
     writeJsonState(pinsPath, [...next.values(), ...damagedPins], { mode: 0o600 })
@@ -763,6 +782,7 @@ export async function createBlobs(ctx) {
   }
   async function pin(key, on = true) {
     if (typeof key !== 'string' || !key) throw pinError('key required', 400)
+    retryPins()
     if (!on) {
       const prev = pins.get(key)
       if (!prev) return { pinned: false }
@@ -2104,17 +2124,24 @@ export async function createBlobs(ctx) {
       // Before the limit check: a lost list is put together at the first pass, not after more films were streamed.
       if (kept.isLost()) await settleKeptSoon()
       const budget = cacheMaxBytes
-      let total = cachedTotalBytes()
+      let total = 0
+      let limit = 0
       // The contribution is a promise to the user, but the filesystem has the final say: never fill the disk even
       // when the budget is larger (or unlimited), and give space back to downloads when they need it.
-      const spare = cacheFloorBytes()
-      const diskLimit = Number.isFinite(spare) ? Math.max(0, total + spare) : Infinity
-      const limit = budget > 0 ? Math.min(budget, diskLimit) : diskLimit
-      if (total <= limit) return { evicted: 0, cachedBytes: total }
+      const withinLimit = () => {
+        total = cachedTotalBytes()
+        const spare = cacheFloorBytes()
+        const diskLimit = Number.isFinite(spare) ? Math.max(0, total + spare) : Infinity
+        limit = budget > 0 ? Math.min(budget, diskLimit) : diskLimit
+        return total <= limit
+      }
+      if (withinLimit()) return { evicted: 0, cachedBytes: total }
       if (Date.now() < settleRetryAt || !(await settleKept())) {
         logger.warn(KEPT_UNKNOWN)
         return { evicted: 0, cachedBytes: total }
       }
+      // The check can find saved files that counted as streamed until now.
+      if (withinLimit()) return { evicted: 0, cachedBytes: total }
       // Evict to 90 % of the budget: without hysteresis one film's trickle
       // would trigger a pass every couple of seconds.
       const target = Math.floor(limit * 0.9)

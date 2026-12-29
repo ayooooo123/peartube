@@ -1,5 +1,6 @@
 import { decodeOplog } from 'autobee/lib/encoding.js'
 import b4a from 'b4a'
+import Hyperbee from 'hyperbee2'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { logger } from '#logger'
@@ -30,14 +31,34 @@ async function readOwnLog(core, listed, removed) {
   return true
 }
 
+// The library of 0.4.42 and older (`bee`). A plugin could repost another device's file into it, so its entries count like those
+// of a log. A missing block throws, which leaves the whole answer unknown.
+async function readOldLibrary(store, key, listed) {
+  const bee = new Hyperbee(store.session(), {
+    key,
+    writable: false,
+    autoUpdate: false,
+    wait: false
+  })
+  try {
+    await bee.ready()
+    const range = { gte: b4a.from('entry/'), lt: b4a.from('entry/\xff') }
+    for await (const { value } of bee.createReadStream(range)) {
+      const op = decodeOp(value)
+      if (op?.type === 'announce') listed.set(`bee/${op.blobs}`, op.blobs)
+    }
+  } finally {
+    await bee.close()
+  }
+}
+
 // Only creation metadata identifies a core that is no channel log. Block sizes and undecodable bytes prove nothing.
 const NOT_A_LOG = [
   /^blobs(-[1-9]\d*)?$/, // media
   /^video:[^/]+$/,
   /^autobee\/[a-z0-9]{52}\/view\/(system|view)$/,
   /^hiverelay-beacon-(blobs|[0-9a-f]{16})$/, // announcements for seeding relays (src/hiverelay.js)
-  /^(shard-\d+-\d+|search-snap-\d+)$/, // artwork and search data (meta-shards.js, meta-helpers.js)
-  /^bee$/ // the library of 0.4.42 and older, which could not keep another device's copy
+  /^(shard-\d+-\d+|search-snap-\d+)$/ // artwork and search data (meta-shards.js, meta-helpers.js)
 ]
 const isNoLog = (name) => typeof name === 'string' && NOT_A_LOG.some((re) => re.test(name))
 
@@ -68,6 +89,10 @@ export async function listedByThisDevice(ctx) {
       const core = store.get({ discoveryKey: batch[j], active: false })
       try {
         await core.ready()
+        if (info.core?.alias?.name === 'bee') {
+          await readOldLibrary(store, core.key, listed)
+          continue
+        }
         // Autobee names the channel on each log this device writes; a media file and a view have no such name. What
         // a core without that name lists is never used: an unrelated core could inject a remove and authorise the
         // very delete this guard exists to prevent. A log that lost its name leaves the answer incomplete.

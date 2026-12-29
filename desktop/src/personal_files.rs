@@ -3,7 +3,7 @@
 //! plain copy only after the private account was read back and holds it.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::UNIX_EPOCH;
 
@@ -12,11 +12,15 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::settings::{Settings, SourceSpec};
-use crate::state_file::{StateFileError, clear_state_file_block, load_json_state, save_json_state};
+use crate::state_file::{
+    StateFileError, clear_state_file_block, load_json_state, save_json_state, sync_parent_dir, unix_timestamp_ms,
+};
 use crate::worker::{AccountMergePlan, AccountState};
 
 const WATCH_FILE: &str = "watch-history.json";
 const SHELVES_FILE: &str = "visited-shelves.json";
+/// The lists out of `settings.json`, in a folder that `set_aside` made.
+const LISTS_FILE: &str = "lists.json";
 const NETWORK_KEY: &str = "prefs:network";
 /// MAX_VISITED_SHELVES in src/account-discover.js.
 const MAX_PLAN_SHELVES: usize = 30;
@@ -297,6 +301,83 @@ pub fn plain_left(dir: &Path, settings: &Settings) -> bool {
         || !settings.meta_sources.is_empty()
         || !settings.relay_through.is_empty()
         || !settings.bootstrap.is_empty()
+}
+
+/// What `set_aside` moved: where each file was, and where it is now.
+pub struct Aside {
+    folder: PathBuf,
+    moved: Vec<(PathBuf, PathBuf)>,
+}
+
+/// Moves the personal files of an account that this Mac leaves to a new folder in `accounts`, so that the next account
+/// does not get them: the history files in `dir`, the followed creators in the `engine` folder, and the lists of
+/// `plain`. After an error everything is back. None: there was nothing to move.
+pub fn set_aside(dir: &Path, engine: &Path, account: &str, plain: &Settings) -> Result<Option<Aside>, String> {
+    let failed = |err: std::io::Error| {
+        eprintln!("peartube: the personal files were not set aside: {:?}", err.kind());
+        "PearTube could not set this account's history aside, so the account was not changed.".to_string()
+    };
+    let mut files = files_named(dir, &[WATCH_FILE, SHELVES_FILE]).map_err(failed)?;
+    files.extend(files_named(engine, &["discover.json", "discover.enc"]).map_err(failed)?);
+    let lists = [&plain.meta_sources, &plain.relay_through, &plain.bootstrap];
+    if files.is_empty() && plain.sources.is_empty() && lists.iter().all(|list| list.is_empty()) {
+        return Ok(None);
+    }
+    let is_key = account.len() == 64 && account.bytes().all(|b| b.is_ascii_hexdigit());
+    let name = format!("{}-{}", unix_timestamp_ms(), if is_key { account } else { "unknown" });
+    let mut aside = Aside { folder: dir.join("accounts").join(name), moved: Vec::new() };
+    std::fs::create_dir_all(dir.join("accounts")).map_err(failed)?;
+    std::fs::create_dir(&aside.folder).map_err(failed)?;
+    aside.fill(files, plain).map_err(|err| {
+        let _ = aside.put_back(true);
+        failed(err)
+    })?;
+    Ok(Some(aside))
+}
+
+/// The files in `dir` with one of `names`, and their copies that were set aside as damaged.
+fn files_named(dir: &Path, names: &[&str]) -> std::io::Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries?,
+    };
+    let mut files = entries.map(|entry| Ok(entry?.path())).collect::<std::io::Result<Vec<_>>>()?;
+    files.retain(|path| names.iter().any(|name| file_name(path).starts_with(name)));
+    Ok(files)
+}
+
+impl Aside {
+    fn fill(&mut self, files: Vec<PathBuf>, plain: &Settings) -> std::io::Result<()> {
+        let lists = json!({
+            "sources": plain.sources,
+            "metaSources": plain.meta_sources,
+            "relayThrough": plain.relay_through,
+            "bootstrap": plain.bootstrap,
+        });
+        save_json_state(&self.folder.join(LISTS_FILE), &lists).map_err(std::io::Error::other)?;
+        sync_parent_dir(&self.folder)?;
+        for from in files {
+            let to = self.folder.join(file_name(&from));
+            std::fs::rename(&from, &to)?;
+            clear_state_file_block(&from);
+            self.moved.push((from, to));
+        }
+        sync_parent_dir(&self.folder.join(LISTS_FILE))
+    }
+
+    /// Moves every file back, but never over another one. `lists_saved`: the settings hold the lists again.
+    pub fn put_back(&self, lists_saved: bool) -> Result<(), String> {
+        let mut left = !lists_saved;
+        for (from, to) in &self.moved {
+            left |= from.exists() || std::fs::rename(to, from).is_err();
+        }
+        if left {
+            return Err("PearTube could not bring all of the earlier history back.".into());
+        }
+        let _ = std::fs::remove_file(self.folder.join(LISTS_FILE));
+        let _ = std::fs::remove_dir(&self.folder);
+        Ok(())
+    }
 }
 
 /// Takes a shelf that the user removed out of the plain file.
@@ -638,6 +719,45 @@ mod tests {
         assert!(!plain_left(&dir.0, &none), "an empty history file holds nothing");
         fs::write(dir.0.join("visited-shelves.json.corrupt-1"), "[{").expect("write copy");
         assert!(plain_left(&dir.0, &none));
+    }
+
+    #[test]
+    fn files_set_aside_come_back_and_never_over_another_file() {
+        let (dir, engine) = (TempDir::with_records(), TempDir::new());
+        fs::write(engine.0.join("discover.json"), "{}").expect("write creators");
+        let before = FILES.map(|name| dir.json(name));
+        let key = "a".repeat(64);
+        let set = || set_aside(&dir.0, &engine.0, &key, &settings()).expect("moved").expect("something to move");
+
+        let aside = set();
+        assert!(!plain_left(&dir.0, &Settings::default()) && !engine.0.join("discover.json").exists());
+        assert!(aside.folder.to_string_lossy().ends_with(&key));
+        aside.put_back(true).expect("all back");
+        assert_eq!(FILES.map(|name| dir.json(name)), before);
+        assert!(engine.0.join("discover.json").exists() && !aside.folder.exists());
+
+        let aside = set();
+        fs::write(dir.0.join(WATCH_FILE), "{}").expect("a new history");
+        assert!(aside.put_back(true).is_err());
+        assert_eq!(dir.json(WATCH_FILE), Some(json!({})), "the new history stays");
+        let kept = fs::read(aside.folder.join(WATCH_FILE)).expect("the old history stays aside");
+        assert_eq!(serde_json::from_slice::<Value>(&kept).ok(), before[0]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_move_puts_all_files_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, engine) = (TempDir::with_records(), TempDir::new());
+        fs::write(engine.0.join("discover.json"), "{}").expect("write creators");
+        let before = FILES.map(|name| dir.json(name));
+        let mode = |bits| fs::set_permissions(&engine.0, fs::Permissions::from_mode(bits)).expect("set mode");
+        mode(0o555);
+        let result = set_aside(&dir.0, &engine.0, "", &Settings::default());
+        mode(0o755);
+        assert!(result.is_err());
+        assert_eq!(FILES.map(|name| dir.json(name)), before);
+        assert_eq!(fs::read_dir(dir.0.join("accounts")).expect("list").count(), 0);
     }
 
     #[test]

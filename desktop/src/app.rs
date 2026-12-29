@@ -224,6 +224,15 @@ pub enum WelcomeMode {
     RecoveryPhrase,
 }
 
+const HISTORY_KEPT: &str = " The history of the earlier account stays on this Mac and is not shown here.";
+
+/// What a switch without import left behind. A switch that fails takes it back.
+struct LeftAccount {
+    aside: Option<personal_files::Aside>,
+    settings: Settings,
+    account_key: String,
+}
+
 pub struct PendingLocalMigration {
     pub master_seed: String,
     pub mnemonic: String,
@@ -371,6 +380,8 @@ pub struct PearTube {
     sealed_keys: HashSet<String>,
     /// Counts the switches to another account.
     account_links: u64,
+    /// Counts the switches without import. An answer that was asked for before one is about the account that was left.
+    accounts_left: u64,
     last_synced_slsk_sig: String,
     pub entries: Vec<Entry>,
     pub catalog: Catalog,
@@ -1110,6 +1121,7 @@ impl PearTube {
             history_loaded: !initial_vault_locked,
             sealed_keys: HashSet::new(),
             account_links: 0,
+            accounts_left: 0,
             last_synced_slsk_sig: String::new(),
             entries: Vec::new(),
             catalog: Catalog::default(),
@@ -4353,6 +4365,7 @@ impl PearTube {
 
         let req_source = source_filter.clone();
         let req_creator = creator_filter.clone();
+        let left = self.accounts_left;
         cx.spawn(async move |this, cx| {
             let res = run_blocking(move || {
                 client.get_discover_feed(req_source.as_deref(), req_creator.as_deref(), force_refresh, 40)
@@ -4363,7 +4376,10 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update(cx, |this, cx| {
-                if this.discover_source_filter != source_filter || this.discover_creator_filter != creator_filter {
+                if this.discover_source_filter != source_filter
+                    || this.discover_creator_filter != creator_filter
+                    || this.accounts_left != left
+                {
                     return;
                 }
                 this.discover_loading = false;
@@ -4423,6 +4439,7 @@ impl PearTube {
         self.discover_error = None;
         cx.notify();
 
+        let left = self.accounts_left;
         cx.spawn(async move |this, cx| {
             let res = run_blocking(move || client.follow_discover_creator(&req)).await;
             let outcome = match res {
@@ -4432,6 +4449,7 @@ impl PearTube {
             let _ = this.update(cx, |this, cx| {
                 this.discover_follow_busy = false;
                 match outcome {
+                    Ok(_) if this.accounts_left != left => {}
                     Ok(reply) => {
                         let name = reply.creator.display_name().to_string();
                         if !reply.creator.source.is_empty() && !reply.creator.id.is_empty() {
@@ -4509,6 +4527,7 @@ impl PearTube {
             .map(|c| c.source.clone())
             .unwrap_or_default();
         let target = creator_id.clone();
+        let left = self.accounts_left;
         cx.spawn(async move |this, cx| {
             let res = run_blocking(move || client.unfollow_discover_creator(&target)).await;
             let outcome = match res {
@@ -4516,6 +4535,7 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update(cx, |this, cx| match outcome {
+                Ok(_) if this.accounts_left != left => {}
                 Ok(reply) => {
                     if !sync_source.is_empty() {
                         this.push_account_delete(format!("discover:{sync_source}:{creator_id}"), cx);
@@ -6995,13 +7015,22 @@ impl PearTube {
             inviter_name,
             true,
             false,
+            None,
             cx,
         );
     }
 
-    pub fn resolve_local_migration(&mut self, import_local: bool, cx: &mut Context<Self>) {
-        let Some(mig) = self.pending_local_migration.take() else {
+    pub fn resolve_local_migration(&mut self, import_local: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut mig) = self.pending_local_migration.take() else {
             return;
+        };
+        let left = match (!import_local).then(|| self.leave_account(window, cx)).transpose() {
+            Ok(left) => left,
+            Err(err) => {
+                keychain::zeroize_string(&mut mig.master_seed);
+                keychain::zeroize_string(&mut mig.mnemonic);
+                return self.fail(err, cx);
+            }
         };
         self.complete_account_link(
             mig.master_seed,
@@ -7011,8 +7040,58 @@ impl PearTube {
             mig.inviter_name,
             import_local,
             import_local,
+            left,
             cx,
         );
+    }
+
+    /// Sets the personal records of the open account aside and forgets them, so that the next account gets none.
+    fn leave_account(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<LeftAccount, String> {
+        if self.vault_busy || (self.vault.configured && self.vault.locked) {
+            return Err("Unlock the vault before you replace this account.".into());
+        }
+        // An open player would write its position into the next account.
+        self.save_active_video_progress(cx);
+        self.close_player(window, cx);
+        let mut settings = self.settings.clone();
+        keychain::zeroize_string(&mut settings.mnemonic);
+        let vaulted = self.vault.configured;
+        let plain = if vaulted { personal_files::strip_for_vault(&settings) } else { settings.clone() };
+        let aside = personal_files::set_aside(&DATA_DIR, &node_storage_dir(), &self.account_sync.account_key, &plain)?;
+        self.watch_history.clear();
+        self.visited_shelves.clear();
+        self.shelf = ShelfState::default();
+        self.settings.meta_sources.clear();
+        self.settings.relay_through.clear();
+        self.settings.bootstrap.clear();
+        self.forget_answers();
+        // No sync until the switch ends: the engine still has the account that is left.
+        self.account_syncing = true;
+        Ok(LeftAccount { aside, settings, account_key: self.account_sync.account_key.clone() })
+    }
+
+    /// Drops what the account that is left can still answer, and lets the next sync run.
+    fn forget_answers(&mut self) {
+        self.accounts_left += 1;
+        self.account_syncing = false;
+        self.discover_creators.clear();
+        (self.discover_feed, self.discover_loading) = (None, false);
+    }
+
+    /// Takes back what `leave_account` set aside. Only for an engine that still has that account.
+    fn return_to_account(&mut self, left: LeftAccount, mut err: String, cx: &mut Context<Self>) {
+        self.forget_answers();
+        self.settings = left.settings;
+        let saved = self.settings.save_for_vault(self.vault.configured);
+        let back = left.aside.map_or(Ok(()), |aside| aside.put_back(saved.is_ok()));
+        if !self.vault.configured {
+            self.load_unsealed_history();
+        }
+        if let Err(kept) = back {
+            err = format!("{err} {kept}{HISTORY_KEPT}");
+        }
+        self.fail(err, cx);
+        self.start(self.settings.clone(), cx);
     }
 
     pub fn cancel_local_migration(&mut self, cx: &mut Context<Self>) {
@@ -7033,6 +7112,7 @@ impl PearTube {
         inviter_name: String,
         merge_local_data: bool,
         keep_local_channel: bool,
+        left: Option<LeftAccount>,
         cx: &mut Context<Self>,
     ) {
         self.pair_busy = true;
@@ -7073,7 +7153,10 @@ impl PearTube {
             keychain::zeroize_string(&mut master_seed);
             keychain::zeroize_string(&mut mnemonic);
             self.pair_busy = false;
-            self.pair_error = Some(err.into());
+            self.pair_error = Some(err.clone().into());
+            if let Some(left) = left {
+                self.return_to_account(left, err, cx);
+            }
             cx.notify();
             return;
         }
@@ -7105,7 +7188,10 @@ impl PearTube {
                     keychain::zeroize_string(&mut mnemonic);
                     let _ = this.update(cx, |this, cx| {
                         this.pair_busy = false;
-                        this.fail(err, cx);
+                        match left {
+                            Some(left) => this.return_to_account(left, err, cx),
+                            None => this.fail(err, cx),
+                        }
                     });
                     return;
                 }
@@ -7125,6 +7211,9 @@ impl PearTube {
 
             match start_res {
                 Ok(st) => {
+                    if let Some(left) = &left {
+                        drop_meta_sources(left.settings.meta_sources.clone()).await;
+                    }
                     let _ = w.claim_device(&master_seed, &mnemonic, &dev_name).await;
                     if keep_local_channel {
                         let _ = w.migrate_local_library().await;
@@ -7237,11 +7326,15 @@ impl PearTube {
                             keychain::zeroize_string(&mut this.settings.mnemonic);
                             let _ = this.settings.save_for_vault(this.vault.configured);
                         }
-                        let label = if !inviter_name.is_empty() {
+                        let mut label = if !inviter_name.is_empty() {
                             format!("Linked to “{inviter_name}” — Account Sync active.")
                         } else {
                             "Device linked — Account Sync active.".to_string()
                         };
+                        if let Some(left) = left {
+                            this.forget_answers();
+                            label += left.aside.map_or("", |_| HISTORY_KEPT);
+                        }
                         this.show_notice(label.into(), cx);
                         this.sync_from_account(cx);
                     });
@@ -7250,9 +7343,27 @@ impl PearTube {
                 Err(err) => {
                     keychain::zeroize_string(&mut master_seed);
                     keychain::zeroize_string(&mut mnemonic);
+                    let mut stayed = false;
+                    if let Some(left) = &left
+                        && w.start(&next_settings).await.is_ok()
+                    {
+                        // The start can fail before or after the engine took the new account. Only its key tells.
+                        let now = w.account_sync_status().await.unwrap_or_default().account_key;
+                        stayed = !now.is_empty() && now.eq_ignore_ascii_case(&left.account_key);
+                        if !stayed {
+                            drop_meta_sources(left.settings.meta_sources.clone()).await;
+                        }
+                    }
                     let _ = this.update(cx, |this, cx| {
                         this.pair_busy = false;
-                        this.fail(err, cx);
+                        match left {
+                            Some(left) if stayed => this.return_to_account(left, err, cx),
+                            Some(left) => {
+                                this.forget_answers();
+                                this.fail(err + left.aside.map_or("", |_| HISTORY_KEPT), cx);
+                            }
+                            None => this.fail(err, cx),
+                        }
                     });
                 }
             }
@@ -7415,6 +7526,7 @@ impl PearTube {
             self.load_unsealed_history();
         }
         let links = self.account_links;
+        let left = self.accounts_left;
         let local_snapshot = self.build_account_local_snapshot();
         let sent = local_snapshot.clone();
         cx.spawn(async move |this, cx| {
@@ -7430,7 +7542,10 @@ impl PearTube {
             let mut copy = state
                 .zip(plan.as_ref())
                 .map(|(state, plan)| AccountCopy::read(state, plan, &sent));
-            let Ok((records, mut held_changed)) = this.update(cx, |this, cx| {
+            let Ok(Some((records, mut held_changed))) = this.update(cx, |this, cx| {
+                if this.accounts_left != left {
+                    return None;
+                }
                 if this.account_links != links {
                     copy = None;
                 }
@@ -7448,12 +7563,12 @@ impl PearTube {
                     records = personal_files::unsealed(&DATA_DIR, &plain, copy);
                     records.retain(|key, _| !this.sealed_keys.contains(key));
                 }
-                (records, held_changed)
+                Some((records, held_changed))
             }) else {
                 return;
             };
             if !records.is_empty() {
-                seal_records(&this, records, cx).await;
+                seal_records(&this, records, left, cx).await;
                 copy = w
                     .account_state()
                     .await
@@ -7462,6 +7577,9 @@ impl PearTube {
                     .map(|(state, plan)| AccountCopy::read(state, plan, &sent));
             }
             let _ = this.update(cx, |this, cx| {
+                if this.accounts_left != left {
+                    return;
+                }
                 this.account_syncing = false;
                 if this.account_links == links
                     && let Some(copy) = &copy
@@ -7778,6 +7896,7 @@ impl PearTube {
         if to_follow.is_empty() && to_remove.is_empty() {
             return;
         }
+        let left = self.accounts_left;
         cx.spawn(async move |this, cx| {
             let latest = run_blocking(move || {
                 let mut last_creators = None;
@@ -7798,8 +7917,10 @@ impl PearTube {
             .flatten();
             if let Some(creators) = latest {
                 let _ = this.update(cx, |this, cx| {
-                    this.discover_creators = creators;
-                    cx.notify();
+                    if this.accounts_left == left {
+                        this.discover_creators = creators;
+                        cx.notify();
+                    }
                 });
             }
         })
@@ -10187,22 +10308,32 @@ async fn follow(this: WeakEntity<PearTube>, mut window_shown: UnboundedReceiver<
     }
 }
 
+/// Takes metadata channels out of the engine, which also keeps them in its own settings.
+async fn drop_meta_sources(sources: Vec<String>) {
+    let _ = run_blocking(move || {
+        for key in sources.iter().filter_map(|raw| normalize_meta_key(raw)) {
+            let _ = ApiClient::local_ipc("").remove_meta_source(&key);
+        }
+    })
+    .await;
+}
+
 /// Writes plain records to the account. One that the account refuses stays in its plain file for the next sync.
-async fn seal_records(this: &WeakEntity<PearTube>, records: HashMap<String, Value>, cx: &mut AsyncApp) {
+async fn seal_records(this: &WeakEntity<PearTube>, records: HashMap<String, Value>, left: u64, cx: &mut AsyncApp) {
     let Ok(w) = worker() else { return };
     let mut refused = 0;
     for (key, value) in records {
-        let Ok((locked, newer)) = this.read_with(cx, |this, _| {
+        let Ok((stop, newer)) = this.read_with(cx, |this, _| {
             // Playback in this run writes its own, newer record.
             let newer = key
                 .strip_prefix("watch:")
                 .and_then(|entry_key| this.watch_history.get(entry_key))
                 .is_some_and(|progress| Some(progress.updated_at) > value["updatedAt"].as_u64());
-            (this.vault.locked, newer)
+            (this.vault.locked || this.accounts_left != left, newer)
         }) else {
             return;
         };
-        if locked {
+        if stop {
             return;
         }
         if newer {

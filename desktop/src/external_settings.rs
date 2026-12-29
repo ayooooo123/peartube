@@ -424,6 +424,7 @@ impl PearTube {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(writing) = self.begin_change(cx) else { return };
         let Some(client) = self.api_client() else {
             if let Screen::Settings(form) = &mut self.screen {
                 form.external.error = Some("Local engine is still starting — wait a moment and try again.".into());
@@ -438,7 +439,6 @@ impl PearTube {
         }
         cx.notify();
 
-        let writing = self.account_writes.clone();
         cx.spawn_in(window, async move |this, cx| {
             let res = run_saving(writing, move || client.external_update_config(&patch)).await;
             let outcome = match res {

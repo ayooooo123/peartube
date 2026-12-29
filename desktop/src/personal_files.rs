@@ -322,7 +322,7 @@ pub fn set_aside(dir: &Path, engine: &Path, account: &str, plain: &Settings) -> 
     std::fs::create_dir_all(dir.join("accounts")).map_err(failed)?;
     std::fs::create_dir(&folder).map_err(failed)?;
     fill(&folder, files, plain).map_err(|err| {
-        if move_back(&folder, dir, engine) {
+        if move_back(&folder, dir, engine, false) {
             let _ = std::fs::remove_file(folder.join(LISTS_FILE));
             let _ = std::fs::remove_dir(&folder);
         }
@@ -346,8 +346,9 @@ pub fn left_folders(dir: &Path, account: &str) -> Vec<PathBuf> {
     folders
 }
 
-/// Brings back what `set_aside` moved for exactly this `account`, also when it was stopped halfway. Nothing goes over an
-/// existing file. None: nothing came back. False: something stays in its folder.
+/// Brings back what `set_aside` moved for exactly this `account`, also when it was stopped halfway. Without a vault the
+/// history joins the history that is there. No other file goes over an existing one. None: nothing came back. False:
+/// something stays in its folder.
 pub fn bring_back(
     dir: &Path,
     engine: &Path,
@@ -379,26 +380,52 @@ pub fn bring_back(
             }
         }
         let before = files_named(folder, &[""]).map_or(0, |files| files.len());
-        move_back(folder, dir, engine);
+        move_back(folder, dir, engine, !vaulted);
         some |= files_named(folder, &[""]).is_ok_and(|files| files.len() < before);
         all &= std::fs::remove_dir(folder).is_ok();
     }
     some.then_some(all)
 }
 
-/// Moves the files in `folder` back to where they were, but never over another one. Returns whether all are back.
-fn move_back(folder: &Path, dir: &Path, engine: &Path) -> bool {
+/// Moves the files in `folder` back to where they were, but never over another one. With `merge` a history joins the one
+/// that is there. Returns whether all are back.
+fn move_back(folder: &Path, dir: &Path, engine: &Path, merge: bool) -> bool {
     let mut all = true;
     for from in files_named(folder, &[WATCH_FILE, SHELVES_FILE, "discover."]).unwrap_or_default() {
         let name = file_name(&from);
+        let history = merge && [WATCH_FILE, SHELVES_FILE].contains(&name.as_str());
         let to = if name.starts_with("discover.") { engine } else { dir }.join(name);
-        if to.exists() || std::fs::rename(&from, &to).is_err() {
+        if to.exists() {
+            all &= history && join_history(&from, &to);
+        } else if std::fs::rename(&from, &to).is_err() {
             all = false;
         } else {
             clear_state_file_block(&to);
         }
     }
     all
+}
+
+/// Adds the history in `from` to the one in `to`, like `add_saved_history`: the newer entry of a film stays. `from` goes
+/// only after `to` was saved.
+fn join_history(from: &Path, to: &Path) -> bool {
+    let (Some(old), Some(mut now)) = (load_file::<Value>(from), load_file::<Value>(to)) else { return false };
+    match (&mut now, old) {
+        (Value::Object(now), Value::Object(old)) => {
+            for (key, film) in old {
+                if now.get(&key).is_none_or(|cur| stamp(cur, "updatedAt") < stamp(&film, "updatedAt")) {
+                    now.insert(key, film);
+                }
+            }
+        }
+        (Value::Array(now), Value::Array(old)) => {
+            let new = |shelf: &Value| !now.iter().any(|cur| cur["peer"] == shelf["peer"]);
+            let add: Vec<_> = old.into_iter().filter(new).collect();
+            now.extend(add);
+        }
+        _ => return false,
+    }
+    save_json_state(to, &now).is_ok() && std::fs::remove_file(from).is_ok()
 }
 
 /// The files in `dir` with one of `names`, and their copies that were set aside as damaged.
@@ -790,12 +817,35 @@ mod tests {
         assert_eq!(fs::read_dir(dir.0.join("accounts")).expect("list").count(), 0);
 
         set(&key);
-        fs::write(dir.0.join(WATCH_FILE), "{}").expect("a new history");
+        fs::write(engine.0.join("discover.json"), "[]").expect("new creators");
         assert_eq!((back(&key).0, back(&key).0), (Some(false), None), "the rest comes back once");
-        assert_eq!(dir.json(WATCH_FILE), Some(json!({})), "the new history stays");
-        fs::remove_file(dir.0.join(WATCH_FILE)).expect("no history in the way");
+        assert_eq!(fs::read_to_string(engine.0.join("discover.json")).expect("read"), "[]", "the new file stays");
+        fs::remove_file(engine.0.join("discover.json")).expect("no file in the way");
         assert_eq!(back(&key).0, Some(true));
         assert_eq!(FILES.map(|name| dir.json(name)), before);
+    }
+
+    #[test]
+    fn a_history_that_comes_back_joins_the_one_that_is_there() {
+        let (dir, engine) = (TempDir::new(), TempDir::new());
+        let key = "a".repeat(64);
+        let put = |films: Value, shelves: Value| {
+            fs::write(dir.0.join(WATCH_FILE), films.to_string()).expect("write history");
+            fs::write(dir.0.join(SHELVES_FILE), shelves.to_string()).expect("write shelves");
+        };
+        let film = |at: u64| json!({ "updatedAt": at });
+        let (old, new) = (1_700_000_000_000, 1_700_000_100_000);
+        let back = |vaulted| bring_back(&dir.0, &engine.0, &key, &mut Settings::default(), vaulted);
+        put(json!({ "a": film(new), "b": film(old), "c": film(old) }), json!([{ "peer": "one" }, { "peer": "two" }]));
+        assert!(set_aside(&dir.0, &engine.0, &key, &Settings::default()).expect("moved"));
+        let (films, shelves) = (json!({ "a": film(old), "b": film(new) }), json!([{ "peer": "two", "tracks": 1 }]));
+        put(films.clone(), shelves.clone());
+
+        assert_ne!(back(true), Some(true), "with a vault the plain files stay aside");
+        assert_eq!(FILES.map(|name| dir.json(name)), [Some(films), Some(shelves)]);
+        assert_eq!(back(false), Some(true));
+        assert_eq!(dir.json(WATCH_FILE), Some(json!({ "a": film(new), "b": film(new), "c": film(old) })));
+        assert_eq!(dir.json(SHELVES_FILE), Some(json!([{ "peer": "two", "tracks": 1 }, { "peer": "one" }])));
     }
 
     #[test]

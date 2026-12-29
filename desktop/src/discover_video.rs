@@ -694,6 +694,7 @@ impl PearTube {
     }
 
     pub fn save_external_video(&mut self, audio_only: bool, cx: &mut Context<Self>) {
+        let Some(writing) = self.begin_change(cx) else { return };
         let Some(video) = self.ext_video.clone() else {
             return;
         };
@@ -723,7 +724,6 @@ impl PearTube {
         let kind_label = if audio_only { "audio" } else { "video" };
         self.show_notice(format!("Saving “{title}” ({kind_label}) to your library…").into(), cx);
 
-        let writing = self.account_writes.clone();
         cx.spawn(async move |this, cx| {
             let res = run_saving(writing, move || client.acquire(&req)).await;
             let outcome = match res {

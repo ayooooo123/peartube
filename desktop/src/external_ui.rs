@@ -2795,6 +2795,7 @@ impl PearTube {
     }
 
     pub fn save_sources_candidate(&mut self, candidate_id: String, home_relay: bool, cx: &mut Context<Self>) {
+        let Some(writing) = self.begin_change(cx) else { return };
         let Some(client) = self.api_client() else {
             return;
         };
@@ -2813,7 +2814,6 @@ impl PearTube {
         let cid_err = candidate_id.clone();
         let save_req = build_external_save_request(None, Some(candidate_id), &meta, target);
 
-        let writing = self.account_writes.clone();
         cx.spawn(async move |this, cx| {
             let res = run_saving(writing, move || client.external_save(&save_req)).await;
             let outcome = match res {
@@ -2857,6 +2857,7 @@ impl PearTube {
     }
 
     pub fn save_active_external_stream(&mut self, cx: &mut Context<Self>) {
+        let Some(writing) = self.begin_change(cx) else { return };
         let Some(client) = self.api_client() else {
             return;
         };
@@ -2885,7 +2886,6 @@ impl PearTube {
                 audio: false,
                 music: None,
             };
-            let writing = self.account_writes.clone();
             cx.spawn(async move |this, cx| {
                 let res = run_saving(writing, move || client.acquire(&req)).await;
                 let outcome = match res {
@@ -2933,7 +2933,6 @@ impl PearTube {
         };
         let save_req = build_external_save_request(Some(ext.token.clone()), None, &meta, target);
 
-        let writing = self.account_writes.clone();
         cx.spawn(async move |this, cx| {
             let res = run_saving(writing, move || client.external_save(&save_req)).await;
             let outcome = match res {

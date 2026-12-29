@@ -74,6 +74,26 @@ pub async fn run_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'sta
     rx.await.map_err(|_| "Local API request cancelled".to_string())
 }
 
+/// The changes to the open account or its channel that wait for the engine. Each holds a clone until its last answer.
+#[derive(Default)]
+pub struct AccountWrites(std::rc::Rc<()>);
+
+impl AccountWrites {
+    /// For what the user asks for. Only `PearTube::begin_change` calls it, because it knows when to refuse.
+    pub fn change(&self, refused: bool) -> Option<std::rc::Rc<()>> {
+        (!refused).then(|| self.0.clone())
+    }
+
+    /// For positions, records that follow a change, and the sync. These must also reach the account while records wait.
+    pub fn background(&self) -> std::rc::Rc<()> {
+        self.0.clone()
+    }
+
+    pub fn waiting(&self) -> bool {
+        std::rc::Rc::strong_count(&self.0) > 1
+    }
+}
+
 /// `run_blocking` for a call that changes the account or its channel: `writing` is held until the engine has answered.
 pub async fn run_saving<T: Send + 'static>(
     writing: std::rc::Rc<()>,

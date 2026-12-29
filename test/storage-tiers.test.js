@@ -203,8 +203,8 @@ test(
     node.setCacheMaxBytes(100 * MiB)
     await node.enforceCacheCeiling()
     assert.equal(node.status().cachedBytes, 0, 'neither writable core counts as cache')
-    await node.clearCache()
-    assert.equal(node.status().cachedBytes, 0)
+    // A core of this device without a name can be the log of a former channel, so nothing at all is deleted.
+    await assert.rejects(node.clearCache(), /deleted nothing/)
     assert.equal(await blocksOf(node, leftover), 3, 'Clear Cache preserves the nameless core')
     assert.equal(await blocksOf(node, upload), 3, 'the named upload is untouched')
   }

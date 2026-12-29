@@ -497,40 +497,56 @@ export async function createBlobs(ctx) {
       .filter((hex) => HEX64.test(hex) && !isOwnedBlob(hex))
   }
 
-  // Resolves to true once the list of saved copies is known. Until then nothing may be cleared. Only a save keeps a
-  // copy (src/acquire-copy.js): it is in jobs.json before that, and in this device's own channel log after it. That a
-  // file is whole proves nothing: a film streamed to its end is whole too.
+  // Resolves to true once every saved file is known. Until then nothing may be cleared, so each path that deletes
+  // blocks waits for it. Only a save keeps a copy (src/acquire-copy.js): it is in jobs.json before that, and in this
+  // device's own channel log after it. That a file is whole proves nothing: a film streamed to its end is whole too.
+  const SETTLE_RETRY_MS = 60_000
   let settlingKept = null
+  let ownLogsRead = false
+  let settleRetryAt = 0
+  let cleanupBlock = null // what could not be read: 'downloads', 'save-jobs', 'channels' or 'saved-list'
   function settleKept() {
-    if (!kept.isLost()) return Promise.resolve(true)
-    settlingKept ||= (async () => {
-      // A guest store has no logs of its own to put a lost list together from, so its unknown list stays unknown and
-      // nothing is deleted. A list that reads as empty is an answer there, and the scan can only add to it.
-      if (ctx.channel?.isGuest && !kept.readsEmpty()) return false
-      // A save can finish after we read its writer but before the scan ends.
-      const before = jobCopies()
-      if (!before) return false
-      const { copies, complete } = await listedByThisDevice(ctx)
-      if (ctx.life.closing) return false
-      // Only a provably complete reconstruction settles the list: every log read whole, no log without its channel
-      // name, no IO error. A complete scan that names nothing is an empty answer, not an unknown one - empty is
-      // never collapsed into unknown, or a streaming-only store could never free anything. An unfinished save adds
-      // the copies it holds, but never stands in for a complete scan. Anything less stays unknown, and unknown never
-      // authorises a delete.
-      const held = jobCopies()
-      if (!complete || !held) return false
-      // settle adds to the live set, including holds acquired during the scan.
-      kept.settle([...copies, ...before, ...held, ...pendingKeep])
-      return true
-    })()
+    settlingKept ||= findCleanupBlock()
       .catch((err) => {
         logger.warn('blobs kept-copies rebuild failed:', err?.message || err)
-        return false
+        return 'channels'
+      })
+      .then((block) => {
+        cleanupBlock = block
+        settleRetryAt = block ? Date.now() + SETTLE_RETRY_MS : 0
+        return !block
       })
       .finally(() => {
         settlingKept = null
       })
     return settlingKept
+  }
+  // Automatic cleanup asks every few seconds: after a refusal it waits before it reads all logs again.
+  const settleKeptSoon = () => (Date.now() < settleRetryAt ? Promise.resolve(false) : settleKept())
+  async function findCleanupBlock() {
+    if (pinsDamaged) return 'downloads'
+    // A save can finish after we read its writer but before the scan ends.
+    const before = jobCopies()
+    if (!before) return 'save-jobs'
+    if (ownLogsRead) {
+      if (before.some((hex) => !kept.has(hex))) kept.settle(before)
+      return null
+    }
+    // A guest store has no logs of its own to put a lost list together from, so its unknown list stays unknown and
+    // nothing is deleted. A list that reads as empty is an answer there, and the scan can only add to it.
+    if (ctx.channel?.isGuest && kept.isLost() && !kept.readsEmpty()) return 'saved-list'
+    // Also a list that names copies is compared with the logs once per start: an earlier release could drop a name.
+    // Only a complete scan is an answer: every log read whole, no log without its channel name, no IO error. A
+    // complete scan that names nothing is an empty answer, not an unknown one, or a streaming-only store could never
+    // free anything. An unfinished save adds the copies it holds, but never stands in for a complete scan.
+    const { copies, complete } = await listedByThisDevice(ctx)
+    if (!complete || ctx.life.closing) return 'channels'
+    const held = jobCopies()
+    if (!held) return 'save-jobs'
+    // settle adds to the live set, including holds acquired during the scan.
+    kept.settle([...copies, ...before, ...held, ...pendingKeep])
+    ownLogsRead = true
+    return null
   }
   function keepCopy(hex, on = true) {
     if (!HEX64.test(hex)) return Promise.resolve()
@@ -598,13 +614,25 @@ export async function createBlobs(ctx) {
       p.blob.blockLength >= 0
     )
   }
-  for (const p of readJsonState(pinsPath, { onMissing: [], validate: Array.isArray })) {
-    if (!validPin(p)) continue
-    pins.set(p.key, p)
-    indexPin(p)
+  // A damaged list no longer names every download, so cleanup stays off (settleKept). The app still opens.
+  let pinsDamaged = false
+  const damagedPins = [] // written back as they were, or the next start would take the list for a whole one
+  try {
+    for (const p of readJsonState(pinsPath, { onMissing: [], validate: Array.isArray })) {
+      if (!validPin(p)) {
+        damagedPins.push(p)
+        continue
+      }
+      pins.set(p.key, p)
+      indexPin(p)
+    }
+    pinsDamaged = damagedPins.length > 0
+  } catch (err) {
+    logger.warn('blobs downloads list unreadable:', err?.message || err)
+    pinsDamaged = true
   }
   function writePins(next) {
-    writeJsonState(pinsPath, [...next.values()], { mode: 0o600 })
+    writeJsonState(pinsPath, [...next.values(), ...damagedPins], { mode: 0o600 })
   }
   // Persist first, then change memory: a failed write leaves both as they were.
   function commitPin(key, p) {
@@ -1796,11 +1824,11 @@ export async function createBlobs(ctx) {
       !blobsHex ||
       !blob ||
       blob.blockLength <= 16 ||
-      kept.isLost() ||
       ctx.life.closing ||
       isOwnedBlob(blobsHex) ||
       isHeld(blobsHex) ||
-      pendingKeep.has(blobsHex)
+      pendingKeep.has(blobsHex) ||
+      !(await settleKeptSoon())
     ) {
       return 0
     }
@@ -1917,6 +1945,8 @@ export async function createBlobs(ctx) {
     if (
       !hex ||
       kept.isLost() ||
+      cleanupBlock ||
+      !ownLogsRead ||
       ctx.life.closing ||
       isOwnedBlob(hex) ||
       isHeld(hex) ||
@@ -2072,7 +2102,7 @@ export async function createBlobs(ctx) {
         logger.warn('blobs orphan adoption failed:', err?.message || err)
       })
       // Before the limit check: a lost list is put together at the first pass, not after more films were streamed.
-      const keptKnown = await settleKept()
+      if (kept.isLost()) await settleKeptSoon()
       const budget = cacheMaxBytes
       let total = cachedTotalBytes()
       // The contribution is a promise to the user, but the filesystem has the final say: never fill the disk even
@@ -2081,7 +2111,7 @@ export async function createBlobs(ctx) {
       const diskLimit = Number.isFinite(spare) ? Math.max(0, total + spare) : Infinity
       const limit = budget > 0 ? Math.min(budget, diskLimit) : diskLimit
       if (total <= limit) return { evicted: 0, cachedBytes: total }
-      if (!keptKnown) {
+      if (Date.now() < settleRetryAt || !(await settleKept())) {
         logger.warn(KEPT_UNKNOWN)
         return { evicted: 0, cachedBytes: total }
       }

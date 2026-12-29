@@ -30,11 +30,14 @@ async function readOwnLog(core, listed, removed) {
   return true
 }
 
-// Only creation metadata identifies a non-writer. Block sizes and undecodable bytes prove nothing.
+// Only creation metadata identifies a non-writer: media, views and the announcements for seeding relays
+// (src/hiverelay.js). Block sizes and undecodable bytes prove nothing.
 function isMediaOrView(name) {
   return (
     typeof name === 'string' &&
-    /^(?:blobs(?:-[1-9]\d*)?|video:[^/]+|autobee\/[a-z0-9]{52}\/view\/(?:system|view))$/.test(name)
+    /^(?:blobs(?:-[1-9]\d*)?|video:[^/]+|autobee\/[a-z0-9]{52}\/view\/(?:system|view)|hiverelay-beacon-(?:blobs|[0-9a-f]{16}))$/.test(
+      name
+    )
   )
 }
 

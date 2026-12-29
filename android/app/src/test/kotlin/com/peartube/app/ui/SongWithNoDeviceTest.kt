@@ -698,15 +698,50 @@ class SongWithNoDeviceTest {
         }
     }
 
-    /** Song 1 plays, no device has Song 2, and autoplay finds Song 3 only after the [presses]. */
-    private fun whileAutoplayLooksForSongs(vararg presses: () -> Unit) {
+    // The list joins songs of one album, number and name in one row, also when their artists differ.
+    @Test fun theSongMenuAndThePreviewDoNotTakeAnotherArtistsSong() {
+        holders += "B-3"
+        fun release(vararg songs: JSONObject) = songs.onEach { it.put("seriesKey", "R") }
+        val other = release(otherRelease(1), otherRelease(2), otherRelease(4))
+        other[0].put("music", JSONObject().put("title", "Song 1").put("artist", "Artist X"))
+        // Of two copies in one row, the larger one is listed.
+        fun listed(song: JSONObject) = song.put("size", 2_000_000L)
+        val song3 = notLookedUp(3, album = "B")
+        start(listed(notLookedUp(1)), *other, song3)
+        loadSheetStrings()
+        tapSong(3)
+        await("Song 3 plays") { playing("B-3") }
+        fun pressPlayNext(open: () -> Unit) {
+            library(listed(devicesHaveIt(1, 1)), *other, song3)
+            open()
+            pass(600)
+            library(listed(nobodyHasIt(1)), *other, song3)
+            assertEquals("the other song has the row", "Artist X", model.catalog.value.allTracks.single { it.name == "Song 1" }.artist)
+            press("Play Next", hasText("Play Next") and hasClickAction())
+            pass(600)
+        }
+        fun queued(n: Int) = model.musicState.value.queue.takeLast(n).map { it.key }
+
+        pressPlayNext {
+            val row = model.catalog.value.allTracks.single { it.entry.key == "A-1" }.toTrackItem()
+            model.openTrackMenu(TrackMenuTarget(title = row.title, artist = row.artist, inLibrary = true, isExternal = false, localTrack = row))
+        }
+        assertEquals("the menu queues the song it shows", listOf("B-3", "A-1"), queued(2))
+        pressPlayNext {
+            model.openPeek(PeekTarget.LibraryAlbum(model.catalog.value.albums.single { it.album == "Album A" }))
+        }
+        assertEquals("so does the album preview", listOf("A-1", "R-2", "R-4"), queued(3))
+    }
+
+    /** Song 1 plays and no device has Song 2. Only after the [presses] does autoplay find Song 3, or nothing. */
+    private fun whileAutoplayLooksForSongs(vararg presses: () -> Unit, finds: Boolean = true) {
         holders += listOf("A-1", "B-3")
         start(notLookedUp(1), notLookedUp(2), notLookedUp(3, album = "B"))
         if (model.musicState.value.autoplay) model.music.toggleAutoplay()
         val songs = model.catalog.value.allTracks.map { it.toTrackItem() }.sortedBy { it.key }
         model.music.playTrackList(songs.take(2), 0, "Album A", shuffleOn = false)
         await("Song 1 plays") { playing("A-1") }
-        library(devicesHaveIt(1, 1), nobodyHasIt(2), notLookedUp(3, album = "B"))
+        library(devicesHaveIt(1, 1), nobodyHasIt(2), if (finds) notLookedUp(3, album = "B") else nobodyHasIt(3, album = "B"))
         val answer = CountDownLatch(1)
         ExternalDiscoveryApi.clearnetRequestHook = {
             if (Looper.myLooper() != Looper.getMainLooper()) answer.await(20, TimeUnit.SECONDS)
@@ -716,8 +751,36 @@ class SongWithNoDeviceTest {
         presses.forEach { it() }
         assertTrue("autoplay looks for songs", model.musicState.value.autoplayLoading)
         answer.countDown()
-        await("autoplay adds a song", seconds = 30) { model.musicState.value.queue.size == 3 }
+        await("autoplay is done", seconds = 30) { !model.musicState.value.autoplayLoading }
+        assertEquals("songs in the queue", if (finds) 3 else 2, model.musicState.value.queue.size)
         pass(1_000)
+    }
+
+    private fun endSong1() {
+        Player.endSong()
+        await("Song 1 ends") { model.musicState.value.buffering }
+        assertTrue("the app still counts as playing", model.musicState.value.playing)
+    }
+
+    @Test fun nextAfterTheLastSongEndedStopsWhenAutoplayFindsNothing() {
+        whileAutoplayLooksForSongs({ endSong1() }, { model.music.next() }, finds = false)
+        assertEquals("the queue says why it stops", noneLeft, model.musicState.value.error)
+        assertFalse("nothing plays or loads", model.musicState.value.playing || model.musicState.value.buffering)
+        assertEquals(listOf("A-1"), opened)
+    }
+
+    @Test fun nextWhileASongPlaysKeepsItWhenAutoplayFindsNothing() {
+        whileAutoplayLooksForSongs({ model.music.next() }, finds = false)
+        assertEquals("the app says why", noneLeft, model.notice.value)
+        assertTrue("Song 1 plays on", playing("A-1") && model.musicState.value.playing)
+        assertEquals(null, model.musicState.value.error)
+        assertEquals(listOf("A-1"), opened)
+    }
+
+    @Test fun theSongThatAutoplayFindsFollowsTheLastOne() {
+        whileAutoplayLooksForSongs({ endSong1() })
+        await("Song 3 plays") { playing("B-3") }
+        assertEquals(listOf("A-1", "B-3"), opened)
     }
 
     @Test fun pauseAfterNextStaysPausedWhenAutoplayFindsASong() {

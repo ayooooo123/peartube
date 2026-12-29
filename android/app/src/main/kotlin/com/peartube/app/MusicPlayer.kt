@@ -1232,7 +1232,9 @@ class MusicPlayerController(
      * as it is; a queue that has nothing open stops and says why.
      */
     private fun advance(step: QueueStep, byUser: Boolean) {
-        if (byUser && step.noneLeft && (handle != 0L || openJob?.isActive == true) && _state.value.error == null) {
+        // A song that ended keeps its handle, but nothing polls it any more.
+        val isSongOpen = pollJob?.isActive == true || openJob?.isActive == true
+        if (byUser && step.noneLeft && isSongOpen && _state.value.error == null) {
             onNotice(NONE_LEFT)
             return
         }

@@ -154,6 +154,15 @@ data class LibraryCatalog(
     /** The tile [key] names, whether it is the tile's key, a merged release's key or a copy's entry key. */
     fun tileByKey(key: String): LibraryTile? = tiles.firstOrNull { it.key == key } ?: tiles.firstOrNull { it.matches(key) }
     fun albumByKey(key: String): LibraryTile? = albums.firstOrNull { it.key == key } ?: albums.firstOrNull { it.matches(key) }
+    /**
+     * [song] as its row is listed now: another release of it can have taken the row. A row can also join songs of the
+     * same name by different artists, and those do not stand in for each other.
+     */
+    fun asListed(song: TrackItem): TrackItem {
+        val album = albumByKey(song.albumKey) ?: return song
+        val listed = album.items.firstOrNull { it.matches(song.key) }?.let { TrackRow(album, it).toTrackItem() }
+        return listed?.takeIf { fold(it.artist) == fold(song.artist) } ?: song
+    }
     fun artistByKey(key: String): ArtistGroup? = artists.firstOrNull { it.key == key }
     /** The library artist with songs under [name], if any: the one membership rule for follows. */
     fun libraryArtist(name: String): ArtistGroup? = artistByKey(libraryArtistKey(name))

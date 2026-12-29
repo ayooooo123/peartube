@@ -148,8 +148,8 @@ fun PeekCardOverlay(
                         )
                         is PeekTarget.LibraryAlbum -> LibraryAlbumPeekContent(
                             model = model,
-                            // The album as it is listed now: another release of a song can have taken its row.
-                            album = catalog.albumByKey(target.album.key) ?: target.album,
+                            catalog = catalog,
+                            album = target.album,
                             onDismiss = onDismiss,
                             onOpenAlbum = onOpenAlbum,
                         )
@@ -371,6 +371,7 @@ private fun LibraryTitlePeekContent(
 @Composable
 private fun LibraryAlbumPeekContent(
     model: AppModel,
+    catalog: LibraryCatalog,
     album: LibraryTile,
     onDismiss: () -> Unit,
     onOpenAlbum: (String) -> Unit,
@@ -380,7 +381,7 @@ private fun LibraryAlbumPeekContent(
     val (stateLabel, savedAll) = remember(album) { tileStateLabel(album) }
     val glowHue = ((album.hue % 360) + 360) % 360
     val topGlow = Color.hsl(glowHue.toFloat(), 0.56f, 0.24f, alpha = 0.45f)
-    val tracks = remember(album) { album.toTrackItems() }
+    val tracks = remember(album, catalog) { album.toTrackItems().map(catalog::asListed) }
 
     Column(modifier = Modifier.fillMaxWidth()) {
         Box(
@@ -1458,7 +1459,7 @@ private fun TonightsPickCardBody(
                             if (entry != null) model.playEntry(entry) else onOpenTitle(pick.tile.key)
                         }
                         is PickCandidate.LibAlbum -> {
-                            val tracks = (model.catalog.value.albumByKey(pick.album.key) ?: pick.album).toTrackItems()
+                            val tracks = pick.album.toTrackItems().map(model.catalog.value::asListed)
                             if (tracks.isNotEmpty()) {
                                 model.music.playTrackList(tracks, -1, titleText, shuffleOn = false)
                             } else {

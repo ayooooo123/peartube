@@ -733,6 +733,74 @@ class SongWithNoDeviceTest {
         assertEquals("so does the album preview", listOf("A-1", "R-2", "R-4"), queued(3))
     }
 
+    /**
+     * Opens Song 1's menu, and then the album preview, while the list is [before]. Then the list becomes [after], where
+     * release R has the row, and Play Next must queue the song that was opened.
+     */
+    private fun assertTheOpenedSongIsQueued(before: () -> JSONObject, after: () -> Array<JSONObject>) {
+        val song3 = notLookedUp(3, album = "B")
+        library(before(), song3)
+        val row = model.catalog.value.allTracks.single { it.entry.key == "A-1" }.toTrackItem()
+        val album = model.catalog.value.albums.single { it.matches("A-1") }
+        val menu = TrackMenuTarget(title = row.title, artist = row.artist, inLibrary = true, isExternal = false, localTrack = row)
+        val opens = listOf(
+            "the menu" to { model.openTrackMenu(menu) },
+            "the preview" to { model.openPeek(PeekTarget.LibraryAlbum(album)) },
+        )
+        for ((name, open) in opens) {
+            library(before(), song3)
+            open()
+            pass(600)
+            library(*after(), song3)
+            assertEquals("release R has the row", listOf("R-1"), model.catalog.value.albums.single { it.matches("A-1") }.items.map { it.entry.key })
+            val size = model.musicState.value.queue.size
+            press("Play Next", hasText("Play Next") and hasClickAction())
+            pass(600)
+            assertEquals("$name queues the song it shows", listOf("A-1"), model.musicState.value.queue.drop(size).map { it.key })
+        }
+    }
+
+    private fun playSong3() {
+        holders += "B-3"
+        start(notLookedUp(3, album = "B"))
+        loadSheetStrings()
+        tapSong(3)
+        await("Song 3 plays") { playing("B-3") }
+        // Autoplay would add songs of its own to the queue.
+        if (model.musicState.value.autoplay) model.music.toggleAutoplay()
+    }
+
+    @Test fun anOpenedSongThatADeviceMayHaveStaysWhenALargerFileTakesItsRow() {
+        playSong3()
+        assertTheOpenedSongIsQueued({ devicesHaveIt(1, 1) }) {
+            arrayOf(devicesHaveIt(1, 1), otherRelease(1).put("size", 2_000_000L))
+        }
+    }
+
+    // A name of signs only has no letters to compare, so two such songs can be different ones.
+    @Test fun aSongWhoseNameOrArtistHasNoLettersIsNotSwapped() {
+        playSong3()
+        for (field in listOf("title", "artist")) {
+            fun named(song: JSONObject, name: String) = song.apply { getJSONObject("music").put(field, name) }
+            assertTheOpenedSongIsQueued({ named(devicesHaveIt(1, 1), "↑") }) {
+                arrayOf(named(nobodyHasIt(1), "↑"), named(otherRelease(1), "↓"))
+            }
+        }
+    }
+
+    @Test fun thePreviewSaysWhatIsKnownNow() {
+        start(nobodyHasIt(1))
+        model.openPeek(PeekTarget.LibraryAlbum(model.catalog.value.albums.single()))
+        pass(600)
+        val nobody = hasText("1 track · No device has it right now")
+        val notHere = hasText("1 track · Not on this phone")
+        assertTrue("no device has the album", exists(nobody))
+        library(devicesHaveIt(1, 1))
+        assertTrue("a device answered", exists(notHere) && !exists(nobody))
+        library(nobodyHasIt(1))
+        assertTrue("the device left", exists(nobody) && !exists(notHere))
+    }
+
     /** Song 1 plays and no device has Song 2. Only after the [presses] does autoplay find Song 3, or nothing. */
     private fun whileAutoplayLooksForSongs(vararg presses: () -> Unit, finds: Boolean = true) {
         holders += listOf("A-1", "B-3")

@@ -378,10 +378,10 @@ private fun LibraryAlbumPeekContent(
 ) {
     val haptics = LocalHapticFeedback.current
     val albumTitle = album.album.ifBlank { album.title }
-    val (stateLabel, savedAll) = remember(album) { tileStateLabel(album) }
+    val (stateLabel, savedAll) = remember(album, catalog) { tileStateLabel(catalog.albumByKey(album.key) ?: album) }
     val glowHue = ((album.hue % 360) + 360) % 360
     val topGlow = Color.hsl(glowHue.toFloat(), 0.56f, 0.24f, alpha = 0.45f)
-    val tracks = remember(album, catalog) { album.toTrackItems().map(catalog::asListed) }
+    val tracks = remember(album, catalog) { catalog.asListed(album.toTrackItems()) }
 
     Column(modifier = Modifier.fillMaxWidth()) {
         Box(
@@ -1459,7 +1459,7 @@ private fun TonightsPickCardBody(
                             if (entry != null) model.playEntry(entry) else onOpenTitle(pick.tile.key)
                         }
                         is PickCandidate.LibAlbum -> {
-                            val tracks = pick.album.toTrackItems().map(model.catalog.value::asListed)
+                            val tracks = model.catalog.value.asListed(pick.album.toTrackItems())
                             if (tracks.isNotEmpty()) {
                                 model.music.playTrackList(tracks, -1, titleText, shuffleOn = false)
                             } else {

@@ -1495,7 +1495,7 @@ fun TrackDetailActionSheet(
         }
     }
 
-    fun toPlayableTrack() = target.localTrack?.let(catalog::asListed)
+    fun toPlayableTrack() = target.localTrack?.let { catalog.asListed(listOf(it)).single() }
         ?: target.savedRecord?.toPlayableTrackItem(catalog)
         ?: target.ytmSong?.let { SavedSongRecord.fromYtmSong(it, fallbackArtist = effectiveArtist)?.toPlayableTrackItem(catalog) }
         ?: SavedSongRecord(

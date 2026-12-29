@@ -155,13 +155,20 @@ data class LibraryCatalog(
     fun tileByKey(key: String): LibraryTile? = tiles.firstOrNull { it.key == key } ?: tiles.firstOrNull { it.matches(key) }
     fun albumByKey(key: String): LibraryTile? = albums.firstOrNull { it.key == key } ?: albums.firstOrNull { it.matches(key) }
     /**
-     * [song] as its row is listed now: another release of it can have taken the row. A row can also join songs of the
-     * same name by different artists, and those do not stand in for each other.
+     * [songs] of one album as the list has them now. A song stays the one that the user opened, unless no device has it:
+     * then the release that has its row stands in, if artist and title are the same. A row can also join other songs.
      */
-    fun asListed(song: TrackItem): TrackItem {
-        val album = albumByKey(song.albumKey) ?: return song
-        val listed = album.items.firstOrNull { it.matches(song.key) }?.let { TrackRow(album, it).toTrackItem() }
-        return listed?.takeIf { fold(it.artist) == fold(song.artist) } ?: song
+    fun asListed(songs: List<TrackItem>): List<TrackItem> {
+        val album = songs.firstOrNull()?.let { albumByKey(it.albumKey) } ?: return songs
+        val copies = HashMap<String, Pair<TileItem, Entry>>()
+        for (row in album.items) for (copy in row.alts + row.entry) copies[copy.key] = row to copy
+        fun same(a: String, b: String) = fold(a).let { it.isNotEmpty() && it == fold(b) }
+        return songs.map { song ->
+            val (row, own) = copies[song.key] ?: return@map song
+            val listed = TrackRow(album, row).toTrackItem()
+            val isSameSong = same(listed.artist, song.artist) && same(listed.title, song.title)
+            if (noDeviceHasIt(own) && isSameSong) listed else song.copy(entry = own)
+        }
     }
     fun artistByKey(key: String): ArtistGroup? = artists.firstOrNull { it.key == key }
     /** The library artist with songs under [name], if any: the one membership rule for follows. */

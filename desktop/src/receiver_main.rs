@@ -1523,6 +1523,7 @@ impl TvReceiverApp {
         self.dismissed_skip_keys.clear();
         self.clear_error(cx);
         self.hud_until = Instant::now() + SHOW_HUD;
+        self.last_watch_saved = Instant::now();
         self.pending_seek_ms = (args.start_ms > 0).then_some(args.start_ms);
 
         let (tx, mut events) = unbounded::<Event>();
@@ -1725,6 +1726,8 @@ impl TvReceiverApp {
         if let (Some(ms), Some(_)) = (self.pending_seek_ms, self.state.duration) {
             self.pending_seek_ms = None;
             player.seek(Duration::from_millis(ms));
+            // A save in this tick must not replace the place where the film resumes.
+            self.state.position = Duration::from_millis(ms);
         }
         if let (None, Some(duration)) = (&self.seek, self.state.duration) {
             let seek = cx.new(|_| SliderState::new().min(0.).max(duration.as_secs_f32().max(1.)).step(1.));
@@ -1762,6 +1765,9 @@ impl TvReceiverApp {
         }
         let now_ms = now_epoch_ms().max(self.watch_cleared_at + 1);
         let row = watch_row(entry, pos_ms, dur_ms, now_ms);
+        if row.entry_key.is_empty() {
+            return;
+        }
         let (key, id) = (row.entry_key.clone(), row.id.clone());
         self.watch_history.insert(id.clone(), row);
         save_watch_history(&DATA_DIR, &self.watch_history, &self.vault);

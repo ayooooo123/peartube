@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::{ImageFormat, SharedString};
 use peartube::external_api::{
@@ -695,11 +695,12 @@ pub fn remove_watched(history: &mut HashMap<String, TvWatchProgress>, removed: &
     history.len() != before
 }
 
-/// The history row of a film that plays now. The account refuses a row without a key, so one that is not in the library
-/// has its id as the key.
+/// The history row of a film that plays now. One that is not in the library has its id as the key: the account refuses
+/// an empty key, and `ext:` keys hold the token of one stream.
 pub fn watch_row(entry: &Entry, position_ms: u64, duration_ms: u64, updated_at: u64) -> TvWatchProgress {
+    let in_library = !entry.key.is_empty() && !entry.key.starts_with("ext:");
     TvWatchProgress {
-        entry_key: if entry.key.is_empty() { entry.id.clone() } else { entry.key.clone() },
+        entry_key: if in_library { entry.key.clone() } else { entry.id.clone() },
         id: if entry.id.is_empty() { entry.key.clone() } else { entry.id.clone() },
         position_ms,
         duration_ms,
@@ -744,15 +745,17 @@ pub fn sends_history(link: TvLink, vault: &VaultStatus) -> bool {
     vault.configured || link == TvLink::Linked
 }
 
-/// Whether a position goes to the account now. `last` is when the one before was sent.
-pub fn position_due(_last: Option<Instant>, _now: Instant) -> bool {
-    true
+/// Whether a position goes to the account now: one every 10 seconds, as in the desktop app. `last` is when the one
+/// before was sent.
+pub fn position_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(10))
 }
 
-/// Starts a film in the player: `stop` ends the film before, and `name` says which film plays now.
+/// Starts a film in the player: `stop` ends the film before, and `name` says which film plays now. In this order,
+/// because the stop also forgets which film played.
 pub fn switch_film<T>(player: &mut T, stop: impl FnOnce(&mut T), name: impl FnOnce(&mut T)) {
-    name(player);
     stop(player);
+    name(player);
 }
 
 /// Takes the rows that the account was read to hold, or to have removed, out of the plain file. `sent` is the history
@@ -975,7 +978,7 @@ mod tests {
         let mut last = None;
         let mut sent = Vec::new();
         for at in (0..=30).step_by(5) {
-            let now = start + std::time::Duration::from_secs(at);
+            let now = start + Duration::from_secs(at);
             if position_due(last, now) {
                 last = Some(now);
                 sent.push(at);

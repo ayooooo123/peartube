@@ -5,7 +5,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeSet, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName as Lucide;
@@ -15,9 +16,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use peartube::worker::Entry;
 
-use crate::app::{DetailView, HomeScope, ListenTab, PearTube, Room, WatchKind, watch_progress_for};
+use crate::app::{
+    DetailView, HISTORY_KIND, HomeScope, ListenTab, PearTube, Room, WatchKind, WatchProgress, entry_row, last_of,
+    resume_ms,
+};
 use crate::catalog::{AlbumTile, VideoKind, VideoTile, fold, format_time_left, is_music_entry, monogram, plural, sleeve_hash};
-use crate::external_api::{CatalogBrowseItem, normalize_imdb_code};
+use crate::external_api::{CatalogBrowseItem, normalize_imdb_code, parse_unified_search_query};
 use crate::external_ui::ShelfSurface;
 use crate::liked_songs::SavedSongRecord;
 use crate::list::{column, label};
@@ -44,15 +48,80 @@ fn hero_spec_pill(text: String, text_col: u32, bg: Hsla) -> Div {
 
 pub struct ResumeVideo {
     pub entry: Entry,
-    pub position_ms: u64,
     pub remaining_ms: u64,
     pub ratio: f32,
+}
+
+/// An entry for a title that the library does not list, such as one played from the network before a restart. None when
+/// it has no IMDb id, since nothing can find a stream for it. The code stands in for a name that is not known yet.
+fn network_entry(prog: &WatchProgress) -> Option<Entry> {
+    let code = normalize_imdb_code(&prog.id)?;
+    let title = prog.title.as_deref().map(str::trim).filter(|t| !t.is_empty()).unwrap_or(&code);
+    let (_, target) = parse_unified_search_query(&prog.id);
+    let series_key = target.season.and_then(|_| prog.id.split(":s").next()).unwrap_or_default();
+    Some(Entry {
+        key: prog.entry_key.clone(),
+        id: prog.id.clone(),
+        title: title.into(),
+        base_title: title.into(),
+        season: target.season,
+        episode: target.episode,
+        series_key: series_key.into(),
+        year: prog.year.map(|y| y.to_string()),
+        source_kind: HISTORY_KIND.into(),
+        ..Default::default()
+    })
+}
+
+/// The videos to continue, the last watched first, one for each film or series.
+fn unfinished(history: &HashMap<String, WatchProgress>, entries: &[Entry]) -> Vec<ResumeVideo> {
+    // Keyed as in `last_watched`: only an IMDb id joins the rows of several copies.
+    let mut titles: HashMap<&str, &WatchProgress> = HashMap::with_capacity(history.len());
+    for prog in history.values().filter(|p| normalize_imdb_code(&p.id).is_some()) {
+        let last = titles.entry(&prog.id).or_insert(prog);
+        *last = last_of([*last, prog]).unwrap_or(prog);
+    }
+    let mut playable = HashSet::new();
+    let mut list: Vec<(&WatchProgress, Cow<Entry>)> = Vec::new();
+    for e in entries.iter().filter(|e| !is_music_entry(e)) {
+        let last = titles.get(e.id.as_str()).copied();
+        if last.is_some() && !e.locked {
+            playable.insert(e.id.as_str());
+        }
+        if let Some(prog) = entry_row(history, e, last) {
+            list.push((prog, Cow::Borrowed(e)));
+        }
+    }
+    let unlisted = titles.into_iter().filter(|(id, _)| !playable.contains(id));
+    list.extend(unlisted.filter_map(|(_, prog)| Some((prog, Cow::Owned(network_entry(prog)?)))));
+    list.retain(|(prog, _)| resume_ms(prog) > 0);
+    // Of several copies, one that can play goes first, then the one that was watched.
+    list.sort_by_key(|(prog, e)| (std::cmp::Reverse(prog.updated_at), e.locked, e.key != prog.entry_key));
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for (prog, entry) in list {
+        // The engine names the group of a film or a clip after its title, so only an episode's group is a series.
+        let group = normalize_imdb_code(&entry.id).unwrap_or_else(|| match entry.episode {
+            Some(_) => entry.series_key.clone(),
+            None => prog.entry_key.clone(),
+        });
+        if seen.insert(group) {
+            out.push(ResumeVideo {
+                remaining_ms: prog.duration_ms.saturating_sub(prog.position_ms),
+                ratio: (prog.position_ms as f32 / prog.duration_ms as f32).clamp(0.02, 1.0),
+                entry: entry.into_owned(),
+            });
+            if out.len() >= 8 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 enum HomeHeroSpotlight {
     ContinueVideo {
         entry: Entry,
-        position_ms: u64,
         ratio: f32,
         title: String,
         meta: String,
@@ -130,52 +199,7 @@ impl PearTube {
     }
 
     pub fn unfinished_videos(&self) -> Vec<ResumeVideo> {
-        let mut list: Vec<(u64, ResumeVideo)> = self
-            .entries
-            .iter()
-            .filter(|e| !is_music_entry(e))
-            .filter_map(|e| {
-                let prog = watch_progress_for(&self.watch_history, e)?;
-                if prog.duration_ms == 0 {
-                    return None;
-                }
-                let pos = self.resume_position_for(e);
-                if pos == 0 {
-                    return None;
-                }
-                let ratio = (prog.position_ms as f32 / prog.duration_ms as f32).clamp(0.02, 1.0);
-                if ratio >= 0.95 {
-                    return None;
-                }
-                let remaining = prog.duration_ms.saturating_sub(prog.position_ms);
-                Some((
-                    prog.updated_at,
-                    ResumeVideo {
-                        entry: e.clone(),
-                        position_ms: pos,
-                        remaining_ms: remaining,
-                        ratio,
-                    },
-                ))
-            })
-            .collect();
-        list.sort_by_key(|a| std::cmp::Reverse(a.0));
-        let mut seen = BTreeSet::new();
-        let mut out = Vec::new();
-        for (_, item) in list {
-            let dedup_key = if !item.entry.series_key.is_empty() {
-                item.entry.series_key.clone()
-            } else {
-                item.entry.id.clone()
-            };
-            if seen.insert(dedup_key) {
-                out.push(item);
-                if out.len() >= 8 {
-                    break;
-                }
-            }
-        }
-        out
+        unfinished(&self.watch_history, &self.entries)
     }
 
     fn render_home_scope_strip(&self, cx: &mut Context<Self>) -> Div {
@@ -285,7 +309,6 @@ impl PearTube {
         let backdrop = self.video_backdrop_image(imdb);
         let logo = self.video_logo_image(imdb);
         let play_entry = first_video.entry.clone();
-        let pos_ms = first_video.position_ms;
         let tile_key = tile.map(|t| t.key.clone());
 
         let left_scrim = linear_gradient(
@@ -367,7 +390,7 @@ impl PearTube {
                             .child(
                                 hero_primary_btn("nt-cinema-resume", Some(Lucide::Play), "Resume").on_click(
                                     cx.listener(move |this, _, window, cx| {
-                                        this.activate_entry(play_entry.clone(), Some(pos_ms), window, cx);
+                                        this.activate_entry(play_entry.clone(), window, cx);
                                     }),
                                 ),
                             )
@@ -910,7 +933,6 @@ impl PearTube {
                 let meta = format!("{} · {}", label(&first.entry), format_time_left(first.remaining_ms));
                 hero_slides.push(HomeHeroSpotlight::ContinueVideo {
                     entry: first.entry.clone(),
-                    position_ms: first.position_ms,
                     ratio: first.ratio,
                     title,
                     meta,
@@ -979,7 +1001,8 @@ impl PearTube {
                     .because_you_watched_shelves
                     .iter()
                     .any(|s| !s.visible_items.is_empty()));
-        let has_any_content = !cat.is_empty()
+        let has_any_content = (show_watch && !resume_videos.is_empty())
+            || !cat.is_empty()
             || !self.liked_songs.is_empty()
             || !self.recent_songs.is_empty()
             || self.music_queue.has_list()
@@ -1195,7 +1218,6 @@ impl PearTube {
             match spotlight {
                 HomeHeroSpotlight::ContinueVideo {
                     entry,
-                    position_ms,
                     ratio,
                     title,
                     meta,
@@ -1207,7 +1229,7 @@ impl PearTube {
                     let play_entry = entry.clone();
                     let primary = hero_primary_btn("home-hero-resume", Some(Lucide::Play), "Resume").on_click(
                         cx.listener(move |this, _, window, cx| {
-                            this.activate_entry(play_entry.clone(), Some(position_ms), window, cx);
+                            this.activate_entry(play_entry.clone(), window, cx);
                         }),
                     );
                     let secondary = tile_key.map(|tk| {
@@ -1285,7 +1307,7 @@ impl PearTube {
                     let primary = hero_primary_btn("home-hero-play", Some(Lucide::Play), "Play").on_click(
                         cx.listener(move |this, _, window, cx| {
                             if let Some(e) = first_entry.clone() {
-                                this.activate_entry(e, None, window, cx);
+                                this.activate_entry(e, window, cx);
                             } else {
                                 this.open_detail(DetailView::Title(tk_play.clone()), cx);
                             }
@@ -1837,7 +1859,6 @@ impl PearTube {
                     .pb_2()
                     .children(videos.iter().take(10).map(|item| {
                         let entry = item.entry.clone();
-                        let pos = item.position_ms;
                         let title = if !entry.base_title.is_empty() {
                             entry.base_title.clone()
                         } else {
@@ -1872,7 +1893,7 @@ impl PearTube {
                             .cursor_pointer()
                             .hover(|s| s.opacity(0.92))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.activate_entry(entry.clone(), Some(pos), window, cx);
+                                this.activate_entry(entry.clone(), window, cx);
                             }))
                             .child(video_art_with_poster(&title, None, backdrop, 280., 158.))
                             .child(
@@ -2119,5 +2140,151 @@ impl PearTube {
                             )
                     })),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use peartube::worker::Entry;
+
+    use super::unfinished;
+    use crate::api::ApiClient;
+    use crate::app::{PearTube, Place, WatchProgress, last_watched, watch_progress_for};
+    use crate::external_api::ExternalPlayResult;
+
+    fn row(key: &str, id: &str, title: Option<&str>, updated_at: u64) -> (String, WatchProgress) {
+        let prog = WatchProgress {
+            entry_key: key.into(),
+            id: id.into(),
+            position_ms: 1_200_000,
+            duration_ms: 7_200_000,
+            updated_at,
+            title: title.map(Into::into),
+            ..Default::default()
+        };
+        (key.into(), prog)
+    }
+
+    #[test]
+    fn a_film_from_the_network_is_continued_after_a_restart() {
+        // The engine forgets an opened watch link when it stops, so the library no longer lists the film.
+        let history = HashMap::from([
+            row("watch/cd:0", "imdb:tt0000001", Some("Sample Film"), 3),
+            row("imdb:tt0000002:s01e02", "imdb:tt0000002:s01e02", Some("Sample Series"), 2),
+            row("channel:ab/listed", "imdb:tt0000003", Some("Other Film"), 1),
+        ]);
+        let listed = Entry { key: "channel:ab/listed".into(), id: "imdb:tt0000003".into(), ..Default::default() };
+
+        let videos = unfinished(&history, &[listed]);
+
+        let ids: Vec<&str> = videos.iter().map(|v| v.entry.id.as_str()).collect();
+        assert_eq!(ids, ["imdb:tt0000001", "imdb:tt0000002:s01e02", "imdb:tt0000003"]);
+        assert_eq!((videos[0].entry.title.as_str(), videos[0].remaining_ms), ("Sample Film", 6_000_000));
+        assert_eq!((videos[1].entry.season, videos[1].entry.episode), (Some(1), Some(2)));
+    }
+
+    #[test]
+    fn a_film_whose_name_is_not_known_yet_still_gets_a_card() {
+        // The account's records have no names.
+        let history = HashMap::from([row("watch/cd:0", "imdb:tt0000001", None, 1)]);
+        let titles: Vec<String> = unfinished(&history, &[]).into_iter().map(|v| v.entry.title).collect();
+        assert_eq!(titles, ["tt0000001"]);
+    }
+
+    #[test]
+    fn an_unlisted_clip_without_a_title_id_gets_no_card() {
+        let history = HashMap::from([row("watch/cd:0", "clip:holiday", Some("Holiday"), 1)]);
+        assert!(unfinished(&history, &[]).is_empty());
+    }
+
+    /// The entry that the player gets when the engine finds the film with another peer.
+    fn found_again(title: &Entry) -> Entry {
+        let (_, meta) = PearTube::entry_external_fallback(title).expect("a request for the film");
+        let reply: ExternalPlayResult = serde_json::from_value(serde_json::json!({
+            "mode": "peartube",
+            "source": "global",
+            "streamUrl": "/v1/blob?key=ef",
+            "entry": { "key": "watch/ef:9", "id": "imdb:tt0000001", "title": "Sample Film", "streamUrl": "/v1/blob?key=ef" }
+        }))
+        .expect("a play reply");
+        reply.into_playable(&meta, &ApiClient::new("http://127.0.0.1:8174")).expect("a stream").0
+    }
+
+    #[test]
+    fn resume_on_home_starts_the_player_at_the_saved_position() {
+        let history = HashMap::from([row("watch/cd:0", "imdb:tt0000001", Some("Sample Film"), 1)]);
+        let videos = unfinished(&history, &[]);
+        assert_eq!(videos.len(), 1);
+        let place = watch_progress_for(&history, &videos[0].entry).and_then(Place::of);
+        assert_eq!(Place::start(place.as_ref(), &found_again(&videos[0].entry)), (1_200_000, true));
+    }
+
+    #[test]
+    fn a_film_watched_in_two_copies_gets_one_card_at_the_last_position() {
+        let mut old = row("channel:ab/film", "imdb:tt0000001", Some("Sample Film"), 1);
+        old.1.position_ms = 600_000;
+        let history = HashMap::from([old, row("watch/cd:0", "imdb:tt0000001", Some("Sample Film"), 2)]);
+        let listed = Entry { key: "channel:ab/film".into(), id: "imdb:tt0000001".into(), ..Default::default() };
+
+        let videos = unfinished(&history, &[listed]);
+
+        let left: Vec<(&str, u64)> = videos.iter().map(|v| (v.entry.key.as_str(), v.remaining_ms)).collect();
+        assert_eq!(left, [("channel:ab/film", 6_000_000)]);
+    }
+
+    /// The keys of the cards, for a library of files that are given as key, id, name and whether they are locked.
+    fn cards(history: &HashMap<String, WatchProgress>, library: &[(&str, &str, &str, bool)]) -> Vec<String> {
+        let entries: Vec<Entry> = library
+            .iter()
+            .map(|&(key, id, name, locked)| Entry {
+                key: key.into(),
+                id: id.into(),
+                series_key: name.into(),
+                locked,
+                ..Default::default()
+            })
+            .collect();
+        unfinished(history, &entries).into_iter().map(|v| v.entry.key).collect()
+    }
+
+    #[test]
+    fn two_listed_copies_get_one_card_for_the_copy_that_can_play() {
+        let film = "imdb:tt0000001";
+        let history = HashMap::from([row("channel:cd/film", film, Some("Sample Film"), 1)]);
+        let other = ("channel:ab/film", film, "sample film 2021", false);
+        // The engine names a film's group after the title of the file.
+        assert_eq!(cards(&history, &[other, ("channel:cd/film", film, "sample film", false)]), ["channel:cd/film"]);
+        assert_eq!(cards(&history, &[("channel:cd/film", film, "sample film", true), other]), ["channel:ab/film"]);
+    }
+
+    #[test]
+    fn a_clip_gets_no_card_from_another_clip_with_the_same_id() {
+        let history = HashMap::from([row("channel:ab/one", "clip:sample", Some("Sample"), 1)]);
+        let library = [
+            ("channel:ab/two", "clip:sample", "sample two", false),
+            ("channel:ab/one", "clip:sample", "sample", false),
+        ];
+        assert_eq!(cards(&history, &library), ["channel:ab/one"]);
+    }
+
+    #[test]
+    fn a_row_saved_under_the_id_of_a_clip_still_gets_one_card() {
+        let history = HashMap::from([row("clip:sample", "clip:sample", Some("Sample"), 1)]);
+        let library = [
+            ("channel:ab/one", "clip:sample", "sample", false),
+            ("channel:ab/two", "clip:sample", "sample two", false),
+        ];
+        assert_eq!(cards(&history, &library), ["channel:ab/one"]);
+    }
+
+    #[test]
+    fn home_and_the_film_page_agree_on_rows_of_the_same_time() {
+        let mut finished = row("watch/cd:0", "imdb:tt0000001", Some("Sample Film"), 1);
+        finished.1.position_ms = 7_200_000;
+        let history = HashMap::from([finished, row("watch/ef:9", "imdb:tt0000001", Some("Sample Film"), 1)]);
+        assert_eq!(last_watched(&history, "imdb:tt0000001").map(|p| p.position_ms), Some(7_200_000));
+        assert!(unfinished(&history, &[]).is_empty());
     }
 }

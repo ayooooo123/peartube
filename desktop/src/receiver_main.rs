@@ -512,6 +512,7 @@ impl TvReceiverApp {
     fn leave_account(&mut self, history: HashMap<String, TvWatchProgress>) {
         self.watch_history = history;
         self.drop_lookup();
+        self.reset_video_queue_state();
         self.accounts_left += 1;
         self.account_syncing = false;
     }
@@ -525,7 +526,8 @@ impl TvReceiverApp {
         }
     }
 
-    /// Whether a film of this TV may be looked up or start: not while another account may open, it would be saved there.
+    /// Whether a film of this TV may be looked up, queued or start: not while another account may open, it would be
+    /// saved there. Ask before the queue changes: a switch that is refused keeps it.
     fn may_start_film(&mut self, cx: &mut Context<Self>) -> bool {
         if self.switch.running() {
             self.set_notice(SWITCHING, cx);
@@ -1007,6 +1009,9 @@ impl TvReceiverApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.may_start_film(cx) {
+            return;
+        }
         self.set_standalone_single_video_queue(VideoQueueItem::from_external(req.clone(), meta.clone(), None));
         let ep_expand = meta.season.zip(meta.episode).and_then(|(s, e)| {
             req.imdb_id
@@ -1044,9 +1049,6 @@ impl TvReceiverApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.may_start_film(cx) {
-            return;
-        }
         let Some(client) = self.api_client() else {
             self.set_error("Local peer API is still starting.", cx);
             return;
@@ -1371,6 +1373,9 @@ impl TvReceiverApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.may_start_film(cx) {
+            return;
+        }
         self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
         let seq = self.video_queue_play_seq;
         let ep_pos = entry
@@ -1426,7 +1431,7 @@ impl TvReceiverApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if items.is_empty() {
+        if items.is_empty() || !self.may_start_film(cx) {
             return;
         }
         let idx = if shuffle {
@@ -1448,6 +1453,9 @@ impl TvReceiverApp {
         play_next: bool,
         cx: &mut Context<Self>,
     ) {
+        if !self.may_start_film(cx) {
+            return;
+        }
         if self.video_queue.is_empty()
             && self.playback_origin == PlaybackOrigin::LocalOrExternal
             && let Some(cur) = self.active_entry.clone()
@@ -1505,6 +1513,9 @@ impl TvReceiverApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.may_start_film(cx) {
+            return;
+        }
         let Some(item) = self.video_queue.get(idx).cloned() else {
             return;
         };
@@ -2601,6 +2612,7 @@ impl TvReceiverApp {
             return;
         }
         self.settings = next.clone();
+        self.reset_video_queue_state();
         let name = self.receiver_name.clone();
         let open_auth = self.open_auth;
         self.link = self.link_on_disk();

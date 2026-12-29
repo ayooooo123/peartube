@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::{ImageFormat, SharedString};
 use peartube::external_api::{
@@ -745,10 +745,37 @@ pub fn sends_history(link: TvLink, vault: &VaultStatus) -> bool {
     vault.configured || link == TvLink::Linked
 }
 
-/// Whether a position goes to the account now: one every 10 seconds, as in the desktop app. `last` is when the one
-/// before was sent.
-pub fn position_due(last: Option<Instant>, now: Instant) -> bool {
-    last.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(10))
+/// How often a position is saved. The account gets one every 10 seconds, as in the desktop app.
+pub fn save_every(link: TvLink, vault: &VaultStatus) -> Duration {
+    Duration::from_secs(if sends_history(link, vault) { 10 } else { 5 })
+}
+
+/// The position of the last save, and the place where the film resumes.
+#[derive(Default)]
+pub struct FilmSaves {
+    saved: u64,
+    resume: u64,
+}
+
+impl FilmSaves {
+    pub fn start(at: u64) -> Self {
+        FilmSaves { saved: at, resume: at }
+    }
+
+    pub fn person_seeked(&mut self) {
+        self.resume = 0;
+    }
+
+    /// Whether to save `position`.
+    pub fn is_new(&mut self, position: u64) -> bool {
+        self.saved = position;
+        true
+    }
+}
+
+/// The history to go on with when the vault is gone.
+pub fn without_vault(_: &Path, _: &VaultStatus, _: &VaultStatus) -> Option<HashMap<String, TvWatchProgress>> {
+    None
 }
 
 /// Starts a film in the player: `stop` ends the film before, and `name` says which film plays now. In this order,
@@ -974,17 +1001,56 @@ mod tests {
 
     #[test]
     fn the_account_gets_at_most_one_position_every_10_seconds() {
-        let start = Instant::now();
-        let mut last = None;
-        let mut sent = Vec::new();
-        for at in (0..=30).step_by(5) {
-            let now = start + Duration::from_secs(at);
-            if position_due(last, now) {
-                last = Some(now);
-                sent.push(at);
-            }
+        for (link, vault, seconds) in [
+            (TvLink::Linked, VaultStatus::default(), 10),
+            (TvLink::Unlinked, vault(false), 10),
+            (TvLink::Linked, vault(true), 10),
+            (TvLink::Unlinked, VaultStatus::default(), 5),
+        ] {
+            assert_eq!(save_every(link, &vault).as_secs(), seconds, "{link:?}, vault: {}", vault.configured);
         }
-        assert_eq!(sent, [0, 10, 20, 30]);
+    }
+
+    #[test]
+    fn a_film_that_does_not_move_is_not_saved_again() {
+        let mut film = FilmSaves::start(0);
+        let ticks = [0, 5_000, 10_000, 12_000, 12_000, 12_000, 8_000, 8_000];
+        let saved: Vec<u64> = ticks.into_iter().filter(|at| film.is_new(*at)).collect();
+        assert_eq!(saved, [5_000, 10_000, 12_000, 8_000], "a seek while paused counts");
+    }
+
+    #[test]
+    fn the_place_where_a_film_resumes_is_not_replaced_before_the_player_gets_there() {
+        let saved = |ticks: &[u64]| -> Vec<u64> {
+            let mut film = FilmSaves::start(600_000);
+            ticks.iter().copied().filter(|at| film.is_new(*at)).collect()
+        };
+        assert_eq!(saved(&[0, 0, 0, 0, 0, 0]), [0u64; 0], "the player still says 0");
+        assert_eq!(saved(&[0, 0, 603_000, 608_000]), [603_000, 608_000], "it got there");
+        assert_eq!(saved(&[600_000, 0, 603_000]), [603_000], "it says the place before it gets there");
+        assert_eq!(saved(&[0, 5_000, 10_000, 15_000]), [10_000, 15_000], "the seek failed, and the film plays on");
+
+        let mut film = FilmSaves::start(600_000);
+        assert!(!film.is_new(0));
+        film.person_seeked();
+        assert!(film.is_new(3_000), "the person chose another place");
+    }
+
+    #[test]
+    fn the_history_of_a_vault_stays_out_of_the_plain_file_of_the_next_account() {
+        let dir = old_file();
+        let mut history = load_watch_history(&dir.0);
+        add_account_history(&mut history, &account_with(&[("three", 1_760_000_000_500)]).watch_history);
+
+        let none = VaultStatus::default();
+        assert!(without_vault(&dir.0, &vault(false), &vault(true)).is_none(), "a lock is no other account");
+        assert!(without_vault(&dir.0, &none, &vault(false)).is_none(), "a new vault has the same history");
+        if let Some(left) = without_vault(&dir.0, &vault(false), &none) {
+            history = left;
+        }
+        add_account_history(&mut history, &account_with(&[("four", 1_760_000_000_600)]).watch_history);
+        save_watch_history(&dir.0, &history, &none);
+        assert_eq!(plain_rows(&dir.0), ["four", "one", "two"]);
     }
 
     #[test]

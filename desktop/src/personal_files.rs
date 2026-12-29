@@ -495,14 +495,18 @@ mod tests {
     #[test]
     fn a_position_leaves_the_file_only_for_one_that_the_apps_can_use() {
         const AT: u64 = 1_700_000_000_000;
-        for (local, copy, stays) in [
-            ((20_000, 60_000), watched(0, 0, AT), true),
-            ((20_000, 60_000), watched(0, 0, AT + 1), true),
-            ((20_000, 60_000), watched(30_000, 60_000, AT), true),
-            ((20_000, 60_000), watched(20_000, 60_000, AT), false),
-            ((20_000, 60_000), watched(30_000, 60_000, AT + 1), false),
+        for (local, copy, stays, goes_up) in [
+            ((20_000, 60_000), watched(0, 0, AT), true, true),
+            ((20_000, 60_000), watched(0, 0, AT + 1), true, true),
+            ((20_000, 60_000), watched(30_000, 60_000, AT), true, true),
+            ((20_000, 60_000), watched(20_000, 60_000, AT), false, false),
+            ((20_000, 60_000), watched(30_000, 60_000, AT + 1), false, false),
             // The account stores no position after the end.
-            ((61_000, 60_000), watched(60_000, 60_000, AT), false),
+            ((61_000, 60_000), watched(60_000, 60_000, AT), false, false),
+            // A row that no app shows stays here, and does not replace one that they show.
+            ((7_000, 0), watched(30_000, 60_000, AT), true, false),
+            ((7_000, 0), watched(30_000, 60_000, AT - 1), true, false),
+            ((7_000, 0), watched(5_000, 0, AT - 1), true, true),
         ] {
             let dir = TempDir::new();
             let watch = json!({ "chA/one": watched(local.0, local.1, AT) });
@@ -511,7 +515,7 @@ mod tests {
             let sent = unsealed(&dir.0, &Settings::default(), &copy).contains_key("watch:chA/one");
             remove_sealed(&dir.0, &copy);
             let kept = dir.json(WATCH_FILE).is_some_and(|left| left == watch);
-            assert_eq!((kept, sent), (stays, stays), "{local:?} with {:?}", copy.values);
+            assert_eq!((kept, sent), (stays, goes_up), "{local:?} with {:?}", copy.values);
         }
     }
 

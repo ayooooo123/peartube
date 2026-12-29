@@ -224,7 +224,7 @@ function setup(t, { searchMagnets = async () => [], resolveMagnet } = {}) {
     await search.searchGlobal({ query: 'something else' })
     await sleep(5000)
   }
-  return { swarm, search, external, connect, opened, warmUp }
+  return { swarm, conns, search, external, connect, opened, warmUp }
 }
 
 for (const lan of [false, true]) {
@@ -374,6 +374,58 @@ test('a Play leaves the relay free for two searches and the Play of a third film
   }
   assert.equal((await press(external, { film: THIRD })).out, ORCHARD.title)
 })
+
+// A relay answers four questions in 10 s, so the Play that ended must not ask one that connects later.
+for (const how of ['the 404', 'a cancel']) {
+  test(`after ${how} a new relay is free for three searches and a Play`, async (t) => {
+    const { conns, search, external, connect } = setup(t)
+    let cancelled = false
+    const playing = press(external, { cancelled: () => cancelled })
+    for (let i = 0; i < 4; i++) await connect()
+    await sleep(2400)
+    cancelled = how === 'a cancel'
+    assert.equal((await playing).out, NOT_FOUND)
+    for (const conn of conns) conn.destroy()
+    await sleep(100)
+    await connect({ entries: [HARBOUR, FERN, ORCHARD], real: true })
+    for (const { title } of [HARBOUR, FERN, ORCHARD]) {
+      const rows = await search.searchGlobal({ query: title })
+      assert.deepEqual(
+        rows.map((r) => r.title),
+        [title]
+      )
+    }
+    assert.equal((await press(external, { film: THIRD })).out, ORCHARD.title)
+  })
+}
+
+// Two presses share one search. The first is cancelled at 2.5 s, the fifth relay connects at 3 s.
+for (const [when, releaseMs] of [
+  ['while the second waits', 0],
+  ['before the second waits', 3000]
+]) {
+  test(`the first press ends, a fifth relay connects ${when}: the second plays it`, async (t) => {
+    let searches = 0
+    const { external, connect } = setup(t, {
+      searchMagnets: async () => {
+        if (searches++ === 0) await sleep(releaseMs)
+        return []
+      }
+    })
+    let cancelled = false
+    const first = press(external, { cancelled: () => cancelled })
+    for (let i = 0; i < 4; i++) await connect()
+    await sleep(600)
+    const second = press(external)
+    await sleep(1900)
+    cancelled = true
+    assert.equal((await first).out, NOT_FOUND)
+    await sleep(500)
+    const asked = await connect({ entries: [FILM] })
+    assert.equal((await second).out, FILM.title)
+    assert.deepEqual(asked, [SALT.id], 'asked once')
+  })
+}
 
 for (const how of ['cancel', 'close', 'suspend']) {
   test(`${how} ends the wait: the answer that comes after it is not opened`, async (t) => {

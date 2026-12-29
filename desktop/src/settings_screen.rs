@@ -727,11 +727,13 @@ impl PearTube {
         let sent_password = password.as_ref().is_some_and(|p| !p.is_empty());
         let sync_user = user.clone();
         let sync_pass = password.clone();
+        let writing = self.account_writes.clone();
         cx.spawn_in(window, async move |this, cx| {
             let res = run_blocking(move || {
                 client.save_soulseek_settings(&user, password.as_deref(), share, uses_legacy)
             })
             .await;
+            drop(writing);
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),
@@ -950,8 +952,10 @@ impl PearTube {
         cx.notify();
 
         let left = self.accounts_left;
+        let writing = self.account_writes.clone();
         cx.spawn_in(window, async move |this, cx| {
             let res = run_blocking(move || client.add_meta_source(&raw, "", seed_full)).await;
+            drop(writing);
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),
@@ -1010,8 +1014,10 @@ impl PearTube {
         cx.notify();
 
         let left = self.accounts_left;
+        let writing = self.account_writes.clone();
         cx.spawn_in(window, async move |this, cx| {
             let res = run_blocking(move || client.remove_meta_source(&key)).await;
+            drop(writing);
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),
@@ -1080,8 +1086,10 @@ impl PearTube {
             form.meta_busy = true;
         }
         let left = self.accounts_left;
+        let writing = self.account_writes.clone();
         cx.spawn_in(window, async move |this, cx| {
             let res = run_blocking(move || client.set_meta_toggles(p2p_only, seed_full)).await;
+            drop(writing);
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),

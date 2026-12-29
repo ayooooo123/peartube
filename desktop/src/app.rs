@@ -396,8 +396,8 @@ pub struct PearTube {
     switching: bool,
     /// The engine starts again to read the records that came back.
     returning: bool,
-    /// Each write to the account that has no answer yet holds a clone.
-    account_writes: Rc<()>,
+    /// Each change to the account holds a clone until the engine has answered its last call.
+    pub(crate) account_writes: Rc<()>,
     last_synced_slsk_sig: String,
     pub entries: Vec<Entry>,
     pub catalog: Catalog,
@@ -3624,9 +3624,11 @@ impl PearTube {
         }
         let _ = self.settings.save_for_vault(self.vault.configured);
         self.push_account_delete(format!("source:{}", key.to_ascii_lowercase()), cx);
+        let writing = self.account_writes.clone();
         cx.spawn(async move |this, cx| {
             if let Ok(w) = worker() {
                 let _ = w.remove_source(&key).await;
+                drop(writing);
                 refresh(&this, cx).await;
             }
         })
@@ -3741,10 +3743,12 @@ impl PearTube {
             return;
         }
         let pending_cast = self.cast_modal.as_ref().and_then(|f| f.pending_entry.clone());
+        let writing = self.account_writes.clone();
         cx.spawn(async move |this, cx| {
             let Ok(w) = worker() else { return };
             match w.open_uri(&trimmed).await {
                 Ok(res) => {
+                    drop(writing);
                     let receiver_id = res
                         .receiver
                         .as_ref()
@@ -4467,8 +4471,10 @@ impl PearTube {
         cx.notify();
 
         let left = self.accounts_left;
+        let writing = self.account_writes.clone();
         cx.spawn(async move |this, cx| {
             let res = run_blocking(move || client.follow_discover_creator(&req)).await;
+            drop(writing);
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),
@@ -4555,8 +4561,10 @@ impl PearTube {
             .unwrap_or_default();
         let target = creator_id.clone();
         let left = self.accounts_left;
+        let writing = self.account_writes.clone();
         cx.spawn(async move |this, cx| {
             let res = run_blocking(move || client.unfollow_discover_creator(&target)).await;
+            drop(writing);
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),
@@ -6083,11 +6091,13 @@ impl PearTube {
     }
 
     pub fn remove_channel_entry(&mut self, key: String, cx: &mut Context<Self>) {
+        let writing = self.account_writes.clone();
         cx.spawn(async move |this, cx| {
             if let Ok(w) = worker() {
                 if let Err(err) = w.remove_entry(&key).await {
                     let _ = this.update(cx, |this, cx| this.fail(err, cx));
                 } else {
+                    drop(writing);
                     refresh(&this, cx).await;
                 }
             }
@@ -6096,10 +6106,14 @@ impl PearTube {
     }
 
     pub fn rotate_subscriber_pass(&mut self, cx: &mut Context<Self>) {
+        let writing = self.account_writes.clone();
         cx.spawn(async move |this, cx| {
             if let Ok(w) = worker() {
                 match w.rotate_epoch().await {
-                    Ok(_) => refresh(&this, cx).await,
+                    Ok(_) => {
+                        drop(writing);
+                        refresh(&this, cx).await;
+                    }
                     Err(err) => {
                         let _ = this.update(cx, |this, cx| this.fail(err, cx));
                     }
@@ -6113,10 +6127,12 @@ impl PearTube {
         if self.rename_writer_target.as_deref() == Some(writer_key.as_str()) {
             self.rename_writer_target = None;
         }
+        let writing = self.account_writes.clone();
         cx.spawn(async move |this, cx| {
             if let Ok(w) = worker() {
                 match w.revoke_writer(&writer_key, false).await {
                     Ok(()) => {
+                        drop(writing);
                         let _ = this.update(cx, |this, cx| {
                             this.show_notice("Removed. If someone else has this device, they may still get back in.".into(), cx)
                         });
@@ -6167,10 +6183,14 @@ impl PearTube {
     }
 
     pub fn rename_linked_writer(&mut self, writer_key: String, name: String, cx: &mut Context<Self>) {
+        let writing = self.account_writes.clone();
         cx.spawn(async move |this, cx| {
             if let Ok(w) = worker() {
                 match w.rename_writer(&writer_key, &name).await {
-                    Ok(()) => refresh(&this, cx).await,
+                    Ok(()) => {
+                        drop(writing);
+                        refresh(&this, cx).await;
+                    }
                     Err(err) => {
                         let _ = this.update(cx, |this, cx| this.fail(err, cx));
                     }
@@ -7056,6 +7076,10 @@ impl PearTube {
         if !import_local && self.film_open() {
             return self.fail("Close the film before you replace this account.".into(), cx);
         }
+        // The restart of the engine would drop such a change, or the rest of it would reach the next account.
+        if !import_local && self.account_saving() {
+            return self.fail("PearTube still saves to this account. Try again in a moment.".into(), cx);
+        }
         let Some(mut mig) = self.pending_local_migration.take() else {
             return;
         };
@@ -7082,6 +7106,11 @@ impl PearTube {
 
     fn film_open(&self) -> bool {
         matches!(self.screen, Screen::Play(_)) || self.minimized_video.is_some() || self.floating_pip.is_some()
+    }
+
+    /// Whether a change to the account still waits for an answer.
+    fn account_saving(&self) -> bool {
+        Rc::strong_count(&self.account_writes) > 1
     }
 
     /// Whether the app shows only that the account changes. Until then no form, player or vault setup opens.
@@ -7263,9 +7292,7 @@ impl PearTube {
                 None
             };
 
-            // A film that was just closed still saves its position. That write belongs to the account that is left.
-            let written = if left.is_some() { account_written(&this, cx).await } else { Ok(()) };
-            let w = match written.and_then(|()| worker()) {
+            let w = match worker() {
                 Ok(w) => w,
                 Err(err) => {
                     keychain::zeroize_string(&mut master_seed);
@@ -7813,6 +7840,7 @@ impl PearTube {
             && let Some(client) = self.api_client()
         {
             let seed_full = self.settings.seed_full_metadata;
+            let writing = self.account_writes.clone();
             cx.spawn(async move |this, cx| {
                 let _ = run_blocking(move || {
                     for (key, alias) in meta_to_add {
@@ -7820,6 +7848,7 @@ impl PearTube {
                     }
                 })
                 .await;
+                drop(writing);
                 let _ = this.update(cx, |this, cx| {
                     this.clear_failed_thumbs_and_prefetch(cx);
                     this.refresh_meta_sources(cx);
@@ -7898,6 +7927,7 @@ impl PearTube {
             }
         }
         if !to_add.is_empty() || !to_remove.is_empty() {
+            let writing = self.account_writes.clone();
             cx.spawn(async move |this, cx| {
                 if let Ok(w) = worker() {
                     for (key, alias) in to_add {
@@ -7906,6 +7936,7 @@ impl PearTube {
                     for key in to_remove {
                         let _ = w.remove_source(&key).await;
                     }
+                    drop(writing);
                     refresh(&this, cx).await;
                 }
             })
@@ -7967,6 +7998,7 @@ impl PearTube {
             return;
         }
         let left = self.accounts_left;
+        let writing = self.account_writes.clone();
         cx.spawn(async move |this, cx| {
             let latest = run_blocking(move || {
                 let mut last_creators = None;
@@ -7985,6 +8017,7 @@ impl PearTube {
             .await
             .ok()
             .flatten();
+            drop(writing);
             if let Some(creators) = latest {
                 let _ = this.update(cx, |this, cx| {
                     if this.accounts_left == left {
@@ -8014,6 +8047,7 @@ impl PearTube {
         if to_open.is_empty() {
             return;
         }
+        let writing = self.account_writes.clone();
         cx.spawn(async move |this, cx| {
             let Ok(w) = worker() else { return };
             let mut failed_ids = Vec::new();
@@ -8025,6 +8059,7 @@ impl PearTube {
                     failed_ids.push(id);
                 }
             }
+            drop(writing);
             if !failed_ids.is_empty() {
                 let _ = this.update(cx, |this, _| {
                     for id in failed_ids {
@@ -8054,15 +8089,16 @@ impl PearTube {
             return;
         }
         self.last_synced_slsk_sig = sig;
-        cx.background_executor()
-            .spawn(async move {
-                let _ = run_blocking(move || {
-                    let cur = client.get_soulseek_settings().unwrap_or_default();
-                    let _ = client.save_soulseek_settings(&user, pass.as_deref(), share, cur.uses_slsk_keys);
-                })
-                .await;
+        let writing = self.account_writes.clone();
+        cx.spawn(async move |_, _| {
+            let _ = run_blocking(move || {
+                let cur = client.get_soulseek_settings().unwrap_or_default();
+                let _ = client.save_soulseek_settings(&user, pass.as_deref(), share, cur.uses_slsk_keys);
             })
-            .detach();
+            .await;
+            drop(writing);
+        })
+        .detach();
     }
 
     fn apply_account_shelves_plan(&mut self, plan: AccountVisitedShelvesPlan) {
@@ -10391,18 +10427,6 @@ async fn drop_meta_sources(sources: Vec<String>) {
         }
     })
     .await;
-}
-
-/// Waits until the engine has answered every write to the open account.
-async fn account_written(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) -> Result<(), String> {
-    let end = Instant::now() + Duration::from_secs(10);
-    while this.read_with(cx, |this, _| Rc::strong_count(&this.account_writes) > 1).unwrap_or(false) {
-        if Instant::now() > end {
-            return Err("PearTube still saves your history. Try again in a moment.".into());
-        }
-        cx.background_executor().timer(Duration::from_millis(50)).await;
-    }
-    Ok(())
 }
 
 /// Writes plain records to the account. One that the account refuses stays in its plain file for the next sync.

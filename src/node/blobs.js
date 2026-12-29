@@ -47,6 +47,8 @@ async function sha256StateApi() {
 }
 // How often the running state is checkpointed to the job: the gap re-read on resume is at most this plus one write batch.
 const HASH_CHECKPOINT = 64 * 1024 * 1024
+// A film read this lately counts as the one that plays.
+const RECENT_MS = 10 * 60 * 1000
 
 // Whether the peers of an open core have told it their ranges, so a count of whole peers is a verdict. Each
 // peer that discovery found (`found`, public keys) has opened the core's channel, each peer has sent its sync
@@ -884,44 +886,38 @@ export async function createBlobs(ctx) {
   // The cache rules for films that play inside the app, once a second and also while they are paused: an open film is
   // trimmed as a cast is (src/stream-trim.js), and a film whose player closed is plain cache.
   function mediaTender(mgr) {
-    const open = new Map() // hex -> { openedAt, trimmedAt }
-    const closed = new Set()
+    const closed = new Map() // hex -> when its player closed
     let justClosed = false
     let busy = false
     return async () => {
       if (busy || mgr.suspended || ctx.life.closing) return
       busy = true
       try {
+        // One tick after the close, so the reads of that player have ended.
+        const reclaim = justClosed
+        justClosed = false
+        for (const hex of mgr.takeClosed()) {
+          closed.set(hex, Date.now())
+          justClosed = true
+        }
         const playing = mgr.streamingHexes()
-        for (const hex of playing) closed.delete(hex)
-        for (const hex of open.keys()) if (!playing.has(hex)) open.delete(hex)
-        // One tick later, so the reads of the closed player have ended.
-        if (justClosed) {
-          justClosed = false
+        for (const [hex, at] of closed) {
+          if (playing.has(hex) || Date.now() - at >= RECENT_MS) closed.delete(hex)
+        }
+        if (reclaim) {
           while (ceilingPass) await ceilingPass
           await enforceCacheCeiling({ closed })
         }
-        for (const hex of mgr.takeClosed()) {
-          if (playing.has(hex)) continue
-          closed.add(hex)
-          justClosed = true
-        }
-        for (const hex of playing) {
+        for (const film of mgr.films()) {
           const now = Date.now()
-          if (!open.has(hex)) open.set(hex, { openedAt: now, trimmedAt: now })
-          const seen = open.get(hex)
           const free = freeDiskBytes(storage)
-          const settling = now - seen.openedAt < SETTLING_MS
-          if ((settling && free >= STREAM_FLOOR_BYTES) || !trimDue(free, now - seen.trimmedAt)) {
-            continue
-          }
-          const playheadByte = mgr.streamProgress().get(hex)
-          const core = blobCores.get(hex)
+          const settling = now - film.since < SETTLING_MS
+          const waited = now - (film.trimmedAt || film.since)
+          if ((settling && free >= STREAM_FLOOR_BYTES) || !trimDue(free, waited)) continue
           const plan = evictPlan(free, DEFAULT_STREAM_BYTES_PER_SEC)
-          if (!plan || !core?.opened || playheadByte === undefined) continue
-          seen.trimmedAt = now
-          const blob = { blockOffset: 0, blockLength: core.length, byteLength: core.byteLength }
-          await evictBehind(hex, blob, { playheadByte, ...plan })
+          if (!plan || film.position === undefined) continue
+          film.trimmedAt = now
+          await evictBehind(film.hex, film.blob, { playheadByte: film.position, ...plan })
         }
       } finally {
         busy = false
@@ -942,6 +938,16 @@ export async function createBlobs(ctx) {
       else openReads.delete(hex)
     }
   }
+  // Two players of one core, in the app, over the blob server or as a cast, can be far apart: nothing is trimmed then.
+  // All HTTP requests of one route are one player; a handle that never read is none.
+  const isShared = (hex) =>
+    [
+      ...(mediaSessions?.films?.() || [])
+        .filter((film) => film.lastByte !== undefined || film.activeReads.size)
+        .map((film) => film.hex),
+      ...openReads.keys(),
+      ...(server?.streamingHexes?.() || [])
+    ].filter((h) => h === hex).length > 1
   const allStreamingHexes = () => {
     const out = new Set(openReads.keys())
     for (const h of server?.streamingHexes?.() || []) out.add(h)
@@ -1805,6 +1811,7 @@ export async function createBlobs(ctx) {
         core.closed ||
         core.closing ||
         core.writable ||
+        isShared(blobsHex) ||
         isOwnedBlob(blobsHex) ||
         isHeld(blobsHex) ||
         pendingKeep.has(blobsHex)
@@ -1840,6 +1847,7 @@ export async function createBlobs(ctx) {
           if (
             core.closed ||
             core.closing ||
+            isShared(blobsHex) ||
             isOwnedBlob(blobsHex) ||
             isHeld(blobsHex) ||
             pendingKeep.has(blobsHex)
@@ -2074,7 +2082,7 @@ export async function createBlobs(ctx) {
       // outright; without one, only an open, recently-served film is protected
       // so a growth pass mid-playback cannot clear it while cold-boot idle cores
       // remain eligible for ceiling eviction.
-      const recent = freshest && Date.now() - (lastUsedAt.get(freshest) || 0) < 10 * 60 * 1000
+      const recent = freshest && Date.now() - (lastUsedAt.get(freshest) || 0) < RECENT_MS
       const playing = keepHex || (recent ? freshest : null)
       const victims = [...new Set([...blobCores.keys(), ...cachedBlobs.keys()])]
         .filter(
@@ -2116,9 +2124,15 @@ export async function createBlobs(ctx) {
             Math.max(8 * 1024 * 1024, Math.floor(budget / 8))
           )
           const beforeTrim = total
+          // A core may hold several films: only the one that plays is trimmed.
+          const film = mediaSessions?.films?.().find((f) => f.hex === playing)
           await evictBehind(
             playing,
-            { blockOffset: 0, blockLength: core.length, byteLength: core.byteLength },
+            film?.blob || {
+              blockOffset: 0,
+              blockLength: core.length,
+              byteLength: core.byteLength
+            },
             {
               playheadByte: progress.get(playing) || 0,
               keepBehindBytes: keepBehind,

@@ -47,6 +47,28 @@ export function isTailProbe({ total, start, length, place }) {
   )
 }
 
+// Where the last player of each film stopped, by core key. A trim starts there between two requests.
+export function createStops() {
+  const stoppedAt = new Map()
+  const refusedAt = new Map() // the block near the end that had no room, since the last read that got its data
+  return {
+    get: (hex) => stoppedAt.get(hex),
+    forget(hex) {
+      stoppedAt.delete(hex)
+      refusedAt.delete(hex)
+    },
+    // A request ended at `position`. `refused`: the block that had no room for it, or null. That counts too: only a trim
+    // behind the place it asked for makes room for the next try. A request that does not play may be a look for the
+    // index: only the second refusal of the same block counts, with no read served in between.
+    leave(hex, { plays, position, refused }) {
+      const again = refused !== null && refusedAt.get(hex) === refused
+      if (plays || again) stoppedAt.set(hex, position)
+      if (plays || refused === null) refusedAt.delete(hex)
+      else refusedAt.set(hex, refused)
+    }
+  }
+}
+
 // A disk inside the reserve trims every three seconds instead of every fifteen.
 export function trimDue(free, sinceLastMs) {
   return sinceLastMs >= (free < STREAM_RESERVE_BYTES ? 3000 : EVICT_EVERY_MS)

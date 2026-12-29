@@ -9,7 +9,7 @@ import hypercoreCrypto from 'hypercore-crypto'
 import ByteStream from 'hypercore-byte-stream'
 import b4a from 'b4a'
 import { BLOB_BLOCK_SIZE, isUniform512 } from './protocol.js'
-import { isTailProbe } from './stream-trim.js'
+import { createStops, isTailProbe } from './stream-trim.js'
 
 const noop = () => {}
 
@@ -108,7 +108,7 @@ export function createBlobRangeServer(store, opts = {}) {
   const activeStreams = new Set()
   const opening = new Set() // requests whose film is not open yet: { hex, position }
   const progress = new Map() // hex -> farthest byte read
-  const stoppedAt = new Map() // hex -> where the last player of a film stopped
+  const stops = createStops()
   let listeningPromise = null
   let closingPromise = null
   let suspended = false
@@ -143,14 +143,12 @@ export function createBlobRangeServer(store, opts = {}) {
     // Where a trim may start: the earliest player or, between two requests of one player, where the last one stopped.
     // An arriving request may still be refused: it can only hold the trim back. Without a player: null.
     trimPosition(hex) {
-      const live = [...activeStreams].some((rec) => rec.hex === hex && rec.position !== undefined)
-      const stopped = live ? undefined : stoppedAt.get(hex)
+      const live = [...activeStreams].some((rec) => rec.hex === hex && rec.plays)
+      const stopped = live ? undefined : stops.get(hex)
       if (!live && stopped === undefined) return null
       return { position: Math.min(stopped ?? Infinity, ...server.readPositions(hex)), live }
     },
-    forgetPosition(hex) {
-      stoppedAt.delete(hex)
-    },
+    forgetPosition: stops.forget,
     listen() {
       if (listeningPromise) return listeningPromise
       listeningPromise = (async () => {
@@ -296,7 +294,7 @@ export function createBlobRangeServer(store, opts = {}) {
     let resolved = null
     let core = null
     let onEarlyClose = null
-    let refused = false // there was no room for a block that this request needs
+    let refused = null // the block that this request needs and that had no room
     try {
       resolved = await resolve(info.key, info.probe ? { ...info, head: true } : info)
       if (!resolved) {
@@ -317,7 +315,7 @@ export function createBlobRangeServer(store, opts = {}) {
           try {
             opts.onwait(...args)
           } catch (err) {
-            refused = err.status === 507
+            if (err.status === 507) refused = args[0]
             throw err
           }
         }
@@ -494,18 +492,20 @@ export function createBlobRangeServer(store, opts = {}) {
 
     // Not `progress`: the farthest byte of an earlier viewing says nothing about the player that reads now.
     const place = server.trimPosition(hex)?.position || 0
-    const trackPlayhead = !info.probe && !isTailProbe({ total, start, length, place })
+    const plays =
+      !info.probe && !(info.range?.suffix > 0) && !isTailProbe({ total, start, length, place })
     const streamRec = {
       hex,
-      position: trackPlayhead ? start : undefined,
+      plays,
+      // Also of a look at the end: it can only hold a trim back.
+      position: info.probe ? undefined : start,
       abort: () => cleanup(true)
     }
     activeStreams.add(streamRec)
     let served = 0
-    // A refused request counts too: only a trim behind the place it asked for makes room for the next try.
     const leave = () => {
-      if (activeStreams.delete(streamRec) && (served > 0 || refused) && trackPlayhead)
-        stoppedAt.set(hex, streamRec.position)
+      if (!activeStreams.delete(streamRec) || info.probe || info.range?.suffix > 0) return
+      if (refused !== null || served > 0) stops.leave(hex, { ...streamRec, refused })
     }
     advanceWindow()
 
@@ -513,10 +513,8 @@ export function createBlobRangeServer(store, opts = {}) {
       chunksRead++
       served += chunk.byteLength
       // The ceiling keeps a window around `position` and trims behind it when one film alone exceeds the budget.
-      if (trackPlayhead) {
-        streamRec.position = start + served
-        progress.set(hex, Math.max(progress.get(hex) || 0, streamRec.position))
-      }
+      if (!info.probe) streamRec.position = start + served
+      if (plays) progress.set(hex, Math.max(progress.get(hex) || 0, streamRec.position))
       advanceWindow()
       if (!res.write(chunk)) rs.pause()
     })

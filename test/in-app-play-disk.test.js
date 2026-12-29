@@ -253,6 +253,19 @@ const httpPlays = {
     assert.equal(await ask(node, film, '-4096'), 4096)
     return { needed: 100, trimmed: true }
   },
+  'a suffix read after a long play leaves the earlier place': async ({ node, film, read }) => {
+    const close = await read(0, 200)
+    await close()
+    assert.equal(await ask(node, film, '-4096'), 4096)
+    return { needed: 200, trimmed: true }
+  },
+  'a slow read of the end keeps its blocks from the player ahead of it': async ({ read }) => {
+    await read(480, 1)
+    const close = await read(200, 1)
+    await close()
+    await read(508, 1)
+    return { needed: 480, trimmed: true }
+  },
   'a request that is refused gives nothing back': async ({ read, refuse }) => {
     const close = await read(0, 100)
     await close()
@@ -396,8 +409,12 @@ const lessRoom = {
   'a lower cap': ({ node }) => node.setCacheMaxBytes(48 * MiB),
   'a disk that another app filled': ({ disk }) => (disk.free = 2040 * MiB)
 }
-for (const [what, shrink] of Object.entries(lessRoom)) {
-  test(`a film plays on after ${what}`, { timeout: 180_000 }, async (t) => {
+const resumes = Object.entries(lessRoom).flatMap(([what, shrink]) => [
+  [`a film plays on after ${what}`, shrink, null],
+  [`a film plays on near its end after ${what}`, shrink, 496]
+])
+for (const [name, shrink, place] of resumes) {
+  test(name, { timeout: 180_000 }, async (t) => {
     const tv = await openTv(t, { film: 512 }, { streamServer: true })
     const { node, refs, connect } = tv
     const { film } = refs
@@ -408,7 +425,7 @@ for (const [what, shrink] of Object.entries(lessRoom)) {
     assert.equal(await ask(node, film, `0-${watched - 1}`), watched)
     assert.equal(await ask(node, film, '0-0'), 1, 'the player reads the header again')
     const core = await node.blobCore(film.blobs)
-    let next = 256
+    let next = place || 256
     while (await core.has(next)) next++
     // Blocks that are only in the log of the store give no disk space back.
     await node.gcStorage()
@@ -426,9 +443,16 @@ for (const [what, shrink] of Object.entries(lessRoom)) {
 }
 
 // A player that starts the film again reads its header, and then its end for the index. The app's own pass runs next.
-for (const [what, here] of Object.entries({ refused: false, served: true })) {
+const end = `${512 * BLOB_BLOCK_SIZE - 4096}-`
+const looks = {
+  'is refused': { here: false, ranges: [end] },
+  'is refused again after the header': { here: false, ranges: [end, '0-0', end] },
+  'is refused again and again as a suffix': { here: false, ranges: ['-4096', '-4096', '-4096'] },
+  'is served': { here: true, ranges: ['-4096', end, end] }
+}
+for (const [what, { here, ranges }] of Object.entries(looks)) {
   test(
-    `a read of the end of a film that is ${what} gives nothing back`,
+    `a read of the end of a film that ${what} gives nothing back`,
     { timeout: 180_000 },
     async (t) => {
       const films = { film: 512, idle: 64 }
@@ -445,8 +469,11 @@ for (const [what, here] of Object.entries({ refused: false, served: true })) {
       t.after(connect())
       // On a full disk each request makes a pass due, two seconds later.
       assert.equal(await ask(node, film, '0-0'), 1)
-      if (here) assert.equal(await ask(node, film, '-4096'), 4096)
-      else await askWithoutRoom(node, film, '-4096')
+      for (const range of ranges) {
+        if (range === '0-0') assert.equal(await ask(node, film, range), 1)
+        else if (here) assert.equal(await ask(node, film, range), 4096)
+        else await askWithoutRoom(node, film, range)
+      }
       for (let i = 0; i < 20 && (await held(node, idle)) > 0; i++) await sleep(1000)
       assert.equal(await held(node, idle), 0, 'the pass ran')
       await node.enforceCacheCeiling() // to the end of that pass

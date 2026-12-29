@@ -511,10 +511,27 @@ impl TvReceiverApp {
 
     fn leave_account(&mut self, history: HashMap<String, TvWatchProgress>) {
         self.watch_history = history;
-        self.opening = Task::ready(());
-        self.play_busy = false;
+        self.drop_lookup();
         self.accounts_left += 1;
         self.account_syncing = false;
+    }
+
+    /// The film that is looked up does not start any more.
+    fn drop_lookup(&mut self) {
+        self.opening = Task::ready(());
+        self.play_busy = false;
+        if let Some(TvOverlay::SourcesPicker(p)) = &mut self.overlay {
+            p.resolving_id = None;
+        }
+    }
+
+    /// Whether a film of this TV may be looked up or start: not while another account may open, it would be saved there.
+    fn may_start_film(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.switch.running() {
+            self.set_notice(SWITCHING, cx);
+            return false;
+        }
+        true
     }
 
     fn link_on_disk(&self) -> TvLink {
@@ -954,6 +971,9 @@ impl TvReceiverApp {
     }
 
     pub(crate) fn open_global_uri(&mut self, uri: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.may_start_film(cx) {
+            return;
+        }
         self.play_busy = true;
         self.error = None;
         cx.notify();
@@ -1024,6 +1044,9 @@ impl TvReceiverApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.may_start_film(cx) {
+            return;
+        }
         let Some(client) = self.api_client() else {
             self.set_error("Local peer API is still starting.", cx);
             return;
@@ -1062,6 +1085,9 @@ impl TvReceiverApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.may_start_film(cx) {
+            return;
+        }
         let Some(client) = self.api_client() else { return };
         if let Some(TvOverlay::SourcesPicker(p)) = &mut self.overlay {
             p.resolving_id = Some(candidate_id.clone());
@@ -1537,8 +1563,7 @@ impl TvReceiverApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if args.origin == PlaybackOrigin::LocalOrExternal && self.switch.running() {
-            self.set_notice(SWITCHING, cx);
+        if args.origin == PlaybackOrigin::LocalOrExternal && !self.may_start_film(cx) {
             return;
         }
         self.music.pause_for_video();
@@ -2294,6 +2319,7 @@ impl TvReceiverApp {
         open: impl AsyncFnOnce(WeakEntity<Self>, &mut AsyncWindowContext) + 'static,
     ) {
         let Some(switch) = self.switch.begin() else { return self.set_notice(SWITCHING, cx) };
+        self.drop_lookup();
         self.pair_busy = true;
         self.pair_error = None;
         if self.active_entry.is_some() {

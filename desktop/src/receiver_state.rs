@@ -829,18 +829,18 @@ pub async fn open_after_saves<S: Future<Output = ()> + Unpin>(
     saves
 }
 
-/// The films whose newest position is not in the account, with its time.
+/// The account rows, by `entry_key`, whose newest position is not in the account, with its time. Clips can share an id.
 #[derive(Default)]
 pub struct Unsaved(HashMap<String, u64>);
 
 impl Unsaved {
     pub fn sent(&mut self, row: &TvWatchProgress) {
-        self.0.insert(row.id.clone(), row.updated_at);
+        self.0.insert(row.entry_key.clone(), row.updated_at);
     }
 
     /// The answers can come in another order than the saves, so one for an older position changes nothing.
     pub fn saved(&mut self, row: &TvWatchProgress) {
-        self.0.retain(|id, newest| *id != row.id || *newest != row.updated_at);
+        self.0.retain(|key, newest| *key != row.entry_key || *newest != row.updated_at);
     }
 
     /// Whether another account may open, now that every save has an answer. What is left here failed. That refuses

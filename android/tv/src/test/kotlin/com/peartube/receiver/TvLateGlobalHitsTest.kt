@@ -8,6 +8,8 @@ import androidx.activity.compose.setContent
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ApplicationProvider
 import com.peartube.shared.EngineTransport
 import kotlinx.coroutines.CompletableDeferred
@@ -122,10 +124,15 @@ private class PickerApi : AutoCloseable {
             searches++
             gate.await(20, TimeUnit.SECONDS)
         }
-        val body = if (!search) JSONObject() else JSONObject()
-            .put("query", "harbour light")
-            .put("peartube", JSONObject().put("library", JSONArray()).put("global", JSONArray()))
-            .put("candidates", JSONArray())
+        val body = when {
+            search -> JSONObject()
+                .put("query", "harbour light")
+                .put("peartube", JSONObject().put("library", JSONArray()).put("global", JSONArray()))
+                .put("candidates", JSONArray())
+            path == "/v1/external/play" ->
+                JSONObject().put("error", "No streams found on PearTube or configured external indexers")
+            else -> JSONObject()
+        }
         val bytes = body.toString().toByteArray(Charsets.UTF_8)
         val head = "HTTP/1.1 ${if (search) "200 OK" else "404 Not Found"}\r\nContent-Type: application/json\r\n" +
             "Content-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
@@ -311,6 +318,69 @@ class TvLateGlobalHitsTest {
 
             assertNull(model.externalSearchState.value.error)
             assertEquals(listOf("Harbour Light"), pickerTitles(model))
+        }
+    }
+
+    // The sources picker on screen after its search came back empty.
+    private fun emptyPicker(engine: LateHitEngine, api: PickerApi, check: (TvModel) -> Unit) {
+        val model = pickerOnScreen(engine, api)
+        pump { !model.externalSearchState.value.busy }
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java)
+        try {
+            controller.setup().get().setContent { TvSourcesPickerOverlay(model = model) }
+            rule.waitForIdle()
+            check(model)
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun anEmptyAnswerSaysStillLookingWhileRelaysCanAnswer() {
+        PickerApi().use { api ->
+            val engine = LateHitEngine()
+            emptyPicker(engine, api) { model ->
+                rule.onAllNodesWithText("No playable releases found").assertCountEquals(0)
+                rule.onAllNodesWithText("Configure Providers").assertCountEquals(0)
+                rule.onAllNodesWithText("Still looking for copies…").assertCountEquals(1)
+                rule.onNodeWithText("Retry").performClick()
+                pump { api.searches == 2 }
+                assertEquals(2, api.searches)
+
+                // A relay that connects late, with no update event to tell of its answer.
+                engine.late = HARBOUR
+                pump { pickerTitles(model).isNotEmpty() }
+                rule.waitForIdle()
+                rule.onAllNodesWithText("Harbour Light").assertCountEquals(1)
+                rule.onAllNodesWithText("Still looking for copies…").assertCountEquals(0)
+            }
+        }
+    }
+
+    @Test
+    fun aPlayWithoutAStreamSaysTheSearchGoesOn() {
+        PickerApi().use { api ->
+            val model = pickerOnScreen(LateHitEngine(), api)
+            model.playCatalogOrImdb(query = "harbour light")
+            pump { model.notice.value != null }
+            assertEquals("No instant match; checking all sources…", model.notice.value)
+            pump { api.searches == 2 }
+            assertEquals(2, api.searches)
+        }
+    }
+
+    @Test
+    fun anEmptyAnswerIsFinalOnceTheLookupEnded() {
+        PickerApi().use { api ->
+            emptyPicker(LateHitEngine(), api) {
+                rule.onAllNodesWithText("No playable releases found").assertCountEquals(0)
+                repeat(2) { pump { false } }
+                rule.waitForIdle()
+                rule.onAllNodesWithText("Still looking for copies…").assertCountEquals(0)
+                rule.onAllNodesWithText("No playable releases found").assertCountEquals(1)
+                rule.onAllNodesWithText("Configure Providers").assertCountEquals(1)
+                assertEquals(1, api.searches)
+            }
         }
     }
 

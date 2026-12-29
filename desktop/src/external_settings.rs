@@ -11,7 +11,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{Value, json};
 
-use crate::api::run_blocking;
+use crate::api::{run_blocking, run_saving};
 use crate::app::{PearTube, Screen};
 use crate::external_api::{
     DEBRID_PROVIDERS, DebridProviderView, ExternalCapabilities, ExternalConfig, INDEXER_TYPES,
@@ -438,8 +438,9 @@ impl PearTube {
         }
         cx.notify();
 
+        let writing = self.account_writes.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = run_blocking(move || client.external_update_config(&patch)).await;
+            let res = run_saving(writing, move || client.external_update_config(&patch)).await;
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),

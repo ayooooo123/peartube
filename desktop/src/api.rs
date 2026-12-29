@@ -74,6 +74,16 @@ pub async fn run_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'sta
     rx.await.map_err(|_| "Local API request cancelled".to_string())
 }
 
+/// `run_blocking` for a call that changes the account or its channel: `writing` is held until the engine has answered.
+pub async fn run_saving<T: Send + 'static>(
+    writing: std::rc::Rc<()>,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let res = run_blocking(f).await;
+    drop(writing);
+    res
+}
+
 /// Client talking to the local peer engine over HRPC (`local_ipc`) or an explicit
 /// HTTP base URL (`new`, used by mock-server tests and remote relays).
 #[derive(Clone, Debug)]
@@ -2899,7 +2909,7 @@ pub fn save_visited_shelves(dir: &Path, list: &[VisitedShelf]) {
     let _ = crate::personal_files::save_file(&dir.join("visited-shelves.json"), &list);
 }
 
-pub fn record_visited_shelf(list: &mut Vec<VisitedShelf>, peer: &str, tracks: usize, size: u64, persist_plaintext: bool) {
+pub fn record_visited_shelf(list: &mut Vec<VisitedShelf>, peer: &str, tracks: usize, size: u64) {
     let clean = peer.trim();
     if clean.is_empty() {
         return;
@@ -2919,9 +2929,6 @@ pub fn record_visited_shelf(list: &mut Vec<VisitedShelf>, peer: &str, tracks: us
         },
     );
     list.truncate(24);
-    if persist_plaintext {
-        save_visited_shelves(&DATA_DIR, list);
-    }
 }
 
 // ---- Display helpers ----

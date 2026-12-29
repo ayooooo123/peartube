@@ -16,7 +16,7 @@ use peartube::soundfont;
 use peartube::worker::worker;
 use serde_json::json;
 
-use crate::api::{MetaSourceInfo, run_blocking};
+use crate::api::{MetaSourceInfo, run_blocking, run_saving};
 use crate::app::{PearTube, Screen};
 use crate::external_settings::ExternalSettingsState;
 use crate::list::{column, format_bytes};
@@ -729,11 +729,10 @@ impl PearTube {
         let sync_pass = password.clone();
         let writing = self.account_writes.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = run_blocking(move || {
+            let res = run_saving(writing, move || {
                 client.save_soulseek_settings(&user, password.as_deref(), share, uses_legacy)
             })
             .await;
-            drop(writing);
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),
@@ -954,8 +953,7 @@ impl PearTube {
         let left = self.accounts_left;
         let writing = self.account_writes.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = run_blocking(move || client.add_meta_source(&raw, "", seed_full)).await;
-            drop(writing);
+            let res = run_saving(writing, move || client.add_meta_source(&raw, "", seed_full)).await;
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),
@@ -1016,8 +1014,7 @@ impl PearTube {
         let left = self.accounts_left;
         let writing = self.account_writes.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = run_blocking(move || client.remove_meta_source(&key)).await;
-            drop(writing);
+            let res = run_saving(writing, move || client.remove_meta_source(&key)).await;
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),
@@ -1088,8 +1085,7 @@ impl PearTube {
         let left = self.accounts_left;
         let writing = self.account_writes.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = run_blocking(move || client.set_meta_toggles(p2p_only, seed_full)).await;
-            drop(writing);
+            let res = run_saving(writing, move || client.set_meta_toggles(p2p_only, seed_full)).await;
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),

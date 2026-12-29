@@ -21,7 +21,7 @@ use crate::api::{
     AcquireRequest, ApiClient, DiscoverChannelResult, DiscoverFollowRequest, DiscoverItem,
     DiscoverWatchCreator, DiscoverWatchResult, VideoChapter, VideoQualityOption,
     discover_source_label, fetch_discover_channel_page, fetch_discover_watch, format_duration,
-    run_blocking,
+    run_blocking, run_saving,
 };
 use crate::app::{ChannelSort, DetailView, DiscoverItemStatus, ExternalPlayLaunch, PearTube};
 use crate::catalog::monogram;
@@ -723,8 +723,9 @@ impl PearTube {
         let kind_label = if audio_only { "audio" } else { "video" };
         self.show_notice(format!("Saving “{title}” ({kind_label}) to your library…").into(), cx);
 
+        let writing = self.account_writes.clone();
         cx.spawn(async move |this, cx| {
-            let res = run_blocking(move || client.acquire(&req)).await;
+            let res = run_saving(writing, move || client.acquire(&req)).await;
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),

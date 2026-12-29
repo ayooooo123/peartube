@@ -51,7 +51,7 @@ use crate::api::{
     fetch_art_bytes,
     fetch_music_discover_with_policy, imdb_backdrop_url, imdb_logo_url, imdb_poster_url, is_allowed_image_url,
     is_web_url, load_visited_shelves, parse_mirror_job, primary_artist, record_visited_shelf,
-    resolve_album_art_with_ids, resolve_video_art_with_options, run_blocking, save_visited_shelves,
+    resolve_album_art_with_ids, resolve_video_art_with_options, run_blocking, run_saving, save_visited_shelves,
     search_creators_typeahead_with_policy, unwrap_peartube_add,
 };
 use crate::cast_screen::CastSheetForm;
@@ -396,7 +396,12 @@ pub struct PearTube {
     switching: bool,
     /// The engine starts again to read the records that came back.
     returning: bool,
-    /// Each change to the account holds a clone until the engine has answered its last call.
+    /// The folder where records of the open account wait until nothing is busy, and the timer that asks again. The
+    /// plain history is saved there meanwhile: a file in its normal place would be in their way.
+    records_wait: Option<(PathBuf, Task<()>)>,
+    /// The account whose records could not all come back. Nothing waits for them again.
+    records_stuck: String,
+    /// Each change to the account or its channel holds a clone until the engine has answered its last call.
     pub(crate) account_writes: Rc<()>,
     last_synced_slsk_sig: String,
     pub entries: Vec<Entry>,
@@ -1140,6 +1145,8 @@ impl PearTube {
             accounts_left: 0,
             switching: false,
             returning: false,
+            records_wait: None,
+            records_stuck: String::new(),
             account_writes: Rc::default(),
             last_synced_slsk_sig: String::new(),
             entries: Vec::new(),
@@ -2140,8 +2147,9 @@ impl PearTube {
             music,
         };
 
+        let writing = self.account_writes.clone();
         cx.spawn(async move |this, cx| {
-            let res = run_blocking(move || client.acquire(&req)).await;
+            let res = run_saving(writing, move || client.acquire(&req)).await;
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),
@@ -2372,9 +2380,10 @@ impl PearTube {
         let Some(client) = self.api_client() else {
             return;
         };
+        let writing = self.account_writes.clone();
         cx.spawn(async move |this, cx| {
             let id_clone = job_id.clone();
-            let res = run_blocking(move || client.retry_job(&id_clone)).await;
+            let res = run_saving(writing, move || client.retry_job(&id_clone)).await;
             let _ = this.update(cx, |this, cx| match res {
                 Ok(Ok(job)) => {
                     let title = if job.title.is_empty() { "download".to_string() } else { job.title.clone() };
@@ -2611,7 +2620,7 @@ impl PearTube {
             }
         }
         if changed && !self.vault.configured {
-            save_watch_history(&DATA_DIR, &self.watch_history);
+            save_watch_history(self.history_dir(), &self.watch_history);
         }
         changed
     }
@@ -2817,7 +2826,7 @@ impl PearTube {
             },
         );
         if !self.vault.configured {
-            save_watch_history(&DATA_DIR, &self.watch_history);
+            save_watch_history(self.history_dir(), &self.watch_history);
         }
 
         let sync_due = force_sync
@@ -3728,6 +3737,10 @@ impl PearTube {
         if trimmed.is_empty() {
             return;
         }
+        // macOS can send a link at any time.
+        if self.account_moving() {
+            return self.fail("PearTube changes the account. Open the link again in a moment.".into(), cx);
+        }
         if trimmed.to_ascii_lowercase().starts_with("peartube://pair/") {
             self.start_pair_join_with_code(trimmed, cx);
             return;
@@ -3741,10 +3754,6 @@ impl PearTube {
             self.pending_add_url = Some(trimmed);
             cx.notify();
             return;
-        }
-        // macOS can send a link at any time.
-        if self.account_moving() {
-            return self.fail("PearTube changes the account. Open the link again in a moment.".into(), cx);
         }
         let pending_cast = self.cast_modal.as_ref().and_then(|f| f.pending_entry.clone());
         let writing = self.account_writes.clone();
@@ -3954,8 +3963,9 @@ impl PearTube {
         cx.notify();
 
         let save_req = build_external_save_request(None, Some(cid.clone()), &meta, target);
+        let writing = self.account_writes.clone();
         cx.spawn(async move |this, cx| {
-            let res = run_blocking(move || client.external_save(&save_req)).await;
+            let res = run_saving(writing, move || client.external_save(&save_req)).await;
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),
@@ -4145,8 +4155,9 @@ impl PearTube {
         };
         let label = title.clone().unwrap_or_else(|| format!("files from {peer}"));
         self.show_notice(format!("Queuing “{label}” from {peer}…").into(), cx);
+        let writing = self.account_writes.clone();
         cx.spawn(async move |this, cx| {
-            let res = run_blocking(move || client.mirror_soulseek(&peer, &files, title.as_deref())).await;
+            let res = run_saving(writing, move || client.mirror_soulseek(&peer, &files, title.as_deref())).await;
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),
@@ -4170,8 +4181,9 @@ impl PearTube {
         let fallback_artist = self.source_search.query.clone();
         let label = cand.title.clone();
         self.show_notice(format!("Saving “{label}” from YouTube…").into(), cx);
+        let writing = self.account_writes.clone();
         cx.spawn(async move |this, cx| {
-            let res = run_blocking(move || client.mirror_youtube(&cand, &fallback_artist)).await;
+            let res = run_saving(writing, move || client.mirror_youtube(&cand, &fallback_artist)).await;
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),
@@ -4195,8 +4207,9 @@ impl PearTube {
         let fallback_artist = self.source_search.query.clone();
         let label = cand.title.clone();
         self.show_notice(format!("Saving “{label}” from SoundCloud…").into(), cx);
+        let writing = self.account_writes.clone();
         cx.spawn(async move |this, cx| {
-            let res = run_blocking(move || client.mirror_soundcloud(&cand, &fallback_artist)).await;
+            let res = run_saving(writing, move || client.mirror_soundcloud(&cand, &fallback_artist)).await;
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),
@@ -4221,8 +4234,9 @@ impl PearTube {
         let label = cand.title.clone();
         let kind = if audio_only { "audio" } else { "video" };
         self.show_notice(format!("Saving {kind} “{label}” from Rumble…").into(), cx);
+        let writing = self.account_writes.clone();
         cx.spawn(async move |this, cx| {
-            let res = run_blocking(move || client.mirror_rumble(&cand, audio_only, &fallback_artist)).await;
+            let res = run_saving(writing, move || client.mirror_rumble(&cand, audio_only, &fallback_artist)).await;
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),
@@ -4287,8 +4301,10 @@ impl PearTube {
                             &shelf.peer,
                             shelf.tracks,
                             shelf.size,
-                            !this.vault.configured,
                         );
+                        if !this.vault.configured {
+                            save_visited_shelves(this.history_dir(), &this.visited_shelves);
+                        }
                         this.push_account_put(
                             format!("shelf:{}", shelf.peer),
                             json!({
@@ -4317,7 +4333,7 @@ impl PearTube {
         if self.vault.configured {
             personal_files::remove_shelf(&DATA_DIR, &peer);
         } else {
-            save_visited_shelves(&DATA_DIR, &self.visited_shelves);
+            save_visited_shelves(self.history_dir(), &self.visited_shelves);
         }
         self.push_account_delete(format!("shelf:{peer}"), cx);
         cx.notify();
@@ -4470,6 +4486,11 @@ impl PearTube {
             cx.notify();
             return;
         };
+        // The engine would write a new file in the way of the creators that wait.
+        if self.records_wait.is_some() {
+            self.discover_error = Some("Close the film, and try again in a moment.".into());
+            return cx.notify();
+        }
         self.discover_follow_busy = true;
         self.discover_error = None;
         cx.notify();
@@ -4477,8 +4498,7 @@ impl PearTube {
         let left = self.accounts_left;
         let writing = self.account_writes.clone();
         cx.spawn(async move |this, cx| {
-            let res = run_blocking(move || client.follow_discover_creator(&req)).await;
-            drop(writing);
+            let res = run_saving(writing, move || client.follow_discover_creator(&req)).await;
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),
@@ -4567,8 +4587,7 @@ impl PearTube {
         let left = self.accounts_left;
         let writing = self.account_writes.clone();
         cx.spawn(async move |this, cx| {
-            let res = run_blocking(move || client.unfollow_discover_creator(&target)).await;
-            drop(writing);
+            let res = run_saving(writing, move || client.unfollow_discover_creator(&target)).await;
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),
@@ -4704,8 +4723,9 @@ impl PearTube {
         };
         self.show_notice(format!("Saving “{title}” to your library…").into(), cx);
 
+        let writing = self.account_writes.clone();
         cx.spawn(async move |this, cx| {
-            let res = run_blocking(move || client.acquire(&req)).await;
+            let res = run_saving(writing, move || client.acquire(&req)).await;
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),
@@ -7148,6 +7168,8 @@ impl PearTube {
     /// Drops the answers that are still on their way, and lets the next sync run.
     fn forget_answers(&mut self) {
         self.accounts_left += 1;
+        self.records_wait = None;
+        self.records_stuck.clear();
         self.account_syncing = false;
         self.discover_loading = false;
     }
@@ -7191,27 +7213,79 @@ impl PearTube {
             return false;
         }
         self.account_sync = status;
-        let busy = self.pair_busy || self.vault_busy || self.film_open() || self.account_saving();
-        if busy || self.account_sync.blind_mirror {
+        let (key, vaulted) = (self.account_sync.account_key.clone(), self.vault.configured);
+        if self.account_sync.blind_mirror || key.is_empty() {
             return false;
         }
-        let (key, vaulted) = (&self.account_sync.account_key, self.vault.configured);
-        let Some(all) =
-            personal_files::bring_back(&DATA_DIR, &node_storage_dir(), key, &mut self.settings, vaulted)
-        else {
+        let left_folders = || personal_files::left_folders(&DATA_DIR, &key);
+        if self.account_busy() {
+            if self.records_wait.is_none()
+                && self.records_stuck != key
+                && let Some(folder) = left_folders().into_iter().next()
+            {
+                if !vaulted {
+                    add_saved_history(&folder, &mut self.watch_history, &mut self.visited_shelves);
+                }
+                self.records_wait = Some((folder, self.retry_records(cx)));
+            }
             return false;
-        };
-        if !all {
-            self.show_notice("Some of the earlier history of this account stays aside on this Mac.".into(), cx);
         }
-        if !vaulted {
+        let waited = self.records_wait.take().is_some();
+        let back = personal_files::bring_back(&DATA_DIR, &node_storage_dir(), &key, &mut self.settings, vaulted);
+        if !vaulted && (waited || back.is_some()) {
             self.load_unsealed_history();
         }
-        self.forget_answers();
+        if !vaulted && waited {
+            save_watch_history(&DATA_DIR, &self.watch_history);
+            save_visited_shelves(&DATA_DIR, &self.visited_shelves);
+        }
+        let stuck = !left_folders().is_empty();
+        if stuck && (waited || back.is_some()) {
+            self.show_notice("Some of the earlier history of this account stays aside on this Mac.".into(), cx);
+        }
+        if back.is_some() {
+            self.forget_answers();
+        }
+        if stuck {
+            self.records_stuck = key;
+        }
+        if back.is_none() {
+            if waited {
+                self.sync_from_account(cx);
+            }
+            return false;
+        }
         self.returning = true;
         self.show_list(cx);
         self.start(self.settings.clone(), cx);
         true
+    }
+
+    fn account_busy(&self) -> bool {
+        self.pair_busy || self.vault_busy || self.film_open() || self.account_saving()
+    }
+
+    /// Where the plain history is saved now.
+    fn history_dir(&self) -> &Path {
+        self.records_wait.as_ref().map_or(DATA_DIR.as_path(), |(folder, _)| folder)
+    }
+
+    /// Asks the engine again once nothing is busy. It stops when `records_wait` drops it.
+    fn retry_records(&self, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let asked = this.update(cx, |this, cx| {
+                    if !this.account_busy() {
+                        // On its own, because the answer drops this timer.
+                        cx.spawn(async move |this, cx| refresh(&this, cx).await).detach();
+                    }
+                });
+                if asked.is_err() {
+                    return;
+                }
+            }
+        })
     }
 
     pub fn cancel_local_migration(&mut self, cx: &mut Context<Self>) {
@@ -7651,6 +7725,11 @@ impl PearTube {
                 if this.accounts_left != left || status.is_some_and(|st| this.account_reported(st, left, cx)) {
                     return None;
                 }
+                // A merge would write a file in the way of the records that wait. The sync runs again after them.
+                if this.records_wait.is_some() {
+                    this.account_syncing = false;
+                    return None;
+                }
                 if this.account_links != links {
                     copy = None;
                 }
@@ -7847,13 +7926,12 @@ impl PearTube {
             let seed_full = self.settings.seed_full_metadata;
             let writing = self.account_writes.clone();
             cx.spawn(async move |this, cx| {
-                let _ = run_blocking(move || {
+                let _ = run_saving(writing, move || {
                     for (key, alias) in meta_to_add {
                         let _ = client.add_meta_source(&key, &alias, seed_full);
                     }
                 })
                 .await;
-                drop(writing);
                 let _ = this.update(cx, |this, cx| {
                     this.clear_failed_thumbs_and_prefetch(cx);
                     this.refresh_meta_sources(cx);
@@ -8096,12 +8174,11 @@ impl PearTube {
         self.last_synced_slsk_sig = sig;
         let writing = self.account_writes.clone();
         cx.spawn(async move |_, _| {
-            let _ = run_blocking(move || {
+            let _ = run_saving(writing, move || {
                 let cur = client.get_soulseek_settings().unwrap_or_default();
                 let _ = client.save_soulseek_settings(&user, pass.as_deref(), share, cur.uses_slsk_keys);
             })
             .await;
-            drop(writing);
         })
         .detach();
     }

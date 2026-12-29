@@ -16,7 +16,7 @@ use gpui_kit::base::InteractiveElementExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::api::{AcquireRequest, fetch_art_bytes, imdb_poster_url, run_blocking};
+use crate::api::{AcquireRequest, fetch_art_bytes, imdb_poster_url, run_blocking, run_saving};
 use crate::app::{
     DetailView, DiscoverTab, PearTube, Place, Room, Screen, WatchKind, WatchProgress, last_watched, resume_ms,
 };
@@ -2813,8 +2813,9 @@ impl PearTube {
         let cid_err = candidate_id.clone();
         let save_req = build_external_save_request(None, Some(candidate_id), &meta, target);
 
+        let writing = self.account_writes.clone();
         cx.spawn(async move |this, cx| {
-            let res = run_blocking(move || client.external_save(&save_req)).await;
+            let res = run_saving(writing, move || client.external_save(&save_req)).await;
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),
@@ -2884,8 +2885,9 @@ impl PearTube {
                 audio: false,
                 music: None,
             };
+            let writing = self.account_writes.clone();
             cx.spawn(async move |this, cx| {
-                let res = run_blocking(move || client.acquire(&req)).await;
+                let res = run_saving(writing, move || client.acquire(&req)).await;
                 let outcome = match res {
                     Ok(inner) => inner,
                     Err(err) => Err(err),
@@ -2931,8 +2933,9 @@ impl PearTube {
         };
         let save_req = build_external_save_request(Some(ext.token.clone()), None, &meta, target);
 
+        let writing = self.account_writes.clone();
         cx.spawn(async move |this, cx| {
-            let res = run_blocking(move || client.external_save(&save_req)).await;
+            let res = run_saving(writing, move || client.external_save(&save_req)).await;
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),

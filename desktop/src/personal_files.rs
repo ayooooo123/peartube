@@ -335,6 +335,17 @@ fn is_account_key(account: &str) -> bool {
     account.len() == 64 && account.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// The folders that `set_aside` made for exactly this `account`, the newest first.
+pub fn left_folders(dir: &Path, account: &str) -> Vec<PathBuf> {
+    let entries = is_account_key(account).then(|| std::fs::read_dir(dir.join("accounts")).ok()).flatten();
+    let mut folders: Vec<_> = entries.into_iter().flatten().flatten().map(|entry| entry.path()).collect();
+    let suffix = format!("-{account}").to_ascii_lowercase();
+    folders.retain(|folder| file_name(folder).to_ascii_lowercase().ends_with(&suffix));
+    // The names start with the time.
+    folders.sort_unstable_by(|a, b| b.cmp(a));
+    folders
+}
+
 /// Brings back what `set_aside` moved for exactly this `account`, also when it was stopped halfway. Nothing goes over an
 /// existing file. None: nothing came back. False: something stays in its folder.
 pub fn bring_back(
@@ -344,14 +355,8 @@ pub fn bring_back(
     settings: &mut Settings,
     vaulted: bool,
 ) -> Option<bool> {
-    let entries = is_account_key(account).then(|| std::fs::read_dir(dir.join("accounts")).ok())??;
-    let mut folders: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
-    let suffix = format!("-{account}").to_ascii_lowercase();
-    folders.retain(|folder| file_name(folder).to_ascii_lowercase().ends_with(&suffix));
-    // The names start with the time: what was left last comes back first.
-    folders.sort_unstable_by(|a, b| b.cmp(a));
     let (mut some, mut all) = (false, true);
-    for folder in &folders {
+    for folder in &left_folders(dir, account) {
         if let Some(lists) = load::<Settings>(folder, LISTS_FILE) {
             for source in lists.sources {
                 if !settings.sources.iter().any(|s| s.key.eq_ignore_ascii_case(&source.key)) {

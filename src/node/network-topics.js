@@ -207,11 +207,13 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
     held.reported = true
     return true
   }
-  function startSearch(held) {
+  function startSearch(held, startedAt) {
     if (held.unanswered) return
     held.unanswered = true
     // Hyperswarm also asks by itself every ten minutes. A later round joins such a query, whose start is not known.
-    held.startedAt = held.round > 1 && held.session.discovery._currentRefresh ? 0 : Date.now()
+    // The field that shows it is private: without it, no start is known.
+    const running = held.session.discovery?._currentRefresh
+    held.startedAt = running === undefined || (running && held.round > 1) ? 0 : startedAt
     held.searching = true
     held.searchTimer = setTimeout(() => endSearch(held), LOOKUP_MS)
     held.searchTimer.unref?.()
@@ -275,12 +277,12 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
   // settle until a later round for the same topic succeeds. A suspended swarm runs no query at all.
   // Each round clears the last verdict, and only the latest round may settle: an older round that finishes late
   // says nothing about the peers now.
-  function lookupRound(hex, held) {
+  function lookupRound(hex, held, startedAt) {
     const round = (held.round || 0) + 1
     held.round = round
     held.settled = false
     held.seen = new Set(discoveredPeers(hex).map(keyHex))
-    startSearch(held)
+    startSearch(held, startedAt)
     const latest = () => lookups.get(hex) === held && held.round === round
     held.session
       .refresh()
@@ -354,7 +356,7 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
     if (touch(lookups, hex)) {
       if (now - (lastLookupRefresh.get(hex) || 0) >= 5_000) {
         lastLookupRefresh.set(hex, now)
-        lookupRound(hex, lookups.get(hex))
+        lookupRound(hex, lookups.get(hex), now)
       }
       return
     }
@@ -362,7 +364,8 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
     lastLookupRefresh.set(hex, now)
     const held = joinTopic(hex, { server: false, client: true })
     lookups.set(hex, held)
-    lookupRound(hex, held)
+    // The join above already started the first query, so its time is from before the join.
+    lookupRound(hex, held, now)
   }
   // A title about to be read: find its peers, unless this node holds all of it.
   function wantContent(hex) {

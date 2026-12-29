@@ -11,6 +11,7 @@ import createTestnet from 'hyperdht/testnet.js'
 import hypercoreCrypto from 'hypercore-crypto'
 import { createNode } from '../src/index.js'
 import { createApi } from '../src/http.js'
+import { createNetworkTopics } from '../src/node/network-topics.js'
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'peartube-swarm-state-'))
 const LOOKUP_MS = 15_000
@@ -279,7 +280,45 @@ test(
   }
 )
 
-test('the HTTP lists do not say when a file was looked up', async (t) => {
+// Hyperswarm asks as soon as a topic is joined, so the first query is as old as the join.
+test('the first query is as old as the join, and no start is known without the field that shows it', async (t) => {
+  let now = 1_000_000
+  t.mock.method(Date, 'now', () => now)
+  const ctx = {
+    opts: {},
+    life: { closing: false, suspended: false },
+    undo: [],
+    replication: { registerTopic() {}, unregisterTopic() {}, registerDiscoveryKey() {} },
+    channel: { usePrimary: () => false },
+    blobs: { cachedBlobs: new Map(), isOwnedBlob: () => false, blobCores: new Map(), blobSlots: [] }
+  }
+  let discovery = { _currentRefresh: null }
+  const swarm = {
+    connections: [],
+    join() {
+      now += 1_000
+      return { discovery, refresh: () => new Promise(() => {}), destroy: async () => {} }
+    }
+  }
+  const { api } = await createNetworkTopics(ctx, {
+    swarm,
+    isPrivate: false,
+    getLan: () => null,
+    contentBucketTopic: null
+  })
+  t.after(() => {
+    ctx.life.closing = true
+    for (const undo of ctx.undo) undo()
+  })
+  const [first, second] = ['11'.repeat(32), '22'.repeat(32)]
+  api.lookupContent(first)
+  assert.equal(api.lookupStartedAt(first), 1_000_000, 'the time before the join')
+  discovery = undefined
+  api.lookupContent(second)
+  assert.equal(api.lookupStartedAt(second), 0, 'no start is known')
+})
+
+test('the HTTP API does not say when a file was looked up', async (t) => {
   const entry = {
     key: 'k',
     id: 'mb:testhttp:s01e01',
@@ -288,7 +327,12 @@ test('the HTTP lists do not say when a file was looked up', async (t) => {
     swarmState: 'settled',
     lookedUpAt: 1
   }
-  const node = { status: () => ({ peers: 0 }), search: async () => [entry], blobServer: {} }
+  const node = {
+    status: () => ({ peers: 0 }),
+    search: async () => [entry],
+    openUri: async () => ({ action: 'watch', entry }),
+    blobServer: {}
+  }
   const api = createApi({ node, acquirer: null, cast: null, mirror: null, apiToken: null })
   await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve))
   t.after(() => api.close())
@@ -298,6 +342,13 @@ test('the HTTP lists do not say when a file was looked up', async (t) => {
     assert.equal(listed.swarmState, 'settled', path)
     assert.equal('lookedUpAt' in listed, false, path)
   }
+  const res = await fetch(`http://127.0.0.1:${api.address().port}/v1/open`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ uri: 'peartube://watch' })
+  })
+  const { lookedUpAt: _, ...rest } = entry
+  assert.deepEqual(await res.json(), { action: 'watch', entry: rest }, '/v1/open')
 })
 
 test('a lookup that fails is idle at once', { timeout: 180_000 }, async (t) => {

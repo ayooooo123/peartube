@@ -1,14 +1,19 @@
 import assert from 'node:assert/strict'
 import { createHash, randomBytes } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { once } from 'node:events'
+import fs, { mkdtempSync, rmSync } from 'node:fs'
+import { get } from 'node:http'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import test from 'node:test'
+import { setTimeout as sleep } from 'node:timers/promises'
 import createTestnet from 'hyperdht/testnet.js'
 import * as castModule from '../src/cast.js'
 import { createNode } from '../src/index.js'
 import { createMediaSessionManager } from '../src/media-session.js'
+import { BLOB_BLOCK_SIZE } from '../src/protocol.js'
 
 const { createCastController, createReceiver } = castModule
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex')
@@ -161,3 +166,57 @@ test('a cast read over the media session downloads one window ahead, never to th
   )
   await media.close(opened.handle)
 })
+
+test(
+  'a cast whose player overlaps two requests is trimmed behind the earlier one',
+  { timeout: 180_000 },
+  async (t) => {
+    const block = BLOB_BLOCK_SIZE
+    const blocks = 256
+    const { tvNode, media, load } = await castToTv(t, randomBytes(blocks * block))
+    // The whole film is on the TV before its disk runs short.
+    const { handle } = await media.open({ kind: 'p2p', key: load.mediaKey, purpose: 'play' })
+    await media.readStream({ handle, offset: 0, length: blocks * block }, () => true)
+    const [hex] = tvNode.streamProgress().keys()
+    await media.close(handle)
+    const core = tvNode.store.get({ key: Buffer.from(hex, 'hex'), active: false })
+    await core.ready()
+    t.after(() => core.close())
+    assert.equal(await core.count(0, blocks), blocks)
+
+    const requests = []
+    t.after(() => requests.forEach((req) => req.destroy()))
+    for (const first of [160, 250]) {
+      const headers = { range: `bytes=${first * block}-` }
+      const req = get(load.streamUrl, { headers })
+      requests.push(req)
+      const [res] = await once(req, 'response')
+      assert.equal(res.statusCode, 206)
+      res.pause()
+    }
+    t.mock.method(fs, 'statfsSync', () => ({ bavail: 900 * MiB, bsize: 1 }))
+    syncBuiltinESMExports()
+    t.after(() => {
+      t.mock.restoreAll()
+      syncBuiltinESMExports()
+    })
+    const now = Date.now
+    let skew = 0
+    t.mock.method(Date, 'now', () => now() + skew)
+    const end = now() + 20_000
+    while ((await core.count(0, blocks)) === blocks && now() < end) {
+      await sleep(500)
+      skew += 5000
+    }
+    assert.ok(
+      (await core.count(0, blocks)) < blocks,
+      'two requests of one player do not stop the trim'
+    )
+    await sleep(3000)
+    assert.equal(
+      await core.count(80, blocks),
+      blocks - 80,
+      'what the earlier request may still need'
+    )
+  }
+)

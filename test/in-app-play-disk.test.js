@@ -172,6 +172,8 @@ test(
       { id: 'film:upload', title: 'Upload' },
       Readable.from(Array(blocks).fill(block))
     )
+    // Open, as it is while a peer reads it: the trim passes over a core that is not.
+    await node.blobCore(upload.blobs)
     // An unfinished save does not read to the end: its last blocks are missing.
     const handles = [
       await play(media, refs.film),
@@ -215,4 +217,176 @@ test('a closed player gives its film back to the disk', { timeout: 120_000 }, as
   assert.equal(await held(node, refs.film), 0)
   assert.equal(await held(node, refs.saved), 24, 'saved title')
   assert.equal(await held(node, refs.unfinished), saving, 'unfinished save')
+})
+
+// A clock that `pass` moves on until `done`, or for `ms`. It never goes back.
+function movableClock(t) {
+  const now = Date.now
+  let skew = 0
+  t.mock.method(Date, 'now', () => now() + skew)
+  return {
+    skip: (ms) => (skew += ms),
+    async pass(done, ms = 20_000) {
+      const end = now() + ms
+      while (!(await done()) && now() < end) {
+        await sleep(500)
+        skew += 5000
+      }
+      return done()
+    }
+  }
+}
+
+const openFilm = (media, { blobs, blob }) =>
+  media.open({ kind: 'p2p', blobs, blobSpec: c.encode(blobSpecEncoding, blob), purpose: 'play' })
+
+test('a film that two players read is not trimmed', { timeout: 180_000 }, async (t) => {
+  const blocks = 192
+  const films = { film: blocks, twice: blocks, cast: blocks }
+  const { node, media, refs, disk } = await openTv(t, films)
+  const clock = movableClock(t)
+  // One player waits at 16 MiB, the other one at the end.
+  await play(media, refs.twice, 32)
+  await play(media, refs.twice)
+  await play(media, refs.cast)
+  const endCast = node.trackRead(refs.cast.blobs)
+  // A handle that never read is no second player.
+  await openFilm(media, refs.film)
+  await play(media, refs.film)
+  disk.free = 900 * MiB
+  const trimmed = await clock.pass(async () => (await held(node, refs.film)) < blocks)
+  assert.ok(trimmed, 'the film with one player is trimmed')
+  await clock.pass(() => false, 3000)
+  assert.equal(await held(node, refs.twice), blocks, 'two players in the app')
+  assert.equal(await held(node, refs.cast), blocks, 'a player in the app and a cast')
+  endCast()
+  assert.ok(await clock.pass(async () => (await held(node, refs.cast)) < blocks), 'the cast ended')
+})
+
+test(
+  'a seek does not trim what the read before it still needs',
+  { timeout: 180_000 },
+  async (t) => {
+    const blocks = 192
+    const { node, media, refs, disk } = await openTv(t, { film: blocks })
+    const clock = movableClock(t)
+    const { handle } = await openFilm(media, refs.film)
+    const slow = { handle, offset: 32 * BLOB_BLOCK_SIZE, length: 4 * BLOB_BLOCK_SIZE }
+    let release
+    const held16 = new Promise((resolve) => (release = resolve))
+    const slowRead = media.readStream(slow, () => held16)
+    const all = { handle, offset: 0, length: blocks * BLOB_BLOCK_SIZE }
+    await media.readStream(all, async () => true)
+    disk.free = 900 * MiB
+    await clock.pass(() => false, 6000)
+    assert.equal(await held(node, refs.film, 32), blocks - 32, 'the slow read keeps its blocks')
+    release(true)
+    await slowRead
+    await media.readStream(all, async () => true)
+    assert.ok(
+      await clock.pass(async () => (await held(node, refs.film)) < blocks),
+      'one read is left'
+    )
+  }
+)
+
+test('a resume gives the player its time to settle again', { timeout: 180_000 }, async (t) => {
+  const blocks = 192
+  const { node, media, refs, disk } = await openTv(t, { film: blocks })
+  const clock = movableClock(t)
+  await play(media, refs.film)
+  clock.skip(60_000)
+  media.suspend()
+  disk.free = 900 * MiB
+  media.resume()
+  await sleep(4000)
+  assert.equal(await held(node, refs.film), blocks, 'nothing goes right after the resume')
+  assert.ok(await clock.pass(async () => (await held(node, refs.film)) < blocks), 'trimmed later')
+})
+
+test('a film opened again is not trimmed at its old place', { timeout: 180_000 }, async (t) => {
+  const blocks = 192
+  const { node, media, refs, disk } = await openTv(t, { film: blocks })
+  const clock = movableClock(t)
+  await media.close(await play(media, refs.film))
+  await openFilm(media, refs.film)
+  disk.free = 900 * MiB
+  await clock.pass(() => false, 6000)
+  assert.equal(await held(node, refs.film), blocks)
+})
+
+test('a player that closes during a cache pass is not missed', { timeout: 180_000 }, async (t) => {
+  const blocks = 192
+  const { node, media, refs, disk, storage } = await openTv(t, { film: blocks })
+  const handle = await play(media, refs.film)
+  await node.gcStorage()
+  const playing = bytesIn(storage)
+  disk.free = 1900 * MiB
+  const { streamingHexes } = media
+  media.streamingHexes = () => {
+    media.streamingHexes = streamingHexes
+    const seen = streamingHexes()
+    media.close(handle)
+    return seen
+  }
+  const end = Date.now() + 15_000
+  while (bytesIn(storage) + 48 * MiB > playing && Date.now() < end) await sleep(100)
+  assert.equal(await held(node, refs.film), 0, 'the film of the closed player goes')
+})
+
+test(
+  'trimming a film keeps the film beside it in the same core',
+  { timeout: 180_000 },
+  async (t) => {
+    const { node, media, refs, disk } = await openTv(t, { both: 288 })
+    const clock = movableClock(t)
+    const part = (first, count) => ({
+      blobs: refs.both.blobs,
+      blob: {
+        blockOffset: first,
+        blockLength: count,
+        byteOffset: first * BLOB_BLOCK_SIZE,
+        byteLength: count * BLOB_BLOCK_SIZE
+      }
+    })
+    const beside = part(0, 96)
+    const film = part(96, 192)
+    await play(media, film)
+    disk.free = 900 * MiB
+    assert.ok(
+      await clock.pass(async () => (await held(node, refs.both)) < 288),
+      'the core is trimmed'
+    )
+    assert.equal(await held(node, beside), 96, 'the film beside it')
+    const left = await held(node, film)
+    await node.enforceCacheCeiling()
+    assert.equal(
+      await held(node, beside),
+      96,
+      'the film beside it, after a pass of the cache limit'
+    )
+    assert.ok((await held(node, film)) <= left)
+  }
+)
+
+test('a close counts for ten minutes, not for ever', { timeout: 180_000 }, async (t) => {
+  const blocks = 128
+  const { node, media, refs, disk, storage } = await openTv(t, { old: blocks, film: blocks })
+  const clock = movableClock(t)
+  await media.close(await play(media, refs.old))
+  await sleep(2500)
+  const handle = await play(media, refs.film)
+  clock.skip(11 * 60_000)
+  await sleep(1500)
+  // Something other than a player reads the old film now.
+  await node.resolveBlob(Buffer.from(refs.old.blobs, 'hex'), { blob: refs.old.blob })
+  await node.gcStorage()
+  const playing = bytesIn(storage)
+  disk.free = 1900 * MiB
+  await media.close(handle)
+  const end = Date.now() + 20_000
+  while (bytesIn(storage) + 32 * MiB > playing && Date.now() < end) await sleep(100)
+  await sleep(1000)
+  assert.equal(await held(node, refs.film), 0, 'the film of the closed player goes')
+  assert.equal(await held(node, refs.old), blocks, 'the film that is read now stays')
 })

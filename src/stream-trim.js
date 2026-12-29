@@ -35,6 +35,18 @@ export function evictPlan(free, rate) {
   return { keepBehindBytes, maxBytes }
 }
 
+// A player that has hardly begun reads the end of the film for its index. That read says nothing about its place.
+export function isTailProbe({ total, start, length, place }) {
+  const tailZone = Math.min(16 * 1024 * 1024, Math.floor(total * 0.1))
+  return (
+    total >= 4 * 1024 * 1024 &&
+    start > 0 &&
+    start >= total - tailZone &&
+    length <= tailZone &&
+    place < total * 0.25
+  )
+}
+
 // A disk inside the reserve trims every three seconds instead of every fifteen.
 export function trimDue(free, sinceLastMs) {
   return sinceLastMs >= (free < STREAM_RESERVE_BYTES ? 3000 : EVICT_EVERY_MS)

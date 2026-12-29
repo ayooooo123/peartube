@@ -9,6 +9,7 @@ import hypercoreCrypto from 'hypercore-crypto'
 import ByteStream from 'hypercore-byte-stream'
 import b4a from 'b4a'
 import { BLOB_BLOCK_SIZE, isUniform512 } from './protocol.js'
+import { isTailProbe } from './stream-trim.js'
 
 const noop = () => {}
 
@@ -316,7 +317,7 @@ export function createBlobRangeServer(store, opts = {}) {
           try {
             opts.onwait(...args)
           } catch (err) {
-            refused = true
+            refused = err.status === 507
             throw err
           }
         }
@@ -491,16 +492,19 @@ export function createBlobRangeServer(store, opts = {}) {
       return closeDone
     }
 
+    // Not `progress`: the farthest byte of an earlier viewing says nothing about the player that reads now.
+    const place = server.trimPosition(hex)?.position || 0
+    const trackPlayhead = !info.probe && !isTailProbe({ total, start, length, place })
     const streamRec = {
       hex,
-      position: info.probe ? undefined : start,
+      position: trackPlayhead ? start : undefined,
       abort: () => cleanup(true)
     }
     activeStreams.add(streamRec)
     let served = 0
     // A refused request counts too: only a trim behind the place it asked for makes room for the next try.
     const leave = () => {
-      if (activeStreams.delete(streamRec) && (served > 0 || refused) && !info.probe)
+      if (activeStreams.delete(streamRec) && (served > 0 || refused) && trackPlayhead)
         stoppedAt.set(hex, streamRec.position)
     }
     advanceWindow()
@@ -509,7 +513,7 @@ export function createBlobRangeServer(store, opts = {}) {
       chunksRead++
       served += chunk.byteLength
       // The ceiling keeps a window around `position` and trims behind it when one film alone exceeds the budget.
-      if (!info.probe) {
+      if (trackPlayhead) {
         streamRec.position = start + served
         progress.set(hex, Math.max(progress.get(hex) || 0, streamRec.position))
       }

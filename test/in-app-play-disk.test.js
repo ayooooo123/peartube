@@ -210,15 +210,15 @@ async function askWithoutRoom(node, ref, range) {
   assert.equal(refusals, 1, 'it is refused for want of room')
 }
 
-// Runs `fn` with a request that waits for block 500, which is not on this device, and then gets the block.
+// Runs `fn` with a request that waits for block 300, which is not on this device, and then gets the block.
 async function withoutBlock({ node, film, connect }, fn) {
   const core = await node.blobCore(film.blobs)
-  await core.clear(500, 501)
+  await core.clear(300, 301)
   core.emit('append') // the engine counts the blocks again
   await sleep(200)
-  await fn(`${500 * BLOB_BLOCK_SIZE}-`)
+  await fn(`${300 * BLOB_BLOCK_SIZE}-`)
   const cut = connect()
-  await core.download({ start: 500, end: 501 }).done()
+  await core.download({ start: 300, end: 301 }).done()
   cut()
 }
 
@@ -245,6 +245,12 @@ const httpPlays = {
     await first()
     const last = await read(100, 1)
     await last()
+    return { needed: 100, trimmed: true }
+  },
+  'a look at the end of the film leaves the earlier place': async ({ node, film, read }) => {
+    const close = await read(0, 100)
+    await close()
+    assert.equal(await ask(node, film, '-4096'), 4096)
     return { needed: 100, trimmed: true }
   },
   'a request that is refused gives nothing back': async ({ read, refuse }) => {
@@ -419,6 +425,36 @@ for (const [what, shrink] of Object.entries(lessRoom)) {
   })
 }
 
+// A player that starts the film again reads its header, and then its end for the index. The app's own pass runs next.
+for (const [what, here] of Object.entries({ refused: false, served: true })) {
+  test(
+    `a read of the end of a film that is ${what} gives nothing back`,
+    { timeout: 180_000 },
+    async (t) => {
+      const films = { film: 512, idle: 64 }
+      const { node, refs, disk, connect } = await openTv(t, films, { streamServer: true })
+      const { film, idle } = refs
+      const core = await node.blobCore(film.blobs)
+      await core.clear(256, here ? 511 : 512)
+      core.emit('append') // the engine counts the blocks again
+      await sleep(200)
+      const close = await readHttp(node, film, 0, 200)
+      await close()
+      const before = await held(node, film)
+      disk.free = 900 * MiB
+      t.after(connect())
+      // On a full disk each request makes a pass due, two seconds later.
+      assert.equal(await ask(node, film, '0-0'), 1)
+      if (here) assert.equal(await ask(node, film, '-4096'), 4096)
+      else await askWithoutRoom(node, film, '-4096')
+      for (let i = 0; i < 20 && (await held(node, idle)) > 0; i++) await sleep(1000)
+      assert.equal(await held(node, idle), 0, 'the pass ran')
+      await node.enforceCacheCeiling() // to the end of that pass
+      assert.equal(await held(node, film), before, 'the film that nobody watched yet')
+    }
+  )
+}
+
 test('a request without room deletes no saved or own title', { timeout: 180_000 }, async (t) => {
   const blocks = 192
   const films = { film: blocks, saved: blocks, unfinished: blocks }
@@ -437,6 +473,9 @@ test('a request without room deletes no saved or own title', { timeout: 180_000 
   disk.free = 900 * MiB
   t.after(connect())
   for (const ref of [refs.unfinished, refs.saved]) {
+    // Far enough into the film that a read of its end is a place, not a look.
+    const close = await readHttp(node, ref, 0, 60)
+    await close()
     await askWithoutRoom(node, ref, `${(blocks - 1) * BLOB_BLOCK_SIZE}-`)
   }
   for (let i = 0; i < 20 && (await held(node, refs.film)) > 0; i++) await sleep(1000)

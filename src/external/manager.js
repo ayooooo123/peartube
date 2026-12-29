@@ -25,6 +25,7 @@ import {
   serveProxiedStream
 } from './proxy.js'
 import { createHomeRelayLink, homeRelayAcquire } from './home-relay.js'
+import { createPeerPlay } from './peer-play.js'
 import { createStreamSessions } from './sessions.js'
 import { createExternalStore } from './store.js'
 import { createTorrentAdapter } from './torrent.js'
@@ -243,7 +244,8 @@ export function createExternalStreaming({
     return resolveCandidateObject(cached.candidate, cached.meta, { avoidProvider })
   }
 
-  async function resolvePlay(rawReq = {}) {
+  // `cancelled()` tells that the caller has gone, which ends the wait for late relays.
+  async function resolvePlay(rawReq = {}, { cancelled = () => false } = {}) {
     const { req, queryText } = normalizeSearchRequest(rawReq)
     const parsed = parseCanonicalId(req)
     const node = getNode?.()
@@ -281,28 +283,13 @@ export function createExternalStreaming({
       }
     }
 
-    if (!req.preferExternal && node && parsed.id && !node.privateRouting) {
-      const gRes = await node
-        .searchGlobal({ id: parsed.id, query: req.title || '', background: req._prewarm === true })
-        .catch(() => null)
-      let hits = []
-      if (Array.isArray(gRes?.hits)) hits = gRes.hits
-      else if (Array.isArray(gRes)) hits = gRes
-      const exact = hits.find((h) => h.id === parsed.id && h.magnetUrl)
-      if (exact) {
-        const opened = await node.openUri(exact.magnetUrl).catch(() => null)
-        if (opened?.entry) {
-          return formatPlayResponse({
-            mode: 'peartube',
-            source: 'global',
-            entry: opened.entry,
-            streamUrl: opened.entry.streamUrl,
-            canSaveToPearTube: false,
-            candidates: []
-          })
-        }
-      }
-    }
+    const background = req._prewarm === true
+    const peers =
+      !req.preferExternal && node && parsed.id && !node.privateRouting
+        ? createPeerPlay({ node, id: parsed.id, title: req.title || '', background, cancelled })
+        : null
+    const fromPeers = await peers?.first()
+    if (fromPeers) return fromPeers
 
     assertExternalAllowed()
     if (!parsed.id && !queryText) {
@@ -317,13 +304,6 @@ export function createExternalStreaming({
       .map((c) => sessions.getCandidate(c.id))
       .filter(Boolean)
 
-    if (!playable.length) {
-      throw Object.assign(
-        new Error('No streams found on PearTube or configured external indexers'),
-        { status: 404 }
-      )
-    }
-
     const attempts = []
     for (const item of playable.slice(0, 8)) {
       try {
@@ -337,6 +317,14 @@ export function createExternalStreaming({
       } catch (err) {
         attempts.push(`${item.candidate.title.slice(0, 48)}: ${err.message}`)
       }
+    }
+    const late = background ? null : await peers?.late()
+    if (late) return late
+    if (!playable.length) {
+      throw Object.assign(
+        new Error('No streams found on PearTube or configured external indexers'),
+        { status: 404 }
+      )
     }
     throw Object.assign(new Error(`Could not resolve a playable stream: ${attempts.join(' | ')}`), {
       status: 502

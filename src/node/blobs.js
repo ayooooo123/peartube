@@ -884,8 +884,8 @@ export async function createBlobs(ctx) {
   }
 
   // The cache rules for films that play inside the app, once a second and also while they are paused: an open film is
-  // trimmed as a cast is (src/stream-trim.js), and a film whose player closed is soon plain cache. It waits 20 s, and 20 s
-  // more if anything touched it since, so a second Play finds it.
+  // trimmed as a cast is (src/stream-trim.js), and a film whose player closed is plain cache 40 s later, so that a second
+  // Play still finds it.
   function mediaTender(mgr) {
     const closed = new Map() // hex -> when its last reader left, null while there is one
     let plain = new Set() // the closed films that are plain cache now
@@ -900,11 +900,10 @@ export async function createBlobs(ctx) {
         const read = allStreamingHexes()
         for (const [hex, at] of closed) {
           const age = Date.now() - at
-          const wait = lastUsedAt.get(hex) > at ? 2 * SETTLING_MS : SETTLING_MS
           if (read.has(hex)) closed.set(hex, null)
           else if (at === null) closed.set(hex, Date.now())
           else if (age >= RECENT_MS && before.has(hex)) closed.delete(hex)
-          else if (age >= wait) plain.add(hex)
+          else if (age >= 2 * SETTLING_MS) plain.add(hex)
         }
         if ([...plain].some((hex) => !before.has(hex))) {
           while (ceilingPass) await ceilingPass

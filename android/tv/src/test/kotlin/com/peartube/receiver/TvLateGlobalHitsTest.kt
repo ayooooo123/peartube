@@ -54,6 +54,8 @@ private class LateHitEngine(var apiUrl: String? = null) : EngineTransport {
     var lateFor = "harbour light"
     var hold: CompletableDeferred<Unit>? = null
     var onCachedRead: () -> Unit = {}
+    var mute = false // a cached read gets no answer at all
+    val awake = MutableStateFlow(true)
     private val incoming = Channel<String>(Channel.UNLIMITED)
     private val later = CoroutineScope(Dispatchers.Default)
 
@@ -66,6 +68,7 @@ private class LateHitEngine(var apiUrl: String? = null) : EngineTransport {
                 searches += params
                 val gate = hold
                 when {
+                    params.optBoolean("cached") && mute -> return
                     params.optBoolean("cached") ->
                         (if (params.optString("query") == lateFor) late else JSONArray()).also { onCachedRead() }
                     gate != null -> {
@@ -166,7 +169,7 @@ private val HARBOUR = JSONArray().put(hit("search/aa:0:10:0:5000"))
 private val TWIN = JSONArray().put(hit("search/aa:0:10:0:5000")).put(hit("search/aa:10:10:5000:5000"))
 
 // A ReceiverWorker whose engine is `engine`. It is made without running its constructor, which would start the worklet.
-private fun workerOn(ctx: Context, engine: EngineTransport): ReceiverWorker {
+private fun workerOn(ctx: Context, engine: LateHitEngine): ReceiverWorker {
     val unsafeField = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe").apply { isAccessible = true }
     val unsafe = unsafeField.get(null)
     val allocate = unsafe.javaClass.getMethod("allocateInstance", Class::class.java)
@@ -177,7 +180,7 @@ private fun workerOn(ctx: Context, engine: EngineTransport): ReceiverWorker {
     set("scope", CoroutineScope(SupervisorJob() + Dispatchers.Default))
     set("lifecycle", Executors.newSingleThreadExecutor().asCoroutineDispatcher())
     set("ready", CompletableDeferred<Any?>())
-    set("session", ReceiverWorkletSession(storeDir = ctx.noBackupFilesDir, transport = engine, autoRead = true))
+    set("session", ReceiverWorkletSession(storeDir = ctx.noBackupFilesDir, transport = engine, autoRead = true, available = engine.awake))
     return worker
 }
 
@@ -463,6 +466,50 @@ class TvLateGlobalHitsTest {
                 rule.mainClock.advanceTimeBy(200)
                 rule.onNodeWithText("Refresh").assertIsFocused()
                 api.gate.countDown()
+            }
+        }
+    }
+
+    @Test
+    fun anEngineThatDoesNotAnswerALateReadEndsTheWait() {
+        PickerApi().use { api ->
+            emptyPicker(LateHitEngine().apply { mute = true }, api) {
+                passTo(SystemClock.elapsedRealtime(), 63)
+                rule.onAllNodesWithText("Still looking for copies…").assertCountEquals(0)
+                rule.onAllNodesWithText("No playable releases found").assertCountEquals(1)
+            }
+        }
+    }
+
+    // The engine ends its lookup when it is suspended.
+    @Test
+    fun aSearchCutOffByASuspendStartsAgain() {
+        for (away in listOf(2, 63)) PickerApi().use { api ->
+            val engine = LateHitEngine()
+            emptyPicker(engine, api) { model ->
+                engine.awake.value = false
+                passTo(SystemClock.elapsedRealtime(), away)
+                assertEquals(1, api.searches)
+                engine.awake.value = true
+                pump { api.searches == 2 && !model.externalSearchState.value.busy }
+                assertEquals("searches after $away s away", 2, api.searches)
+                rule.waitForIdle()
+                rule.onAllNodesWithText("Still looking for copies…").assertCountEquals(1)
+            }
+        }
+    }
+
+    // A cast from a phone closes the picker this way.
+    @Test
+    fun aPickerClosedByACastEndsItsWait() {
+        PickerApi().use { api ->
+            val engine = LateHitEngine()
+            emptyPicker(engine, api) { model ->
+                model.seedOverlayNavStateForTest(navState = TvNavState())
+                passTo(SystemClock.elapsedRealtime(), 2)
+                val reads = engine.searches.size
+                passTo(SystemClock.elapsedRealtime(), 5)
+                assertEquals(reads, engine.searches.size)
             }
         }
     }

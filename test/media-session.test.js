@@ -9,6 +9,7 @@ import b4a from 'b4a'
 import c from 'compact-encoding'
 import Corestore from 'corestore'
 import Hyperblobs from 'hyperblobs'
+import Hypercore from 'hypercore'
 import { Transform } from 'streamx'
 import { BLOB_BLOCK_SIZE } from '../src/protocol.js'
 
@@ -632,4 +633,32 @@ test('media session suspend() fails an in-flight P2P read instead of ending it c
     'a read started while suspended fails too'
   )
   mgr.resume()
+})
+
+test('media session reads ahead again in a film that was whole when it opened and trimmed since', async (t) => {
+  const { blobSpecEncoding, createMediaSessionManager } = await loadMediaSession()
+  const { store: writer, hex, blobSpec, payload } = await createSeededBlob(t, blobSpecEncoding)
+  const { reader } = await createReaderOf(t, writer, hex)
+  const core = reader.get({ key: b4a.from(hex, 'hex') })
+  await core.ready()
+  await core.download({ start: 0, end: core.length }).done()
+  const mgr = createMediaSessionManager({
+    getStore: () => reader.session(),
+    resolveBlob: async (keyBuf) => ({ key: keyBuf, active: false }),
+    windowBytes: 4 * 1024 * 1024
+  })
+  t.after(() => mgr.abortAll())
+  const opened = await mgr.open({ kind: 'p2p', key: 'film', blobs: hex, blobSpec, purpose: 'play' })
+  await core.clear(1, core.length)
+  const download = t.mock.method(Hypercore.prototype, 'download')
+  const received = []
+  await mgr.readStream(
+    { handle: opened.handle, offset: 0, length: payload.byteLength },
+    async (ch) => {
+      received.push(ch)
+    }
+  )
+  assert.ok(b4a.equals(b4a.concat(received), payload))
+  assert.ok(download.mock.callCount() > 0, 'the missing part is read ahead')
+  await core.close()
 })

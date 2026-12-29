@@ -8,11 +8,19 @@ import { createBlobRangeServer } from '../blob-server.js'
 import b4a from 'b4a'
 import { createHash } from 'node:crypto'
 import { pipelinePromise, Readable, Transform } from 'streamx'
-import { readdirSync, readFileSync, statfsSync, statSync, writeFileSync } from 'node:fs'
+import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { unwrapVideoKey, wrapVideoKey } from '../mnemonic.js'
 import { logger } from '#logger'
 import { findQuarantineBackup, readJsonState, writeJsonState } from '../state-file.js'
+import {
+  DEFAULT_STREAM_BYTES_PER_SEC,
+  evictPlan,
+  freeDiskBytes,
+  SETTLING_MS,
+  STREAM_FLOOR_BYTES,
+  trimDue
+} from '../stream-trim.js'
 import { validateJobList } from '../acquire-jobs.js'
 import { createKeptCopies, KEPT_UNKNOWN, listedByThisDevice } from './kept-copies.js'
 import { collectKnownSystemDiscs } from './storage-breakdown.js'
@@ -39,6 +47,8 @@ async function sha256StateApi() {
 }
 // How often the running state is checkpointed to the job: the gap re-read on resume is at most this plus one write batch.
 const HASH_CHECKPOINT = 64 * 1024 * 1024
+// A film read this lately counts as the one that plays.
+const RECENT_MS = 10 * 60 * 1000
 
 // Whether the peers of an open core have told it their ranges, so a count of whole peers is a verdict. Each
 // peer that discovery found (`found`, public keys) has opened the core's channel, each peer has sent its sync
@@ -845,12 +855,7 @@ export async function createBlobs(ctx) {
   // filled it): the ceiling then shrinks the cache to give the space back, even below the budget.
   const CACHE_DISK_RESERVE = 2 * 1024 * 1024 * 1024
   function cacheFloorBytes() {
-    try {
-      const st = statfsSync(storage)
-      return Number(st.bavail) * Number(st.bsize) - CACHE_DISK_RESERVE
-    } catch {
-      return Infinity
-    }
+    return freeDiskBytes(storage) - CACHE_DISK_RESERVE
   }
   // A failed eviction makes no room. Only credit observed free space and the remaining cache budget.
   function cacheRoomBytes() {
@@ -866,8 +871,59 @@ export async function createBlobs(ctx) {
   const encryptedBlobs = new Map() // blobsHex -> { source, epoch, wrappedKey }
   const unlockedVideoKeys = new Map() // blobsHex -> Buffer(32)
   let mediaSessions = null
+  let mediaTimer = null
   const registerMediaSessions = (mgr) => {
     mediaSessions = mgr
+    clearInterval(mediaTimer)
+    if (!mgr || ctx.life.closing) return
+    const tend = mediaTender(mgr)
+    mediaTimer = setInterval(() => {
+      tend().catch((err) => logger.debug('blobs media cache pass failed:', err?.message || err))
+    }, 1000)
+    mediaTimer.unref?.()
+  }
+
+  // The cache rules for films that play inside the app, once a second and also while they are paused: an open film is
+  // trimmed as a cast is (src/stream-trim.js), and a film whose player closed is plain cache 40 s later, so that a second
+  // Play still finds it.
+  function mediaTender(mgr) {
+    const closed = new Map() // hex -> when its last reader left, null while there is one
+    let plain = new Set() // the closed films that are plain cache now
+    let busy = false
+    return async () => {
+      if (busy || mgr.suspended || ctx.life.closing) return
+      busy = true
+      try {
+        const before = plain
+        plain = new Set()
+        for (const hex of mgr.takeClosed()) closed.set(hex, null)
+        const read = allStreamingHexes()
+        for (const [hex, at] of closed) {
+          const age = Date.now() - at
+          if (read.has(hex)) closed.set(hex, null)
+          else if (at === null) closed.set(hex, Date.now())
+          else if (age >= RECENT_MS && before.has(hex)) closed.delete(hex)
+          else if (age >= 2 * SETTLING_MS) plain.add(hex)
+        }
+        if ([...plain].some((hex) => !before.has(hex))) {
+          while (ceilingPass) await ceilingPass
+          await enforceCacheCeiling({ closed: plain })
+        }
+        for (const film of mgr.films()) {
+          const now = Date.now()
+          const free = freeDiskBytes(storage)
+          const settling = now - film.since < SETTLING_MS
+          const waited = now - (film.trimmedAt || film.since)
+          if ((settling && free >= STREAM_FLOOR_BYTES) || !trimDue(free, waited)) continue
+          const plan = evictPlan(free, DEFAULT_STREAM_BYTES_PER_SEC)
+          if (!plan || film.position === undefined) continue
+          film.trimmedAt = now
+          await evictBehind(film.hex, film.blob, { playheadByte: film.position, film, ...plan })
+        }
+      } finally {
+        busy = false
+      }
+    }
   }
   // Readers outside the blob server and the media sessions (the cast receiver's HTTP route) count here, so the cache
   // ceiling, clears and the blob garbage pass see every film being read.
@@ -883,6 +939,18 @@ export async function createBlobs(ctx) {
       else openReads.delete(hex)
     }
   }
+  // Two players of one core, in the app, over the blob server or as a cast, can be far apart: nothing is trimmed then.
+  // All HTTP requests of one route are one player; a handle that never read is none.
+  const isShared = (hex) =>
+    [
+      ...(mediaSessions?.films?.() || [])
+        .filter((film) => film.lastByte !== undefined || film.activeReads.size)
+        .map((film) => film.hex),
+      ...openReads.keys(),
+      ...(server?.streamingHexes?.() || [])
+    ].filter((h) => h === hex).length > 1
+  const openFilms = (hex) => (mediaSessions?.films?.() || []).filter((film) => film.hex === hex)
+  const playingFilm = (hex) => openFilms(hex).find((film) => film.position !== undefined)
   const allStreamingHexes = () => {
     const out = new Set(openReads.keys())
     for (const h of server?.streamingHexes?.() || []) out.add(h)
@@ -1717,7 +1785,12 @@ export async function createBlobs(ctx) {
   async function evictBehind(
     blobsHex,
     blob,
-    { playheadByte = 0, keepBehindBytes = 64 * 1024 * 1024, maxBytes = Infinity } = {}
+    {
+      playheadByte = 0,
+      keepBehindBytes = 64 * 1024 * 1024,
+      maxBytes = Infinity,
+      film = playingFilm(blobsHex)
+    } = {}
   ) {
     if (
       !blobsHex ||
@@ -1738,6 +1811,15 @@ export async function createBlobs(ctx) {
     const tailGuard =
       blob.blockOffset + blob.blockLength - Math.max(4, Math.ceil((2 * 1024 * 1024) / bs))
     const maxBlocks = Math.max(1, Math.floor((32 * 1024 * 1024) / bs))
+    // The player may have closed or gone back since `playheadByte`.
+    const isNeeded = (end) => {
+      const films = openFilms(blobsHex)
+      if (film && !films.includes(film)) return true
+      return films.some(
+        ({ blob, position }) =>
+          position !== undefined && blob.blockOffset + Math.floor(position / bs) - keepBlocks < end
+      )
+    }
     const cleared = await withHexGate(blobsHex, async () => {
       const core = blobCores.get(blobsHex)
       if (
@@ -1746,6 +1828,7 @@ export async function createBlobs(ctx) {
         core.closed ||
         core.closing ||
         core.writable ||
+        isShared(blobsHex) ||
         isOwnedBlob(blobsHex) ||
         isHeld(blobsHex) ||
         pendingKeep.has(blobsHex)
@@ -1781,6 +1864,8 @@ export async function createBlobs(ctx) {
           if (
             core.closed ||
             core.closing ||
+            isNeeded(end) ||
+            isShared(blobsHex) ||
             isOwnedBlob(blobsHex) ||
             isHeld(blobsHex) ||
             pendingKeep.has(blobsHex)
@@ -1976,7 +2061,8 @@ export async function createBlobs(ctx) {
     ceilingTimer.unref?.()
   }
 
-  async function enforceCacheCeiling({ keepHex = null } = {}) {
+  // A film in `closed` was read recently, but its player is gone.
+  async function enforceCacheCeiling({ keepHex = null, closed = null } = {}) {
     if (ceilingPass) return ceilingPass
     ceilingPass = (async () => {
       await hydrateCachedLru().catch((err) => {
@@ -2002,19 +2088,18 @@ export async function createBlobs(ctx) {
       // Evict to 90 % of the budget: without hysteresis one film's trickle
       // would trigger a pass every couple of seconds.
       const target = Math.floor(limit * 0.9)
-      const progress = allStreamProgress()
       const streaming = allStreamingHexes()
       // The film being watched is the freshest one we served. If the caller did
       // not name it, recency is the only honest signal, and a film that has
       // actually been read must never be cleared from the head mid-playback.
       const freshest = [...lastUsedAt.entries()]
-        .filter(([hex]) => blobCores.has(hex))
+        .filter(([hex]) => blobCores.has(hex) && !closed?.has(hex))
         .sort((a, b) => b[1] - a[1])[0]?.[0]
       // An explicit keepHex comes from playback start and is protected
       // outright; without one, only an open, recently-served film is protected
       // so a growth pass mid-playback cannot clear it while cold-boot idle cores
       // remain eligible for ceiling eviction.
-      const recent = freshest && Date.now() - (lastUsedAt.get(freshest) || 0) < 10 * 60 * 1000
+      const recent = freshest && Date.now() - (lastUsedAt.get(freshest) || 0) < RECENT_MS
       const playing = keepHex || (recent ? freshest : null)
       const victims = [...new Set([...blobCores.keys(), ...cachedBlobs.keys()])]
         .filter(
@@ -2056,11 +2141,19 @@ export async function createBlobs(ctx) {
             Math.max(8 * 1024 * 1024, Math.floor(budget / 8))
           )
           const beforeTrim = total
+          // A core may hold several films: only the one that plays is trimmed, and none if all are only open.
+          const film = playingFilm(playing) || openFilms(playing)[0]
           await evictBehind(
             playing,
-            { blockOffset: 0, blockLength: core.length, byteLength: core.byteLength },
+            film?.blob || {
+              blockOffset: 0,
+              blockLength: core.length,
+              byteLength: core.byteLength
+            },
             {
-              playheadByte: progress.get(playing) || 0,
+              film,
+              // Read now: a player may have closed since the pass began.
+              playheadByte: (film ? film.position : allStreamProgress().get(playing)) || 0,
               keepBehindBytes: keepBehind,
               maxBytes: Math.max(0, total - target)
             }
@@ -3107,6 +3200,7 @@ export async function createBlobs(ctx) {
       blobGarbageTimer = null
       clearTimeout(cacheBootTimer)
       cacheBootTimer = null
+      clearInterval(mediaTimer)
       clearTimeout(pinBootTimer)
       pinBootTimer = null
       clearTimeout(pinRetryTimer)

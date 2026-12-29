@@ -190,6 +190,26 @@ function ask(node, ref, range) {
   })
 }
 
+// Asks for a block that is not here while there is no room for it.
+async function askWithoutRoom(node, ref, range) {
+  const { get } = Hypercore.prototype
+  let refusals = 0
+  Hypercore.prototype.get = async function (...args) {
+    try {
+      return await get.apply(this, args)
+    } catch (err) {
+      if (err.status === 507) refusals++
+      throw err
+    }
+  }
+  try {
+    assert.equal(await ask(node, ref, range), 0, 'it gets no data')
+  } finally {
+    Hypercore.prototype.get = get
+  }
+  assert.equal(refusals, 1, 'it is refused for want of room')
+}
+
 // Runs `fn` with a request that waits for block 500, which is not on this device, and then gets the block.
 async function withoutBlock({ node, film, connect }, fn) {
   const core = await node.blobCore(film.blobs)
@@ -254,7 +274,7 @@ const httpPlays = {
       tv.disk.free = 900 * MiB
       // Without a peer it waits for its place in the film, and never asks for room.
       const cut = tv.connect()
-      assert.equal(await ask(tv.node, tv.film, range), 0, 'it is refused')
+      await askWithoutRoom(tv.node, tv.film, range)
       cut()
     })
     return { needed: 100, trimmed: true }
@@ -417,7 +437,7 @@ test('a request without room deletes no saved or own title', { timeout: 180_000 
   disk.free = 900 * MiB
   t.after(connect())
   for (const ref of [refs.unfinished, refs.saved]) {
-    assert.equal(await ask(node, ref, `${(blocks - 1) * BLOB_BLOCK_SIZE}-`), 0, 'it is refused')
+    await askWithoutRoom(node, ref, `${(blocks - 1) * BLOB_BLOCK_SIZE}-`)
   }
   for (let i = 0; i < 20 && (await held(node, refs.film)) > 0; i++) await sleep(1000)
   assert.equal(await held(node, refs.film), 0, 'the pass ran')

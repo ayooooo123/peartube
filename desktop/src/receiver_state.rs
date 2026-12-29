@@ -5,11 +5,14 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeSet, HashMap};
+use std::future::poll_fn;
 use std::path::Path;
+use std::pin::{Pin, pin};
 use std::rc::Rc;
+use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use futures_util::future::{join_all, select};
+use futures_util::future::select;
 use gpui_kit::{ImageFormat, SharedString};
 use peartube::external_api::{
     CatalogTitleDetail, ExternalCandidate, ExternalSaveRequest, ExternalSearchResult,
@@ -790,46 +793,53 @@ impl FilmSaves {
     /// it lets the last write win, whatever time the row has.
     pub fn account_read(&mut self, before: Option<u64>, now: Option<u64>, position: u64) {
         if before != now {
-            self.saved = position.max(self.resume);
+            self.saved = if self.arrived(position) { position } else { self.resume };
         }
     }
 
-    /// Whether to save `position`: the film moved, and it is where it resumes. If that seek failed, the film plays
-    /// on from where it was, and the saves begin after 10 seconds of it.
+    /// Whether to save `position`: the film moved, and it is where it resumes.
     pub fn is_new(&mut self, position: u64) -> bool {
-        let arrived = position + 2_000 >= self.resume || position >= self.sent_from + 10_000;
-        arrived && position != std::mem::replace(&mut self.saved, position)
+        self.arrived(position) && position != std::mem::replace(&mut self.saved, position)
+    }
+
+    /// Whether the film is where it resumes, and not still where the seek was sent from. If that seek failed, the
+    /// film plays on from there, and counts as arrived after 10 seconds of it.
+    fn arrived(&self, position: u64) -> bool {
+        let near = position + 2_000 >= self.resume && position != self.sent_from;
+        self.resume == 0 || near || position >= self.sent_from + 10_000
     }
 }
 
-/// Ends the saves for the old account before another one opens: a save does not say which account it is for. One that
-/// is not done at the `limit` is dropped, so that it is not sent later.
-pub async fn finish_saves(saves: Vec<impl Future<Output = ()>>, limit: impl Future<Output = ()>) {
-    select(std::pin::pin!(join_all(saves)), std::pin::pin!(limit)).await;
-}
-
-/// Runs `open`, which opens another account, after the saves for this one.
+/// Runs `open`, which opens another account, once every save for this one has an answer. A save does not say which
+/// account it is for, so one that still waits at the `limit` could reach the other account. Then `open` does not run,
+/// and the saves that wait come back.
 pub async fn open_after_saves<S: Future<Output = ()> + Unpin>(
-    saves: Vec<S>,
+    mut saves: Vec<S>,
     limit: impl Future<Output = ()>,
     open: impl AsyncFnOnce(),
 ) -> Vec<S> {
-    finish_saves(saves, limit).await;
-    open().await;
-    Vec::new()
+    let answered = poll_fn(|cx| {
+        saves.retain_mut(|save| Pin::new(save).poll(cx).is_pending());
+        if saves.is_empty() { Poll::Ready(()) } else { Poll::Pending }
+    });
+    select(answered, pin!(limit)).await;
+    if saves.is_empty() {
+        open().await;
+    }
+    saves
 }
 
-/// Whether another account opens now.
+/// Whether another account opens now: as long as a clone of the inner value is held.
 #[derive(Default)]
 pub struct AccountSwitch(pub Rc<()>);
 
 impl AccountSwitch {
     pub fn begin(&self) -> Option<Rc<()>> {
-        Some(self.0.clone())
+        (!self.running()).then(|| self.0.clone())
     }
 
     pub fn running(&self) -> bool {
-        false
+        Rc::strong_count(&self.0) > 1
     }
 }
 

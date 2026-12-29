@@ -792,6 +792,28 @@ mod tests {
         assert_eq!(FILES.map(|name| dir.json(name)), before);
     }
 
+    #[test]
+    fn an_interrupted_move_comes_back_for_exactly_its_account() {
+        let (dir, engine) = (TempDir::with_records(), TempDir::new());
+        let before = FILES.map(|name| dir.json(name));
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let set = |account: &str| assert!(set_aside(&dir.0, &engine.0, account, &settings()).expect("moved"));
+        // The settings still hold the lists: the app was closed before it saved them.
+        let mut lists = settings();
+        let mut back = |account: &str| bring_back(&dir.0, &engine.0, account, &mut lists, false);
+
+        set(&a);
+        let folder = fs::read_dir(dir.0.join("accounts")).expect("list").flatten().next().expect("a folder").path();
+        fs::rename(folder.join(SHELVES_FILE), dir.0.join(SHELVES_FILE)).expect("the move stopped before this file");
+        assert_eq!((back(&b), back("")), (None, None), "another account gets nothing");
+        assert_eq!(back(&a), Some(true));
+        assert_eq!(FILES.map(|name| dir.json(name)), before);
+
+        set("");
+        assert_eq!((back(""), back("unknown"), back(&a)), (None, None, None), "nobody knows whose these are");
+        assert_eq!(lists, settings(), "nothing is listed twice");
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_failed_move_puts_all_files_back() {

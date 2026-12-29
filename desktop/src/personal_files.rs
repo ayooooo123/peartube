@@ -806,7 +806,7 @@ mod tests {
         let folder = fs::read_dir(dir.0.join("accounts")).expect("list").flatten().next().expect("a folder").path();
         fs::rename(folder.join(SHELVES_FILE), dir.0.join(SHELVES_FILE)).expect("the move stopped before this file");
         assert_eq!((back(&b), back("")), (None, None), "another account gets nothing");
-        assert_eq!(back(&a), Some(true));
+        assert_eq!(back(&a.to_uppercase()), Some(true), "the letter case of a key says nothing");
         assert_eq!(FILES.map(|name| dir.json(name)), before);
 
         set("");

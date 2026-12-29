@@ -908,17 +908,16 @@ export async function createBlobs(ctx) {
   let closingPromise = null
   // The torrent engine's piece cache (src/external/embedded-torrent.js): streamed data under the same cap.
   let torrentCache = { bytes: () => 0, inUse: () => false, clear: async () => 0 }
-  let torrentCounted = 0 // the size of the torrent cache when its growth last started a pass
+  let torrentCounted = 0 // the size of the torrent cache that the last pass saw
   const registerTorrentCache = (cache) => {
     torrentCache = cache
   }
   const growthStep = () => Math.max(256 * 1024 * 1024, Math.floor(cacheMaxBytes / 50))
-  // The torrent engine reports a size and no downloads.
+  // The torrent engine reports a size and no downloads. Asks again until a pass has seen the growth.
   function countTorrentGrowth() {
     const bytes = torrentCache.bytes()
+    torrentCounted = Math.min(torrentCounted, bytes)
     if (bytes - torrentCounted >= growthStep()) scheduleCeiling()
-    else if (bytes >= torrentCounted) return
-    torrentCounted = bytes
   }
   // A torrent plays, or an unfinished save reads its file from one.
   const torrentInUse = () => torrentCache.inUse() || (readJobs()?.some(readsAppStream) ?? true)
@@ -2139,6 +2138,7 @@ export async function createBlobs(ctx) {
   // A film in `closed` was read recently, but its player is gone. `fresh`: a pass that already runs is not enough.
   async function enforceCacheCeiling({ keepHex = null, closed = null, fresh = false } = {}) {
     if (ceilingPass) return fresh ? ceilingPass.then(() => enforceCacheCeiling()) : ceilingPass
+    if (ctx.life.closing) return { evicted: 0, cachedBytes: cachedTotalBytes() }
     ceilingPass = (async () => {
       await hydrateCachedLru().catch((err) => {
         logger.warn('blobs LRU hydration failed:', err?.message || err)
@@ -2154,7 +2154,8 @@ export async function createBlobs(ctx) {
       // The contribution is a promise to the user, but the filesystem has the final say: never fill the disk even
       // when the budget is larger (or unlimited), and give space back to downloads when they need it.
       const withinLimit = () => {
-        total = streamedTotalBytes()
+        torrentCounted = torrentCache.bytes()
+        total = cachedTotalBytes() + torrentCounted
         const spare = cacheFloorBytes()
         const diskLimit = Number.isFinite(spare) ? Math.max(0, total + spare) : Infinity
         limit = budget > 0 ? Math.min(budget, diskLimit) : diskLimit

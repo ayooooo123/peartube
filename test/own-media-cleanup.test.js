@@ -424,8 +424,39 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
     await close()
   })
 
-  await t.test('a torrent that grows starts the cap', async () => {
-    const { node, torrents, pieces } = await openTorrents(copy())
+  // Holds the next delete of a film until `open()`; `held` ends when a pass got there.
+  const holdDelete = (t) => {
+    const { clear } = Hypercore.prototype
+    const gate = Promise.withResolvers()
+    const held = Promise.withResolvers()
+    t.mock.method(Hypercore.prototype, 'clear', async function (...args) {
+      held.resolve()
+      await gate.promise
+      return clear.apply(this, args)
+    })
+    return { held: held.promise, open: gate.resolve }
+  }
+
+  await t.test(
+    'a pass that waits for another one does not start once the app closes',
+    async (t) => {
+      const { node, torrents } = await openTorrents(copy())
+      await torrents.resolveMagnet('magnet:')
+      node.setCacheMaxBytes(1)
+      const remove = holdDelete(t)
+      const running = node.enforceCacheCeiling()
+      await remove.held
+      await torrents.releaseSession('session')
+      const waiting = node.enforceCacheCeiling({ fresh: true })
+      const closed = node.close()
+      remove.open()
+      await Promise.all([running, waiting, closed])
+      assert.ok(torrentLeft(), 'nothing was deleted after the close began')
+      await close()
+    }
+  )
+
+  const openMedia = (node) =>
     node.registerMediaSessions(
       createMediaSessionManager({
         getStore: () => node.openStoreSession(),
@@ -434,6 +465,41 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
         windowBytes: node.blobWindowBytes
       })
     )
+
+  await t.test('a torrent that grows during a pass gets one more pass', async (t) => {
+    const { node, torrents, pieces } = await openTorrents(copy())
+    openMedia(node)
+    await torrents.resolveMagnet('magnet:')
+    const left = async () => {
+      const blocks = Object.values(cached).map(async (hex) => {
+        const film = node.store.get({ key: Buffer.from(hex, 'hex'), active: false })
+        await film.ready()
+        const count = await film.count(0, film.length)
+        await film.close()
+        return count
+      })
+      return (await Promise.all(blocks)).filter((count) => count > 0).length
+    }
+    // Two films and the torrent have the same size, and the cap has room for two of the three.
+    node.setCacheMaxBytes(2.4 * BYTES)
+    const remove = holdDelete(t)
+    const running = node.enforceCacheCeiling()
+    await remove.held
+    pieces.bytes = 1e9
+    // Longer than each timer that could start a pass by itself: the running pass takes all their calls.
+    await new Promise((r) => setTimeout(r, 8000))
+    remove.open()
+    await running
+    assert.equal(await left(), 1, 'the pass counted the old size')
+    for (let i = 0; i < 50 && (await left()) > 0; i++) await new Promise((r) => setTimeout(r, 100))
+    assert.equal(await left(), 0, 'one more pass counted the new size')
+    assert.ok(torrentLeft(), 'the torrent plays')
+    await close()
+  })
+
+  await t.test('a torrent that grows starts the cap', async () => {
+    const { node, torrents, pieces } = await openTorrents(copy())
+    openMedia(node)
     await torrents.resolveMagnet('magnet:')
     node.setCacheMaxBytes(1e9)
     pieces.bytes = 1e9

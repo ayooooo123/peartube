@@ -330,7 +330,7 @@ fun VideoSessionHost(
             }
             withContext(Dispatchers.Main.immediate + NonCancellable) {
                 if (active.get()) {
-                    if (opened != 0L) ChosenAudio.of(liveEntry.audioFile)?.let { NativePlayer.selectAudio(opened, it) }
+                    if (opened != 0L) ChosenAudio.of(liveEntry.audioFile(model.activeExternalPlayback.value))?.let { NativePlayer.selectAudio(opened, it) }
                     if (opened != 0L && (vaultLocked || latestMode == VideoDisplayMode.BackgroundAudio)) {
                         runCatching { NativePlayer.setBackgroundAudio(opened, true) }
                             .onFailure { Log.w("PearTubePlayer", "initial setBackgroundAudio(true) failed", it) }
@@ -1012,7 +1012,7 @@ fun VideoSessionHost(
     val selectAudio: (Int) -> Unit = {
         if (handle != 0L) {
             NativePlayer.selectAudio(handle, it)
-            ChosenAudio.choose(liveEntry.audioFile, it)
+            ChosenAudio.choose(liveEntry.audioFile(model.activeExternalPlayback.value), it)
         }
     }
     val selectSubtitle: (Int) -> Unit = if (externalCaptions) {
@@ -3232,7 +3232,7 @@ private fun VideoRow(
 
 private data class Option(val label: String, val stream: Int, val selected: Boolean)
 
-private val Entry.audioFile get() = AudioFile(id, size, key)
+internal fun Entry.audioFile(session: ActiveExternalPlayback?) = AudioFile(id, size, key)
 
 private fun Track.option(active: Int?): Option {
     val lang = language?.takeIf { it.isNotBlank() && it != "und" }?.let {

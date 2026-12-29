@@ -3,7 +3,7 @@ package com.peartube.app.player
 import java.util.concurrent.ConcurrentHashMap
 
 /** Which copy of a title plays. An address or token that changes when it is opened again does not count. */
-data class AudioFile(val titleId: String, val size: Long, val key: String) {
+data class AudioFile(val titleId: String, val size: Long, val key: String, val candidateId: String = "") {
     val identity: String get() = if (titleId.isNotBlank() && size > 0L) "$titleId $size" else key
 }
 

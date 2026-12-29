@@ -64,14 +64,14 @@ oxideav-flac = { version = "*", optional = true }
 oxideav-vp8 = { version = "*", optional = true }
 oxideav-vp9 = { version = "*", optional = true }
 oxideav-av1 = { version = "*", default-features = false, features = ["decoder", "registry"], optional = true }
-codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "fe099d502c22254f90227bcffaef777d6f1eac8b", optional = true }
-audio-trim = { git = "https://github.com/ayooooo123/peartube-media", rev = "fe099d502c22254f90227bcffaef777d6f1eac8b" }
-hevc-packets = { git = "https://github.com/ayooooo123/peartube-media", rev = "fe099d502c22254f90227bcffaef777d6f1eac8b" }
-codec-mlp = { git = "https://github.com/ayooooo123/peartube-media", rev = "fe099d502c22254f90227bcffaef777d6f1eac8b", optional = true }
-codec-dca = { git = "https://github.com/ayooooo123/peartube-media", rev = "fe099d502c22254f90227bcffaef777d6f1eac8b", optional = true }
-codec-lpcm = { git = "https://github.com/ayooooo123/peartube-media", rev = "fe099d502c22254f90227bcffaef777d6f1eac8b", optional = true }
-subs-text = { git = "https://github.com/ayooooo123/peartube-media", rev = "fe099d502c22254f90227bcffaef777d6f1eac8b", optional = true }
-subs-bitmap = { git = "https://github.com/ayooooo123/peartube-media", rev = "fe099d502c22254f90227bcffaef777d6f1eac8b", optional = true }
+codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "38d4ccfaa4485b3ba43948af4598fca4040dfcb6", optional = true }
+audio-trim = { git = "https://github.com/ayooooo123/peartube-media", rev = "38d4ccfaa4485b3ba43948af4598fca4040dfcb6" }
+hevc-packets = { git = "https://github.com/ayooooo123/peartube-media", rev = "38d4ccfaa4485b3ba43948af4598fca4040dfcb6" }
+codec-mlp = { git = "https://github.com/ayooooo123/peartube-media", rev = "38d4ccfaa4485b3ba43948af4598fca4040dfcb6", optional = true }
+codec-dca = { git = "https://github.com/ayooooo123/peartube-media", rev = "38d4ccfaa4485b3ba43948af4598fca4040dfcb6", optional = true }
+codec-lpcm = { git = "https://github.com/ayooooo123/peartube-media", rev = "38d4ccfaa4485b3ba43948af4598fca4040dfcb6", optional = true }
+subs-text = { git = "https://github.com/ayooooo123/peartube-media", rev = "38d4ccfaa4485b3ba43948af4598fca4040dfcb6", optional = true }
+subs-bitmap = { git = "https://github.com/ayooooo123/peartube-media", rev = "38d4ccfaa4485b3ba43948af4598fca4040dfcb6", optional = true }
 
 [lints.clippy]
 todo = "deny"

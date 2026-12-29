@@ -181,7 +181,9 @@ import com.peartube.app.p2pSummary
 import com.peartube.app.ChapterSegment
 import com.peartube.app.StoryboardFrameSource
 import com.peartube.app.chapterSegments
+import com.peartube.app.player.AudioFile
 import com.peartube.app.player.Chapter
+import com.peartube.app.player.ChosenAudio
 import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerHost
 import com.peartube.app.player.PlayerState
@@ -328,6 +330,7 @@ fun VideoSessionHost(
             }
             withContext(Dispatchers.Main.immediate + NonCancellable) {
                 if (active.get()) {
+                    if (opened != 0L) ChosenAudio.of(liveEntry.audioFile(model.activeExternalPlayback.value))?.let { NativePlayer.selectAudio(opened, it) }
                     if (opened != 0L && (vaultLocked || latestMode == VideoDisplayMode.BackgroundAudio)) {
                         runCatching { NativePlayer.setBackgroundAudio(opened, true) }
                             .onFailure { Log.w("PearTubePlayer", "initial setBackgroundAudio(true) failed", it) }
@@ -590,6 +593,7 @@ fun VideoSessionHost(
         var stallRecoveryTriggered = false
         while (true) {
             val st = PlayerState.parse(NativePlayer.state(h))
+            ChosenAudio.playing(h, liveEntry.audioFile(extSession), st.audio)
             st.displayAspect?.let { host.fit(it) }
             st.videoFps?.let { host.matchFrameRate(it) }
             host.shown(st.positionMs)
@@ -1006,7 +1010,12 @@ fun VideoSessionHost(
             length.takeIf { it > 0L }?.let { clock(it) },
         ).joinToString(" · ")
     }
-    val selectAudio: (Int) -> Unit = { if (handle != 0L) NativePlayer.selectAudio(handle, it) }
+    val selectAudio: (Int) -> Unit = {
+        if (handle != 0L) {
+            NativePlayer.selectAudio(handle, it)
+            ChosenAudio.ask(handle, liveEntry.audioFile(model.activeExternalPlayback.value), it)
+        }
+    }
     val selectSubtitle: (Int) -> Unit = if (externalCaptions) {
         { captions.select(captions.tracks.getOrNull(it)) }
     } else {
@@ -3223,6 +3232,11 @@ private fun VideoRow(
 }
 
 private data class Option(val label: String, val stream: Int, val selected: Boolean)
+
+internal fun Entry.audioFile(session: ActiveExternalPlayback?): AudioFile {
+    val external = session?.takeIf { sourceKind == "external" }
+    return AudioFile(key, external?.id, external?.currentCandidateId, external?.currentSizeBytes)
+}
 
 private fun Track.option(active: Int?): Option {
     val lang = language?.takeIf { it.isNotBlank() && it != "und" }?.let {

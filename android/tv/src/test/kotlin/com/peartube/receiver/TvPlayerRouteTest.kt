@@ -91,12 +91,12 @@ class TvPlayerRouteTest {
         }
     }
 
-    private fun play(episode: Int? = null) {
+    private fun play(episode: Int? = null, url: String = "http://127.0.0.1:9/never-opened") {
         val sessions = ReflectionHelpers.getField<MutableStateFlow<TvActivePlayback?>>(app.model, "_activePlayback")
         sessions.value = TvActivePlayback(
             kind = TvPlaybackKind.External,
             title = "A walk along the coast",
-            streamUrl = "http://127.0.0.1:9/never-opened",
+            streamUrl = url,
             external = ActiveExternalPlayback(
                 title = "A walk along the coast",
                 mediaType = if (episode == null) "movie" else "series",
@@ -158,6 +158,37 @@ class TvPlayerRouteTest {
         assertEquals(listOf("pause", "close"), ShadowPlayer.commands)
         launcher.assertDoesNotExist()
         rule.onNodeWithText("Movies (0)").assertIsDisplayed()
+    }
+
+    @Test
+    fun aFilmOpenedAgainPlaysTheAudioTrackThePersonChose() {
+        fun track(stream: Int, title: String) =
+            JSONObject().put("stream", stream).put("kind", "audio").put("codec", "ac3").put("title", title)
+        ShadowPlayer.tracks = JSONArray().put(track(1, "First sound")).put(track(2, "Second sound"))
+        fun open(url: String) {
+            val before = ShadowPlayer.opened
+            play(url = url)
+            rule.waitUntil(5_000) {
+                rule.waitForIdle()
+                ShadowPlayer.opened > before && ShadowPlayer.read == ShadowPlayer.opened
+            }
+        }
+
+        open("http://127.0.0.1:9/harbour")
+        rule.onNode(hasContentDescription("Audio, ", substring = true) and hasClickAction())
+            .performSemanticsAction(SemanticsActions.RequestFocus)
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        // The menu is a dialog with its own window, which the remote keys of this test do not reach.
+        rule.onNode(hasText("Second sound", substring = true) and hasClickAction())
+            .performSemanticsAction(SemanticsActions.OnClick)
+        assertEquals(2, ShadowPlayer.audio)
+        settle(1_500)
+
+        open("http://127.0.0.1:9/harbour")
+        assertEquals("The new player must be asked for the chosen track", 2, ShadowPlayer.audio)
+
+        open("http://127.0.0.1:9/river")
+        assertEquals("Another film keeps its own track", 1, ShadowPlayer.audio)
     }
 
     @Test
@@ -295,6 +326,10 @@ class TvPlayerRouteTest {
             val commands = CopyOnWriteArrayList<String>()
             @Volatile var positionMs = 0L
             @Volatile var chapters = JSONArray()
+            @Volatile var tracks = JSONArray()
+            @Volatile var audio = 1
+            @Volatile var opened = 0L
+            @Volatile var read = 0L
             @Volatile private var playing = true
             private var nextId = 0L
 
@@ -302,6 +337,7 @@ class TvPlayerRouteTest {
                 commands.clear()
                 positionMs = 935_000L
                 chapters = JSONArray()
+                tracks = JSONArray()
                 playing = true
             }
 
@@ -314,7 +350,14 @@ class TvPlayerRouteTest {
                 preferFel12Bit: Boolean, isBitTorrent: Boolean,
             ): Long {
                 commands.add("open")
-                return ++nextId
+                audio = 1 // Each player starts on the file's own track.
+                opened = ++nextId
+                return opened
+            }
+
+            @JvmStatic @Implementation
+            fun selectAudio(handle: Long, stream: Int) {
+                if (handle == opened) audio = stream
             }
 
             @JvmStatic @Implementation
@@ -341,12 +384,15 @@ class TvPlayerRouteTest {
             }
 
             @JvmStatic @Implementation
-            fun state(handle: Long): String = JSONObject()
-                .put("positionMs", positionMs).put("durationMs", 3_600_000L)
-                .put("playing", playing).put("buffering", false).put("ended", false)
-                .put("tracks", JSONArray()).put("chapters", chapters)
-                .put("presentedFrames", 100L).put("lastPresentedPtsMs", positionMs)
-                .toString()
+            fun state(handle: Long): String {
+                read = handle
+                return JSONObject()
+                    .put("positionMs", positionMs).put("durationMs", 3_600_000L)
+                    .put("playing", playing).put("buffering", false).put("ended", false)
+                    .put("tracks", tracks).put("audio", audio).put("chapters", chapters)
+                    .put("presentedFrames", 100L).put("lastPresentedPtsMs", positionMs)
+                    .toString()
+            }
 
             @JvmStatic @Implementation
             fun registerSurface(surface: Surface, role: Int): Long = ++nextId

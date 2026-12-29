@@ -4,6 +4,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import fs, { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import http from 'node:http'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -32,7 +33,7 @@ function bytesIn(dir) {
 
 // A TV node that holds replicas of `films` (name -> blocks), its media sessions wired as worklet/worker.js wires them.
 // `disk.free` is the free space when it is set; what the store writes or gives back after that counts.
-async function openTv(t, films) {
+async function openTv(t, films, opts = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-in-app-play-'))
   const storage = join(dir, 'tv')
   fs.mkdirSync(storage)
@@ -82,7 +83,8 @@ async function openTv(t, films) {
     suspendable: false,
     streamServer: false,
     join: false,
-    bootstrap: []
+    bootstrap: [],
+    ...opts
   })
   const media = createMediaSessionManager({
     getStore: () => node.openStoreSession(),
@@ -139,6 +141,90 @@ async function passTime(t, done) {
   }
   clock.mock.restore()
   return done()
+}
+
+// A player that reads the film over HTTP from block `from`, and waits once it has `blocks` blocks.
+async function readHttp(node, ref, from, blocks) {
+  const headers = { range: `bytes=${from * BLOB_BLOCK_SIZE}-` }
+  const res = await new Promise((resolve, reject) => {
+    http.get(node.streamUrl(ref), { headers, agent: false }, resolve).once('error', reject)
+  })
+  assert.equal(res.statusCode, 206)
+  res.on('error', () => {})
+  let got = 0
+  await new Promise((resolve) => {
+    res.on('data', (chunk) => {
+      got += chunk.length
+      if (got < blocks * BLOB_BLOCK_SIZE) return
+      res.pause()
+      resolve()
+    })
+  })
+  return async () => {
+    const open = node.blobServer.activeStreams
+    res.destroy()
+    while (node.blobServer.activeStreams >= open) await sleep(10)
+  }
+}
+
+// Each plays a film of 512 blocks, and returns the first block that a player still needs and whether others go.
+const httpPlays = {
+  'one player that reads on gives back what is behind it': async ({ read }) => {
+    await read(0, 300)
+    return { needed: 300, trimmed: true }
+  },
+  'a seek back keeps the film from the new place on': async ({ read }) => {
+    const close = await read(0, 400)
+    await read(100, 1)
+    await close()
+    return { needed: 100, trimmed: true }
+  },
+  'of two players the one further back counts': async ({ read }) => {
+    await read(100, 1)
+    await read(300, 1)
+    return { needed: 100, trimmed: true }
+  },
+  'a film without a player stays whole': async ({ read }) => {
+    const close = await read(0, 400)
+    await close()
+    return { needed: 0, trimmed: false }
+  },
+  'a seek back during the trim stops it': async ({ read, onClear }) => {
+    await read(0, 400)
+    let back = null
+    onClear(async () => {
+      // The trim holds the film, so this read gets its data only after it.
+      back = read(80, 1)
+      await sleep(500)
+    })
+    return { needed: 80, trimmed: true, after: () => back }
+  },
+  'a player that closes during the trim stops it': async ({ read, onClear }) => {
+    onClear(await read(0, 400))
+    return { needed: 8 + 64, trimmed: true }
+  }
+}
+for (const [what, run] of Object.entries(httpPlays)) {
+  test(`over HTTP on a full disk, ${what}`, { timeout: 180_000 }, async (t) => {
+    const { node, refs, disk } = await openTv(t, { film: 512 }, { streamServer: true })
+    const { film } = refs
+    const core = await node.blobCore(film.blobs)
+    const { clear } = core
+    const onClear = (fn) => {
+      core.clear = async (...args) => {
+        core.clear = clear
+        await fn()
+        return clear.apply(core, args)
+      }
+    }
+    const read = (from, blocks) => readHttp(node, film, from, blocks)
+    const { needed, trimmed, after } = await run({ read, onClear })
+    disk.free = 900 * MiB
+    await node.enforceCacheCeiling({ keepHex: film.blobs })
+    assert.equal(await held(node, film, needed), 512 - needed, 'what a player still needs')
+    assert.equal((await held(node, film)) < 512, trimmed, 'what is behind the player goes')
+    await after?.()
+  })
 }
 
 test('a film paused in the app is trimmed like a cast', { timeout: 180_000 }, async (t) => {

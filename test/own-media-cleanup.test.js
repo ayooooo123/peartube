@@ -556,6 +556,51 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
     })
   }
 
+  const later = {
+    'after 30 s': (t) => {
+      const now = Date.now
+      t.mock.method(Date, 'now', () => now() + 31_000)
+    },
+    'after more growth': (t, pieces) => {
+      pieces.bytes += 256 * 1024 * 1024
+    }
+  }
+  for (const [when, wait] of Object.entries(later)) {
+    await t.test(`a big torrent without a cap reads the disk again only ${when}`, async (t) => {
+      const { node, torrents, pieces } = await openTorrents(copy())
+      let reads = 0
+      let low = false
+      const { statfsSync } = fs
+      t.mock.method(fs, 'statfsSync', (...args) => {
+        reads++
+        return low ? { bavail: 1, bsize: 4096 } : statfsSync(...args)
+      })
+      syncBuiltinESMExports()
+      t.after(() => {
+        t.mock.restoreAll()
+        syncBuiltinESMExports()
+      })
+      node.setCacheMaxBytes(0)
+      openMedia(node)
+      await torrents.resolveMagnet('magnet:')
+      pieces.bytes = 1e9
+      reads = 0
+      await new Promise((r) => setTimeout(r, 5500))
+      // One for the growth, and one when the start of the node opens a film.
+      assert.ok(reads === 1 || reads === 2, `${reads} disk reads in five seconds`)
+      low = true
+      wait(t, pieces)
+      const film = node.store.get({ key: Buffer.from(cached.streamed, 'hex'), active: false })
+      await film.ready()
+      for (let i = 0; i < 60 && (await film.count(0, film.length)) > 0; i++) {
+        await new Promise((r) => setTimeout(r, 100))
+      }
+      assert.equal(await film.count(0, film.length), 0, 'a disk that fills later starts a pass')
+      await film.close()
+      await close()
+    })
+  }
+
   for (const call of ['resolveMagnet', 'readRange']) {
     await t.test(`a cleanup during ${call} leaves the engine open`, async () => {
       const { torrents } = await openTorrents(copy())

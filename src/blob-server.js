@@ -105,6 +105,7 @@ export function createBlobRangeServer(store, opts = {}) {
   const connections = new Set()
   const busySockets = new Set()
   const activeStreams = new Set()
+  const opening = new Set() // requests whose film is not open yet: { hex, position }
   const progress = new Map() // hex -> farthest byte read
   let listeningPromise = null
   let closingPromise = null
@@ -126,9 +127,16 @@ export function createBlobRangeServer(store, opts = {}) {
       for (const rec of activeStreams) if (rec?.hex) hexes.add(rec.hex)
       return hexes
     },
-    // Farthest byte served per film, for the sliding-window trim.
+    // Farthest byte served per film.
     streamProgress() {
       return progress
+    },
+    // Where each live reader of a film is now, for the trim behind it. A probe plays nothing. A request counts from
+    // its arrival: opening the film waits for a trim that runs, which must not clear what the request asks for.
+    readPositions(hex) {
+      return [...activeStreams, ...opening]
+        .filter((rec) => rec.hex === hex && rec.position !== undefined)
+        .map((rec) => rec.position)
     },
     listen() {
       if (listeningPromise) return listeningPromise
@@ -246,9 +254,18 @@ export function createBlobRangeServer(store, opts = {}) {
       res.end()
       return
     }
-    serveBlob(info, req, res).catch(() => {
-      if (!res.destroyed) res.destroy()
-    })
+    const { range, blob } = info
+    const from = range?.suffix > 0 ? blob.byteLength - range.suffix : range?.start
+    const request = {
+      hex: b4a.toString(info.key, 'hex'),
+      position: info.probe || info.head ? undefined : Math.max(0, from || 0)
+    }
+    opening.add(request)
+    serveBlob(info, req, res)
+      .catch(() => {
+        if (!res.destroyed) res.destroy()
+      })
+      .finally(() => opening.delete(request))
   })
 
   httpServer.on('connection', (sock) => {
@@ -448,7 +465,11 @@ export function createBlobRangeServer(store, opts = {}) {
       return closeDone
     }
 
-    const streamRec = { hex, abort: () => cleanup(true) }
+    const streamRec = {
+      hex,
+      position: info.probe ? undefined : start,
+      abort: () => cleanup(true)
+    }
     activeStreams.add(streamRec)
     let served = 0
     advanceWindow()
@@ -456,9 +477,11 @@ export function createBlobRangeServer(store, opts = {}) {
     rs.on('data', (chunk) => {
       chunksRead++
       served += chunk.byteLength
-      // Where the viewer's playhead is: the ceiling keeps a window around this
-      // and trims behind it when one film alone exceeds the budget.
-      if (!info.probe) progress.set(hex, Math.max(progress.get(hex) || 0, start + served))
+      // The ceiling keeps a window around `position` and trims behind it when one film alone exceeds the budget.
+      if (!info.probe) {
+        streamRec.position = start + served
+        progress.set(hex, Math.max(progress.get(hex) || 0, streamRec.position))
+      }
       advanceWindow()
       if (!res.write(chunk)) rs.pause()
     })

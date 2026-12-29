@@ -905,11 +905,19 @@ export async function createBlobs(ctx) {
     torrentCache = cache
   }
   const growthStep = () => Math.max(256 * 1024 * 1024, Math.floor(cacheMaxBytes / 50))
-  // The torrent engine reports a size and no downloads. Asks again until a pass has seen the growth.
+  // The torrent engine reports a size and no downloads. Asks again until a pass has seen the growth. Without a cap
+  // only the disk counts: it is read once per step of growth, or every 30 s.
+  let diskReadFor = { bytes: 0, at: 0 }
   function countTorrentGrowth() {
     const bytes = torrentCache.bytes()
     torrentCounted = Math.min(torrentCounted, bytes)
-    if (bytes - torrentCounted >= growthStep()) scheduleCeiling()
+    if (bytes - torrentCounted < growthStep()) return
+    if (!(cacheMaxBytes > 0)) {
+      const now = Date.now()
+      if (bytes - diskReadFor.bytes < growthStep() && now - diskReadFor.at < 30_000) return
+      diskReadFor = { bytes, at: now }
+    }
+    scheduleCeiling()
   }
   // A torrent plays, or an unfinished save reads its file from one.
   const torrentInUse = () => torrentCache.inUse() || (readJobs()?.some(readsAppStream) ?? true)
@@ -1017,6 +1025,7 @@ export async function createBlobs(ctx) {
     ].filter((h) => h === hex).length > 1
   const openFilms = (hex) => (mediaSessions?.films?.() || []).filter((film) => film.hex === hex)
   const playingFilm = (hex) => openFilms(hex).find((film) => film.position !== undefined)
+  const httpPositions = (hex) => server?.readPositions?.(hex) || []
   const allStreamingHexes = () => {
     const out = new Set(openReads.keys())
     for (const h of server?.streamingHexes?.() || []) out.add(h)
@@ -1877,10 +1886,12 @@ export async function createBlobs(ctx) {
       blob.blockOffset + blob.blockLength - Math.max(4, Math.ceil((2 * 1024 * 1024) / bs))
     const maxBlocks = Math.max(1, Math.floor((32 * 1024 * 1024) / bs))
     // The player may have closed or gone back since `playheadByte`.
+    const overHttp = httpPositions(blobsHex).length > 0
     const isNeeded = (end) => {
       const films = openFilms(blobsHex)
-      if (film && !films.includes(film)) return true
-      return films.some(
+      const http = httpPositions(blobsHex).map((position) => ({ blob, position }))
+      if ((film && !films.includes(film)) || (overHttp && http.length === 0)) return true
+      return [...films, ...http].some(
         ({ blob, position }) =>
           position !== undefined && blob.blockOffset + Math.floor(position / bs) - keepBlocks < end
       )
@@ -2229,8 +2240,9 @@ export async function createBlobs(ctx) {
             },
             {
               film,
-              // Read now: a player may have closed since the pass began.
-              playheadByte: (film ? film.position : allStreamProgress().get(playing)) || 0,
+              // Read now: a player may have closed since the pass began. Without a player nothing is trimmed.
+              playheadByte:
+                (film ? film.position : httpPositions(playing).sort((a, b) => a - b)[0]) || 0,
               keepBehindBytes: keepBehind,
               maxBytes: Math.max(0, total - target)
             }

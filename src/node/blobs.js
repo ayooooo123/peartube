@@ -884,31 +884,31 @@ export async function createBlobs(ctx) {
   }
 
   // The cache rules for films that play inside the app, once a second and also while they are paused: an open film is
-  // trimmed as a cast is (src/stream-trim.js), and a film whose player closed is plain cache.
+  // trimmed as a cast is (src/stream-trim.js), and a film whose player closed is soon plain cache. It waits 20 s, and 20 s
+  // more if anything touched it since, so a second Play finds it.
   function mediaTender(mgr) {
     const closed = new Map() // hex -> when its last reader left, null while there is one
-    let justClosed = false
+    let plain = new Set() // the closed films that are plain cache now
     let busy = false
     return async () => {
       if (busy || mgr.suspended || ctx.life.closing) return
       busy = true
       try {
-        // One tick after the close, so the reads of that player have ended.
-        const reclaim = justClosed
-        justClosed = false
+        const before = plain
+        plain = new Set()
         for (const hex of mgr.takeClosed()) closed.set(hex, null)
         const read = allStreamingHexes()
         for (const [hex, at] of closed) {
+          const age = Date.now() - at
+          const wait = lastUsedAt.get(hex) > at ? 2 * SETTLING_MS : SETTLING_MS
           if (read.has(hex)) closed.set(hex, null)
-          else if (at === null) {
-            closed.set(hex, Date.now())
-            justClosed = true
-          } else if (Date.now() - at >= RECENT_MS) closed.delete(hex)
+          else if (at === null) closed.set(hex, Date.now())
+          else if (age >= RECENT_MS && before.has(hex)) closed.delete(hex)
+          else if (age >= wait) plain.add(hex)
         }
-        if (reclaim) {
+        if ([...plain].some((hex) => !before.has(hex))) {
           while (ceilingPass) await ceilingPass
-          const left = [...closed].filter(([, at]) => at !== null).map(([hex]) => hex)
-          await enforceCacheCeiling({ closed: new Set(left) })
+          await enforceCacheCeiling({ closed: plain })
         }
         for (const film of mgr.films()) {
           const now = Date.now()

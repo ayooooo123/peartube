@@ -6211,6 +6211,7 @@ class AppModel(private val app: Application) {
     private fun clearNoDevice() {
         newestList = listsAsked
         refreshes.trySend(Unit)
+        music.clearNoDevice()
         if (noDevice.clear()) publish(noDevice.shown(entries.value))
     }
 

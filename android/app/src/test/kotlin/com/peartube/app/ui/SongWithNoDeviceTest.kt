@@ -10,16 +10,21 @@ import androidx.activity.compose.setContent
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.unit.Density
 import com.peartube.app.AppModel
 import com.peartube.app.ExternalDiscoveryApi
+import com.peartube.app.GLOBAL_RADIO_SOURCE_LABEL
 import com.peartube.app.ListenTab
 import com.peartube.app.PeekTarget
 import com.peartube.app.RepeatMode
@@ -70,6 +75,8 @@ import java.nio.ByteBuffer
 import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 import kotlin.coroutines.Continuation
@@ -318,6 +325,9 @@ class SongWithNoDeviceTest {
             assertTrue("$where: a song with devices counts them", exists(row(2, "Ripe. 2 copies to play from.")))
             assertTrue("$where: a running lookup reads as one", exists(row(3, checking)))
             assertTrue("$where: a song that nobody has says so", exists(row(4, noDevice)))
+            // The album page has a tall head, so its last song is below the screen.
+            rule.onAllNodes(hasScrollToNodeAction() and hasAnyDescendant(hasText("Song 4"))).onLast()
+                .performScrollToNode(hasText("Song 5"))
             val unknown = hasText("Song 5") and hasText("Not on this phone", substring = true)
             assertTrue("$where: a song nobody looked up only says where it is not", exists(unknown))
             assertFalse("$where: and does not claim that nobody has it", exists(row(5, noDevice)))
@@ -623,6 +633,112 @@ class SongWithNoDeviceTest {
         }
         model.music.playTrackList(songs, 0, "Album A", shuffleOn = false)
         await("a tap tries its song") { opened.last() == "A-1" }
+    }
+
+    /** The same file as Song [n], listed by another channel. */
+    private fun otherCopy(n: Int) = notLookedUp(n).put("key", "B-$n")
+
+    @Test fun anotherCopyOfTheFilePlaysWhenNobodyHasTheListedOne() {
+        holders += listOf("A-1", "B-2")
+        start(notLookedUp(1), notLookedUp(2))
+        val songs = model.catalog.value.allTracks.map { it.toTrackItem() }
+        tapSong(1)
+        await("Song 1 plays") { playing("A-1") }
+        library(devicesHaveIt(1, 1), nobodyHasIt(2), otherCopy(2))
+        model.music.next()
+        await("the queue goes on with the other copy") { playing("B-2") }
+
+        model.music.playTrackList(songs.drop(1), -1, "Album A", shuffleOn = false)
+        await("a list from before the lookup plays it too") { opened.size == 3 }
+        assertEquals(listOf("A-1", "B-2", "B-2"), opened)
+    }
+
+    @Test fun aSongOnRepeatThatNobodyHasGivesWayToTheNext() {
+        holders += listOf("A-1", "A-2")
+        start(notLookedUp(1), notLookedUp(2))
+        tapSong(1)
+        await("Song 1 plays") { playing("A-1") }
+        while (model.musicState.value.repeat != RepeatMode.One) model.music.cycleRepeat()
+        library(nobodyHasIt(1), devicesHaveIt(2, 1))
+        Player.endSong()
+        await("Song 2 plays") { playing("A-2") }
+        assertEquals(listOf("A-1", "A-2"), opened)
+    }
+
+    @Test fun nextInTheRadioDoesNotPlayTheArtistItJustDropped() {
+        holders += listOf("A-1", "A-2", "B-3")
+        start(notLookedUp(1), notLookedUp(2), notLookedUp(3, album = "B"))
+        val songs = model.catalog.value.allTracks.map { it.toTrackItem() }.sortedBy { it.key }
+        model.music.playTrackList(songs, 0, GLOBAL_RADIO_SOURCE_LABEL, shuffleOn = false)
+        await("Song 1 plays") { playing("A-1") }
+        model.music.next()
+        await("another song plays") { opened.size == 2 }
+        assertEquals("a quick skip drops the artist", listOf("A-1", "B-3"), opened)
+    }
+
+    @Test fun aTapWhileAutoplayLooksForSongsIsNotSkipped() {
+        holders += listOf("A-1", "A-2")
+        start(notLookedUp(1), notLookedUp(2), notLookedUp(3))
+        if (!model.musicState.value.autoplay) model.music.toggleAutoplay()
+        tapSong(2)
+        await("Song 2 plays") { playing("A-2") }
+        library(devicesHaveIt(1, 1), devicesHaveIt(2, 1), nobodyHasIt(3))
+        val answer = CountDownLatch(1)
+        ExternalDiscoveryApi.clearnetRequestHook = {
+            if (Looper.myLooper() != Looper.getMainLooper()) answer.await(20, TimeUnit.SECONDS)
+            throw IOException("no network in this test")
+        }
+        model.music.next()
+        assertTrue("autoplay looks for songs", model.musicState.value.autoplayLoading)
+        model.music.jumpTo(0)
+        await("Song 1 plays") { playing("A-1") }
+        assertTrue("autoplay still looks", model.musicState.value.autoplayLoading)
+        answer.countDown()
+        await("autoplay is done", seconds = 30) { !model.musicState.value.autoplayLoading }
+        pass(1_000)
+        assertEquals("the tapped song plays on", listOf("A-2", "A-1"), opened)
+    }
+
+    @Test fun anotherNetworkAlsoEndsTheMarksOfQueuedSongsThatAreNotListed() {
+        holders += listOf("A-1", "A-2")
+        val songs = arrayOf(notLookedUp(1), notLookedUp(2), notLookedUp(3))
+        start(*songs)
+        tapSong(1)
+        await("Song 1 plays") { playing("A-1") }
+        library(devicesHaveIt(1, 1), nobodyHasIt(2), notLookedUp(3))
+        // The songs' own channel is still loading.
+        library(notLookedUp(9, album = "Z").put("source", "other"))
+        assertEquals("the queue keeps its songs", 3, model.musicState.value.queue.size)
+        shadowOf(activity.getSystemService(ConnectivityManager::class.java)).networkCallbacks
+            .forEach { it.onAvailable(ShadowNetwork.newInstance(9)) }
+        pass(600)
+        Engine.library = songs.toList()
+        model.music.next()
+        await("another song plays") { opened.size == 2 }
+        assertEquals("the new network may reach Song 2", listOf("A-1", "A-2"), opened)
+    }
+
+    @Test fun playNextDoesNotPromiseSongsThatNobodyHas() {
+        holders += "B-3"
+        start(nobodyHasIt(1), nobodyHasIt(2), notLookedUp(3, album = "B"))
+        fun playAlbumNext(name: String) {
+            model.notice.value = null
+            model.openPeek(PeekTarget.LibraryAlbum(model.catalog.value.albums.single { it.album == name }))
+            pass(600)
+            press("Play Next", hasText("Play Next") and hasClickAction())
+        }
+        playAlbumNext("Album A")
+        assertEquals("with an empty queue", noneHere, model.notice.value)
+        assertFalse(model.musicState.value.hasQueue)
+
+        model.openMusicLibrary(ListenTab.Tracks)
+        pass(600)
+        tapSong(3)
+        await("Song 3 plays") { playing("B-3") }
+        playAlbumNext("Album A")
+        assertEquals("while a song plays", noneHere, model.notice.value)
+        playAlbumNext("Album B")
+        assertEquals("a song that a device may have", "Playing Album B next", model.notice.value)
     }
 
     @Test fun aSongIsNotLoadedAheadOnceNobodyHasIt() {

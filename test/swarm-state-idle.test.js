@@ -331,6 +331,10 @@ test('the HTTP API does not say when a file was looked up', async (t) => {
     status: () => ({ peers: 0 }),
     search: async () => [entry],
     openUri: async () => ({ action: 'watch', entry }),
+    findEntry: async () => ({ blobs: 'a'.repeat(64), blob: {}, size: 10 }),
+    streamUrl: () => entry.streamUrl,
+    heldBytes: async () => 0,
+    entryHealth: () => ({ open: false, peers: 2, lookupStartedAt: 1 }),
     blobServer: {}
   }
   const api = createApi({ node, acquirer: null, cast: null, mirror: null, apiToken: null })
@@ -349,6 +353,8 @@ test('the HTTP API does not say when a file was looked up', async (t) => {
   })
   const { lookedUpAt: _, ...rest } = entry
   assert.deepEqual(await res.json(), { action: 'watch', entry: rest }, '/v1/open')
+  const info = await fetch(`http://127.0.0.1:${api.address().port}/v1/entries/info?key=k`)
+  assert.deepEqual((await info.json()).health, { open: false, peers: 2 }, '/v1/entries/info')
 })
 
 test('a lookup that fails is idle at once', { timeout: 180_000 }, async (t) => {

@@ -849,7 +849,8 @@ export function createApi(state) {
       return {
         media,
         mediaDeferred: !readable,
-        ...(trusted ? { health: n.entryHealth(entry) } : {})
+        // `lookupStartedAt` stays on the device, as `lookedUpAt` does; JSON leaves an undefined field out.
+        ...(trusted ? { health: { ...n.entryHealth(entry), lookupStartedAt: undefined } } : {})
       }
     }
     // One entry by `key`, every track of an album by `seriesKey`, or a list of `ids`, in one request (owner only:

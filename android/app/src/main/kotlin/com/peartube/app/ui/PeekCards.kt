@@ -491,10 +491,7 @@ private fun LibraryAlbumPeekContent(
                     icon = QueueMusicIcon,
                     enabled = tracks.isNotEmpty(),
                     onClick = {
-                        if (tracks.isNotEmpty()) {
-                            model.music.playNext(tracks, albumTitle)
-                            model.notice.value = "Playing $albumTitle next"
-                        }
+                        if (model.music.playNext(tracks, albumTitle)) model.notice.value = "Playing $albumTitle next"
                         onDismiss()
                     },
                     modifier = Modifier.weight(1f),

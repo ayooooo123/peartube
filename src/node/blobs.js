@@ -8,11 +8,19 @@ import { createBlobRangeServer } from '../blob-server.js'
 import b4a from 'b4a'
 import { createHash } from 'node:crypto'
 import { pipelinePromise, Readable, Transform } from 'streamx'
-import { readdirSync, readFileSync, statfsSync, statSync, writeFileSync } from 'node:fs'
+import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { unwrapVideoKey, wrapVideoKey } from '../mnemonic.js'
 import { logger } from '#logger'
 import { findQuarantineBackup, readJsonState, writeJsonState } from '../state-file.js'
+import {
+  DEFAULT_STREAM_BYTES_PER_SEC,
+  evictPlan,
+  freeDiskBytes,
+  SETTLING_MS,
+  STREAM_FLOOR_BYTES,
+  trimDue
+} from '../stream-trim.js'
 import { validateJobList } from '../acquire-jobs.js'
 import { createKeptCopies, KEPT_UNKNOWN, listedByThisDevice } from './kept-copies.js'
 import { collectKnownSystemDiscs } from './storage-breakdown.js'
@@ -845,12 +853,7 @@ export async function createBlobs(ctx) {
   // filled it): the ceiling then shrinks the cache to give the space back, even below the budget.
   const CACHE_DISK_RESERVE = 2 * 1024 * 1024 * 1024
   function cacheFloorBytes() {
-    try {
-      const st = statfsSync(storage)
-      return Number(st.bavail) * Number(st.bsize) - CACHE_DISK_RESERVE
-    } catch {
-      return Infinity
-    }
+    return freeDiskBytes(storage) - CACHE_DISK_RESERVE
   }
   // A failed eviction makes no room. Only credit observed free space and the remaining cache budget.
   function cacheRoomBytes() {
@@ -866,8 +869,64 @@ export async function createBlobs(ctx) {
   const encryptedBlobs = new Map() // blobsHex -> { source, epoch, wrappedKey }
   const unlockedVideoKeys = new Map() // blobsHex -> Buffer(32)
   let mediaSessions = null
+  let mediaTimer = null
   const registerMediaSessions = (mgr) => {
     mediaSessions = mgr
+    clearInterval(mediaTimer)
+    if (!mgr || ctx.life.closing) return
+    const tend = mediaTender(mgr)
+    mediaTimer = setInterval(() => {
+      tend().catch((err) => logger.debug('blobs media cache pass failed:', err?.message || err))
+    }, 1000)
+    mediaTimer.unref?.()
+  }
+
+  // The cache rules for films that play inside the app, once a second and also while they are paused: an open film is
+  // trimmed as a cast is (src/stream-trim.js), and a film whose player closed is plain cache.
+  function mediaTender(mgr) {
+    const open = new Map() // hex -> { openedAt, trimmedAt }
+    const closed = new Set()
+    let justClosed = false
+    let busy = false
+    return async () => {
+      if (busy || mgr.suspended || ctx.life.closing) return
+      busy = true
+      try {
+        const playing = mgr.streamingHexes()
+        for (const hex of playing) closed.delete(hex)
+        for (const hex of open.keys()) if (!playing.has(hex)) open.delete(hex)
+        // One tick later, so the reads of the closed player have ended.
+        if (justClosed) {
+          justClosed = false
+          while (ceilingPass) await ceilingPass
+          await enforceCacheCeiling({ closed })
+        }
+        for (const hex of mgr.takeClosed()) {
+          if (playing.has(hex)) continue
+          closed.add(hex)
+          justClosed = true
+        }
+        for (const hex of playing) {
+          const now = Date.now()
+          if (!open.has(hex)) open.set(hex, { openedAt: now, trimmedAt: now })
+          const seen = open.get(hex)
+          const free = freeDiskBytes(storage)
+          const settling = now - seen.openedAt < SETTLING_MS
+          if ((settling && free >= STREAM_FLOOR_BYTES) || !trimDue(free, now - seen.trimmedAt)) {
+            continue
+          }
+          const playheadByte = mgr.streamProgress().get(hex)
+          const core = blobCores.get(hex)
+          const plan = evictPlan(free, DEFAULT_STREAM_BYTES_PER_SEC)
+          if (!plan || !core?.opened || playheadByte === undefined) continue
+          seen.trimmedAt = now
+          const blob = { blockOffset: 0, blockLength: core.length, byteLength: core.byteLength }
+          await evictBehind(hex, blob, { playheadByte, ...plan })
+        }
+      } finally {
+        busy = false
+      }
+    }
   }
   // Readers outside the blob server and the media sessions (the cast receiver's HTTP route) count here, so the cache
   // ceiling, clears and the blob garbage pass see every film being read.
@@ -1976,7 +2035,8 @@ export async function createBlobs(ctx) {
     ceilingTimer.unref?.()
   }
 
-  async function enforceCacheCeiling({ keepHex = null } = {}) {
+  // A film in `closed` was read recently, but its player is gone.
+  async function enforceCacheCeiling({ keepHex = null, closed = null } = {}) {
     if (ceilingPass) return ceilingPass
     ceilingPass = (async () => {
       await hydrateCachedLru().catch((err) => {
@@ -2008,7 +2068,7 @@ export async function createBlobs(ctx) {
       // not name it, recency is the only honest signal, and a film that has
       // actually been read must never be cleared from the head mid-playback.
       const freshest = [...lastUsedAt.entries()]
-        .filter(([hex]) => blobCores.has(hex))
+        .filter(([hex]) => blobCores.has(hex) && !closed?.has(hex))
         .sort((a, b) => b[1] - a[1])[0]?.[0]
       // An explicit keepHex comes from playback start and is protected
       // outright; without one, only an open, recently-served film is protected
@@ -3107,6 +3167,7 @@ export async function createBlobs(ctx) {
       blobGarbageTimer = null
       clearTimeout(cacheBootTimer)
       cacheBootTimer = null
+      clearInterval(mediaTimer)
       clearTimeout(pinBootTimer)
       pinBootTimer = null
       clearTimeout(pinRetryTimer)

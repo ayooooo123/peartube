@@ -179,6 +179,7 @@ export function createMediaSessionManager(opts = {}) {
   const stallGuard = createStallGuard({ stallMs })
   const sessions = new Map() // handle -> session record
   const progress = new Map() // hex -> farthest byte served
+  let closed = new Set() // hexes whose player closed since the last takeClosed()
 
   function streamingHexes() {
     const out = new Set()
@@ -190,6 +191,12 @@ export function createMediaSessionManager(opts = {}) {
 
   function streamProgress() {
     return progress
+  }
+
+  function takeClosed() {
+    const out = closed
+    closed = new Set()
+    return out
   }
 
   async function openP2p(req) {
@@ -433,6 +440,7 @@ export function createMediaSessionManager(opts = {}) {
     const session = sessions.get(Number(handle))
     if (!session) return { ok: false }
     sessions.delete(session.handle)
+    if (session.hex && !session.probe) closed.add(session.hex)
     for (const abortRead of [...session.activeReads]) abortRead()
     session.activeReads.clear()
     if (session.core)
@@ -491,6 +499,7 @@ export function createMediaSessionManager(opts = {}) {
     suspend,
     resume,
     streamingHexes,
-    streamProgress
+    streamProgress,
+    takeClosed
   }
 }

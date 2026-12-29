@@ -829,6 +829,21 @@ pub async fn open_after_saves<S: Future<Output = ()> + Unpin>(
     saves
 }
 
+/// The films whose newest position is not in the account, with its time.
+#[derive(Default)]
+pub struct Unsaved(HashMap<String, u64>);
+
+impl Unsaved {
+    pub fn sent(&mut self, _film: &str, _at: u64) {}
+
+    pub fn saved(&mut self, _film: &str, _at: u64) {}
+
+    /// Whether another account may open, now that every save has an answer.
+    pub fn may_switch(&mut self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// Whether another account opens now: as long as a clone of the inner value is held.
 #[derive(Default)]
 pub struct AccountSwitch(pub Rc<()>);
@@ -1226,6 +1241,39 @@ mod tests {
         assert!(left.is_empty());
         assert_eq!(*steps.borrow(), ["code used", "account opened"]);
         assert_eq!(settings.borrow().tracker, "channel-b");
+    }
+
+    // A save that fails is one that was sent and is never reported as saved.
+    #[test]
+    fn a_failed_save_refuses_the_other_account_once() {
+        let mut unsaved = Unsaved::default();
+        assert!(unsaved.may_switch(), "nothing was sent");
+        unsaved.sent("one", 1_000);
+        assert!(!unsaved.may_switch(), "it failed");
+        assert!(unsaved.may_switch(), "the person goes on without it");
+    }
+
+    #[test]
+    fn only_the_newest_save_of_a_film_counts() {
+        let mut unsaved = Unsaved::default();
+        unsaved.sent("one", 1_000);
+        unsaved.sent("one", 2_000);
+        unsaved.saved("one", 1_000);
+        assert!(!unsaved.may_switch(), "the older one was saved, the newest failed");
+
+        unsaved.sent("one", 3_000);
+        unsaved.sent("one", 4_000);
+        unsaved.saved("one", 4_000);
+        assert!(unsaved.may_switch(), "the older one failed, the newest was saved");
+    }
+
+    #[test]
+    fn the_save_of_another_film_does_not_make_up_for_a_failed_one() {
+        let mut unsaved = Unsaved::default();
+        unsaved.sent("one", 1_000);
+        unsaved.sent("two", 1_000);
+        unsaved.saved("two", 1_000);
+        assert!(!unsaved.may_switch());
     }
 
     #[test]

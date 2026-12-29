@@ -681,7 +681,6 @@ export async function createBlobs(ctx) {
   const pinQueue = []
   let pinRetryTimer = null
   let pinBootTimer = null
-  let pinGrowth = 0
   function queuePinDownload(key) {
     if (ctx.life.closing || pinJobs.has(key) || pinQueue.includes(key)) return
     pinQueue.push(key)
@@ -739,19 +738,12 @@ export async function createBlobs(ctx) {
     }
     if (job.stopped || ctx.life.closing) return true
     let lastProgressAt = Date.now()
-    const onDownload = (index, byteLength) => {
+    const onDownload = () => {
       lastProgressAt = Date.now()
-      if (cacheFloorBytes() < BLOB_BLOCK_SIZE) job.range?.destroy()
-      // With an unlimited budget the growth trigger never fires, so downloads check the disk themselves.
-      if (cacheMaxBytes > 0) return
-      pinGrowth += Number.isFinite(byteLength) && byteLength > 0 ? byteLength : BLOB_BLOCK_SIZE
-      if (pinGrowth >= 256 * 1024 * 1024) {
-        pinGrowth = 0
-        scheduleCeiling()
-      }
+      if (diskIsLow()) job.range?.destroy()
     }
     core.on('download', onDownload)
-    if (cacheFloorBytes() < BLOB_BLOCK_SIZE) {
+    if (diskIsLow()) {
       core.off('download', onDownload)
       return false
     }
@@ -929,6 +921,7 @@ export async function createBlobs(ctx) {
   function cacheFloorBytes() {
     return freeDiskBytes(storage) - CACHE_DISK_RESERVE
   }
+  const diskIsLow = () => cacheFloorBytes() < BLOB_BLOCK_SIZE
   // A failed eviction makes no room. Only credit observed free space and the remaining cache budget.
   function cacheRoomBytes() {
     const budget = cacheMaxBytes > 0 ? cacheMaxBytes - streamedTotalBytes() : Infinity
@@ -950,7 +943,7 @@ export async function createBlobs(ctx) {
     if (!mgr || ctx.life.closing) return
     const tend = mediaTender(mgr)
     mediaTimer = setInterval(() => {
-      if (cacheMaxBytes > 0) countTorrentGrowth()
+      countTorrentGrowth()
       tend().catch((err) => logger.debug('blobs media cache pass failed:', err?.message || err))
     }, 1000)
     mediaTimer.unref?.()
@@ -1369,7 +1362,7 @@ export async function createBlobs(ctx) {
       // A 4K remux pulls gigabytes in seconds, so growth is bounded between
       // passes instead of only when playback starts.
       cacheGrowth += Number.isFinite(byteLength) && byteLength > 0 ? byteLength : 1 << 19
-      if (cacheMaxBytes > 0 && cacheGrowth >= growthStep()) {
+      if (cacheGrowth >= growthStep()) {
         cacheGrowth = 0
         scheduleCeiling()
       }
@@ -2125,9 +2118,9 @@ export async function createBlobs(ctx) {
   }
 
   function scheduleCeiling(opts = {}) {
-    if (ctx.life.closing) return
-    if (!(cacheMaxBytes > 0) && pinJobs.size === 0) return
-    if (ceilingTimer) return
+    if (ctx.life.closing || ceilingTimer) return
+    // A low disk starts a pass whatever the cap is, also when there is none.
+    if (!(cacheMaxBytes > 0) && !diskIsLow()) return
     ceilingTimer = setTimeout(() => {
       ceilingTimer = null
       enforceCacheCeiling(opts).catch(() => {})
@@ -2156,7 +2149,7 @@ export async function createBlobs(ctx) {
       const withinLimit = () => {
         torrentCounted = torrentCache.bytes()
         total = cachedTotalBytes() + torrentCounted
-        const spare = cacheFloorBytes()
+        const spare = cacheFloorBytes() - BLOB_BLOCK_SIZE
         const diskLimit = Number.isFinite(spare) ? Math.max(0, total + spare) : Infinity
         limit = budget > 0 ? Math.min(budget, diskLimit) : diskLimit
         return total <= limit

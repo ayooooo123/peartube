@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, randomBytes } from 'node:crypto'
-import {
+import fs, {
   cpSync,
   existsSync,
   mkdirSync,
@@ -13,6 +13,7 @@ import {
   statSync,
   writeFileSync
 } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { Readable } from 'node:stream'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -514,6 +515,46 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
     assert.ok(torrentLeft(), 'the torrent plays')
     await close()
   })
+
+  const grows = {
+    'a film that opens': ({ film }) => film(),
+    'a download': async ({ film, low }) => {
+      const core = await film()
+      low()
+      core.emit('download', 0, 1e9, null)
+    },
+    'a torrent that grows': ({ pieces }) => {
+      pieces.bytes = 1e9
+    }
+  }
+  for (const [what, grow] of Object.entries(grows)) {
+    await t.test(`${what} on a full disk frees streamed films without a cap`, async (t) => {
+      const { node, torrents, pieces } = await openTorrents(copy())
+      const whole = await digests(node, saved)
+      openMedia(node)
+      await torrents.resolveMagnet('magnet:')
+      assert.equal(node.setCacheMaxBytes(0), 0)
+      const low = () => {
+        t.mock.method(fs, 'statfsSync', () => ({ bavail: 1, bsize: 4096 }))
+        syncBuiltinESMExports()
+      }
+      t.after(() => {
+        t.mock.restoreAll()
+        syncBuiltinESMExports()
+      })
+      if (what !== 'a download') low()
+      await grow({ film: () => node.blobCore(cached.streamed), low, pieces })
+      const other = node.store.get({ key: Buffer.from(cached.gone, 'hex'), active: false })
+      await other.ready()
+      for (let i = 0; i < 60 && (await other.count(0, other.length)) > 0; i++) {
+        await new Promise((r) => setTimeout(r, 100))
+      }
+      assert.equal(await other.count(0, other.length), 0, 'the pass freed the other film')
+      await other.close()
+      assert.deepEqual(await digests(node, saved), whole)
+      await close()
+    })
+  }
 
   for (const call of ['resolveMagnet', 'readRange']) {
     await t.test(`a cleanup during ${call} leaves the engine open`, async () => {

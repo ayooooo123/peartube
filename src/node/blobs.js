@@ -131,6 +131,7 @@ export async function createBlobs(ctx) {
   function pruneStaleCacheEntry(hex) {
     cachedBlobs.delete(hex)
     cachedByDiscovery.delete(blobDisc(hex).hex)
+    server?.forgetPosition(hex)
     if (!isHeld(hex) && lastUsedAt.delete(hex)) scheduleLruFlush()
   }
   async function lookupCoreInfo(hex) {
@@ -911,6 +912,7 @@ export async function createBlobs(ctx) {
   function countTorrentGrowth() {
     const bytes = torrentCache.bytes()
     torrentCounted = Math.min(torrentCounted, bytes)
+    diskReadFor.bytes = Math.min(diskReadFor.bytes, bytes)
     if (bytes - torrentCounted < growthStep()) return
     if (!(cacheMaxBytes > 0)) {
       const now = Date.now()
@@ -1863,7 +1865,8 @@ export async function createBlobs(ctx) {
       playheadByte = 0,
       keepBehindBytes = 64 * 1024 * 1024,
       maxBytes = Infinity,
-      film = playingFilm(blobsHex)
+      film = playingFilm(blobsHex),
+      stopped = false // no player: `playheadByte` is where the last one stopped
     } = {}
   ) {
     if (
@@ -1891,6 +1894,8 @@ export async function createBlobs(ctx) {
       const films = openFilms(blobsHex)
       const http = httpPositions(blobsHex).map((position) => ({ blob, position }))
       if ((film && !films.includes(film)) || (overHttp && http.length === 0)) return true
+      // The place of a new player that is no HTTP request may be unknown.
+      if (stopped && (films.length > 0 || openReads.has(blobsHex))) return true
       return [...films, ...http].some(
         ({ blob, position }) =>
           position !== undefined && blob.blockOffset + Math.floor(position / bs) - keepBlocks < end
@@ -2077,7 +2082,12 @@ export async function createBlobs(ctx) {
           try {
             const didClear = await clearDownloadedSpans(
               core,
-              () => ctx.life.closing || isOwnedBlob(hex) || isHeld(hex) || pendingKeep.has(hex)
+              () =>
+                ctx.life.closing ||
+                isOwnedBlob(hex) ||
+                isHeld(hex) ||
+                pendingKeep.has(hex) ||
+                (checkActive && isBlobActive(hex))
             )
             if (!didClear) return 0
           } finally {
@@ -2086,6 +2096,7 @@ export async function createBlobs(ctx) {
           if (isSlot) await syncBlockCounter(core)
         }
         recordCached(hex, core.length, core.byteLength, 0)
+        server?.forgetPosition(hex)
         if (!isHeld(hex) && !pendingKeep.has(hex) && lastUsedAt.delete(hex)) scheduleLruFlush()
         return clearedBytes
       } catch (err) {
@@ -2162,7 +2173,8 @@ export async function createBlobs(ctx) {
         total = cachedTotalBytes() + torrentCounted
         const spare = cacheFloorBytes() - BLOB_BLOCK_SIZE
         const diskLimit = Number.isFinite(spare) ? Math.max(0, total + spare) : Infinity
-        limit = budget > 0 ? Math.min(budget, diskLimit) : diskLimit
+        // Room for one block has to stay, as on the disk: without it the next read is refused.
+        limit = budget > 0 ? Math.max(0, Math.min(budget - BLOB_BLOCK_SIZE, diskLimit)) : diskLimit
         return total <= limit
       }
       if (withinLimit()) return { evicted: 0, cachedBytes: total }
@@ -2231,6 +2243,8 @@ export async function createBlobs(ctx) {
           const beforeTrim = total
           // A core may hold several films: only the one that plays is trimmed, and none if all are only open.
           const film = playingFilm(playing) || openFilms(playing)[0]
+          // Read now: a player may have closed since the pass began. A film that nobody played is not trimmed.
+          const overHttp = film ? null : server?.trimPosition(playing)
           await evictBehind(
             playing,
             film?.blob || {
@@ -2240,9 +2254,8 @@ export async function createBlobs(ctx) {
             },
             {
               film,
-              // Read now: a player may have closed since the pass began. Without a player nothing is trimmed.
-              playheadByte:
-                (film ? film.position : httpPositions(playing).sort((a, b) => a - b)[0]) || 0,
+              playheadByte: (film ? film.position : overHttp?.position) || 0,
+              stopped: overHttp?.live === false,
               keepBehindBytes: keepBehind,
               maxBytes: Math.max(0, total - target)
             }
@@ -2383,6 +2396,7 @@ export async function createBlobs(ctx) {
             if (isSlot) await syncBlockCounter(core)
             const rem = core.length > 0 ? await core.count(0, core.length) : 0
             recordCached(entry.blobs, core.length, core.byteLength, rem)
+            server?.forgetPosition(entry.blobs)
             return bytes
           }
           return 0

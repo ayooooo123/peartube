@@ -107,6 +107,7 @@ export function createBlobRangeServer(store, opts = {}) {
   const activeStreams = new Set()
   const opening = new Set() // requests whose film is not open yet: { hex, position }
   const progress = new Map() // hex -> farthest byte read
+  const stoppedAt = new Map() // hex -> where the last player of a film stopped
   let listeningPromise = null
   let closingPromise = null
   let suspended = false
@@ -124,7 +125,7 @@ export function createBlobRangeServer(store, opts = {}) {
     // one, or a playing film would be truncated mid-request.
     streamingHexes() {
       const hexes = new Set()
-      for (const rec of activeStreams) if (rec?.hex) hexes.add(rec.hex)
+      for (const rec of [...activeStreams, ...opening]) if (rec?.hex) hexes.add(rec.hex)
       return hexes
     },
     // Farthest byte served per film.
@@ -137,6 +138,17 @@ export function createBlobRangeServer(store, opts = {}) {
       return [...activeStreams, ...opening]
         .filter((rec) => rec.hex === hex && rec.position !== undefined)
         .map((rec) => rec.position)
+    },
+    // Where a trim may start: the earliest player or, between two requests of one player, where the last one stopped.
+    // An arriving request may still be refused: it can only hold the trim back. Without a player: null.
+    trimPosition(hex) {
+      const live = [...activeStreams].some((rec) => rec.hex === hex && rec.position !== undefined)
+      const stopped = live ? undefined : stoppedAt.get(hex)
+      if (!live && stopped === undefined) return null
+      return { position: Math.min(stopped ?? Infinity, ...server.readPositions(hex)), live }
+    },
+    forgetPosition(hex) {
+      stoppedAt.delete(hex)
     },
     listen() {
       if (listeningPromise) return listeningPromise
@@ -261,6 +273,7 @@ export function createBlobRangeServer(store, opts = {}) {
       position: info.probe || info.head ? undefined : Math.max(0, from || 0)
     }
     opening.add(request)
+    info.request = request
     serveBlob(info, req, res)
       .catch(() => {
         if (!res.destroyed) res.destroy()
@@ -293,7 +306,10 @@ export function createBlobRangeServer(store, opts = {}) {
       }
       if (res.destroyed) return
       const { blob: copyBlob, ...open } = resolved
-      if (copyBlob) info = { ...info, key: open.key, blob: copyBlob }
+      if (copyBlob) {
+        info = { ...info, key: open.key, blob: copyBlob }
+        info.request.hex = b4a.toString(open.key, 'hex')
+      }
       if (open.active && opts.onwait) open.onwait = opts.onwait
       core = store.get(open)
       onEarlyClose = () => core.close().catch(noop)
@@ -453,7 +469,7 @@ export function createBlobRangeServer(store, opts = {}) {
     const cleanup = (abortRes) => {
       if (!done) {
         done = true
-        activeStreams.delete(streamRec)
+        leave()
         if (dlRange) {
           dlRange.destroy()
           dlRange = null
@@ -472,6 +488,10 @@ export function createBlobRangeServer(store, opts = {}) {
     }
     activeStreams.add(streamRec)
     let served = 0
+    const leave = () => {
+      if (activeStreams.delete(streamRec) && served > 0 && !info.probe)
+        stoppedAt.set(hex, streamRec.position)
+    }
     advanceWindow()
 
     rs.on('data', (chunk) => {
@@ -494,7 +514,7 @@ export function createBlobRangeServer(store, opts = {}) {
         dlRange.destroy()
         dlRange = null
       }
-      activeStreams.delete(streamRec)
+      leave()
       res.end()
     })
     rs.once('error', () => cleanup(true))

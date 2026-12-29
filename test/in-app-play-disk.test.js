@@ -11,6 +11,8 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import c from 'compact-encoding'
 import Corestore from 'corestore'
+import Hypercore from 'hypercore'
+import hypercoreCrypto from 'hypercore-crypto'
 import { createNode } from '../src/index.js'
 import { blobSpecEncoding, createMediaSessionManager } from '../src/media-session.js'
 import { BLOB_BLOCK_SIZE, formatWatchUri } from '../src/protocol.js'
@@ -94,11 +96,19 @@ async function openTv(t, films, opts = {}) {
   })
   node.registerMediaSessions(media)
 
-  const from = writer.replicate(true)
-  const to = node.store.replicate(false)
-  from.on('error', () => {})
-  to.on('error', () => {})
-  from.pipe(to).pipe(from)
+  // Connects the writer, which has every film, and returns how to cut it off.
+  const connect = () => {
+    const from = writer.replicate(true)
+    const to = node.store.replicate(false)
+    from.on('error', () => {})
+    to.on('error', () => {})
+    from.pipe(to).pipe(from)
+    return () => {
+      from.destroy()
+      to.destroy()
+    }
+  }
+  const cut = connect()
   for (const [name, { blobs, blob }] of Object.entries(refs)) {
     const core = node.store.get({ key: Buffer.from(blobs, 'hex') })
     await core.ready()
@@ -108,9 +118,8 @@ async function openTv(t, films, opts = {}) {
     await core.download({ start: 0, end, linear: true }).done()
     await core.close()
   }
-  from.destroy()
-  to.destroy()
-  return { node, media, refs, disk, storage }
+  cut()
+  return { node, media, refs, disk, storage, connect }
 }
 
 // Plays from the start to `blocks` blocks, then waits there with the film open, as a paused player does.
@@ -184,9 +193,39 @@ const httpPlays = {
     await read(300, 1)
     return { needed: 100, trimmed: true }
   },
-  'a film without a player stays whole': async ({ read }) => {
+  'a film that nobody played stays whole': async () => ({ needed: 0, trimmed: false }),
+  'a player that stopped gives back what is behind its place': async ({ read }) => {
+    const first = await read(0, 400)
+    await first()
+    const last = await read(100, 1)
+    await last()
+    return { needed: 100, trimmed: true }
+  },
+  'a request that is refused gives nothing back': async ({ read, refuse }) => {
+    const close = await read(0, 100)
+    await close()
+    return { needed: 100, trimmed: true, after: await refuse() }
+  },
+  'a stopped player does not count once a cast reads the film': async ({ node, film, read }) => {
     const close = await read(0, 400)
     await close()
+    node.trackRead(film.blobs)
+    return { needed: 0, trimmed: false }
+  },
+  'a stopped player does not count once the film was cleared': async ({
+    node,
+    film,
+    read,
+    connect
+  }) => {
+    const close = await read(0, 400)
+    await close()
+    await node.clearCache(null)
+    assert.equal(await held(node, film), 0)
+    const cut = connect()
+    const core = await node.blobCore(film.blobs)
+    await core.download({ start: 0, end: 512, linear: true }).done()
+    cut()
     return { needed: 0, trimmed: false }
   },
   'a seek back during the trim stops it': async ({ read, onClear }) => {
@@ -206,7 +245,7 @@ const httpPlays = {
 }
 for (const [what, run] of Object.entries(httpPlays)) {
   test(`over HTTP on a full disk, ${what}`, { timeout: 180_000 }, async (t) => {
-    const { node, refs, disk } = await openTv(t, { film: 512 }, { streamServer: true })
+    const { node, refs, disk, connect } = await openTv(t, { film: 512 }, { streamServer: true })
     const { film } = refs
     const core = await node.blobCore(film.blobs)
     const { clear } = core
@@ -218,7 +257,32 @@ for (const [what, run] of Object.entries(httpPlays)) {
       }
     }
     const read = (from, blocks) => readHttp(node, film, from, blocks)
-    const { needed, trimmed, after } = await run({ read, onClear })
+    // Asks for a place past the end, and returns while the server still opens the film for it.
+    const refuse = async () => {
+      const { ready } = Hypercore.prototype
+      let release
+      const held = new Promise((resolve) => (release = resolve))
+      let answer
+      await new Promise((opening) => {
+        Hypercore.prototype.ready = async function () {
+          Hypercore.prototype.ready = ready
+          opening()
+          await held
+          return ready.call(this)
+        }
+        const headers = { range: `bytes=${600 * BLOB_BLOCK_SIZE}-` }
+        answer = new Promise((resolve, reject) => {
+          http.get(node.streamUrl(film), { headers, agent: false }, resolve).once('error', reject)
+        })
+      })
+      return async () => {
+        release()
+        const res = await answer
+        res.resume()
+        assert.equal(res.statusCode, 416)
+      }
+    }
+    const { needed, trimmed, after } = await run({ node, film, connect, read, onClear, refuse })
     disk.free = 900 * MiB
     await node.enforceCacheCeiling({ keepHex: film.blobs })
     assert.equal(await held(node, film, needed), 512 - needed, 'what a player still needs')
@@ -226,6 +290,63 @@ for (const [what, run] of Object.entries(httpPlays)) {
     await after?.()
   })
 }
+
+// One request for each 16 MiB, as some players read. The cap pass runs when none is open.
+test(
+  'a film larger than the cap plays to its end over short requests',
+  { timeout: 180_000 },
+  async (t) => {
+    const { node, refs, connect } = await openTv(t, { film: 512 }, { streamServer: true })
+    const { film } = refs
+    await node.clearCache(null)
+    assert.equal(await held(node, film), 0)
+    node.setCacheMaxBytes(128 * MiB)
+    t.after(connect())
+    const step = 16 * MiB
+    for (let from = 0; from < film.size; from += step) {
+      const headers = { range: `bytes=${from}-${from + step - 1}` }
+      const got = await new Promise((resolve) => {
+        const req = http.get(node.streamUrl(film), { headers, agent: false }, (res) => {
+          let bytes = 0
+          res.on('data', (chunk) => (bytes += chunk.length))
+          res.once('end', () => resolve(bytes))
+          res.once('error', () => resolve(bytes))
+        })
+        req.once('error', () => resolve(0))
+      })
+      assert.equal(got, step, `the request at ${from / MiB} MiB is answered whole`)
+      await node.enforceCacheCeiling()
+    }
+  }
+)
+
+test(
+  'a request for an idle film stops the cleanup that is about to clear it',
+  { timeout: 180_000 },
+  async (t) => {
+    const films = { film: 64, idle: 64 }
+    const { node, refs, disk } = await openTv(t, films, { streamServer: true })
+    await node.blobCore(refs.film.blobs)
+    await node.enforceCacheCeiling({ keepHex: refs.film.blobs })
+    const { storage } = node.store
+    const { getInfo } = storage
+    const idle = hypercoreCrypto.discoveryKey(Buffer.from(refs.idle.blobs, 'hex'))
+    let play = null
+    storage.getInfo = async (discoveryKey, ...rest) => {
+      const info = await getInfo.call(storage, discoveryKey, ...rest)
+      if (!play && idle.equals(discoveryKey)) {
+        play = readHttp(node, refs.idle, 0, 1).catch((err) => err)
+        await sleep(500)
+      }
+      return info
+    }
+    disk.free = 900 * MiB
+    await node.enforceCacheCeiling({ keepHex: refs.film.blobs })
+    assert.ok(play, 'the cleanup came to the idle film')
+    assert.equal(await held(node, refs.idle), 64, 'the film that is asked for stays whole')
+    await play
+  }
+)
 
 test('a film paused in the app is trimmed like a cast', { timeout: 180_000 }, async (t) => {
   // Blob files go only when all of a file is dead, so the film is several files long.

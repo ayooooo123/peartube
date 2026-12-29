@@ -481,8 +481,8 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
       })
       return (await Promise.all(blocks)).filter((count) => count > 0).length
     }
-    // Two films and the torrent have the same size, and the cap has room for two of the three.
-    node.setCacheMaxBytes(2.4 * BYTES)
+    // Two films and the torrent have the same size, and the cap has room for two of the three and one block.
+    node.setCacheMaxBytes(2.6 * BYTES)
     const remove = holdDelete(t)
     const running = node.enforceCacheCeiling()
     await remove.held
@@ -563,6 +563,11 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
     },
     'after more growth': (t, pieces) => {
       pieces.bytes += 256 * 1024 * 1024
+    },
+    'after it shrank and grew again': async (t, pieces) => {
+      pieces.bytes = 0
+      await new Promise((r) => setTimeout(r, 1500))
+      pieces.bytes = 300 * 1024 * 1024
     }
   }
   for (const [when, wait] of Object.entries(later)) {
@@ -589,7 +594,7 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
       // One for the growth, and one when the start of the node opens a film.
       assert.ok(reads === 1 || reads === 2, `${reads} disk reads in five seconds`)
       low = true
-      wait(t, pieces)
+      await wait(t, pieces)
       const film = node.store.get({ key: Buffer.from(cached.streamed, 'hex'), active: false })
       await film.ready()
       for (let i = 0; i < 60 && (await film.count(0, film.length)) > 0; i++) {

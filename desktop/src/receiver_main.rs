@@ -64,7 +64,7 @@ use crate::receiver_overlays::{serialize_debrid, serialize_indexer, serialize_us
 use crate::receiver_screens::{DISCOVER_LISTS, HomeCardItem};
 use crate::receiver_state::{
     ACCOUNT_CONTENT_LEN, AccountSwitch, DpadDir, DpadNavState, EscapeAction, FilmSaves, KEEP_SECRET, LibraryFilter,
-    PROVIDERS_CONTENT_LEN, PlaybackOrigin, SearchContentSlot, SourcesOverlayAction, StartMode, TvFocusZone,
+    PROVIDERS_CONTENT_LEN, PlaybackOrigin, SearchContentSlot, SourcesOverlayAction, StartMode, TvFocusZone, Unsaved,
     TvLink, TvMusicPlayer, TvOverlay, TvSourcesPickerState, TvTab, TvTitleDetailState, TvTrackItem,
     TvWatchProgress, add_account_history, build_home_relay_test_config, build_save_request,
     build_sources_overlay_actions, canonical_media_id, detect_image_format, discover_browse_args,
@@ -79,6 +79,9 @@ use crate::video::VideoView;
 
 const PLAYER_CONTEXT: &str = "TvPlayer";
 const SHOW_HUD: Duration = Duration::from_secs(4);
+const SWITCHING: &str = "This TV is being linked or restarted. Try again when that is done.";
+const LINK_AGAIN: &str = "The last position of a film could not be saved. Link again to go on without it.";
+const APPLY_AGAIN: &str = "The last position of a film could not be saved. Apply the settings again to go on without it.";
 
 struct VideoOpenArgs {
     url: String,
@@ -240,6 +243,7 @@ pub(crate) struct TvReceiverApp {
     pub(crate) film_saves: FilmSaves,
     /// The positions on their way to the account.
     saves: Vec<Task<()>>,
+    unsaved: Unsaved,
     switch: AccountSwitch,
     /// The film that is looked up, to play it.
     opening: Task<()>,
@@ -429,6 +433,7 @@ impl TvReceiverApp {
             last_watch_saved: Instant::now(),
             film_saves: FilmSaves::default(),
             saves: Vec::new(),
+            unsaved: Unsaved::default(),
             switch: AccountSwitch::default(),
             opening: Task::ready(()),
             music: TvMusicPlayer::default(),
@@ -1533,7 +1538,7 @@ impl TvReceiverApp {
         cx: &mut Context<Self>,
     ) {
         if args.origin == PlaybackOrigin::LocalOrExternal && self.switch.running() {
-            self.set_notice("This TV is being linked. Start the film when that is done.", cx);
+            self.set_notice(SWITCHING, cx);
             return;
         }
         self.music.pause_for_video();
@@ -1800,15 +1805,14 @@ impl TvReceiverApp {
         self.watch_history.insert(id.clone(), row);
         save_watch_history(&DATA_DIR, &self.watch_history, &self.vault);
         if sends_history(self.link, &self.vault) {
+            self.unsaved.sent(&id, now_ms);
             self.saves.retain(|save| !save.is_ready());
-            self.saves.push(cx.background_executor().spawn(async move {
-                if let Ok(w) = worker() {
-                    let _ = w
-                        .account_put(
-                            &format!("watch:{key}"),
-                            json!({ "key": key, "id": id, "positionMs": pos_ms, "durationMs": dur_ms, "updatedAt": now_ms }),
-                        )
-                        .await;
+            self.saves.push(cx.spawn(async move |this, cx| {
+                let row = json!({ "key": key, "id": id, "positionMs": pos_ms, "durationMs": dur_ms, "updatedAt": now_ms });
+                if let Ok(w) = worker()
+                    && w.account_put(&format!("watch:{key}"), row).await.is_ok()
+                {
+                    let _ = this.update(cx, |this, _| this.unsaved.saved(&id, now_ms));
                 }
             }));
         }
@@ -2185,7 +2189,7 @@ impl TvReceiverApp {
         let boot = if linked { self.settings.clone() } else { guest_settings(&self.settings) };
         let dev_name = self.receiver_name.clone();
 
-        self.link_after_saves(window, cx, async move |this, cx| {
+        self.switch_after_saves(LINK_AGAIN, window, cx, async move |this, cx| {
             let Ok(w) = worker() else { return };
             let started = if !need_node {
                 Ok(())
@@ -2244,7 +2248,7 @@ impl TvReceiverApp {
         if !self.may_link(cx) {
             return;
         }
-        self.link_after_saves(window, cx, async move |this, cx| {
+        self.switch_after_saves(LINK_AGAIN, window, cx, async move |this, cx| {
             let res = match worker() {
                 Ok(w) => w.normalize_settings(json!({ "mnemonic": raw }), false).await,
                 Err(e) => Err(e),
@@ -2278,16 +2282,18 @@ impl TvReceiverApp {
         });
     }
 
-    /// Runs `link`, which can open another account, once the account of now has answered every save. If it does not in
-    /// 15 seconds, as long as the engine waits for one save, it stays open and nothing of the link is done: an invite
-    /// code works once. No film of this TV plays until the link ends. A cast can, it is never saved.
-    fn link_after_saves(
+    /// Runs `open`, which can open another account, once the account of now has answered every save. If it does not in
+    /// 15 seconds, as long as the engine waits for one save, it stays open and nothing of `open` is done: an invite
+    /// code works once. The same if a save failed, but only once: `again` says so. No film of this TV plays until
+    /// `open` ends. A cast can, it is never saved. Every start of an engine that runs already goes through here.
+    fn switch_after_saves(
         &mut self,
+        again: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
-        link: impl AsyncFnOnce(WeakEntity<Self>, &mut AsyncWindowContext) + 'static,
+        open: impl AsyncFnOnce(WeakEntity<Self>, &mut AsyncWindowContext) + 'static,
     ) {
-        let Some(switch) = self.switch.begin() else { return };
+        let Some(switch) = self.switch.begin() else { return self.set_notice(SWITCHING, cx) };
         self.pair_busy = true;
         self.pair_error = None;
         if self.active_entry.is_some() {
@@ -2297,14 +2303,21 @@ impl TvReceiverApp {
         let limit = cx.background_executor().timer(Duration::from_secs(15));
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let left = open_after_saves(saves, limit, async || link(this.clone(), cx).await).await;
-            if !left.is_empty() {
+            let mut refused = Some("The last position of a film is not saved yet, so nothing was changed. Try again.");
+            let left = open_after_saves(saves, limit, async || {
+                let opens = this.update(cx, |this, _| this.unsaved.may_switch()).unwrap_or(false);
+                refused = (!opens).then_some(again);
+                if opens {
+                    open(this.clone(), cx).await;
+                }
+            })
+            .await;
+            if let Some(text) = refused {
                 let _ = this.update(cx, |this, cx| {
-                    const UNSAVED: &str = "The last position of a film is not saved yet, so nothing was changed. Try again.";
                     this.saves = left;
                     this.pair_busy = false;
-                    this.pair_error = Some(UNSAVED.into());
-                    this.set_error(UNSAVED, cx);
+                    this.pair_error = Some(text.into());
+                    this.set_error(text, cx);
                 });
             }
             drop(switch);
@@ -2541,6 +2554,16 @@ impl TvReceiverApp {
             self.set_error(detail, cx);
             return;
         }
+        self.clear_error(cx);
+        self.clear_notice(cx);
+        self.switch_after_saves(APPLY_AGAIN, window, cx, async move |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| this.restart_engine(window, cx));
+        });
+    }
+
+    /// The other folder opens if this TV follows its first channel since the engine started.
+    fn restart_engine(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pair_busy = false;
         let prev_settings = self.settings.clone();
         let mut next = self.settings.clone();
         next.lan_discovery = self.net_lan;
@@ -2562,8 +2585,7 @@ impl TvReceiverApp {
             .api_url
             .clone()
             .or_else(|| self.info.as_ref().and_then(|i| i.api_url.clone()));
-        self.clear_error(cx);
-        self.clear_notice(cx);
+        let switch = self.switch.0.clone();
 
         cx.spawn_in(window, async move |this, cx| {
             let Ok(w) = worker() else { return };
@@ -2656,6 +2678,7 @@ impl TvReceiverApp {
                     }
                 }
             }
+            drop(switch);
         })
         .detach();
     }

@@ -834,13 +834,19 @@ pub async fn open_after_saves<S: Future<Output = ()> + Unpin>(
 pub struct Unsaved(HashMap<String, u64>);
 
 impl Unsaved {
-    pub fn sent(&mut self, _film: &str, _at: u64) {}
+    pub fn sent(&mut self, film: &str, at: u64) {
+        self.0.insert(film.to_string(), at);
+    }
 
-    pub fn saved(&mut self, _film: &str, _at: u64) {}
+    /// The answers can come in another order than the saves, so one for an older position changes nothing.
+    pub fn saved(&mut self, film: &str, at: u64) {
+        self.0.retain(|id, newest| id != film || *newest != at);
+    }
 
-    /// Whether another account may open, now that every save has an answer.
+    /// Whether another account may open, now that every save has an answer. What is left here failed. That refuses
+    /// once: the person then knows, and the next try goes on without it.
     pub fn may_switch(&mut self) -> bool {
-        self.0.is_empty()
+        std::mem::take(&mut self.0).is_empty()
     }
 }
 

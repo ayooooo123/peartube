@@ -13,12 +13,12 @@ use peartube::external_api::{
     CatalogTitleDetail, ExternalCandidate, ExternalSaveRequest, ExternalSearchResult,
     PlayTargetMeta,
 };
-use peartube::personal_files::{load_file, normalize_ts_ms, save_file, unchanged};
+use peartube::personal_files::{AccountCopy, load_file, normalize_ts_ms, remove_sealed, save_file, unchanged};
 use peartube::settings::Settings;
 pub use peartube::tv_music::{TvMusicPlayer, TvTrackItem};
 use peartube::worker::{AccountMergePlan, AccountState, AccountStorage, Entry, IdentityInfo, VaultStatus};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 pub const KEEP_SECRET: &str = "__KEEP__";
 
@@ -695,10 +695,11 @@ pub fn remove_watched(history: &mut HashMap<String, TvWatchProgress>, removed: &
     history.len() != before
 }
 
-/// The history row of a film that plays now.
+/// The history row of a film that plays now. The account refuses a row without a key, so one that is not in the library
+/// has its id as the key.
 pub fn watch_row(entry: &Entry, position_ms: u64, duration_ms: u64, updated_at: u64) -> TvWatchProgress {
     TvWatchProgress {
-        entry_key: entry.key.clone(),
+        entry_key: if entry.key.is_empty() { entry.id.clone() } else { entry.key.clone() },
         id: if entry.id.is_empty() { entry.key.clone() } else { entry.id.clone() },
         position_ms,
         duration_ms,
@@ -723,23 +724,32 @@ pub fn add_account_history(history: &mut HashMap<String, TvWatchProgress>, rows:
     changed
 }
 
-pub fn save_watch_history(dir: &Path, map: &HashMap<String, TvWatchProgress>, _vault: &VaultStatus) {
-    let _ = save_file(&dir.join("watch-history.json"), map);
+/// Writes the plain file. With a vault the history lives in memory and in the account, and what the file still holds
+/// from before stays until `remove_sealed_history`.
+pub fn save_watch_history(dir: &Path, map: &HashMap<String, TvWatchProgress>, vault: &VaultStatus) {
+    if !vault.configured {
+        let _ = save_file(&dir.join("watch-history.json"), map);
+    }
 }
 
-/// The vault to assume until the engine answers.
-pub fn vault_at_start(_storage: AccountStorage) -> VaultStatus {
-    VaultStatus::default()
+/// The vault to assume until the engine answers: a vault on the disk is locked at first.
+pub fn vault_at_start(storage: AccountStorage) -> VaultStatus {
+    let on_disk = storage != AccountStorage::Absent;
+    VaultStatus { configured: on_disk, locked: on_disk, ..Default::default() }
 }
 
-/// Whether a position that was watched here is sent to the account.
+/// Whether a position that was watched here is sent to the account. With a vault the account is its only home: while
+/// the vault is locked, the engine seals the row and adds it after the unlock.
 pub fn sends_history(link: TvLink, vault: &VaultStatus) -> bool {
-    link == TvLink::Linked && (!vault.configured || !vault.locked)
+    vault.configured || link == TvLink::Linked
 }
 
 /// Takes the rows that the account was read to hold, or to have removed, out of the plain file. `sent` is the history
 /// that the plan was made for.
-pub fn remove_sealed_history(_dir: &Path, _state: Option<&AccountState>, _plan: &AccountMergePlan, _sent: &Value) {}
+pub fn remove_sealed_history(dir: &Path, state: Option<&AccountState>, plan: &AccountMergePlan, sent: &Value) {
+    let state = AccountState { raw: state.map(|s| s.raw.clone()).unwrap_or_default(), ..Default::default() };
+    remove_sealed(dir, &AccountCopy::read(state, plan, &json!({ "watchHistory": sent })));
+}
 
 pub fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -827,7 +837,6 @@ pub fn matches_query_words(haystack: &str, query: &str) -> bool {
 mod tests {
     use super::*;
     use peartube::worker::ReceiverInfo;
-    use serde_json::json;
 
     #[test]
     fn a_removal_takes_out_only_the_rows_that_the_plan_knew() {

@@ -324,6 +324,81 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
     }
   }
 
+  // The addon is registered at boot, as on a phone, and its torrent starts and ends.
+  const openTorrents = async (storage) => {
+    const node = await open(storage)
+    registerTorrentAddon({
+      createTorrentEngine: () => {
+        let active = 0
+        let closed = false
+        const start = async () => {
+          if (closed) throw new Error('the engine is closed')
+          active = 1
+          return 'opened'
+        }
+        return {
+          status: () => ({ activeTorrents: active, cacheBytes: BYTES }),
+          updateConfig() {},
+          resolveMagnet: start,
+          readRange: start,
+          releaseSession: async () => {
+            active = 0
+          },
+          close() {
+            closed = true
+          }
+        }
+      }
+    })
+    await external.close()
+    const torrents = createEmbeddedTorrentResolver({ storage, getNode: () => phone })
+    external = createExternalStreaming({
+      storage,
+      getNode: () => phone,
+      nativeTorrentResolver: torrents
+    })
+    await external.applyNodeState()
+    return { node, torrents }
+  }
+
+  for (const [what, run] of Object.entries(clean)) {
+    await t.test(`${what} empties the torrent cache after the torrent ended`, async () => {
+      const { node, torrents } = await openTorrents(copy())
+      await torrents.resolveMagnet('magnet:')
+      await torrents.releaseSession('session')
+      await node.enforceCacheCeiling() // the pass that the release began
+      assert.ok(torrentLeft(), 'no cap is set yet')
+      await run(node)
+      assert.equal(torrentLeft(), false, 'the torrent cache is empty')
+      await close()
+    })
+  }
+
+  await t.test('the end of a torrent starts the cap', async () => {
+    const { node, torrents } = await openTorrents(copy())
+    await torrents.resolveMagnet('magnet:')
+    node.setCacheMaxBytes(1)
+    await node.enforceCacheCeiling()
+    assert.ok(torrentLeft(), 'the torrent plays')
+    await torrents.releaseSession('session')
+    // Well before the first pass that a new cap starts by itself, after 5 s.
+    for (let i = 0; i < 20 && torrentLeft(); i++) await new Promise((r) => setTimeout(r, 100))
+    assert.equal(torrentLeft(), false, 'the torrent cache is empty')
+    await close()
+  })
+
+  for (const call of ['resolveMagnet', 'readRange']) {
+    await t.test(`a cleanup during ${call} leaves the engine open`, async () => {
+      const { torrents } = await openTorrents(copy())
+      await torrents.init({ enabled: true }, {})
+      const opening = torrents[call]('id').catch((err) => err.message)
+      await torrents.clearCache()
+      assert.equal(await opening, 'opened')
+      assert.ok(torrentLeft())
+      await close()
+    })
+  }
+
   await t.test('the trim behind a player keeps a copy that only the log names', async () => {
     const node = await open(withList(['e'.repeat(64)]))
     await node.blobCore(ops.long.blobs)

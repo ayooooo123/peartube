@@ -51,7 +51,7 @@ export function createEmbeddedTorrentResolver({ storage, getConfig = null, getNo
   const cacheDir = join(storage, 'torrent-cache')
   let engine = null
   let loading = null
-  let resolving = 0
+  let opening = 0
   let idleBytes = null // the cache folder's size while no engine writes to it
   let closed = false
   let unavailable = false
@@ -97,11 +97,27 @@ export function createEmbeddedTorrentResolver({ storage, getConfig = null, getNo
           )
         unavailable = true
         return null
-      } finally {
-        loading = null
       }
     })()
+    // Not inside the task: a registered addon ends it before `loading` is set.
+    loading.finally(() => {
+      loading = null
+    })
     return loading
+  }
+
+  // Counted before the first await, so that no cleanup closes the engine in between.
+  async function useEngine(fn) {
+    opening++
+    try {
+      const eng = await ensureEngine()
+      if (!eng) {
+        throw Object.assign(new Error('Embedded BitTorrent engine is unavailable'), { status: 501 })
+      }
+      return await fn(eng)
+    } finally {
+      opening--
+    }
   }
 
   return {
@@ -123,25 +139,9 @@ export function createEmbeddedTorrentResolver({ storage, getConfig = null, getNo
       return engine.status()
     },
     httpPort: () => (engine && !closed ? engine.httpPort : 0),
-    async resolveMagnet(magnet, opts = {}) {
-      const eng = await ensureEngine()
-      if (!eng) {
-        throw Object.assign(new Error('Embedded BitTorrent engine is unavailable'), { status: 501 })
-      }
-      resolving++
-      try {
-        return await eng.resolveMagnet(magnet, opts)
-      } finally {
-        resolving--
-      }
-    },
-    async readRange(sessionId, start, endInclusive, opts = {}) {
-      const eng = await ensureEngine()
-      if (!eng) {
-        throw Object.assign(new Error('Embedded BitTorrent engine is unavailable'), { status: 501 })
-      }
-      return eng.readRange(sessionId, start, endInclusive, opts)
-    },
+    resolveMagnet: (magnet, opts = {}) => useEngine((eng) => eng.resolveMagnet(magnet, opts)),
+    readRange: (sessionId, start, endInclusive, opts = {}) =>
+      useEngine((eng) => eng.readRange(sessionId, start, endInclusive, opts)),
     async updateConfig(cfg, opts = null) {
       if (closed) return
       pendingCfg = cfg || null
@@ -158,6 +158,9 @@ export function createEmbeddedTorrentResolver({ storage, getConfig = null, getNo
     async releaseSession(sessionId) {
       if (!engine || closed || !sessionId) return
       await engine.releaseSession(sessionId).catch(() => {})
+      getNode?.()
+        ?.enforceCacheCeiling?.()
+        .catch(() => {})
     },
     cacheBytes() {
       if (engine) return Number(engine.status?.()?.cacheBytes) || 0
@@ -165,8 +168,7 @@ export function createEmbeddedTorrentResolver({ storage, getConfig = null, getNo
       return idleBytes
     },
     // The engine keeps a torrent from its first read until the player's stream token ends, also while it is paused.
-    inUse: () =>
-      Boolean(loading) || resolving > 0 || Number(engine?.status?.()?.activeTorrents) > 0,
+    inUse: () => Boolean(loading) || opening > 0 || Number(engine?.status?.()?.activeTorrents) > 0,
     async clearCache() {
       if (closed) return { reclaimedBytes: 0 }
       if (loading) {
@@ -178,7 +180,7 @@ export function createEmbeddedTorrentResolver({ storage, getConfig = null, getNo
       }
       if (engine) {
         const st = engine.status?.() || {}
-        if (resolving > 0 || Number(st.activeTorrents) > 0) return { reclaimedBytes: 0 }
+        if (opening > 0 || Number(st.activeTorrents) > 0) return { reclaimedBytes: 0 }
         engine.close()
         engine = null
         lastSig = ''

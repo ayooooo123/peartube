@@ -228,10 +228,10 @@ function movableClock(t) {
   t.mock.method(Date, 'now', () => now() + skew)
   return {
     advance: (ms) => (skew += ms),
-    // The 20 s for which a closed film is kept, from the tick that saw the close.
+    // The 40 s for which a closed film is kept, from the tick that saw the close.
     async hold() {
       await sleep(2500)
-      skew += 20_000
+      skew += 40_000
     },
     async pass(done, ms = 20_000) {
       const end = now() + ms
@@ -526,7 +526,7 @@ test('a close counts for ten minutes, not for ever', { timeout: 180_000 }, async
   assert.equal(await held(node, refs.old), blocks, 'the film that is read now stays')
 })
 
-test('a closed film is kept for a second Play, 20 s or 40 s', { timeout: 180_000 }, async (t) => {
+test('a closed film is kept 40 s for a second Play', { timeout: 180_000 }, async (t) => {
   const blocks = 48
   // A film on a disk over its limit, whose player has just closed. `left` counts its blocks without touching it.
   async function closeFilm(t, films = {}) {
@@ -541,16 +541,16 @@ test('a closed film is kept for a second Play, 20 s or 40 s', { timeout: 180_000
     }
     tv.disk.free = 1900 * MiB
     await tv.media.close(handle)
-    return { ...tv, clock, left, gone, closedAt: Date.now() }
+    return { ...tv, clock, left, gone }
   }
 
   await t.test('Play again finds the film', async (t) => {
     const { node, media, refs, clock, left } = await closeFilm(t)
-    await sleep(1500)
-    // Play opens the link of the film, and its player opens the film only after the 20 s.
+    // Play opens the link of the film at once, before any timer has seen the close. Its player opens the film later.
     const link = formatWatchUri({ ...refs.film, id: 'film:again', title: 'Again' })
     const { entry } = await node.openUri(link)
-    clock.advance(20_000)
+    await sleep(2500)
+    clock.advance(25_000)
     await sleep(4000)
     assert.equal(await left(), blocks, 'the film that Play chose')
     const { handle } = await media.open({ kind: 'p2p', key: entry.key, purpose: 'play' })
@@ -560,28 +560,18 @@ test('a closed film is kept for a second Play, 20 s or 40 s', { timeout: 180_000
     await media.close(handle)
   })
 
-  await t.test('nothing else touches the film', async (t) => {
-    const { clock, left, gone } = await closeFilm(t)
+  await t.test('the film goes after 40 s, touched or not', async (t) => {
+    const { node, refs, clock, left, gone } = await closeFilm(t)
     await sleep(2500)
-    clock.advance(10_000)
+    clock.advance(30_000)
     await sleep(2500)
-    assert.equal(await left(), blocks, 'before the 20 s')
-    clock.advance(10_000)
-    assert.ok(await gone(), 'after the 20 s')
-  })
-
-  await t.test('the film is touched again and again', async (t) => {
-    const { node, refs, clock, left, gone, closedAt } = await closeFilm(t)
-    await sleep(1500)
-    while (Date.now() - closedAt < 32_000) {
+    assert.equal(await left(), blocks, 'before the 40 s, though nothing touched it')
+    for (let i = 0; i < 3; i++) {
       await node.blobCore(refs.film.blobs)
-      clock.advance(4000)
-      await sleep(1100)
+      await sleep(500)
     }
-    assert.equal(await left(), blocks, 'before the 40 s')
-    await node.blobCore(refs.film.blobs)
     clock.advance(10_000)
-    assert.ok(await gone(), 'after the 40 s')
+    assert.ok(await gone(), 'after the 40 s, though it was touched')
   })
 
   await t.test('the next film can take its place at once', async (t) => {

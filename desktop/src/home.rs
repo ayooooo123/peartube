@@ -17,7 +17,8 @@ use gpui_kit::*;
 use peartube::worker::Entry;
 
 use crate::app::{
-    DetailView, HISTORY_KIND, HomeScope, ListenTab, PearTube, Room, WatchKind, WatchProgress, last_of, resume_ms,
+    DetailView, HISTORY_KIND, HomeScope, ListenTab, PearTube, Room, WatchKind, WatchProgress, entry_row, last_of,
+    resume_ms,
 };
 use crate::catalog::{AlbumTile, VideoKind, VideoTile, fold, format_time_left, is_music_entry, monogram, plural, sleeve_hash};
 use crate::external_api::{CatalogBrowseItem, normalize_imdb_code, parse_unified_search_query};
@@ -87,7 +88,7 @@ fn unfinished(history: &HashMap<String, WatchProgress>, entries: &[Entry]) -> Ve
         if last.is_some() && !e.locked {
             playable.insert(e.id.as_str());
         }
-        if let Some(prog) = last_of(history.get(&e.key).into_iter().chain(last)) {
+        if let Some(prog) = entry_row(history, e, last) {
             list.push((prog, Cow::Borrowed(e)));
         }
     }
@@ -102,7 +103,7 @@ fn unfinished(history: &HashMap<String, WatchProgress>, entries: &[Entry]) -> Ve
         // The engine names the group of a film or a clip after its title, so only an episode's group is a series.
         let group = normalize_imdb_code(&entry.id).unwrap_or_else(|| match entry.episode {
             Some(_) => entry.series_key.clone(),
-            None => entry.key.clone(),
+            None => prog.entry_key.clone(),
         });
         if seen.insert(group) {
             out.push(ResumeVideo {
@@ -1000,7 +1001,8 @@ impl PearTube {
                     .because_you_watched_shelves
                     .iter()
                     .any(|s| !s.visible_items.is_empty()));
-        let has_any_content = !cat.is_empty()
+        let has_any_content = (show_watch && !resume_videos.is_empty())
+            || !cat.is_empty()
             || !self.liked_songs.is_empty()
             || !self.recent_songs.is_empty()
             || self.music_queue.has_list()

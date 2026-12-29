@@ -2746,8 +2746,7 @@ impl PearTube {
             return;
         };
         let place = last_watched(&self.watch_history, &meta.id).and_then(Place::of);
-        self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
-        let seq = self.video_queue_play_seq;
+        let seq = self.replace_pending_play(cx);
         if let Some(p) = &mut self.sources_picker {
             p.resolving_id = Some(candidate_id.clone());
             p.error = None;

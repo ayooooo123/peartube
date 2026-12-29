@@ -563,8 +563,16 @@ pub fn watch_progress_for<'a>(
     history: &'a HashMap<String, WatchProgress>,
     entry: &Entry,
 ) -> Option<&'a WatchProgress> {
-    last_of(history.get(&entry.key).into_iter().chain(last_watched(history, &entry.id)))
-        .or_else(|| history.get(&entry.id))
+    entry_row(history, entry, last_watched(history, &entry.id))
+}
+
+/// `watch_progress_for`, for a caller that has the last watched row of the title.
+pub fn entry_row<'a>(
+    history: &'a HashMap<String, WatchProgress>,
+    entry: &Entry,
+    title: Option<&'a WatchProgress>,
+) -> Option<&'a WatchProgress> {
+    last_of(history.get(&entry.key).into_iter().chain(title)).or_else(|| history.get(&entry.id))
 }
 
 /// The last watched row of a film or an episode. Only an IMDb id names one: two clips can have the same id.
@@ -3844,8 +3852,7 @@ impl PearTube {
         };
         let meta = Self::build_unified_candidate_meta(&self.unified_search.query, &cand);
         let place = last_watched(&self.watch_history, &meta.id).and_then(Place::of);
-        self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
-        let seq = self.video_queue_play_seq;
+        let seq = self.replace_pending_play(cx);
         let cid = cand.id.clone();
         self.unified_search.resolving_id = Some(cid.clone());
         self.unified_search.error = None;
@@ -7568,12 +7575,9 @@ impl PearTube {
         personal_files::delete_cleared_copies(&DATA_DIR, plan.watch_cleared_at);
         let mut settings_changed = self.apply_account_sources_plan(plan.sources, cx);
         settings_changed |= self.apply_account_meta_sources(&plan.meta_sources, cx);
-        if apply_watch_plan(&mut self.watch_history, plan.watch_history, sent_watch) {
-            if !self.vault.configured {
-                save_watch_history(&DATA_DIR, &self.watch_history);
-            }
-            // The account's rows have no title, and a film that the library does not list needs one on its card.
-            self.ensure_recent_watched_enrichment(cx);
+        let watch_changed = apply_watch_plan(&mut self.watch_history, plan.watch_history, sent_watch);
+        if watch_changed && !self.vault.configured {
+            save_watch_history(&DATA_DIR, &self.watch_history);
         }
         self.apply_account_music_plan(plan.music_state);
         self.apply_account_discover_plan(plan.discover_creators, cx);
@@ -7590,6 +7594,11 @@ impl PearTube {
         if net_restart_needed && !matches!(self.screen, Screen::Play(_)) {
             let next = self.settings.clone();
             self.start(next, cx);
+        }
+        if watch_changed {
+            // The account's rows have no title, and a film that the library does not list needs one on its card. This
+            // comes last, because the account can turn on private routing, and then no title may be asked for.
+            self.ensure_recent_watched_enrichment(cx);
         }
     }
 
@@ -8428,6 +8437,14 @@ impl PearTube {
             let play = pip.view.read(cx).play_entity();
             play.update(cx, |p, cx| p.set_queue_snapshot(snap, cx));
         }
+    }
+
+    /// Starts a play that was picked by hand. The one it replaces no longer shows as busy, since its answer is dropped.
+    pub fn replace_pending_play(&mut self, cx: &mut Context<Self>) -> u64 {
+        self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
+        self.external_play_busy = false;
+        self.set_player_advancing(None, cx);
+        self.video_queue_play_seq
     }
 
     pub fn set_player_advancing(&self, label: Option<String>, cx: &mut Context<Self>) {

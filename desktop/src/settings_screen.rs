@@ -626,6 +626,7 @@ impl PearTube {
                         let new_channel = !new.tracker.is_empty() && new.tracker != this.settings.tracker;
                         this.settings = new.clone();
                         this.status = None;
+                        this.identity = None;
                         this.forget_titles();
                         this.show_list(cx);
                         this.start_on(new, new_channel, cx);

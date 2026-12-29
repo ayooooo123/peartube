@@ -7093,6 +7093,7 @@ impl PearTube {
         }
         self.settings = next_settings.clone();
         self.status = None;
+        self.identity = None;
         self.forget_titles();
         self.show_list(cx);
 

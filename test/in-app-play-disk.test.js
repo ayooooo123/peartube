@@ -176,6 +176,32 @@ async function readHttp(node, ref, from, blocks) {
   }
 }
 
+// The bytes that a request for `range` gets before it ends.
+function ask(node, ref, range) {
+  return new Promise((resolve) => {
+    const headers = { range: `bytes=${range}` }
+    const req = http.get(node.streamUrl(ref), { headers, agent: false }, (res) => {
+      let bytes = 0
+      res.on('data', (chunk) => (bytes += chunk.length))
+      res.once('end', () => resolve(bytes))
+      res.once('error', () => resolve(bytes))
+    })
+    req.once('error', () => resolve(0))
+  })
+}
+
+// Runs `fn` with a request that waits for block 500, which is not on this device, and then gets the block.
+async function withoutBlock({ node, film, connect }, fn) {
+  const core = await node.blobCore(film.blobs)
+  await core.clear(500, 501)
+  core.emit('append') // the engine counts the blocks again
+  await sleep(200)
+  await fn(`${500 * BLOB_BLOCK_SIZE}-`)
+  const cut = connect()
+  await core.download({ start: 500, end: 501 }).done()
+  cut()
+}
+
 // Each plays a film of 512 blocks, and returns the first block that a player still needs and whether others go.
 const httpPlays = {
   'one player that reads on gives back what is behind it': async ({ read }) => {
@@ -205,6 +231,33 @@ const httpPlays = {
     const close = await read(0, 100)
     await close()
     return { needed: 100, trimmed: true, after: await refuse() }
+  },
+  'a request that its player closes before any data gives nothing back': async (tv) => {
+    const close = await tv.read(0, 100)
+    await close()
+    await withoutBlock(tv, async (range) => {
+      const { node, film } = tv
+      const headers = { range: `bytes=${range}` }
+      const req = http.get(node.streamUrl(film), { headers, agent: false })
+      req.on('error', () => {})
+      while (node.blobServer.activeStreams === 0) await sleep(10)
+      await sleep(200)
+      assert.equal(node.blobServer.activeStreams, 1, 'it waits for the block')
+      req.destroy()
+      while (node.blobServer.activeStreams > 0) await sleep(10)
+    })
+    return { needed: 100, trimmed: true }
+  },
+  'a request without room gives back nothing that another player needs': async (tv) => {
+    await tv.read(100, 1)
+    await withoutBlock(tv, async (range) => {
+      tv.disk.free = 900 * MiB
+      // Without a peer it waits for its place in the film, and never asks for room.
+      const cut = tv.connect()
+      assert.equal(await ask(tv.node, tv.film, range), 0, 'it is refused')
+      cut()
+    })
+    return { needed: 100, trimmed: true }
   },
   'a stopped player does not count once a cast reads the film': async ({ node, film, read }) => {
     const close = await read(0, 400)
@@ -282,7 +335,8 @@ for (const [what, run] of Object.entries(httpPlays)) {
         assert.equal(res.statusCode, 416)
       }
     }
-    const { needed, trimmed, after } = await run({ node, film, connect, read, onClear, refuse })
+    const tv = { node, film, disk, connect, read, onClear, refuse }
+    const { needed, trimmed, after } = await run(tv)
     disk.free = 900 * MiB
     await node.enforceCacheCeiling({ keepHex: film.blobs })
     assert.equal(await held(node, film, needed), 512 - needed, 'what a player still needs')
@@ -304,21 +358,72 @@ test(
     t.after(connect())
     const step = 16 * MiB
     for (let from = 0; from < film.size; from += step) {
-      const headers = { range: `bytes=${from}-${from + step - 1}` }
-      const got = await new Promise((resolve) => {
-        const req = http.get(node.streamUrl(film), { headers, agent: false }, (res) => {
-          let bytes = 0
-          res.on('data', (chunk) => (bytes += chunk.length))
-          res.once('end', () => resolve(bytes))
-          res.once('error', () => resolve(bytes))
-        })
-        req.once('error', () => resolve(0))
-      })
+      const got = await ask(node, film, `${from}-${from + step - 1}`)
       assert.equal(got, step, `the request at ${from / MiB} MiB is answered whole`)
       await node.enforceCacheCeiling()
     }
   }
 )
+
+// The app's own pass has to make the room: no test calls it here.
+const lessRoom = {
+  'a lower cap': ({ node }) => node.setCacheMaxBytes(48 * MiB),
+  'a disk that another app filled': ({ disk }) => (disk.free = 2040 * MiB)
+}
+for (const [what, shrink] of Object.entries(lessRoom)) {
+  test(`a film plays on after ${what}`, { timeout: 180_000 }, async (t) => {
+    const tv = await openTv(t, { film: 512 }, { streamServer: true })
+    const { node, refs, connect } = tv
+    const { film } = refs
+    await node.clearCache(null)
+    assert.equal(await held(node, film), 0)
+    t.after(connect())
+    const watched = 256 * BLOB_BLOCK_SIZE
+    assert.equal(await ask(node, film, `0-${watched - 1}`), watched)
+    assert.equal(await ask(node, film, '0-0'), 1, 'the player reads the header again')
+    const core = await node.blobCore(film.blobs)
+    let next = 256
+    while (await core.has(next)) next++
+    // Blocks that are only in the log of the store give no disk space back.
+    await node.gcStorage()
+    shrink(tv)
+    const from = next * BLOB_BLOCK_SIZE
+    const range = `${from}-${from + BLOB_BLOCK_SIZE - 1}`
+    assert.equal(await ask(node, film, range), 0, 'there is no room yet')
+    let got = 0
+    for (let i = 0; i < 12 && got === 0; i++) {
+      await sleep(1000)
+      got = await ask(node, film, range)
+    }
+    assert.equal(got, BLOB_BLOCK_SIZE, 'a later try plays')
+  })
+}
+
+test('a request without room deletes no saved or own title', { timeout: 180_000 }, async (t) => {
+  const blocks = 192
+  const films = { film: blocks, saved: blocks, unfinished: blocks }
+  const { node, refs, connect } = await openTv(t, films, { streamServer: true })
+  await node.keepCopy(refs.saved.blobs)
+  const upload = await node.publish(
+    { id: 'film:upload', title: 'Upload' },
+    Readable.from(Array(blocks).fill(block))
+  )
+  const saving = await held(node, refs.unfinished)
+  // Before the engine opens it and counts its blocks.
+  const saved = node.store.get({ key: Buffer.from(refs.saved.blobs, 'hex'), active: false })
+  await saved.ready()
+  await saved.clear(blocks - 1, blocks)
+  await saved.close()
+  node.setCacheMaxBytes(1)
+  t.after(connect())
+  const range = `${(blocks - 1) * BLOB_BLOCK_SIZE}-`
+  assert.equal(await ask(node, refs.saved, range), 0, 'it is refused')
+  for (let i = 0; i < 20 && (await held(node, refs.film)) > 0; i++) await sleep(1000)
+  assert.equal(await held(node, refs.film), 0, 'the pass ran')
+  assert.ok((await held(node, refs.unfinished)) >= saving, 'unfinished save')
+  assert.ok((await held(node, refs.saved)) >= blocks - 1, 'saved title')
+  assert.equal(await held(node, upload), blocks, 'upload')
+})
 
 test(
   'a request for an idle film stops the cleanup that is about to clear it',

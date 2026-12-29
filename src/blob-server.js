@@ -295,6 +295,7 @@ export function createBlobRangeServer(store, opts = {}) {
     let resolved = null
     let core = null
     let onEarlyClose = null
+    let refused = false // there was no room for a block that this request needs
     try {
       resolved = await resolve(info.key, info.probe ? { ...info, head: true } : info)
       if (!resolved) {
@@ -310,7 +311,16 @@ export function createBlobRangeServer(store, opts = {}) {
         info = { ...info, key: open.key, blob: copyBlob }
         info.request.hex = b4a.toString(open.key, 'hex')
       }
-      if (open.active && opts.onwait) open.onwait = opts.onwait
+      if (open.active && opts.onwait) {
+        open.onwait = (...args) => {
+          try {
+            opts.onwait(...args)
+          } catch (err) {
+            refused = true
+            throw err
+          }
+        }
+      }
       core = store.get(open)
       onEarlyClose = () => core.close().catch(noop)
       res.once('close', onEarlyClose)
@@ -488,8 +498,9 @@ export function createBlobRangeServer(store, opts = {}) {
     }
     activeStreams.add(streamRec)
     let served = 0
+    // A refused request counts too: only a trim behind the place it asked for makes room for the next try.
     const leave = () => {
-      if (activeStreams.delete(streamRec) && served > 0 && !info.probe)
+      if (activeStreams.delete(streamRec) && (served > 0 || refused) && !info.probe)
         stoppedAt.set(hex, streamRec.position)
     }
     advanceWindow()

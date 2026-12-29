@@ -2561,6 +2561,7 @@ impl PearTube {
             return;
         };
         self.external_play_busy = true;
+        self.external_cast_busy = true;
         self.clear_error(cx);
         cx.spawn_in(window, async move |this, cx| {
             let meta_for_resolve = meta.clone();
@@ -2572,6 +2573,7 @@ impl PearTube {
             .and_then(|r| r);
             let _ = this.update_in(cx, |this, window, cx| {
                 this.external_play_busy = false;
+                this.external_cast_busy = false;
                 match res {
                     Ok((entry, _ext_ctx)) => {
                         let target = this.pending_cast_for(&entry, 0);

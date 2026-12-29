@@ -465,6 +465,8 @@ pub struct PearTube {
     pub external_catalog: ExternalCatalogState,
     pub sources_picker: Option<SourcesPickerState>,
     pub external_play_busy: bool,
+    /// The part of `external_play_busy` that is a cast. A newer play does not replace it.
+    pub external_cast_busy: bool,
     pub video_queue: Vec<VideoQueueItem>,
     pub video_queue_index: Option<usize>,
     pub video_queue_shuffle: bool,
@@ -1201,6 +1203,7 @@ impl PearTube {
             external_catalog: ExternalCatalogState::default(),
             sources_picker: None,
             external_play_busy: false,
+            external_cast_busy: false,
             video_queue: Vec::new(),
             video_queue_index: None,
             video_queue_shuffle: false,
@@ -7575,8 +7578,7 @@ impl PearTube {
         personal_files::delete_cleared_copies(&DATA_DIR, plan.watch_cleared_at);
         let mut settings_changed = self.apply_account_sources_plan(plan.sources, cx);
         settings_changed |= self.apply_account_meta_sources(&plan.meta_sources, cx);
-        let watch_changed = apply_watch_plan(&mut self.watch_history, plan.watch_history, sent_watch);
-        if watch_changed && !self.vault.configured {
+        if apply_watch_plan(&mut self.watch_history, plan.watch_history, sent_watch) && !self.vault.configured {
             save_watch_history(&DATA_DIR, &self.watch_history);
         }
         self.apply_account_music_plan(plan.music_state);
@@ -7594,11 +7596,6 @@ impl PearTube {
         if net_restart_needed && !matches!(self.screen, Screen::Play(_)) {
             let next = self.settings.clone();
             self.start(next, cx);
-        }
-        if watch_changed {
-            // The account's rows have no title, and a film that the library does not list needs one on its card. This
-            // comes last, because the account can turn on private routing, and then no title may be asked for.
-            self.ensure_recent_watched_enrichment(cx);
         }
     }
 
@@ -8442,7 +8439,7 @@ impl PearTube {
     /// Starts a play that was picked by hand. The one it replaces no longer shows as busy, since its answer is dropped.
     pub fn replace_pending_play(&mut self, cx: &mut Context<Self>) -> u64 {
         self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
-        self.external_play_busy = false;
+        self.external_play_busy = self.external_cast_busy;
         self.set_player_advancing(None, cx);
         self.video_queue_play_seq
     }

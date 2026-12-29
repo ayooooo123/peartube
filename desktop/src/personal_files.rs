@@ -130,16 +130,31 @@ fn holds(account: &HashMap<String, Value>, key: &str, local: &Value) -> bool {
     let Some(copy) = account.get(key) else {
         return false;
     };
-    let as_new = |field: &str| stamp(copy, field).unwrap_or(0) >= stamp(local, field).unwrap_or(0);
     if key.starts_with("watch:") {
-        as_new("updatedAt")
+        holds_position(copy, local)
     } else if key.starts_with("shelf:") {
-        as_new("visitedAt")
+        stamp(copy, "visitedAt").unwrap_or(0) >= stamp(local, "visitedAt").unwrap_or(0)
     } else if key.starts_with("source:") {
         local["alias"].as_str().is_none_or(|alias| alias.is_empty() || copy["alias"] == alias)
     } else {
         true
     }
+}
+
+/// Whether nothing is lost when the watch row `copy` of the account replaces the plain row `local`: it is newer, or as
+/// old with the same position. The apps do not show a row without a duration, so that one replaces only its own kind.
+fn holds_position(copy: &Value, local: &Value) -> bool {
+    let read = |row: &Value| {
+        let field = |name: &str| row[name].as_u64().unwrap_or(0);
+        let duration = field("durationMs");
+        // The account stores no position after the end.
+        let position = if duration > 0 { field("positionMs").min(duration) } else { field("positionMs") };
+        (stamp(row, "updatedAt").unwrap_or(0), position, duration)
+    };
+    let (copy_at, copy_position, copy_duration) = read(copy);
+    let (local_at, local_position, local_duration) = read(local);
+    (copy_duration > 0 || local_duration == 0)
+        && (copy_at > local_at || (copy_at == local_at && copy_position == local_position))
 }
 
 fn source_record(source: &SourceSpec) -> (String, Value) {
@@ -263,7 +278,9 @@ pub fn unsealed(dir: &Path, settings: &Settings, copy: &AccountCopy) -> HashMap<
             }),
         );
     }
-    out.retain(|key, value| !copy.settled(key, value));
+    // A row that no app shows must not replace one that they show.
+    let shown = |row: &Value| row["durationMs"].as_u64().unwrap_or(0) > 0;
+    out.retain(|key, value| !copy.settled(key, value) && (shown(value) || !copy.values.get(key).is_some_and(shown)));
     out
 }
 
@@ -424,6 +441,10 @@ mod tests {
         AccountCopy::read(AccountState { raw, ..Default::default() }, plan, sent)
     }
 
+    fn watched(position_ms: u64, duration_ms: u64, updated_at: u64) -> Value {
+        json!({ "positionMs": position_ms, "durationMs": duration_ms, "updatedAt": updated_at })
+    }
+
     fn settings() -> Settings {
         Settings {
             mnemonic: "never on disk".into(),
@@ -454,7 +475,7 @@ mod tests {
     #[test]
     fn a_history_record_that_the_account_refused_stays_in_the_file() {
         let dir = TempDir::with_records();
-        let copy = account(&[("watch:chA/one", json!({ "key": "chA/one", "updatedAt": 1_700_000_000_000u64 }))]);
+        let copy = account(&[("watch:chA/one", watched(5000, 60000, 1_700_000_000_000))]);
         remove_sealed(&dir.0, &copy);
         let left = dir.json(WATCH_FILE).expect("history file stays");
         assert_eq!(left.as_object().expect("object").keys().collect::<Vec<_>>(), ["chA/two"]);
@@ -465,12 +486,39 @@ mod tests {
     fn a_history_record_newer_than_the_account_copy_stays_in_the_file() {
         let dir = TempDir::with_records();
         let copy = account(&[
-            ("watch:chA/one", json!({ "updatedAt": 1_600_000_000_000u64 })),
-            ("watch:chA/two", json!({ "updatedAt": 1_700_000_100_000u64 })),
+            ("watch:chA/one", watched(5000, 60000, 1_600_000_000_000)),
+            ("watch:chA/two", watched(7000, 0, 1_700_000_100_000)),
         ]);
         remove_sealed(&dir.0, &copy);
         let left = dir.json(WATCH_FILE).expect("history file stays");
         assert_eq!(left.as_object().expect("object").keys().collect::<Vec<_>>(), ["chA/one"]);
+    }
+
+    #[test]
+    fn a_position_leaves_the_file_only_for_one_that_the_apps_can_use() {
+        const AT: u64 = 1_700_000_000_000;
+        for (local, copy, stays, goes_up) in [
+            ((20_000, 60_000), watched(0, 0, AT), true, true),
+            ((20_000, 60_000), watched(0, 0, AT + 1), true, true),
+            ((20_000, 60_000), watched(30_000, 60_000, AT), true, true),
+            ((20_000, 60_000), watched(20_000, 60_000, AT), false, false),
+            ((20_000, 60_000), watched(30_000, 60_000, AT + 1), false, false),
+            // The account stores no position after the end.
+            ((61_000, 60_000), watched(60_000, 60_000, AT), false, false),
+            // A row that no app shows stays here, and does not replace one that they show.
+            ((7_000, 0), watched(30_000, 60_000, AT), true, false),
+            ((7_000, 0), watched(30_000, 60_000, AT - 1), true, false),
+            ((7_000, 0), watched(5_000, 0, AT - 1), true, true),
+        ] {
+            let dir = TempDir::new();
+            let watch = json!({ "chA/one": watched(local.0, local.1, AT) });
+            fs::write(dir.0.join(WATCH_FILE), watch.to_string()).expect("write history");
+            let copy = account(&[("watch:chA/one", copy)]);
+            let sent = unsealed(&dir.0, &Settings::default(), &copy).contains_key("watch:chA/one");
+            remove_sealed(&dir.0, &copy);
+            let kept = dir.json(WATCH_FILE).is_some_and(|left| left == watch);
+            assert_eq!((kept, sent), (stays, goes_up), "{local:?} with {:?}", copy.values);
+        }
     }
 
     #[test]
@@ -559,7 +607,7 @@ mod tests {
     fn records_that_the_account_does_not_hold_are_listed_for_the_next_write() {
         let dir = TempDir::with_records();
         let copy = account(&[
-            ("watch:chA/one", json!({ "updatedAt": 1_700_000_000_000u64 })),
+            ("watch:chA/one", watched(5000, 60000, 1_700_000_000_000)),
             ("shelf:alpha", json!({ "visitedAt": 1_700_000_000_000u64 })),
         ]);
         let mut keys: Vec<_> = unsealed(&dir.0, &Settings::default(), &copy).into_keys().collect();

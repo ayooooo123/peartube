@@ -6205,8 +6205,7 @@ class AppModel(private val app: Application) {
         runCatching { app.getSystemService(ConnectivityManager::class.java)?.activeNetwork != null }.getOrDefault(true)
 
     private fun networkChanged() {
-        noDevice.networkChanged()
-        publish(noDevice.shown(entries.value))
+        if (noDevice.networkChanged()) publish(noDevice.shown(entries.value))
     }
 
     private fun registerNetworkRecoveryCallback() {
@@ -13128,7 +13127,7 @@ class AppModel(private val app: Application) {
     /** Puts a list from the engine on screen. When a lookup in it is overdue, ends it and asks the engine again. */
     private fun showEntries(loaded: List<Entry>) {
         fun now() = android.os.SystemClock.elapsedRealtime()
-        publish(noDevice.read(lookups.read(loaded, now())))
+        publish(noDevice.read(lookups.read(loaded, now()), isOnline()))
         lookupEnds?.cancel()
         lookupEnds = scope.launch {
             while (true) {

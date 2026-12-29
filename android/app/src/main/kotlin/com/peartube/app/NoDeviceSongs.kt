@@ -13,12 +13,12 @@ internal class NoDeviceSongs {
     /** Songs whose last verdict no longer counts, though the engine may still report it. */
     private val outdated = HashSet<String>()
 
-    /** Learns from a [list] fresh from the engine, and returns it as [shown]. */
-    fun read(list: List<Entry>): List<Entry> {
+    /** Learns from a [list] fresh from the engine, and returns it as [shown]. A verdict counts only while [online]. */
+    fun read(list: List<Entry>, online: Boolean): List<Entry> {
         for (e in list) {
             if (!isMusicEntry(e)) continue
             if (noDeviceHasIt(e)) {
-                if (e.key !in outdated) marked += e.key
+                if (!online) outdated += e.key else if (e.key !in outdated) marked += e.key
             } else {
                 outdated -= e.key
                 if (e.playable == true || e.local || e.seeders > 0) marked -= e.key
@@ -39,10 +39,12 @@ internal class NoDeviceSongs {
         }
     }
 
-    /** The network changed: what an earlier one could not reach says nothing about this one. */
-    fun networkChanged() {
+    /** The network changed: what an earlier one could not reach says nothing about this one. True when a mark ends. */
+    fun networkChanged(): Boolean {
+        if (marked.isEmpty()) return false
         outdated += marked
         marked.clear()
+        return true
     }
 
     /** A device sent bytes of [key]. Returns true when that ends its mark. */

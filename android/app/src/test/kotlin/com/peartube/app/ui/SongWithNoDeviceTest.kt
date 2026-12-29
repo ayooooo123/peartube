@@ -375,6 +375,8 @@ class SongWithNoDeviceTest {
         library(lookupFailed(1))
         assertTrue("the song stays", exists(hasText("Song 1") and hasClickAction()))
         assertFalse("and has no mark", exists(row(1, noDevice)))
+        library(nobodyHasIt(1))
+        assertFalse("a result from before the phone went offline does not count", exists(row(1, noDevice)))
     }
 
     @Test fun theErrorOffersASearchForAnotherCopyThatOnlySearches() {

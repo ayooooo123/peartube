@@ -17,10 +17,10 @@ use gpui_kit::*;
 use peartube::worker::Entry;
 
 use crate::app::{
-    DetailView, HomeScope, ListenTab, PearTube, Room, WatchKind, WatchProgress, resume_ms, watch_progress_for,
+    DetailView, HISTORY_KIND, HomeScope, ListenTab, PearTube, Room, WatchKind, WatchProgress, last_of, resume_ms,
 };
 use crate::catalog::{AlbumTile, VideoKind, VideoTile, fold, format_time_left, is_music_entry, monogram, plural, sleeve_hash};
-use crate::external_api::{CatalogBrowseItem, normalize_imdb_code};
+use crate::external_api::{CatalogBrowseItem, normalize_imdb_code, parse_unified_search_query};
 use crate::external_ui::ShelfSurface;
 use crate::liked_songs::SavedSongRecord;
 use crate::list::{column, label};
@@ -47,27 +47,65 @@ fn hero_spec_pill(text: String, text_col: u32, bg: Hsla) -> Div {
 
 pub struct ResumeVideo {
     pub entry: Entry,
-    pub position_ms: u64,
     pub remaining_ms: u64,
     pub ratio: f32,
 }
 
+/// An entry for a title that the library does not list, such as one played from the network before a restart. None when
+/// it has no IMDb id, since nothing can find a stream for it. The code stands in for a name that is not known yet.
+fn network_entry(prog: &WatchProgress) -> Option<Entry> {
+    let code = normalize_imdb_code(&prog.id)?;
+    let title = prog.title.as_deref().map(str::trim).filter(|t| !t.is_empty()).unwrap_or(&code);
+    let (_, target) = parse_unified_search_query(&prog.id);
+    let series_key = target.season.and_then(|_| prog.id.split(":s").next()).unwrap_or_default();
+    Some(Entry {
+        key: prog.entry_key.clone(),
+        id: prog.id.clone(),
+        title: title.into(),
+        base_title: title.into(),
+        season: target.season,
+        episode: target.episode,
+        series_key: series_key.into(),
+        year: prog.year.map(|y| y.to_string()),
+        source_kind: HISTORY_KIND.into(),
+        ..Default::default()
+    })
+}
+
 /// The videos to continue, the last watched first, one for each film or series.
 fn unfinished(history: &HashMap<String, WatchProgress>, entries: &[Entry]) -> Vec<ResumeVideo> {
-    let mut list: Vec<(&WatchProgress, Cow<Entry>)> = entries
-        .iter()
-        .filter(|e| !is_music_entry(e))
-        .filter_map(|e| Some((watch_progress_for(history, e)?, Cow::Borrowed(e))))
-        .collect();
+    // Keyed as in `last_watched`: only an IMDb id joins the rows of several copies.
+    let mut titles: HashMap<&str, &WatchProgress> = HashMap::with_capacity(history.len());
+    for prog in history.values().filter(|p| normalize_imdb_code(&p.id).is_some()) {
+        let last = titles.entry(&prog.id).or_insert(prog);
+        *last = last_of([*last, prog]).unwrap_or(prog);
+    }
+    let mut playable = HashSet::new();
+    let mut list: Vec<(&WatchProgress, Cow<Entry>)> = Vec::new();
+    for e in entries.iter().filter(|e| !is_music_entry(e)) {
+        let last = titles.get(e.id.as_str()).copied();
+        if last.is_some() && !e.locked {
+            playable.insert(e.id.as_str());
+        }
+        if let Some(prog) = last_of(history.get(&e.key).into_iter().chain(last)) {
+            list.push((prog, Cow::Borrowed(e)));
+        }
+    }
+    let unlisted = titles.into_iter().filter(|(id, _)| !playable.contains(id));
+    list.extend(unlisted.filter_map(|(_, prog)| Some((prog, Cow::Owned(network_entry(prog)?)))));
     list.retain(|(prog, _)| resume_ms(prog) > 0);
-    list.sort_by_key(|(prog, _)| std::cmp::Reverse(prog.updated_at));
+    // Of several copies, one that can play goes first, then the one that was watched.
+    list.sort_by_key(|(prog, e)| (std::cmp::Reverse(prog.updated_at), e.locked, e.key != prog.entry_key));
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for (prog, entry) in list {
-        let dedup_key = if entry.series_key.is_empty() { &entry.id } else { &entry.series_key };
-        if seen.insert(dedup_key.clone()) {
+        // The engine names the group of a film or a clip after its title, so only an episode's group is a series.
+        let group = normalize_imdb_code(&entry.id).unwrap_or_else(|| match entry.episode {
+            Some(_) => entry.series_key.clone(),
+            None => entry.key.clone(),
+        });
+        if seen.insert(group) {
             out.push(ResumeVideo {
-                position_ms: prog.position_ms,
                 remaining_ms: prog.duration_ms.saturating_sub(prog.position_ms),
                 ratio: (prog.position_ms as f32 / prog.duration_ms as f32).clamp(0.02, 1.0),
                 entry: entry.into_owned(),
@@ -83,7 +121,6 @@ fn unfinished(history: &HashMap<String, WatchProgress>, entries: &[Entry]) -> Ve
 enum HomeHeroSpotlight {
     ContinueVideo {
         entry: Entry,
-        position_ms: u64,
         ratio: f32,
         title: String,
         meta: String,
@@ -271,7 +308,6 @@ impl PearTube {
         let backdrop = self.video_backdrop_image(imdb);
         let logo = self.video_logo_image(imdb);
         let play_entry = first_video.entry.clone();
-        let pos_ms = first_video.position_ms;
         let tile_key = tile.map(|t| t.key.clone());
 
         let left_scrim = linear_gradient(
@@ -353,7 +389,7 @@ impl PearTube {
                             .child(
                                 hero_primary_btn("nt-cinema-resume", Some(Lucide::Play), "Resume").on_click(
                                     cx.listener(move |this, _, window, cx| {
-                                        this.activate_entry(play_entry.clone(), Some(pos_ms), window, cx);
+                                        this.activate_entry(play_entry.clone(), window, cx);
                                     }),
                                 ),
                             )
@@ -896,7 +932,6 @@ impl PearTube {
                 let meta = format!("{} · {}", label(&first.entry), format_time_left(first.remaining_ms));
                 hero_slides.push(HomeHeroSpotlight::ContinueVideo {
                     entry: first.entry.clone(),
-                    position_ms: first.position_ms,
                     ratio: first.ratio,
                     title,
                     meta,
@@ -1181,7 +1216,6 @@ impl PearTube {
             match spotlight {
                 HomeHeroSpotlight::ContinueVideo {
                     entry,
-                    position_ms,
                     ratio,
                     title,
                     meta,
@@ -1193,7 +1227,7 @@ impl PearTube {
                     let play_entry = entry.clone();
                     let primary = hero_primary_btn("home-hero-resume", Some(Lucide::Play), "Resume").on_click(
                         cx.listener(move |this, _, window, cx| {
-                            this.activate_entry(play_entry.clone(), Some(position_ms), window, cx);
+                            this.activate_entry(play_entry.clone(), window, cx);
                         }),
                     );
                     let secondary = tile_key.map(|tk| {
@@ -1271,7 +1305,7 @@ impl PearTube {
                     let primary = hero_primary_btn("home-hero-play", Some(Lucide::Play), "Play").on_click(
                         cx.listener(move |this, _, window, cx| {
                             if let Some(e) = first_entry.clone() {
-                                this.activate_entry(e, None, window, cx);
+                                this.activate_entry(e, window, cx);
                             } else {
                                 this.open_detail(DetailView::Title(tk_play.clone()), cx);
                             }
@@ -1823,7 +1857,6 @@ impl PearTube {
                     .pb_2()
                     .children(videos.iter().take(10).map(|item| {
                         let entry = item.entry.clone();
-                        let pos = item.position_ms;
                         let title = if !entry.base_title.is_empty() {
                             entry.base_title.clone()
                         } else {
@@ -1858,7 +1891,7 @@ impl PearTube {
                             .cursor_pointer()
                             .hover(|s| s.opacity(0.92))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.activate_entry(entry.clone(), Some(pos), window, cx);
+                                this.activate_entry(entry.clone(), window, cx);
                             }))
                             .child(video_art_with_poster(&title, None, backdrop, 280., 158.))
                             .child(

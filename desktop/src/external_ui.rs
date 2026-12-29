@@ -17,7 +17,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::api::{AcquireRequest, fetch_art_bytes, imdb_poster_url, run_blocking};
-use crate::app::{DetailView, DiscoverTab, PearTube, Room, Screen, WatchKind, WatchProgress};
+use crate::app::{
+    DetailView, DiscoverTab, PearTube, Place, Room, Screen, WatchKind, WatchProgress, last_watched, resume_ms,
+};
 use crate::catalog::{monogram, plural};
 use crate::catalog_shelves::{
     ShelfData, ShelfSpec, build_recommendation_shelves, collect_sibling_keys, discover_genres,
@@ -626,10 +628,12 @@ fn build_target_request(
 }
 
 /// What the main button of a title's page says for the film or episode that it plays.
-fn detail_play_label(_history: &HashMap<String, WatchProgress>, target: &PlayTargetMeta) -> String {
+fn detail_play_label(history: &HashMap<String, WatchProgress>, target: &PlayTargetMeta) -> String {
+    let started = last_watched(history, &target.id).is_some_and(|p| resume_ms(p) > 0);
+    let verb = if started { "Resume" } else { "Play" };
     match (target.season, target.episode) {
-        (Some(s), Some(e)) => format!("Play {}", format_episode_tag(s, e)),
-        _ => "Play".to_string(),
+        (Some(s), Some(e)) => format!("{verb} {}", format_episode_tag(s, e)),
+        _ => verb.to_string(),
     }
 }
 
@@ -2613,13 +2617,16 @@ impl PearTube {
                 self.expand_series_queue_from_catalog(imdb_id, (season, episode), None, seq, cx);
             }
         }
-        self.resolve_and_play_external(req, meta, seq, window, cx);
+        let place = last_watched(&self.watch_history, &meta.id).and_then(Place::of);
+        self.resolve_and_play_external(req, meta, place, seq, window, cx);
     }
 
+    /// Finds a stream for a title and plays it from `place`.
     pub fn resolve_and_play_external(
         &mut self,
         req: ExternalSearchRequest,
         meta: PlayTargetMeta,
+        place: Option<Place>,
         seq: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2657,11 +2664,7 @@ impl PearTube {
                 match outcome {
                     Ok((entry, ext_ctx)) => {
                         this.sources_picker = None;
-                        if this.cast.session.is_some() {
-                            this.cast_entry_or_sheet(entry, 0, window, cx);
-                        } else {
-                            this.play_with_external(entry, 0, ext_ctx, window, cx);
-                        }
+                        this.play_or_cast(entry, place, ext_ctx, window, cx);
                     }
                     Err(err) => {
                         this.fail(err, cx);
@@ -2742,6 +2745,9 @@ impl PearTube {
         let Some(meta) = self.sources_picker.as_ref().map(|p| p.meta.clone()) else {
             return;
         };
+        let place = last_watched(&self.watch_history, &meta.id).and_then(Place::of);
+        self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
+        let seq = self.video_queue_play_seq;
         if let Some(p) = &mut self.sources_picker {
             p.resolving_id = Some(candidate_id.clone());
             p.error = None;
@@ -2762,15 +2768,17 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.video_queue_play_seq != seq {
+                    if let Some(p) = &mut this.sources_picker {
+                        p.resolving_id = None;
+                    }
+                    return cx.notify();
+                }
                 match outcome {
                     Ok((entry, ext_ctx)) => {
                         this.sources_picker = None;
                         this.populate_series_queue_for_playback(&entry, Some(&meta_for_queue), cx);
-                        if this.cast.session.is_some() {
-                            this.cast_entry_or_sheet(entry, 0, window, cx);
-                        } else {
-                            this.play_with_external(entry, 0, ext_ctx, window, cx);
-                        }
+                        this.play_or_cast(entry, place, ext_ctx, window, cx);
                     }
                     Err(err) => {
                         if let Some(p) = &mut this.sources_picker {

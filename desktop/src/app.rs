@@ -183,6 +183,8 @@ pub struct ExternalPlayLaunch {
     pub ctx: Option<ExternalPlayContext>,
     pub formats: Option<Vec<Entry>>,
     pub chapters: Vec<VideoChapter>,
+    /// The start position was saved for another copy, whose length can differ.
+    pub from_other_copy: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -531,7 +533,7 @@ pub struct PearTube {
     scrub_undo_task: Option<Task<()>>,
     music_tick: Option<Task<()>>,
     last_music_saved: Instant,
-    pending_watch: Option<(Entry, u64)>,
+    pending_watch: Option<Entry>,
     pending_add_url: Option<String>,
     jobs_poll: Option<Task<()>>,
     pub(crate) had_active_jobs: bool,
@@ -549,27 +551,31 @@ pub struct PearTube {
     _rename_writer_sub: Subscription,
 }
 
+/// The row that counts out of several for one title: the last watched one. A row at 0 is one of a copy that never
+/// started, so it does not hide a place in another copy.
+pub fn last_of<'a>(rows: impl IntoIterator<Item = &'a WatchProgress>) -> Option<&'a WatchProgress> {
+    rows.into_iter().max_by_key(|p| (p.position_ms > 0, p.updated_at, p.position_ms, &p.entry_key))
+}
+
+/// The row of an entry: the last watched one of its key or its title. Every stream and every copy of a title has a key
+/// of its own.
 pub fn watch_progress_for<'a>(
     history: &'a HashMap<String, WatchProgress>,
     entry: &Entry,
 ) -> Option<&'a WatchProgress> {
-    if !entry.key.is_empty()
-        && let Some(prog) = history.get(&entry.key)
-    {
-        return Some(prog);
-    }
-    if !entry.id.is_empty()
-        && let Some(prog) = history.get(&entry.id)
-    {
-        return Some(prog);
-    }
-    None
+    last_of(history.get(&entry.key).into_iter().chain(last_watched(history, &entry.id)))
+        .or_else(|| history.get(&entry.id))
 }
 
-/// The last watched row of a film or an episode.
+/// The last watched row of a film or an episode. Only an IMDb id names one: two clips can have the same id.
 pub fn last_watched<'a>(history: &'a HashMap<String, WatchProgress>, id: &str) -> Option<&'a WatchProgress> {
-    history.get(id)
+    normalize_imdb_code(id)?;
+    last_of(history.values().filter(|p| p.id == id))
 }
+
+/// The `source_kind` of an entry that is made from a history row. The engine does not know its key, so it is looked up
+/// again before it plays.
+pub const HISTORY_KIND: &str = "history";
 
 /// Where a title starts again: 0 when it is hardly begun or nearly finished.
 pub fn resume_ms(prog: &WatchProgress) -> u64 {
@@ -584,22 +590,29 @@ pub fn resume_ms(prog: &WatchProgress) -> u64 {
     }
 }
 
-/// Where a title was left. Nothing uses it yet: a stream that is found for a title starts at the beginning.
-#[allow(dead_code)]
-pub struct Place;
+/// Where a title was left, and the key of the copy it was saved for. Taken at the click, because the history can change
+/// while a stream is looked up.
+pub struct Place {
+    key: String,
+    ms: u64,
+}
 
-#[allow(dead_code)]
 impl Place {
-    pub fn of(_prog: &WatchProgress) -> Option<Self> {
-        None
+    pub fn of(prog: &WatchProgress) -> Option<Self> {
+        let ms = resume_ms(prog);
+        (ms > 0).then(|| Self { key: prog.entry_key.clone(), ms })
     }
 
-    pub fn start(_place: Option<&Self>, _entry: &Entry) -> (u64, bool) {
-        (0, false)
+    /// The start position for `entry`, and whether it was saved for another copy.
+    pub fn start(place: Option<&Self>, entry: &Entry) -> (u64, bool) {
+        place.map_or((0, false), |p| (p.ms, p.key != entry.key))
     }
 
-    pub fn on_tv(_place: Option<&Self>, _entry: &Entry) -> u64 {
-        0
+    /// Where a TV starts `entry`. A TV does not check a place against the length of the file, so it starts another copy
+    /// at the beginning.
+    pub fn on_tv(place: Option<&Self>, entry: &Entry) -> u64 {
+        let (ms, other_copy) = Self::start(place, entry);
+        if other_copy { 0 } else { ms }
     }
 }
 
@@ -654,6 +667,7 @@ fn apply_watch_plan(history: &mut HashMap<String, WatchProgress>, plan: AccountW
         let prev = history
             .get(&item.entry_key)
             .or_else(|| (!item.id.is_empty()).then(|| history.get(&item.id)).flatten())
+            .or_else(|| last_watched(history, &item.id))
             .cloned();
         if !item.id.is_empty() && item.id != item.entry_key {
             history.remove(&item.id);
@@ -2448,6 +2462,10 @@ impl PearTube {
         watch_progress_for(&self.watch_history, entry).map_or(0, resume_ms)
     }
 
+    pub fn place_for(&self, entry: &Entry) -> Option<Place> {
+        watch_progress_for(&self.watch_history, entry).and_then(Place::of)
+    }
+
     fn infer_media_type_from_id(id: &str, entry: Option<&Entry>) -> Option<String> {
         if let Some(e) = entry {
             if e.season.is_some() || e.episode.is_some() || !e.series_key.is_empty() {
@@ -2710,6 +2728,7 @@ impl PearTube {
             .watch_history
             .get(&store_key)
             .or_else(|| (!id.is_empty()).then(|| self.watch_history.get(&id)).flatten())
+            .or_else(|| last_watched(&self.watch_history, &id))
             .cloned();
         let (lk_title, lk_type, lk_genres, lk_year) = self.lookup_watch_metadata(&id, &clean_key);
         let title = prev
@@ -3646,8 +3665,7 @@ impl PearTube {
             }
         }
         if let Some(entry) = res.entry {
-            let resume = self.resume_position_for(&entry);
-            self.pending_watch = Some((entry, resume));
+            self.pending_watch = Some(entry);
         }
         cx.notify();
         needs_start
@@ -3825,6 +3843,9 @@ impl PearTube {
             return;
         };
         let meta = Self::build_unified_candidate_meta(&self.unified_search.query, &cand);
+        let place = last_watched(&self.watch_history, &meta.id).and_then(Place::of);
+        self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
+        let seq = self.video_queue_play_seq;
         let cid = cand.id.clone();
         self.unified_search.resolving_id = Some(cid.clone());
         self.unified_search.error = None;
@@ -3844,14 +3865,13 @@ impl PearTube {
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 this.unified_search.resolving_id = None;
+                if this.video_queue_play_seq != seq {
+                    return cx.notify();
+                }
                 match outcome {
                     Ok((entry, ext_ctx)) => {
                         this.populate_series_queue_for_playback(&entry, Some(&meta_for_queue), cx);
-                        if this.cast.session.is_some() {
-                            this.cast_entry_or_sheet(entry, 0, window, cx);
-                        } else {
-                            this.play_with_external(entry, 0, ext_ctx, window, cx);
-                        }
+                        this.play_or_cast(entry, place, ext_ctx, window, cx);
                     }
                     Err(err) => {
                         this.unified_search.error = Some(err.into());
@@ -7548,8 +7568,12 @@ impl PearTube {
         personal_files::delete_cleared_copies(&DATA_DIR, plan.watch_cleared_at);
         let mut settings_changed = self.apply_account_sources_plan(plan.sources, cx);
         settings_changed |= self.apply_account_meta_sources(&plan.meta_sources, cx);
-        if apply_watch_plan(&mut self.watch_history, plan.watch_history, sent_watch) && !self.vault.configured {
-            save_watch_history(&DATA_DIR, &self.watch_history);
+        if apply_watch_plan(&mut self.watch_history, plan.watch_history, sent_watch) {
+            if !self.vault.configured {
+                save_watch_history(&DATA_DIR, &self.watch_history);
+            }
+            // The account's rows have no title, and a film that the library does not list needs one on its card.
+            self.ensure_recent_watched_enrichment(cx);
         }
         self.apply_account_music_plan(plan.music_state);
         self.apply_account_discover_plan(plan.discover_creators, cx);
@@ -8836,17 +8860,12 @@ impl PearTube {
                     );
                     return;
                 }
-                let start_pos = explicit_pos_ms.unwrap_or_else(|| self.resume_position_for(&entry));
-                if self.cast.session.is_some() {
-                    self.cast_entry_or_sheet(entry, start_pos, window, cx);
-                } else if let Some((req, meta)) = Self::entry_external_fallback(&entry) {
-                    self.resolve_and_play_external(req, meta, seq, window, cx);
-                } else {
-                    self.play(entry, start_pos, window, cx);
-                }
+                let place = if explicit_pos_ms.is_none() { self.place_for(&entry) } else { None };
+                self.start_entry(entry, place, seq, window, cx);
             }
             VideoQueueSource::External(req, meta) => {
-                self.resolve_and_play_external(req, meta, seq, window, cx);
+                let row = last_watched(&self.watch_history, &meta.id).filter(|_| explicit_pos_ms.is_none());
+                self.resolve_and_play_external(req, meta, row.and_then(Place::of), seq, window, cx);
             }
             VideoQueueSource::DiscoverVideo {
                 url,
@@ -8867,7 +8886,7 @@ impl PearTube {
         }
     }
 
-    pub fn activate_entry(&mut self, entry: Entry, explicit_pos_ms: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn activate_entry(&mut self, entry: Entry, window: &mut Window, cx: &mut Context<Self>) {
         if entry.locked {
             self.fail(
                 "Subscriber pass needed: paste this channel's peartube://access/… pass in Add to library.".into(),
@@ -8912,15 +8931,38 @@ impl PearTube {
             self.prepare_standalone_video_queue(VideoQueueItem::from_entry(entry.clone()));
             self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
         }
-        let seq = self.video_queue_play_seq;
-        let start_pos = explicit_pos_ms.unwrap_or_else(|| self.resume_position_for(&entry));
-        if self.cast.session.is_some() {
-            self.cast_entry_or_sheet(entry, start_pos, window, cx);
-        } else if let Some((req, meta)) = Self::entry_external_fallback(&entry) {
-            self.resolve_and_play_external(req, meta, seq, window, cx);
+        let place = self.place_for(&entry);
+        self.start_entry(entry, place, self.video_queue_play_seq, window, cx);
+    }
+
+    /// Plays or casts an entry, after a stream is found for it if it needs one. A TV finds one itself, but not for an
+    /// entry that is made from the history.
+    fn start_entry(&mut self, entry: Entry, place: Option<Place>, seq: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let fallback = (self.cast.session.is_none() || entry.source_kind == HISTORY_KIND)
+            .then(|| Self::entry_external_fallback(&entry))
+            .flatten();
+        if let Some((req, meta)) = fallback {
+            self.resolve_and_play_external(req, meta, place, seq, window, cx);
         } else {
-            self.play(entry, start_pos, window, cx);
+            self.play_or_cast(entry, place, None, window, cx);
         }
+    }
+
+    pub fn play_or_cast(
+        &mut self,
+        entry: Entry,
+        place: Option<Place>,
+        ctx: Option<ExternalPlayContext>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.cast.session.is_some() {
+            let start_pos = Place::on_tv(place.as_ref(), &entry);
+            return self.cast_entry_or_sheet(entry, start_pos, window, cx);
+        }
+        let (start_pos, from_other_copy) = Place::start(place.as_ref(), &entry);
+        let launch = ExternalPlayLaunch { ctx, formats: None, chapters: Vec::new(), from_other_copy };
+        self.play_with_external_formats(entry, start_pos, launch, window, cx);
     }
 
     pub fn cast_entry_or_sheet(&mut self, entry: Entry, start_pos_ms: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -9063,28 +9105,8 @@ impl PearTube {
     /// Rule 3: if music is open/playing, pause music (keeping track, position,
     /// and queue) and mark `paused_for_video = true`; never auto-resume on close.
     pub fn play(&mut self, entry: Entry, start_pos_ms: u64, window: &mut Window, cx: &mut Context<Self>) {
-        self.play_with_external(entry, start_pos_ms, None, window, cx);
-    }
-
-    pub fn play_with_external(
-        &mut self,
-        entry: Entry,
-        start_pos_ms: u64,
-        external_ctx: Option<ExternalPlayContext>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.play_with_external_formats(
-            entry,
-            start_pos_ms,
-            ExternalPlayLaunch {
-                ctx: external_ctx,
-                formats: None,
-                chapters: Vec::new(),
-            },
-            window,
-            cx,
-        );
+        let launch = ExternalPlayLaunch { ctx: None, formats: None, chapters: Vec::new(), from_other_copy: false };
+        self.play_with_external_formats(entry, start_pos_ms, launch, window, cx);
     }
 
     pub fn play_with_external_formats(
@@ -9099,6 +9121,7 @@ impl PearTube {
             ctx: external_ctx,
             formats: formats_override,
             chapters: discover_chapters,
+            from_other_copy,
         } = launch;
         self.close_floating_pip(cx);
         self.close_minimized_video(window, cx);
@@ -9158,6 +9181,7 @@ impl PearTube {
         let queue_snapshot = self.video_queue_snapshot();
         let screen = cx.new(|cx| {
             let mut p = PlayScreen::new(entry, start_pos_ms, episodes, formats, window, cx);
+            p.set_start_from_other_copy(from_other_copy);
             if let Some(ext) = external_ctx {
                 p.set_external_ctx(Some(ext), cx);
             }
@@ -9242,6 +9266,7 @@ impl PearTube {
                             ctx: ext_ctx,
                             formats: Some(formats),
                             chapters,
+                            from_other_copy: false,
                         },
                         window,
                         cx,
@@ -10727,8 +10752,8 @@ impl Render for PearTube {
             self.close_minimized_video(window, cx);
             return self.render_vault_lock_gate(cx).into_any_element();
         }
-        if let Some((entry, pos)) = self.pending_watch.take() {
-            self.activate_entry(entry, Some(pos), window, cx);
+        if let Some(entry) = self.pending_watch.take() {
+            self.activate_entry(entry, window, cx);
         }
         if let Some(url) = self.pending_add_url.take() {
             self.open_add_modal_with_url(url, window, cx);

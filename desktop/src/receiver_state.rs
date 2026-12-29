@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
+use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::future::{join_all, select};
@@ -807,6 +808,31 @@ pub async fn finish_saves(saves: Vec<impl Future<Output = ()>>, limit: impl Futu
     select(std::pin::pin!(join_all(saves)), std::pin::pin!(limit)).await;
 }
 
+/// Runs `open`, which opens another account, after the saves for this one.
+pub async fn open_after_saves<S: Future<Output = ()> + Unpin>(
+    saves: Vec<S>,
+    limit: impl Future<Output = ()>,
+    open: impl AsyncFnOnce(),
+) -> Vec<S> {
+    finish_saves(saves, limit).await;
+    open().await;
+    Vec::new()
+}
+
+/// Whether another account opens now.
+#[derive(Default)]
+pub struct AccountSwitch(pub Rc<()>);
+
+impl AccountSwitch {
+    pub fn begin(&self) -> Option<Rc<()>> {
+        Some(self.0.clone())
+    }
+
+    pub fn running(&self) -> bool {
+        false
+    }
+}
+
 /// The history to go on with when the vault is gone: only what the plain file holds. The next save would write the
 /// rows of the vault there.
 pub fn without_vault(dir: &Path, before: &VaultStatus, now: &VaultStatus) -> Option<HashMap<String, TvWatchProgress>> {
@@ -1114,6 +1140,26 @@ mod tests {
     }
 
     #[test]
+    fn a_film_paused_after_a_failed_resume_does_not_replace_what_another_device_did_later() {
+        let mut film = FilmSaves::start(600_000);
+        film.seek_sent(0);
+        assert!(film.is_new(20_000), "the seek failed, and the film plays on");
+        film.account_read(Some(1_000), Some(9_000), 20_000);
+        assert!(!film.is_new(20_000), "it was paused before the other device went on");
+        assert!(film.is_new(21_000), "it plays on here");
+    }
+
+    #[test]
+    fn the_tick_that_sends_the_resume_seek_saves_nothing() {
+        let mut film = FilmSaves::start(6_000);
+        film.seek_sent(5_000);
+        assert!(!film.is_new(5_000), "it is near the place, but from before the seek");
+        assert!(film.is_new(7_000), "it got there");
+        film.person_seeked();
+        assert!(film.is_new(5_000), "the person went back");
+    }
+
+    #[test]
     fn a_new_row_is_later_than_the_one_it_replaces() {
         assert_eq!(next_row_time(5_000, 0, None), 5_000);
         assert_eq!(next_row_time(5_000, 7_000, Some(1_000)), 7_001);
@@ -1125,7 +1171,7 @@ mod tests {
         let log = std::cell::RefCell::new(Vec::new());
         let save = |name: &'static str, mut turns: u32| {
             let log = &log;
-            async move {
+            Box::pin(async move {
                 std::future::poll_fn(|cx| {
                     if turns == 0 {
                         return std::task::Poll::Ready(());
@@ -1136,22 +1182,55 @@ mod tests {
                 })
                 .await;
                 log.borrow_mut().push(name);
-            }
+            })
         };
-        futures_executor::block_on(async {
-            finish_saves(vec![save("slow", 3), save("quick", 1)], std::future::pending()).await;
-            log.borrow_mut().push("next account");
-        });
+        let saves = vec![save("slow", 3), save("quick", 1)];
+        let open = async || log.borrow_mut().push("next account");
+        assert!(futures_executor::block_on(open_after_saves(saves, std::future::pending(), open)).is_empty());
         assert_eq!(*log.borrow(), ["quick", "slow", "next account"]);
+    }
 
-        let sent = std::rc::Rc::new(());
-        let held = sent.clone();
-        let stuck = async move {
-            std::future::pending::<()>().await;
-            drop(held);
+    #[test]
+    fn a_save_without_an_answer_keeps_the_account_open_and_a_second_try_links() {
+        let settings = std::cell::RefCell::new(Settings { tracker: "channel-a".into(), ..Default::default() });
+        let steps = std::cell::RefCell::new(Vec::new());
+        // What a link does, in its order: an invite code works once.
+        let link = async || {
+            steps.borrow_mut().push("code used");
+            let next = prepare_post_pair_settings(&settings.borrow(), "channel-b");
+            *settings.borrow_mut() = next;
+            steps.borrow_mut().push("account opened");
         };
-        futures_executor::block_on(finish_saves(vec![stuck], std::future::ready(())));
-        assert_eq!(std::rc::Rc::strong_count(&sent), 1, "after the limit it is dropped, and can't be sent later");
+        let (answer, answered) = futures_channel::oneshot::channel::<()>();
+        let save = Box::pin(async move {
+            let _ = answered.await;
+        });
+
+        let limit = std::future::ready(());
+        let left = futures_executor::block_on(open_after_saves(vec![save], limit, async || link().await));
+        assert_eq!((steps.borrow().len(), settings.borrow().tracker.as_str()), (0, "channel-a"), "nothing of the link is done");
+        assert_eq!(left.len(), 1, "the next try waits for the same save");
+
+        answer.send(()).expect("the save still waits for its answer");
+        let left = futures_executor::block_on(open_after_saves(left, std::future::pending(), async || link().await));
+        assert!(left.is_empty());
+        assert_eq!(*steps.borrow(), ["code used", "account opened"]);
+        assert_eq!(settings.borrow().tracker, "channel-b");
+    }
+
+    #[test]
+    fn no_film_starts_until_the_other_account_is_open() {
+        let switch = AccountSwitch::default();
+        assert!(!switch.running());
+        let waits = switch.begin().expect("no other switch runs");
+        assert!(switch.running(), "it waits for the saves");
+        assert!(switch.begin().is_none(), "one at a time");
+        let opens = switch.0.clone();
+        drop(waits);
+        assert!(switch.running(), "the account opens");
+        drop(opens);
+        assert!(!switch.running(), "it ended or failed");
+        assert!(switch.begin().is_some());
     }
 
     #[test]

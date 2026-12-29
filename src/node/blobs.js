@@ -21,9 +21,10 @@ import {
   STREAM_FLOOR_BYTES,
   trimDue
 } from '../stream-trim.js'
-import { validateJobList } from '../acquire-jobs.js'
+import { readsAppStream, validateJobList } from '../acquire-jobs.js'
 import { createKeptCopies, KEPT_UNKNOWN, listedByThisDevice } from './kept-copies.js'
 import { collectKnownSystemDiscs } from './storage-breakdown.js'
+import { ORPHAN_MIN_AVG_BLOCK } from './storage-summary.js'
 import { isStreamableAnnounce } from './catalog.js'
 import {
   BLOB_BLOCK_SIZE,
@@ -259,7 +260,6 @@ export async function createBlobs(ctx) {
   // `video:…`), a core this node owns or holds, a known channel/system core, a search/meta core, or small-block
   // (log/index) data.
   // A sparse channel view can miss an owned file. Never infer that a writable core is disposable.
-  const ORPHAN_MIN_AVG_BLOCK = 32 * 1024
   let orphanScanDone = false
   // Why the last scan adopted or skipped each core, for Inspect Storage.
   let orphanScanStats = null
@@ -476,9 +476,8 @@ export async function createBlobs(ctx) {
     if (on && kept.isLost()) settleKept()
   }
 
-  // Copies that unfinished saves took or were about to list. Null when the saved jobs cannot be read: which copies
-  // they hold is then unknown.
-  function jobCopies() {
+  // Null when the saved jobs cannot be read: which files they hold is then unknown.
+  function readJobs() {
     let jobs
     try {
       const path = join(storage, 'jobs.json')
@@ -490,14 +489,18 @@ export async function createBlobs(ctx) {
       logger.warn('blobs saved jobs unreadable:', err?.message || err)
       return null
     }
-    if (!validateJobList(jobs)) return null
-    const copies = jobs
-      .filter((job) => job.status !== 'cancelled' && !job.announcedVerified)
+    return validateJobList(jobs) ? jobs : null
+  }
+
+  // Copies that unfinished saves took or were about to list.
+  function jobCopies() {
+    const copies = readJobs()
+      ?.filter((job) => job.status !== 'cancelled' && !job.announcedVerified)
       .flatMap((job) => [job.announce, job.existing])
       .filter((record) => record != null)
       .map((record) => record.blobs)
     // A record without a whole name hides which file the save holds.
-    if (!copies.every((hex) => str(hex, HEX64))) return null
+    if (!copies?.every((hex) => str(hex, HEX64))) return null
     return copies.filter((hex) => !isOwnedBlob(hex))
   }
 
@@ -903,6 +906,15 @@ export async function createBlobs(ctx) {
   let ceilingTimer = null
   let cacheBootTimer = null
   let closingPromise = null
+  // The torrent engine's piece cache (src/external/embedded-torrent.js): streamed data under the same cap.
+  let torrentCache = { bytes: () => 0, inUse: () => false, clear: async () => 0 }
+  const registerTorrentCache = (cache) => {
+    torrentCache = cache
+  }
+  // A torrent plays, or an unfinished save reads its file from one.
+  const torrentInUse = () => torrentCache.inUse() || (readJobs()?.some(readsAppStream) ?? true)
+  const freeTorrentCache = async () => (torrentInUse() ? 0 : torrentCache.clear())
+  const streamedTotalBytes = () => cachedTotalBytes() + torrentCache.bytes()
   // What the filesystem can spare above a reserve. Negative when the disk is already inside the reserve (downloads
   // filled it): the ceiling then shrinks the cache to give the space back, even below the budget.
   const CACHE_DISK_RESERVE = 2 * 1024 * 1024 * 1024
@@ -911,7 +923,7 @@ export async function createBlobs(ctx) {
   }
   // A failed eviction makes no room. Only credit observed free space and the remaining cache budget.
   function cacheRoomBytes() {
-    const budget = cacheMaxBytes > 0 ? cacheMaxBytes - cachedTotalBytes() : Infinity
+    const budget = cacheMaxBytes > 0 ? cacheMaxBytes - streamedTotalBytes() : Infinity
     return Math.max(0, Math.min(cacheFloorBytes(), budget))
   }
   function requireCacheRoom() {
@@ -2133,7 +2145,7 @@ export async function createBlobs(ctx) {
       // The contribution is a promise to the user, but the filesystem has the final say: never fill the disk even
       // when the budget is larger (or unlimited), and give space back to downloads when they need it.
       const withinLimit = () => {
-        total = cachedTotalBytes()
+        total = streamedTotalBytes()
         const spare = cacheFloorBytes()
         const diskLimit = Number.isFinite(spare) ? Math.max(0, total + spare) : Infinity
         limit = budget > 0 ? Math.min(budget, diskLimit) : diskLimit
@@ -2175,7 +2187,8 @@ export async function createBlobs(ctx) {
         })
         .sort((a, b) => (lastUsedAt.get(a) || 0) - (lastUsedAt.get(b) || 0))
       const passTouchSeq = touchSeq
-      let evicted = 0
+      let evicted = await freeTorrentCache()
+      total -= evicted
       const evictedHexes = []
       for (const hex of victims) {
         if (total <= target || ctx.life.closing) break
@@ -2219,7 +2232,7 @@ export async function createBlobs(ctx) {
               maxBytes: Math.max(0, total - target)
             }
           ).catch(() => 0)
-          total = cachedTotalBytes()
+          total = streamedTotalBytes()
           evicted += Math.max(0, beforeTrim - total)
         }
       }
@@ -2386,6 +2399,11 @@ export async function createBlobs(ctx) {
       return { clearedBytes, reclaimedBytes }
     }
     await abortAllStreams(null, { exceptHex: keepBlobsHex })
+    return freeStreamed({ keepBlobsHex })
+  }
+
+  // Every streamed film and the torrent cache.
+  async function freeStreamed({ keepBlobsHex = null } = {}) {
     for (const [tag, ranges] of warmRanges) {
       if (keepBlobsHex && tag.startsWith(`${keepBlobsHex}:`)) continue
       for (const r of ranges) r.destroy()
@@ -2407,10 +2425,10 @@ export async function createBlobs(ctx) {
       if (hex === keepBlobsHex || isHeld(hex)) continue
       clearedBytes += await clearBlobHex(hex).catch(() => 0)
     }
+    const torrentBytes = await freeTorrentCache()
     const { reclaimedBytes } = await gcStorage({ full: true })
-    const metaReclaimed = ctx.meta?.clearCaches?.() || 0
     ctx.update()
-    return { clearedBytes, reclaimedBytes: reclaimedBytes + metaReclaimed }
+    return { clearedBytes, reclaimedBytes: reclaimedBytes + torrentBytes }
   }
 
   // Mints a dedicated 512 KiB-piece Hypercore per video (`blockOffset: 0`) and closes the write session at rest so Corestore wakes it lazily on demand.
@@ -3352,6 +3370,8 @@ export async function createBlobs(ctx) {
     isKept: (hex) => kept.has(hex),
     isPinnedBlob: (hex) => pinnedByBlob.has(hex),
     isHeldBlob: isHeld,
+    // What could not be read, so that nothing may be deleted, or null.
+    cleanupBlock: async () => ((await settleKept()) ? null : cleanupBlock),
     isPinnedKey,
     pin,
     listPins,
@@ -3373,6 +3393,7 @@ export async function createBlobs(ctx) {
     enforceCacheCeiling,
     setCacheMaxBytes,
     clearCache,
+    registerTorrentCache,
     put,
     dropStore,
     publish,

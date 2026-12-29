@@ -6,9 +6,11 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync
 } from 'node:fs'
 import { Readable } from 'node:stream'
@@ -16,6 +18,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import createTestnet from 'hyperdht/testnet.js'
 import Hyperbee from 'hyperbee2'
+import {
+  createEmbeddedTorrentResolver,
+  registerTorrentAddon
+} from '../src/external/embedded-torrent.js'
+import { createExternalStreaming } from '../src/external/manager.js'
 import { createNode } from '../src/index.js'
 import { BLOB_BLOCK_SIZE } from '../src/protocol.js'
 
@@ -26,6 +33,12 @@ const LONG_BYTES = 32 * BLOB_BLOCK_SIZE // the trim behind a player leaves short
 const OTHER = 'c'.repeat(64)
 const HALF_SAVED = `video:${'9'.repeat(32)}`
 const OWN_IDS = { copied: 'imdb:tt0000020', long: 'imdb:tt0000021' }
+
+function folderBytes(dir) {
+  return readdirSync(dir, { recursive: true })
+    .map((name) => statSync(join(dir, name), { throwIfNoEntry: false }))
+    .reduce((sum, stat) => sum + (stat?.isFile() ? stat.size : 0), 0)
+}
 
 async function until(fn, label) {
   const end = Date.now() + 30_000
@@ -115,6 +128,12 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
   const half = phone.store.get({ name: HALF_SAVED })
   await half.append([randomBytes(BLOB_BLOCK_SIZE), randomBytes(BLOB_BLOCK_SIZE)])
   const halfHex = half.key.toString('hex')
+  // This device also writes cores that are no channel log. They must not stop the cleanup.
+  for (const name of ['shard-0-0', 'search-snap-1', 'hiverelay-beacon-blobs']) {
+    const core = phone.store.get({ name })
+    await core.append(Buffer.from('data'))
+    await core.close()
+  }
   await half.close()
   writeFileSync(
     join(original, 'jobs.json'),
@@ -145,11 +164,23 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
   await phone.close()
   phone = null
 
+  let external = null
+  let phoneDir = null
+  const close = async () => {
+    await external?.close()
+    external = null
+    await phone?.close()
+    phone = null
+  }
   const open = async (storage, extra = {}) => {
-    await phone?.close() // a failed case leaves its node open
+    await close() // a failed case leaves its node open
     phone = await createNode({ storage, bootstrap: [], worklet: true, sources, ...extra })
+    phoneDir = storage
+    external = createExternalStreaming({ storage, getNode: () => phone, embeddedTorrent: true })
+    await external.applyNodeState()
     return phone
   }
+  const torrentLeft = () => existsSync(join(phoneDir, torrentPiece))
   const copy = () => {
     const storage = folder()
     cpSync(original, storage, { recursive: true })
@@ -162,10 +193,6 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
     }
     return storage
   }
-  const close = async () => {
-    await phone.close()
-    phone = null
-  }
   const clean = {
     'Clear cache': (node) => node.clearCache(null),
     'the cap': (node) => {
@@ -177,8 +204,12 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
     const node = await open(storage, extra).catch((err) => assert.fail(`no start: ${err.message}`))
     await Promise.resolve(run(node)).catch((err) => assert.match(err.message, /deleted nothing/))
     const left = await digests(node, everything)
+    const torrent = torrentLeft()
+    const { complete, reason } = (await node.storageBreakdown()).summary
     await close()
     assert.deepEqual(left, wholeAll)
+    assert.ok(torrent, 'the torrent cache stays')
+    return { complete, reason }
   }
   // `former`: the phone moved to another channel, so its own files and copies are in no channel it opens.
   const channels = { own: {}, former: { tracker: OTHER, join: true } }
@@ -189,9 +220,11 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
         await run(node)
         const left = await digests(node, saved)
         const freed = await digests(node, cached)
+        const torrent = torrentLeft()
         await close()
         assert.deepEqual(left, whole)
         assert.deepEqual(freed, { streamed: 0, gone: 0 })
+        assert.equal(torrent, false, 'the torrent cache is empty')
       })
 
       // An earlier release could drop a name from the list. This device's own log still has it.
@@ -207,6 +240,87 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
           assert.deepEqual(freed, { streamed: 0, gone: 0 })
         })
       }
+    }
+  }
+
+  for (const [channel, extra] of Object.entries(channels)) {
+    await t.test(`the three sizes on the ${channel} channel`, async () => {
+      const node = await open(copy(), extra)
+      const rows = async () => {
+        const { summary } = await node.storageBreakdown()
+        const { savedBytes, cachedBytes, otherBytes, complete, reason } = summary
+        return { savedBytes, cachedBytes, otherBytes, complete, reason }
+      }
+      // The database can still write or drop a log file: compare while the folder is at rest.
+      let before = null
+      let total = 0
+      await until(async () => {
+        total = folderBytes(phoneDir)
+        before = await rows()
+        return folderBytes(phoneDir) === total
+      }, 'a folder at rest')
+      assert.equal(before.savedBytes, 4 * BYTES + LONG_BYTES + 2 * BLOB_BLOCK_SIZE)
+      assert.equal(before.cachedBytes, 3 * BYTES)
+      assert.equal(before.savedBytes + before.cachedBytes + before.otherBytes, total)
+      assert.equal(before.complete, true)
+      assert.equal(before.reason, null)
+      await node.clearCache(null)
+      const after = await rows()
+      await close()
+      assert.equal(after.savedBytes, before.savedBytes)
+      assert.equal(after.cachedBytes, 0)
+    })
+  }
+
+  await t.test('the torrent cache counts under the cap', async () => {
+    const node = await open(copy())
+    node.setCacheMaxBytes(2 * BYTES + 2 * BLOB_BLOCK_SIZE)
+    await node.enforceCacheCeiling()
+    const films = await digests(node, cached)
+    const torrent = torrentLeft()
+    await close()
+    assert.equal(torrent, false)
+    assert.deepEqual(films, { streamed: wholeAll.streamed, gone: wholeAll.gone })
+  })
+
+  // Clear cache and the cap free the films here, but never the pieces that a player or a save still reads.
+  const torrentUsers = {
+    'a torrent that is open': async (storage) => {
+      const node = await open(storage)
+      registerTorrentAddon({
+        createTorrentEngine: () => ({
+          status: () => ({ activeTorrents: 1, cacheBytes: BYTES }),
+          updateConfig() {},
+          close() {}
+        })
+      })
+      await external.close()
+      const torrents = createEmbeddedTorrentResolver({ storage })
+      await torrents.init({ enabled: true }, {})
+      external = createExternalStreaming({
+        storage,
+        getNode: () => phone,
+        nativeTorrentResolver: torrents
+      })
+      await external.applyNodeState()
+      return node
+    },
+    'a save that reads from it': (storage) => {
+      const url = 'http://peartube.internal/external/stream/token'
+      const job = { jobId: 't', status: 'queued', existing: ops.unfinished, source: { url } }
+      writeFileSync(join(storage, 'jobs.json'), JSON.stringify([job]))
+      return open(storage)
+    }
+  }
+  for (const [who, openWith] of Object.entries(torrentUsers)) {
+    for (const [what, run] of Object.entries(clean)) {
+      await t.test(`${what} keeps the torrent cache for ${who}`, async () => {
+        const node = await openWith(copy())
+        await run(node)
+        assert.deepEqual(await digests(node, cached), { streamed: 0, gone: 0 })
+        assert.ok(torrentLeft())
+        await close()
+      })
     }
   }
 
@@ -227,9 +341,23 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
       await t.test(`${what} deletes nothing when jobs.json is ${how}`, async () => {
         const storage = copy()
         writeFileSync(join(storage, 'jobs.json'), jobs)
-        await deletesNothing(storage, run)
+        const state = await deletesNothing(storage, run)
+        assert.deepEqual(state, { complete: false, reason: 'save-jobs' })
       })
     }
+
+    await t.test(
+      `${what} deletes nothing when jobs.json is cut after the logs were read`,
+      async () => {
+        const storage = copy()
+        const state = await deletesNothing(storage, async (node) => {
+          assert.equal((await node.storageBreakdown()).summary.complete, true)
+          writeFileSync(join(storage, 'jobs.json'), '[{"jobId":')
+          return run(node)
+        })
+        assert.deepEqual(state, { complete: false, reason: 'save-jobs' })
+      }
+    )
 
     for (const list of [['e'.repeat(64)], []]) {
       const how = list.length ? 'a list with names' : 'an empty list'
@@ -241,7 +369,8 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
         await log.setUserData('referrer', null)
         await log.close()
         await close()
-        await deletesNothing(storage, run, channels.former)
+        const state = await deletesNothing(storage, run, channels.former)
+        assert.deepEqual(state, { complete: false, reason: 'channels' })
       })
     }
 
@@ -414,7 +543,8 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
             const storage = copy()
             const job = { jobId: 'a', status: 'copying', [record]: { ...ops.unfinished, blobs } }
             writeFileSync(join(storage, 'jobs.json'), JSON.stringify([job]))
-            await deletesNothing(storage, run)
+            const state = await deletesNothing(storage, run)
+            assert.deepEqual(state, { complete: false, reason: 'save-jobs' })
           }
         )
       }
@@ -469,19 +599,22 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
   await t.test('a download removed while it is looked up stays removed', async () => {
     const storage = copy()
     const path = join(storage, 'pins.json')
-    // The entry points at a newer file than the list does, so the lookup would write the download again.
+    // Each entry points at a newer file than the list does, so its lookup writes the download again.
     const [pin] = JSON.parse(readFileSync(path, 'utf8'))
     rmSync(path)
     mkdirSync(path)
     const node = await open(storage)
     rmSync(path, { recursive: true })
-    writeFileSync(path, JSON.stringify([{ ...pin, blobs: ops.streamed.blobs }]))
+    const next = { ...pin, key: keys.streamed, blobs: ops.gone.blobs }
+    writeFileSync(path, JSON.stringify([{ ...pin, blobs: ops.gone.blobs }, next]))
     const result = await node.pin(keys.pinned, false) // reads the list again and starts the lookup
-    await new Promise((resolve) => setTimeout(resolve, 500))
-    const left = await node.pins()
+    // The lookups run in order: once the second download is written, the first lookup has ended.
+    const listed = () => JSON.parse(readFileSync(path, 'utf8'))
+    await until(() => listed().some((p) => p.blobs === ops.streamed.blobs), 'the second lookup')
+    const left = listed().map((p) => p.key)
     await close()
     assert.deepEqual(result, { pinned: false })
-    assert.deepEqual(left, [])
+    assert.deepEqual(left, [keys.streamed])
   })
 
   const bad = {
@@ -495,7 +628,8 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
         const storage = copy()
         const path = join(storage, 'pins.json')
         writeFileSync(path, damage(JSON.parse(readFileSync(path, 'utf8'))))
-        await deletesNothing(storage, run)
+        const state = await deletesNothing(storage, run)
+        assert.deepEqual(state, { complete: false, reason: 'downloads' })
         // The damage must stay known after the app wrote the list again.
         const node = await open(storage)
         const result = await node.pin(keys.streamed, true).catch((err) => err.code)

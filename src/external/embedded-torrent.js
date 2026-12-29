@@ -5,14 +5,14 @@ import { request as httpRequest } from 'node:http'
 import { join } from 'node:path'
 import { Readable } from 'streamx'
 import { logger } from '#logger'
-import { purgeDirContentsSafe } from '../node/safe-dir-scan.js'
+import { INTERNAL_STREAM_PREFIX } from '../acquire-jobs.js'
+import { dirBytesSafe, purgeDirContentsSafe } from '../node/safe-dir-scan.js'
 import { createDebridClient, resolveWithDebrid } from './debrid.js'
 import { homeRelayAuth } from './home-relay.js'
 import { httpJson } from './http-client.js'
 import { testIndexer } from './indexers.js'
 import { testNntpServer } from './usenet.js'
 
-const INTERNAL_STREAM_PREFIX = 'http://peartube.internal/external/stream/'
 const RANGE_CHUNK_BYTES = 512 * 1024
 
 // BareKit worklets on macOS/iOS (JSC/QuickJS) do not support dynamic `import()`, so
@@ -48,8 +48,11 @@ function buildEngineConfig(storage, cfg = {}, { privateRouting = false, cacheMax
 }
 
 export function createEmbeddedTorrentResolver({ storage, getConfig = null, getNode = null } = {}) {
+  const cacheDir = join(storage, 'torrent-cache')
   let engine = null
   let loading = null
+  let resolving = 0
+  let idleBytes = null // the cache folder's size while no engine writes to it
   let closed = false
   let unavailable = false
   let lastSig = ''
@@ -83,6 +86,7 @@ export function createEmbeddedTorrentResolver({ storage, getConfig = null, getNo
         const opts = optsOverride || pendingOpts || currentOpts()
         const engineCfg = buildEngineConfig(storage, cfg, opts)
         engine = createFn(engineCfg)
+        idleBytes = null
         lastSig = JSON.stringify(engineCfg)
         return engine
       } catch (err) {
@@ -124,7 +128,12 @@ export function createEmbeddedTorrentResolver({ storage, getConfig = null, getNo
       if (!eng) {
         throw Object.assign(new Error('Embedded BitTorrent engine is unavailable'), { status: 501 })
       }
-      return eng.resolveMagnet(magnet, opts)
+      resolving++
+      try {
+        return await eng.resolveMagnet(magnet, opts)
+      } finally {
+        resolving--
+      }
     },
     async readRange(sessionId, start, endInclusive, opts = {}) {
       const eng = await ensureEngine()
@@ -150,6 +159,14 @@ export function createEmbeddedTorrentResolver({ storage, getConfig = null, getNo
       if (!engine || closed || !sessionId) return
       await engine.releaseSession(sessionId).catch(() => {})
     },
+    cacheBytes() {
+      if (engine) return Number(engine.status?.()?.cacheBytes) || 0
+      idleBytes ??= dirBytesSafe(cacheDir)
+      return idleBytes
+    },
+    // The engine keeps a torrent from its first read until the player's stream token ends, also while it is paused.
+    inUse: () =>
+      Boolean(loading) || resolving > 0 || Number(engine?.status?.()?.activeTorrents) > 0,
     async clearCache() {
       if (closed) return { reclaimedBytes: 0 }
       if (loading) {
@@ -161,12 +178,13 @@ export function createEmbeddedTorrentResolver({ storage, getConfig = null, getNo
       }
       if (engine) {
         const st = engine.status?.() || {}
-        if (Number(st.activeTorrents) > 0) return { reclaimedBytes: 0 }
+        if (resolving > 0 || Number(st.activeTorrents) > 0) return { reclaimedBytes: 0 }
         engine.close()
         engine = null
         lastSig = ''
       }
-      const reclaimedBytes = purgeDirContentsSafe(join(storage, 'torrent-cache'))
+      const reclaimedBytes = purgeDirContentsSafe(cacheDir)
+      idleBytes = null
       return { reclaimedBytes }
     },
     async close() {

@@ -440,10 +440,7 @@ async function openNode(
       }
       return ctx.sources.wakeSource(key, { touch: true }).then((b) => Boolean(b))
     },
-    setPlayerActive: (active) => {
-      ctx.blobs.setPlayerActive(active)
-      return { ok: true }
-    },
+    setPlayerActive: (active) => (ctx.blobs.setPlayerActive(active), { ok: true }),
     activeSourceCount: () => ctx.sources.activeSources.size,
     overlayTopicCount: () => ctx.net.discoveries.size,
     discoveredSources: ctx.catalog.discoveredSources,
@@ -502,6 +499,7 @@ async function openNode(
     rotateEpoch,
     setAllowedPeers: ctx.net.setAllowedPeers,
     clearCache: ctx.blobs.clearCache,
+    registerTorrentCache: ctx.blobs.registerTorrentCache,
     setCacheMaxBytes: ctx.blobs.setCacheMaxBytes,
     enforceCacheCeiling: ctx.blobs.enforceCacheCeiling,
     cacheRoomBytes: ctx.blobs.cacheRoomBytes,

@@ -9,7 +9,6 @@ import {
   writeFileSync
 } from 'node:fs'
 import { join } from 'node:path'
-import { logger } from '#logger'
 import { HEX64, cleanText } from '../protocol.js'
 import {
   ART_MIMES,
@@ -174,25 +173,7 @@ export function createArtDiskCache(dir, initialMaxBytes) {
     return maxBytes
   }
 
-  function clear() {
-    let freed = 0
-    for (const h of [...index.keys()]) {
-      const sz = index.get(h) || 0
-      index.delete(h)
-      try {
-        unlinkSync(fileFor(h))
-        freed += sz
-      } catch (err) {
-        if (err?.code !== 'ENOENT') {
-          logger.debug('meta-cache clear unlink failed:', err?.code || err?.message || err)
-        }
-      }
-    }
-    totalBytes = 0
-    return freed
-  }
-
-  return { get, put, remove, clear, setMaxBytes, getMaxBytes: () => maxBytes }
+  return { get, put, remove, setMaxBytes, getMaxBytes: () => maxBytes }
 }
 
 function createRecordDiskCache(
@@ -334,29 +315,10 @@ function createRecordDiskCache(
     return maxBytes
   }
 
-  function clear() {
-    let freed = 0
-    for (const h of [...index.keys()]) {
-      const sz = index.get(h) || 0
-      index.delete(h)
-      try {
-        unlinkSync(fileFor(h))
-        freed += sz
-      } catch (err) {
-        if (err?.code !== 'ENOENT') {
-          logger.debug('meta-cache clear unlink failed:', err?.code || err?.message || err)
-        }
-      }
-    }
-    totalBytes = 0
-    return freed
-  }
-
   return {
     get,
     put,
     remove,
-    clear,
     setMaxEntries,
     getMaxEntries: () => maxEntries,
     setMaxBytes,

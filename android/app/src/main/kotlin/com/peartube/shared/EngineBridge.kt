@@ -6,6 +6,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -94,6 +95,9 @@ class EngineBridge(
     private val awake = MutableStateFlow(true)
 
     private val writerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /** Media opens go on here when their caller leaves. [fail] ends them through [rpc]. */
+    private val openScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val outboundFrames = Channel<ByteArray>(Channel.UNLIMITED)
     private val rpc: BareRpcSession? = if (binaryMode) {
         BareRpcSession(
@@ -180,14 +184,20 @@ class EngineBridge(
         )
     }
 
+    /** The caller owns the handle that this returns. When the caller leaves first, the late handle is closed here. */
     suspend fun mediaOpen(req: MediaOpenReq): MediaOpenRes {
         val session = rpc ?: throw WorkerException("HRPC transport unavailable")
         synchronized(lock) { failure?.let { throw WorkerException(it) } }
+        val open = openScope.async {
+            MediaOpenRes.decode(session.request(PearTubeIpcCommands.MEDIA_OPEN, req.encode()))
+        }
         return try {
-            val replyBytes = session.request(PearTubeIpcCommands.MEDIA_OPEN, req.encode())
-            MediaOpenRes.decode(replyBytes)
+            open.await()
         } catch (e: BareRpcRemoteException) {
             throw WorkerException(e.message)
+        } catch (e: CancellationException) {
+            openScope.launch { runCatching { mediaClose(open.await().handle) } }
+            throw e
         }
     }
 

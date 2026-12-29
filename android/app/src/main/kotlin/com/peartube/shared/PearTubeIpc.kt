@@ -599,22 +599,33 @@ class IpcByteSource(
     private fun ensureHandle(): Long? {
         if (cancelled.get()) return null
         handle?.let { return it }
-        synchronized(lock) {
-            if (cancelled.get()) return null
-            handle?.let { return it }
-            val opened = runBlocking {
-                withTimeout(MEDIA_OPEN_TIMEOUT_MS) {
-                    bridge.mediaOpen(MediaOpenReq(kind = "p2p", key = entryKey, purpose = purpose))
+        // Without the lock: cancel() takes it, and must not wait for the engine.
+        var answer: MediaOpenRes? = null
+        try {
+            runBlocking {
+                activeJob = coroutineContext[Job]
+                if (!cancelled.get()) {
+                    withTimeout(MEDIA_OPEN_TIMEOUT_MS) {
+                        answer = bridge.mediaOpen(MediaOpenReq(kind = "p2p", key = entryKey, purpose = purpose))
+                    }
                 }
             }
-            if (cancelled.get() || released.get()) {
-                closeScope.launch { runCatching { bridge.mediaClose(opened.handle) } }
-                return null
-            }
-            mediaSize = opened.size
-            handle = opened.handle
-            return opened.handle
+        } catch (e: CancellationException) {
+            // The limit or a cancel can still hit after the answer: the handle is this source's then.
+            if (answer == null) throw e
+        } finally {
+            activeJob = null
         }
+        val opened = answer ?: return null
+        synchronized(lock) {
+            if (!cancelled.get() && !released.get()) {
+                mediaSize = opened.size
+                handle = opened.handle
+                return opened.handle
+            }
+        }
+        closeScope.launch { runCatching { bridge.mediaClose(opened.handle) } }
+        return null
     }
 
     override fun readAt(offset: Long, dest: ByteBuffer, len: Int): Int {

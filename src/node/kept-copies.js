@@ -31,8 +31,11 @@ async function readOwnLog(core, listed, removed) {
   return true
 }
 
-// The library of 0.4.42 and older (`bee`). A plugin could repost another device's file into it, so its entries count like those
-// of a log. A missing block throws, which leaves the whole answer unknown.
+const OLD_ENTRY = /^entry\/[^/]+\/([0-9a-f]{64}):\d+$/
+
+// The library of 0.4.42 and older (`bee`). A plugin could repost another device's file into it, so its entries count
+// like those of a log. The old decoder took values that today's refuses, but the key names the file too. An entry that
+// names none, or a missing block, throws: the whole answer is then unknown.
 async function readOldLibrary(store, key, listed) {
   const bee = new Hyperbee(store.session(), {
     key,
@@ -43,9 +46,11 @@ async function readOldLibrary(store, key, listed) {
   try {
     await bee.ready()
     const range = { gte: b4a.from('entry/'), lt: b4a.from('entry/\xff') }
-    for await (const { value } of bee.createReadStream(range)) {
+    for await (const { key, value } of bee.createReadStream(range)) {
       const op = decodeOp(value)
-      if (op?.type === 'announce') listed.set(`bee/${op.blobs}`, op.blobs)
+      const named = [OLD_ENTRY.exec(b4a.toString(key))?.[1], op?.type === 'announce' && op.blobs]
+      if (!named.some(Boolean)) throw new Error('An old library entry names no file')
+      for (const hex of named) if (hex) listed.set(`bee/${hex}`, hex)
     }
   } finally {
     await bee.close()

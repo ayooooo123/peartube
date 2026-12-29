@@ -493,9 +493,10 @@ export async function createBlobs(ctx) {
     if (!validateJobList(jobs)) return null
     const copies = jobs
       .filter((job) => job.status !== 'cancelled' && !job.announcedVerified)
-      .flatMap((job) => [job.announce?.blobs, job.existing?.blobs])
-      .filter((hex) => hex != null)
-    // A damaged name hides which file the save holds.
+      .flatMap((job) => [job.announce, job.existing])
+      .filter((record) => record != null)
+      .map((record) => record.blobs)
+    // A record without a whole name hides which file the save holds.
     if (!copies.every((hex) => str(hex, HEX64))) return null
     return copies.filter((hex) => !isOwnedBlob(hex))
   }
@@ -784,6 +785,8 @@ export async function createBlobs(ctx) {
     if (typeof key !== 'string' || !key) throw pinError('key required', 400)
     retryPins()
     if (!on) {
+      if (pinsUnread)
+        throw pinError('The list of downloads cannot be read. Nothing was removed.', 503)
       const prev = pins.get(key)
       if (!prev) return { pinned: false }
       commitPin(key, null)
@@ -854,6 +857,7 @@ export async function createBlobs(ctx) {
         logger.warn('blobs pin entry unavailable:', err?.code || err?.name)
         return null
       })
+      if (pins.get(p.key) !== p) continue // removed or changed during the lookup
       if (entry?.blobs && entry.blob && HEX64.test(entry.blobs) && entry.blobs !== p.blobs) {
         try {
           commitPin(p.key, {

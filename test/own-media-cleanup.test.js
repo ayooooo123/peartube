@@ -118,7 +118,10 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
   await half.close()
   writeFileSync(
     join(original, 'jobs.json'),
-    JSON.stringify([{ jobId: 'a', status: 'copying', existing: ops.unfinished, announce: null }])
+    JSON.stringify([
+      { jobId: 'a', status: 'copying', existing: ops.unfinished, announce: null },
+      { jobId: 'b', status: 'queued' }
+    ])
   )
   const torrentPiece = join('torrent-cache', 'd'.repeat(40), '0.bin')
   mkdirSync(join(original, 'torrent-cache', 'd'.repeat(40)), { recursive: true })
@@ -340,7 +343,7 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
   })
 
   // 0.4.42 and older kept a library of their own. A repost could put another device's file in it (src/mirror.js there).
-  const withOldLibrary = async () => {
+  const withOldLibrary = async ({ extra = {}, name = ops.gone.blobs } = {}) => {
     const storage = copy()
     const node = await open(storage)
     const bee = new Hyperbee(node.store.namespace('channel'), { writable: true, autoUpdate: false })
@@ -349,8 +352,8 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
     for (const [key, value] of [
       ['source/x', '{}'],
       [
-        `entry/${id}/${blobs}:${blob.blockOffset}`,
-        { type: 'announce', id, title, size, sha256, blobs, blob }
+        `entry/${id}/${name}:${blob.blockOffset}`,
+        { type: 'announce', id, title, size, sha256, blobs, blob, ...extra }
       ]
     ]) {
       const w = bee.write()
@@ -376,6 +379,23 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
       )
     }
 
+    // The old decoder ignored fields that it did not know. Today's refuses this one.
+    await t.test(`${what} keeps a file of an old entry that only its key names`, async () => {
+      const storage = await withOldLibrary({ extra: { epoch: 0 } })
+      await close()
+      const node = await open(storage)
+      await run(node)
+      const left = await digests(node, everything)
+      await close()
+      assert.deepEqual(left, { ...wholeAll, streamed: 0 })
+    })
+
+    await t.test(`${what} deletes nothing when an old entry names no file`, async () => {
+      const storage = await withOldLibrary({ extra: { epoch: 0 }, name: 'x' })
+      await close()
+      await deletesNothing(storage, run)
+    })
+
     await t.test(`${what} deletes nothing when the old library has a hole`, async () => {
       const storage = await withOldLibrary()
       const core = phone.store.namespace('channel').get({ name: 'bee' })
@@ -386,16 +406,19 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
       await deletesNothing(storage, run)
     })
 
-    await t.test(
-      `${what} deletes nothing when a save names its copy in a damaged way`,
-      async () => {
-        const storage = copy()
-        const existing = { ...ops.unfinished, blobs: [ops.unfinished.blobs] }
-        const job = { jobId: 'a', status: 'copying', existing, announce: null }
-        writeFileSync(join(storage, 'jobs.json'), JSON.stringify([job]))
-        await deletesNothing(storage, run)
+    for (const record of ['existing', 'announce']) {
+      for (const blobs of [[ops.unfinished.blobs], null, undefined]) {
+        await t.test(
+          `${what} deletes nothing when the ${record} record of a save has the name ${JSON.stringify(blobs)?.slice(0, 5)}`,
+          async () => {
+            const storage = copy()
+            const job = { jobId: 'a', status: 'copying', [record]: { ...ops.unfinished, blobs } }
+            writeFileSync(join(storage, 'jobs.json'), JSON.stringify([job]))
+            await deletesNothing(storage, run)
+          }
+        )
       }
-    )
+    }
 
     await t.test(`${what} works again after one failed read of the downloads`, async () => {
       const storage = copy()
@@ -430,6 +453,35 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
     await close()
     assert.deepEqual(result, { pinned: true })
     assert.deepEqual(listed.sort(), [keys.pinned, keys.streamed].sort())
+  })
+
+  await t.test('a download cannot be removed while the list of downloads is unread', async () => {
+    const storage = copy()
+    const path = join(storage, 'pins.json')
+    rmSync(path)
+    mkdirSync(path)
+    const node = await open(storage)
+    const result = await node.pin(keys.pinned, false).catch((err) => err.status)
+    await close()
+    assert.equal(result, 503)
+  })
+
+  await t.test('a download removed while it is looked up stays removed', async () => {
+    const storage = copy()
+    const path = join(storage, 'pins.json')
+    // The entry points at a newer file than the list does, so the lookup would write the download again.
+    const [pin] = JSON.parse(readFileSync(path, 'utf8'))
+    rmSync(path)
+    mkdirSync(path)
+    const node = await open(storage)
+    rmSync(path, { recursive: true })
+    writeFileSync(path, JSON.stringify([{ ...pin, blobs: ops.streamed.blobs }]))
+    const result = await node.pin(keys.pinned, false) // reads the list again and starts the lookup
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    const left = await node.pins()
+    await close()
+    assert.deepEqual(result, { pinned: false })
+    assert.deepEqual(left, [])
   })
 
   const bad = {

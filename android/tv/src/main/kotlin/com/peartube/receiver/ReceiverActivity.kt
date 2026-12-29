@@ -737,6 +737,7 @@ private fun TvAppRoot(
                 runCatching { PlayerState.parse(NativePlayer.state(h)) }.getOrNull()?.let { snap ->
                     state = snap
                     if (curPlay != null) {
+                        ChosenAudio.playing(h, curPlay.audioFile, snap.audio)
                         model.updateRemoteVideoSnapshot(curPlay, snap)
                     }
                     if (TvStateLogic.shouldReportCastState(curPlay?.kind)) {

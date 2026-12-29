@@ -19,11 +19,22 @@ data class AudioFile(val key: String, val externalId: String?, val candidateId: 
 object ChosenAudio {
     private val streams = ConcurrentHashMap<String, Int>()
 
+    private class Ask(val handle: Long, val file: String, val stream: Int)
+    @Volatile private var asked: Ask? = null
+
+    /** A player can refuse a track, so this one is remembered only once [playing] sees it. */
     fun ask(handle: Long, file: AudioFile, stream: Int) {
-        streams[file.identity] = stream
+        asked = Ask(handle, file.identity, stream)
     }
 
-    fun playing(handle: Long, file: AudioFile, audio: Int?) {}
+    /** The track that the player with [handle] plays, from each state its screen reads. */
+    fun playing(handle: Long, file: AudioFile, audio: Int?) {
+        val ask = asked ?: return
+        val same = ask.handle == handle && ask.file == file.identity
+        if (same && ask.stream != (audio ?: -1)) return
+        if (same) streams[ask.file] = ask.stream
+        asked = null
+    }
 
     fun of(file: AudioFile): Int? = streams[file.identity]
 }

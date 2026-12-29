@@ -1313,6 +1313,7 @@ private fun TvAppRoot(
             if (fast || ticks % 4 == 0) {
                 val snap = runCatching { PlayerState.parse(NativePlayer.state(h)) }.getOrNull()
                 if (snap != null) {
+                    ChosenAudio.playing(h, curPlay.audioFile, snap.audio)
                     latestHolder.snap = snap
                     model.updateRemoteVideoSnapshot(curPlay, snap)
                     if (curPlay.kind == TvPlaybackKind.Cast && TvMusicCastLogic.isAudioOnlyTracks(snap.tracks)) {

@@ -3232,7 +3232,10 @@ private fun VideoRow(
 
 private data class Option(val label: String, val stream: Int, val selected: Boolean)
 
-internal fun Entry.audioFile(session: ActiveExternalPlayback?) = AudioFile(id, size, key)
+internal fun Entry.audioFile(session: ActiveExternalPlayback?): AudioFile {
+    val external = session?.takeIf { sourceKind == "external" }
+    return AudioFile(id, external?.currentSizeBytes ?: size, key, external?.currentCandidateId.orEmpty())
+}
 
 private fun Track.option(active: Int?): Option {
     val lang = language?.takeIf { it.isNotBlank() && it != "und" }?.let {

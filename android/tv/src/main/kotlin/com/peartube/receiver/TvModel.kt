@@ -290,6 +290,7 @@ data class TvActivePlayback(
             titleId = external?.id ?: entry?.id.orEmpty(),
             size = external?.currentSizeBytes ?: entry?.size ?: 0L,
             key = entry?.key ?: castSource?.key ?: streamUrl,
+            candidateId = external?.currentCandidateId.orEmpty(),
         )
 }
 

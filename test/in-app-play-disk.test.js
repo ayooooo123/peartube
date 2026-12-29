@@ -402,7 +402,7 @@ for (const [what, shrink] of Object.entries(lessRoom)) {
 test('a request without room deletes no saved or own title', { timeout: 180_000 }, async (t) => {
   const blocks = 192
   const films = { film: blocks, saved: blocks, unfinished: blocks }
-  const { node, refs, connect } = await openTv(t, films, { streamServer: true })
+  const { node, refs, disk, connect } = await openTv(t, films, { streamServer: true })
   await node.keepCopy(refs.saved.blobs)
   const upload = await node.publish(
     { id: 'film:upload', title: 'Upload' },
@@ -414,10 +414,11 @@ test('a request without room deletes no saved or own title', { timeout: 180_000 
   await saved.ready()
   await saved.clear(blocks - 1, blocks)
   await saved.close()
-  node.setCacheMaxBytes(1)
+  disk.free = 900 * MiB
   t.after(connect())
-  const range = `${(blocks - 1) * BLOB_BLOCK_SIZE}-`
-  assert.equal(await ask(node, refs.saved, range), 0, 'it is refused')
+  for (const ref of [refs.unfinished, refs.saved]) {
+    assert.equal(await ask(node, ref, `${(blocks - 1) * BLOB_BLOCK_SIZE}-`), 0, 'it is refused')
+  }
   for (let i = 0; i < 20 && (await held(node, refs.film)) > 0; i++) await sleep(1000)
   assert.equal(await held(node, refs.film), 0, 'the pass ran')
   assert.ok((await held(node, refs.unfinished)) >= saving, 'unfinished save')

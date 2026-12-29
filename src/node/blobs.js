@@ -680,19 +680,23 @@ export async function createBlobs(ctx) {
   const pinJobs = new Map() // entryKey -> { hex, range, stopped }
   const pinningHex = new Map() // blobsHex -> active job count
   const pinQueue = []
+  const pinWaiting = new Set() // failed downloads: only the timer or the user starts one again
   let pinRetryTimer = null
   let pinBootTimer = null
   function queuePinDownload(key) {
     if (ctx.life.closing || pinJobs.has(key) || pinQueue.includes(key)) return
+    pinWaiting.delete(key)
     pinQueue.push(key)
     pumpPins()
   }
   function retryPinLater(key) {
     if (ctx.life.closing || !pins.has(key)) return
-    if (!pinQueue.includes(key)) pinQueue.push(key)
+    pinWaiting.add(key)
     if (pinRetryTimer) return
     pinRetryTimer = setTimeout(() => {
       pinRetryTimer = null
+      pinQueue.push(...pinWaiting)
+      pinWaiting.clear()
       pumpPins()
     }, PIN_RETRY_MS)
     pinRetryTimer.unref?.()
@@ -767,6 +771,7 @@ export async function createBlobs(ctx) {
     return true
   }
   function stopPinDownload(key) {
+    pinWaiting.delete(key)
     const i = pinQueue.indexOf(key)
     if (i !== -1) pinQueue.splice(i, 1)
     const job = pinJobs.get(key)
@@ -3316,6 +3321,7 @@ export async function createBlobs(ctx) {
       clearTimeout(pinRetryTimer)
       pinRetryTimer = null
       pinQueue.length = 0
+      pinWaiting.clear()
       for (const job of pinJobs.values()) {
         job.stopped = true
         job.range?.destroy()

@@ -6215,7 +6215,8 @@ impl PearTube {
         }
     }
 
-    fn clear_personal_memory_on_lock(&mut self) {
+    fn clear_personal_memory_on_lock(&mut self, cx: &mut Context<Self>) {
+        self.cancel_local_migration(cx);
         self.watch_history.clear();
         self.visited_shelves.clear();
         self.history_loaded = false;
@@ -6551,7 +6552,7 @@ impl PearTube {
                         this.vault_epoch = this.vault_epoch.wrapping_add(1);
                         this.set_vault(st);
                         this.vault_error = None;
-                        this.clear_personal_memory_on_lock();
+                        this.clear_personal_memory_on_lock(cx);
                         this.show_notice("Vault locked — keys cleared from memory.".into(), cx);
                     }
                     Err(err) => {
@@ -6909,9 +6910,18 @@ impl PearTube {
         }
     }
 
+    /// A second link would replace the choice that is open, and an invite code works once.
+    fn link_may_start(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.pending_local_migration.is_some() {
+            self.fail("Finish or cancel the link that is open first.".into(), cx);
+            return false;
+        }
+        self.begin_change(cx).is_some()
+    }
+
     fn start_pair_join_with_code(&mut self, raw: String, cx: &mut Context<Self>) {
         // A code works once, so a link that cannot start now must not send it.
-        if self.pair_busy || self.begin_change(cx).is_none() {
+        if self.pair_busy || !self.link_may_start(cx) {
             return;
         }
         let needs_bootstrap_node = self.status.is_none();
@@ -6995,7 +7005,7 @@ impl PearTube {
             cx.notify();
             return;
         }
-        if self.begin_change(cx).is_none() {
+        if !self.link_may_start(cx) {
             return;
         }
         self.pair_busy = true;
@@ -10454,7 +10464,7 @@ async fn follow(this: WeakEntity<PearTube>, mut window_shown: UnboundedReceiver<
                         this.vault_epoch = this.vault_epoch.wrapping_add(1);
                         this.set_vault(st);
                         if now_locked {
-                            this.clear_personal_memory_on_lock();
+                            this.clear_personal_memory_on_lock(cx);
                         }
                         cx.notify();
                     });
@@ -10775,7 +10785,7 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
                 this.record_status_sample(status);
                 this.refresh_jobs(cx);
                 if this.vault.configured && this.vault.locked {
-                    this.clear_personal_memory_on_lock();
+                    this.clear_personal_memory_on_lock(cx);
                 } else {
                     count_changed = this.entries.len() != entries.len();
                     // The catalog is a pure function of the entries, and every other writer

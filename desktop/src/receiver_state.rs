@@ -16,7 +16,7 @@ use peartube::external_api::{
 use peartube::personal_files::{load_file, normalize_ts_ms, save_file, unchanged};
 use peartube::settings::Settings;
 pub use peartube::tv_music::{TvMusicPlayer, TvTrackItem};
-use peartube::worker::{AccountStorage, Entry, IdentityInfo};
+use peartube::worker::{AccountMergePlan, AccountState, AccountStorage, Entry, IdentityInfo, VaultStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -695,9 +695,51 @@ pub fn remove_watched(history: &mut HashMap<String, TvWatchProgress>, removed: &
     history.len() != before
 }
 
-pub fn save_watch_history(dir: &Path, map: &HashMap<String, TvWatchProgress>) {
+/// The history row of a film that plays now.
+pub fn watch_row(entry: &Entry, position_ms: u64, duration_ms: u64, updated_at: u64) -> TvWatchProgress {
+    TvWatchProgress {
+        entry_key: entry.key.clone(),
+        id: if entry.id.is_empty() { entry.key.clone() } else { entry.id.clone() },
+        position_ms,
+        duration_ms,
+        updated_at,
+    }
+}
+
+/// Adds the rows of the account that are newer. Returns whether there were any.
+pub fn add_account_history(history: &mut HashMap<String, TvWatchProgress>, rows: &HashMap<String, Value>) -> bool {
+    let mut changed = false;
+    for (id_key, val) in rows {
+        let key = val.get("key").and_then(Value::as_str).unwrap_or(id_key.as_str()).to_string();
+        let id = val.get("id").and_then(Value::as_str).unwrap_or(key.as_str()).to_string();
+        let pos = val.get("positionMs").and_then(Value::as_u64).unwrap_or(0);
+        let dur = val.get("durationMs").and_then(Value::as_u64).unwrap_or(0);
+        let upd = val.get("updatedAt").and_then(Value::as_u64).unwrap_or(0);
+        if dur > 0 && upd > history.get(&id).map_or(0, |w| w.updated_at) {
+            history.insert(id.clone(), TvWatchProgress { entry_key: key, id, position_ms: pos, duration_ms: dur, updated_at: upd });
+            changed = true;
+        }
+    }
+    changed
+}
+
+pub fn save_watch_history(dir: &Path, map: &HashMap<String, TvWatchProgress>, _vault: &VaultStatus) {
     let _ = save_file(&dir.join("watch-history.json"), map);
 }
+
+/// The vault to assume until the engine answers.
+pub fn vault_at_start(_storage: AccountStorage) -> VaultStatus {
+    VaultStatus::default()
+}
+
+/// Whether a position that was watched here is sent to the account.
+pub fn sends_history(link: TvLink, vault: &VaultStatus) -> bool {
+    link == TvLink::Linked && (!vault.configured || !vault.locked)
+}
+
+/// Takes the rows that the account was read to hold, or to have removed, out of the plain file. `sent` is the history
+/// that the plan was made for.
+pub fn remove_sealed_history(_dir: &Path, _state: Option<&AccountState>, _plan: &AccountMergePlan, _sent: &Value) {}
 
 pub fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -801,16 +843,138 @@ mod tests {
         history.get_mut("old-film").expect("row").updated_at += 1;
 
         assert!(remove_watched(&mut history, &removed, &sent));
-        save_watch_history(&dir.0, &history);
+        save_watch_history(&dir.0, &history, &VaultStatus::default());
 
         assert_eq!(load_watch_history(&dir.0).into_keys().collect::<Vec<_>>(), ["old-film"]);
+    }
+
+    fn vault(locked: bool) -> VaultStatus {
+        VaultStatus { configured: true, locked, ..Default::default() }
+    }
+
+    fn account_row(key: &str, updated_at: u64) -> Value {
+        json!({ "key": key, "id": key, "positionMs": 5000, "durationMs": 60000, "updatedAt": updated_at })
+    }
+
+    fn account_with(rows: &[(&str, u64)]) -> AccountState {
+        AccountState {
+            watch_history: rows.iter().map(|(key, at)| (key.to_string(), account_row(key, *at))).collect(),
+            raw: rows
+                .iter()
+                .map(|(key, at)| (format!("watch:{key}"), json!({ "value": account_row(key, *at) })))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// A plain file from before the vault, with the rows `one` and `two`.
+    fn old_file() -> crate::test_files::TestDir {
+        let row = |key: &str| {
+            json!({ "entryKey": key, "id": key, "positionMs": 5000, "durationMs": 60000, "updatedAt": 1_760_000_000_000u64 })
+        };
+        let rows = json!({ "one": row("one"), "two": row("two") }).to_string();
+        crate::test_files::TestDir::with("watch-history.json", rows.as_bytes())
+    }
+
+    fn plain_rows(dir: &Path) -> Vec<String> {
+        let mut rows: Vec<String> = load_watch_history(dir).into_keys().collect();
+        rows.sort();
+        rows
+    }
+
+    #[test]
+    fn account_history_is_written_only_without_a_vault() {
+        for (vault, plain) in [(vault(false), false), (VaultStatus::default(), true)] {
+            let dir = crate::test_files::TestDir::new();
+            let mut history = HashMap::new();
+            assert!(add_account_history(&mut history, &account_with(&[("one", 1_760_000_000_000)]).watch_history));
+            save_watch_history(&dir.0, &history, &vault);
+
+            assert!(history.contains_key("one"), "the row is shown");
+            assert_eq!(dir.0.join("watch-history.json").exists(), plain, "vault: {}", vault.configured);
+        }
+    }
+
+    #[test]
+    fn a_position_is_written_only_without_a_vault() {
+        let entry = Entry { key: "one".into(), id: "one".into(), ..Default::default() };
+        for (vault, plain) in [(vault(false), false), (vault(true), false), (VaultStatus::default(), true)] {
+            let dir = crate::test_files::TestDir::new();
+            let row = watch_row(&entry, 5000, 60000, 1_760_000_000_000);
+            save_watch_history(&dir.0, &HashMap::from([(row.id.clone(), row)]), &vault);
+
+            let case = (vault.configured, vault.locked);
+            assert_eq!(dir.0.join("watch-history.json").exists(), plain, "configured, locked: {case:?}");
+        }
+    }
+
+    #[test]
+    fn a_vault_on_the_disk_counts_before_the_engine_answers() {
+        for storage in [AccountStorage::Present, AccountStorage::Unreadable] {
+            let dir = old_file();
+            save_watch_history(&dir.0, &HashMap::new(), &vault_at_start(storage));
+            assert_eq!(plain_rows(&dir.0), ["one", "two"], "{storage:?}");
+        }
+        assert!(!vault_at_start(AccountStorage::Absent).configured);
+    }
+
+    #[test]
+    fn with_a_vault_every_position_goes_to_the_account() {
+        for link in [TvLink::Linked, TvLink::Unlinked] {
+            assert!(sends_history(link, &vault(false)), "unlocked, {link:?}");
+            assert!(sends_history(link, &vault(true)), "the engine seals it until the unlock, {link:?}");
+        }
+        assert!(sends_history(TvLink::Linked, &VaultStatus::default()));
+        assert!(!sends_history(TvLink::Unlinked, &VaultStatus::default()));
+    }
+
+    #[test]
+    fn a_film_without_a_library_key_has_a_key_for_the_account() {
+        let entry = Entry { id: "imdb:tt0000001".into(), ..Default::default() };
+        let row = watch_row(&entry, 5000, 60000, 1);
+        assert_eq!((row.entry_key.as_str(), row.id.as_str()), ("imdb:tt0000001", "imdb:tt0000001"));
+    }
+
+    #[test]
+    fn old_plain_rows_that_the_account_does_not_hold_survive() {
+        let dir = old_file();
+        let before = std::fs::read(dir.0.join("watch-history.json")).expect("read");
+        let mut history = load_watch_history(&dir.0);
+        let sent = json!({ "one": { "updatedAt": 1_760_000_000_000u64 }, "two": { "updatedAt": 1_760_000_000_000u64 } });
+        // The account holds another film, and an older position of `one`.
+        let state = account_with(&[("three", 1_760_000_000_500), ("one", 1_750_000_000_000)]);
+
+        assert!(add_account_history(&mut history, &state.watch_history));
+        save_watch_history(&dir.0, &history, &vault(false));
+        remove_sealed_history(&dir.0, Some(&state), &AccountMergePlan::default(), &sent);
+        // An account that could not be read shows nothing.
+        remove_sealed_history(&dir.0, None, &AccountMergePlan::default(), &sent);
+
+        assert_eq!(plain_rows(&dir.0), ["one", "two"]);
+        assert_eq!(std::fs::read(dir.0.join("watch-history.json")).expect("read"), before, "the file is untouched");
+    }
+
+    #[test]
+    fn an_old_plain_row_leaves_once_the_account_holds_it_or_removed_it() {
+        let sent = json!({ "one": { "updatedAt": 1_760_000_000_000u64 }, "two": { "updatedAt": 1_760_000_000_000u64 } });
+
+        let dir = old_file();
+        let state = account_with(&[("one", 1_760_000_000_000)]);
+        remove_sealed_history(&dir.0, Some(&state), &AccountMergePlan::default(), &sent);
+        assert_eq!(plain_rows(&dir.0), ["two"], "held");
+
+        let dir = old_file();
+        let mut plan = AccountMergePlan::default();
+        plan.watch_history.remove = vec!["one".into()];
+        remove_sealed_history(&dir.0, Some(&AccountState::default()), &plan, &sent);
+        assert_eq!(plain_rows(&dir.0), ["two"], "removed on another device");
     }
 
     #[test]
     fn a_history_file_that_fails_to_load_is_kept() {
         let v050 = include_bytes!("../tests/fixtures/v0.5.0/watch-history.json");
         crate::test_files::check_failed_loads("watch-history.json", v050, |dir| {
-            save_watch_history(dir, &load_watch_history(dir));
+            save_watch_history(dir, &load_watch_history(dir), &VaultStatus::default());
         });
     }
 

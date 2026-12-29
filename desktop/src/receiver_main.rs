@@ -55,7 +55,7 @@ use peartube::video_queue::{
 use peartube::worker::{
     AccountState, AccountSyncStatus, CastEntryMeta, DATA_DIR, Entry, Event as WorkerEvent, GlobalHit,
     IdentityInfo, PairStatus, ReceiverCommand, ReceiverInfo, Status, VaultStatus,
-    engine_account, other_account_note, set_app_dir_name, worker,
+    engine_account, node_storage_dir, other_account_note, set_app_dir_name, vault_storage, worker,
 };
 use player::{AudioOutputMode, Event, FrameRateMode, Player, PlayerOptions, State, Track, TrackKind};
 use serde_json::{Value, json};
@@ -66,13 +66,13 @@ use crate::receiver_state::{
     ACCOUNT_CONTENT_LEN, DpadDir, DpadNavState, EscapeAction, KEEP_SECRET, LibraryFilter,
     PROVIDERS_CONTENT_LEN, PlaybackOrigin, SearchContentSlot, SourcesOverlayAction, StartMode, TvFocusZone,
     TvLink, TvMusicPlayer, TvOverlay, TvSourcesPickerState, TvTab, TvTitleDetailState, TvTrackItem,
-    TvWatchProgress, build_home_relay_test_config, build_save_request,
+    TvWatchProgress, add_account_history, build_home_relay_test_config, build_save_request,
     build_sources_overlay_actions, canonical_media_id, detect_image_format, discover_browse_args,
     first_episode_for_season, guest_settings, imdb_from_entry, load_watch_history, remove_watched,
-    network_apply_notice, now_epoch_ms, player_hud_should_show, prepare_post_pair_settings,
+    network_apply_notice, now_epoch_ms, player_hud_should_show, prepare_post_pair_settings, remove_sealed_history,
     resolve_escape_action, resolve_search_content_slot, save_watch_history, search_content_len,
-    seasons_for_episodes, should_report_cast_state, should_reopen_after_pair, start_mode, step_overlay_index,
-    tv_link,
+    seasons_for_episodes, sends_history, should_report_cast_state, should_reopen_after_pair, start_mode,
+    step_overlay_index, tv_link, vault_at_start, watch_row,
 };
 use crate::theme::{ACCENT, BG, DANGER, INK};
 use crate::video::VideoView;
@@ -318,7 +318,7 @@ impl TvReceiverApp {
             catalog: Catalog::default(),
             watch_history,
             identity: None,
-            vault: VaultStatus::default(),
+            vault: vault_at_start(vault_storage(&node_storage_dir())),
             account_sync: AccountSyncStatus::default(),
             account_syncing: false,
             watch_cleared_at: 0,
@@ -1749,21 +1749,12 @@ impl TvReceiverApp {
         if dur_ms == 0 {
             return;
         }
-        let id = if entry.id.is_empty() { entry.key.clone() } else { entry.id.clone() };
         let now_ms = now_epoch_ms().max(self.watch_cleared_at + 1);
-        self.watch_history.insert(
-            id.clone(),
-            TvWatchProgress {
-                entry_key: entry.key.clone(),
-                id: id.clone(),
-                position_ms: pos_ms,
-                duration_ms: dur_ms,
-                updated_at: now_ms,
-            },
-        );
-        save_watch_history(&DATA_DIR, &self.watch_history);
-        if self.link == TvLink::Linked && (!self.vault.configured || !self.vault.locked) {
-            let key = entry.key.clone();
+        let row = watch_row(entry, pos_ms, dur_ms, now_ms);
+        let (key, id) = (row.entry_key.clone(), row.id.clone());
+        self.watch_history.insert(id.clone(), row);
+        save_watch_history(&DATA_DIR, &self.watch_history, &self.vault);
+        if sends_history(self.link, &self.vault) {
             cx.background_executor()
                 .spawn(async move {
                     if let Ok(w) = worker() {
@@ -2388,7 +2379,10 @@ impl TvReceiverApp {
                 }
                 if let Some(plan) = plan {
                     if remove_watched(&mut this.watch_history, &plan.watch_history.remove, &sent) {
-                        save_watch_history(&DATA_DIR, &this.watch_history);
+                        save_watch_history(&DATA_DIR, &this.watch_history, &this.vault);
+                    }
+                    if this.vault.configured {
+                        remove_sealed_history(&DATA_DIR, state.as_ref(), &plan, &sent);
                     }
                     this.watch_cleared_at = plan.watch_cleared_at;
                     personal_files::delete_cleared_copies(&DATA_DIR, plan.watch_cleared_at);
@@ -2414,16 +2408,8 @@ impl TvReceiverApp {
                 changed = true;
             }
         }
-        for (id_key, val) in &acc.watch_history {
-            let key = val.get("key").and_then(Value::as_str).unwrap_or(id_key.as_str()).to_string();
-            let id = val.get("id").and_then(Value::as_str).unwrap_or(key.as_str()).to_string();
-            let pos = val.get("positionMs").and_then(Value::as_u64).unwrap_or(0);
-            let dur = val.get("durationMs").and_then(Value::as_u64).unwrap_or(0);
-            let upd = val.get("updatedAt").and_then(Value::as_u64).unwrap_or(0);
-            if dur > 0 && upd > self.watch_history.get(&id).map_or(0, |w| w.updated_at) {
-                self.watch_history.insert(id.clone(), TvWatchProgress { entry_key: key, id, position_ms: pos, duration_ms: dur, updated_at: upd });
-                save_watch_history(&DATA_DIR, &self.watch_history);
-            }
+        if add_account_history(&mut self.watch_history, &acc.watch_history) {
+            save_watch_history(&DATA_DIR, &self.watch_history, &self.vault);
         }
         if changed {
             let _ = self.settings.save_for_vault(self.vault.configured);

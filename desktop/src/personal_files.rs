@@ -7,10 +7,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::UNIX_EPOCH;
 
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::api::VisitedShelf;
 use crate::settings::{Settings, SourceSpec};
 use crate::state_file::{
     StateFileError, clear_state_file_block, load_json_state, save_json_state, sync_parent_dir, unix_timestamp_ms,
@@ -24,6 +25,25 @@ const LISTS_FILE: &str = "lists.json";
 const NETWORK_KEY: &str = "prefs:network";
 /// MAX_VISITED_SHELVES in src/account-discover.js.
 const MAX_PLAN_SHELVES: usize = 30;
+
+/// One film in `watch-history.json`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WatchProgress {
+    pub entry_key: String,
+    pub id: String,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub genres: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<u32>,
+}
 
 pub fn normalize_ts_ms(ts: u64) -> u64 {
     if (1_000_000_000..100_000_000_000).contains(&ts) {
@@ -407,25 +427,32 @@ fn move_back(folder: &Path, dir: &Path, engine: &Path, merge: bool) -> bool {
 }
 
 /// Adds the history in `from` to the one in `to`, like `add_saved_history`: the newer entry of a film stays. `from` goes
-/// only after `to` was saved.
+/// only after `to` was saved. If the app could not read one of them, both stay as they are.
 fn join_history(from: &Path, to: &Path) -> bool {
-    let (Some(old), Some(mut now)) = (load_file::<Value>(from), load_file::<Value>(to)) else { return false };
-    match (&mut now, old) {
-        (Value::Object(now), Value::Object(old)) => {
-            for (key, film) in old {
-                if now.get(&key).is_none_or(|cur| stamp(cur, "updatedAt") < stamp(&film, "updatedAt")) {
-                    now.insert(key, film);
-                }
+    let saved = if file_name(to) == WATCH_FILE {
+        let Some((old, mut now)) = read_both::<HashMap<String, WatchProgress>>(from, to) else { return false };
+        for (key, film) in old {
+            let at = normalize_ts_ms(film.updated_at);
+            if now.get(&key).is_none_or(|cur| normalize_ts_ms(cur.updated_at) < at) {
+                now.insert(key, film);
             }
         }
-        (Value::Array(now), Value::Array(old)) => {
-            let new = |shelf: &Value| !now.iter().any(|cur| cur["peer"] == shelf["peer"]);
-            let add: Vec<_> = old.into_iter().filter(new).collect();
-            now.extend(add);
+        save_json_state(to, &now)
+    } else {
+        let Some((old, mut now)) = read_both::<Vec<VisitedShelf>>(from, to) else { return false };
+        for shelf in old {
+            if !now.iter().any(|cur| cur.peer.eq_ignore_ascii_case(&shelf.peer)) {
+                now.push(shelf);
+            }
         }
-        _ => return false,
-    }
-    save_json_state(to, &now).is_ok() && std::fs::remove_file(from).is_ok()
+        save_json_state(to, &now)
+    };
+    saved.is_ok() && std::fs::remove_file(from).is_ok()
+}
+
+fn read_both<T: DeserializeOwned>(from: &Path, to: &Path) -> Option<(T, T)> {
+    let read = |path: &Path| serde_json::from_slice(&std::fs::read(path).ok()?).ok();
+    Some((read(from)?, read(to)?))
 }
 
 /// The files in `dir` with one of `names`, and their copies that were set aside as damaged.

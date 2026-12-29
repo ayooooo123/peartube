@@ -25,6 +25,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use peartube::keychain;
 use peartube::media_source::{DownloadSource, download_source};
+pub use peartube::personal_files::WatchProgress;
 use peartube::personal_files::{self, AccountCopy, normalize_meta_key, normalize_ts_ms};
 use peartube::refresh_pace::{RefreshPace, Usage};
 use peartube::settings::{Settings, SourceSpec};
@@ -38,7 +39,6 @@ use peartube::worker::{
     Status, VaultStatus, node_storage_dir, vault_storage, worker,
 };
 use player::{Event as PlayerEvent, State as PlayerState};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::api::{
@@ -196,24 +196,6 @@ pub enum TrackSortCol {
     Album,
     Quality,
     Time,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct WatchProgress {
-    pub entry_key: String,
-    pub id: String,
-    pub position_ms: u64,
-    pub duration_ms: u64,
-    pub updated_at: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub media_type: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub genres: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub year: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -6921,12 +6903,15 @@ impl PearTube {
             cx.notify();
             return;
         }
-        self.pair_code_input.update(cx, |inp, cx| inp.set_value("", window, cx));
         self.start_pair_join_with_code(raw, cx);
+        if self.pair_busy {
+            self.pair_code_input.update(cx, |inp, cx| inp.set_value("", window, cx));
+        }
     }
 
     fn start_pair_join_with_code(&mut self, raw: String, cx: &mut Context<Self>) {
-        if self.pair_busy {
+        // A code works once, so a link that cannot start now must not send it.
+        if self.pair_busy || self.begin_change(cx).is_none() {
             return;
         }
         let needs_bootstrap_node = self.status.is_none();
@@ -7008,6 +6993,9 @@ impl PearTube {
         if raw.is_empty() {
             self.pair_error = Some("Enter your 12- or 24-word recovery phrase.".into());
             cx.notify();
+            return;
+        }
+        if self.begin_change(cx).is_none() {
             return;
         }
         self.pair_busy = true;
@@ -7107,6 +7095,10 @@ impl PearTube {
         if !import_local && self.account_saving() {
             let text = "PearTube still saves to this account. This can take a few minutes. Try again when the save is done.";
             return self.fail(text.into(), cx);
+        }
+        // An import would miss the records that still lie aside.
+        if self.begin_change(cx).is_none() {
+            return;
         }
         let Some(mut mig) = self.pending_local_migration.take() else {
             return;
@@ -7211,7 +7203,10 @@ impl PearTube {
     ) {
         let now = now.unwrap_or_else(|| self.account_sync.clone());
         self.end_switch();
-        let Some(left) = left else { return self.fail(err, cx) };
+        let Some(left) = left else {
+            self.account_asked = false;
+            return self.fail(err, cx);
+        };
         if !left.is_open(&now) {
             return self.fail(err + if left.aside { HISTORY_KEPT } else { "" }, cx);
         }
@@ -7537,16 +7532,22 @@ impl PearTube {
                     keychain::zeroize_string(&mut master_seed);
                     keychain::zeroize_string(&mut mnemonic);
                     let mut now = AccountSyncStatus::default();
+                    let mut runs = false;
                     if let Some(left) = &left
                         && w.start(&next_settings).await.is_ok()
                     {
+                        runs = true;
                         // The start can fail before or after the engine took the new account. Only its key tells.
                         now = w.account_sync_status().await.unwrap_or_default();
                         if !left.is_open(&now) {
                             drop_meta_sources(left.meta_sources.clone()).await;
                         }
                     }
-                    let _ = this.update(cx, |this, cx| this.switch_failed(left, Some(now), err, cx));
+                    let _ = this.update(cx, |this, cx| {
+                        this.switch_failed(left, Some(now), err, cx);
+                        // Without an engine no report comes, and the user must be able to repair the settings.
+                        this.account_asked &= runs;
+                    });
                 }
             }
         })

@@ -8,6 +8,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import org.json.JSONTokener
@@ -89,6 +91,7 @@ class EngineBridge(
     private val nextId = AtomicLong(1)
     private val lock = Any()
     private var failure: String? = null
+    private val awake = MutableStateFlow(true)
 
     private val writerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val outboundFrames = Channel<ByteArray>(Channel.UNLIMITED)
@@ -246,9 +249,20 @@ class EngineBridge(
         fail(stoppedMessage)
     }
 
-    fun suspend() = transport.suspend()
+    fun suspend() {
+        awake.value = false
+        transport.suspend()
+    }
 
-    fun resume() = transport.resume()
+    fun resume() {
+        transport.resume()
+        awake.value = true
+    }
+
+    /** Returns at once unless [suspend] was the last call; then waits for [resume], or for the engine's end. */
+    internal suspend fun awaitResumed() {
+        awake.first { it }
+    }
 
     fun fail(message: String) {
         synchronized(lock) {
@@ -263,6 +277,7 @@ class EngineBridge(
         }
         pending.values.forEach { it.completeExceptionally(WorkerException(message)) }
         pending.clear()
+        awake.value = true
         onFatal?.invoke(message)
     }
 

@@ -919,7 +919,7 @@ export async function createBlobs(ctx) {
           const plan = evictPlan(free, DEFAULT_STREAM_BYTES_PER_SEC)
           if (!plan || film.position === undefined) continue
           film.trimmedAt = now
-          await evictBehind(film.hex, film.blob, { playheadByte: film.position, ...plan })
+          await evictBehind(film.hex, film.blob, { playheadByte: film.position, film, ...plan })
         }
       } finally {
         busy = false
@@ -950,6 +950,8 @@ export async function createBlobs(ctx) {
       ...openReads.keys(),
       ...(server?.streamingHexes?.() || [])
     ].filter((h) => h === hex).length > 1
+  const openFilms = (hex) => (mediaSessions?.films?.() || []).filter((film) => film.hex === hex)
+  const playingFilm = (hex) => openFilms(hex).find((film) => film.position !== undefined)
   const allStreamingHexes = () => {
     const out = new Set(openReads.keys())
     for (const h of server?.streamingHexes?.() || []) out.add(h)
@@ -1784,7 +1786,12 @@ export async function createBlobs(ctx) {
   async function evictBehind(
     blobsHex,
     blob,
-    { playheadByte = 0, keepBehindBytes = 64 * 1024 * 1024, maxBytes = Infinity } = {}
+    {
+      playheadByte = 0,
+      keepBehindBytes = 64 * 1024 * 1024,
+      maxBytes = Infinity,
+      film = playingFilm(blobsHex)
+    } = {}
   ) {
     if (
       !blobsHex ||
@@ -1805,14 +1812,15 @@ export async function createBlobs(ctx) {
     const tailGuard =
       blob.blockOffset + blob.blockLength - Math.max(4, Math.ceil((2 * 1024 * 1024) / bs))
     const maxBlocks = Math.max(1, Math.floor((32 * 1024 * 1024) / bs))
-    // The player may have gone back since `playheadByte`.
-    const isNeeded = (end) =>
-      (mediaSessions?.films?.() || []).some(
-        ({ hex, blob, position }) =>
-          hex === blobsHex &&
-          position !== undefined &&
-          blob.blockOffset + Math.floor(position / bs) - keepBlocks < end
+    // The player may have closed or gone back since `playheadByte`.
+    const isNeeded = (end) => {
+      const films = openFilms(blobsHex)
+      if (film && !films.includes(film)) return true
+      return films.some(
+        ({ blob, position }) =>
+          position !== undefined && blob.blockOffset + Math.floor(position / bs) - keepBlocks < end
       )
+    }
     const cleared = await withHexGate(blobsHex, async () => {
       const core = blobCores.get(blobsHex)
       if (
@@ -2081,7 +2089,6 @@ export async function createBlobs(ctx) {
       // Evict to 90 % of the budget: without hysteresis one film's trickle
       // would trigger a pass every couple of seconds.
       const target = Math.floor(limit * 0.9)
-      const progress = allStreamProgress()
       const streaming = allStreamingHexes()
       // The film being watched is the freshest one we served. If the caller did
       // not name it, recency is the only honest signal, and a film that has
@@ -2136,8 +2143,7 @@ export async function createBlobs(ctx) {
           )
           const beforeTrim = total
           // A core may hold several films: only the one that plays is trimmed, and none if all are only open.
-          const films = (mediaSessions?.films?.() || []).filter((f) => f.hex === playing)
-          const film = films.find((f) => f.position !== undefined) || films[0]
+          const film = playingFilm(playing) || openFilms(playing)[0]
           await evictBehind(
             playing,
             film?.blob || {
@@ -2146,7 +2152,9 @@ export async function createBlobs(ctx) {
               byteLength: core.byteLength
             },
             {
-              playheadByte: (film ? film.position : progress.get(playing)) || 0,
+              film,
+              // Read now: a player may have closed since the pass began.
+              playheadByte: (film ? film.position : allStreamProgress().get(playing)) || 0,
               keepBehindBytes: keepBehind,
               maxBytes: Math.max(0, total - target)
             }

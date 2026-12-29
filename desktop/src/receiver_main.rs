@@ -135,6 +135,8 @@ pub(crate) struct TvReceiverApp {
     pub(crate) vault: VaultStatus,
     pub(crate) account_sync: AccountSyncStatus,
     pub(crate) account_syncing: bool,
+    /// Goes up when the account changes. An answer that was asked before that does not count.
+    accounts_left: u64,
     /// The newest Clear History, as the engine gives it for this device. A new watch entry gets a later time.
     watch_cleared_at: u64,
     pub(crate) pair_status: PairStatus,
@@ -324,6 +326,7 @@ impl TvReceiverApp {
             vault: vault_at_start(vault_storage(&node_storage_dir())),
             account_sync: AccountSyncStatus::default(),
             account_syncing: false,
+            accounts_left: 0,
             watch_cleared_at: 0,
             pair_status: PairStatus::default(),
             pair_busy: false,
@@ -495,6 +498,8 @@ impl TvReceiverApp {
 
     fn leave_account(&mut self, history: HashMap<String, TvWatchProgress>) {
         self.watch_history = history;
+        self.accounts_left += 1;
+        self.account_syncing = false;
     }
 
     fn link_on_disk(&self) -> TvLink {
@@ -787,8 +792,9 @@ impl TvReceiverApp {
         cx.spawn(async move |this, cx| {
             let Ok(w) = worker() else { return };
             let id = w.identity(false).await.ok();
-            let vault = w.vault_status().await.ok();
             let sync = w.account_sync_status().await.ok();
+            // Last, so that it is not from before another account opened.
+            let vault = w.vault_status().await.ok();
             let _ = this.update(cx, |this, cx| {
                 if let Some(i) = id {
                     this.identity = Some(i);
@@ -1738,8 +1744,6 @@ impl TvReceiverApp {
         if let (Some(ms), Some(_)) = (self.pending_seek_ms, self.state.duration) {
             self.pending_seek_ms = None;
             player.seek(Duration::from_millis(ms));
-            // A save in this tick must not replace the place where the film resumes.
-            self.state.position = Duration::from_millis(ms);
         }
         if let (None, Some(duration)) = (&self.seek, self.state.duration) {
             let seek = cx.new(|_| SliderState::new().min(0.).max(duration.as_secs_f32().max(1.)).step(1.));
@@ -2284,6 +2288,10 @@ impl TvReceiverApp {
         let dev_name = self.receiver_name.clone();
         let open_auth = self.open_auth;
         let vault_key = self.cached_vault_key.clone();
+        // A film of the old account must not be saved for the new one. A cast is never saved.
+        if creds.reopen && self.active_entry.is_some() {
+            self.stop_playback(window);
+        }
 
         cx.spawn_in(window, async move |this, cx| {
             let Ok(w) = worker() else { return };
@@ -2301,6 +2309,7 @@ impl TvReceiverApp {
                     });
                     return;
                 }
+                let _ = this.update(cx, |this, _| this.leave_account(load_watch_history(&DATA_DIR)));
                 let _ = w.claim_device(&creds.master_seed, &creds.mnemonic, &dev_name).await;
                 if let Ok(rec) = w.receiver_start(&dev_name, open_auth).await {
                     let _ = this.update_in(cx, |this, window, cx| this.on_receiver_started(rec, window, cx));
@@ -2392,6 +2401,7 @@ impl TvReceiverApp {
             return;
         }
         self.account_syncing = true;
+        let asked = self.accounts_left;
         let locked = self.vault.configured && self.vault.locked;
         let sent: Value = self
             .watch_history
@@ -2408,6 +2418,9 @@ impl TvReceiverApp {
             let plan =
                 if open { w.account_merge_plan(json!({ "watchHistory": &sent })).await.ok() } else { None };
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.accounts_left != asked {
+                    return;
+                }
                 this.account_syncing = false;
                 if let Some(st) = status {
                     this.account_sync = st;

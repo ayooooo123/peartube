@@ -766,16 +766,18 @@ impl FilmSaves {
         self.resume = 0;
     }
 
-    /// Whether to save `position`.
+    /// Whether to save `position`: the film moved, and it is where it resumes. If that seek failed, the film plays
+    /// from its start, and the saves begin after 10 seconds of it.
     pub fn is_new(&mut self, position: u64) -> bool {
-        self.saved = position;
-        true
+        let arrived = position + 2_000 >= self.resume || position >= 10_000;
+        arrived && position != std::mem::replace(&mut self.saved, position)
     }
 }
 
-/// The history to go on with when the vault is gone.
-pub fn without_vault(_: &Path, _: &VaultStatus, _: &VaultStatus) -> Option<HashMap<String, TvWatchProgress>> {
-    None
+/// The history to go on with when the vault is gone: only what the plain file holds. The next save would write the
+/// rows of the vault there.
+pub fn without_vault(dir: &Path, before: &VaultStatus, now: &VaultStatus) -> Option<HashMap<String, TvWatchProgress>> {
+    (before.configured && !now.configured).then(|| load_watch_history(dir))
 }
 
 /// Starts a film in the player: `stop` ends the film before, and `name` says which film plays now. In this order,

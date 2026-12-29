@@ -278,7 +278,9 @@ pub fn unsealed(dir: &Path, settings: &Settings, copy: &AccountCopy) -> HashMap<
             }),
         );
     }
-    out.retain(|key, value| !copy.settled(key, value));
+    // A row that no app shows must not replace one that they show.
+    let shown = |row: &Value| row["durationMs"].as_u64().unwrap_or(0) > 0;
+    out.retain(|key, value| !copy.settled(key, value) && (shown(value) || !copy.values.get(key).is_some_and(shown)));
     out
 }
 

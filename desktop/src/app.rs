@@ -7100,14 +7100,14 @@ impl PearTube {
         if self.begin_change(cx).is_none() {
             return;
         }
-        let Some(mut mig) = self.pending_local_migration.take() else {
+        let Some(mig) = self.pending_local_migration.take() else {
             return;
         };
         let left = match (!import_local).then(|| self.leave_account()).transpose() {
             Ok(left) => left,
             Err(err) => {
-                keychain::zeroize_string(&mut mig.master_seed);
-                keychain::zeroize_string(&mut mig.mnemonic);
+                // An invite code works once, so the choice stays open.
+                self.pending_local_migration = Some(mig);
                 return self.fail(err, cx);
             }
         };
@@ -7155,11 +7155,15 @@ impl PearTube {
         if self.vault_busy || (self.vault.configured && self.vault.locked) {
             return Err("Unlock the vault before you replace this account.".into());
         }
+        let account_key = self.account_sync.account_key.clone();
+        // Records that are set aside without a key come back to no account.
+        if self.account_asked && account_key.is_empty() {
+            return Err("PearTube still opens this account. Try again in a moment.".into());
+        }
         let mut settings = self.settings.clone();
         keychain::zeroize_string(&mut settings.mnemonic);
         let vaulted = self.vault.configured;
         let plain = if vaulted { personal_files::strip_for_vault(&settings) } else { settings.clone() };
-        let account_key = self.account_sync.account_key.clone();
         let aside = personal_files::set_aside(&DATA_DIR, &node_storage_dir(), &account_key, &plain)?;
         self.switching = true;
         self.watch_history.clear();
@@ -7201,10 +7205,13 @@ impl PearTube {
         err: String,
         cx: &mut Context<Self>,
     ) {
-        let now = now.unwrap_or_else(|| self.account_sync.clone());
+        let (asked, before) = (self.account_asked, self.account_sync.clone());
+        let now = now.unwrap_or_else(|| before.clone());
         self.end_switch();
         let Some(left) = left else {
-            self.account_asked = false;
+            // The records here are still those of the account from before.
+            self.account_sync = AccountSyncStatus { account_key: before.account_key, ..now };
+            self.account_asked = asked;
             return self.fail(err, cx);
         };
         if !left.is_open(&now) {

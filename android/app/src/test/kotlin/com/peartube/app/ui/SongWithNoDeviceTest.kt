@@ -24,6 +24,7 @@ import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.unit.Density
 import com.peartube.app.AppModel
 import com.peartube.app.ExternalDiscoveryApi
+import com.peartube.app.FreshSessionNetwork
 import com.peartube.app.GLOBAL_RADIO_SOURCE_LABEL
 import com.peartube.app.ListenTab
 import com.peartube.app.PeekTarget
@@ -224,6 +225,7 @@ class SongWithNoDeviceTest {
         (model.worker.field("bridge").field("writerScope") as CoroutineScope).cancel()
         (model.worker.field("lifecycle") as ExecutorCoroutineDispatcher).close()
         ExternalDiscoveryApi.clearnetRequestHook = null
+        FreshSessionNetwork.connectionFactoryForTesting = null
         Engine.library = emptyList()
         Engine.calls.clear()
         Engine.warmed.clear()
@@ -279,6 +281,18 @@ class SongWithNoDeviceTest {
         pass(20)
         for (song in songs) if (song.has("lookedUpAt")) song.put("lookedUpAt", System.currentTimeMillis())
         library(*songs)
+    }
+
+    /**
+     * The phone has no internet: each web request fails at its connection, once [answer] is counted down.
+     * An error from [ExternalDiscoveryApi.clearnetRequestHook] would skip the app's own handling of a failed request.
+     */
+    private fun goOffline(answer: CountDownLatch = CountDownLatch(0)) {
+        FreshSessionNetwork.connectionFactoryForTesting = { _, _ ->
+            answer.await(20, TimeUnit.SECONDS)
+            throw IOException("no network in this test")
+        }
+        ExternalDiscoveryApi.clearnetRequestHook = null
     }
 
     /** Moves the app's clock by the real time that passed. */
@@ -562,7 +576,7 @@ class SongWithNoDeviceTest {
         await("Song 1 plays") { playing("A-1") }
         library(devicesHaveIt(1, 1), nobodyHasIt(2))
         // Autoplay looks for other songs first, and finds none.
-        ExternalDiscoveryApi.clearnetRequestHook = { throw IOException("no network in this test") }
+        goOffline()
         for ((autoplay, repeat) in listOf(true to RepeatMode.Off, true to RepeatMode.One, false to RepeatMode.Off)) {
             if (model.musicState.value.autoplay != autoplay) model.music.toggleAutoplay()
             while (model.musicState.value.repeat != repeat) model.music.cycleRepeat()
@@ -818,7 +832,10 @@ class SongWithNoDeviceTest {
         assertTrue("Play opens the saved release", exists(hasText("1 track · Saved on device")))
     }
 
-    /** Song 1 plays, no device has Song 2, and autoplay looks for songs. It finds Song 3, or nothing, at the count down. */
+    /**
+     * Song 1 plays, no device has Song 2, and autoplay looks for songs. At the count down the web search fails,
+     * and autoplay turns to the library: it finds Song 3 there, or nothing.
+     */
     private fun startAutoplaySearch(finds: Boolean): CountDownLatch {
         holders += listOf("A-1", "B-3")
         start(notLookedUp(1), notLookedUp(2), notLookedUp(3, album = "B"))
@@ -828,10 +845,7 @@ class SongWithNoDeviceTest {
         await("Song 1 plays") { playing("A-1") }
         library(devicesHaveIt(1, 1), nobodyHasIt(2), if (finds) notLookedUp(3, album = "B") else nobodyHasIt(3, album = "B"))
         val answer = CountDownLatch(1)
-        ExternalDiscoveryApi.clearnetRequestHook = {
-            if (Looper.myLooper() != Looper.getMainLooper()) answer.await(20, TimeUnit.SECONDS)
-            throw IOException("no network in this test")
-        }
+        goOffline(answer)
         model.music.toggleAutoplay()
         return answer
     }
@@ -1035,10 +1049,7 @@ class SongWithNoDeviceTest {
         await("Song 2 plays") { playing("A-2") }
         library(devicesHaveIt(1, 1), devicesHaveIt(2, 1), nobodyHasIt(3))
         val answer = CountDownLatch(1)
-        ExternalDiscoveryApi.clearnetRequestHook = {
-            if (Looper.myLooper() != Looper.getMainLooper()) answer.await(20, TimeUnit.SECONDS)
-            throw IOException("no network in this test")
-        }
+        goOffline(answer)
         model.music.next()
         assertTrue("autoplay looks for songs", model.musicState.value.autoplayLoading)
         model.music.jumpTo(0)

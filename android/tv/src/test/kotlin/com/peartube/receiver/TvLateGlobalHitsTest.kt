@@ -102,7 +102,8 @@ private class LateHitEngine(var apiUrl: String? = null) : EngineTransport {
     override fun resume() {}
 }
 
-// The engine's HTTP API, answering the sources picker's search with no PearTube hits; `gate` holds that answer back.
+// The engine's HTTP API, answering the sources picker's search with its own words and no PearTube hits; `gate` holds
+// that answer back.
 private class PickerApi : AutoCloseable {
     @Volatile var gate = CountDownLatch(0)
     @Volatile var searches = 0
@@ -128,7 +129,7 @@ private class PickerApi : AutoCloseable {
             if (header.isEmpty()) break
             if (header.startsWith("Content-Length:", ignoreCase = true)) length = header.substringAfter(':').trim().toInt()
         }
-        repeat(length) { input.read() }
+        val request = String(CharArray(length) { input.read().toChar() })
         val search = path == "/v1/external/search"
         if (search) {
             searches++
@@ -136,7 +137,7 @@ private class PickerApi : AutoCloseable {
         }
         val body = when {
             search -> JSONObject()
-                .put("query", "harbour light")
+                .put("query", JSONObject(request).optString("query").ifEmpty { "harbour light" })
                 .put("peartube", JSONObject().put("library", JSONArray()).put("global", JSONArray()))
                 .put("candidates", JSONArray())
             path == "/v1/external/play" ->

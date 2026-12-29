@@ -338,7 +338,8 @@ export function createApi(state) {
   }
   // Every stream URL the API hands out goes through /v1/blob on the address the client reached: one port for
   // the relay, and clients that admit private addresses only for their configured add-on (MediaStorm) can play.
-  const viaApi = (req, e) =>
+  // When this device last looked a file up stays on it, like the live stream health.
+  const viaApi = (req, { lookedUpAt: _lookedUpAt, ...e }) =>
     req.headers.host && state.node?.blobServer && e.streamUrl
       ? {
           ...e,

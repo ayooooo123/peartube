@@ -8,7 +8,9 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import createTestnet from 'hyperdht/testnet.js'
+import hypercoreCrypto from 'hypercore-crypto'
 import { createNode } from '../src/index.js'
+import { createApi } from '../src/http.js'
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'peartube-swarm-state-'))
 const LOOKUP_MS = 15_000
@@ -214,6 +216,89 @@ test(
     assert.equal(settled.seeders, 1)
   }
 )
+
+test(
+  'a settled answer says when the oldest query behind it started',
+  { timeout: 180_000 },
+  async (t) => {
+    const id = 'mb:testlookedup:s01e01'
+    const begin = Date.now()
+    const { viewer, pub, flushes } = await hungViewer(t, id)
+    const settled = () =>
+      until(async () => {
+        const r = await row(viewer, id)
+        return r.swarmState === 'settled' && r
+      })
+    await until(() => flushes.length >= 1)
+    assert.equal((await row(viewer, id)).lookedUpAt, undefined, 'no answer yet, so no time')
+    delete viewer.swarm.flush
+    for (const resolve of flushes) resolve(true)
+    const first = await settled()
+    assert.ok(first.lookedUpAt >= begin && first.lookedUpAt <= Date.now(), 'the first lookup')
+
+    // From here each DHT query for the file ends when the test says so.
+    const topic = hypercoreCrypto.discoveryKey(Buffer.from(pub.blobs, 'hex'))
+    const { dht } = viewer.swarm
+    const lookup = dht.lookup
+    const answers = []
+    dht.lookup = (target, opts) =>
+      Buffer.compare(target, topic) !== 0
+        ? lookup.call(dht, target, opts)
+        : {
+            closestNodes: [],
+            destroy() {},
+            [Symbol.asyncIterator]: () => ({
+              next: () => new Promise((resolve) => answers.push(() => resolve({ done: true })))
+            })
+          }
+    t.after(() => delete dht.lookup)
+
+    const base = Date.now()
+    lookUpLater(t, viewer, pub.blobs, 6_000)
+    await until(() => answers.length === 1)
+    lookUpLater(t, viewer, pub.blobs, 40_000)
+    assert.equal((await row(viewer, id)).lookedUpAt, undefined, 'the last answer no longer counts')
+    answers[0]()
+    const joined = await settled()
+    assert.equal(answers.length, 1, 'the second round joined the running query')
+    assert.ok(joined.lookedUpAt >= base + 6_000, 'the time of the query')
+    assert.ok(joined.lookedUpAt < base + 40_000, 'not the time of the round that joined it')
+
+    lookUpLater(t, viewer, pub.blobs, 80_000)
+    await until(() => answers.length === 2)
+    answers[1]()
+    assert.ok((await settled()).lookedUpAt >= base + 80_000, 'a new round has a new time')
+
+    // Hyperswarm asks by itself, and a round joins that query.
+    viewer.swarm.status(topic).refresh()
+    await until(() => answers.length === 3)
+    lookUpLater(t, viewer, pub.blobs, 120_000)
+    answers[2]()
+    assert.equal((await settled()).lookedUpAt, undefined, 'a start that is not known is not given')
+    assert.equal(answers.length, 3)
+  }
+)
+
+test('the HTTP lists do not say when a file was looked up', async (t) => {
+  const entry = {
+    key: 'k',
+    id: 'mb:testhttp:s01e01',
+    title: 'Test file',
+    streamUrl: 'http://127.0.0.1:1/?key=x',
+    swarmState: 'settled',
+    lookedUpAt: 1
+  }
+  const node = { status: () => ({ peers: 0 }), search: async () => [entry], blobServer: {} }
+  const api = createApi({ node, acquirer: null, cast: null, mirror: null, apiToken: null })
+  await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve))
+  t.after(() => api.close())
+  for (const path of ['/v1/entries', `/v1/search?id=${encodeURIComponent(entry.id)}`]) {
+    const res = await fetch(`http://127.0.0.1:${api.address().port}${path}`)
+    const [listed] = (await res.json()).results
+    assert.equal(listed.swarmState, 'settled', path)
+    assert.equal('lookedUpAt' in listed, false, path)
+  }
+})
 
 test('a lookup that fails is idle at once', { timeout: 180_000 }, async (t) => {
   const id = 'mb:testfailed:s01e01'

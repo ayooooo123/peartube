@@ -359,6 +359,9 @@ export function createCatalog(ctx) {
     if (open && health.discoverySettled === true && health.rangesKnown === true)
       swarmState = 'settled'
     else if (open && health.discovering === true) swarmState = 'discovering'
+    // When the lookup behind a settled answer started, by this device's clock, so that an app can tell an answer
+    // from before a network change. Absent when that is not known.
+    const lookedUpAt = swarmState === 'settled' ? health.lookupStartedAt : 0
     const playable = Boolean(local || fullCache || (open && seeders > 0))
     return {
       ...rest,
@@ -369,6 +372,7 @@ export function createCatalog(ctx) {
       open,
       seeders,
       swarmState,
+      ...(lookedUpAt > 0 ? { lookedUpAt } : {}),
       playable
     }
   }

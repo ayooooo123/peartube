@@ -3079,6 +3079,7 @@ export async function createBlobs(ctx) {
       // All read the serving core's own topic: after a failover, the lookup and the peers are the other copy's.
       discoverySettled: ctx.net.isDiscoverySettled(serving),
       discovering: ctx.net.isLookingUp(serving),
+      lookupStartedAt: ctx.net.lookupStartedAt(serving),
       rangesKnown: rangesKnown(core, ctx.net.discoveredPeers(serving)),
       lanPeers: peers.filter((p) => ctx.net.hasLanPeer(p.remotePublicKey)).length,
       ...readMeter(serving)

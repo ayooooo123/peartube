@@ -210,6 +210,8 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
   function startSearch(held) {
     if (held.unanswered) return
     held.unanswered = true
+    // Hyperswarm also asks by itself every ten minutes. A later round joins such a query, whose start is not known.
+    held.startedAt = held.round > 1 && held.session.discovery._currentRefresh ? 0 : Date.now()
     held.searching = true
     held.searchTimer = setTimeout(() => endSearch(held), LOOKUP_MS)
     held.searchTimer.unref?.()
@@ -242,6 +244,8 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
     const connected = new Set(discoveredPeers(hex).map(keyHex))
     return held.found.every((key) => connected.has(key))
   }
+  // When the oldest query behind the latest round started, or 0 when that is not known.
+  const lookupStartedAt = (hex) => lookups.get(hex)?.startedAt || 0
   // The connected peers that the swarm found on this blob's topic. Hyperswarm records every topic it found a
   // peer on.
   function discoveredPeers(hex) {
@@ -540,6 +544,7 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
       isStarted: () => started,
       isDiscoverySettled,
       isLookingUp,
+      lookupStartedAt,
       endSearches,
       discoveredPeers,
       discoveries,

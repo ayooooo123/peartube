@@ -844,8 +844,35 @@ mod tests {
         assert_ne!(back(true), Some(true), "with a vault the plain files stay aside");
         assert_eq!(FILES.map(|name| dir.json(name)), [Some(films), Some(shelves)]);
         assert_eq!(back(false), Some(true));
-        assert_eq!(dir.json(WATCH_FILE), Some(json!({ "a": film(new), "b": film(new), "c": film(old) })));
-        assert_eq!(dir.json(SHELVES_FILE), Some(json!([{ "peer": "two", "tracks": 1 }, { "peer": "one" }])));
+        let films = dir.json(WATCH_FILE).expect("a history");
+        assert_eq!(["a", "b", "c"].map(|name| films[name]["updatedAt"].as_u64()), [Some(new), Some(new), Some(old)]);
+        let shelves = dir.json(SHELVES_FILE).expect("a list of shelves");
+        assert_eq!([0, 1].map(|n| shelves[n]["peer"].as_str()), [Some("two"), Some("one")]);
+        assert_eq!((shelves[0]["tracks"].as_u64(), shelves[2].is_null()), (Some(1), true));
+    }
+
+    // One bad record makes the app set the whole file aside when it reads it.
+    #[test]
+    fn a_damaged_history_joins_no_other_one() {
+        let key = "a".repeat(64);
+        let good = [json!({ "a": { "updatedAt": 1 } }), json!([{ "peer": "one" }])];
+        let damaged = [json!({ "b": { "updatedAt": 2, "genres": null } }), json!([{ "peer": null }])];
+        for (left, here) in [(&damaged, &good), (&good, &damaged)] {
+            let (dir, engine) = (TempDir::new(), TempDir::new());
+            let put = |files: &[Value; 2]| {
+                for (name, file) in FILES.iter().zip(files) {
+                    fs::write(dir.0.join(name), file.to_string()).expect("write");
+                }
+            };
+            put(left);
+            assert!(set_aside(&dir.0, &engine.0, &key, &Settings::default()).expect("moved"));
+            put(here);
+            bring_back(&dir.0, &engine.0, &key, &mut Settings::default(), false);
+            let folders = left_folders(&dir.0, &key);
+            let aside = |name: &str| dir.json(&format!("accounts/{}/{name}", file_name(folders.first()?)));
+            assert_eq!(FILES.map(|name| dir.json(name)), here.clone().map(Some), "the file in use stays as it is");
+            assert_eq!(FILES.map(aside), left.clone().map(Some), "the other one stays aside");
+        }
     }
 
     #[test]

@@ -957,6 +957,8 @@ class TvPlayerSaveTest {
             waitFor("the save request returned j1") { saves.get() == 1 && watch.webpageUrl !in savingUrls() }
             readJobs("j1 running")
 
+            // Before the jobs go: a read that is still on its way would get a valid empty list, which ends the save.
+            listReply = JSONObject()
             jobs = emptyList()
             val replies = listOf(
                 JSONObject(),

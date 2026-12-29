@@ -5,7 +5,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeSet, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName as Lucide;
@@ -15,7 +16,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use peartube::worker::Entry;
 
-use crate::app::{DetailView, HomeScope, ListenTab, PearTube, Room, WatchKind, watch_progress_for};
+use crate::app::{
+    DetailView, HomeScope, ListenTab, PearTube, Room, WatchKind, WatchProgress, resume_ms, watch_progress_for,
+};
 use crate::catalog::{AlbumTile, VideoKind, VideoTile, fold, format_time_left, is_music_entry, monogram, plural, sleeve_hash};
 use crate::external_api::{CatalogBrowseItem, normalize_imdb_code};
 use crate::external_ui::ShelfSurface;
@@ -47,6 +50,34 @@ pub struct ResumeVideo {
     pub position_ms: u64,
     pub remaining_ms: u64,
     pub ratio: f32,
+}
+
+/// The videos to continue, the last watched first, one for each film or series.
+fn unfinished(history: &HashMap<String, WatchProgress>, entries: &[Entry]) -> Vec<ResumeVideo> {
+    let mut list: Vec<(&WatchProgress, Cow<Entry>)> = entries
+        .iter()
+        .filter(|e| !is_music_entry(e))
+        .filter_map(|e| Some((watch_progress_for(history, e)?, Cow::Borrowed(e))))
+        .collect();
+    list.retain(|(prog, _)| resume_ms(prog) > 0);
+    list.sort_by_key(|(prog, _)| std::cmp::Reverse(prog.updated_at));
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for (prog, entry) in list {
+        let dedup_key = if entry.series_key.is_empty() { &entry.id } else { &entry.series_key };
+        if seen.insert(dedup_key.clone()) {
+            out.push(ResumeVideo {
+                position_ms: prog.position_ms,
+                remaining_ms: prog.duration_ms.saturating_sub(prog.position_ms),
+                ratio: (prog.position_ms as f32 / prog.duration_ms as f32).clamp(0.02, 1.0),
+                entry: entry.into_owned(),
+            });
+            if out.len() >= 8 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 enum HomeHeroSpotlight {
@@ -130,52 +161,7 @@ impl PearTube {
     }
 
     pub fn unfinished_videos(&self) -> Vec<ResumeVideo> {
-        let mut list: Vec<(u64, ResumeVideo)> = self
-            .entries
-            .iter()
-            .filter(|e| !is_music_entry(e))
-            .filter_map(|e| {
-                let prog = watch_progress_for(&self.watch_history, e)?;
-                if prog.duration_ms == 0 {
-                    return None;
-                }
-                let pos = self.resume_position_for(e);
-                if pos == 0 {
-                    return None;
-                }
-                let ratio = (prog.position_ms as f32 / prog.duration_ms as f32).clamp(0.02, 1.0);
-                if ratio >= 0.95 {
-                    return None;
-                }
-                let remaining = prog.duration_ms.saturating_sub(prog.position_ms);
-                Some((
-                    prog.updated_at,
-                    ResumeVideo {
-                        entry: e.clone(),
-                        position_ms: pos,
-                        remaining_ms: remaining,
-                        ratio,
-                    },
-                ))
-            })
-            .collect();
-        list.sort_by_key(|a| std::cmp::Reverse(a.0));
-        let mut seen = BTreeSet::new();
-        let mut out = Vec::new();
-        for (_, item) in list {
-            let dedup_key = if !item.entry.series_key.is_empty() {
-                item.entry.series_key.clone()
-            } else {
-                item.entry.id.clone()
-            };
-            if seen.insert(dedup_key) {
-                out.push(item);
-                if out.len() >= 8 {
-                    break;
-                }
-            }
-        }
-        out
+        unfinished(&self.watch_history, &self.entries)
     }
 
     fn render_home_scope_strip(&self, cx: &mut Context<Self>) -> Div {
@@ -2119,5 +2105,141 @@ impl PearTube {
                             )
                     })),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use peartube::worker::Entry;
+
+    use super::unfinished;
+    use crate::api::ApiClient;
+    use crate::app::{PearTube, Place, WatchProgress, last_watched, watch_progress_for};
+    use crate::external_api::ExternalPlayResult;
+
+    fn row(key: &str, id: &str, title: Option<&str>, updated_at: u64) -> (String, WatchProgress) {
+        let prog = WatchProgress {
+            entry_key: key.into(),
+            id: id.into(),
+            position_ms: 1_200_000,
+            duration_ms: 7_200_000,
+            updated_at,
+            title: title.map(Into::into),
+            ..Default::default()
+        };
+        (key.into(), prog)
+    }
+
+    #[test]
+    fn a_film_from_the_network_is_continued_after_a_restart() {
+        // The engine forgets an opened watch link when it stops, so the library no longer lists the film.
+        let history = HashMap::from([
+            row("watch/cd:0", "imdb:tt0000001", Some("Sample Film"), 3),
+            row("imdb:tt0000002:s01e02", "imdb:tt0000002:s01e02", Some("Sample Series"), 2),
+            row("channel:ab/listed", "imdb:tt0000003", Some("Other Film"), 1),
+        ]);
+        let listed = Entry { key: "channel:ab/listed".into(), id: "imdb:tt0000003".into(), ..Default::default() };
+
+        let videos = unfinished(&history, &[listed]);
+
+        let ids: Vec<&str> = videos.iter().map(|v| v.entry.id.as_str()).collect();
+        assert_eq!(ids, ["imdb:tt0000001", "imdb:tt0000002:s01e02", "imdb:tt0000003"]);
+        assert_eq!((videos[0].entry.title.as_str(), videos[0].remaining_ms), ("Sample Film", 6_000_000));
+        assert_eq!((videos[1].entry.season, videos[1].entry.episode), (Some(1), Some(2)));
+    }
+
+    #[test]
+    fn a_film_whose_name_is_not_known_yet_still_gets_a_card() {
+        // The account's records have no names.
+        let history = HashMap::from([row("watch/cd:0", "imdb:tt0000001", None, 1)]);
+        let titles: Vec<String> = unfinished(&history, &[]).into_iter().map(|v| v.entry.title).collect();
+        assert_eq!(titles, ["tt0000001"]);
+    }
+
+    #[test]
+    fn an_unlisted_clip_without_a_title_id_gets_no_card() {
+        let history = HashMap::from([row("watch/cd:0", "clip:holiday", Some("Holiday"), 1)]);
+        assert!(unfinished(&history, &[]).is_empty());
+    }
+
+    /// The entry that the player gets when the engine finds the film with another peer.
+    fn found_again(title: &Entry) -> Entry {
+        let (_, meta) = PearTube::entry_external_fallback(title).expect("a request for the film");
+        let reply: ExternalPlayResult = serde_json::from_value(serde_json::json!({
+            "mode": "peartube",
+            "source": "global",
+            "streamUrl": "/v1/blob?key=ef",
+            "entry": { "key": "watch/ef:9", "id": "imdb:tt0000001", "title": "Sample Film", "streamUrl": "/v1/blob?key=ef" }
+        }))
+        .expect("a play reply");
+        reply.into_playable(&meta, &ApiClient::new("http://127.0.0.1:8174")).expect("a stream").0
+    }
+
+    #[test]
+    fn resume_on_home_starts_the_player_at_the_saved_position() {
+        let history = HashMap::from([row("watch/cd:0", "imdb:tt0000001", Some("Sample Film"), 1)]);
+        let videos = unfinished(&history, &[]);
+        assert_eq!(videos.len(), 1);
+        let place = watch_progress_for(&history, &videos[0].entry).and_then(Place::of);
+        assert_eq!(Place::start(place.as_ref(), &found_again(&videos[0].entry)), (1_200_000, true));
+    }
+
+    #[test]
+    fn a_film_watched_in_two_copies_gets_one_card_at_the_last_position() {
+        let mut old = row("channel:ab/film", "imdb:tt0000001", Some("Sample Film"), 1);
+        old.1.position_ms = 600_000;
+        let history = HashMap::from([old, row("watch/cd:0", "imdb:tt0000001", Some("Sample Film"), 2)]);
+        let listed = Entry { key: "channel:ab/film".into(), id: "imdb:tt0000001".into(), ..Default::default() };
+
+        let videos = unfinished(&history, &[listed]);
+
+        let left: Vec<(&str, u64)> = videos.iter().map(|v| (v.entry.key.as_str(), v.remaining_ms)).collect();
+        assert_eq!(left, [("channel:ab/film", 6_000_000)]);
+    }
+
+    /// The keys of the cards, for a library of files that are given as key, id, name and whether they are locked.
+    fn cards(history: &HashMap<String, WatchProgress>, library: &[(&str, &str, &str, bool)]) -> Vec<String> {
+        let entries: Vec<Entry> = library
+            .iter()
+            .map(|&(key, id, name, locked)| Entry {
+                key: key.into(),
+                id: id.into(),
+                series_key: name.into(),
+                locked,
+                ..Default::default()
+            })
+            .collect();
+        unfinished(history, &entries).into_iter().map(|v| v.entry.key).collect()
+    }
+
+    #[test]
+    fn two_listed_copies_get_one_card_for_the_copy_that_can_play() {
+        let film = "imdb:tt0000001";
+        let history = HashMap::from([row("channel:cd/film", film, Some("Sample Film"), 1)]);
+        let other = ("channel:ab/film", film, "sample film 2021", false);
+        // The engine names a film's group after the title of the file.
+        assert_eq!(cards(&history, &[other, ("channel:cd/film", film, "sample film", false)]), ["channel:cd/film"]);
+        assert_eq!(cards(&history, &[("channel:cd/film", film, "sample film", true), other]), ["channel:ab/film"]);
+    }
+
+    #[test]
+    fn a_clip_gets_no_card_from_another_clip_with_the_same_id() {
+        let history = HashMap::from([row("channel:ab/one", "clip:sample", Some("Sample"), 1)]);
+        let library = [
+            ("channel:ab/two", "clip:sample", "sample two", false),
+            ("channel:ab/one", "clip:sample", "sample", false),
+        ];
+        assert_eq!(cards(&history, &library), ["channel:ab/one"]);
+    }
+
+    #[test]
+    fn home_and_the_film_page_agree_on_rows_of_the_same_time() {
+        let mut finished = row("watch/cd:0", "imdb:tt0000001", Some("Sample Film"), 1);
+        finished.1.position_ms = 7_200_000;
+        let history = HashMap::from([finished, row("watch/ef:9", "imdb:tt0000001", Some("Sample Film"), 1)]);
+        assert_eq!(last_watched(&history, "imdb:tt0000001").map(|p| p.position_ms), Some(7_200_000));
+        assert!(unfinished(&history, &[]).is_empty());
     }
 }

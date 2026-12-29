@@ -498,9 +498,11 @@ impl PlayScreen {
             }
             return cx.emit(PlayEvent::Ended);
         }
-        if let (Some(ms), Some(_dur)) = (self.pending_seek_ms, self.state.duration) {
+        if let (Some(ms), Some(dur)) = (self.pending_seek_ms, self.state.duration) {
             self.pending_seek_ms = None;
-            player.seek(Duration::from_millis(ms));
+            if let Some(at) = start_seek(ms, false, dur) {
+                player.seek(at);
+            }
         }
         let mut seek_created = false;
         if let (None, Some(duration)) = (&self.seek, self.state.duration) {
@@ -1949,6 +1951,11 @@ fn pretty_decoder(dec: &str) -> (String, bool) {
     (format!("{} · {dec}", if hw { "HW" } else { "SW" }), hw)
 }
 
+/// The seek that starts the playback at `ms`.
+fn start_seek(ms: u64, _other_copy: bool, _duration: Duration) -> Option<Duration> {
+    Some(Duration::from_millis(ms))
+}
+
 fn overlay_needed(has_picture: bool, buffering: bool, has_error: bool, controls_shown: bool) -> bool {
     !has_picture || buffering || has_error || controls_shown
 }
@@ -1975,7 +1982,20 @@ fn escape_action(cast_open: bool, info_open: bool, is_fullscreen: bool) -> BackA
 
 #[cfg(test)]
 mod tests {
-    use super::{BackAction, escape_action, overlay_needed};
+    use std::time::Duration;
+
+    use super::{BackAction, escape_action, overlay_needed, start_seek};
+
+    #[test]
+    fn a_resume_does_not_start_in_the_last_part_of_a_shorter_copy() {
+        let start = |minutes: u64, other_copy| {
+            start_seek(6_000_000, other_copy, Duration::from_secs(minutes * 60)).map(|at| at.as_secs())
+        };
+        assert_eq!(start(120, true), Some(6_000));
+        // The place was saved for this very copy.
+        assert_eq!(start(105, false), Some(6_000));
+        assert_eq!((start(90, true), start(105, true)), (None, None));
+    }
 
     #[test]
     fn escape_exits_overlays_then_fullscreen_then_leaves() {

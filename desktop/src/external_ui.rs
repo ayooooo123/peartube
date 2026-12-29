@@ -17,7 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::api::{AcquireRequest, fetch_art_bytes, imdb_poster_url, run_blocking};
-use crate::app::{DetailView, DiscoverTab, PearTube, Room, Screen, WatchKind};
+use crate::app::{DetailView, DiscoverTab, PearTube, Room, Screen, WatchKind, WatchProgress};
 use crate::catalog::{monogram, plural};
 use crate::catalog_shelves::{
     ShelfData, ShelfSpec, build_recommendation_shelves, collect_sibling_keys, discover_genres,
@@ -622,6 +622,14 @@ fn build_target_request(
                 episode: None,
             },
         ),
+    }
+}
+
+/// What the main button of a title's page says for the film or episode that it plays.
+fn detail_play_label(_history: &HashMap<String, WatchProgress>, target: &PlayTargetMeta) -> String {
+    match (target.season, target.episode) {
+        (Some(s), Some(e)) => format!("Play {}", format_episode_tag(s, e)),
+        _ => "Play".to_string(),
     }
 }
 
@@ -4484,10 +4492,8 @@ impl PearTube {
                     .icon(Icon::new(Lucide::Play))
                     .label(if busy {
                         "Finding stream…".to_string()
-                    } else if is_series {
-                        format!("Play {}", format_episode_tag(play_s, play_e))
                     } else {
-                        "Play".to_string()
+                        detail_play_label(&self.watch_history, &meta_play)
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if !play_items.is_empty() {
@@ -5222,9 +5228,32 @@ mod tests {
     };
 
     use super::{
-        PearTubeSourceItem, build_external_save_request, collect_peartube_source_rows,
-        format_candidate_detail_line, is_p2p_magnet_candidate,
+        PearTubeSourceItem, WatchProgress, build_external_save_request, build_target_request,
+        collect_peartube_source_rows, detail_play_label, format_candidate_detail_line, is_p2p_magnet_candidate,
     };
+
+    #[test]
+    fn a_title_page_offers_to_resume_what_the_history_holds() {
+        // Two rows as the account gives them back, under the key of a copy that the library no longer lists.
+        let history = ["imdb:tt0000001", "imdb:tt0000002:s01e02"]
+            .map(|id| {
+                let prog = WatchProgress {
+                    entry_key: format!("watch/{id}:0"),
+                    id: id.into(),
+                    position_ms: 1_200_000,
+                    duration_ms: 7_200_000,
+                    ..Default::default()
+                };
+                (prog.entry_key.clone(), prog)
+            })
+            .into();
+        let label = |imdb, episode| detail_play_label(&history, &build_target_request(imdb, "Title", None, episode).1);
+
+        assert_eq!(label("tt0000001", None), "Resume");
+        assert_eq!(label("tt0000002", Some((1, 2))), "Resume S01E02");
+        assert_eq!(label("tt0000002", Some((1, 3))), "Play S01E03");
+        assert_eq!(label("tt0000003", None), "Play");
+    }
 
     #[test]
     fn p2p_magnet_attribution_detects_source_kind_and_merged_indexer() {

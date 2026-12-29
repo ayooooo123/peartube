@@ -566,6 +566,43 @@ pub fn watch_progress_for<'a>(
     None
 }
 
+/// The last watched row of a film or an episode.
+pub fn last_watched<'a>(history: &'a HashMap<String, WatchProgress>, id: &str) -> Option<&'a WatchProgress> {
+    history.get(id)
+}
+
+/// Where a title starts again: 0 when it is hardly begun or nearly finished.
+pub fn resume_ms(prog: &WatchProgress) -> u64 {
+    if prog.duration_ms == 0 || prog.position_ms < 15_000 {
+        return 0;
+    }
+    let ratio = prog.position_ms as f64 / prog.duration_ms as f64;
+    if (0.03..0.93).contains(&ratio) {
+        prog.position_ms
+    } else {
+        0
+    }
+}
+
+/// Where a title was left. Nothing uses it yet: a stream that is found for a title starts at the beginning.
+#[allow(dead_code)]
+pub struct Place;
+
+#[allow(dead_code)]
+impl Place {
+    pub fn of(_prog: &WatchProgress) -> Option<Self> {
+        None
+    }
+
+    pub fn start(_place: Option<&Self>, _entry: &Entry) -> (u64, bool) {
+        (0, false)
+    }
+
+    pub fn on_tv(_place: Option<&Self>, _entry: &Entry) -> u64 {
+        0
+    }
+}
+
 fn normalize_loaded_watch_history(
     raw: HashMap<String, WatchProgress>,
 ) -> HashMap<String, WatchProgress> {
@@ -2408,18 +2445,7 @@ impl PearTube {
     }
 
     pub fn resume_position_for(&self, entry: &Entry) -> u64 {
-        let Some(prog) = watch_progress_for(&self.watch_history, entry) else {
-            return 0;
-        };
-        if prog.duration_ms == 0 || prog.position_ms < 15_000 {
-            return 0;
-        }
-        let ratio = prog.position_ms as f64 / prog.duration_ms as f64;
-        if (0.03..0.93).contains(&ratio) {
-            prog.position_ms
-        } else {
-            0
-        }
+        watch_progress_for(&self.watch_history, entry).map_or(0, resume_ms)
     }
 
     fn infer_media_type_from_id(id: &str, entry: Option<&Entry>) -> Option<String> {
@@ -8721,7 +8747,7 @@ impl PearTube {
         }
     }
 
-    fn entry_external_fallback(&self, entry: &Entry) -> Option<(ExternalSearchRequest, PlayTargetMeta)> {
+    pub fn entry_external_fallback(entry: &Entry) -> Option<(ExternalSearchRequest, PlayTargetMeta)> {
         if is_saved(entry) {
             return None;
         }
@@ -8813,7 +8839,7 @@ impl PearTube {
                 let start_pos = explicit_pos_ms.unwrap_or_else(|| self.resume_position_for(&entry));
                 if self.cast.session.is_some() {
                     self.cast_entry_or_sheet(entry, start_pos, window, cx);
-                } else if let Some((req, meta)) = self.entry_external_fallback(&entry) {
+                } else if let Some((req, meta)) = Self::entry_external_fallback(&entry) {
                     self.resolve_and_play_external(req, meta, seq, window, cx);
                 } else {
                     self.play(entry, start_pos, window, cx);
@@ -8890,7 +8916,7 @@ impl PearTube {
         let start_pos = explicit_pos_ms.unwrap_or_else(|| self.resume_position_for(&entry));
         if self.cast.session.is_some() {
             self.cast_entry_or_sheet(entry, start_pos, window, cx);
-        } else if let Some((req, meta)) = self.entry_external_fallback(&entry) {
+        } else if let Some((req, meta)) = Self::entry_external_fallback(&entry) {
             self.resolve_and_play_external(req, meta, seq, window, cx);
         } else {
             self.play(entry, start_pos, window, cx);
@@ -10992,12 +11018,13 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        AccountWatchHistoryPlan, Entry, PearTube, VisitedShelf, WatchProgress, add_saved_history, apply_watch_plan,
-        load_visited_shelves, load_watch_history, normalize_loaded_watch_history, normalize_ts_ms, save_visited_shelves,
-        save_watch_history, watch_progress_for,
+        AccountWatchHistoryPlan, Entry, PearTube, Place, VisitedShelf, WatchProgress, add_saved_history,
+        apply_watch_plan, last_watched, load_visited_shelves, load_watch_history, normalize_loaded_watch_history,
+        normalize_ts_ms, resume_ms, save_visited_shelves, save_watch_history, watch_progress_for,
     };
     use crate::external_api::ExternalCandidate;
     use crate::test_files::{TestDir, check_failed_loads};
+    use peartube::worker::AccountWatchPut;
 
     const V050_WATCH: &[u8] = include_bytes!("../tests/fixtures/v0.5.0/watch-history.json");
     const V050_SHELVES: &[u8] = include_bytes!("../tests/fixtures/v0.5.0/visited-shelves.json");
@@ -11185,6 +11212,110 @@ mod tests {
             watch_progress_for(&history, &entry_unmigrated).map(|p| p.position_ms),
             Some(10_000)
         );
+    }
+
+    const FILM: &str = "imdb:tt0000001";
+    const LIBRARY_KEY: &str = "channel:ab/imdb:tt0000001";
+
+    /// The history after a lock cleared it and the account's records came back: key, id and position of each, the last
+    /// played last.
+    fn restored(records: &[(&str, &str, u64)]) -> HashMap<String, WatchProgress> {
+        let put = (0..)
+            .zip(records)
+            .map(|(n, &(key, id, position_ms))| AccountWatchPut {
+                entry_key: key.into(),
+                id: id.into(),
+                position_ms,
+                duration_ms: 7_200_000,
+                updated_at: 1_770_000_000_000 + n,
+                ..Default::default()
+            })
+            .collect();
+        let mut history = HashMap::new();
+        apply_watch_plan(&mut history, AccountWatchHistoryPlan { put, ..Default::default() }, &serde_json::json!({}));
+        history
+    }
+
+    fn entry(key: &str, id: &str) -> Entry {
+        Entry { key: key.into(), id: id.into(), ..Default::default() }
+    }
+
+    fn position(history: &HashMap<String, WatchProgress>, key: &str, id: &str) -> Option<u64> {
+        watch_progress_for(history, &entry(key, id)).map(|p| p.position_ms)
+    }
+
+    #[test]
+    fn a_library_film_keeps_its_position_over_a_lock() {
+        let history = restored(&[(LIBRARY_KEY, FILM, 1_200_000)]);
+        assert_eq!(position(&history, LIBRARY_KEY, FILM), Some(1_200_000));
+    }
+
+    #[test]
+    fn another_stream_of_a_film_finds_the_position_after_a_lock() {
+        for (saved, next) in [("ext:token-1", "ext:token-2"), ("watch/cd:0", "watch/ef:9"), (LIBRARY_KEY, "")] {
+            let history = restored(&[(saved, FILM, 1_200_000)]);
+            assert_eq!(position(&history, next, FILM), Some(1_200_000), "{saved}");
+        }
+    }
+
+    #[test]
+    fn the_last_played_copy_counts() {
+        let history = restored(&[(LIBRARY_KEY, FILM, 600_000), ("watch/cd:0", FILM, 1_200_000)]);
+        assert_eq!(position(&history, LIBRARY_KEY, FILM), Some(1_200_000));
+    }
+
+    #[test]
+    fn files_that_share_an_id_that_is_not_a_title_do_not_share_a_position() {
+        // A clip's id is made from its file name, so two clips can have the same one. Some files have none.
+        for id in ["clip:sample", ""] {
+            let history = restored(&[("channel:ab/one", id, 1_200_000)]);
+            assert_eq!(position(&history, "channel:ab/one", id), Some(1_200_000), "{id:?}");
+            assert_eq!(position(&history, "channel:ab/two", id), None, "{id:?}");
+        }
+        let old = restored(&[("clip:sample", "clip:sample", 1_200_000)]);
+        assert_eq!(position(&old, "channel:ab/one", "clip:sample"), Some(1_200_000), "a row of an old version");
+    }
+
+    #[test]
+    fn another_episode_does_not_get_the_position() {
+        let history = restored(&[("watch/cd:0", "imdb:tt0000002:s01e02", 1_200_000)]);
+        let found = ["imdb:tt0000002:s01e02", "imdb:tt0000002:s01e03", "imdb:tt0000002"]
+            .map(|id| last_watched(&history, id).is_some());
+        assert_eq!(found, [true, false, false]);
+    }
+
+    #[test]
+    fn a_copy_that_never_started_does_not_hide_the_position() {
+        let place = |position_ms| {
+            let history = restored(&[(LIBRARY_KEY, FILM, 1_200_000), ("watch/cd:0", FILM, position_ms)]);
+            last_watched(&history, FILM).map(resume_ms)
+        };
+        assert_eq!(place(5_000), Some(0), "the film was started again");
+        assert_eq!(place(7_200_000), Some(0), "the film was finished");
+        assert_eq!(place(0), Some(1_200_000));
+    }
+
+    #[test]
+    fn a_place_of_another_copy_is_marked_and_not_sent_to_a_tv() {
+        let mut history = restored(&[("watch/cd:0", FILM, 1_200_000)]);
+        let place = Place::of(&history["watch/cd:0"]);
+        // The row goes away while a stream is looked up.
+        history.clear();
+        let (same, other) = (entry("watch/cd:0", FILM), entry("watch/ef:9", FILM));
+        assert_eq!(Place::start(place.as_ref(), &same), (1_200_000, false));
+        assert_eq!(Place::start(place.as_ref(), &other), (1_200_000, true));
+        assert_eq!([&same, &other].map(|e| Place::on_tv(place.as_ref(), e)), [1_200_000, 0]);
+    }
+
+    #[test]
+    fn a_removed_film_stays_removed() {
+        for key in [LIBRARY_KEY, "watch/cd:0"] {
+            let mut history = restored(&[(key, FILM, 1_200_000)]);
+            let sent = serde_json::json!({ key: { "updatedAt": 1_770_000_000_000_u64 } });
+            let plan = AccountWatchHistoryPlan { remove: vec![key.into()], ..Default::default() };
+            assert!(apply_watch_plan(&mut history, plan, &sent));
+            assert_eq!(position(&history, key, FILM), None, "{key}");
+        }
     }
 
     #[test]

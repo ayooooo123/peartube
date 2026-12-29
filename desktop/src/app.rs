@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufWriter, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -390,9 +391,13 @@ pub struct PearTube {
     /// Counts the switches to another account.
     account_links: u64,
     /// Goes up when a switch starts and ends. An answer that was asked for before that can be about another account.
-    accounts_left: u64,
+    pub(crate) accounts_left: u64,
     /// A switch without import runs: nothing is sent, and no answer counts, since nobody knows whose account it is about.
     switching: bool,
+    /// The engine starts again to read the records that came back.
+    returning: bool,
+    /// Each write to the account that has no answer yet holds a clone.
+    account_writes: Rc<()>,
     last_synced_slsk_sig: String,
     pub entries: Vec<Entry>,
     pub catalog: Catalog,
@@ -1134,6 +1139,8 @@ impl PearTube {
             account_links: 0,
             accounts_left: 0,
             switching: false,
+            returning: false,
+            account_writes: Rc::default(),
             last_synced_slsk_sig: String::new(),
             entries: Vec::new(),
             catalog: Catalog::default(),
@@ -2456,11 +2463,19 @@ impl PearTube {
                         }
                     });
                     peartube::worker::release_unused_memory();
+                    while this.read_with(cx, |this, _| this.returning && this.account_syncing).unwrap_or(false) {
+                        cx.background_executor().timer(Duration::from_millis(50)).await;
+                    }
                 }
                 Err(err) => {
                     let _ = this.update(cx, |this, cx| this.fail(err, cx));
                 }
             }
+            let _ = this.update(cx, |this, cx| {
+                if std::mem::take(&mut this.returning) {
+                    cx.notify();
+                }
+            });
         }));
     }
 
@@ -6192,7 +6207,7 @@ impl PearTube {
     }
 
     pub fn enable_keychain_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.vault_busy {
+        if self.vault_busy || self.account_moving() {
             return;
         }
         self.vault_busy = true;
@@ -6524,6 +6539,9 @@ impl PearTube {
     }
 
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.account_moving() {
+            return;
+        }
         self.hood_open = false;
         self.menu_drawer_open = false;
         self.cmdk_open = false;
@@ -7033,11 +7051,15 @@ impl PearTube {
         );
     }
 
-    pub fn resolve_local_migration(&mut self, import_local: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn resolve_local_migration(&mut self, import_local: bool, cx: &mut Context<Self>) {
+        // An open film would write its position into the next account.
+        if !import_local && self.film_open() {
+            return self.fail("Close the film before you replace this account.".into(), cx);
+        }
         let Some(mut mig) = self.pending_local_migration.take() else {
             return;
         };
-        let left = match (!import_local).then(|| self.leave_account(window, cx)).transpose() {
+        let left = match (!import_local).then(|| self.leave_account()).transpose() {
             Ok(left) => left,
             Err(err) => {
                 keychain::zeroize_string(&mut mig.master_seed);
@@ -7058,25 +7080,32 @@ impl PearTube {
         );
     }
 
+    fn film_open(&self) -> bool {
+        matches!(self.screen, Screen::Play(_)) || self.minimized_video.is_some() || self.floating_pip.is_some()
+    }
+
+    /// Whether the app shows only that the account changes. Until then no form, player or vault setup opens.
+    fn account_moving(&self) -> bool {
+        self.switching || self.returning
+    }
+
     /// Sets the personal records of the open account aside and forgets them, so that the next account gets none.
-    fn leave_account(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<LeftAccount, String> {
+    fn leave_account(&mut self) -> Result<LeftAccount, String> {
         if self.vault_busy || (self.vault.configured && self.vault.locked) {
             return Err("Unlock the vault before you replace this account.".into());
         }
-        // An open player would write its position into the next account. This one goes to the file of this account only.
-        self.switching = true;
-        self.save_active_video_progress(cx);
-        self.close_player(window, cx);
         let mut settings = self.settings.clone();
         keychain::zeroize_string(&mut settings.mnemonic);
         let vaulted = self.vault.configured;
         let plain = if vaulted { personal_files::strip_for_vault(&settings) } else { settings.clone() };
         let account_key = self.account_sync.account_key.clone();
-        let aside = personal_files::set_aside(&DATA_DIR, &node_storage_dir(), &account_key, &plain)
-            .inspect_err(|_| self.switching = false)?;
+        let aside = personal_files::set_aside(&DATA_DIR, &node_storage_dir(), &account_key, &plain)?;
+        self.switching = true;
         self.watch_history.clear();
         self.visited_shelves.clear();
         self.shelf = ShelfState::default();
+        (self.discover_creators, self.discover_feed) = (Vec::new(), None);
+        self.settings.sources.clear();
         self.settings.meta_sources.clear();
         self.settings.relay_through.clear();
         self.settings.bootstrap.clear();
@@ -7129,7 +7158,7 @@ impl PearTube {
             return false;
         }
         self.account_sync = status;
-        if self.pair_busy || self.account_sync.blind_mirror || matches!(self.screen, Screen::Play(_)) {
+        if self.pair_busy || self.vault_busy || self.account_sync.blind_mirror || self.film_open() {
             return false;
         }
         let (key, vaulted) = (&self.account_sync.account_key, self.vault.configured);
@@ -7145,6 +7174,8 @@ impl PearTube {
             self.load_unsealed_history();
         }
         self.forget_answers();
+        self.returning = true;
+        self.show_list(cx);
         self.start(self.settings.clone(), cx);
         true
     }
@@ -7232,7 +7263,9 @@ impl PearTube {
                 None
             };
 
-            let w = match worker() {
+            // A film that was just closed still saves its position. That write belongs to the account that is left.
+            let written = if left.is_some() { account_written(&this, cx).await } else { Ok(()) };
+            let w = match written.and_then(|()| worker()) {
                 Ok(w) => w,
                 Err(err) => {
                     keychain::zeroize_string(&mut master_seed);
@@ -7414,7 +7447,9 @@ impl PearTube {
         if logical_key.starts_with("meta:") && personal_files::forget_held(&logical_key) {
             let _ = self.settings.save_for_vault(self.vault.configured);
         }
+        let writing = self.account_writes.clone();
         cx.spawn(async move |this, cx| {
+            let _writing = writing;
             let Ok(w) = worker() else { return };
             if let Ok(res) = w.account_put(&logical_key, value).await
                 && res.get("queued").and_then(Value::as_bool) == Some(true)
@@ -7434,7 +7469,9 @@ impl PearTube {
             return;
         }
         personal_files::forget_held(&logical_key);
+        let writing = self.account_writes.clone();
         cx.spawn(async move |this, cx| {
+            let _writing = writing;
             let Ok(w) = worker() else { return };
             if let Ok(res) = w.account_delete(&logical_key).await
                 && res.get("queued").and_then(Value::as_bool) == Some(true)
@@ -9291,6 +9328,9 @@ impl PearTube {
             chapters: discover_chapters,
             from_other_copy,
         } = launch;
+        if self.account_moving() {
+            return;
+        }
         self.close_floating_pip(cx);
         self.close_minimized_video(window, cx);
         if matches!(self.screen, Screen::Play(_)) {
@@ -10353,18 +10393,30 @@ async fn drop_meta_sources(sources: Vec<String>) {
     .await;
 }
 
+/// Waits until the engine has answered every write to the open account.
+async fn account_written(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) -> Result<(), String> {
+    let end = Instant::now() + Duration::from_secs(10);
+    while this.read_with(cx, |this, _| Rc::strong_count(&this.account_writes) > 1).unwrap_or(false) {
+        if Instant::now() > end {
+            return Err("PearTube still saves your history. Try again in a moment.".into());
+        }
+        cx.background_executor().timer(Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
 /// Writes plain records to the account. One that the account refuses stays in its plain file for the next sync.
 async fn seal_records(this: &WeakEntity<PearTube>, records: HashMap<String, Value>, left: u64, cx: &mut AsyncApp) {
     let Ok(w) = worker() else { return };
     let mut refused = 0;
     for (key, value) in records {
-        let Ok((stop, newer)) = this.read_with(cx, |this, _| {
+        let Ok((stop, newer, _writing)) = this.read_with(cx, |this, _| {
             // Playback in this run writes its own, newer record.
             let newer = key
                 .strip_prefix("watch:")
                 .and_then(|entry_key| this.watch_history.get(entry_key))
                 .is_some_and(|progress| Some(progress.updated_at) > value["updatedAt"].as_u64());
-            (this.vault.locked || this.accounts_left != left, newer)
+            (this.vault.locked || this.accounts_left != left, newer, this.account_writes.clone())
         }) else {
             return;
         };
@@ -10937,6 +10989,10 @@ pub(crate) fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {
 
 impl Render for PearTube {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.account_moving() {
+            let screen = v_flex().size_full().bg(rgb(BG)).text_color(rgb(INK)).items_center().justify_center();
+            return screen.child("Switching account…").into_any_element();
+        }
         if self.vault.configured && self.vault.locked {
             self.close_floating_pip(cx);
             self.close_minimized_video(window, cx);

@@ -346,7 +346,8 @@ pub fn bring_back(
 ) -> Option<bool> {
     let entries = is_account_key(account).then(|| std::fs::read_dir(dir.join("accounts")).ok())??;
     let mut folders: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
-    folders.retain(|folder| file_name(folder).ends_with(&format!("-{account}")));
+    let suffix = format!("-{account}").to_ascii_lowercase();
+    folders.retain(|folder| file_name(folder).to_ascii_lowercase().ends_with(&suffix));
     // The names start with the time: what was left last comes back first.
     folders.sort_unstable_by(|a, b| b.cmp(a));
     let (mut some, mut all) = (false, true);

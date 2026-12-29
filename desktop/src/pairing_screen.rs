@@ -1239,8 +1239,8 @@ impl PearTube {
                                     .primary()
                                     .disabled(self.pair_busy)
                                     .label("Import into linked channel")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.resolve_local_migration(true, window, cx);
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.resolve_local_migration(true, cx);
                                     })),
                             )
                             .child(
@@ -1254,8 +1254,8 @@ impl PearTube {
                                     .ghost()
                                     .disabled(self.pair_busy)
                                     .label("Replace local channel")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.resolve_local_migration(false, window, cx);
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.resolve_local_migration(false, cx);
                                     })),
                             )
                             .child(

@@ -578,6 +578,7 @@ impl PearTube {
         let require_channel = !self.settings.is_onboarded();
         let prev_sources = self.settings.sources.clone();
         let prev_meta = self.settings.meta_sources.clone();
+        let left = self.accounts_left;
         let Screen::Settings(form) = &mut self.screen else { return };
         let tracker = form.tracker.read(cx).value();
         let sources = form.sources.read(cx).value();
@@ -609,6 +610,10 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update(cx, |this, cx| {
+                // The form is about an account that was left, or was open before its records came back.
+                if this.accounts_left != left {
+                    return;
+                }
                 let vaulted = this.vault.configured;
                 let saved = normalized.and_then(|mut new| {
                     new.onboarding_completed = true;
@@ -895,12 +900,16 @@ impl PearTube {
         let Some(client) = self.api_client() else {
             return;
         };
+        let left = self.accounts_left;
         cx.spawn(async move |this, cx| {
             let res = run_blocking(move || client.meta_sources()).await;
             let Ok(Ok(state)) = res else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
+                if this.accounts_left != left {
+                    return;
+                }
                 if let Screen::Settings(form) = &mut this.screen {
                     form.meta_sources = state.sources;
                     if !this.settings.private_routing {
@@ -940,6 +949,7 @@ impl PearTube {
         };
         cx.notify();
 
+        let left = self.accounts_left;
         cx.spawn_in(window, async move |this, cx| {
             let res = run_blocking(move || client.add_meta_source(&raw, "", seed_full)).await;
             let outcome = match res {
@@ -947,6 +957,9 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.accounts_left != left {
+                    return;
+                }
                 if let Screen::Settings(form) = &mut this.screen {
                     form.meta_busy = false;
                     match outcome {
@@ -996,6 +1009,7 @@ impl PearTube {
         }
         cx.notify();
 
+        let left = self.accounts_left;
         cx.spawn_in(window, async move |this, cx| {
             let res = run_blocking(move || client.remove_meta_source(&key)).await;
             let outcome = match res {
@@ -1003,6 +1017,9 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update_in(cx, |this, _window, cx| {
+                if this.accounts_left != left {
+                    return;
+                }
                 if let Screen::Settings(form) = &mut this.screen {
                     form.meta_busy = false;
                     match outcome {
@@ -1062,6 +1079,7 @@ impl PearTube {
         if let Screen::Settings(form) = &mut self.screen {
             form.meta_busy = true;
         }
+        let left = self.accounts_left;
         cx.spawn_in(window, async move |this, cx| {
             let res = run_blocking(move || client.set_meta_toggles(p2p_only, seed_full)).await;
             let outcome = match res {
@@ -1069,6 +1087,9 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update_in(cx, |this, _window, cx| {
+                if this.accounts_left != left {
+                    return;
+                }
                 if let Screen::Settings(form) = &mut this.screen {
                     form.meta_busy = false;
                     match outcome {

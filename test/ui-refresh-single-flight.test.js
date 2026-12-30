@@ -86,7 +86,7 @@ function harness({ jobs = [], loaded = true, hold = '' } = {}) {
       ? 'let refreshing = null, refreshAgain = false'
       : '',
     'let refreshTimer = 0, refreshBegan = -Infinity, eventOwed = false',
-    'const READ_LIMIT_MS = 120000',
+    'const READ_SILENCE_MS = 120000',
     block('soon'),
     block('refresh'),
     block('refreshNow'),

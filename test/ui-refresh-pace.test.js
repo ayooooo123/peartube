@@ -26,7 +26,8 @@ function openPage({ took = 100, vault = null } = {}) {
   let id = 0
   const timers = new Map()
   const calls = []
-  const net = { hang: false, fail: false, took, holdVault: false }
+  // slowList: the library comes in this many parts, 10 s apart. stopAfter: it goes silent after that many.
+  const net = { hang: false, fail: false, took, holdVault: false, slowList: 0, stopAfter: Infinity }
   const at = (ms, run) => {
     timers.set(++id, { at: now + Math.max(0, Number(ms) || 0), run })
     return id
@@ -45,7 +46,24 @@ function openPage({ took = 100, vault = null } = {}) {
             : path === '/v1/vault/status'
               ? { ...vault }
               : {}
-      at(net.took, () => resolve({ ok: true, status: 200, json: async () => data }))
+      const bytes = new TextEncoder().encode(JSON.stringify(data) + ' '.repeat(200))
+      const parts = (path === '/v1/entries' && net.slowList) || 1
+      const { stopAfter } = net
+      const body = new ReadableStream({
+        start(c) {
+          signal?.addEventListener('abort', () => c.error(new Error('aborted')))
+          const send = (i) => {
+            if (signal?.aborted || i >= stopAfter) return
+            const size = Math.ceil(bytes.length / parts)
+            const part = bytes.slice(i * size, (i + 1) * size)
+            if (part.length) c.enqueue(part)
+            if (i + 1 >= parts) return c.close()
+            at(10_000, () => send(i + 1))
+          }
+          at(net.took, () => send(0))
+        }
+      })
+      at(net.took, () => resolve(new Response(body, { status: 200 })))
     })
   const S = {
     status: {},
@@ -70,9 +88,10 @@ function openPage({ took = 100, vault = null } = {}) {
     'const authHeaders = () => ({}), signInFirst = () => new Error("sign in"), $ = () => null',
     'const loadCast = noop, loadChromecast = noop, askGlobal = async () => {}, events = {}',
     fn('api'),
+    fn('readJson'),
     line('let refreshing = null'),
     line('let refreshTimer = 0'),
-    line('const READ_LIMIT_MS'),
+    line('const READ_SILENCE_MS'),
     line('const soon = ') || fn('soon'),
     fn('refresh'),
     fn('refreshNow'),
@@ -255,6 +274,36 @@ test('a refresh that fails or hangs does not block the next one for good', async
     assert.equal(p.S.offline, false, what)
     assert.equal(p.S.entries.length, 1, `${what}: the library is read again`)
   }
+})
+
+test('a slow library that keeps coming for 3 minutes still loads', async () => {
+  const p = openPage()
+  p.net.slowList = 20
+  p.refresh()
+  await p.pass(180_000)
+  assert.equal(p.S.entries.length, 0, 'still on its way')
+  await p.pass(20_000)
+  assert.equal(p.S.entries.length, 1)
+  assert.equal(p.S.offline, false)
+  assert.equal(p.reads().length, 1, 'one read, not cut and started again')
+})
+
+test('a library that goes silent half way ends after 2 minutes: the rows stay and the next refresh runs', async () => {
+  const p = openPage()
+  p.S.entries = [{ id: 'old' }]
+  p.net.slowList = 18
+  p.net.stopAfter = 3
+  p.refresh()
+  await p.pass(130_000)
+  assert.equal(p.S.offline, false, '110 s after the last byte the read goes on')
+  await p.pass(12_000)
+  assert.equal(p.S.offline, true, 'silent for 2 minutes: ended')
+  assert.deepEqual(p.S.entries, [{ id: 'old' }])
+  p.net.slowList = 0
+  p.event()
+  await p.pass(5000)
+  assert.equal(p.S.offline, false)
+  assert.deepEqual(p.S.entries, [{ id: 'a' }])
 })
 
 test('behind the full-screen player, events do not make the page ask again and again', async () => {

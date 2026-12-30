@@ -2080,18 +2080,30 @@ function signInFirst () {
   return new Error('Sign in with the access token first.')
 }
 // Every call goes through here: the token rides along, a 401 asks for it, errors come back as messages.
-// limit: give up after this many milliseconds, for a read that others wait for.
-async function api (path, { method, body, limit } = {}) {
-  const cut = limit ? new AbortController() : null
-  const timer = cut ? setTimeout(() => cut.abort(), limit) : 0
+// silence: give up after this many milliseconds without a new byte, for a read that others wait for. A slow one goes on.
+async function api (path, { method, body, silence } = {}) {
+  const cut = silence ? new AbortController() : null
+  let timer = 0
+  const heard = () => { clearTimeout(timer); timer = setTimeout(() => cut.abort(), silence) }
+  if (cut) heard()
   try {
     const res = await fetch(path, { method: method || (body !== undefined ? 'POST' : 'GET'), headers: authHeaders(body !== undefined), body: body !== undefined ? JSON.stringify(body) : undefined, signal: cut ? cut.signal : undefined })
     let data = null
-    try { data = await res.json() } catch (err) { if (cut && cut.signal.aborted) throw err }
+    try { data = cut ? await readJson(res, heard) : await res.json() } catch (err) { if (cut && cut.signal.aborted) throw err }
     if (res.status === 401) throw signInFirst()
     if (!res.ok) throw Object.assign(new Error((data && data.error) || 'The relay answered ' + res.status), { status: res.status, data })
     return data
   } finally { clearTimeout(timer) }
+}
+async function readJson (res, heard) {
+  const reader = res.body.getReader(), text = new TextDecoder()
+  let all = ''
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) return JSON.parse(all + text.decode())
+    heard()
+    all += text.decode(value, { stream: true })
+  }
 }
 
 let toastTimer = 0
@@ -2538,8 +2550,8 @@ const playerBlocking = () => Boolean(player && !$('playerModal').classList.conta
 // parallel: /v1/entries is the whole library, and overlapping copies of it starve the first paint on a slow link.
 let refreshing = null, refreshAgain = false
 let refreshTimer = 0, refreshBegan = -Infinity, eventOwed = false
-// A read that hangs fails after this time, so that it cannot hold up every later refresh.
-const READ_LIMIT_MS = 120000
+// A read that gets no new byte for this long fails, so that it cannot hold up every later refresh.
+const READ_SILENCE_MS = 120000
 // A relay event asks for a refresh: 250 ms later, and at least 4 s after the last one began. A busy relay sends many
 // events a second, so a wait is never started again, and events during a refresh get one more after it.
 // A button calls refresh() itself and does not wait here.
@@ -2566,7 +2578,7 @@ async function refreshNow () {
   clearTimeout(refreshTimer)
   refreshTimer = 0
   eventOwed = false
-  const read = path => api(path, { limit: READ_LIMIT_MS })
+  const read = path => api(path, { silence: READ_SILENCE_MS })
   try {
     // A job missing from a list asked for after it started is gone (dismissed or trimmed), not yet to come.
     const asked = Date.now()
@@ -11849,7 +11861,7 @@ async function pollStatus () {
   if (!S.loaded || refreshing) return
   let answered = false
   try {
-    S.status = await api('/v1/status', { limit: READ_LIMIT_MS })
+    S.status = await api('/v1/status', { silence: READ_SILENCE_MS })
     answered = true
     recordNetSample(S.status)
   } catch (err) {

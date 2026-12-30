@@ -457,6 +457,12 @@ test('the worker marks the reads that are not where the viewer is, only for its 
       }
     }
     const at = JSON.stringify(url)
+    env.evalInWorker(
+      `closed = false; streamUrl = ${at}; streamLen = ${96 * MiB}; deferredTailOffset = ${84 * MiB}`
+    )
+    assert.equal(await env.evalInWorker('startDeferredTailFetch(true)'), false)
+    const tail = [`bytes=${84 * MiB}-${96 * MiB - 1}`, mark]
+    assert.deepEqual(reads.splice(0), [tail, tail], `the deferred index of ${url}`)
     for (const [list, want] of [
       [aside, mark],
       [viewer, undefined]

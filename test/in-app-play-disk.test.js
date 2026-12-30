@@ -557,7 +557,7 @@ async function openWebPlayer(t, node, film) {
   const player = { place: 0 }
   const memory = new WebAssembly.Memory({ initial: 256 })
   const abi = new TextEncoder().encode(
-    '{"tier":"full","mode":{"mse":1},"step":{"eof":0},"limits":{}}'
+    '{"tier":"full","mode":{"mse":1},"step":{"eof":0,"yield":1},"limits":{}}'
   )
   new Uint8Array(memory.buffer).set(abi, 256)
   const wasm = {
@@ -568,7 +568,7 @@ async function openWebPlayer(t, node, film) {
     pt_alloc: () => 4096,
     pt_free: () => {},
     pt_configure: () => 0,
-    pt_step: () => 0,
+    pt_step: () => 1, // it waits for data
     pt_seek: () => 0,
     pt_seek_hint: () => 1,
     pt_out_dur: () => player.place,
@@ -656,6 +656,65 @@ test('a click after the hover moves the place', { timeout: 60_000 }, async (t) =
   player.send({ cmd: 'seek', seq: 2, time: 60, videoStream: 0, audioStream: -1, subStream: -1 })
   for (let i = 0; i < 200 && place() <= before; i++) await sleep(20)
   assert.ok(place() >= player.place, `the viewer is at ${place()}`)
+})
+
+// The worker plays on after the target, inside the last part of the film, where a jump says nothing about the viewer.
+for (const from of ['a finished hover', 'the block cache']) {
+  test(
+    `a click near the end that ${from} serves gives back what was watched`,
+    { timeout: 180_000 },
+    async (t) => {
+      const { node, refs, disk, connect } = await openTv(t, { film: 512 }, { streamServer: true })
+      const { film } = refs
+      const core = await node.blobCore(film.blobs)
+      await core.clear(256, 476)
+      await core.clear(484, 512)
+      core.emit('append') // the engine counts the blocks again
+      await sleep(200)
+      const player = await openWebPlayer(t, node, film)
+      const close = await readHttp(node, film, 0, 48)
+      await close()
+      disk.free = 1930 * MiB // 118 MiB short of the 2 GiB reserve; the watched part gives back 124 MiB
+      t.after(connect())
+      player.place = 476 * BLOB_BLOCK_SIZE
+      if (from === 'the block cache') {
+        player.eval('wasm.pt_cache_block_state = () => 0x80200000 | 0')
+      } else {
+        player.send({ cmd: 'prewarmSeek', time: 60 })
+        await player.eval('seekPrewarm.promise')
+        assert.equal(player.eval('seekPrewarm.ready'), true, 'the worker holds the data')
+      }
+      player.send({ cmd: 'seek', seq: 2, time: 60, videoStream: 0, audioStream: -1, subStream: -1 })
+      const watched = async () => (await held(node, film)) - (await held(node, film, 256))
+      for (let i = 0; i < 20 && (await watched()) > 8; i++) {
+        await sleep(500)
+        await node.enforceCacheCeiling()
+      }
+      assert.equal(await watched(), 8, 'only the header stays of what was watched')
+      assert.equal((await held(node, film, 476)) >= 8, true, 'what the viewer watches now stays')
+      if (from === 'the block cache') return
+      for (let i = 0; i < 50 && (await held(node, film, 484)) === 0; i++) await sleep(100)
+      assert.ok((await held(node, film, 484)) > 0, 'the film goes on after the hovered part')
+    }
+  )
+}
+
+test('two quick clicks leave the place at the second', { timeout: 60_000 }, async (t) => {
+  const { node, refs } = await openTv(t, { film: 512 }, { streamServer: true })
+  const { film } = refs
+  const player = await openWebPlayer(t, node, film)
+  player.eval('wasm.pt_cache_block_state = () => 0x80200000 | 0')
+  const click = (seq, block) => {
+    player.place = block * BLOB_BLOCK_SIZE
+    player.send({ cmd: 'seek', seq, time: 60, videoStream: 0, audioStream: -1, subStream: -1 })
+  }
+  click(2, 300)
+  await sleep(1) // the first one lands
+  click(3, 200)
+  const place = () => node.blobServer.trimPosition(film.blobs)?.position
+  for (let i = 0; i < 100 && !(place() >= player.place); i++) await sleep(20)
+  await sleep(200)
+  assert.ok(Math.abs(place() - player.place) <= 1, `the viewer is at ${place()}`)
 })
 
 // A player reads the end of the film for its index: after the header when it starts, or later when it seeks. The app's

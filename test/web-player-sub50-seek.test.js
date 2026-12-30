@@ -189,6 +189,145 @@ function loadWorkerSandbox({ fetchImpl, xhrFactory } = {}) {
   }
 }
 
+// Every way a start or seek can land. [what serves the target, what the relay hears, the setup]. `byte`: one byte at
+// the target. `read`: the read that fetches the target says it, so no second one is sent.
+const MiB = 1024 * 1024
+const LAND = 40 * MiB + 300 * 1024
+const cached = (env) => (env.wasm.pt_cache_block_state = () => 0x80200000 | 0)
+const stream = (env) => {
+  env.wasm.pt_cache_alloc_chunk = () => 4096
+  env.wasm.pt_cache_commit_chunk = () => 0
+}
+// An MP4 with its index in memory: the first read after the seek shows the place.
+const mp4 = (env, step) => {
+  let off = -1
+  env.wasm.pt_seek_hint = () => 0
+  env.wasm.pt_cache_seek_offset = () => BigInt(off)
+  env.wasm.pt_step = () => {
+    off = LAND
+    step?.()
+    return 1
+  }
+}
+const landings = [
+  ['a finished hover', 'byte', (env) => env.hover()],
+  ['a finished hover, main stream', 'byte', (env) => (stream(env), env.hover())],
+  ['a hover that still loads', 'byte', (env) => ((env.endless = true), env.hover())],
+  ['the block cache', 'byte', cached],
+  ['the block cache, main stream', 'read', (env) => (stream(env), cached(env))],
+  [
+    'a blocking read of the seek',
+    'byte',
+    (env) => {
+      cached(env)
+      env.wasm.pt_seek_ex = env.wasm.pt_seek = () =>
+        env.evalInWorker(`readAtSync(${LAND}, 4096, 1024)`)
+    }
+  ],
+  ['a seek burst', 'read', () => {}],
+  ['the main stream', 'read', stream],
+  ['an MP4 in the block cache', 'byte', (env) => (cached(env), mp4(env))],
+  [
+    'an MP4 that is read',
+    'read',
+    (env) => mp4(env, () => env.evalInWorker(`readAtSync(${LAND}, 4096, 1024)`))
+  ]
+]
+
+function openLanding() {
+  const reads = []
+  const note = (headers, signal) => {
+    const [, from, to] = /^bytes=(\d+)-(\d*)$/.exec(headers.Range)
+    reads.push({ from: +from, to: +to, mark: headers['x-peartube-probe'], signal })
+  }
+  const env = loadWorkerSandbox({
+    fetchImpl: async (_url, { headers, signal }) => {
+      note(headers, signal)
+      let left = env.endless ? 1 : 0
+      const read = () =>
+        left-- > 0
+          ? Promise.resolve({ done: false, value: new Uint8Array(128 * 1024) })
+          : new Promise(() => {})
+      const body = env.endless ? { getReader: () => ({ read, cancel: async () => {} }) } : null
+      return { ok: true, status: 206, body, arrayBuffer: async () => new ArrayBuffer(128 * 1024) }
+    },
+    xhrFactory: function () {
+      const headers = {}
+      this.open = () => {}
+      this.setRequestHeader = (name, value) => (headers[name] = value)
+      this.send = () => {
+        note(headers)
+        this.status = 206
+        this.response = new ArrayBuffer(4096)
+      }
+    }
+  })
+  env.selfObj.origin = 'http://127.0.0.1'
+  env.sandbox.URL = URL
+  env.wasm = env.sandbox.__wasm
+  env.setHintOffset(LAND)
+  env.hover = async () => {
+    env.selfObj.onmessage({ data: { cmd: 'prewarmSeek', time: 60 } })
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    assert.ok(reads.length > 0 && reads.every((r) => r.mark === 'index'), 'a hover is no place')
+  }
+  env.land = async (cmd, seq, opts = { useMse: true }) => {
+    env.selfObj.onmessage({
+      data: { cmd, seq, time: 60, videoStream: 0, audioStream: -1, subStream: -1, ...opts }
+    })
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    env.evalInWorker('pump()')
+  }
+  env.reads = reads
+  return env
+}
+
+test('every start and seek tells the relay once where it landed', async () => {
+  for (const [what, heard, setup] of landings) {
+    for (const [cmd, opts] of [
+      ['seek', { useMse: true }],
+      ['seek', { useMse: false, allowWebCodecs: true }],
+      ['start', { useMse: true }]
+    ]) {
+      const name = `${what}, ${cmd} ${JSON.stringify(opts)}`
+      const env = openLanding()
+      await setup(env)
+      await env.land(cmd, 2, opts)
+      const own = env.reads.filter((r) => !r.mark)
+      const bytes = own.filter((r) => r.from === r.to)
+      assert.deepEqual(
+        bytes.map((r) => r.from),
+        heard === 'byte' ? [LAND] : [],
+        name
+      )
+      if (heard === 'read') {
+        assert.ok(
+          own.some((r) => r.from <= LAND && r.from > LAND - 2 * MiB),
+          `${name} reads the target`
+        )
+      }
+      env.evalInWorker('pump()')
+      assert.equal(env.reads.filter((r) => r.from === r.to).length, bytes.length, `${name}: once`)
+    }
+  }
+})
+
+test('a newer seek drops the place of the older one', async () => {
+  const env = openLanding()
+  cached(env)
+  await env.land('seek', 2)
+  env.setHintOffset(20 * MiB)
+  await env.land('seek', 3)
+  const bytes = env.reads.filter((r) => r.from === r.to)
+  assert.deepEqual(
+    bytes.map((r) => [r.from, r.signal.aborted]),
+    [
+      [LAND, true],
+      [20 * MiB, false]
+    ]
+  )
+})
+
 test('the page marks its own reads of a file, only for its own origin', async () => {
   const script = getMainScript()
   const src = [

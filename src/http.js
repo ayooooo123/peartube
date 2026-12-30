@@ -1317,7 +1317,8 @@ export function createApi(state) {
       })
       res.write(': connected\n\n')
       sse.add(res)
-      req.once('close', () => sse.delete(res))
+      // The response, not the request: Bare closes a request as soon as it has been read, while the stream is open.
+      res.once('close', () => sse.delete(res))
       return
     }
     if (await handleArtRequest(req, res, url, state, CORS)) return

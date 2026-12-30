@@ -192,10 +192,7 @@ class VaultKeyKeptTest {
             keys.remove(alias)
             if (alias.startsWith(VAULT_ALIAS)) record("deleted $alias")
         }
-        override fun engineAliases(): Enumeration<String> {
-            record("listing the keys to remove")
-            return Collections.enumeration(keys.keys.toList())
-        }
+        override fun engineAliases(): Enumeration<String> = Collections.enumeration(keys.keys.toList())
         override fun engineContainsAlias(alias: String): Boolean {
             if (storeFails) throw ProviderException("Keystore is busy")
             return alias in keys
@@ -366,14 +363,21 @@ class VaultKeyKeptTest {
     }
 
     @Test
-    fun theOldKeyGoesOnceTheNewKeyHasOpenedTheVault() {
-        Engine.vaultKey = phoneWithTwoKeys()
-        assertTrue("control: vault-key.bin is there", oldFile.exists())
-
-        assertVaultOpens("with two keys")
-        assertFalse("vault-key.bin is still there", oldFile.exists())
-        assertEquals("only the key of the vault is left", 1, keys.keys.count { it.startsWith(VAULT_ALIAS) })
-        assertVaultOpens("with only the new key")
+    fun anUnlockKeepsEveryKeyAndTriesTheKeyOfTheVaultFirstNextTime() {
+        // A vault in the folder of an older app can need the key that does not open this one.
+        val newKey = phoneWithTwoKeys()
+        val stored = keys.toMap()
+        val files = keyFiles().toSet()
+        assertEquals("control: two keys", 2, stored.keys.count { it.startsWith(VAULT_ALIAS) })
+        mapOf("old" to Engine.vaultKey, "new" to newKey).forEach { (which, key) ->
+            Engine.vaultKey = key
+            assertVaultOpens("with the $which key")
+            assertEquals("the $which key opened the vault: a Keystore key changed", stored, keys.toMap())
+            assertEquals("the $which key opened the vault: a key file is gone", emptySet<File>(), files - keyFiles().toSet())
+            Prompt.shown = 0
+            assertVaultOpens("with the $which key again")
+            assertEquals("the $which key is tried first", 1, Prompt.shown)
+        }
     }
 
     @Test
@@ -559,7 +563,7 @@ class VaultKeyKeptTest {
             shutDown(model)
 
             val withVault = steps.filter { it.vaultKey.isNotEmpty() }
-            assertTrue("too few steps: ${steps.map { it.step }}", withVault.size >= 4)
+            assertTrue("too few steps: ${steps.map { it.step }}", withVault.size >= 3)
             withVault.forEach { phone ->
                 phone.restart()
                 assertVaultOpens("the app died when ${phone.step}, two keys: $twoKeys")

@@ -73,24 +73,8 @@ struct LikedSongsContent: View {
     @State private var undoRemoved: SavedSongRecord? = nil
     @State private var undoTask: Task<Void, Never>? = nil
 
-    private var libraryKeys: Set<String> {
-        Set(model.catalog.tracks.map(\.entry.key))
-    }
-
-    private var librarySigs: Set<String> {
-        Set(model.catalog.tracks.map { "\(CatalogText.fold($0.artist))|\(CatalogText.fold($0.title))" })
-    }
-
-    private func isInLibrary(_ song: SavedSongRecord) -> Bool {
-        if !song.entryKey.isEmpty && libraryKeys.contains(song.entryKey) {
-            return true
-        }
-        let sig = "\(CatalogText.fold(song.artist))|\(CatalogText.fold(song.title))"
-        return sig != "|" && librarySigs.contains(sig)
-    }
-
     private var inLibraryCount: Int {
-        model.likedSongs.filter { isInLibrary($0) }.count
+        model.likedSongs.filter { model.catalog.hasSong($0) }.count
     }
 
     private var topArtists: [String] {
@@ -113,8 +97,8 @@ struct LikedSongsContent: View {
             let matchesFacet: Bool = {
                 switch facet {
                 case .all: return true
-                case .library: return isInLibrary(song)
-                case .streaming: return !isInLibrary(song)
+                case .library: return model.catalog.hasSong(song)
+                case .streaming: return !model.catalog.hasSong(song)
                 }
             }()
             let matchesArtist = selectedArtist == nil || song.artist.caseInsensitiveCompare(selectedArtist ?? "") == .orderedSame
@@ -415,7 +399,7 @@ struct LikedSongsContent: View {
 
     private func likedSongRow(song: SavedSongRecord, index: Int, list: [SavedSongRecord]) -> some View {
         let isPlaying = song.id == activeTrackId
-        let inLib = isInLibrary(song)
+        let inLib = model.catalog.hasSong(song)
         let subParts = [
             song.artist.isEmpty ? nil : song.artist,
             (!song.album.isEmpty && song.album.caseInsensitiveCompare(song.title) != .orderedSame) ? song.album : nil,

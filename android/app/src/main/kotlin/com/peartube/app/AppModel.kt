@@ -7499,7 +7499,8 @@ class AppModel(private val app: Application) {
             ?: return "PearTube could not check the vault on this phone. Nothing was changed. Try again."
         return when {
             live.configured && live.locked -> "This phone already has a vault. Unlock it first. Nothing was changed."
-            !live.configured && (vaultKeychain.mayHoldVaultKey() || vaultEncExistsOnDisk()) ->
+            live.configured -> "This phone already has a vault. Nothing was changed."
+            vaultKeychain.mayHoldVaultKey() || vaultEncExistsOnDisk() ->
                 "This phone already has a vault key, so PearTube did not make a new one. Nothing was changed."
             else -> null
         }

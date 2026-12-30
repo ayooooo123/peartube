@@ -427,8 +427,6 @@ function launchSeekPrewarmAt (clusterOff) {
   const end = Math.min(streamLen - 1, cappedEnd - 1)
   const ctl = new AbortController()
   const myOpenGen = openGen
-  const canStreamPrewarm = Boolean(wasm?.pt_cache_alloc_prewarm && wasm?.pt_cache_commit_prewarm && wasm.pt_cache_alloc_prewarm.length >= 3)
-  const canStreamPartial = !canStreamPrewarm && Boolean(wasm?.pt_cache_append_partial || (wasm?.pt_cache_alloc_partial && wasm?.pt_cache_commit_partial)) && !hasActiveTailInFlight() && (!continuousStream || continuousStream.midBlockIdx < 0) && seekPartialBlock < 0
   const sp = {
     ctl,
     reader: null,
@@ -438,8 +436,6 @@ function launchSeekPrewarmAt (clusterOff) {
     parts: [],
     partsLen: 0,
     inRustPrewarm: false,
-    streamToPartial: canStreamPartial,
-    streamedBytes: 0,
     ready: false,
     done: false,
     adopted: false,
@@ -475,20 +471,21 @@ function startSeekPrewarm (targetSecs) {
   }
 }
 
-function pushPrewarmChunk (sp, u8) {
+// False when the place is full: nothing more is read or kept.
+function pushPrewarmChunk (sp, chunk) {
+  const u8 = chunk.subarray(0, sp.end - sp.cursor)
+  if (u8.byteLength === 0) return false
   if (sp.adopted && sp.onChunk) {
     sp.onChunk(u8)
   } else if (appendPrewarmChunkInRust(sp.start, sp.cursor - sp.start, u8)) {
     sp.inRustPrewarm = true
-    sp.streamedBytes += u8.byteLength
-  } else if (sp.streamToPartial) {
-    appendPartialInRust(sp.cursor, u8)
-    sp.streamedBytes += u8.byteLength
   } else {
+    // Not in the partial buffer of the film that plays: the click's own reset empties that one.
     sp.parts.push(u8)
     sp.partsLen += u8.byteLength
   }
   sp.cursor += u8.byteLength
+  return sp.cursor < sp.end
 }
 
 async function readPrewarmStream (sp, reader, myOpenGen) {
@@ -499,47 +496,62 @@ async function readPrewarmStream (sp, reader, myOpenGen) {
       reader.cancel().catch(() => {})
       return false
     }
-    if (value && value.byteLength > 0) pushPrewarmChunk(sp, value)
+    if (value && value.byteLength > 0 && !pushPrewarmChunk(sp, value)) {
+      reader.cancel().catch(() => {})
+      return true
+    }
     if (done) return true
   }
 }
 
 async function drainSeekPrewarm (sp, clusterOff, end, myOpenGen) {
-  try {
-    const r = await fetch(streamUrl, {
-      headers: { Range: 'bytes=' + clusterOff + '-' + end },
-      priority: 'high',
-      signal: sp.ctl.signal
-    })
-    if (!r || (!r.ok && r.status !== 206)) return false
-    if (closed || myOpenGen !== openGen || sp.ctl.signal.aborted) return false
-    if (r.body && typeof r.body.getReader === 'function') {
-      const ok = await readPrewarmStream(sp, r.body.getReader(), myOpenGen)
-      if (!ok) return false
-    } else {
-      const ab = await r.arrayBuffer()
-      if (closed || myOpenGen !== openGen || sp.ctl.signal.aborted || !ab || ab.byteLength === 0) return false
-      pushPrewarmChunk(sp, new Uint8Array(ab))
-    }
-    if (!sp.adopted && seekPrewarm === sp) {
-      if (sp.inRustPrewarm || (sp.streamToPartial && sp.streamedBytes > 0)) {
-        sp.ready = true
-      } else if (sp.partsLen > 0) {
-        const u8 = sp.parts.length === 1 ? sp.parts[0] : concatChunks(sp.parts, sp.partsLen)
-        sp.parts = []
-        sp.partsLen = 0
-        storePrewarmInRust(clusterOff, u8)
-        sp.ready = true
-      }
-    }
-    sp.done = true
-    if (sp.adopted && sp.onDone) sp.onDone(true)
-    return true
-  } catch {
-    sp.done = true
-    if (sp.adopted && sp.onDone) sp.onDone(false)
+  const ok = await fetchSeekPrewarm(sp, clusterOff, end, myOpenGen).catch(() => false)
+  // Also after a refusal: a click on this place waits for the end, or asks again itself.
+  sp.done = true
+  if (sp.adopted && sp.onDone) sp.onDone(ok)
+  // A hover that got nothing to use must not stop the next one, nor hold sockets back.
+  if (!sp.ready && seekPrewarm === sp) abortSeekPrewarm(true)
+  return ok
+}
+
+// Whether the body starts at byte `start`. A server that ignores Range answers 200 and sends the film from byte 0.
+function answersRange (r, start) {
+  if (r?.status !== 206) return r?.status === 200 && start === 0
+  const range = r.headers?.get?.('Content-Range') // null when missing or hidden by CORS
+  return range == null || Number(/^bytes (\d+)-\d+\/(\d+|\*)$/i.exec(range)?.[1]) === start
+}
+
+async function fetchSeekPrewarm (sp, clusterOff, end, myOpenGen) {
+  const r = await fetch(streamUrl, {
+    headers: { Range: 'bytes=' + clusterOff + '-' + end },
+    priority: 'high',
+    signal: sp.ctl.signal
+  })
+  if (!answersRange(r, clusterOff)) {
+    r?.body?.cancel?.().catch(() => {})
     return false
   }
+  if (closed || myOpenGen !== openGen || sp.ctl.signal.aborted) return false
+  if (r.body && typeof r.body.getReader === 'function') {
+    const ok = await readPrewarmStream(sp, r.body.getReader(), myOpenGen)
+    if (!ok) return false
+  } else {
+    const ab = await r.arrayBuffer()
+    if (closed || myOpenGen !== openGen || sp.ctl.signal.aborted || !ab || ab.byteLength === 0) return false
+    pushPrewarmChunk(sp, new Uint8Array(ab))
+  }
+  if (!sp.adopted && seekPrewarm === sp) {
+    if (sp.inRustPrewarm) {
+      sp.ready = true
+    } else if (sp.partsLen > 0) {
+      const u8 = sp.parts.length === 1 ? sp.parts[0] : concatChunks(sp.parts, sp.partsLen)
+      sp.parts = []
+      sp.partsLen = 0
+      storePrewarmInRust(clusterOff, u8)
+      sp.ready = true
+    }
+  }
+  return true
 }
 
 function startPrewarm (url) {
@@ -2549,11 +2561,6 @@ function adoptSeekPrewarm (sp, needEnd, seq) {
     lastSeekReadEnd = sp.cursor
     total = sp.cursor - sp.start
     if (cursor >= needEnd) settleReady(true)
-  } else if (sp.streamToPartial && sp.cursor > sp.start) {
-    cursor = sp.cursor
-    lastSeekReadEnd = sp.cursor
-    total = sp.cursor - sp.start
-    if (cursor >= needEnd) settleReady(true)
   } else if (sp.partsLen > 0) {
     const initU8 = sp.parts.length === 1 ? sp.parts[0] : concatChunks(sp.parts, sp.partsLen)
     sp.parts = []
@@ -2621,10 +2628,6 @@ async function prepareSeekHintData (clusterOff, relPos, seq, preFetch = null) {
     const sp = seekPrewarm
     if (sp.ready) {
       dropPreFetch()
-      if (sp.streamToPartial && !sp.inRustPrewarm && (sp.cursor || 0) > sp.start) {
-        applyPromotedSeekPrewarm(sp, sp.cursor)
-        return { aborted: false, activeBurst: null }
-      }
       const prewarmEndRaw = wasm.pt_cache_prewarm_end ? Number(wasm.pt_cache_prewarm_end()) : 0
       if (wasm.pt_cache_promote_prewarm?.() === 1) {
         applyPromotedSeekPrewarm(sp, Math.max(prewarmEndRaw, sp.cursor || 0))
@@ -5269,7 +5272,11 @@ self.onmessage = ev => {
     return
   }
   if (msg.cmd === 'seek' || msg.cmd === 'close' || msg.cmd === 'open') {
-    if (msg.cmd === 'close') abortPrewarm()
+    if (msg.cmd === 'close') {
+      abortPrewarm()
+      // The close runs in its turn, but a seek that waits or is queued ends now: it is older.
+      latestQueuedSeq = Math.floor(latestQueuedSeq) + 0.5
+    }
     if (msg.cmd === 'close' || msg.cmd === 'open') {
       openGen++
       resetBinaryCueCache()

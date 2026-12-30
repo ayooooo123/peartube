@@ -3,7 +3,10 @@
 // chunks with immediate AbortController cancellation on bare-rpc CANCEL = 4) and
 // routes control commands across worker lifecycle methods and `src/peer-commands.js`.
 import b4a from 'b4a'
-import { Duplex } from 'streamx'
+import constants from 'bare-rpc/constants'
+import messages from 'bare-rpc/messages'
+import c from 'compact-encoding'
+import { Duplex, getStreamError, isEnded } from 'streamx'
 import { logger } from '#logger'
 import HRPC from '../spec/ipc-hrpc/index.js'
 
@@ -224,6 +227,49 @@ export function attachHrpcServer(stream, handlers) {
   return { hrpc, sendEvent }
 }
 
+// bare-rpc's own limit for one frame, its 4 length bytes included. A longer frame makes it destroy its stream, and the
+// app then waits forever for every later answer.
+export const MAX_FRAME_BYTES = 16 * 1024 * 1024
+const MAX_DROPPED_BYTES = 256 * 1024 * 1024 // no app sends this much: the length itself is wrong
+
+// Passes the app's bytes on in the buffers they came in, except the frames over the limit: `refuse(size, head)` gets the
+// start of such a frame (length, type and id), and the rest is dropped as it comes.
+export function createFrameGuard(pass, refuse) {
+  const head = b4a.alloc(14)
+  let held = 0
+  let left = 0 // bytes of the current frame still to come
+  let dropping = false
+  return (chunk) => {
+    let from = 0
+    let at = 0
+    while (at < chunk.byteLength) {
+      if (left > 0) {
+        const n = Math.min(left, chunk.byteLength - at)
+        at += n
+        left -= n
+        if (dropping) from = at
+        continue
+      }
+      dropping = false
+      const next = held === 0 && chunk.byteLength - at >= 4 ? 4 + b4a.readUInt32LE(chunk, at) : 0
+      left = next <= MAX_FRAME_BYTES ? next : 0
+      if (left > 0) continue
+      if (at > from) pass(chunk.subarray(from, at))
+      head[held++] = chunk[at++]
+      from = at
+      if (held < 4) continue
+      const size = 4 + b4a.readUInt32LE(head, 0)
+      dropping = size > MAX_FRAME_BYTES
+      if (dropping && held < head.byteLength) continue
+      left = size - held
+      held = 0
+      if (!dropping) pass(b4a.from(head.subarray(0, 4)))
+      else refuse(size, head)
+    }
+    if (at > from) pass(from === 0 ? chunk : chunk.subarray(from))
+  }
+}
+
 // Automatically routes an IPC channel to HRPC (when the first 4 bytes are a valid
 // bare-rpc <= 16 MiB uint32le length prefix) or legacy NDJSON (when ASCII JSON).
 export function createProtocolBridge(channel, handlers) {
@@ -233,6 +279,20 @@ export function createProtocolBridge(channel, handlers) {
   const pendingEvents = []
   let hrpcServer = null
   let hrpcPipe = null
+
+  function refuseFrame(bytes, head) {
+    const id = c.uint.decode({ start: 5, end: head.byteLength, buffer: head })
+    // Only a request can be refused alone. Without a stream piece or an answer, someone would wait or read a hole.
+    const request = head[4] === constants.type.REQUEST && bytes <= MAX_DROPPED_BYTES
+    logger.event('error', 'rpc', 'message from the app is too large', { bytes, closed: !request })
+    if (!request) channel.destroy()
+    else if (id > 0) {
+      const error = { message: `Message too large: ${bytes} bytes`, code: 'MESSAGE_TOO_LARGE' }
+      const reply = { type: constants.type.RESPONSE, id, stream: 0, error }
+      hrpcPipe.write(c.encode(messages.header, reply))
+    }
+  }
+  const feed = createFrameGuard((buf) => hrpcPipe.push(buf), refuseFrame)
 
   function emitMessage(msg) {
     if (mode === 'hrpc' && hrpcServer) {
@@ -305,15 +365,19 @@ export function createProtocolBridge(channel, handlers) {
         cb(null)
       }
     })
+    hrpcPipe.on('close', () => {
+      if (channel.destroyed || isEnded(hrpcPipe)) return
+      logger.event('error', 'rpc', 'pipe closed early', { error: getStreamError(hrpcPipe) })
+    })
     hrpcServer = attachHrpcServer(hrpcPipe, handlers)
     flushPendingEvents()
-    if (initialBytes.byteLength > 0) hrpcPipe.push(initialBytes)
+    feed(initialBytes)
   }
 
   channel.on('data', (chunk) => {
     const buf = typeof chunk === 'string' ? b4a.from(chunk) : chunk
     if (mode === 'hrpc') {
-      hrpcPipe.push(buf)
+      feed(buf)
       return
     }
     pending = b4a.concat([pending, buf])

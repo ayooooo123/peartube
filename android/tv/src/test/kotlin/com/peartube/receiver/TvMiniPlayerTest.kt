@@ -67,7 +67,6 @@ class TvMiniPlayerTest {
     private lateinit var video: Rect
     private var session by mutableStateOf(1L)
     private var obscured by mutableStateOf(false)
-    private var covered by mutableStateOf(false)
     private var duration by mutableStateOf(0L)
     private var playing by mutableStateOf(false)
     private var toggles = 0
@@ -105,7 +104,6 @@ class TvMiniPlayerTest {
                         video = Rect(left.toFloat(), top.toFloat(), (left + width).toFloat(), (top + height).toFloat())
                     },
                     obscured = obscured,
-                    videoCovered = covered,
                 ) {
                     var saved by remember { mutableStateOf(false) }
                     Box(Modifier.fillMaxSize().background(Color(0xff18212e)).padding(32.dp)) {
@@ -345,30 +343,5 @@ class TvMiniPlayerTest {
             playing = true
         }
         capture("android-tv-mini-avoiding-focus")
-    }
-
-    @Test
-    @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun aLostVideoIsBlackInTheCornerUntilThereIsAPictureAgain() {
-        showMini()
-        val overlay = controller.get().findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
-        val image = Bitmap.createBitmap(overlay.width, overlay.height, Bitmap.Config.ARGB_8888)
-        val origin = IntArray(2)
-        fun center(): Int {
-            rule.runOnIdle {
-                image.eraseColor(android.graphics.Color.TRANSPARENT)
-                overlay.getLocationInWindow(origin)
-                overlay.draw(Canvas(image))
-            }
-            return image.getPixel((video.center.x - origin[0]).toInt(), (video.center.y - origin[1]).toInt())
-        }
-        assertEquals(android.graphics.Color.TRANSPARENT, center())
-        rule.runOnIdle { covered = true }
-        assertEquals(android.graphics.Color.BLACK, center())
-        openControls()
-        node(close).assertExists()
-        assertEquals(android.graphics.Color.BLACK, center())
-        rule.runOnIdle { covered = false }
-        assertEquals(android.graphics.Color.TRANSPARENT, center())
     }
 }

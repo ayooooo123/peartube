@@ -649,7 +649,6 @@ internal fun TvPlayer.Browse(
         onClose = onClose,
         onBounds = onBounds,
         obscured = obscured,
-        videoCovered = state.lostVideo,
     ) {
         TvRootScreen(
             model = model,

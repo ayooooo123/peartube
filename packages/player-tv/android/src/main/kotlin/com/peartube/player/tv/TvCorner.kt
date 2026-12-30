@@ -95,7 +95,6 @@ fun TvPlayer.MiniPlayer(
     onClose: () -> Unit,
     onBounds: (left: Int, top: Int, width: Int, height: Int, radiusPx: Float) -> Unit,
     obscured: Boolean = false,
-    videoCovered: Boolean = false,
     browser: @Composable () -> Unit,
 ) {
     val visible = minimized && !obscured
@@ -131,11 +130,11 @@ fun TvPlayer.MiniPlayer(
                 drawContent()
                 aperture?.let { video ->
                     drawRoundRect(
-                        color = if (videoCovered) Color.Black else Color.Transparent,
+                        color = Color.Transparent,
                         topLeft = video.topLeft - origin,
                         size = video.size,
                         cornerRadius = CornerRadius(radius),
-                        blendMode = if (videoCovered) BlendMode.SrcOver else BlendMode.Clear,
+                        blendMode = BlendMode.Clear,
                     )
                 }
             }

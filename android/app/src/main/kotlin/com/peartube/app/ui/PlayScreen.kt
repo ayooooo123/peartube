@@ -936,7 +936,7 @@ fun VideoSessionHost(
             title = liveEntry.title,
             state = state,
             busy = busy,
-            videoCovered = videoCovered,
+            videoCovered = state.coversVideo(visibleError),
             shown = shown,
             bottomClearance = miniBottomClearance,
             onTogglePlay = ::playPause,

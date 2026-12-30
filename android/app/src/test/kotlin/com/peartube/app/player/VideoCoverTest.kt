@@ -32,6 +32,13 @@ class VideoCoverTest {
         check("sound only", loading.copy(positionMs = 5_000, buffering = false), covered = true, lost = false)
     }
 
+    /** The mini player hides the error while a recovery runs, so it covers the old picture. Full screen passes the error. */
+    @Test fun aRecoveryFromTheStartCoversTheOldPictureInTheMiniPlayer() {
+        val recovering = playing.copy(error = "no sound", buffering = true, positionMs = 0)
+        assertEquals("mini player", true, recovering.coversVideo(null))
+        assertEquals("full screen", false, recovering.coversVideo(recovering.error))
+    }
+
     @Test fun aFilmThatCannotOpenIsCovered() {
         assertEquals(true, loading.coversVideo("cannot open"))
     }

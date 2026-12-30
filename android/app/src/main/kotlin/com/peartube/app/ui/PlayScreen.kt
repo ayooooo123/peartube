@@ -697,6 +697,7 @@ fun VideoSessionHost(
                 }
             } else {
                 handledEnded = false
+                upNextPrompt = null // A seek after the end plays the film again.
             }
             delay(250)
         }
@@ -713,6 +714,8 @@ fun VideoSessionHost(
         }
         if (upNextPrompt == prompt) {
             upNextPrompt = null
+            // A seek since the last sample plays the film again.
+            if (handle != 0L && !PlayerState.parse(NativePlayer.state(handle)).ended) return@LaunchedEffect
             model.recordWatchProgress(liveEntry, latestState.positionMs, latestState.durationMs, forceSync = true)
             model.playNextInVideoQueue()
         }

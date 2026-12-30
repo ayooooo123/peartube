@@ -1161,6 +1161,9 @@ private fun TvAppRoot(
             remaining -= 1
             if (remaining <= 0) {
                 upNextCountdown = null
+                // A seek since the last sample plays the film again.
+                val end = runCatching { PlayerState.parse(NativePlayer.state(handle)) }.getOrNull()
+                if (end?.ended == false) return@LaunchedEffect
                 model.playNextInVideoQueue()
                 return@LaunchedEffect
             }
@@ -1464,7 +1467,17 @@ private fun TvAppRoot(
                                 nextItem = nextQueued,
                                 secondsLeft = 6,
                             )
-                            break
+                            // The film stays open at its end. A seek plays it again: stop the countdown and sample on.
+                            while (handle == h) {
+                                delay(250)
+                                if (!stallTracker.canSamplePlayback(worker.isActive) { worker.awaitActive() }) continue
+                                val end = runCatching { PlayerState.parse(NativePlayer.state(h)) }.getOrNull()
+                                if (end?.ended == false) {
+                                    upNextCountdown = null
+                                    break
+                                }
+                            }
+                            continue
                         }
                         closeStream(clearModelPlayback = true, reportCastIdle = false)
                         break

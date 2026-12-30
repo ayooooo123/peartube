@@ -656,6 +656,8 @@ final class MusicController: ObservableObject {
                 return
             }
         }
+        // A seek after the end plays the song again, so its next end counts too.
+        if err == nil, !st.ended { endedHandled = false }
         if errorMessage != err { errorMessage = err }
         if isPlaying != st.playing { isPlaying = st.playing }
         if isBuffering != st.buffering { isBuffering = st.buffering }

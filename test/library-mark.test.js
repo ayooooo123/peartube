@@ -145,13 +145,17 @@ test(
     const nextCore = await viewer.blobCore(next.blobs)
     viewer.lookupContent(next.blobs)
     await until(() => nextCore.peers.length > 0 && nextCore.length > 0, 'the last copy is found')
+    // The proof of equal bytes reads this block. Here already, it does not move the cached total.
+    await nextCore.get(nextCore.length - 1)
     await gone.node.close()
     const goneCore = await viewer.blobCore(gone.blobs)
     await until(() => goneCore.peers.length === 0, 'the serving copy is gone')
-    const before = await stillMark(viewer)
+    // Without the open cores: a lookup that ends at the same moment would move the mark too, and hide a missed swap.
+    const totals = async () => (await stillMark(viewer)).split('|')[0]
+    const before = await totals()
 
     assert.equal(await serving(), next.blobs)
 
-    assert.notEqual(await stillMark(viewer), before)
+    assert.notEqual(await totals(), before)
   }
 )

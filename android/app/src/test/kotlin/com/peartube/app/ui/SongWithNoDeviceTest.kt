@@ -298,12 +298,14 @@ class SongWithNoDeviceTest {
         .put("music", JSONObject().put("title", "Song $n").put("artist", "Artist $album"))
         .put("open", open).put("swarmState", swarm).put("seeders", seeders).put("playable", seeders > 0)
 
+    private fun listsRead() = Engine.calls.count { it == "search" }
+
     /** The engine reports a change, and the app asks for its list again. */
     private fun library(vararg songs: JSONObject) {
         Engine.library = songs.toList()
-        val before = Engine.calls.count { it == "search" }
+        val before = listsRead()
         engineEvent("update", JSONObject())
-        await("the app reads the list again") { Engine.calls.count { it == "search" } > before }
+        await("the app reads the list again") { listsRead() > before }
         pass(600)
     }
 
@@ -466,9 +468,10 @@ class SongWithNoDeviceTest {
         start(nobodyHasIt(1).put("cachedBytes", 400_000L))
         assertTrue(exists(row(1, noDevice)))
         tapSong(1)
+        val before = listsRead()
         await("the part that is here plays") { playing("A-1") }
-        // The app asks for the list after 5 s.
-        pass(5_000, speed = 4)
+        // The app asks for the list when the song starts and every 5 s.
+        await("the app reads the list again", seconds = 10, speed = 4) { listsRead() >= before + 2 }
         pass(1_000)
         assertTrue("playing it proves nothing", exists(row(1, noDevice)))
         Engine.library = listOf(nobodyHasIt(1).put("cachedBytes", 500_000L))
@@ -1163,12 +1166,16 @@ class SongWithNoDeviceTest {
         tapSong(1)
         await("Song 1 plays") { playing("A-1") }
         await("the next song is loaded ahead", speed = 4) { "A-2" in Engine.warmed }
+        // Loading ahead starts after 4 s of real time, which the app's clock does not move.
+        val field = model.music.javaClass.getDeclaredField("prefetchJob").apply { isAccessible = true }
+        fun plannedLoad() = field.get(model.music) as Job?
+        val loadOfSong2 = plannedLoad()
         model.music.next()
         await("Song 2 plays") { playing("A-2") }
         library(devicesHaveIt(1, 1), devicesHaveIt(2, 1), nobodyHasIt(3))
-        // Loading ahead starts after 4 s.
-        pass(4_000, speed = 4)
-        pass(2_000)
+        await("the planned load ended", seconds = 10) {
+            plannedLoad().let { it != null && it !== loadOfSong2 && it.isCompleted }
+        }
         assertFalse("the lookup ended before the load began", "A-3" in Engine.warmed)
     }
 

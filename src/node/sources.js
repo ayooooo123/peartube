@@ -1,3 +1,4 @@
+import b4a from 'b4a'
 import { cleanText, parseUri } from '../protocol.js'
 import { applied } from './channel.js'
 import { createCatalogCache } from './catalog-cache.js'
@@ -44,6 +45,21 @@ export async function createSources(ctx) {
   const ownsSyncLimiter = !ctx.guards?.syncLimiter
 
   const registerKey = (blobs, scopeId) => ctx.replication.registerKey(blobs, scopeId)
+
+  // The own channel's announces whose id starts with `idPrefix`, read as one key range. When the view's blocks are
+  // out of reach, the last complete scan answers, as it does for a listing (`refreshPrimaryCache`).
+  async function scanPrimaryIds(idPrefix) {
+    const { channel, primaryKey, primaryCache } = ctx.channel
+    await applied(channel)
+    const range = { gte: b4a.from(idPrefix), lt: b4a.from(`${idPrefix}\xff`) }
+    try {
+      const scan = await scanChannelView(channel.view, primaryKey, registerKey, ctx.backoff, range)
+      return scan.entriesList
+    } catch (err) {
+      if (err?.code !== 'REQUEST_TIMEOUT') throw err
+      return primaryCache.entries.filter((it) => it.entry.id.startsWith(idPrefix))
+    }
+  }
 
   function commitSync(src, revSnap, head, bumped) {
     const prevKey = src.viewKey
@@ -508,6 +524,7 @@ export async function createSources(ctx) {
     scheduleCatalogSave,
     indexChannelRecords,
     scanChannelView: (view, viaKey) => scanChannelView(view, viaKey, registerKey, ctx.backoff),
+    scanPrimaryIds,
     refreshSourceCache,
     wakeSource,
     addSource,

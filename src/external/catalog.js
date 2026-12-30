@@ -315,7 +315,8 @@ export function createCatalogService({
       .trim()
     if (!IMDB_RE.test(imdbId)) throw Object.assign(new Error('Invalid IMDb id'), { status: 400 })
     const node = getNode?.()
-    const entries = node ? await node.search(null).catch(() => []) : []
+    const idPrefix = `imdb:${imdbId}`
+    const entries = node ? await node.search(null, { idPrefix }).catch(() => []) : []
     const idx = libraryIndex(entries)
     const libHit = idx.get(imdbId)
 

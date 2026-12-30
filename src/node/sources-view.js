@@ -40,12 +40,12 @@ export function viewHeadInfo(view) {
   }
 }
 
-export async function scanChannelView(view, viaKey, registerKey, backoff = null) {
+export async function scanChannelView(view, viaKey, registerKey, backoff = null, range = {}) {
   const entriesList = []
   const discoveredList = []
   const discoveredBySub = new Map()
   let seen = 0
-  for await (const node of view.createReadStream({ timeout: 5_000 })) {
+  for await (const node of view.createReadStream({ ...range, timeout: 5_000 })) {
     if (backoff && ++seen % BACKOFF_STRIDE === 0) await yieldIfBusy(backoff)
     const sub = b4a.toString(node.key)
     if (sub.startsWith('source/')) {

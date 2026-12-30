@@ -35,11 +35,13 @@ export function createCatalog(ctx) {
   const MAX_WATCHES = 32
 
   // Every catalog record the node knows, one per file (id + hash), with its raw announce as `entry`.
-  async function collect(id = null, { source: filterSource = null } = {}) {
+  // `idPrefix` keeps a listing to the ids that start with it, without a scan of the whole own channel.
+  async function collect(id = null, { source: filterSource = null, idPrefix = '' } = {}) {
     if (filterSource && ctx.sources.extraSources.has(filterSource)) {
       await ctx.sources.wakeSource(filterSource, { touch: true })
     }
     const activeRefresh = []
+    let primaryRows = null
     // An id lookup never walks the whole view: a full scan blocks on regions the view has not
     // downloaded yet, and that delay is exactly what made a co-writer's publish read as absent.
     // `applied()` catches the oplog up; the range read below fetches the key it wants.
@@ -54,7 +56,11 @@ export function createCatalog(ctx) {
         (ctx.channel.usePrimary() || ctx.channel.hasEntries()) &&
         (!filterSource || filterSource === ctx.channel.primaryKey)
       ) {
-        activeRefresh.push(ctx.channel.refreshPrimaryCache())
+        activeRefresh.push(
+          idPrefix
+            ? ctx.sources.scanPrimaryIds(idPrefix).then((rows) => (primaryRows = rows))
+            : ctx.channel.refreshPrimaryCache()
+        )
       }
       for (const s of ctx.sources.extraSources.values()) {
         if (filterSource && filterSource !== s.key) continue
@@ -95,7 +101,7 @@ export function createCatalog(ctx) {
       if (id) {
         await readViewRange(ctx.channel.channel.view, ctx.channel.primaryKey, null)
       } else {
-        for (const { sub, entry } of ctx.channel.primaryCache.entries) {
+        for (const { sub, entry } of primaryRows || ctx.channel.primaryCache.entries) {
           addRaw({ key: sub, entry, source: ctx.channel.primaryKey, sourceKind: 'channel' })
         }
       }
@@ -108,11 +114,13 @@ export function createCatalog(ctx) {
       }
       const list = id ? s.byId.get(id) || [] : s.entries
       for (const { sub, entry } of list) {
+        if (idPrefix && !entry.id.startsWith(idPrefix)) continue
         addRaw({ key: `channel:${s.key}/${sub}`, entry, source: s.key, sourceKind: 'channel' })
       }
     }
     raw.push(...pushRaw.values())
     for (const [key, item] of ephemeralWatches) {
+      if (idPrefix && !item.entry.id.startsWith(idPrefix)) continue
       if ((!id || item.entry.id === id) && (!filterSource || filterSource === 'direct'))
         raw.push({ key, ...item })
     }
@@ -268,7 +276,8 @@ export function createCatalog(ctx) {
           group.set(entry.blobs, { blobs: entry.blobs, blob: entry.blob })
       }
     }
-    for (const group of copies.values()) {
+    // A prefix lookup does not see the copies under other ids, so it must not replace a fuller group.
+    for (const group of idPrefix ? [] : copies.values()) {
       if (group.size > 1) ctx.blobs.setAlternates([...group.values()])
     }
     // A mirror can publish one range under several IDs. All belong in Saved here,
@@ -304,8 +313,11 @@ export function createCatalog(ctx) {
     return [...files.values()]
   }
 
-  async function search(id = null, { source = null, query = null, limit = 0, offset = 0 } = {}) {
-    let list = await collect(id, { source })
+  async function search(
+    id = null,
+    { source = null, query = null, limit = 0, offset = 0, idPrefix = '' } = {}
+  ) {
+    let list = await collect(id, { source, idPrefix })
     const q = typeof query === 'string' ? query.trim().toLowerCase() : ''
     if (q) {
       list = list.filter((r) => r.title.toLowerCase().includes(q) || r.id.toLowerCase().includes(q))

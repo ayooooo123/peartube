@@ -2,7 +2,7 @@
 // request failed, or on the owner's routes.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
+import sodium from 'sodium-native'
 import { request } from 'node:http'
 import { createApi } from '../src/http.js'
 
@@ -63,8 +63,13 @@ for (const path of ['/', '/v1/entries', '/web/player-worker.js']) {
     assert.equal(first.status, 200)
     assert.equal((await ask(path, { 'if-none-match': '*' })).status, 304, 'a second visit')
     const { etag } = first.headers
-    const digest = createHash('sha256').update(first.body).digest('hex')
-    assert.equal(etag, `"${digest.slice(0, 32)}"`, 'the tag is the hash of the bytes sent')
+    const digest = Buffer.alloc(32)
+    sodium.crypto_generichash(digest, first.body)
+    assert.equal(
+      etag,
+      `"${digest.toString('hex').slice(0, 32)}"`,
+      'the tag is the hash of the bytes sent'
+    )
 
     for (const value of matching(etag)) {
       const res = await ask(path, { 'if-none-match': value })

@@ -1,5 +1,6 @@
 import { createServer, request as httpRequest } from 'node:http'
-import { createHash, randomBytes } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
+import sodium from 'sodium-native'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import b4a from 'b4a'
@@ -86,8 +87,13 @@ const ISOLATION = {
   'cross-origin-embedder-policy': 'credentialless'
 }
 
-// The ETag is the bytes' SHA-256, so a changed library, page or same-size asset never answers 304.
-const etagOf = (buf) => '"' + createHash('sha256').update(buf).digest('hex').slice(0, 32) + '"'
+// The ETag is the bytes' BLAKE2b hash, so a changed library, page or same-size asset never answers 304. On a slow
+// relay it takes a third of the time of SHA-256, and every library request pays it.
+const etagOf = (buf) => {
+  const hash = Buffer.alloc(32)
+  sodium.crypto_generichash(hash, buf)
+  return '"' + hash.toString('hex').slice(0, 32) + '"'
+}
 // If-None-Match may be `*`, a list, or a tag that a proxy made weak (`W/"…"`). A tag holds no quote inside, so finding
 // the quoted tag anywhere in the header is a match.
 const notModified = (req, etag) => {

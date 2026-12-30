@@ -1648,7 +1648,9 @@ impl Shared {
     fn dispatch_worker_event(&self, name: &str, payload_json: &str) {
         let msg = serde_json::from_str::<Value>(payload_json).unwrap_or_else(|_| json!({}));
         match name {
-            "update" => self.broadcast(Event::Update),
+            // `traffic`: only the speeds moved. `RefreshPace` already spaces out the reloads for it, and a picture
+            // that failed to load is asked for again on one of them.
+            "update" | "traffic" => self.broadcast(Event::Update),
             "sources" => {
                 if let Ok(list) = serde_json::from_value::<Vec<SourceSpec>>(
                     msg.get("sources").cloned().unwrap_or(Value::Null),

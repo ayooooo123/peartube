@@ -3120,6 +3120,29 @@ export async function createBlobs(ctx) {
     return null
   }
 
+  // Changes when a listed row may have changed: the channels' titles, the bytes kept here, or what `entryHealth` says
+  // about an open core. Nothing else reports most of these: a block that arrives, a peer that gets its last block or
+  // sends its ranges, or the titles of a new channel when a listing was what read them.
+  // Reads memory only. Sorted, because a read moves its core to the end of `blobCores`.
+  function libraryMark() {
+    const open = []
+    for (const [hex, core] of [
+      ...blobCores,
+      ...weakOwned,
+      ...[...httpOwned].map(([hex, rec]) => [hex, rec.core])
+    ]) {
+      if (!core?.opened || core.closing || core.closed) continue
+      const settled =
+        ctx.net.isDiscoverySettled(hex) && rangesKnown(core, ctx.net.discoveredPeers(hex))
+      const lookup = settled ? 'settled' : ctx.net.isLookingUp(hex)
+      open.push(`${hex}:${localBlocks(core)}:${wholePeers(core)}:${lookup}`)
+    }
+    const totals = `${cachedTotalBytes()}:${heldTotalBytes()}:${failovers.size}`
+    return `${ctx.channel.viewEpoch()}:${totals}|${open.sort().join('|')}`
+  }
+  const wholePeers = (core) =>
+    core.peers.filter((p) => core.length > 0 && p.remoteContiguousLength >= core.length).length
+
   // How well a file can stream here now, read only from what this node already has open: no lookup, no announce, no
   // message to any peer. A core no one opened (no viewer, no player, no peer's request) reports `open: false`.
   // Hypercore documents `core.peers` but not its peers' fields, so `remoteContiguousLength` (a peer with every
@@ -3167,8 +3190,7 @@ export async function createBlobs(ctx) {
       ...base,
       open: true,
       peers: peers.length,
-      wholePeers: peers.filter((p) => core.length > 0 && p.remoteContiguousLength >= core.length)
-        .length,
+      wholePeers: wholePeers(core),
       // All read the serving core's own topic: after a failover, the lookup and the peers are the other copy's.
       discoverySettled: ctx.net.isDiscoverySettled(serving),
       discovering: ctx.net.isLookingUp(serving),
@@ -3284,6 +3306,7 @@ export async function createBlobs(ctx) {
     entryCachedBytes,
     heldBytes,
     entryHealth,
+    libraryMark,
     setAlternates,
     keepCopy,
     withBlobGate: withHexGate,

@@ -5943,6 +5943,8 @@ class AppModel(private val app: Application) {
 
     private val starts = Channel<Settings>(Channel.UNLIMITED)
     private val refreshes = Channel<Unit>(Channel.CONFLATED)
+    private val statusReads = Channel<Unit>(Channel.CONFLATED)
+    @Volatile private var libraryReadAt = 0L // 0: a read failed, or the player kept it from being read
     private val lookups = RunningLookups()
     private var lookupEnds: Job? = null
 
@@ -6023,6 +6025,13 @@ class AppModel(private val app: Application) {
             worker.events.collect { event ->
                 when (event) {
                     Worker.Event.Update -> refreshes.trySend(Unit)
+                    // The library is read every 30 s all the same: that read also starts a failed load again.
+                    Worker.Event.Traffic ->
+                        if (libraryReadAt == 0L || android.os.SystemClock.elapsedRealtime() - libraryReadAt >= 30_000L) {
+                            refreshes.trySend(Unit)
+                        } else {
+                            statusReads.trySend(Unit)
+                        }
                     is Worker.Event.Sources -> {
                         val next = settings.value.copy(sources = event.list)
                         runCatching { saveSettingsToDisk(next) }
@@ -6077,6 +6086,11 @@ class AppModel(private val app: Application) {
                         vaultError.value = "Engine failed to start: ${e.message ?: e}"
                     }
                 }
+            }
+        }
+        scope.launch {
+            for (unit in statusReads) {
+                runCatching { worker.status() }.onSuccess(::recordStatus)
             }
         }
         scope.launch {
@@ -13120,8 +13134,10 @@ class AppModel(private val app: Application) {
             // Keep the worklet's QuickJS thread wide open once video frames are flowing.
             val videoOpen = activeVideo.value != null && videoMode.value != VideoDisplayMode.Closed
             if ((videoOpen || screen.value is Screen.Play) && playStarted) {
+                libraryReadAt = 0L
                 recordStatus(worker.status())
             } else {
+                libraryReadAt = android.os.SystemClock.elapsedRealtime()
                 coroutineScope {
                     val epochBefore = vaultEpoch.get()
                     val st = async { worker.status() }
@@ -13145,6 +13161,7 @@ class AppModel(private val app: Application) {
             }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
+            libraryReadAt = 0L
             val msg = e.message.orEmpty()
             // Ignore expected pre-start / pre-vault-unlock engine replies during cold startup.
             if (!msg.contains("Not started", ignoreCase = true)) {

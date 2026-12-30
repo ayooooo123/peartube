@@ -145,6 +145,8 @@ data class TvCommand(
 
 sealed interface ReceiverEvent {
     data object Update : ReceiverEvent
+    /** Only the speeds and totals of the status moved. */
+    data object Traffic : ReceiverEvent
     data class Sources(val list: List<SourceSpec>) : ReceiverEvent
     data class Cast(val status: CastStatus, val receiverInfo: TvReceiverInfo? = null) : ReceiverEvent
     data class Vault(val status: VaultStatus) : ReceiverEvent
@@ -695,6 +697,7 @@ class ReceiverWorkletSession(
     internal fun dispatchEvent(event: String, msg: JSONObject) {
         when (event) {
             "update" -> _events.tryEmit(ReceiverEvent.Update)
+            "traffic" -> _events.tryEmit(ReceiverEvent.Traffic)
             "sources" -> {
                 val arr = msg.optJSONArray("sources")
                 if (arr != null) {

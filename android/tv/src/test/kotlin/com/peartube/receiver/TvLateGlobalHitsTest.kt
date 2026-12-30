@@ -50,6 +50,7 @@ import java.util.concurrent.TimeUnit
 // that answered after that search returned would. `hold` keeps a search's answer back until it completes.
 private class LateHitEngine(var apiUrl: String? = null) : EngineTransport {
     val searches = mutableListOf<JSONObject>()
+    val methods = java.util.concurrent.CopyOnWriteArrayList<String>()
     var late = JSONArray()
     var lateFor = "harbour light"
     var hold: CompletableDeferred<Unit>? = null
@@ -63,6 +64,7 @@ private class LateHitEngine(var apiUrl: String? = null) : EngineTransport {
         val req = JSONObject(String(line, Charsets.UTF_8))
         val id = req.getInt("id")
         val params = req.optJSONObject("params") ?: JSONObject()
+        methods += req.getString("method")
         val result: Any = when (req.getString("method")) {
             "searchGlobal" -> {
                 searches += params
@@ -93,8 +95,10 @@ private class LateHitEngine(var apiUrl: String? = null) : EngineTransport {
         for (line in incoming) onLine(line)
     }
 
-    fun emitUpdate() {
-        incoming.trySend(JSONObject().put("event", "update").toString())
+    fun emitUpdate() = emit("update")
+
+    fun emit(event: String) {
+        incoming.trySend(JSONObject().put("event", event).toString())
     }
 
     override fun suspend() {}
@@ -236,6 +240,29 @@ class TvLateGlobalHitsTest {
 
     private fun pickerTitles(model: TvModel) =
         model.externalSearchState.value.result?.peartube?.global.orEmpty().map { it.title }
+
+    @Test
+    fun trafficReadsTheStatusAndTheLibraryOnlyEvery30Seconds() {
+        val engine = LateHitEngine()
+        val model = TvModel(ctx, workerOn(ctx, engine))
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(31))
+        fun methodsAfter(event: String): List<String> {
+            settle()
+            engine.methods.clear()
+            engine.emit(event)
+            settle()
+            return engine.methods.toList()
+        }
+        methodsAfter("update")
+        methodsAfter("traffic") // the first one after 30 s reads the library
+
+        assertEquals(listOf("status"), methodsAfter("traffic"))
+        assertEquals("an update still reads the library", 1, methodsAfter("update").count { it == "search" })
+
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(31))
+        assertEquals("the 30 s read", 1, methodsAfter("traffic").count { it == "search" })
+        assertEquals(false, model.libraryLoad.value.failed)
+    }
 
     @Test
     fun aRelayHitThatArrivesAfterTheSearchReturnedIsShown() {

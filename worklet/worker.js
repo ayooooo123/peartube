@@ -7,7 +7,8 @@
 // or Google Cast (Chromecast) session requires an HTTP URL.
 // Host events {event, ...} are dispatched on Bare's 'appEvent' channel; iOS
 // uses this for the system Bonjour adapter without raw multicast sockets.
-// 'update' means the tracker, the peer set or LAN discovery changed. 'sources' carries the followed channels as
+// 'update' means the tracker, the library, the peer set or LAN discovery changed: an app reads everything again.
+// 'traffic' means only the speeds and totals in `status` moved. 'sources' carries the followed channels as
 // settings.json stores them ({key, kind, alias}; the node's own channel excluded). start and
 // status return the core's status plus `lan` (see lanNote).
 // Some of LAN discovery's dependencies use the global `process`, which Bare
@@ -33,6 +34,7 @@ import {
 import {
   createDebouncedUpdate,
   createQueue,
+  createTransferCheck,
   ipv4s,
   noteFor,
   openOrRecoverPeerApi,
@@ -546,15 +548,12 @@ function start({ ipc: channel }, ready) {
     onHostEvent: (msg) => Bare.emit('appEvent', msg)
   })
   const lanTimer = setInterval(() => serialLan(moveLan).catch(fatal), 10_000)
-  let wasTransferring = false
+  const checkTransfer = createTransferCheck({
+    update,
+    traffic: () => send({ event: 'traffic' })
+  })
   const transferTimer = setInterval(() => {
-    if (!node || suspended) return
-    const st = node.status()
-    const active = st.downBps > 0 || st.upBps > 0 || st.inflightBlocks > 0
-    if (active || wasTransferring) {
-      wasTransferring = active
-      update()
-    }
+    if (node && !suspended) checkTransfer(node)
   }, 2000)
   ready()
   return async function stop() {

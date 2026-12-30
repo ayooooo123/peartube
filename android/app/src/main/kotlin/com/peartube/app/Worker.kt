@@ -25,6 +25,8 @@ import java.util.concurrent.Executors
 class Worker(context: Context) {
     sealed interface Event {
         data object Update : Event
+        /** Only the speeds and totals of the status moved. */
+        data object Traffic : Event
         data class Sources(val list: List<SourceSpec>) : Event
         data class Cast(val status: CastStatus) : Event
         data class Vault(val status: VaultStatus) : Event
@@ -395,6 +397,7 @@ class Worker(context: Context) {
     private fun dispatchEvent(event: String, msg: JSONObject) {
         when (event) {
             "update" -> _events.tryEmit(Event.Update)
+            "traffic" -> _events.tryEmit(Event.Traffic)
             "sources" -> {
                 val arr = msg.optJSONArray("sources")
                 if (arr != null) {

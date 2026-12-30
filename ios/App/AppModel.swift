@@ -418,6 +418,8 @@ final class AppModel: ObservableObject {
     private let lifecycleObservers = ObserverBag()
     private var refreshInFlight = false
     private var refreshAgain = false
+    /// The last read of the library failed, or an update came while the app was in the background.
+    private var libraryDue = true
     private var pollTask: Task<Void, Never>?
     private static let onboardingDefaultsKey = "peartube.onboarding.completed"
     private var historySaved = Date.distantPast
@@ -635,7 +637,8 @@ final class AppModel: ObservableObject {
                     self.player.poll(); self.tickCount += 1
                     self.recordProgress()
                     if self.tickCount % 8 == 0 {
-                        await self.refresh()
+                        // The engine sends `update` when the library changes. Every 30 s it is read all the same.
+                        if self.libraryDue || self.tickCount % 120 == 0 { await self.refresh() } else { await self.refreshStatus() }
                         if self.hasActiveJobs || self.showAdd {
                             await self.refreshJobs(silent: true)
                         }
@@ -821,7 +824,7 @@ final class AppModel: ObservableObject {
         writeEvidence(force: true)
     }
     func refresh() async {
-        guard running, !background || !session.isEmpty else { return }
+        guard running, !background || !session.isEmpty else { libraryDue = true; return }
         if refreshInFlight { refreshAgain = true; return }
         refreshInFlight = true
         defer { refreshInFlight = false }
@@ -850,11 +853,23 @@ final class AppModel: ObservableObject {
                 var seen = Set<String>()
                 let liveEntries = rows.map(MediaEntry.init).filter { !$0.key.isEmpty && seen.insert($0.key).inserted }
                 let seedExtras = uiSeedMusicEntries.filter { seen.insert($0.key).inserted }
-                entries = liveEntries + seedExtras
+                let listed = liveEntries + seedExtras
+                // Setting `entries` builds the catalog again and redraws every screen.
+                if listed != entries { entries = listed } else { music.restoreIfNeeded(catalog: catalog) }
+                libraryDue = false
                 if showCast || showRemote || !session.isEmpty { await refreshCast() }
-            } catch { self.error = error.localizedDescription; break }
+            } catch { libraryDue = true; self.error = error.localizedDescription; break }
         } while refreshAgain && running
         writeEvidence(force: true)
+    }
+    /// The speeds, peers, totals and cast state, without the library.
+    private func refreshStatus() async {
+        guard running, !refreshInFlight, let worker else { return }
+        do {
+            status = try await worker.request("status") as? [String: Any] ?? [:]
+            recordNetworkSample()
+            if showCast || showRemote || !session.isEmpty { await refreshCast() }
+        } catch { self.error = error.localizedDescription }
     }
     var apiBaseURL: URL? {
         let raw = status.string("apiUrl")

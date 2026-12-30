@@ -2878,6 +2878,7 @@ class TvModel(
             worker.events.collect { ev ->
                 when (ev) {
                     ReceiverEvent.Update -> refreshCore()
+                    ReceiverEvent.Traffic -> onTraffic()
                     is ReceiverEvent.Sources -> {
                         val cur = _settings.value
                         val merged = cur.copy(sources = ev.list)
@@ -3242,6 +3243,28 @@ class TvModel(
             apiBaseUrl = _apiUrl.value,
             failClosed = st.privateRouting || st.p2pOnlyMetadata,
         )
+    }
+
+    private var trafficReloadAt = 0L
+    private var trafficRead: Job? = null
+
+    // Only the speeds moved, so only the status is read. The library is read as well every 30 s, and at once after a
+    // failed search or a link flow that ended without a list: nothing else starts those again.
+    private fun onTraffic() {
+        val load = library.state.value
+        val now = SystemClock.elapsedRealtime()
+        if (load.failed || load.unlinked || now - trafficReloadAt >= 30_000L) {
+            trafficReloadAt = now
+            refreshCore()
+            return
+        }
+        if (trafficRead?.isActive == true) return
+        trafficRead = scope.launch {
+            runCatching { worker.status() }.onSuccess { st ->
+                _status.value = st
+                handleApiUrlCandidate(st.apiUrl)
+            }
+        }
     }
 
     fun refreshCore() {

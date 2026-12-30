@@ -65,6 +65,28 @@ export function createDebouncedUpdate({ hasNode, notifyApi, emit }) {
   return trigger
 }
 
+// One tick of the 2 s transfer check. `update` makes an app read its whole library again, so it goes out only when a
+// row may have changed (the node's `libraryMark`) or the peer counts did (LAN peers have no event of their own).
+// Keep-alive bytes alone move all the time while a peer is connected: they send `traffic`, for which an app reads the
+// status only. One more goes out when traffic ends, so the last speed on screen falls to 0.
+export function createTransferCheck({ update, traffic }) {
+  let checked = null
+  let mark = null
+  let wasActive = false
+  return (node) => {
+    const st = node.status()
+    const active = st.downBps > 0 || st.upBps > 0 || st.inflightBlocks > 0
+    const next = `${st.peers}:${st.lanPeers}:${node.libraryMark()}`
+    // A node seen for the first time has no earlier mark: its rows may have changed since the app first read them.
+    const changed = checked !== node || next !== mark
+    checked = node
+    mark = next
+    if (changed) update()
+    else if (active || wasActive) traffic()
+    wasActive = active
+  }
+}
+
 export function receiverNodeExtra(opts, seed) {
   return opts
     ? {

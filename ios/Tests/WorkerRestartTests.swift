@@ -1,3 +1,4 @@
+import Combine
 import UIKit
 import XCTest
 #if canImport(PearTube)
@@ -172,6 +173,34 @@ final class WorkerRestartTests: XCTestCase {
         await waitUntil { model.status["resumes"] as? Int == 1 }
         XCTAssertEqual(model.status["suspends"] as? Int, 1)
         XCTAssertEqual(model.status["resumes"] as? Int, 1)
+    }
+
+    // MARK: Refresh
+
+    func testIdleTimerReadsTheStatusAndNotTheLibrary() async throws {
+        let model = try await runningModel()
+        await model.refresh()
+        func count(_ name: String) -> Int { model.status[name] as? Int ?? 0 }
+        let (searches, statuses) = (count("searches"), count("statuses"))
+
+        await waitUntil { count("statuses") >= statuses + 4 }
+
+        XCTAssertGreaterThanOrEqual(count("statuses"), statuses + 4, "Speeds and peers stay live")
+        XCTAssertLessThanOrEqual(count("searches"), searches + 1, "An idle timer does not read the library each time")
+    }
+
+    func testAnUnchangedLibraryIsNotPublishedAgain() async throws {
+        try hooks.use(script: FakeWorker.library([["key": "k1", "id": "imdb:tt0000001", "title": "Film", "size": 10]], reachable: []))
+        let model = try await runningModel()
+        await model.refresh()
+        XCTAssertEqual(model.entries.map(\.key), ["k1"])
+        var published = 0
+        let watch = model.$entries.dropFirst().sink { _ in published += 1 }
+        defer { watch.cancel() }
+
+        await model.refresh()
+
+        XCTAssertEqual(published, 0)
     }
 
     // MARK: Pending calls
@@ -373,11 +402,13 @@ enum FakeWorker {
     Bare.on('resume', () => resumes++)
     const library = []
     const reachable = []
+    let searches = 0
+    let statuses = 0
     let playRequestCount = 0
     let playAnswerCount = 0
     const playRequests = [] // the first three
     const results = {
-      search: () => library,
+      search: () => { searches++; return library },
       'external.play': ({ id }) => {
         if (++playRequestCount <= 3) playRequests.push(id)
         if (!reachable.includes(id)) throw new Error('No streams found')
@@ -387,7 +418,7 @@ enum FakeWorker {
       openUri: () => { passesOpened++; return { entry: library[0] } },
       accountMergePlan: () => (++plansAsked === busyPlan ? plan : {}),
       'discover.creators.add': () => { Bare.exit(3); return {} },
-      status: () => ({ suspends, resumes, sourcesAdded, passesOpened, playRequestCount, playAnswerCount, playRequests })
+      status: () => ({ searches, statuses: ++statuses, suspends, resumes, sourcesAdded, passesOpened, playRequestCount, playAnswerCount, playRequests })
     }
     const onrequest = framer((frame) => {
       let at = 0

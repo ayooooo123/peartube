@@ -1,5 +1,5 @@
-//! When the app reloads its library after the engine's `update` events. The engine sends one every
-//! 2 s while any peer is connected: keep-alive bytes count as traffic (worklet/worker.js,
+//! When the app reloads its library after the engine's `update` and `traffic` events. The engine sends
+//! one every 2 s while any peer is connected: keep-alive bytes count as traffic (worklet/worker.js,
 //! `transferTimer`). A reload costs it a full catalog listing, so an idle app must not answer each.
 
 #![forbid(unsafe_code)]

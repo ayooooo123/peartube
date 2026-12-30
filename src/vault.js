@@ -20,6 +20,13 @@ import { createVaultPendingQueue } from './vault-pending.js'
 export const VAULT_VERSION = 1
 export { DEFAULT_PBKDF2_ITERATIONS, hmacSha256, pbkdf2Sha256 }
 export const SLOT_KINDS = new Set(['keychain', 'passkey', 'passphrase', 'keyfile'])
+// The most rounds node:crypto takes. Bare keeps the same limit, so Node can open a slot made there.
+const MAX_PBKDF2_ITERATIONS = 2_147_483_647
+const TOO_MANY_ROUNDS = `more than ${MAX_PBKDF2_ITERATIONS} passphrase rounds, which PearTube does not support`
+
+function hasTooManyRounds(iterations) {
+  return Math.floor(Number(iterations)) > MAX_PBKDF2_ITERATIONS
+}
 
 export function derivePrfKek(saltHex, prfOutputHex) {
   const s = String(saltHex || '')
@@ -125,6 +132,9 @@ function buildSlotRecord(vmkBuf, opts) {
   if (kind === 'passphrase') {
     const pass = String(opts?.passphrase || '')
     if (pass.length < 4) throw new Error('Passphrase must be at least 4 characters')
+    if (hasTooManyRounds(opts?.iterations)) {
+      throw new Error(`Cannot create a vault slot with ${TOO_MANY_ROUNDS}`)
+    }
     const salt =
       opts?.saltHex && HEX64.test(opts.saltHex.toLowerCase())
         ? opts.saltHex.toLowerCase()
@@ -354,7 +364,13 @@ export function createVaultManager(storage) {
     }
     const slots = envelope.slots || []
     const targets = creds?.slotId ? slots.filter((s) => s.id === creds.slotId) : slots
+    const triesPassphrase = typeof creds?.passphrase === 'string' && creds.passphrase !== ''
+    let unsupported = false
     for (const slot of targets) {
+      if (triesPassphrase && slot?.kdf === 'pbkdf2-sha256' && hasTooManyRounds(slot.iterations)) {
+        unsupported = true
+        continue
+      }
       candidate = unwrapFromSlot(slot, creds)
       if (!candidate) continue
       const payload = decryptVaultPayload(envelope.nonce, envelope.ct, candidate)
@@ -365,6 +381,9 @@ export function createVaultManager(storage) {
         return payload
       }
       sodium.sodium_memzero(candidate)
+    }
+    if (unsupported) {
+      throw new Error(`Could not open every vault slot: one has ${TOO_MANY_ROUNDS}`)
     }
     throw new Error('Could not unlock vault with the provided credentials')
   }

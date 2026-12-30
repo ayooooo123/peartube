@@ -3,7 +3,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { Hash, pbkdf2Sync } from 'node:crypto'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -241,6 +241,110 @@ test('Node wipes its copy of the passphrase and leaves the buffer of a caller al
     ]
   )
   assert.equal(owned.toString(), 'correct horse')
+})
+
+// Runs under Node and, as text, under Bare. It may only use its arguments.
+function roundLimit({ createVaultManager, readFileSync, writeFileSync }, dir, attempt) {
+  const passphrase = 'correct horse'
+  const max = 2_147_483_647
+  const slot = (iterations, id) => ({ kind: 'passphrase', id, passphrase, iterations })
+  const setup = (sub, iterations) => {
+    const vault = createVaultManager(`${dir}/${sub}`)
+    const payload = { mnemonic: 'kept' }
+    const result = attempt(() => vault.setup({ payload, slot: slot(iterations, 'good') }))
+    return { vault, result: result === undefined ? 'made' : result }
+  }
+  const refused = setup('refused', max + 1)
+  const { vault } = setup('made', 10_000)
+  const added = attempt(() => vault.addSlot(slot(max + 1, 'more')))
+  const kept = vault.status().slots.map((s) => s.id)
+  vault.lock()
+
+  const file = `${dir}/made/vault.enc`
+  const envelope = JSON.parse(readFileSync(file, 'utf8'))
+  const good = envelope.slots[0]
+  const bad = { ...good, id: 'bad', iterations: max + 1 }
+  const unlock = (slots, creds) => {
+    writeFileSync(file, JSON.stringify({ ...envelope, slots }))
+    const opened = createVaultManager(`${dir}/made`)
+    return attempt(() => opened.unlock(creds).mnemonic)
+  }
+  return {
+    setup: refused.result,
+    setupSaved: refused.vault.isConfigured(),
+    added,
+    kept,
+    fallback: unlock([bad, good], { passphrase }),
+    alone: unlock([bad], { passphrase }),
+    wrongAndUnsupported: unlock([bad, good], { passphrase: 'wrong horse' }),
+    wrong: unlock([good], { passphrase: 'wrong horse' }),
+    wrongKey: unlock([bad], { vmkHex: 'ab'.repeat(32) })
+  }
+}
+
+const roundLimitWanted = (() => {
+  const rule = 'more than 2147483647 passphrase rounds, which PearTube does not support'
+  const wrong = 'Could not unlock vault with the provided credentials'
+  return {
+    setup: `Cannot create a vault slot with ${rule}`,
+    setupSaved: false,
+    added: `Cannot create a vault slot with ${rule}`,
+    kept: ['good'],
+    fallback: 'kept',
+    alone: `Could not open every vault slot: one has ${rule}`,
+    wrongAndUnsupported: `Could not open every vault slot: one has ${rule}`,
+    wrong,
+    wrongKey: wrong
+  }
+})()
+
+test('Node refuses a slot with too many rounds and unlocks with the next one', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-rounds-'))
+  try {
+    const attempt = (work) => {
+      try {
+        return work()
+      } catch (err) {
+        return err.message
+      }
+    }
+    const fs = { readFileSync, writeFileSync }
+    assert.deepEqual(roundLimit({ createVaultManager, ...fs }, dir, attempt), roundLimitWanted)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Bare refuses a slot with too many rounds and unlocks with the next one', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-rounds-'))
+  try {
+    // Without a limit Bare would start the rounds, so the hash stops any attempt after 100,000 calls.
+    const got = underBare(
+      `const { default: sodium } = await import('sodium-native')
+       const { readFileSync, writeFileSync } = await import('bare-fs')
+       const { createVaultManager } = await import('./src/vault.js')
+       const update = sodium.crypto_hash_sha256_update
+       let calls = 0
+       sodium.crypto_hash_sha256_update = (state, data) => {
+         if (++calls > 100000) throw new Error('started the rounds')
+         update(state, data)
+       }
+       const attempt = (work) => {
+         calls = 0
+         try {
+           return work()
+         } catch (err) {
+           return err.message
+         }
+       }
+       const run = ${roundLimit}
+       return run({ createVaultManager, readFileSync, writeFileSync }, input.dir, attempt)`,
+      { dir }
+    )
+    assert.deepEqual(got, roundLimitWanted)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('a vault made by the old key code opens under Node and Bare, and a wrong passphrase does not', () => {

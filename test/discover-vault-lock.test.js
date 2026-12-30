@@ -618,7 +618,8 @@ const rumble = {
   channelId: 'c/secret-one'
 }
 const rumbleVideo = 'https://rumble.com/v1abc-demo.html'
-// Opens a video of the followed Rumble creator and runs `during` while the answer waits for `waitsFor`.
+// Opens a video of the followed Rumble creator and runs `during` while the answer waits for `waitsFor`. The channel
+// lookup is watched without the bridge, as on a relay: the bridge's own correction would hide a wrong answer.
 async function watchWhile(t, waitsFor, during) {
   let lookup = null
   const reached = Promise.withResolvers()
@@ -652,8 +653,14 @@ async function watchWhile(t, waitsFor, during) {
       return { url: 'http://127.0.0.1:1' }
     }
   })
-  const watch = async () =>
-    (await commands.dispatchControl('discover.watch', { url: rumbleVideo })).creator
+  const watch = async () => {
+    const params = { url: rumbleVideo }
+    const video =
+      waitsFor === 'the stream bridge'
+        ? await commands.dispatchControl('discover.watch', params)
+        : await app.discover.watch(params)
+    return video.creator
+  }
   assert.equal((await watch()).followed, true)
   lookup = Promise.withResolvers()
   const running = watch()

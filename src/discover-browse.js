@@ -159,6 +159,36 @@ export function createSoundcloudDiscover({
   return { resolveSoundcloudCreator, fetchSoundcloudItems }
 }
 
+// Odysee and PeerTube answer in 0.6 to 1.5 s on a good line. A slow line stretches every site alike and Odysee needs
+// two requests in a row where the fastest site needs one, so the time allowed also grows with the first site's time.
+const LATE_SITE_MIN_MS = 3_000
+const LATE_SITE_FACTOR = 2
+
+// Resolves when every task is done, or when only `mayBeLate` tasks are left and their time after the first rows is up.
+// Each finished task keeps its rows in `task.rows`. The promises must not reject.
+async function waitForSites(tasks) {
+  const startedAt = Date.now()
+  let timer = null
+  let timeUp
+  const lateTime = new Promise((resolve) => {
+    timeUp = resolve
+  })
+  for (const task of tasks) {
+    task.done = task.promise.then((rows) => {
+      task.rows = rows
+      if (!rows.length || timer) return
+      const allowed = Math.max(LATE_SITE_MIN_MS, LATE_SITE_FACTOR * (Date.now() - startedAt))
+      timer = setTimeout(timeUp, allowed)
+    })
+  }
+  await Promise.race([
+    Promise.all(tasks.map((task) => task.done)),
+    Promise.all([lateTime, ...tasks.filter((task) => !task.mayBeLate).map((task) => task.done)])
+  ])
+  clearTimeout(timer)
+  return Date.now() - startedAt
+}
+
 export function createDiscoverBrowse({
   fetchBytes,
   ubitInfo,
@@ -205,6 +235,7 @@ export function createDiscoverBrowse({
     }
     const errors = []
     const tasks = []
+    const lateTasks = []
     const directCreators = []
     if (useYtDirect) {
       tasks.push(
@@ -295,30 +326,36 @@ export function createDiscoverBrowse({
       )
     }
     if (activeSources.includes('odysee') && typeof fetchBytes === 'function') {
-      tasks.push(
-        searchOdysee(q, fetchBytes, registerThumb, { limit: cap, apiBase: odyseeApiBase }).catch(
-          (err) => {
-            errors.push({
-              source: 'odysee',
-              status: Number(err?.status) || 502,
-              message: String(err?.message || err).slice(0, 200)
-            })
-            return []
-          }
-        )
-      )
-      tasks.push(
-        searchOdyseeCreators(q, fetchBytes, registerThumb, { limit: 6, apiBase: odyseeApiBase })
+      lateTasks.push({
+        source: 'odysee',
+        promise: searchOdysee(q, fetchBytes, registerThumb, {
+          limit: cap,
+          apiBase: odyseeApiBase
+        }).catch((err) => {
+          errors.push({
+            source: 'odysee',
+            status: Number(err?.status) || 502,
+            message: String(err?.message || err).slice(0, 200)
+          })
+          return []
+        })
+      })
+      lateTasks.push({
+        promise: searchOdyseeCreators(q, fetchBytes, registerThumb, {
+          limit: 6,
+          apiBase: odyseeApiBase
+        })
           .then((list) => {
             directCreators.push(...list)
             return []
           })
           .catch(() => [])
-      )
+      })
     }
     if (activeSources.includes('peertube') && typeof fetchBytes === 'function') {
-      tasks.push(
-        searchPeertube(q, fetchBytes, registerThumb, { limit: cap }).catch((err) => {
+      lateTasks.push({
+        source: 'peertube',
+        promise: searchPeertube(q, fetchBytes, registerThumb, { limit: cap }).catch((err) => {
           errors.push({
             source: 'peertube',
             status: Number(err?.status) || 502,
@@ -326,19 +363,32 @@ export function createDiscoverBrowse({
           })
           return []
         })
-      )
-      tasks.push(
-        searchPeertubeCreators(q, fetchBytes, registerThumb, { limit: 6 })
+      })
+      lateTasks.push({
+        promise: searchPeertubeCreators(q, fetchBytes, registerThumb, { limit: 6 })
           .then((list) => {
             directCreators.push(...list)
             return []
           })
           .catch(() => [])
-      )
+      })
     }
-    const batches = await Promise.all(tasks)
+    const sites = [
+      ...tasks.map((promise) => ({ promise })),
+      ...lateTasks.map((task) => ({ ...task, mayBeLate: true }))
+    ]
+    const waitedMs = await waitForSites(sites)
     const entries =
       typeof getEntries === 'function' ? await Promise.resolve(getEntries()).catch(() => []) : []
+    // No await from here on: a late site still runs until its own time limit and may add to `errors` afterwards.
+    const batches = sites.map((site) => site.rows || [])
+    const lateErrors = sites
+      .filter((site) => site.source && !site.rows)
+      .map((site) => ({
+        source: site.source,
+        status: 504,
+        message: `No answer in ${Math.round(waitedMs / 1000)} s`
+      }))
     const inLib = buildLibraryMatcher(entries)
     const creators = getCreators()
     const items = []
@@ -393,7 +443,7 @@ export function createDiscoverBrowse({
       sources: activeSources,
       creators: [...creatorMap.values()].slice(0, 24),
       items,
-      errors
+      errors: [...errors, ...lateErrors]
     }
   }
 }

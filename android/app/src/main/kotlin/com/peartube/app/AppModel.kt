@@ -9045,9 +9045,10 @@ class AppModel(private val app: Application) {
             topicFilter = creatorsTopicFilter.value,
         )
         if (specs.isEmpty()) return
-        val isFresh = System.currentTimeMillis() - creatorsShelvesLoadedAtMs < 10 * 60 * 1000L
+        val ageMs = System.currentTimeMillis() - creatorsShelvesLoadedAtMs
+        val isFresh = ageMs < 10 * 60 * 1000L
         val missingSpecs = if (!force && isFresh) {
-            specs.filter { it.id !in creatorsShelfResults.value }
+            specs.filter { CreatorsShelfLogic.shouldAskAgain(creatorsShelfResults.value[it.id], ageMs) }
         } else {
             specs
         }
@@ -13405,6 +13406,10 @@ object CreatorsShelfLogic {
 
     /** The source of videos from followed PearTube channels; no external platform chip selects it. */
     const val PEARTUBE_SOURCE = "peartube"
+
+    /** A shelf that a site answered too late for (504) is incomplete: it is kept for a minute, not for ten. */
+    fun shouldAskAgain(kept: DiscoverBrowseResult?, ageMs: Long): Boolean =
+        kept == null || (ageMs >= 60_000L && kept.errors.any { it.status == 504 })
 
     fun isPlayableCard(item: DiscoverItem, allowAudioOnly: Boolean = false): Boolean =
         item.url.isNotBlank() && item.title.isNotBlank() && (allowAudioOnly || !item.audioOnly)

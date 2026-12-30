@@ -997,6 +997,7 @@ data class DiscoverFeedError(
     val creatorId: String = "",
     val name: String = "",
     val message: String = "",
+    val status: Int = 0,
 ) {
     val label: String
         get() = name.ifBlank {
@@ -1009,6 +1010,7 @@ data class DiscoverFeedError(
             creatorId = optCleanString(json, "creatorId"),
             name = optCleanString(json, "name"),
             message = optCleanString(json, "message").ifBlank { optCleanString(json, "error") },
+            status = json.optInt("status"),
         )
 
         fun listFrom(json: JSONObject): List<DiscoverFeedError> {

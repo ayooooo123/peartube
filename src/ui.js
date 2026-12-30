@@ -7692,7 +7692,20 @@ function albumAlso (t) {
   if (only) lines.push(plural(only, 'track', 'tracks') + ' only from ' + YT_LABEL + '.')
   return lines.join(' ')
 }
-// Headers land one by one after the page opens; each redraws the lines that depend on them, never the rows.
+// Headers land one by one after the page opens; each redraws the lines that depend on them, never the rows. Those that
+// land in one frame share one repaint. A page redrawn before that frame was built from the same headers, so the old
+// page's repaint is dropped.
+let albumPaint = null
+function queueAlbumPaint (am, t) {
+  if (!albumPaint) {
+    requestAnimationFrame(() => {
+      const p = albumPaint
+      albumPaint = null
+      if (p.am.isConnected) paintAlbumPage(p.t)
+    })
+  }
+  albumPaint = { am, t }
+}
 function paintAlbumPage (t) {
   const box = $('detailBody')
   const common = commonQuality(t)
@@ -7704,20 +7717,24 @@ function paintAlbumPage (t) {
   if (ay) { ay.textContent = albumAlso(t); ay.hidden = !ay.textContent }
   const pv = box.querySelector('[data-prov]')
   if (pv && pv.dataset.prov === t.key) paintProvenanceBlock(pv, t)
-  for (const i of t.items) {
+  const byKey = new Map(t.items.map(i => [i.e.key, i]))
+  for (const line of box.querySelectorAll('[data-q]')) {
+    const i = byKey.get(line.dataset.q)
+    if (!i) continue
     const d = infoData.get(i.e.key)
-    for (const line of box.querySelectorAll('[data-q]')) {
-      if (line.dataset.q !== i.e.key) continue
-      line.textContent = trackMeta(i, d, t.artist, common)
-      line.title = qualityOf(i.e, d)
-    }
-    for (const cell of box.querySelectorAll('[data-dur]')) if (cell.dataset.dur === i.e.key) cell.textContent = duration(trackSecs(d))
-    for (const b of box.querySelectorAll('[data-del]')) {
-      if (b.dataset.del !== i.e.key) continue
-      const [title, label] = trackDeleteLabel(i)
-      b.title = title
-      b.setAttribute('aria-label', label)
-    }
+    musicText(line, trackMeta(i, d, t.artist, common))
+    line.title = qualityOf(i.e, d)
+  }
+  for (const cell of box.querySelectorAll('[data-dur]')) {
+    const i = byKey.get(cell.dataset.dur)
+    if (i) musicText(cell, duration(trackSecs(infoData.get(i.e.key))))
+  }
+  for (const b of box.querySelectorAll('[data-del]')) {
+    const i = byKey.get(b.dataset.del)
+    if (!i) continue
+    const [title, label] = trackDeleteLabel(i)
+    b.title = title
+    b.setAttribute('aria-label', label)
   }
 }
 
@@ -8634,7 +8651,7 @@ async function readInfo (key, read) {
   // are a film's version labels.
   const am = $('detailBody').querySelector('[data-am]')
   const at = am && libraryTiles().find(x => x.key === am.dataset.am)
-  if (at && at.items.some(i => i.e.key === key)) paintAlbumPage(at)
+  if (at && at.items.some(i => i.e.key === key)) queueAlbumPaint(am, at)
   for (const lab of $('detailBody').querySelectorAll('[data-vlabel]')) {
     if (lab.dataset.vlabel === key) lab.textContent = versionLabel(e, Number(lab.dataset.vnum) || 1)
   }

@@ -499,7 +499,8 @@ impl PlayScreen {
             self.state.tracks.len(),
         );
         self.state = player.state();
-        if ended && !self.ended_emitted {
+        // A seek may have started the film again since the event.
+        if ended && self.state.ended && !self.ended_emitted {
             self.ended_emitted = true;
             if let Some(dur) = self.state.duration {
                 cx.emit(PlayEvent::Progress(self.entry.id.clone(), self.entry.key.clone(), dur.as_millis() as u64, dur.as_millis() as u64));

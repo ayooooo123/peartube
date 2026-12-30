@@ -1,10 +1,17 @@
 package com.peartube.receiver
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.Surface
+import android.view.ViewGroup
+import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.filterToOne
@@ -91,12 +98,12 @@ class TvPlayerRouteTest {
         }
     }
 
-    private fun play(episode: Int? = null) {
+    private fun play(episode: Int? = null, url: String = "http://127.0.0.1:9/never-opened") {
         val sessions = ReflectionHelpers.getField<MutableStateFlow<TvActivePlayback?>>(app.model, "_activePlayback")
         sessions.value = TvActivePlayback(
             kind = TvPlaybackKind.External,
             title = "A walk along the coast",
-            streamUrl = "http://127.0.0.1:9/never-opened",
+            streamUrl = url,
             external = ActiveExternalPlayback(
                 title = "A walk along the coast",
                 mediaType = if (episode == null) "movie" else "series",
@@ -158,6 +165,37 @@ class TvPlayerRouteTest {
         assertEquals(listOf("pause", "close"), ShadowPlayer.commands)
         launcher.assertDoesNotExist()
         rule.onNodeWithText("Movies (0)").assertIsDisplayed()
+    }
+
+    @Test
+    fun aFilmOpenedAgainPlaysTheAudioTrackThePersonChose() {
+        fun track(stream: Int, title: String) =
+            JSONObject().put("stream", stream).put("kind", "audio").put("codec", "ac3").put("title", title)
+        ShadowPlayer.tracks = JSONArray().put(track(1, "First sound")).put(track(2, "Second sound"))
+        fun open(url: String) {
+            val before = ShadowPlayer.opened
+            play(url = url)
+            rule.waitUntil(5_000) {
+                rule.waitForIdle()
+                ShadowPlayer.opened > before && ShadowPlayer.read == ShadowPlayer.opened
+            }
+        }
+
+        open("http://127.0.0.1:9/harbour")
+        rule.onNode(hasContentDescription("Audio, ", substring = true) and hasClickAction())
+            .performSemanticsAction(SemanticsActions.RequestFocus)
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        // The menu is a dialog with its own window, which the remote keys of this test do not reach.
+        rule.onNode(hasText("Second sound", substring = true) and hasClickAction())
+            .performSemanticsAction(SemanticsActions.OnClick)
+        assertEquals(2, ShadowPlayer.audio)
+        settle(1_500)
+
+        open("http://127.0.0.1:9/harbour")
+        assertEquals("The new player must be asked for the chosen track", 2, ShadowPlayer.audio)
+
+        open("http://127.0.0.1:9/river")
+        assertEquals("Another film keeps its own track", 1, ShadowPlayer.audio)
     }
 
     @Test
@@ -284,6 +322,215 @@ class TvPlayerRouteTest {
         assertEquals(listOf("seek 90000"), ShadowPlayer.commands)
     }
 
+    /** Whether the UI hides the whole picture. The video lies under the UI, so an open picture is transparent here. */
+    private fun covered(): Boolean {
+        settle(1_500)
+        val content = controller.get().findViewById<ViewGroup>(android.R.id.content)
+        val ui = (0 until content.childCount).map(content::getChildAt).filterIsInstance<ComposeView>().single()
+        val image = Bitmap.createBitmap(ui.width, ui.height, Bitmap.Config.ARGB_8888)
+        rule.runOnIdle { ui.draw(Canvas(image)) }
+        return (0 until 100).all { i ->
+            Color.alpha(image.getPixel(ui.width * (2 * (i % 10) + 1) / 20, ui.height * (2 * (i / 10) + 1) / 20)) == 255
+        }
+    }
+
+    @Test
+    fun aLostVideoIsHiddenInFullScreen() {
+        ShadowPlayer.videoWidth = 1920
+        play()
+        assertFalse("A shown picture must stay visible", covered())
+        // A recovery that is under way: no second one starts, and no error page covers the film.
+        ReflectionHelpers.getField<MutableStateFlow<TvPlaybackRecoveryState>>(app.model, "_playbackRecovery").value =
+            TvPlaybackRecoveryState(active = true)
+        ShadowPlayer.error = "no sound"
+        assertFalse("A film without sound must keep its picture", covered())
+        ShadowPlayer.error = "unsupported video"
+        ShadowPlayer.videoWidth = null
+        assertTrue("The last picture of a lost video must be hidden", covered())
+        ShadowPlayer.positionMs = 1_200_000L
+        assertTrue("A seek must not show it again", covered())
+    }
+
+    /** Plays the first of two films to its end. The next one has no source, so going on to it only moves the queue. */
+    private fun endWithANextFilm() {
+        play()
+        ReflectionHelpers.getField<MutableStateFlow<TvVideoQueueState>>(app.model, "_videoQueue").value = TvVideoQueueState(
+            items = listOf(
+                TvVideoQueueItem(kind = TvVideoQueueItemKind.External, title = "A walk along the coast"),
+                TvVideoQueueItem(kind = TvVideoQueueItemKind.Local, title = "A walk in the hills"),
+            ),
+            currentIndex = 0,
+        )
+        end()
+    }
+
+    private fun end() {
+        ShadowPlayer.end()
+        settle(1_500)
+        rule.onNode(hasText("Play Now") and hasClickAction()).assertExists()
+    }
+
+    @Test
+    fun aSeekDuringTheCountdownKeepsTheFilmUntilItEndsAgain() {
+        endWithANextFilm()
+        press(KeyEvent.KEYCODE_MEDIA_REWIND)
+        assertFalse("The key must reach the player", ShadowPlayer.ended)
+        ShadowPlayer.positionMs = 1_000_000L
+        settle(8_000)
+        assertEquals("The film that plays again must stay", 0, app.model.videoQueue.value.currentIndex)
+        rule.onNode(hasText("Play Now") and hasClickAction()).assertDoesNotExist()
+
+        end()
+        settle(8_000)
+        assertEquals("The second end must go on too", 1, app.model.videoQueue.value.currentIndex)
+    }
+
+    @Test
+    fun aFilmPlayedAgainFromTheQueueGoesOnAtItsSecondEnd() {
+        endWithANextFilm()
+        rule.onNode(hasText("Up Next") and hasClickAction()).performSemanticsAction(SemanticsActions.OnClick)
+        settle(8_000)
+        assertEquals("The open queue stops the countdown", 0, app.model.videoQueue.value.currentIndex)
+        rule.runOnUiThread { app.model.remoteVideoController!!.seekTo(60_000L) }
+        settle(1_500)
+        assertFalse(ShadowPlayer.ended)
+
+        ShadowPlayer.end()
+        settle(10_000)
+        assertEquals("The second end must be seen", 1, app.model.videoQueue.value.currentIndex)
+    }
+
+    @Test
+    fun aShortReplayAfterTheQueueOpenedOffersTheNextFilmAgain() {
+        endWithANextFilm()
+        rule.onNode(hasText("Up Next") and hasClickAction()).performSemanticsAction(SemanticsActions.OnClick)
+        settle(1_500)
+        rule.onNode(hasText("Play Now") and hasClickAction()).assertDoesNotExist()
+        // One step on the main thread: the film plays and ends again before the app can take a sample.
+        rule.runOnUiThread {
+            app.model.remoteVideoController!!.seekTo(3_599_900L)
+            assertFalse("The seek must play the film again", ShadowPlayer.ended)
+            ShadowPlayer.end()
+        }
+        settle(1_500)
+        rule.onNode(hasText("Play Now") and hasClickAction()).assertExists("The second end must offer the next film")
+        settle(8_000)
+        assertEquals(1, app.model.videoQueue.value.currentIndex)
+    }
+
+    @Test
+    fun aFilmThatStaysAtItsEndGoesToTheNextOne() {
+        ShadowPlayer.playsAgain = false
+        endWithANextFilm()
+        press(KeyEvent.KEYCODE_MEDIA_REWIND)
+        settle(8_000)
+        assertEquals(1, app.model.videoQueue.value.currentIndex)
+    }
+
+    @Test
+    fun aStoppedFilmIsNotReadAgain() {
+        endWithANextFilm()
+        rule.mainClock.autoAdvance = false
+        // Find the moment of a sample, then stop the film just before the next one, 250 ms later.
+        stepToTheNextRead()
+        val reads = ShadowPlayer.reads
+        step(249)
+        assertEquals("The next sample must still be due", reads, ShadowPlayer.reads)
+        rule.runOnUiThread { app.model.remoteVideoController!!.stop() }
+        assertTrue(ShadowPlayer.commands.contains("close"))
+        step(2)
+        rule.mainClock.autoAdvance = true
+        settle(1_000)
+        assertEquals("A closed player must not be read", 0, ShadowPlayer.readsAfterClose)
+    }
+
+    @Test
+    fun aRewindJustBeforeTheNextFilmKeepsTheFilm() {
+        endWithANextFilm()
+        waitForTheLastSecond(900)
+        hold(KeyEvent.KEYCODE_MEDIA_REWIND, 0)
+        assertEquals("The key must still wait for more presses", 0, ShadowPlayer.seeks())
+        rule.mainClock.autoAdvance = true
+        settle(8_000)
+        assertEquals("The film that the viewer rewinds must stay", 0, app.model.videoQueue.value.currentIndex)
+        assertEquals("The rewind must reach the player once", 1, ShadowPlayer.seeks())
+    }
+
+    @Test
+    fun aRewindHeldPastTheEndOfTheCountdownKeepsTheFilm() {
+        endWithANextFilm()
+        waitForTheLastSecond(600)
+        repeat(14) {
+            hold(KeyEvent.KEYCODE_MEDIA_REWIND, it)
+            step(50)
+        }
+        rule.mainClock.autoAdvance = true
+        settle(8_000)
+        assertEquals("The film that the viewer rewinds must stay", 0, app.model.videoQueue.value.currentIndex)
+        assertFalse(ShadowPlayer.ended)
+    }
+
+    @Test
+    fun aRewindThatReachedThePlayerIsNotSentAgain() {
+        ShadowPlayer.playsAgain = false
+        endWithANextFilm()
+        waitForTheLastSecond(400)
+        hold(KeyEvent.KEYCODE_MEDIA_REWIND, 0)
+        step(320)
+        assertEquals("The rewind must reach the player before the countdown ends", 1, ShadowPlayer.seeks())
+        rule.mainClock.autoAdvance = true
+        settle(8_000)
+        assertEquals(1, app.model.videoQueue.value.currentIndex)
+        assertEquals(1, ShadowPlayer.seeks())
+    }
+
+    @Test
+    fun aReplayThatOnlyTheEndOfTheCountdownSeesStillEndsAgain() {
+        endWithANextFilm()
+        waitForTheLastSecond(700)
+        // The film plays between a sample and the last check of the countdown, and ends before the next sample.
+        stepToTheNextRead()
+        ShadowPlayer.ended = false
+        assertTrue("The countdown must check before the next sample", stepToTheNextRead() < 250)
+        ShadowPlayer.ended = true
+        assertEquals("The film that plays again must stay", 0, app.model.videoQueue.value.currentIndex)
+        rule.mainClock.autoAdvance = true
+        settle(10_000)
+        assertEquals("The second end must go on too", 1, app.model.videoQueue.value.currentIndex)
+    }
+
+    /** Runs the clock until the app reads the player once more. Returns the time that took. */
+    private fun stepToTheNextRead(): Int {
+        val before = ShadowPlayer.reads
+        var ms = 0
+        while (ShadowPlayer.reads == before && ms < 300) {
+            step(1)
+            ms++
+        }
+        assertEquals("The app must read the player once", before + 1, ShadowPlayer.reads)
+        return ms
+    }
+
+    private fun step(ms: Long) = rule.mainClock.advanceTimeBy(ms, ignoreFrameDuration = true)
+
+    /** Stops the clock [ms] into the last second of the countdown, at most two frames late. */
+    private fun waitForTheLastSecond(ms: Long) {
+        ShadowPlayer.commands.clear()
+        rule.mainClock.autoAdvance = false
+        val last = rule.onNodeWithText("Starting in 1s")
+        repeat(500) { if (!last.isShown()) rule.mainClock.advanceTimeByFrame() }
+        last.assertExists()
+        step(ms)
+        assertEquals("The countdown must still run", 0, app.model.videoQueue.value.currentIndex)
+    }
+
+    private fun SemanticsNodeInteraction.isShown() = runCatching { assertExists() }.isSuccess
+
+    private fun hold(code: Int, repeatCount: Int) = rule.runOnUiThread {
+        val now = SystemClock.uptimeMillis()
+        controller.get().dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, repeatCount))
+    }
+
     private companion object {
         const val ACTIVITY_CONTEXTS = "robolectric.createActivityContexts"
     }
@@ -295,6 +542,18 @@ class TvPlayerRouteTest {
             val commands = CopyOnWriteArrayList<String>()
             @Volatile var positionMs = 0L
             @Volatile var chapters = JSONArray()
+            @Volatile var tracks = JSONArray()
+            @Volatile var audio = 1
+            @Volatile var error: String? = null
+            @Volatile var videoWidth: Int? = null
+            @Volatile var ended = false
+            /** Whether a seek after the end plays the film again. In an older player it only moves the clock. */
+            @Volatile var playsAgain = true
+            @Volatile var opened = 0L
+            @Volatile var read = 0L
+            @Volatile var reads = 0
+            @Volatile var readsAfterClose = 0
+            @Volatile private var closed = 0L
             @Volatile private var playing = true
             private var nextId = 0L
 
@@ -302,7 +561,22 @@ class TvPlayerRouteTest {
                 commands.clear()
                 positionMs = 935_000L
                 chapters = JSONArray()
+                tracks = JSONArray()
+                error = null
+                videoWidth = null
+                ended = false
+                playsAgain = true
                 playing = true
+                reads = 0
+                readsAfterClose = 0
+            }
+
+            fun seeks() = commands.count { it.startsWith("seek") }
+
+            fun end() {
+                positionMs = 3_600_000L
+                ended = true
+                playing = false
             }
 
             @JvmStatic @Implementation
@@ -314,12 +588,20 @@ class TvPlayerRouteTest {
                 preferFel12Bit: Boolean, isBitTorrent: Boolean,
             ): Long {
                 commands.add("open")
-                return ++nextId
+                audio = 1 // Each player starts on the file's own track.
+                opened = ++nextId
+                return opened
+            }
+
+            @JvmStatic @Implementation
+            fun selectAudio(handle: Long, stream: Int) {
+                if (handle == opened) audio = stream
             }
 
             @JvmStatic @Implementation
             fun close(handle: Long) {
                 commands.add("close")
+                closed = handle
             }
 
             @JvmStatic @Implementation
@@ -338,15 +620,25 @@ class TvPlayerRouteTest {
             fun seek(handle: Long, ms: Long) {
                 commands.add("seek $ms")
                 positionMs = ms
+                if (ended && playsAgain) {
+                    ended = false
+                    playing = true
+                }
             }
 
             @JvmStatic @Implementation
-            fun state(handle: Long): String = JSONObject()
-                .put("positionMs", positionMs).put("durationMs", 3_600_000L)
-                .put("playing", playing).put("buffering", false).put("ended", false)
-                .put("tracks", JSONArray()).put("chapters", chapters)
-                .put("presentedFrames", 100L).put("lastPresentedPtsMs", positionMs)
-                .toString()
+            fun state(handle: Long): String {
+                read = handle
+                reads++
+                if (handle == closed) readsAfterClose++
+                return JSONObject()
+                    .put("positionMs", positionMs).put("durationMs", 3_600_000L)
+                    .put("playing", playing).put("buffering", false).put("ended", ended)
+                    .put("tracks", tracks).put("audio", audio).put("chapters", chapters)
+                    .put("presentedFrames", 100L).put("lastPresentedPtsMs", positionMs)
+                    .putOpt("error", error).putOpt("videoWidth", videoWidth)
+                    .toString()
+            }
 
             @JvmStatic @Implementation
             fun registerSurface(surface: Surface, role: Int): Long = ++nextId

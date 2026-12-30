@@ -662,6 +662,254 @@ test('scheduleAudioChunk uses 15 ms lead-in without double-fade on seek prime an
   )
 })
 
+// Hovering the seek bar fetches that place ahead. A click there takes the fetch over.
+for (const when of ['before', 'after']) {
+  test(`a click plays on when its hover was refused ${when} the click`, async () => {
+    const asked = []
+    let refuse
+    const sb = loadWorkerSandbox({
+      fetchImpl: (_url, init) => {
+        asked.push(init.headers.Range)
+        return new Promise((resolve) => {
+          refuse ||= () => resolve({ ok: false, status: 502, headers: { get: () => '' } })
+        })
+      }
+    })
+    const place = 20 * STREAM_BLOCK + 100 * 1024
+    sb.setHintOffset(place, 0)
+    const settle = () => new Promise((resolve) => setImmediate(resolve))
+    const asksForPlace = () => asked.filter((range) => range.startsWith(`bytes=${place}-`)).length
+
+    sb.evalInWorker('startSeekPrewarm(120)')
+    assert.equal(asksForPlace(), 1, 'the hover asks for the place')
+    if (when === 'before') refuse()
+    await settle()
+    sb.evalInWorker(
+      "handleCmd({ cmd: 'seek', seq: 2, time: 120, videoStream: 0, audioStream: 1, subStream: -1, useMse: true })"
+    )
+    await settle()
+    if (when === 'after') refuse()
+    await settle()
+    assert.ok(asksForPlace() > 1, 'the click asks for the place again')
+  })
+}
+
+// With the cache of the shipped wasm: a seek empties its partial buffer before it uses the hover.
+for (const when of ['before', 'after']) {
+  test(`a click keeps the first bytes of a hover that ends ${when} the click`, async () => {
+    const PART = 128 * 1024
+    const place = 20 * STREAM_BLOCK + 100 * 1024
+    let endHover
+    const sb = loadWorkerSandbox({
+      fetchImpl: (_url, init) => {
+        if (endHover || !init.headers.Range.startsWith(`bytes=${place}-`)) {
+          return new Promise(() => {})
+        }
+        const rest = new Promise((resolve) => {
+          endHover = () => resolve({ done: false, value: new Uint8Array(PART).fill(8) })
+        })
+        const reads = [{ done: false, value: new Uint8Array(PART).fill(7) }, rest, { done: true }]
+        const body = {
+          getReader: () => ({ read: async () => reads.shift(), cancel: async () => {} })
+        }
+        return Promise.resolve({ ok: true, status: 206, headers: { get: () => null }, body })
+      }
+    })
+    const { instance } = await WebAssembly.instantiate(
+      readFileSync(new URL('../web/assets/peartube_web_lite.wasm', import.meta.url)),
+      { env: { host_stream_len: () => 0n, host_read_at: () => 0 } }
+    )
+    const real = instance.exports
+    real.pt_cache_set_stream_len(BigInt(100 * 1024 * 1024))
+    const cache = Object.entries(real).filter(([name]) =>
+      /^(memory|pt_alloc|pt_free|pt_cache_.*)$/.test(name)
+    )
+    sb.sandbox.realCache = Object.fromEntries(cache)
+    sb.evalInWorker('Object.assign(wasm, realCache)')
+    sb.setHintOffset(place, 0)
+    const settle = () => new Promise((resolve) => setImmediate(resolve))
+
+    sb.evalInWorker('startSeekPrewarm(120)')
+    await settle()
+    if (when === 'before') endHover()
+    await settle()
+    sb.evalInWorker(
+      "handleCmd({ cmd: 'seek', seq: 2, time: 120, videoStream: 0, audioStream: 1, subStream: -1, useMse: true })"
+    )
+    await settle()
+    if (when === 'after') endHover()
+    await settle()
+
+    const out = real.pt_alloc(8) >>> 0
+    const bytesAt = (off) => {
+      const got = real.pt_cache_read_cached(BigInt(off), out, 8, 1)
+      return got === 8 ? [...new Uint8Array(real.memory.buffer, out, 8)] : got
+    }
+    assert.deepEqual(bytesAt(place), Array(8).fill(7), 'the start of the place is there')
+    assert.deepEqual(bytesAt(place + PART - 4), [7, 7, 7, 7, 8, 8, 8, 8], 'with no gap')
+  })
+}
+
+// The hover of a place gets `answer`; every other request waits.
+function hoverAnswered(answer) {
+  const { place = 20 * STREAM_BLOCK + 100 * 1024, chunks = 3 } = answer
+  const asked = []
+  const body = { reads: 0, cancelled: 0 }
+  const cancel = async () => void body.cancelled++
+  let reply
+  const sb = loadWorkerSandbox({
+    fetchImpl: (_url, init) => {
+      asked.push(init.headers.Range)
+      return new Promise((resolve) => {
+        reply ||= () =>
+          resolve({
+            ok: true,
+            status: answer.status,
+            headers: { get: (name) => (name === 'Content-Range' ? answer.contentRange : null) },
+            body: {
+              cancel,
+              getReader: () => ({
+                cancel,
+                read: async () =>
+                  body.reads++ < chunks
+                    ? { done: false, value: new Uint8Array(answer.chunk || 4 * STREAM_BLOCK) }
+                    : answer.stalls
+                      ? new Promise(() => {})
+                      : { done: true }
+              })
+            }
+          })
+      })
+    }
+  })
+  sb.setHintOffset(place, 0)
+  sb.evalInWorker('startSeekPrewarm(120)')
+  const settle = () => new Promise((resolve) => setImmediate(resolve))
+  const asksForPlace = () => asked.filter((range) => range.startsWith(`bytes=${place}-`)).length
+  return { sb, body, settle, asksForPlace, reply: () => reply() }
+}
+
+const wrongAnswers = {
+  'the whole film': { status: 200 },
+  'another part': { status: 206, contentRange: 'bytes 0-1048575/104857600' },
+  'an unreadable part': { status: 206, contentRange: 'bytes  0-131071/104857600' }
+}
+for (const [what, answer] of Object.entries(wrongAnswers)) {
+  for (const when of ['before', 'after']) {
+    test(`a hover answered with ${what} ${when} the click keeps nothing of it`, async () => {
+      const { sb, body, settle, asksForPlace, reply } = hoverAnswered(answer)
+      if (when === 'before') reply()
+      await settle()
+      sb.evalInWorker(
+        "handleCmd({ cmd: 'seek', seq: 2, time: 120, videoStream: 0, audioStream: 1, subStream: -1, useMse: true })"
+      )
+      await settle()
+      if (when === 'after') reply()
+      await settle()
+      assert.equal(body.reads, 0, 'no byte of it is read')
+      assert.equal(body.cancelled, 1, 'the rest is not downloaded')
+      assert.equal(asksForPlace(), 2, 'the click asks for the place itself')
+    })
+  }
+}
+
+test('a hover keeps nothing past the part it asked for', async () => {
+  const { sb, body, settle, reply } = hoverAnswered({ status: 206 })
+  sb.mem.grow(1024) // the sandbox has less than one hover fetches
+  reply()
+  await settle()
+  assert.equal(sb.evalInWorker('seekPrewarm.cursor - seekPrewarm.end'), 0)
+  assert.equal(sb.evalInWorker('seekPrewarm.ready'), true, 'the part itself is used')
+  assert.equal(body.cancelled, 1, 'the rest is not downloaded')
+})
+
+test('a hover of the start takes the whole film, but no other answer without a range', async () => {
+  for (const [status, reads] of [
+    [200, 1],
+    [202, 0]
+  ]) {
+    const { sb, body, settle, reply } = hoverAnswered({ status, place: 0 })
+    sb.mem.grow(1024)
+    reply()
+    await settle()
+    assert.equal(body.reads, reads, `status ${status}`)
+  }
+})
+
+test('a hover ends when its part is full, also when the server does not end the answer', async () => {
+  const answer = { status: 206, chunk: 1, chunks: 1, stalls: true }
+  const { sb, body, settle, reply } = hoverAnswered(answer)
+  sb.mem.grow(1024)
+  answer.chunk = sb.evalInWorker('seekPrewarm.end - seekPrewarm.start') // exactly the part
+  sb.evalInWorker(`
+    globalThis.ends = []
+    Object.assign(seekPrewarm, { adopted: true, onChunk() {}, onDone: (ok) => ends.push(ok) })
+    seekPrewarm = null // as a click does that takes the hover over
+  `)
+  reply()
+  await settle()
+  assert.equal(sb.evalInWorker('ends.join()'), 'true', 'the click hears once that it is done')
+  assert.equal(body.reads, 1)
+  assert.equal(body.cancelled, 1)
+})
+
+test('a close ends a click that waits for its hover', async () => {
+  const asked = []
+  const sb = loadWorkerSandbox({
+    fetchImpl: (_url, init) => {
+      asked.push(init.headers.Range)
+      return new Promise((_resolve, reject) => {
+        init.signal?.addEventListener('abort', () => reject(new Error('aborted')))
+      })
+    }
+  })
+  sb.setHintOffset(20 * STREAM_BLOCK + 100 * 1024, 0)
+  const settle = () => new Promise((resolve) => setImmediate(resolve))
+  const seek = {
+    cmd: 'seek',
+    time: 120,
+    videoStream: 0,
+    audioStream: 1,
+    subStream: -1,
+    useMse: true
+  }
+
+  sb.evalInWorker('startSeekPrewarm(120)')
+  sb.selfObj.onmessage({ data: { ...seek, seq: 2 } })
+  await settle()
+  assert.equal(asked.length, 1, 'the click waits for the fetch of its hover')
+  sb.selfObj.onmessage({ data: { cmd: 'close' } })
+  await settle()
+  assert.equal(asked.length, 1, 'nothing asks for the closed film')
+  assert.equal(sb.evalInWorker('closed'), true)
+})
+
+test('a refused hover does not stop the next one or hold sockets back', async () => {
+  let asked = 0
+  let refuse
+  const sb = loadWorkerSandbox({
+    fetchImpl: () => {
+      asked++
+      return new Promise((resolve) => {
+        refuse = () => resolve({ ok: false, status: 502, headers: { get: () => '' } })
+      })
+    }
+  })
+  sb.setHintOffset(20 * STREAM_BLOCK, 0)
+  sb.evalInWorker('playerPrimed = true; mseBufferedAheadSec = 3.5')
+  const sockets = () => sb.evalInWorker('workerDesiredConcurrency(1, 0)')
+  const before = sockets()
+  assert.ok(before > 1)
+
+  sb.evalInWorker('startSeekPrewarm(120)')
+  assert.equal(sockets(), 1, 'a hover that runs goes first')
+  refuse()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(sockets(), before, 'the refused hover gives the sockets back')
+  sb.evalInWorker('startSeekPrewarm(120)')
+  assert.equal(asked, 2, 'the next hover asks again')
+})
+
 test('player-worker.js protects active seek burst partial_data in readAtSync, prewarms at 0.35s/paused up to 4 MiB, prefetches block N+1 at 256 KiB, and pumps prewarmed seeks synchronously', async () => {
   const fetchCalls = []
   let burstPush = null

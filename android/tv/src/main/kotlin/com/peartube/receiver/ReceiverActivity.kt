@@ -96,10 +96,12 @@ import com.peartube.app.ChapterFrameSource
 import com.peartube.app.shownChapterIndex
 import com.peartube.app.normalizePlaybackChapters
 import com.peartube.app.player.Chapter
+import com.peartube.app.player.ChosenAudio
 import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerHost
 import com.peartube.app.player.PlayerState
 import com.peartube.app.player.Track
+import com.peartube.app.player.lostVideo
 import com.peartube.app.plural
 import com.peartube.player.tv.MiniPlayer
 import com.peartube.player.tv.TvPlaybackHUD
@@ -736,6 +738,7 @@ private fun TvAppRoot(
                 runCatching { PlayerState.parse(NativePlayer.state(h)) }.getOrNull()?.let { snap ->
                     state = snap
                     if (curPlay != null) {
+                        ChosenAudio.playing(h, curPlay.audioFile, snap.audio)
                         model.updateRemoteVideoSnapshot(curPlay, snap)
                     }
                     if (TvStateLogic.shouldReportCastState(curPlay?.kind)) {
@@ -822,19 +825,35 @@ private fun TvAppRoot(
         quickSeekTapCount = 0
     }
 
+    var endHandled by remember { mutableStateOf(false) }
+    /** The film plays again after its end: nothing goes on to the next film, and the next end counts. */
+    fun onFilmPlaysAgain() {
+        endHandled = false
+        upNextCountdown = null
+    }
+
+    /** Every seek of the viewer. [h] must be the open player. */
+    fun seekForViewer(h: Long, ms: Long) {
+        promptReadiness = TvStateLogic.onUserSeek(promptReadiness, latestHolder.snap ?: state)
+        NativePlayer.seek(h, ms)
+        // The film can end again before the next sample. An older player still says ended here.
+        if (endHandled && runCatching { PlayerState.parse(NativePlayer.state(h)) }.getOrNull()?.ended == false) onFilmPlaysAgain()
+    }
+
     fun issueUserSeek(targetMs: Long, targetHandle: Long = handle) {
         if (targetHandle == 0L || targetHandle != handle) return
         val clamped = state.durationMs?.takeIf { it > 0L }?.let { targetMs.coerceIn(0L, it) }
             ?: targetMs.coerceAtLeast(0L)
-        promptReadiness = TvStateLogic.onUserSeek(promptReadiness, latestHolder.snap ?: state)
-        NativePlayer.seek(targetHandle, clamped)
+        seekForViewer(targetHandle, clamped)
         syncStateSoon()
     }
 
+    /** Sends a quick seek that still waits for more presses. One that was sent stays on screen for a while; it only goes away. */
     fun commitQuickSeekNow() {
         val target = quickSeekTargetMs ?: return
+        val waiting = quickSeekCommitJob?.isActive == true
         quickSeekCommitJob?.cancel()
-        if (handle != 0L) {
+        if (waiting && handle != 0L) {
             issueUserSeek(target)
         }
         clearQuickSeekUi()
@@ -968,8 +987,7 @@ private fun TvAppRoot(
                 if (h == 0L) return
                 val clamped = state.durationMs?.takeIf { it > 0L }?.let { positionMs.coerceIn(0L, it) }
                     ?: positionMs.coerceAtLeast(0L)
-                promptReadiness = TvStateLogic.onUserSeek(promptReadiness, latestHolder.snap ?: state)
-                NativePlayer.seek(h, clamped)
+                seekForViewer(h, clamped)
                 val next = state.copy(positionMs = clamped)
                 state = next
                 loadedPlayback?.let { model.updateRemoteVideoSnapshot(it, next) }
@@ -980,8 +998,7 @@ private fun TvAppRoot(
                 if (h == 0L) return
                 val raw = (state.positionMs + deltaMs).coerceAtLeast(0L)
                 val clamped = state.durationMs?.takeIf { it > 0L }?.let { raw.coerceAtMost(it) } ?: raw
-                promptReadiness = TvStateLogic.onUserSeek(promptReadiness, latestHolder.snap ?: state)
-                NativePlayer.seek(h, clamped)
+                seekForViewer(h, clamped)
                 val next = state.copy(positionMs = clamped)
                 state = next
                 loadedPlayback?.let { model.updateRemoteVideoSnapshot(it, next) }
@@ -991,6 +1008,7 @@ private fun TvAppRoot(
                 val h = handle
                 if (h == 0L) return
                 NativePlayer.selectAudio(h, stream)
+                loadedPlayback?.let { ChosenAudio.ask(h, it.audioFile, stream) }
                 val next = state.copy(audio = stream)
                 state = next
                 loadedPlayback?.let { model.updateRemoteVideoSnapshot(it, next) }
@@ -1085,6 +1103,7 @@ private fun TvAppRoot(
             return@LaunchedEffect
         }
         if (opened != 0L) {
+            ChosenAudio.of(play.audioFile)?.let { NativePlayer.selectAudio(opened, it) }
             loadedPlayback = play
             handle = opened
             val lifecycle = (activity as? ReceiverActivity)?.playerLifecycle
@@ -1156,6 +1175,13 @@ private fun TvAppRoot(
             remaining -= 1
             if (remaining <= 0) {
                 upNextCountdown = null
+                commitQuickSeekNow() // A rewind that still waits for more presses counts too.
+                // A seek since the last sample plays the film again.
+                val end = runCatching { PlayerState.parse(NativePlayer.state(handle)) }.getOrNull()
+                if (end?.ended == false) {
+                    onFilmPlaysAgain()
+                    return@LaunchedEffect
+                }
                 model.playNextInVideoQueue()
                 return@LaunchedEffect
             }
@@ -1310,6 +1336,7 @@ private fun TvAppRoot(
             if (fast || ticks % 4 == 0) {
                 val snap = runCatching { PlayerState.parse(NativePlayer.state(h)) }.getOrNull()
                 if (snap != null) {
+                    ChosenAudio.playing(h, curPlay.audioFile, snap.audio)
                     latestHolder.snap = snap
                     model.updateRemoteVideoSnapshot(curPlay, snap)
                     if (curPlay.kind == TvPlaybackKind.Cast && TvMusicCastLogic.isAudioOnlyTracks(snap.tracks)) {
@@ -1458,7 +1485,15 @@ private fun TvAppRoot(
                                 nextItem = nextQueued,
                                 secondsLeft = 6,
                             )
-                            break
+                            endHandled = true
+                            // The film stays open at its end. A seek plays it again: stop the countdown and sample on.
+                            // Nothing may wait between the handle check and the read: Stop closes the player.
+                            while (handle == h && endHandled) {
+                                if (!stallTracker.canSamplePlayback(worker.isActive) { worker.awaitActive() }) continue
+                                val end = runCatching { PlayerState.parse(NativePlayer.state(h)) }.getOrNull()
+                                if (end?.ended == false) onFilmPlaysAgain() else delay(250)
+                            }
+                            continue
                         }
                         closeStream(clearModelPlayback = true, reportCastIdle = false)
                         break
@@ -1846,6 +1881,7 @@ private fun TvAppRoot(
                 host.place(b.left.roundToInt(), b.top.roundToInt(), b.width.roundToInt(), b.height.roundToInt())
             },
         )
+        if (state.lostVideo) Box(Modifier.fillMaxSize().background(Color.Black))
         if (state.buffering && state.error == null && !externalPlayBusy && !playbackRecovery.active && upNextCountdown == null) {
             CircularProgressIndicator(color = TvWhite, modifier = Modifier.align(Alignment.Center))
         }
@@ -2539,6 +2575,7 @@ private fun TvAppRoot(
                                                 onInteraction = ::touchHud,
                                                 onClick = {
                                                     NativePlayer.selectAudio(handle, track.stream)
+                                                    loadedPlayback?.let { ChosenAudio.ask(handle, it.audioFile, track.stream) }
                                                     overlaySheet = null
                                                     syncStateSoon()
                                                 },

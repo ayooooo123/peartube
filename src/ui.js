@@ -2071,24 +2071,25 @@ function authHeaders (json) {
   if (token) headers.authorization = 'Bearer ' + token
   return headers
 }
-function signInFirst () {
-  needsToken = true
-  $('authForm').hidden = false
+// sent: the token of the refused request. The answer to an older token says nothing about the one in use now.
+function signInFirst (sent) {
+  if (sent === token) needsToken = true
+  if (needsToken) $('authForm').hidden = false
   return new Error('Sign in with the access token first.')
 }
 // Every call goes through here: the token rides along, a 401 asks for it, errors come back as messages.
 // silence: give up after this many milliseconds without a new byte, for a read that others wait for. A slow one goes on.
 async function api (path, { method, body, silence } = {}) {
-  const cut = silence ? new AbortController() : null
+  const cut = silence ? new AbortController() : null, sent = token
   let timer = 0
   const heard = () => { clearTimeout(timer); timer = setTimeout(() => cut.abort(), silence) }
   if (cut) heard()
   try {
     const res = await fetch(path, { method: method || (body !== undefined ? 'POST' : 'GET'), headers: authHeaders(body !== undefined), body: body !== undefined ? JSON.stringify(body) : undefined, signal: cut ? cut.signal : undefined })
-    if (cut && res.status === 401) throw signInFirst()
+    if (cut && res.status === 401) throw signInFirst(sent)
     let data = null
     try { data = cut ? await readJson(res, heard) : await res.json() } catch (err) { if (cut && cut.signal.aborted) throw err }
-    if (res.status === 401) throw signInFirst()
+    if (res.status === 401) throw signInFirst(sent)
     if (!res.ok) throw Object.assign(new Error((data && data.error) || 'The relay answered ' + res.status), { status: res.status, data })
     return data
   } finally { if (cut) clearTimeout(timer) }
@@ -2614,12 +2615,14 @@ function readVault () {
   clearTimeout(vaultPause)
   vaultPause = 0
   vaultOwed = false
-  vaultRead = askVault('/v1/vault/status', { silence: READ_SILENCE_MS }).then(r => {
+  const read = vaultRead = askVault('/v1/vault/status', { silence: READ_SILENCE_MS }).then(r => {
     if (!vaultClear(r)) throw new Error(DISC_UNKNOWN)
   }).catch(err => {
+    if (read !== vaultRead) return
     if (!vaultKnown()) vaultError = err
     if (!S.vault && tab === 'discover') renderDiscoverV2(false)
   }).then(() => {
+    if (read !== vaultRead) return
     vaultRead = null
     vaultPause = setTimeout(() => { vaultPause = 0; if (vaultOwed) readVault() }, VAULT_PAUSE_MS)
   })
@@ -5559,8 +5562,9 @@ async function searchSources (query, names) {
     srcRedraw([part.source], [run, srcArrival(part.source, g)])
   }
   try {
+    const sent = token
     const res = await fetch('/v1/search/sources', { method: 'POST', headers: authHeaders(true), body: JSON.stringify({ query, sources: list, stream: true }), signal: ctrl.signal })
-    if (res.status === 401) throw signInFirst()
+    if (res.status === 401) throw signInFirst(sent)
     if (!res.ok) {
       let data = null
       try { data = await res.json() } catch {}
@@ -11958,6 +11962,9 @@ $('authForm').onsubmit = async ev => {
     S.settings = await api('/v1/settings')
     localStorage.setItem('peartube.token', token)
     needsToken = false
+    // A vault read from before the sign-in changes nothing when it ends; refresh() asks at once with the new token.
+    vaultRead = null
+    vaultTold = ++vaultAsked
     $('authForm').hidden = true
     $('tokenInput').value = ''
     say('authMsg', '')

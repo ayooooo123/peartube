@@ -129,7 +129,14 @@ function open({
   clock = null,
   io = false
 } = {}) {
-  const relay = { locked: false, follows: follows.map(creator), asked: [], held: [], hold: null }
+  const relay = {
+    locked: false,
+    follows: follows.map(creator),
+    asked: [],
+    tokens: [], // of each vault read
+    held: [],
+    hold: null
+  }
   const status = () => ({ configured: vault, locked: vault && relay.locked, slots: [] })
   const hidden = () => seals && relay.locked
   const answer = (path, method, body) => {
@@ -199,8 +206,9 @@ function open({
       })
     }
   }
-  const fetch = async (url, { method = 'GET', body, signal } = {}) => {
+  const fetch = async (url, { method = 'GET', body, signal, headers } = {}) => {
     const path = url.split('?')[0]
+    if (path === STATUS) relay.tokens.push(headers.authorization || '')
     relay.asked.push(method === 'GET' ? path : method + ' ' + path)
     if (path === STATUS)
       relay.reading = Math.max(relay.reading || 0, (relay.open = (relay.open || 0) + 1))
@@ -313,10 +321,11 @@ function open({
     const DETAIL_ROOM = {}, PAGE_ROOM = {}, ROOMS = [], PLACES = {}
     const infoShown = new Map(), infoWatched = new Map()
     const showFindWords = noop, stopSimilarPage = noop, paintBar = noop, scrollBack = noop
-    const signInFirst = () => { needsToken = true; return new Error('sign in') }
+    $('authForm').hidden = true
     const loadExternalConfig = noop, renderSettings = noop
     ` +
       fn('authHeaders') +
+      fn('signInFirst') +
       between('async function api (', '// The button is off') +
       between('async function act (', 'function copyText') +
       fn('showTab') +
@@ -1227,6 +1236,144 @@ test('signed out, Discover asks for the sign-in and names nobody; signing in loa
   assertShown(p)
   assert.doesNotMatch(p.text('discFeedGrid'), /Sign in/)
 })
+
+// Signed out, with the first vault read still on its way when the creators answer 401.
+async function signedOutWaiting(opts) {
+  const p = open(opts)
+  p.run('S.settings = null')
+  p.relay.fails = (path) =>
+    (p.run('token') !== 'synthetic' &&
+      [STATUS, CREATORS, FEED, '/v1/settings'].includes(path) &&
+      401) ||
+    false
+  p.relay.hold = (path) => path === STATUS
+  p.run('render()')
+  await tick()
+  assert.equal(p.node('authForm').hidden, false)
+  assert.equal(p.relay.held.length, 1)
+  return p
+}
+const signIn = (p, token = 'synthetic') => {
+  p.node('tokenInput').value = token
+  return p.run("$('authForm').onsubmit({ preventDefault() {} })")
+}
+const assertSignedIn = (p) => {
+  assert.equal(p.node('authForm').hidden, true)
+  assert.equal(p.run('needsToken'), false)
+}
+
+test('a vault read from before the sign-in that answers 401 after it changes nothing', async () => {
+  const p = await signedOutWaiting()
+  p.relay.hold = null
+  await signIn(p)
+  await tick()
+  assert.deepEqual(p.relay.tokens, ['', 'Bearer synthetic'], 'one new read, at once')
+  assertShown(p)
+  await p.release()
+  assertSignedIn(p)
+  assertShown(p)
+  assert.deepEqual(p.relay.tokens, ['', 'Bearer synthetic'])
+})
+
+test('a vault read from before the sign-in that never answers holds nothing up', async () => {
+  const clock = virtualClock()
+  const p = open({ clock })
+  p.run('S.settings = null')
+  p.relay.fails = (path) => !p.run('token') && [STATUS, CREATORS, FEED].includes(path) && 401
+  p.relay.hold = (path) => path === STATUS
+  p.run('render()')
+  await clock.until(1_000)
+  p.relay.hold = null
+  const signed = signIn(p)
+  await clock.until(3_000)
+  await signed
+  assertShown(p)
+  await clock.until(SILENCE_MS + 5_000)
+  assertSignedIn(p)
+  assertShown(p)
+})
+
+test('the end of a dropped vault read leaves the new one alone', async () => {
+  const p = await signedOutWaiting()
+  await signIn(p)
+  await tick()
+  assert.equal(p.relay.held.length, 2, 'both on their way')
+  p.relay.held.shift()()
+  await tick()
+  assertSignedIn(p)
+  assert.equal(p.run('Boolean(vaultRead)'), true)
+  assert.equal(p.run('vaultPause'), 0)
+  assert.equal(p.run('vaultError'), null)
+  await p.release()
+  assertShown(p)
+})
+
+test('a dropped vault read does not say how the vault is', async () => {
+  const p = open()
+  p.run('S.settings = null')
+  p.relay.fails = (path) => !p.run('token') && [CREATORS, FEED].includes(path) && 401
+  p.relay.locked = true
+  p.relay.hold = (path) => path === STATUS
+  p.run('render()')
+  await tick()
+  p.relay.locked = false
+  await signIn(p)
+  await tick()
+  p.relay.held.shift()()
+  await tick()
+  assert.equal(p.run('S.vault'), null)
+  await p.release()
+  assertShown(p)
+})
+
+test('any request from before the sign-in that answers 401 after it leaves the form hidden', async () => {
+  const p = await signedOut()
+  p.relay.fails = () => !p.run('token') && 401
+  p.relay.hold = (path) => path === '/v1/jobs'
+  const old = p.run("api('/v1/jobs')")
+  await tick()
+  p.relay.hold = null
+  await signIn(p)
+  await tick()
+  await Promise.all([p.release(), assert.rejects(old, /access token/)])
+  assertSignedIn(p)
+  assertShown(p)
+})
+
+test('an old 401 while a wrong token is checked: the form stays and says the token did not work', async () => {
+  const p = await signedOutWaiting()
+  p.relay.hold = (path) => path === '/v1/settings'
+  const check = signIn(p, 'wrong')
+  await tick()
+  assert.equal(p.relay.held.length, 2)
+  p.relay.held.shift()()
+  await tick()
+  assert.equal(p.node('authForm').hidden, false)
+  await p.release()
+  await check
+  assert.equal(p.node('authForm').hidden, false)
+  assert.equal(p.text('authMsg'), 'That token did not work.')
+  assert.equal(p.text('discFeedGrid'), SIGN_IN)
+  p.relay.hold = null
+  await signIn(p)
+  await tick()
+  assertSignedIn(p)
+  assertShown(p)
+})
+
+for (const path of [STATUS, CREATORS]) {
+  test(`control: a 401 for the current token brings the sign-in form back: ${path}`, async () => {
+    const p = await signedOut()
+    await signIn(p)
+    await tick()
+    assertSignedIn(p)
+    p.relay.fails = (asked) => asked === path && 401
+    await p.run(path === STATUS ? 'readVault()' : 'reloadDiscover()')
+    await tick()
+    assert.equal(p.node('authForm').hidden, false)
+    assert.equal(p.run('needsToken'), true)
+  })
+}
 
 test('a follow while signed out sends nothing and asks for the sign-in', async () => {
   const p = await signedOut()

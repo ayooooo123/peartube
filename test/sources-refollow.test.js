@@ -639,6 +639,19 @@ describe('the pool of open channels', { concurrency: true }, () => {
     )
   })
 
+  test('the channels opened at boot give up their places like any other', async (t) => {
+    const { pubs, sources } = await setupPool(t, 4, { pool: 2, delay: () => 20 })
+    const held = new Set(pubs.slice(0, 2))
+    await until(
+      () => `channels ${[...held].map((p) => p.n)} never closed`,
+      20 * ROUND,
+      () => {
+        for (const pub of held) if (!sources.extraSources.get(pub.key).bee) held.delete(pub)
+        return held.size === 0
+      }
+    )
+  })
+
   for (const pool of [1, 2]) {
     test(`with room for ${pool}, channels in use do not keep the others out`, async (t) => {
       const { pubs, sources, missing } = await setupPool(t, 4, { pool, delay: () => 20 })

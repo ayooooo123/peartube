@@ -129,7 +129,9 @@ export function attachHrpcServer(stream, handlers) {
       )
       if (!outStream.destroyed) outStream.end()
     } catch (err) {
-      if (!outStream.destroyed) outStream.destroy(err)
+      // A suspend ends every open read. The reader sees the same close either way, but with an error each read
+      // would also raise an uncaught one, which the app gets as `fatal`.
+      if (!outStream.destroyed) outStream.destroy(err?.code === 'MEDIA_SUSPENDED' ? null : err)
     } finally {
       outStream.removeListener('close', abort)
       outStream.removeListener('error', abort)

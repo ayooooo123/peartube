@@ -326,3 +326,61 @@ test('hrpc-server honors bare-rpc STREAM_PAUSE and STREAM_RESUME backpressure wi
     assert.equal(received[i][0], i + 1)
   }
 })
+
+test('media reads that a suspend ends close for their reader and raise no uncaught error', async (t) => {
+  const uncaught = []
+  const onUncaught = (err) => uncaught.push(err.message)
+  process.on('uncaughtException', onUncaught)
+  t.after(() => process.off('uncaughtException', onUncaught))
+
+  const serverSide = new Duplex({
+    write(data, cb) {
+      clientSide.push(data)
+      cb(null)
+    }
+  })
+  const clientSide = new Duplex({
+    write(data, cb) {
+      serverSide.push(data)
+      cb(null)
+    }
+  })
+  const suspends = []
+  attachHrpcServer(serverSide, {
+    workerMethods: {},
+    getPeerCommands: () => null,
+    getMediaSessions: () => ({
+      readStream: () => new Promise((_resolve, reject) => suspends.push(reject))
+    }),
+    onHostEvent: () => {}
+  })
+
+  const closed = []
+  let rx = b4a.alloc(0)
+  clientSide.on('data', (chunk) => {
+    rx = b4a.concat([rx, chunk])
+    while (rx.length >= 4 && rx.length >= 4 + rx.readUInt32LE(0)) {
+      const end = 4 + rx.readUInt32LE(0)
+      const st = { start: 4, end, buffer: rx }
+      const type = c.uint.decode(st)
+      const id = c.uint.decode(st)
+      if (type === 2) clientSide.write(encStreamFlags(id, 0x201, false))
+      // STREAM_CLOSE (0x02)
+      if (type === 3 && (c.uint.decode(st) & 0x02) !== 0) closed.push(id)
+      rx = rx.subarray(end)
+    }
+  })
+
+  for (const id of [1, 2, 3]) {
+    clientSide.write(encReq(id, 1, encMediaReadReq(1, id * 1000, 1000)))
+  }
+  await new Promise((resolve) => setTimeout(resolve, 40))
+  assert.equal(suspends.length, 3, 'three reads are open')
+  for (const reject of suspends) {
+    reject(Object.assign(new Error('the node is suspending'), { code: 'MEDIA_SUSPENDED' }))
+  }
+  await new Promise((resolve) => setTimeout(resolve, 40))
+
+  assert.deepEqual(closed, [1, 2, 3], 'no reader is left waiting')
+  assert.deepEqual(uncaught, [], 'nothing reaches the app as a fatal error')
+})

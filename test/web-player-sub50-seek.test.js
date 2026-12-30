@@ -664,6 +664,62 @@ for (const when of ['before', 'after']) {
   })
 }
 
+// With the cache of the shipped wasm: a seek empties its partial buffer before it uses the hover.
+for (const when of ['before', 'after']) {
+  test(`a click keeps the first bytes of a hover that ends ${when} the click`, async () => {
+    const PART = 128 * 1024
+    const place = 20 * STREAM_BLOCK + 100 * 1024
+    let endHover
+    const sb = loadWorkerSandbox({
+      fetchImpl: (_url, init) => {
+        if (endHover || !init.headers.Range.startsWith(`bytes=${place}-`)) {
+          return new Promise(() => {})
+        }
+        const rest = new Promise((resolve) => {
+          endHover = () => resolve({ done: false, value: new Uint8Array(PART).fill(8) })
+        })
+        const reads = [{ done: false, value: new Uint8Array(PART).fill(7) }, rest, { done: true }]
+        const body = {
+          getReader: () => ({ read: async () => reads.shift(), cancel: async () => {} })
+        }
+        return Promise.resolve({ ok: true, status: 206, headers: { get: () => '' }, body })
+      }
+    })
+    const { instance } = await WebAssembly.instantiate(
+      readFileSync(new URL('../web/assets/peartube_web_lite.wasm', import.meta.url)),
+      { env: { host_stream_len: () => 0n, host_read_at: () => 0 } }
+    )
+    const real = instance.exports
+    real.pt_cache_set_stream_len(BigInt(100 * 1024 * 1024))
+    const cache = Object.entries(real).filter(([name]) =>
+      /^(memory|pt_alloc|pt_free|pt_cache_.*)$/.test(name)
+    )
+    sb.sandbox.realCache = Object.fromEntries(cache)
+    sb.evalInWorker('Object.assign(wasm, realCache)')
+    sb.setHintOffset(place, 0)
+    const settle = () => new Promise((resolve) => setImmediate(resolve))
+
+    sb.evalInWorker('startSeekPrewarm(120)')
+    await settle()
+    if (when === 'before') endHover()
+    await settle()
+    sb.evalInWorker(
+      "handleCmd({ cmd: 'seek', seq: 2, time: 120, videoStream: 0, audioStream: 1, subStream: -1, useMse: true })"
+    )
+    await settle()
+    if (when === 'after') endHover()
+    await settle()
+
+    const out = real.pt_alloc(8) >>> 0
+    const bytesAt = (off) => {
+      const got = real.pt_cache_read_cached(BigInt(off), out, 8, 1)
+      return got === 8 ? [...new Uint8Array(real.memory.buffer, out, 8)] : got
+    }
+    assert.deepEqual(bytesAt(place), Array(8).fill(7), 'the start of the place is there')
+    assert.deepEqual(bytesAt(place + PART - 4), [7, 7, 7, 7, 8, 8, 8, 8], 'with no gap')
+  })
+}
+
 test('a close ends a click that waits for its hover', async () => {
   const asked = []
   const sb = loadWorkerSandbox({

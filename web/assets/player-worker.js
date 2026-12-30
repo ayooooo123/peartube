@@ -427,8 +427,6 @@ function launchSeekPrewarmAt (clusterOff) {
   const end = Math.min(streamLen - 1, cappedEnd - 1)
   const ctl = new AbortController()
   const myOpenGen = openGen
-  const canStreamPrewarm = Boolean(wasm?.pt_cache_alloc_prewarm && wasm?.pt_cache_commit_prewarm && wasm.pt_cache_alloc_prewarm.length >= 3)
-  const canStreamPartial = !canStreamPrewarm && Boolean(wasm?.pt_cache_append_partial || (wasm?.pt_cache_alloc_partial && wasm?.pt_cache_commit_partial)) && !hasActiveTailInFlight() && (!continuousStream || continuousStream.midBlockIdx < 0) && seekPartialBlock < 0
   const sp = {
     ctl,
     reader: null,
@@ -438,8 +436,6 @@ function launchSeekPrewarmAt (clusterOff) {
     parts: [],
     partsLen: 0,
     inRustPrewarm: false,
-    streamToPartial: canStreamPartial,
-    streamedBytes: 0,
     ready: false,
     done: false,
     adopted: false,
@@ -480,11 +476,8 @@ function pushPrewarmChunk (sp, u8) {
     sp.onChunk(u8)
   } else if (appendPrewarmChunkInRust(sp.start, sp.cursor - sp.start, u8)) {
     sp.inRustPrewarm = true
-    sp.streamedBytes += u8.byteLength
-  } else if (sp.streamToPartial) {
-    appendPartialInRust(sp.cursor, u8)
-    sp.streamedBytes += u8.byteLength
   } else {
+    // Not in the partial buffer of the film that plays: the click's own reset empties that one.
     sp.parts.push(u8)
     sp.partsLen += u8.byteLength
   }
@@ -531,7 +524,7 @@ async function fetchSeekPrewarm (sp, clusterOff, end, myOpenGen) {
     pushPrewarmChunk(sp, new Uint8Array(ab))
   }
   if (!sp.adopted && seekPrewarm === sp) {
-    if (sp.inRustPrewarm || (sp.streamToPartial && sp.streamedBytes > 0)) {
+    if (sp.inRustPrewarm) {
       sp.ready = true
     } else if (sp.partsLen > 0) {
       const u8 = sp.parts.length === 1 ? sp.parts[0] : concatChunks(sp.parts, sp.partsLen)
@@ -2551,11 +2544,6 @@ function adoptSeekPrewarm (sp, needEnd, seq) {
     lastSeekReadEnd = sp.cursor
     total = sp.cursor - sp.start
     if (cursor >= needEnd) settleReady(true)
-  } else if (sp.streamToPartial && sp.cursor > sp.start) {
-    cursor = sp.cursor
-    lastSeekReadEnd = sp.cursor
-    total = sp.cursor - sp.start
-    if (cursor >= needEnd) settleReady(true)
   } else if (sp.partsLen > 0) {
     const initU8 = sp.parts.length === 1 ? sp.parts[0] : concatChunks(sp.parts, sp.partsLen)
     sp.parts = []
@@ -2623,10 +2611,6 @@ async function prepareSeekHintData (clusterOff, relPos, seq, preFetch = null) {
     const sp = seekPrewarm
     if (sp.ready) {
       dropPreFetch()
-      if (sp.streamToPartial && !sp.inRustPrewarm && (sp.cursor || 0) > sp.start) {
-        applyPromotedSeekPrewarm(sp, sp.cursor)
-        return { aborted: false, activeBurst: null }
-      }
       const prewarmEndRaw = wasm.pt_cache_prewarm_end ? Number(wasm.pt_cache_prewarm_end()) : 0
       if (wasm.pt_cache_promote_prewarm?.() === 1) {
         applyPromotedSeekPrewarm(sp, Math.max(prewarmEndRaw, sp.cursor || 0))

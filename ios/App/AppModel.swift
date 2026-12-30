@@ -4575,7 +4575,7 @@ final class AppModel: ObservableObject {
         vaultError = nil
         defer { vaultBusy = false }
         do {
-            guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
+            guard let worker, let storage else { throw AppFailure("The embedded worker is unavailable.") }
             if !running { await start() }
             guard running else { throw AppFailure("The P2P worker has not started.") }
             var vmkData = try VaultKeychain.generateVmkHexData()
@@ -4583,20 +4583,24 @@ final class AppModel: ObservableObject {
             guard let vmkHex = String(data: vmkData, encoding: .utf8), vmkHex.count == 64 else {
                 throw AppFailure("Could not encode generated vault key.")
             }
-            try VaultKeychain.saveKey(vmkData)
-            do {
-                let res = try await worker.vaultSetup([
-                    "vmkHex": vmkHex,
-                    "slotKind": "keychain",
-                    "slotLabel": "\(UIDevice.current.name) (\(VaultKeychain.biometryLabel))"
-                ])
-                vault = VaultStatus(res.object("status"))
-                furthestSealKey = SealedFurthest.key(vmkHex: vmkHex)
-                sealPlaintextFurthestIfNeeded()
-            } catch {
-                VaultKeychain.deleteKey()
-                throw error
-            }
+            let res = try await VaultEnrollment.run(
+                configured: { (try? await worker.vaultStatus())?["configured"] as? Bool },
+                vaultFileExists: {
+                    FileManager.default.fileExists(atPath: storage.node.appendingPathComponent("vault.enc").path)
+                },
+                saveKey: { try VaultKeychain.saveKey(vmkData) },
+                setup: {
+                    try await worker.vaultSetup([
+                        "vmkHex": vmkHex,
+                        "slotKind": "keychain",
+                        "slotLabel": "\(UIDevice.current.name) (\(VaultKeychain.biometryLabel))"
+                    ])
+                },
+                deleteKey: VaultKeychain.deleteKey
+            )
+            vault = VaultStatus(res.object("status"))
+            furthestSealKey = SealedFurthest.key(vmkHex: vmkHex)
+            sealPlaintextFurthestIfNeeded()
             settings.mnemonic = ""
             vaultMigrationCompleted = false
             await migrateLocalStateToAccountStoreIfNeeded()

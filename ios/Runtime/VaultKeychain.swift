@@ -28,6 +28,27 @@ enum VaultKeychainError: LocalizedError {
     }
 }
 
+/// Makes the vault of this device around a new Keychain key.
+enum VaultEnrollment {
+    /// `configured` is the engine's answer, nil when it gives none. `saveKey` replaces the key stored before.
+    @MainActor
+    static func run<T>(
+        configured: () async -> Bool?,
+        vaultFileExists: () -> Bool,
+        saveKey: () throws -> Void,
+        setup: () async throws -> T,
+        deleteKey: () -> Void
+    ) async throws -> T {
+        try saveKey()
+        do {
+            return try await setup()
+        } catch {
+            deleteKey()
+            throw error
+        }
+    }
+}
+
 /// Hardware-backed iOS Keychain storage for the 32-byte Vault Master Key (stored as 64-byte UTF-8 hex).
 /// Protected by `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` and `.biometryCurrentSet | .devicePasscode`.
 enum VaultKeychain {

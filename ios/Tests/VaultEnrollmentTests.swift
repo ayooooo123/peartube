@@ -1,0 +1,82 @@
+import XCTest
+#if canImport(PearTube)
+@testable import PearTube
+#endif
+
+/// The Keychain holds one vault key, and a new one replaces it. The key of a vault must never go.
+@MainActor
+final class VaultEnrollmentTests: XCTestCase {
+    private struct EngineError: Error {}
+
+    /// A device whose Keychain, engine and folder are plain values.
+    private final class Device {
+        var key: String? = "old"
+        var configured: Bool? = false
+        var fileExists = false
+        /// What the engine does with a setup, before its answer.
+        var setup: (Device) throws -> Void = { $0.configured = true }
+
+        @MainActor
+        func enroll() async throws {
+            try await VaultEnrollment.run(
+                configured: { self.configured },
+                vaultFileExists: { self.fileExists },
+                saveKey: { self.key = "new" },
+                setup: { try self.setup(self) },
+                deleteKey: { self.key = nil }
+            )
+        }
+    }
+
+    private func assertFails(_ device: Device, keeps key: String?, _ why: String) async {
+        do {
+            try await device.enroll()
+            XCTFail("\(why): no error")
+        } catch {
+            XCTAssertEqual(device.key, key, why)
+            XCTAssertFalse(error.localizedDescription.isEmpty, why)
+        }
+    }
+
+    func testAFirstVaultGetsTheNewKey() async throws {
+        // A Keychain item outlives a deleted app. The vault it opened is gone, so it does not block a new one.
+        let device = Device()
+        try await device.enroll()
+        XCTAssertEqual(device.key, "new")
+    }
+
+    func testAnySignOfAVaultKeepsItsKeyAndStartsNoSetup() async {
+        let signs: [(String, Bool?, Bool)] = [
+            ("configured", true, true),
+            ("no answer from the engine", nil, false),
+            ("a file that the engine cannot read", false, true)
+        ]
+        for (why, configured, fileExists) in signs {
+            let device = Device()
+            device.configured = configured
+            device.fileExists = fileExists
+            var started = false
+            device.setup = { _ in started = true }
+            await assertFails(device, keeps: "old", why)
+            XCTAssertFalse(started, why)
+        }
+    }
+
+    func testAFailedSetupKeepsTheNewKeyUnlessNoVaultWasSaved() async {
+        let outcomes: [(String, Bool?, Bool, String?)] = [
+            ("nothing saved", false, false, nil),
+            ("saved, then an error", true, true, "new"),
+            ("no answer afterwards", nil, false, "new"),
+            ("saved, not opened", false, true, "new")
+        ]
+        for (why, configured, fileExists, key) in outcomes {
+            let device = Device()
+            device.setup = {
+                $0.configured = configured
+                $0.fileExists = fileExists
+                throw EngineError()
+            }
+            await assertFails(device, keeps: key, why)
+        }
+    }
+}

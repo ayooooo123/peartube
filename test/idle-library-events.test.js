@@ -215,6 +215,11 @@ test('the transfer check tells speeds, rows and peers apart', () => {
   node = { ...node }
   assert.equal(tick(), 'update', 'another node with the same mark')
   assert.equal(tick(), '')
+  mark = 'c'
+  check.updateSent?.(node)
+  assert.equal(tick(), '', 'the engine sent this change itself')
+  mark = 'd'
+  assert.equal(tick(), 'update', 'a change after that update')
 })
 
 test('a status answer is never older than the events before it', async () => {

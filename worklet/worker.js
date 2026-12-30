@@ -76,7 +76,14 @@ const send = (msg) => bridge?.send(msg)
 const update = createDebouncedUpdate({
   hasNode: () => Boolean(node),
   notifyApi: () => peerApi?.notify('update'),
-  emit: () => send({ event: 'update' })
+  emit: () => {
+    checkTransfer.updateSent(node)
+    send({ event: 'update' })
+  }
+})
+const checkTransfer = createTransferCheck({
+  update,
+  traffic: (traffic) => send({ event: 'traffic', traffic })
 })
 const sendCast = () => {
   peerApi?.notify('cast')
@@ -548,10 +555,6 @@ function start({ ipc: channel }, ready) {
     onHostEvent: (msg) => Bare.emit('appEvent', msg)
   })
   const lanTimer = setInterval(() => serialLan(moveLan).catch(fatal), 10_000)
-  const checkTransfer = createTransferCheck({
-    update,
-    traffic: (traffic) => send({ event: 'traffic', traffic })
-  })
   const transferTimer = setInterval(() => {
     if (node && !suspended) checkTransfer(node)
   }, 2000)

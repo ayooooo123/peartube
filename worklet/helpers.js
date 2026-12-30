@@ -73,10 +73,11 @@ export function createTransferCheck({ update, traffic }) {
   let checked = null
   let mark = null
   let wasActive = false
-  return (node) => {
+  const markOf = (node, st) => `${st.peers}:${st.lanPeers}:${node.libraryMark()}`
+  const check = (node) => {
     const st = node.status()
     const active = st.downBps > 0 || st.upBps > 0 || st.inflightBlocks > 0
-    const next = `${st.peers}:${st.lanPeers}:${node.libraryMark()}`
+    const next = markOf(node, st)
     // A node seen for the first time has no earlier mark: its rows may have changed since the app first read them.
     const changed = checked !== node || next !== mark
     checked = node
@@ -85,6 +86,12 @@ export function createTransferCheck({ update, traffic }) {
     else if (active || wasActive) traffic(trafficOf(st))
     wasActive = active
   }
+  // An `update` goes out now and the app reads after it. Without this note the next tick would send it once more.
+  check.updateSent = (node) => {
+    checked = node
+    mark = markOf(node, node.status())
+  }
+  return check
 }
 
 // What `traffic` carries: the values of the status that can move without an `update`. `writer` names the node, so an

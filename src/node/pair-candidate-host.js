@@ -297,17 +297,14 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
     clearTimeout(cur.timer)
     let tx = null
     try {
-      tx = ctx.identity.beginSeedSwitch()
-      ctx.identity.switchMasterSeed(parsed.masterSeedHex)
+      tx = ctx.identity.beginSeedSwitch(parsed.masterSeedHex)
     } catch (err) {
-      const rolledBack = Boolean(tx)
-      tx?.rollback()
       const reason =
         err?.code === 'vault_locked' || /locked/i.test(err?.message || '')
           ? 'vault_locked'
           : 'switch_failed'
-      failActive(reason, 'switch', { target: cur, rolledBack })
-      return { linked: false, reason, rolledBack }
+      failActive(reason, 'switch', { target: cur })
+      return { linked: false, reason, rolledBack: false }
     }
 
     const emitStage = (stage) => {

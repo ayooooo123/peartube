@@ -372,7 +372,7 @@ export function createIdentity({
     }
   }
 
-  function beginSeedSwitch() {
+  function beginSeedSwitch(seedHex) {
     if (vault.isLocked()) {
       throw Object.assign(new Error('vault_locked'), { code: 'vault_locked', status: 423 })
     }
@@ -400,7 +400,7 @@ export function createIdentity({
       if (prevRawFile) sodium.sodium_memzero(prevRawFile)
       if (prevVaultRaw) sodium.sodium_memzero(prevVaultRaw)
     }
-    return {
+    const link = {
       commit() {
         if (settled) return
         settled = true
@@ -463,6 +463,13 @@ export function createIdentity({
         }
       }
     }
+    try {
+      switchMasterSeed(seedHex)
+    } catch (err) {
+      link.rollback()
+      throw err
+    }
+    return link
   }
 
   function ensureVaultPersisted() {

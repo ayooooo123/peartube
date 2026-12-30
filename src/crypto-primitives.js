@@ -6,13 +6,13 @@ import { createHash } from 'node:crypto'
 export const DEFAULT_PBKDF2_ITERATIONS = 600_000
 export const HEX48 = /^[0-9a-f]{48}$/
 
-export function sha256 (...parts) {
+export function sha256(...parts) {
   const h = createHash('sha256')
   for (const p of parts) h.update(typeof p === 'string' ? b4a.from(p) : p)
   return h.digest()
 }
 
-export function hmacSha256 (key, data) {
+export function hmacSha256(key, data) {
   const k = typeof key === 'string' ? b4a.from(key) : key
   const d = typeof data === 'string' ? b4a.from(data) : data
   const blockKey = k.byteLength > 64 ? sha256(k) : k
@@ -27,7 +27,7 @@ export function hmacSha256 (key, data) {
 }
 
 // Pure SHA-256 PBKDF2-HMAC-SHA256 so Node, Bare worklets, and Rust produce identical keys with zero extra libs.
-export function pbkdf2Sha256 (password, salt, iterations = DEFAULT_PBKDF2_ITERATIONS, dkLen = 32) {
+export function pbkdf2Sha256(password, salt, iterations = DEFAULT_PBKDF2_ITERATIONS, dkLen = 32) {
   const iters = Math.max(1, Math.floor(Number(iterations) || DEFAULT_PBKDF2_ITERATIONS))
   const pwd = typeof password === 'string' ? b4a.from(password) : password
   const saltBuf = typeof salt === 'string' ? b4a.from(salt, 'hex') : salt
@@ -50,8 +50,13 @@ export function pbkdf2Sha256 (password, salt, iterations = DEFAULT_PBKDF2_ITERAT
   return out.subarray(0, dkLen)
 }
 
-export function bufEqual (a, b) {
-  if (!ArrayBuffer.isView(a) || !ArrayBuffer.isView(b) || a.byteLength === 0 || a.byteLength !== b.byteLength) {
+export function bufEqual(a, b) {
+  if (
+    !ArrayBuffer.isView(a) ||
+    !ArrayBuffer.isView(b) ||
+    a.byteLength === 0 ||
+    a.byteLength !== b.byteLength
+  ) {
     return false
   }
   const ua = new Uint8Array(a.buffer, a.byteOffset, a.byteLength)

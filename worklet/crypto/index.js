@@ -6,16 +6,19 @@
 const b4a = require('b4a')
 const sodium = require('sodium-native')
 
-exports.createHash = function createHash (algorithm) {
+exports.createHash = function createHash(algorithm) {
   if (algorithm !== 'sha256') throw new Error(`The worklet has no ${algorithm} hash, only sha256`)
   const state = b4a.alloc(sodium.crypto_hash_sha256_STATEBYTES)
   sodium.crypto_hash_sha256_init(state)
   return {
-    update (data, encoding) {
-      sodium.crypto_hash_sha256_update(state, typeof data === 'string' ? b4a.from(data, encoding) : data)
+    update(data, encoding) {
+      sodium.crypto_hash_sha256_update(
+        state,
+        typeof data === 'string' ? b4a.from(data, encoding) : data
+      )
       return this
     },
-    digest (encoding) {
+    digest(encoding) {
       const hash = b4a.alloc(sodium.crypto_hash_sha256_BYTES)
       sodium.crypto_hash_sha256_final(state, hash)
       return encoding ? b4a.toString(hash, encoding) : hash
@@ -23,7 +26,7 @@ exports.createHash = function createHash (algorithm) {
   }
 }
 
-exports.randomUUID = function randomUUID () {
+exports.randomUUID = function randomUUID() {
   const buf = b4a.alloc(16)
   sodium.randombytes_buf(buf)
   buf[6] = (buf[6] & 0x0f) | 0x40
@@ -33,7 +36,7 @@ exports.randomUUID = function randomUUID () {
 }
 
 // Fresh entropy wet from sodium's belly so cast tokens and receiver seeds never pull bare-crypto.
-exports.randomBytes = function randomBytes (size) {
+exports.randomBytes = function randomBytes(size) {
   const buf = b4a.alloc(size)
   sodium.randombytes_buf(buf)
   return buf

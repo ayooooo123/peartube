@@ -13,6 +13,7 @@ import c from 'compact-encoding'
 import Corestore from 'corestore'
 import Hypercore from 'hypercore'
 import hypercoreCrypto from 'hypercore-crypto'
+import { createApi } from '../src/http.js'
 import { createNode } from '../src/index.js'
 import { blobSpecEncoding, createMediaSessionManager } from '../src/media-session.js'
 import { BLOB_BLOCK_SIZE, formatWatchUri } from '../src/protocol.js'
@@ -176,11 +177,13 @@ async function readHttp(node, ref, from, blocks) {
   }
 }
 
-// The bytes that a request for `range` gets before it ends.
-function ask(node, ref, range) {
+// The bytes that a request for `range` gets before it ends. `relay`: the web server to ask instead of the blob server.
+function ask(node, ref, range, { relay = null, marks = {} } = {}) {
   return new Promise((resolve) => {
-    const headers = { range: `bytes=${range}` }
-    const req = http.get(node.streamUrl(ref), { headers, agent: false }, (res) => {
+    const headers = { range: `bytes=${range}`, ...marks }
+    const direct = node.streamUrl(ref)
+    const url = relay ? `${relay}/v1/blob${new URL(direct).search}` : direct
+    const req = http.get(url, { headers, agent: false }, (res) => {
       let bytes = 0
       res.on('data', (chunk) => (bytes += chunk.length))
       res.once('end', () => resolve(bytes))
@@ -191,7 +194,7 @@ function ask(node, ref, range) {
 }
 
 // Asks for a block that is not here while there is no room for it.
-async function askWithoutRoom(node, ref, range) {
+async function askWithoutRoom(node, ref, range, opts) {
   const { get } = Hypercore.prototype
   let refusals = 0
   Hypercore.prototype.get = async function (...args) {
@@ -203,7 +206,7 @@ async function askWithoutRoom(node, ref, range) {
     }
   }
   try {
-    assert.equal(await ask(node, ref, range), 0, 'it gets no data')
+    assert.equal(await ask(node, ref, range, opts), 0, 'it gets no data')
   } finally {
     Hypercore.prototype.get = get
   }
@@ -416,23 +419,46 @@ for (const [what, run] of Object.entries(httpPlays)) {
   })
 }
 
-// One request for each 16 MiB, as some players read. The cap pass runs when none is open.
-test(
-  'a film larger than the cap plays to its end over short requests',
-  { timeout: 180_000 },
-  async (t) => {
-    const { node, refs, connect } = await openTv(t, { film: 512 }, { streamServer: true })
-    const { film } = refs
-    await node.clearCache(null)
-    assert.equal(await held(node, film), 0)
-    node.setCacheMaxBytes(128 * MiB)
-    t.after(connect())
-    const step = 16 * MiB
-    for (let from = 0; from < film.size; from += step) {
-      const got = await ask(node, film, `${from}-${from + step - 1}`)
-      assert.equal(got, step, `the request at ${from / MiB} MiB is answered whole`)
-      await node.enforceCacheCeiling()
+// One request for each 16 MiB, as some players read, or 2 MiB, as the web player reads. The cap pass runs when none is
+// open.
+for (const [stepMiB, capMiB] of [
+  [16, 128],
+  [2, 24]
+]) {
+  test(
+    `a film larger than the cap plays to its end over requests of ${stepMiB} MiB`,
+    { timeout: 180_000 },
+    async (t) => {
+      const { node, refs, connect } = await openTv(t, { film: 512 }, { streamServer: true })
+      const { film } = refs
+      await node.clearCache(null)
+      assert.equal(await held(node, film), 0)
+      node.setCacheMaxBytes(capMiB * MiB)
+      t.after(connect())
+      const step = stepMiB * MiB
+      for (let from = 0; from < film.size; from += step) {
+        const got = await ask(node, film, `${from}-${from + step - 1}`)
+        assert.equal(got, step, `the request at ${from / MiB} MiB is answered whole`)
+        await node.enforceCacheCeiling()
+      }
     }
+  )
+}
+
+test(
+  'a player reads into the last part with two requests at once',
+  { timeout: 60_000 },
+  async (t) => {
+    const { node, refs } = await openTv(t, { film: 512 }, { streamServer: true })
+    const { film } = refs
+    const close = await readHttp(node, film, 488, 2) // ahead of the player until the other request ends
+    const from = 472 * BLOB_BLOCK_SIZE
+    assert.equal(
+      await ask(node, film, `${from}-${488 * BLOB_BLOCK_SIZE - 1}`),
+      16 * BLOB_BLOCK_SIZE
+    )
+    await close()
+    assert.ok(node.blobServer.trimPosition(film.blobs).position >= 490 * BLOB_BLOCK_SIZE)
   }
 )
 
@@ -468,6 +494,41 @@ for (const [what, shrink] of Object.entries(lessRoom)) {
     }
     assert.equal(got, BLOB_BLOCK_SIZE, 'a later try plays')
   })
+}
+
+// The index of a small film can start before its last tenth. The web player says that it reads the index.
+for (const through of ['blob server', 'web server']) {
+  test(
+    `a marked index read through the ${through} is no place`,
+    { timeout: 180_000 },
+    async (t) => {
+      const films = { film: 192, idle: 64 }
+      const { node, refs, disk, connect } = await openTv(t, films, { streamServer: true })
+      const { film, idle } = refs
+      const opts = { marks: { 'x-peartube-probe': 'index' } }
+      if (through === 'web server') {
+        const api = createApi({ node, acquirer: null })
+        await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve))
+        t.after(() => new Promise((resolve) => api.close(resolve)))
+        opts.relay = `http://127.0.0.1:${api.address().port}`
+      }
+      const index = 168
+      const core = await node.blobCore(film.blobs)
+      await core.clear(index, 192)
+      core.emit('append') // the engine counts the blocks again
+      await sleep(200)
+      const before = await held(node, film)
+      disk.free = 900 * MiB
+      t.after(connect())
+      assert.equal(await ask(node, film, '0-0'), 1)
+      await askWithoutRoom(node, film, `${index * BLOB_BLOCK_SIZE}-${film.size - 1}`, opts)
+      for (let i = 0; i < 20 && (await held(node, idle)) > 0; i++) await sleep(1000)
+      assert.equal(await held(node, idle), 0, 'the pass ran')
+      await node.enforceCacheCeiling() // to the end of that pass
+      assert.equal(await held(node, film), before, 'the film that nobody watched yet')
+      assert.equal(node.blobServer.trimPosition(film.blobs).position, 1, 'the place is the header')
+    }
+  )
 }
 
 // A player reads the end of the film for its index: after the header when it starts, or later when it seeks. The app's

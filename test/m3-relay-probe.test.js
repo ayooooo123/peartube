@@ -240,6 +240,14 @@ test('Bug 8: Stremio /stream skips remote unplayed probes and safely handles ent
   assert.equal(openRes.streams[0].name, 'PearTube (channel)\n1080p')
   assert.ok(blobHits.length > 0 && blobHits.every(h => h.probe === '1'), 'open entry probes with x-peartube-probe: 1')
 
+  // The web server passes on the web player's `index` mark. `1` is only for its own reads, never from a client.
+  for (const [mark, passed] of [['index', 'index'], ['1', null], ['other', null]]) {
+    blobHits.length = 0
+    const headers = { range: 'bytes=0-0', 'x-peartube-probe': mark }
+    await (await fetch(`${base}/v1/blob?key=${openKey}&blob=1`, { headers })).arrayBuffer()
+    assert.deepEqual(blobHits.map(h => h.probe), [passed], `a client that sends ${mark}`)
+  }
+
   // 4. Locally held entry fast-paths to probe and reports resolution
   blobHits.length = 0
   const localRes = await (await fetch(`${base}/stream/movie/tt8800004.json`)).json()

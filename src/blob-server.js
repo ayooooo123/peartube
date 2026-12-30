@@ -9,7 +9,7 @@ import hypercoreCrypto from 'hypercore-crypto'
 import ByteStream from 'hypercore-byte-stream'
 import b4a from 'b4a'
 import { BLOB_BLOCK_SIZE, isUniform512 } from './protocol.js'
-import { isTailProbe } from './stream-trim.js'
+import { requestPlays } from './stream-trim.js'
 
 const noop = () => {}
 
@@ -57,6 +57,7 @@ function decodeRequest(req) {
     const info = {
       head: req.method === 'HEAD',
       probe: req.headers['x-peartube-probe'] === '1',
+      index: req.headers['x-peartube-probe'] === 'index', // the web player reads the film's index, it plays nothing
       range: parseRange(req.headers.range),
       token: null,
       key: null,
@@ -492,20 +493,22 @@ export function createBlobRangeServer(store, opts = {}) {
       return closeDone
     }
 
-    const plays = !info.probe && !(info.range?.suffix > 0) && !isTailProbe({ total, start, length })
+    const plays = () =>
+      requestPlays(info, { total, start, length }, server.trimPosition(hex)?.position)
     const streamRec = {
       hex,
-      plays,
+      plays: plays(),
       // Also of a look at the end: it can only hold a trim back.
       position: info.probe ? undefined : start,
       abort: () => cleanup(true)
     }
     activeStreams.add(streamRec)
     let served = 0
-    // A refused request counts too: only a trim behind the place it asked for makes room for the next try.
+    // A refused request counts too: only a trim behind the place it asked for makes room for the next try. Asked again
+    // here: a player with several requests open has reached this one only now.
     const leave = () => {
-      if (activeStreams.delete(streamRec) && (served > 0 || refused) && plays)
-        stoppedAt.set(hex, streamRec.position)
+      if (!activeStreams.delete(streamRec) || !(served > 0 || refused)) return
+      if (streamRec.plays || plays()) stoppedAt.set(hex, streamRec.position)
     }
     advanceWindow()
 
@@ -514,7 +517,7 @@ export function createBlobRangeServer(store, opts = {}) {
       served += chunk.byteLength
       // The ceiling keeps a window around `position` and trims behind it when one film alone exceeds the budget.
       if (!info.probe) streamRec.position = start + served
-      if (plays) progress.set(hex, Math.max(progress.get(hex) || 0, streamRec.position))
+      if (streamRec.plays) progress.set(hex, Math.max(progress.get(hex) || 0, streamRec.position))
       advanceWindow()
       if (!res.write(chunk)) rs.pause()
     })

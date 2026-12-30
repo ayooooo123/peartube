@@ -1253,6 +1253,8 @@ export function createApi(state) {
       }
       if (res.destroyed) return
       const headers = req.headers.range ? { range: req.headers.range } : {}
+      // The web player marks its index reads. `1` is only for the relay's own reads.
+      if (req.headers['x-peartube-probe'] === 'index') headers['x-peartube-probe'] = 'index'
       const up = httpRequest(
         {
           host: blobHost(),

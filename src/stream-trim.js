@@ -49,6 +49,13 @@ export function isTailProbe({ total, start, length, place = 0 }) {
   )
 }
 
+// Whether an HTTP request shows where its player is. In the last part of the film only a request that goes on from the
+// player's known `place` does, or at most one block of the web player after it: a jump there may be a look at the index.
+export function requestPlays({ probe, index, range }, { total, start, length }, place) {
+  if (probe || index || range?.suffix > 0) return false
+  return !isTailProbe({ total, start, length }) || start <= place + 2 * 1024 * 1024
+}
+
 // A disk inside the reserve trims every three seconds instead of every fifteen.
 export function trimDue(free, sinceLastMs) {
   return sinceLastMs >= (free < STREAM_RESERVE_BYTES ? 3000 : EVICT_EVERY_MS)

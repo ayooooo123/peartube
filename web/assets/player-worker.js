@@ -610,6 +610,16 @@ async function readResponseWithWatchdog (r, wd, entry, myOpenGen) {
   return total > 0 ? (parts.length === 1 ? parts[0] : concatChunks(parts, total)) : null
 }
 
+// Tells the relay that a read is for the film's index, so its cache does not take it for the viewer's place. Not on
+// another origin: there the header needs a CORS preflight, which a server may refuse.
+function indexHeaders (url, start, end) {
+  const headers = { Range: 'bytes=' + start + '-' + end }
+  try {
+    if (new URL(url, self.origin).origin === self.origin) headers['x-peartube-probe'] = 'index'
+  } catch {}
+  return headers
+}
+
 function startDeferredTailFetch (highPriority) {
   const myOpenGen = openGen
   if (deferredTailLoaded || deferredTailOffset <= 0 || closed || !streamUrl || streamLen <= deferredTailOffset) {
@@ -639,7 +649,7 @@ function startDeferredTailFetch (highPriority) {
         const reqT0 = performance.now()
         try {
           const r = await fetch(streamUrl, {
-            headers: { Range: 'bytes=' + offset + '-' + end },
+            headers: indexHeaders(streamUrl, offset, end),
             priority: 'high',
             signal: attemptCtl.signal
           })
@@ -1079,7 +1089,7 @@ function lookupCachedCue (targetSecs) {
 
 async function fetchCueSlice (url, start, end, signal) {
   const r = await fetch(url, {
-    headers: { Range: 'bytes=' + start + '-' + (end - 1) },
+    headers: indexHeaders(url, start, end - 1),
     priority: 'high',
     signal
   })

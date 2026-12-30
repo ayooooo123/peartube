@@ -156,6 +156,7 @@ class SettingsRoomTest {
         model.vaultStatus.value = VaultStatus(configured = true)
         rule.onNodeWithText("Protect with Biometrics / PIN").assertDoesNotExist()
         rule.onNodeWithText("Lock Vault Now").assertDoesNotExist()
+        show("The key of this vault is not on this phone. Keep your 12 words safe.")
         model.vaultStatus.value = VaultStatus(configured = true, locked = true)
         show("Unlock Vault")
     }

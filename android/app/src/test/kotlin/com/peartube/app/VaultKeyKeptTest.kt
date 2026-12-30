@@ -1,6 +1,8 @@
 package com.peartube.app
 
 import android.app.Application
+import android.app.KeyguardManager
+import android.content.Intent
 import android.os.Looper
 import android.security.keystore.KeyGenParameterSpec
 import androidx.biometric.BiometricManager
@@ -35,10 +37,12 @@ import java.io.OutputStream
 import java.security.Key
 import java.security.KeyStoreSpi
 import java.security.Provider
+import java.security.ProviderException
 import java.security.SecureRandom
 import java.security.Security
 import java.security.cert.Certificate
 import java.security.spec.AlgorithmParameterSpec
+import java.time.Duration
 import java.util.Collections
 import java.util.Date
 import java.util.Enumeration
@@ -88,6 +92,10 @@ class VaultKeyKeptTest {
                     if (params.getString("vmkHex") != vaultKey) throw WorkerException("Could not unlock the vault")
                     locked = false
                     JSONObject().put("status", status()).put("pending", JSONArray())
+                }
+                "vaultLock" -> {
+                    locked = true
+                    status()
                 }
                 "start" -> {
                     // Another call opened the vault while this one started the engine.
@@ -188,7 +196,10 @@ class VaultKeyKeptTest {
             record("listing the keys to remove")
             return Collections.enumeration(keys.keys.toList())
         }
-        override fun engineContainsAlias(alias: String) = alias in keys
+        override fun engineContainsAlias(alias: String): Boolean {
+            if (storeFails) throw ProviderException("Keystore is busy")
+            return alias in keys
+        }
         override fun engineSize() = keys.size
         override fun engineIsKeyEntry(alias: String) = alias in keys
         override fun engineIsCertificateEntry(alias: String?) = false
@@ -243,6 +254,7 @@ class VaultKeyKeptTest {
         private val keys: MutableMap<String, SecretKey> = ConcurrentHashMap()
         private val steps = CopyOnWriteArrayList<Phone>()
         @Volatile private var recording = false
+        @Volatile private var storeFails = false
 
         private val folder: File get() = RuntimeEnvironment.getApplication().noBackupFilesDir
         private val oldFile: File get() = File(folder, "vault-key.bin")
@@ -271,6 +283,7 @@ class VaultKeyKeptTest {
         keys.clear()
         steps.clear()
         recording = false
+        storeFails = false
         Engine.reset()
         Prompt.shown = 0
         Prompt.error = null
@@ -448,6 +461,61 @@ class VaultKeyKeptTest {
             assertTrue("$why: the person sees why", !model.vaultError.value.isNullOrBlank())
             shutDown(model)
         }
+    }
+
+    /** The ways in which the app locked an open vault without being asked. */
+    private fun automaticLocks(): Set<String> {
+        val keyguard = shadowOf(app.getSystemService(KeyguardManager::class.java))
+        val ways = mapOf<String, (AppModel) -> Unit>(
+            "the screen goes off" to {
+                // The model registers its receiver before that field is set, so without this it never hears the screen.
+                AppModel::class.java.getDeclaredField("screenOffReceiverRegistered").apply { isAccessible = true }
+                    .setBoolean(it, false)
+                AppModel::class.java.getDeclaredMethod("registerScreenOffReceiver").apply { isAccessible = true }
+                    .invoke(it)
+                app.sendBroadcast(Intent(Intent.ACTION_SCREEN_OFF))
+            },
+            "the app leaves a locked phone's screen" to {
+                keyguard.setIsDeviceLocked(true)
+                it.onBackground()
+            },
+            "ten minutes in the background" to {
+                it.inForeground = false
+                it.onBackground()
+                shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(DEFAULT_VAULT_AUTO_LOCK_GRACE_MS + 1_000))
+            },
+            "the app comes back after ten minutes" to {
+                AppModel::class.java.getDeclaredField("backgroundedAtMs").apply { isAccessible = true }
+                    .setLong(it, System.currentTimeMillis() - DEFAULT_VAULT_AUTO_LOCK_GRACE_MS)
+                it.onForeground()
+            },
+        )
+        return ways.filter { (_, happen) ->
+            Engine.locked = false
+            val model = start()
+            model.vaultStatus.value = VaultStatus(configured = true)
+            happen(model)
+            shadowOf(Looper.getMainLooper()).idle()
+            keyguard.setIsDeviceLocked(false)
+            model.vaultStatus.value.locked.also {
+                model.onCleared()
+                shutDown(model)
+            }
+        }.keys
+    }
+
+    @Test
+    fun onlyAVaultThatThisPhoneCanOpenAgainLocksByItself() {
+        phoneWithOldVault(locked = false)
+        val all = automaticLocks()
+        assertEquals("control: with the key every way locks: $all", 4, all.size)
+        storeFails = true
+        assertEquals("a Keystore that does not answer is no proof that the key is gone", all, automaticLocks())
+        storeFails = false
+        keys.remove(OLD_ALIAS)
+        assertEquals("the Keystore key is gone", emptySet<String>(), automaticLocks())
+        oldFile.delete()
+        assertEquals("no key was ever here", emptySet<String>(), automaticLocks())
     }
 
     @Test

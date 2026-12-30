@@ -300,8 +300,16 @@ const roundLimitWanted = (() => {
 
 test('Node refuses a slot with too many rounds and unlocks with the next one', () => {
   const dir = mkdtempSync(join(tmpdir(), 'pt-rounds-'))
+  // Key code that hashes from JS would start the rounds, so the hash stops any attempt after 100,000 calls.
+  const { update } = Hash.prototype
+  let calls = 0
+  Hash.prototype.update = function (...args) {
+    if (++calls > 100_000) throw new Error('started the rounds')
+    return update.apply(this, args)
+  }
   try {
     const attempt = (work) => {
+      calls = 0
       try {
         return work()
       } catch (err) {
@@ -311,6 +319,7 @@ test('Node refuses a slot with too many rounds and unlocks with the next one', (
     const fs = { readFileSync, writeFileSync }
     assert.deepEqual(roundLimit({ createVaultManager, ...fs }, dir, attempt), roundLimitWanted)
   } finally {
+    Hash.prototype.update = update
     rmSync(dir, { recursive: true, force: true })
   }
 })

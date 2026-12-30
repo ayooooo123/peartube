@@ -6685,12 +6685,13 @@ function discVaultTurned () {
 }
 const DISC_LOCKED = 'The vault is locked. Unlock it in Channels to see and follow creators.'
 const DISC_UNKNOWN = 'The relay has not said yet if the vault is locked. The page asks again every few seconds.'
+const discUnknown = () => needsToken ? 'Sign in with the access token to see and follow creators.' : DISC_UNKNOWN
 const discIds = list => JSON.stringify((list || []).map(c => c.id))
 // Follows or unfollows. Null when the vault turned meanwhile: the answer is then not to be painted.
 async function changeFollows (path, opts) {
   const locks = vaultLocks
   if (!vaultKnown()) await readVault()
-  if (!vaultKnown()) throw vaultError && vaultError.status === 403 ? vaultError : new Error(DISC_UNKNOWN)
+  if (!vaultKnown()) throw !needsToken && vaultError && vaultError.status === 403 ? vaultError : new Error(discUnknown())
   if (vaultLocked()) throw new Error(DISC_LOCKED)
   if (locks !== vaultLocks) return null
   const turn = discState.turn
@@ -7220,7 +7221,7 @@ function renderDiscoverV2 (force) {
     return
   }
   if (!isBrowse && !known) {
-    gridWrap.replaceChildren(h('p', { class: 'disc-empty' }, DISC_UNKNOWN))
+    gridWrap.replaceChildren(h('p', { class: 'disc-empty' }, discUnknown()))
     return
   }
   if (!isBrowse && vaultLocked()) {

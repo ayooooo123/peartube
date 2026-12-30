@@ -274,6 +274,7 @@ function open({
       body: new Node()
     },
     history: { state: {}, replaceState: () => {} },
+    localStorage: { setItem: () => {} },
     clearInterval: () => {},
     setInterval: (run, ms) => {
       listeners.poll = run
@@ -313,6 +314,7 @@ function open({
     const infoShown = new Map(), infoWatched = new Map()
     const showFindWords = noop, stopSimilarPage = noop, paintBar = noop, scrollBack = noop
     const signInFirst = () => { needsToken = true; return new Error('sign in') }
+    const loadExternalConfig = noop, renderSettings = noop
     ` +
       fn('authHeaders') +
       between('async function api (', '// The button is off') +
@@ -322,6 +324,7 @@ function open({
       between('const playerBlocking = ', 'let settingsLoaded').replace(/^.*\n/, '') +
       between('const hueOf = ', "$('discAsk').onclick") +
       between("$('vaultUnlockPassBtn').onclick", "$('pairStartBtn').onclick") +
+      between("$('authForm').onsubmit", 'showTab()\npaintBoot()') +
       between('events.onmessage = ', 'setInterval(() => { if (tvsOpen()'),
     ctx
   )
@@ -1161,7 +1164,10 @@ for (const [what, answer] of [
     answer(first)
     await first.start()
     assert.deepEqual(first.secrets(), [])
-    assert.match(first.text('discFeedGrid'), /if the vault is locked/)
+    assert.match(
+      first.text('discFeedGrid'),
+      what === '401' ? /^Sign in with the access token/ : /if the vault is locked/
+    )
     assert.equal(first.run('needsToken'), what === '401', 'the sign-in form')
     first.relay.fails = first.relay.raw = null
     first.run('needsToken = false; render()')
@@ -1198,6 +1204,57 @@ test('a page that waits for the sign-in does not load for ever and asks for noth
   await tick()
   assert.deepEqual(p.relay.asked, [])
   assert.doesNotMatch(p.text('discFeedGrid'), /Loading/)
+})
+
+// A relay with an access token, opened by a browser that has none yet.
+async function signedOut() {
+  const p = open()
+  p.run('S.settings = null')
+  p.relay.fails = (path) =>
+    !p.run('token') && (path === STATUS || path === CREATORS || path === FEED) && 401
+  await p.start()
+  return p
+}
+const SIGN_IN = 'Sign in with the access token to see and follow creators.'
+
+test('signed out, Discover asks for the sign-in and names nobody; signing in loads the list', async () => {
+  const p = await signedOut()
+  assert.equal(p.text('discFeedGrid'), SIGN_IN)
+  assert.deepEqual(p.secrets(), [])
+  p.node('tokenInput').value = 'synthetic'
+  await p.run("$('authForm').onsubmit({ preventDefault() {} })")
+  await tick()
+  assertShown(p)
+  assert.doesNotMatch(p.text('discFeedGrid'), /Sign in/)
+})
+
+test('a follow while signed out sends nothing and asks for the sign-in', async () => {
+  const p = await signedOut()
+  await p.follow('3')
+  assert.equal(p.count('POST ' + CREATORS), 0)
+  assert.equal(p.text('discFollowMsg'), SIGN_IN)
+})
+
+test('control: a topic opened while signed out shows its own rows', async () => {
+  const p = await signedOut()
+  p.press('discTopics', 'Music')
+  await tick()
+  assert.match(p.text('discBrowseTitle'), /Music/)
+  assert.match(p.text('discFeedGrid'), /Secret Film 1/)
+  assert.doesNotMatch(p.text('discFeedGrid'), /Sign in/)
+})
+
+test('control: a page that was refused the vault asks again every few seconds, as it says', async () => {
+  const clock = virtualClock()
+  const p = open({ clock })
+  p.run('S.settings = null')
+  vaultFails(403)(p)
+  p.run('render(); refresh()')
+  await clock.until(3_000)
+  const before = p.count(STATUS)
+  assert.match(p.text('discFeedGrid'), /asks again every few seconds/)
+  await clock.until(15_000)
+  assert.equal(p.count(STATUS) - before, 3, 'once per 4-second check')
 })
 
 test('a follow without owner rights sends nothing and says the reason of the relay', async () => {

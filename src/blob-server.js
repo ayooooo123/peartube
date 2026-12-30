@@ -88,7 +88,7 @@ export function createBlobRangeServer(store, opts = {}) {
   const activeStreams = new Set()
   const opening = new Set() // requests whose film is not open yet: { hex, position }
   const progress = new Map() // hex -> farthest byte read
-  const stoppedAt = new Map() // hex -> where the last player of a film stopped: { position, turn }
+  const stoppedAt = new Map() // hex -> where the last player of a film stopped: { start, position, turn }
   let turns = 0 // orders the requests by their arrival, or by the last data they gave
   let listeningPromise = null
   let closingPromise = null
@@ -488,12 +488,16 @@ export function createBlobRangeServer(store, opts = {}) {
     let served = 0
     // A refused request counts too: only a trim behind the place it asked for makes room for the next try. Asked again
     // here: a player with several requests open has reached this one only now. One byte is the web player's note of
-    // where it landed (tellPlace): it counts without an answer. A request that ends late never replaces a newer place.
+    // where it landed (tellPlace): it counts without an answer. A request that ends late replaces a newer place only
+    // when it went on from there: the player had both open.
     const leave = () => {
       if (!activeStreams.delete(streamRec) || !(served > 0 || refused || length === 1)) return
       const { position, turn } = streamRec
-      if (turn < stoppedAt.get(hex)?.turn) return
-      if (streamRec.plays || plays()) stoppedAt.set(hex, { position, turn })
+      const last = stoppedAt.get(hex)
+      const goesOn = last?.position === start && last.start < start
+      if (turn < last?.turn && !goesOn) return
+      if (streamRec.plays || plays())
+        stoppedAt.set(hex, { start, position, turn: Math.max(turn, last?.turn || 0) })
     }
     advanceWindow()
 

@@ -799,6 +799,26 @@ for (const [what, here] of [
   })
 }
 
+test('a second click on one spot keeps the place there when the first read ends last', async (t) => {
+  const { node, refs } = await openTv(t, { film: 512 }, { streamServer: true })
+  const { film } = refs
+  const { blobServer } = node
+  const core = await node.blobCore(film.blobs)
+  const close = await readHttp(node, film, 48, 100)
+  await sleep(500) // it is full: the relay gives it no more
+  await core.clear(48, 56)
+  const at = 48 * BLOB_BLOCK_SIZE
+  const headers = { range: `bytes=${at}-${at}` }
+  const req = http.get(node.streamUrl(film), { headers, agent: false })
+  req.on('error', () => {})
+  while (blobServer.activeStreams < 2) await sleep(10)
+  req.destroy()
+  while (blobServer.activeStreams > 1) await sleep(10)
+  await close()
+  while (blobServer.activeStreams > 0) await sleep(10)
+  assert.equal(blobServer.trimPosition(film.blobs).position, at, 'the second click')
+})
+
 test('a long read that ends after a short one says where the viewer is', async (t) => {
   const { node, refs } = await openTv(t, { film: 512 }, { streamServer: true })
   const { film } = refs

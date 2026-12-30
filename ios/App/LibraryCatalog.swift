@@ -360,12 +360,46 @@ struct LibraryCatalog {
     let artists: [ArtistGroup]
     let tracks: [TrackRow]
 
+    /// Answers made on the first read and kept. A catalog never changes after `build`, and every reload
+    /// makes a new one, so they cannot go stale. Not locked: read the catalog on the main thread only.
+    private final class Kept {
+        var moviesAndSeries: [LibraryTile]?
+        var allVideos: [LibraryTile]?
+        var songs: (keys: Set<String>, signatures: Set<String>)?
+    }
+    private let kept = Kept()
+
     var moviesAndSeries: [LibraryTile] {
-        (movies + series).sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        if let sorted = kept.moviesAndSeries { return sorted }
+        let sorted = (movies + series).sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        kept.moviesAndSeries = sorted
+        return sorted
     }
 
     var allVideos: [LibraryTile] {
-        (movies + series + clips).sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        if let sorted = kept.allVideos { return sorted }
+        let sorted = (movies + series + clips).sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        kept.allVideos = sorted
+        return sorted
+    }
+
+    private var songs: (keys: Set<String>, signatures: Set<String>) {
+        if let songs = kept.songs { return songs }
+        let songs = (
+            keys: Set(tracks.map(\.entry.key)),
+            signatures: Set(tracks.map { "\(CatalogText.fold($0.artist))|\(CatalogText.fold($0.title))" })
+        )
+        kept.songs = songs
+        return songs
+    }
+
+    /// True when the library has this song: the same entry, or the same folded artist and title.
+    func hasSong(_ song: SavedSongRecord) -> Bool {
+        if !song.entryKey.isEmpty && songs.keys.contains(song.entryKey) {
+            return true
+        }
+        let sig = "\(CatalogText.fold(song.artist))|\(CatalogText.fold(song.title))"
+        return sig != "|" && songs.signatures.contains(sig)
     }
 
     func tile(forKey key: String) -> LibraryTile? {

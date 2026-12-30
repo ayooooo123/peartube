@@ -101,6 +101,7 @@ import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerHost
 import com.peartube.app.player.PlayerState
 import com.peartube.app.player.Track
+import com.peartube.app.player.lostVideo
 import com.peartube.app.plural
 import com.peartube.player.tv.MiniPlayer
 import com.peartube.player.tv.TvPlaybackHUD
@@ -1851,6 +1852,7 @@ private fun TvAppRoot(
                 host.place(b.left.roundToInt(), b.top.roundToInt(), b.width.roundToInt(), b.height.roundToInt())
             },
         )
+        if (state.lostVideo) Box(Modifier.fillMaxSize().background(Color.Black))
         if (state.buffering && state.error == null && !externalPlayBusy && !playbackRecovery.active && upNextCountdown == null) {
             CircularProgressIndicator(color = TvWhite, modifier = Modifier.align(Alignment.Center))
         }

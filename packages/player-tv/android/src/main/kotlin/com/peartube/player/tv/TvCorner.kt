@@ -95,6 +95,7 @@ fun TvPlayer.MiniPlayer(
     onClose: () -> Unit,
     onBounds: (left: Int, top: Int, width: Int, height: Int, radiusPx: Float) -> Unit,
     obscured: Boolean = false,
+    videoCovered: Boolean = false,
     browser: @Composable () -> Unit,
 ) {
     val visible = minimized && !obscured

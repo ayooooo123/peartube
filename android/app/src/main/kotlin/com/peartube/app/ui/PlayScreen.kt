@@ -188,6 +188,8 @@ import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerHost
 import com.peartube.app.player.PlayerState
 import com.peartube.app.player.Track
+import com.peartube.app.player.coversVideo
+import com.peartube.app.player.hasFirstFrame
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -768,7 +770,8 @@ fun VideoSessionHost(
     val recovering = videoRecovery.active
     val visibleError = if (recovering) null else error
     val busy = handle != 0L && state.buffering && error == null && !recovering
-    val hasFirstFrame = state.videoWidth != null && (!state.buffering || state.positionMs > 0L)
+    val hasFirstFrame = state.hasFirstFrame
+    val videoCovered = state.coversVideo(error)
     val normalizedChapters = remember(state.chapters, activeExternal?.discoverChapters, state.durationMs) {
         normalizePlaybackChapters(
             containerChapters = state.chapters,
@@ -918,7 +921,7 @@ fun VideoSessionHost(
     if (mode == VideoDisplayMode.Pip) {
         Box(Modifier.fillMaxSize()) {
             Slot(host, Modifier.fillMaxSize(), onBoundsInWindow = null)
-            AnimatedVisibility(!hasFirstFrame && error == null, enter = fadeIn(tween(0)), exit = fadeOut(tween(180))) {
+            AnimatedVisibility(videoCovered, enter = fadeIn(tween(0)), exit = fadeOut(tween(180))) {
                 Box(Modifier.fillMaxSize().background(Color.Black))
             }
         }
@@ -933,8 +936,7 @@ fun VideoSessionHost(
             title = liveEntry.title,
             state = state,
             busy = busy,
-            hasFirstFrame = hasFirstFrame,
-            error = visibleError,
+            videoCovered = videoCovered,
             shown = shown,
             bottomClearance = miniBottomClearance,
             onTogglePlay = ::playPause,
@@ -1371,7 +1373,7 @@ fun VideoSessionHost(
                         model.updateVideoSourceRect(Rect(fitted.left, fitted.top, fitted.right, fitted.bottom))
                     }
                 }
-                androidx.compose.animation.AnimatedVisibility(!hasFirstFrame && error == null, enter = fadeIn(tween(0)), exit = fadeOut(tween(180))) {
+                androidx.compose.animation.AnimatedVisibility(videoCovered, enter = fadeIn(tween(0)), exit = fadeOut(tween(180))) {
                     Box(Modifier.fillMaxSize().background(Color.Black))
                 }
                 overlay()
@@ -2106,8 +2108,7 @@ private fun FloatingVideoMiniPlayer(
     title: String,
     state: PlayerState,
     busy: Boolean,
-    hasFirstFrame: Boolean,
-    error: String?,
+    videoCovered: Boolean,
     shown: Long,
     bottomClearance: Dp,
     onTogglePlay: () -> Unit,
@@ -2124,8 +2125,7 @@ private fun FloatingVideoMiniPlayer(
         aspectRatio = videoAspect,
         playing = state.playing,
         busy = busy,
-        hasFirstFrame = hasFirstFrame,
-        error = error,
+        videoCovered = videoCovered,
         progress = if (length > 0L) (shown.toFloat() / length).coerceIn(0f, 1f) else 0f,
         bottomClearance = bottomClearance,
         onExpand = { model.expandVideo() },
@@ -2147,8 +2147,7 @@ internal fun MiniPlayerContent(
     aspectRatio: Float,
     playing: Boolean,
     busy: Boolean,
-    hasFirstFrame: Boolean,
-    error: String?,
+    videoCovered: Boolean,
     progress: Float,
     bottomClearance: Dp,
     onExpand: () -> Unit,
@@ -2385,7 +2384,7 @@ internal fun MiniPlayerContent(
                 },
         ) {
             Slot(host, Modifier.fillMaxSize(), onBoundsInWindow = null)
-            if (!hasFirstFrame && error == null) {
+            if (videoCovered) {
                 Box(Modifier.fillMaxSize().background(Bg))
             }
 

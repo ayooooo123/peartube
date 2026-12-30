@@ -50,8 +50,8 @@ class MiniPlayerTouchTest {
         activity.setContent {
             CompositionLocalProvider(LocalHapticFeedback provides feedback) {
                 MiniPlayerContent(
-                    host, "Video", 16f / 9f, playing = true, busy = false, hasFirstFrame = true,
-                    error = null, progress = 0.5f, bottomClearance = 12.dp,
+                    host, "Video", 16f / 9f, playing = true, busy = false, videoCovered = false,
+                    progress = 0.5f, bottomClearance = 12.dp,
                     onExpand = { events += "expand" }, onSendToBackground = { events += "background" },
                     onTogglePlay = { events += "toggle" }, onSeekBack = { events += "back" },
                     onSeekForward = { events += "forward" }, onClose = { events += "close" },

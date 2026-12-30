@@ -2571,6 +2571,12 @@ function refreshSettingsView () {
 let vaultAsked = 0, vaultTold = 0
 // Counts the reasons to look at the vault, and the first word on it: see askEmptyAgain.
 let vaultNews = 0
+// Counts the locks: what was asked for before one must not name anyone after it.
+let vaultLocks = 0
+// Why the last read failed. Until the first word on the vault nobody knows if the follow list may be shown. A relay
+// that refuses this page the vault, or has none, refuses it the list too, or has nothing to hide.
+let vaultError = null
+const vaultKnown = () => Boolean(S.vault || needsToken || (vaultError && [403, 404].includes(vaultError.status)))
 const vaultLocked = () => Boolean(S.vault && S.vault.configured && S.vault.locked)
 async function askVault (path, opts, key) {
   const asked = ++vaultAsked
@@ -2586,7 +2592,10 @@ function readVault () {
   clearTimeout(vaultPause)
   vaultPause = 0
   vaultOwed = false
-  vaultRead = askVault('/v1/vault/status').catch(() => null).then(() => {
+  vaultRead = askVault('/v1/vault/status').catch(err => {
+    vaultError = err
+    if (!S.vault && tab === 'discover') renderDiscoverV2(false)
+  }).then(() => {
     vaultRead = null
     vaultPause = setTimeout(() => { vaultPause = 0; if (vaultOwed) readVault() }, VAULT_PAUSE_MS)
   })
@@ -2603,6 +2612,7 @@ function setVault (vault, asked) {
     emptyAsked = false
     discVaultTurned()
   } else if (first && discState.loaded && !discState.creators.length && askEmptyAgain(0)) reloadDiscover()
+  else if (first && tab === 'discover') renderDiscoverV2(false)
 }
 // An empty Discover answer can come from a lock this page never saw, already over. True when there was a reason to
 // look at the vault since the count news was taken, and only once until the vault turns: a busy relay sends many events.
@@ -2623,7 +2633,7 @@ let settingsLoaded = false
 async function loadSettings () {
   try { S.settings = await api('/v1/settings') } catch (err) { void err; S.settings = null }
   try { S.identity = S.settings ? await api('/v1/identity') : null } catch (err) { void err; S.identity = null }
-  if (S.settings) await readVault()
+  if (S.settings && !S.vault) await readVault()
   if (S.settings && !needsToken) loadExternalConfig()
   settingsLoaded = true
   if (tab === 'settings') renderSettings()
@@ -6511,7 +6521,7 @@ const discThumbIO = 'IntersectionObserver' in window ? new IntersectionObserver(
   for (const x of entries) {
     if (x.isIntersecting) {
       discThumbIO.unobserve(x.target)
-      discThumbAsk(x.target.dataset.dthumb)
+      if (x.target.isConnected) discThumbAsk(x.target.dataset.dthumb)
     }
   }
 }, { rootMargin: '300px' }) : null
@@ -6627,20 +6637,35 @@ function reloadDiscover () {
   dropDiscover()
   return loadDiscoverInitial()
 }
-// The vault was locked or unlocked. A locked vault hides who is followed: topic results go too, as they mark followed
-// creators. Drawn also when another place is open, or the names would stay in the hidden page.
-function discVaultTurned () {
+// Everything on the page that can name a followed creator goes at a lock: topic results too, as they mark who is
+// followed, and the last toast, also a dismissed one (one with a button is never from Discover). Drawn also when
+// another place is open, or the names would stay in the hidden page. A film that plays goes on.
+function clearDiscoverAtLock () {
+  vaultLocks++
   dropDiscover()
-  if (vaultLocked()) {
-    discState.browseSeq++
-    Object.assign(discState, { filterCreator: '', mode: 'feed', browseQuery: '', browseCreators: [], browseItems: [], browseErrors: [], browseLoading: false })
-    say('discFollowMsg', '')
-  } else if (tab === 'discover') loadDiscoverInitial()
+  discState.browseSeq++
+  Object.assign(discState, { filterCreator: '', mode: 'feed', browseQuery: '', browseCreators: [], browseItems: [], browseErrors: [], browseLoading: false })
+  say('discFollowMsg', '')
+  $('discFollowInput').value = ''
+  if (!$('toast').classList.contains('has-act')) {
+    dismissToast()
+    $('toast').replaceChildren()
+  }
   renderDiscoverV2(true)
 }
+function discVaultTurned () {
+  if (vaultLocked()) return clearDiscoverAtLock()
+  dropDiscover()
+  if (tab === 'discover') loadDiscoverInitial()
+  else renderDiscoverV2(true)
+}
 const DISC_LOCKED = 'The vault is locked. Unlock it in Channels to see and follow creators.'
+const DISC_UNKNOWN = 'The relay has not said yet if the vault is locked. The page asks again every few seconds.'
+const discIds = list => JSON.stringify((list || []).map(c => c.id))
 // Follows or unfollows. Null when the vault turned meanwhile: the answer is then not to be painted.
 async function changeFollows (path, opts) {
+  if (!vaultKnown()) await readVault()
+  if (!vaultKnown()) throw new Error(DISC_UNKNOWN)
   if (vaultLocked()) throw new Error(DISC_LOCKED)
   const turn = discState.turn
   let res = null
@@ -6653,7 +6678,8 @@ async function changeFollows (path, opts) {
     throw vaultLocked() ? new Error(DISC_LOCKED) : err
   }
   if (turn === discState.turn) return res
-  if (!vaultLocked()) reloadDiscover()
+  // The load after the unlock may hold this change already.
+  if (!vaultLocked() && !(discState.loaded && discIds(res.creators) === discIds(discState.creators))) reloadDiscover()
   return null
 }
 
@@ -6712,8 +6738,8 @@ async function loadDiscoverInitial () {
     if (!discState.creators.length && askEmptyAgain(news)) return reloadDiscover()
     discState.loaded = true
     discState.loadingCreators = false
-    renderDiscoverV2(true)
-    if (discState.creators.length) await loadDiscoverFeed(false)
+    // Draws the creators too: drawn before it, the page would say for a moment that there are no films.
+    await loadDiscoverFeed(false)
   } catch (err) {
     if (turn !== discState.turn) return
     discState.loadingCreators = false
@@ -6819,14 +6845,19 @@ async function acquireDiscoverItem (item, audioOnly, btn) {
   } else if (item.music) {
     payload.music = item.music
   }
+  const locks = vaultLocks
   discState.pendingAcquire.add(item.acquireId)
   renderDiscoverV2(true)
   try {
     await act(btn, async () => {
-      const job = await api('/v1/acquire', { body: payload })
+      let job = null
+      try { job = await api('/v1/acquire', { body: payload }) } catch (err) {
+        if (locks === vaultLocks) throw err
+        return
+      }
       if (!useAudio && item.source === 'youtube') rememberEntrySource(item.acquireId, item.url)
       if (job && job.jobId && !S.jobs.some(j => j.jobId === job.jobId)) S.jobs.unshift(job)
-      toast('Adding “' + item.title + '” to PearTube')
+      if (locks === vaultLocks) toast('Adding “' + item.title + '” to PearTube')
       refresh()
     })
   } finally {
@@ -6841,19 +6872,22 @@ async function openDiscoverWatch (url, meta = {}, startAt = 0, qualityId = '', o
   if (!targetUrl) return
   if (!opts.fromQueue) primeAudioGesture()
   const reqSeq = ++discoverWatchSeq
+  const locks = vaultLocks
+  // A newer press, or a lock since: the answer opens nothing. The film or queue that already plays goes on.
+  const late = () => reqSeq !== discoverWatchSeq || (locks !== vaultLocks && !opts.fromQueue && !opts.keepQueue)
   if (player) showStatus('Loading video…')
   else toast('Loading video…')
   let w
   try {
     w = await api('/v1/discover/watch', { body: { url: targetUrl, ...(qualityId ? { quality: qualityId } : {}) } })
   } catch (err) {
-    if (reqSeq !== discoverWatchSeq) return
+    if (late()) return
     const msg = (err && err.message) || 'Could not load video.'
     if (player) showStatus(msg, true)
     toast(msg)
     return
   }
-  if (reqSeq !== discoverWatchSeq) return
+  if (late()) return
   if (!w || !w.streamUrl) {
     const msg = 'No playable stream found.'
     if (player) showStatus(msg, true)
@@ -6985,21 +7019,26 @@ function discItemState (it) {
 }
 
 let discoverV2Shown = ''
+let discWaitShown = ''
 function renderDiscoverV2 (force) {
   const isBrowse = discState.mode === 'browse'
+  // The follow list stays off the page until the first word on the vault.
+  const known = vaultKnown()
+  const creators = known ? discState.creators : []
   const rawItems = isBrowse ? discState.browseItems : discState.feedItems
   const visibleItems = rawItems.filter(item => {
     if (discState.filterSource && item.source !== discState.filterSource) return false
     if (!isBrowse && discState.filterCreator && item.creatorId !== discState.filterCreator) return false
     return true
   })
-  const errors = isBrowse ? discState.browseErrors : discState.feedErrors
+  const errors = isBrowse ? discState.browseErrors : known ? discState.feedErrors : []
   const itemStates = visibleItems.map(it => it.id + ':' + discItemState(it))
   const sig = JSON.stringify([
+    known, Boolean(vaultError),
     discState.loaded, discState.loadingCreators, discState.unavailable,
     discState.mode, discState.browseQuery, discState.browseLoading, discState.feedLoading,
     discState.filterSource, discState.filterCreator,
-    discState.creators.map(c => c.id + ':' + c.name),
+    creators.map(c => c.id + ':' + c.name),
     discState.browseCreators.map(c => c.id + ':' + (c.followed ? '1' : '0')),
     errors.map(discErrorText),
     itemStates
@@ -7026,7 +7065,7 @@ function renderDiscoverV2 (force) {
   const creatorRow = $('discCreators')
   discThumbsLetGo(creatorRow)
   const creatorEls = []
-  if (discState.creators.length) {
+  if (creators.length) {
     creatorEls.push(h('button', {
       class: 'chip',
       type: 'button',
@@ -7039,7 +7078,7 @@ function renderDiscoverV2 (force) {
         loadDiscoverFeed(false)
       }
     }, 'All creators'))
-    for (const c of discState.creators) {
+    for (const c of creators) {
       const active = !isBrowse && discState.filterCreator === c.id
       const selectBtn = h('button', {
         class: 'disc-creator-btn',
@@ -7083,7 +7122,7 @@ function renderDiscoverV2 (force) {
   redrawKeepingFocus(creatorRow, creatorEls)
 
   const srcRow = $('discSources')
-  const showFilterSources = !discState.unavailable && (discState.creators.length > 0 || isBrowse)
+  const showFilterSources = !discState.unavailable && (creators.length > 0 || isBrowse)
   const showSources = !discState.unavailable
   srcRow.hidden = !showSources
   if (showSources) {
@@ -7112,7 +7151,7 @@ function renderDiscoverV2 (force) {
 
   const browseBar = $('discBrowseBar')
   browseBar.hidden = !isBrowse
-  if (isBrowse) $('discBrowseTitle').textContent = 'Topic: ' + discState.browseQuery
+  $('discBrowseTitle').textContent = isBrowse ? 'Topic: ' + discState.browseQuery : ''
 
   const bcBox = $('discBrowseCreators')
   discThumbsLetGo(bcBox)
@@ -7141,14 +7180,21 @@ function renderDiscoverV2 (force) {
   errBox.textContent = errLines.length ? 'Some sources could not be reached: ' + errLines.join(' · ') : ''
 
   const gridWrap = $('discFeedGrid')
+  const loading = isBrowse ? discState.browseLoading : known ? discState.feedLoading || discState.loadingCreators : !vaultError
+  const wait = discState.unavailable || !loading ? '' : isBrowse ? 'Browsing ' + discState.browseQuery + '…' : 'Loading creator drops…'
+  if (wait && wait === discWaitShown) return
+  discWaitShown = wait
   discThumbsLetGo(gridWrap)
   if (discState.unavailable) {
     gridWrap.replaceChildren(h('p', { class: 'disc-empty' }, 'Creator discovery is not available on this peer.'))
     return
   }
-  if ((isBrowse && discState.browseLoading) || (!isBrowse && (discState.feedLoading || discState.loadingCreators))) {
-    const label = isBrowse ? 'Browsing ' + discState.browseQuery + '…' : 'Loading creator drops…'
-    gridWrap.replaceChildren(h('div', { class: 'slsk-wait' }, h('span', { class: 'slsk-spin', 'aria-hidden': 'true' }), label))
+  if (wait) {
+    gridWrap.replaceChildren(h('div', { class: 'slsk-wait' }, h('span', { class: 'slsk-spin', 'aria-hidden': 'true' }), wait))
+    return
+  }
+  if (!isBrowse && !known) {
+    gridWrap.replaceChildren(h('p', { class: 'disc-empty' }, DISC_UNKNOWN))
     return
   }
   if (!isBrowse && vaultLocked()) {
@@ -7156,7 +7202,7 @@ function renderDiscoverV2 (force) {
       h('button', { class: 'btn', type: 'button', onclick: () => goPlace('#channels', () => $('vaultCard').scrollIntoView({ block: 'center' })) }, 'Open Channels')))
     return
   }
-  if (!isBrowse && !discState.creators.length) {
+  if (!isBrowse && !creators.length) {
     gridWrap.replaceChildren(h('p', { class: 'disc-empty' }, 'Pick a topic above or use Follow creator.'))
     return
   }
@@ -7212,6 +7258,8 @@ $('discBackFeed').onclick = () => {
 
 let discoverShown = ''
 function renderDiscover () {
+  // Beside the list, not after it: the first drawing waits for both.
+  if (!vaultKnown() && !vaultRead && !vaultPause) readVault()
   if (!discState.loaded && !discState.loadingCreators && !discState.unavailable) loadDiscoverInitial()
   renderDiscoverV2(false)
   const shelves = visitedShelves()

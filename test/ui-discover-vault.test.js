@@ -54,12 +54,22 @@ class Node {
     this.classes = new Set()
     this.classList = {
       toggle: (name, on) => (on ? this.classes.add(name) : this.classes.delete(name)),
+      add: (name) => this.classes.add(name),
+      remove: (name) => this.classes.delete(name),
       contains: (name) => this.classes.has(name)
     }
+    this.drawn = []
     this.replaceChildren(...kids)
+    this.isConnected = true
   }
   replaceChildren(...kids) {
+    for (const old of this.kids || []) if (old instanceof Node) old.leave()
     this.kids = kids.flat(9).filter((k) => k !== null && k !== undefined && k !== false)
+    this.drawn.push(this.textContent.trim())
+  }
+  leave() {
+    this.isConnected = false
+    for (const kid of this.kids) if (kid instanceof Node) kid.leave()
   }
   prepend(kid) {
     this.kids.unshift(kid)
@@ -82,6 +92,9 @@ class Node {
   addEventListener() {}
   setAttribute() {}
   focus() {}
+  scrollIntoView() {
+    this.scrolledTo = true
+  }
 }
 
 const creator = (n) => ({
@@ -107,11 +120,32 @@ const STATUS = '/v1/vault/status'
 
 // seals: the relay hides the follow list while its vault is locked, as the apps do. A relay without that rule goes
 // on answering with the names, and the page has to hide them all the same.
-function open({ vault = true, owner = true, seals = true, follows = [1, 2], clock = null } = {}) {
+// io: pictures are asked for when the page's IntersectionObserver says that their box is near, as in a browser.
+function open({
+  vault = true,
+  owner = true,
+  seals = true,
+  follows = [1, 2],
+  clock = null,
+  io = false
+} = {}) {
   const relay = { locked: false, follows: follows.map(creator), asked: [], held: [], hold: null }
   const status = () => ({ configured: vault, locked: vault && relay.locked, slots: [] })
   const hidden = () => seals && relay.locked
   const answer = (path, method, body) => {
+    // The relay keeps Discover and the vault for its owner.
+    if (!owner) return [403, { error: 'only the owner' }]
+    if (path === '/v1/discover/watch') {
+      return [200, { streamUrl: '/s', title: 'Secret Film', creator: { name: 'Secret Creator 1' } }]
+    }
+    if (path === '/v1/discover/browse') {
+      const rows = relay.follows.map((c) => ({ ...c, followed: true }))
+      return [200, { creators: rows, items: [item(1)], errors: [] }]
+    }
+    if (path.startsWith(CREATORS + '/') && method === 'DELETE') {
+      relay.follows = relay.follows.filter((c) => !path.endsWith(encodeURIComponent(c.id)))
+      return [200, { creators: relay.follows }]
+    }
     if (path === STATUS) return [200, status()]
     if (path === '/v1/vault/lock') {
       relay.locked = true
@@ -139,6 +173,8 @@ function open({ vault = true, owner = true, seals = true, follows = [1, 2], cloc
   const fetch = async (url, { method = 'GET', body } = {}) => {
     const path = url.split('?')[0]
     relay.asked.push(method === 'GET' ? path : method + ' ' + path)
+    if (path === STATUS)
+      relay.reading = Math.max(relay.reading || 0, (relay.open = (relay.open || 0) + 1))
     const [code, data] = relay.fails?.(path)
       ? [500, { error: 'made-up failure' }]
       : relay.empty?.(path)
@@ -146,6 +182,7 @@ function open({ vault = true, owner = true, seals = true, follows = [1, 2], cloc
         : answer(path, method, body ? JSON.parse(body) : null)
     if (clock) await new Promise((resolve) => clock.set(resolve, ANSWER_MS))
     if (relay.hold?.(path, method)) await new Promise((resolve) => relay.held.push(resolve))
+    if (path === STATUS) relay.open--
     return {
       status: code,
       ok: code < 400,
@@ -160,12 +197,35 @@ function open({ vault = true, owner = true, seals = true, follows = [1, 2], cloc
   }
   const everything = () => [...nodes.values()].flatMap((n) => [n, ...n.all()])
   const listeners = {}
+  // Every picture address that was made and not given back.
+  const blobs = new Set()
+  const observers = []
+  class IntersectionObserver {
+    constructor(seen) {
+      this.seen = seen
+      this.boxes = new Set()
+      observers.push(this)
+    }
+    observe(box) {
+      this.boxes.add(box)
+    }
+    unobserve(box) {
+      this.boxes.delete(box)
+    }
+  }
   const ctx = vm.createContext({
     $,
     h: (tag, attrs, ...kids) => new Node(attrs || {}, kids),
     fetch,
     URLSearchParams,
-    URL: { createObjectURL: (path) => 'blob:' + path, revokeObjectURL: () => {} },
+    URL: {
+      createObjectURL: (path) => {
+        const url = 'blob:' + path + '#' + relay.asked.length
+        blobs.add(url)
+        return url
+      },
+      revokeObjectURL: (url) => blobs.delete(url)
+    },
     document: {
       visibilityState: 'visible',
       addEventListener: (name, listener) => (listeners[name] = listener),
@@ -178,15 +238,20 @@ function open({ vault = true, owner = true, seals = true, follows = [1, 2], cloc
     setTimeout: clock ? clock.set : () => 0,
     clearTimeout: clock ? clock.clear : () => {}
   })
-  // `window` of the page: no IntersectionObserver, so every picture is asked for at once.
+  // `window` of the page. Without an IntersectionObserver every picture is asked for at once.
+  if (io) ctx.IntersectionObserver = IntersectionObserver
   ctx.window = ctx
   vm.runInContext(
     `const S = { settings: ${owner ? '{}' : 'null'}, vault: null, entries: [], jobs: [], status: {} }
     let token = '', needsToken = false, tab = 'discover', pressing = false, refreshQueued = false, blocked = false
-    const videoQueue = [], events = {}, toasts = []
+    let videoQueue = []
+    const events = {}
     let extCfg = null, extCfgLoaded = false
     const playerBlocking = () => blocked
-    const toast = text => toasts.push(text)
+    let player = null, opened = [], places = [], videoQueueIdx = 0, videoQueueShuffle = false, videoQueueLabel = ''
+    const openPlayer = entry => opened.push(entry.title), primeAudioGesture = () => {}, showStatus = () => {}
+    const clearVideoQueue = () => {}, rememberEntrySource = () => {}
+    const goPlace = (place, then) => { places.push(place); then() }
     const noop = () => {}
     const noticeJobs = noop, restoreMusic = noop, paintBoot = noop, pollMirrors = noop, srcActive = noop
     const askGlobal = async () => {}
@@ -200,8 +265,7 @@ function open({ vault = true, owner = true, seals = true, follows = [1, 2], cloc
     const signInFirst = () => new Error('sign in')
     ` +
       fn('authHeaders') +
-      between('async function api (', 'let toastTimer') +
-      between('const sayTimers = ', '// The button is off') +
+      between('async function api (', '// The button is off') +
       between('async function act (', 'function copyText') +
       between('async function refresh ()', 'let settingsLoaded') +
       between('const hueOf = ', "$('discAsk').onclick") +
@@ -214,6 +278,18 @@ function open({ vault = true, owner = true, seals = true, follows = [1, 2], cloc
     relay,
     run,
     text: (id) => $(id).textContent,
+    node: $,
+    blobs,
+    // The observer reports these boxes as near, also when they have left the page since.
+    boxes: () => observers.flatMap((o) => [...o.boxes]),
+    near: (boxes) => {
+      for (const o of observers) o.seen(boxes.map((target) => ({ target, isIntersecting: true })))
+    },
+    press: (id, label) =>
+      $(id)
+        .all()
+        .find((n) => n.attrs.onclick && n.textContent === label)
+        .attrs.onclick({ currentTarget: null, stopPropagation() {} }),
     comeBack: () => listeners.visibilitychange?.(),
     poll: () => listeners.poll(),
     count: (path) => relay.asked.filter((p) => p === path).length,
@@ -284,7 +360,8 @@ for (const seals of [true, false]) {
     p.event()
     await tick()
     assertShown(p, 'after the unlock')
-    assert.ok(p.secrets().some((s) => s === 'blob:/v1/discover/thumb/film1'))
+    assert.ok(p.secrets().some((s) => s.startsWith('blob:/v1/discover/thumb/film1#')))
+    for (const s of p.secrets()) if (s.startsWith('blob:')) assert.ok(p.blobs.has(s), s)
     assert.deepEqual([p.count(CREATORS), p.count(FEED)], [1, 1])
   })
 
@@ -575,22 +652,290 @@ test('a follow refused for another reason shows the reason of the relay', async 
   assertShown(p)
 })
 
-for (const [who, opts] of [
-  ['without a vault', { vault: false }],
-  ['without owner rights', { owner: false }]
-]) {
-  test(`control: ${who} relay events change nothing on the page`, async () => {
-    const p = open(opts)
-    await p.start()
-    assertShown(p)
-    p.event()
+// ---- Before the first word on the vault.
+for (const locked of [true, false]) {
+  test(`no names before the first vault answer, ${locked ? 'locked' : 'unlocked'}`, async () => {
+    const p = open({ seals: false })
+    p.relay.locked = locked
+    p.relay.hold = (path) => path === STATUS
+    p.run('render()')
     await tick()
-    p.event()
-    await tick()
-    assertShown(p)
-    assert.deepEqual([p.count(CREATORS), p.count(FEED)], [1, 1])
-    assert.equal(p.count(STATUS), opts.owner === false ? 0 : 3, 'one state per refresh, as before')
-    await p.follow('3')
-    assert.match(p.text('discCreators'), /Secret Creator 3/)
+    assert.deepEqual([p.count(STATUS), p.count(CREATORS)], [1, 1], 'both are asked for at once')
+    assert.deepEqual(p.secrets(), [])
+    await p.release()
+    if (locked) assertLocked(p)
+    else assertShown(p)
+    assert.deepEqual([p.count(STATUS), p.count(CREATORS)], [1, 1])
   })
 }
+
+test('while the vault cannot be read, a neutral text and no names; the poll asks again', async () => {
+  const clock = virtualClock()
+  const p = open({ clock, seals: false })
+  p.relay.fails = (path) => path === STATUS
+  p.run('render(); refresh()')
+  for (let at = 1_000; at <= 11_000; at += 1_000) {
+    await clock.until(at)
+    assert.deepEqual(p.secrets(), [], `at ${at} ms`)
+  }
+  assert.match(p.text('discFeedGrid'), /if the vault is locked/)
+  assert.ok(p.count(STATUS) >= 3 && p.count(STATUS) <= 6, `asked ${p.count(STATUS)} times`)
+  p.relay.fails = null
+  await clock.until(18_000)
+  assertShown(p)
+})
+
+test('a follow before the first vault answer paints nothing while the vault cannot be read', async () => {
+  const p = open()
+  p.relay.fails = (path) => path === STATUS
+  await p.start()
+  await p.follow('3')
+  assert.deepEqual(p.secrets(), [])
+  assert.equal(p.count('POST ' + CREATORS), 0)
+})
+
+test('a relay without a vault: the films wait for one vault answer beside the list, no longer', async () => {
+  const clock = virtualClock()
+  const p = open({ clock, vault: false })
+  p.run('render(); refresh()')
+  await clock.until(2 * ANSWER_MS)
+  assertShown(p, 'the list and the vault in one round trip, then the feed')
+})
+
+// ---- A lock clears everything that names a followed creator.
+test('a lock clears the toast, also a dismissed one, and the entered handle', async () => {
+  for (const dismissed of [false, true]) {
+    const p = open()
+    await p.start()
+    p.press('discCreators', '×')
+    await tick()
+    assert.match(p.text('toast'), /Unfollowed Secret Creator 1/)
+    if (dismissed) p.run('dismissToast()')
+    p.node('discFollowInput').value = '@secret'
+    await p.lock()
+    assertLocked(p)
+    assert.equal(p.text('toast'), '')
+    assert.equal(p.node('toast').hidden, true)
+    assert.equal(p.node('discFollowInput').value, '')
+  }
+})
+
+test('a lock keeps a toast with an Undo, which never comes from Discover', async () => {
+  const p = open()
+  await p.start()
+  p.run("toast('Removed a song', { label: 'Undo', onclick: () => {} })")
+  await p.lock()
+  assert.match(p.text('toast'), /Undo/)
+})
+
+test('a lock clears loaded topic rows, their follow marks and the topic name', async () => {
+  const p = open()
+  await p.start()
+  p.press('discTopics', 'Music')
+  await tick()
+  assert.match(p.text('discBrowseCreators'), /Secret Creator 1.*Following/)
+  assert.match(p.text('discBrowseTitle'), /Music/)
+  await p.lock()
+  assertLocked(p)
+  assert.equal(p.text('discBrowseTitle'), '')
+})
+
+test('a topic answer from before the lock paints nothing', async () => {
+  const p = open()
+  await p.start()
+  p.relay.hold = (path) => path === '/v1/discover/browse'
+  p.press('discTopics', 'Music')
+  await tick()
+  await p.lock()
+  await p.release()
+  assertLocked(p)
+  assert.equal(p.run('discState.browseCreators.length + discState.browseItems.length'), 0)
+})
+
+test('an unfollow answer from before the lock paints nothing and says nothing', async () => {
+  const p = open()
+  await p.start()
+  p.relay.hold = (path, method) => method === 'DELETE'
+  p.press('discCreators', '×')
+  await tick()
+  await p.lock()
+  await p.release()
+  assertLocked(p)
+  assert.equal(p.text('toast'), '')
+  assert.equal(p.run('discState.creators.length'), 0)
+})
+
+test('a film asked for before the lock does not open; the next film of a running queue does', async () => {
+  const p = open()
+  await p.start()
+  p.relay.hold = (path) => path === '/v1/discover/watch'
+  p.run("openDiscoverWatch('https://x/1', {})")
+  await tick()
+  await p.lock()
+  await p.release()
+  assert.equal(p.run('opened.length + videoQueue.length'), 0)
+  assert.equal(p.text('toast'), '')
+
+  await p.unlock()
+  p.relay.hold = (path) => path === '/v1/discover/watch'
+  p.run("openDiscoverWatch('https://x/2', {}, 0, '', { fromQueue: true })")
+  await tick()
+  await p.lock()
+  await p.release()
+  assert.equal(p.run('opened.length'), 1, 'the film that plays goes on')
+})
+
+for (const fails of [false, true]) {
+  test(`a save ${fails ? 'refused' : 'accepted'} after the lock says nothing`, async () => {
+    const p = open()
+    await p.start()
+    p.relay.hold = (path) => path === '/v1/acquire'
+    p.relay.fails = (path) => fails && path === '/v1/acquire'
+    p.press('discFeedGrid', 'Add to PearTube')
+    await tick()
+    assert.equal(p.relay.held.length, 1)
+    await p.lock()
+    await p.release()
+    assert.equal(p.text('toast'), '')
+  })
+}
+
+test('a lock gives every picture back, and a late picture is not kept', async () => {
+  const p = open()
+  await p.start()
+  assert.ok(p.blobs.size >= 4)
+  await p.lock()
+  assert.equal(p.blobs.size, 0)
+  p.relay.hold = (path) => path.startsWith('/v1/discover/thumb/')
+  await p.unlock()
+  await p.lock()
+  await p.release()
+  assert.equal(p.blobs.size, 0)
+  assert.equal(p.run('discThumbs.size'), 0)
+})
+
+test('an observer callback from before the lock asks for no picture', async () => {
+  const p = open({ io: true })
+  await p.start()
+  const boxes = p.boxes()
+  assert.ok(boxes.length >= 4)
+  await p.lock()
+  p.relay.asked = []
+  p.near(boxes)
+  await tick()
+  assert.deepEqual(p.relay.asked, [])
+  assert.equal(p.run('discThumbs.size'), 0)
+  await p.unlock()
+  p.near(p.boxes())
+  await tick()
+  assert.ok(p.secrets().some((s) => s.startsWith('blob:')))
+})
+
+test('Open Channels leads to the vault', async () => {
+  const p = open()
+  await p.start()
+  await p.lock()
+  p.press('discFeedGrid', 'Open Channels')
+  assert.equal(p.run('places.join()'), '#channels')
+  assert.ok(p.node('vaultCard').scrolledTo)
+})
+
+// ---- An unlock: one load, drawn once.
+test('an unlock shows loading once, then the films, and never an empty page', async () => {
+  const clock = virtualClock()
+  const p = open({ clock })
+  p.run('render(); refresh()')
+  await clock.until(5_000)
+  p.relay.locked = true
+  p.event()
+  await clock.until(7_500)
+  assertLocked(p)
+  p.relay.asked = []
+  for (const id of ['discFeedGrid', 'discTopics']) p.node(id).drawn = []
+  p.relay.locked = false
+  p.event()
+  // The answer about the vault starts the load, before the page's own refresh, which waits 250 ms.
+  await clock.until(7_500 + ANSWER_MS)
+  assert.equal(p.count(CREATORS), 1)
+  await clock.until(11_900)
+  assertShown(p)
+  const grid = p.node('discFeedGrid').drawn
+  assert.equal(grid.length, 2, grid.join(' / '))
+  assert.match(grid[0], /^Loading/)
+  assert.match(grid[1], /Secret Film 1/)
+  assert.ok(p.node('discTopics').drawn.length <= 3, 'loading, creators, films')
+  assert.deepEqual([p.count(CREATORS), p.count(FEED)], [1, 1])
+})
+
+test('opening the page never shows an empty Discover before the films', async () => {
+  const clock = virtualClock()
+  const p = open({ clock })
+  p.run('render(); refresh()')
+  await clock.until(3_000)
+  const grid = p.node('discFeedGrid').drawn.filter(Boolean)
+  assert.equal(grid.length, 2, grid.join(' / '))
+  assertShown(p)
+})
+
+for (const [what, seen] of [
+  ['already lists it: no second load', true],
+  ['misses it: one more load', false]
+]) {
+  test(`a follow answered after a lock and unlock, the new list ${what}`, async () => {
+    const p = open()
+    await p.start()
+    p.relay.hold = (path, method) => method === 'POST' && path === CREATORS
+    const followed = p.follow('3')
+    await tick()
+    const list = p.relay.follows
+    if (!seen) p.relay.follows = list.slice(0, 2)
+    await p.lock()
+    p.relay.asked = []
+    await p.unlock()
+    p.relay.follows = list
+    await p.release()
+    await followed
+    await tick()
+    assert.match(p.text('discCreators'), /Secret Creator 3/)
+    assert.deepEqual([p.count(CREATORS), p.count(FEED)], seen ? [1, 1] : [2, 2])
+  })
+}
+
+test('one read of the vault at a time, however late its answer', async () => {
+  const p = open()
+  await p.start()
+  p.relay.hold = (path) => path === STATUS
+  for (let i = 0; i < 15; i++) {
+    p.poll()
+    p.event()
+    await tick()
+  }
+  assert.equal(p.relay.reading, 1)
+  await p.release()
+})
+
+test('control: without a vault relay events change nothing on the page', async () => {
+  const p = open({ vault: false })
+  await p.start()
+  assertShown(p)
+  p.event()
+  await tick()
+  p.event()
+  await tick()
+  assertShown(p)
+  assert.deepEqual([p.count(CREATORS), p.count(FEED)], [1, 1])
+  assert.ok(p.count(STATUS) <= 4, 'one state at the start and one per refresh')
+  await p.follow('3')
+  assert.match(p.text('discCreators'), /Secret Creator 3/)
+})
+
+test('control: without owner rights the page asks for the vault once and looks as before', async () => {
+  const p = open({ owner: false })
+  await p.start()
+  p.event()
+  await tick()
+  p.event()
+  await tick()
+  assert.match(p.text('discFeedGrid'), /Pick a topic above/)
+  assert.ok(p.count(STATUS) <= 1)
+})

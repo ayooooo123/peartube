@@ -23,7 +23,8 @@ test('secure-buffer and vault hold unlocked VMK in guarded memory and free on lo
   const vault = createVaultManager(dir)
   const { vmkHex } = vault.setup({
     payload: { masterSeed: '11'.repeat(32) },
-    metadata: { channelKey: '22'.repeat(32) }
+    metadata: { channelKey: '22'.repeat(32) },
+    vmkHex: 'c1'.repeat(32)
   })
   assert.equal(vault.isVmkGuarded(), true, 'unlocked VMK uses guarded memory')
   assert.equal(vault.exportVmkHex(), vmkHex)

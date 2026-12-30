@@ -59,8 +59,19 @@ export async function createAccountSync(ctx) {
 
   const writerCores = new Map()
   const changeListeners = new Set()
-  // An account changed during a device link, and no listener has heard of it yet.
+  // The open account changed while it was not shown, and no listener has heard of it yet.
   let unheard = false
+
+  // The open session, or null while it is not that of the saved identity: a device link still checks its account, or
+  // has just ended.
+  function shownBee() {
+    if (ctx.identity.isLinkOpen()) return null
+    return blindMirror || currentAccountKey === ctx.identity.idVault?.accountKey ? accountBee : null
+  }
+
+  // No pause or lock stops the account.
+  const isUsable = () =>
+    !ctx.life.suspended && !ctx.identity.isVaultLocked() && Boolean(ctx.identity.idVault)
 
   function serial(fn) {
     const next = lifecycle.then(fn)
@@ -71,7 +82,7 @@ export async function createAccountSync(ctx) {
   let flushScheduler = null
 
   function notifyChange() {
-    unheard = ctx.identity.isLinkOpen()
+    unheard = !shownBee() || ctx.life.suspended || ctx.life.closing
     if (unheard) return
     lastSyncAt = Date.now()
     for (const fn of changeListeners) {
@@ -156,6 +167,7 @@ export async function createAccountSync(ctx) {
     accountStore = null
     currentAccountKey = ''
     blindMirror = false
+    unheard = false
     ctx.replication.detachSecondaryStore(st, wk)
     if (wk) wk.destroy()
     if (bee) await bee.close().catch(() => {})
@@ -177,8 +189,9 @@ export async function createAccountSync(ctx) {
     const canBlind = Boolean(hasExplicitMirror && (!idVault || idVault.accountKey !== explicitKey))
     if (!idVault && !canBlind) return closeUnlocked()
     const targetAccKey = canBlind ? explicitKey : idVault.accountKey
-    // `topicSession`: an open that was cancelled half way does not count.
-    if (topicSession && currentAccountKey === targetAccKey && blindMirror === canBlind) return
+    // `topicSession`: an open that was cancelled half way does not count. A link always opens anew, to leave its mark.
+    if (!join && topicSession && currentAccountKey === targetAccKey && blindMirror === canBlind)
+      return
     const epoch = lockEpoch
     const cancelled = () =>
       ctx.life.closing || epoch !== lockEpoch || ctx.identity.idVault !== idVault
@@ -274,7 +287,6 @@ export async function createAccountSync(ctx) {
 
   // Appends to the account that `openSession` opened, or throws.
   async function appendOp({ idVault, bee, accountKey, ensureOpen }, op) {
-    if (ctx.life.suspended) throw new Error('Account sync requires an unlocked vault')
     if (!bee.writable && authPeers.size === 0 && ctx.net.peerConns.size === 0)
       throw new Error('Account sync requires a connected peer to index first write')
     const writerHex = b4a.toString(bee.local.key, 'hex')
@@ -321,8 +333,8 @@ export async function createAccountSync(ctx) {
   const put = (logicalKey, value) => write(logicalKey, value, false)
   const del = (logicalKey) => write(logicalKey, undefined, true)
 
-  // The open session of the identity that is current now. `ensureOpen` throws once a close, a lock, a device link or
-  // another identity ended it.
+  // The open session of the identity that is current now. `ensureOpen` throws once a close, a pause, a lock, a device
+  // link or another identity ended it.
   async function openSession() {
     ctx.identity.assertNoLink()
     if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) throw new Error('Vault is locked')
@@ -332,7 +344,7 @@ export async function createAccountSync(ctx) {
     const ensureOpen = () => {
       ctx.identity.assertNoLink()
       if (ctx.life.closing) throw new Error('Node closing')
-      if (ctx.identity.isVaultLocked() || !ctx.identity.idVault || !bee || accountBee !== bee)
+      if (!isUsable() || !bee || accountBee !== bee)
         throw new Error('Account sync unavailable while locked or suspended')
       if (ctx.identity.idVault !== idVault) throw new Error('Account changed meanwhile')
     }
@@ -460,8 +472,6 @@ export async function createAccountSync(ctx) {
   async function status() {
     await lifecycle
     let recordCount = 0
-    // The account that a device link still checks is not shown.
-    const shownBee = () => (ctx.identity.isLinkOpen() ? null : accountBee)
     const bee = shownBee()
     if (bee) {
       await applied(bee).catch(() => {})
@@ -491,12 +501,7 @@ export async function createAccountSync(ctx) {
 
   const canFlush = () =>
     Boolean(
-      accountBee &&
-      (accountBee.writable || authPeers.size > 0) &&
-      !ctx.life.closing &&
-      !ctx.life.suspended &&
-      !ctx.identity.isVaultLocked() &&
-      ctx.identity.idVault
+      accountBee && (accountBee.writable || authPeers.size > 0) && !ctx.life.closing && isUsable()
     )
 
   const { scheduleFlush } = createAccountFlush(ctx, { canFlush, put, del })
@@ -525,11 +530,12 @@ export async function createAccountSync(ctx) {
   const resume = () =>
     serial(() => openUnlocked({ resuming: true })).then(() => (canFlush() ? scheduleFlush() : null))
   return {
-    // Resolves with the key of the account whose session is open now, '' for none. The end of a device link calls it.
+    // Resolves with the key of the account whose session is open now, '' for none and in a pause. The end of a device
+    // link calls it.
     open: (opts) =>
       serial(() => openUnlocked(opts)).then(() => {
         if (unheard && accountBee) notifyChange()
-        return currentAccountKey
+        return ctx.life.suspended ? '' : currentAccountKey
       }),
     suspend: () => serial(() => closeUnlocked()),
     resume,

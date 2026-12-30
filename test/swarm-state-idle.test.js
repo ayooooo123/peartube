@@ -312,6 +312,7 @@ test('the first query is as old as the join, and no start is known without the f
   })
   const [first, second] = ['11'.repeat(32), '22'.repeat(32)]
   api.lookupContent(first)
+  assert.equal(typeof api.lookupStartedAt, 'function', 'the network says when a lookup started')
   assert.equal(api.lookupStartedAt(first), 1_000_000, 'the time before the join')
   discovery = undefined
   api.lookupContent(second)

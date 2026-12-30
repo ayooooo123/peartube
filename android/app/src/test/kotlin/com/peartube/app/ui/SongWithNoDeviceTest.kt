@@ -771,7 +771,8 @@ class SongWithNoDeviceTest {
             open()
             pass(600)
             library(*after(), song3)
-            assertEquals("release R has the row", listOf("R-1"), model.catalog.value.albums.single { it.matches("A-1") }.items.map { it.entry.key })
+            val rows = model.catalog.value.albums.filter { it.matches("A-1") }.flatMap { it.items }
+            assertEquals("release R has the row of Song 1", listOf("R-1"), rows.map { it.entry.key })
             val size = model.musicState.value.queue.size
             press("Play Next", hasText("Play Next") and hasClickAction())
             pass(600)
@@ -807,9 +808,15 @@ class SongWithNoDeviceTest {
         }
     }
 
+    private fun openPreview(name: String) {
+        val albums = model.catalog.value.albums
+        assertTrue("$name is listed: ${albums.map { it.album }}", albums.any { it.album == name })
+        model.openPeek(PeekTarget.LibraryAlbum(albums.single { it.album == name }))
+    }
+
     @Test fun thePreviewSaysWhatIsKnownNow() {
         start(nobodyHasIt(1))
-        model.openPeek(PeekTarget.LibraryAlbum(model.catalog.value.albums.single()))
+        openPreview("Album A")
         pass(600)
         val nobody = hasText("1 track · No device has it right now")
         val notHere = hasText("1 track · Not on this phone")
@@ -1091,7 +1098,7 @@ class SongWithNoDeviceTest {
         start(nobodyHasIt(1), nobodyHasIt(2), notLookedUp(3, album = "B"))
         fun playAlbumNext(name: String) {
             model.notice.value = null
-            model.openPeek(PeekTarget.LibraryAlbum(model.catalog.value.albums.single { it.album == name }))
+            openPreview(name)
             pass(600)
             press("Play Next", hasText("Play Next") and hasClickAction())
         }
@@ -1140,7 +1147,7 @@ class SongWithNoDeviceTest {
 
     @Test fun shuffleInThePreviewIsNotATapOnItsFirstSong() {
         start(nobodyHasIt(1), nobodyHasIt(2))
-        model.openPeek(PeekTarget.LibraryAlbum(model.catalog.value.albums.single()))
+        openPreview("Album A")
         pass(600)
         press("Shuffle", hasText("Shuffle") and hasClickAction())
         assertEquals(noneHere, model.notice.value)

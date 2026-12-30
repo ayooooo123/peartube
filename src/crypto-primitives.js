@@ -29,9 +29,15 @@ export function hmacSha256(key, data) {
 // PBKDF2-HMAC-SHA256: node:crypto's own on Node, worklet/crypto's on Bare. Both give the same key as Rust.
 export function pbkdf2Sha256(password, salt, iterations = DEFAULT_PBKDF2_ITERATIONS, dkLen = 32) {
   const iters = Math.max(1, Math.floor(Number(iterations) || DEFAULT_PBKDF2_ITERATIONS))
-  const pwd = typeof password === 'string' ? b4a.from(password) : password
+  // The salt first: a bad one throws before a copy of the passphrase exists.
   const saltBuf = typeof salt === 'string' ? b4a.from(salt, 'hex') : salt
-  return pbkdf2Sync(pwd, saltBuf, iters, dkLen, 'sha256')
+  const pwd = typeof password === 'string' ? b4a.from(password) : password
+  try {
+    return pbkdf2Sync(pwd, saltBuf, iters, dkLen, 'sha256')
+  } finally {
+    // Only the copy made here. A buffer passed in belongs to the caller.
+    if (pwd !== password) pwd.fill(0)
+  }
 }
 
 export function bufEqual(a, b) {

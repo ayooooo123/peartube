@@ -7,6 +7,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import b4a from 'b4a'
 import { pbkdf2Sha256 } from '../src/crypto-primitives.js'
 import { createVaultManager } from '../src/vault.js'
 
@@ -117,26 +118,129 @@ test('an extra round does not hash the passphrase blocks again', () => {
   assert.equal(calls, 0, 'Node: rounds hashed from JS')
 })
 
-test('Bare leaves no passphrase block or hash state in memory', () => {
-  const left = underBare(
+test('Bare wipes every buffer with key material, after a key, an error and a nested call', () => {
+  const password = 'correct horse'
+  const other = 'other passphrase'
+  const salt = 'ab'.repeat(32)
+  const otherSalt = 'cd'.repeat(32)
+  const got = underBare(
     `const { default: sodium } = await import('sodium-native')
+     const { default: b4a } = await import('b4a')
      const { pbkdf2Sha256 } = await import('./src/crypto-primitives.js')
-     const secrets = new Set()
-     const { crypto_hash_sha256_init: init, crypto_hash_sha256_update: update } = sodium
-     sodium.crypto_hash_sha256_init = (state) => {
-       secrets.add(state)
-       init(state)
+     const { password, other, salt, otherSalt } = input
+     const hex = (buf) => b4a.toString(buf, 'hex')
+     const owned = b4a.from(password)
+
+     // Every buffer the key code makes. What is not zero at the end was left in memory.
+     let made = []
+     for (const name of ['alloc', 'from', 'concat']) {
+       const make = b4a[name]
+       b4a[name] = (...args) => {
+         const buf = make(...args)
+         made.push(buf)
+         return buf
+       }
      }
-     sodium.crypto_hash_sha256_update = (state, data) => {
-       secrets.add(state)
-       if (data.byteLength <= 32 || data.byteLength === 64) secrets.add(data)
-       update(state, data)
+     // Each HMAC ends two hashes, so it is two of these calls.
+     const final = sodium.crypto_hash_sha256_final
+     let calls = 0
+     let at = 0
+     let act = null
+     sodium.crypto_hash_sha256_final = (state, out) => {
+       if (++calls === at) act()
+       final(state, out)
      }
-     pbkdf2Sha256('correct horse', 'ab'.repeat(32), 3)
-     return { seen: secrets.size, dirty: [...secrets].filter((buf) => buf.some((byte) => byte)).length }`
+     const fail = () => {
+       throw new Error('stopped in the middle')
+     }
+     const run = (work, stopAt = 0, action = null) => {
+       made = []
+       calls = 0
+       at = stopAt
+       act = action
+       let result
+       try {
+         result = hex(work())
+       } catch (err) {
+         result = err.message
+       }
+       const left = made.filter((buf) => buf.some((byte) => byte)).map(hex)
+       return { result, left: [...new Set(left)].sort() }
+     }
+     const derive = () => pbkdf2Sha256(password, salt, 3, 64)
+
+     // Call 10 is in the second round of the second block: the first 32 bytes are done.
+     const inMiddle = 10
+     const nested = {}
+     return {
+       key: run(derive),
+       error: run(derive, inMiddle, fail),
+       badSalt: run(() => pbkdf2Sha256(password, 'zz', 3, 64)),
+       nestedKey: run(derive, inMiddle, () => {
+         nested.key = hex(pbkdf2Sha256(other, otherSalt, 3, 64))
+       }),
+       nestedError: run(derive, inMiddle, () => {
+         at = calls + inMiddle
+         act = fail
+         try {
+           pbkdf2Sha256(other, otherSalt, 3, 64)
+         } catch (err) {
+           nested.error = err.message
+         }
+       }),
+       nested,
+       owned: [run(() => pbkdf2Sha256(owned, salt, 3, 64)).result, hex(owned)],
+       ownedError: [run(() => pbkdf2Sha256(owned, salt, 3, 64), inMiddle, fail).result, hex(owned)]
+     }`,
+    { password, other, salt, otherSalt }
   )
-  assert.ok(left.seen > 0)
-  assert.equal(left.dirty, 0)
+
+  const openssl = (pass, saltHex) =>
+    pbkdf2Sync(pass, Buffer.from(saltHex, 'hex'), 3, 64, 'sha256').toString('hex')
+  const key = openssl(password, salt)
+  const otherKey = openssl(other, otherSalt)
+  // The salt is public, and so is the salt with the number of the last block.
+  const open = [salt, salt + '00000002']
+  const otherOpen = [otherSalt, otherSalt + '00000002']
+  const stopped = 'stopped in the middle'
+  assert.deepEqual(got.key, { result: key, left: [...open, key].sort() })
+  assert.deepEqual(got.error, { result: stopped, left: open })
+  assert.deepEqual(got.badSalt.left, [])
+  assert.deepEqual(got.nestedKey, {
+    result: key,
+    left: [...open, key, ...otherOpen, otherKey].sort()
+  })
+  assert.deepEqual(got.nestedError, { result: key, left: [...open, key, ...otherOpen].sort() })
+  assert.deepEqual(got.nested, { key: otherKey, error: stopped })
+  assert.deepEqual(got.owned, [key, hex(password)])
+  assert.deepEqual(got.ownedError, [stopped, hex(password)])
+})
+
+test('Node wipes its copy of the passphrase and leaves the buffer of a caller alone', () => {
+  const copies = []
+  const { from } = b4a
+  b4a.from = (...args) => {
+    const buf = from(...args)
+    if (args[0] === 'correct horse') copies.push(buf)
+    return buf
+  }
+  const owned = Buffer.from('correct horse')
+  try {
+    pbkdf2Sha256('correct horse', 'ab'.repeat(32), 3)
+    assert.throws(() => pbkdf2Sha256('correct horse', 'ab'.repeat(32), 3, 1.5), RangeError)
+    pbkdf2Sha256(owned, 'ab'.repeat(32), 3)
+    assert.throws(() => pbkdf2Sha256(owned, 'ab'.repeat(32), 3, 1.5), RangeError)
+  } finally {
+    b4a.from = from
+  }
+  assert.deepEqual(
+    copies.map((buf) => [buf.byteLength, buf.every((byte) => byte === 0)]),
+    [
+      [13, true],
+      [13, true]
+    ]
+  )
+  assert.equal(owned.toString(), 'correct horse')
 })
 
 test('a vault made by the old key code opens under Node and Bare, and a wrong passphrase does not', () => {

@@ -72,6 +72,9 @@ exports.pbkdf2Sync = function pbkdf2Sync(password, salt, iterations, keylen, dig
       out.set(tBytes.subarray(0, keylen - offset), offset)
     }
     return out
+  } catch (err) {
+    out.fill(0)
+    throw err
   } finally {
     for (const secret of [pad, inner, outer, state, uBytes, tBytes]) sodium.sodium_memzero(secret)
   }

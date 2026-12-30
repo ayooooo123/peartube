@@ -1632,7 +1632,8 @@ impl TvReceiverApp {
                         if this
                             .update_in(cx, |this, window, cx| {
                                 this.report_now(cx);
-                                if ended {
+                                // A seek may have started the film again since the event.
+                                if ended && this.player.as_ref().is_some_and(|p| p.state().ended) {
                                     this.finish_ended(window, cx);
                                 }
                             })
@@ -1655,7 +1656,7 @@ impl TvReceiverApp {
             cx.spawn(async move |this, cx| {
                 while let Some(ev) = events.next().await {
                     if matches!(ev, Event::Ended) {
-                        let _ = this.update(cx, |this, cx| this.music_step(1, cx));
+                        let _ = this.update(cx, |this, cx| this.music_ended(cx));
                     }
                 }
             })
@@ -1664,12 +1665,20 @@ impl TvReceiverApp {
         }
     }
 
+    /// Goes to the next song, unless a seek has started this one again since
+    /// its `Ended` event.
+    fn music_ended(&mut self, cx: &mut Context<Self>) {
+        if self.music.player.as_ref().is_some_and(|p| p.state().ended) {
+            self.music_step(1, cx);
+        }
+    }
+
     pub(crate) fn music_step(&mut self, delta: isize, cx: &mut Context<Self>) {
         if let Some(mut events) = self.music.advance(delta) {
             cx.spawn(async move |this, cx| {
                 while let Some(ev) = events.next().await {
                     if matches!(ev, Event::Ended) {
-                        let _ = this.update(cx, |this, cx| this.music_step(1, cx));
+                        let _ = this.update(cx, |this, cx| this.music_ended(cx));
                     }
                 }
             })

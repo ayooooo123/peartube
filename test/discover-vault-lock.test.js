@@ -15,7 +15,6 @@ import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createDiscover } from '../src/discover.js'
-import { createRelayDiscover } from '../src/relay-discover.js'
 import { createVaultManager } from '../src/vault.js'
 import { startRelay } from './e2e_unified/lib/relay-harness.mjs'
 
@@ -266,21 +265,27 @@ test('a follow under a locked vault is refused with the reason and the way out',
   assert.throws(() => app.discover.unfollowCreator(creator(1).id), refusal)
 })
 
+async function relayDiscover(options) {
+  const file = new URL('../src/relay-discover.js', import.meta.url)
+  assert.ok(existsSync(file), 'the relay has its own vault rules for Discover')
+  return (await import(file.href)).createRelayDiscover(options)
+}
+
 test('a relay whose vault file cannot be read shows and takes no follow', async (t) => {
   const dir = tempDir(t)
   savePlain(dir, 1)
   writeFileSync(join(dir, 'vault.enc'), '{"v":1,"nonce":')
-  const discover = createRelayDiscover({ storage: dir, state: { node: null }, ubitConfigDir: dir })
+  const discover = await relayDiscover({ storage: dir, state: { node: null }, ubitConfigDir: dir })
   assert.deepEqual(names(discover.listCreators().creators), [])
   await assert.rejects(discover.followCreator(creator(2)), { status: 503 })
   assert.deepEqual(readableNames(dir), ['discover.json'], 'the list on disk is left alone')
 })
 
-test('a replaced relay node no longer changes the follow list', (t) => {
+test('a replaced relay node no longer changes the follow list', async (t) => {
   const dir = tempDir(t)
   savePlain(dir, 1)
   const state = { node: null }
-  const discover = createRelayDiscover({ storage: dir, state, ubitConfigDir: dir })
+  const discover = await relayDiscover({ storage: dir, state, ubitConfigDir: dir })
   const fakeNode = () => {
     const on = {}
     return {

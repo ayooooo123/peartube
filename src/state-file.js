@@ -470,42 +470,12 @@ function cleanupTempFile(tmpPath) {
   return null
 }
 
-// Replaces a file: a flushed sibling temp file, an atomic rename, a flushed folder. With `check`, the temp file must
-// first read back as written and pass it. The error says in `replaced` if the new file is in place all the same.
-function replaceFile(filePath, payload, mode, check = null) {
-  tmpCounter += 1
-  const tmpPath = `${filePath}.tmp.${process.pid}.${tmpCounter}`
-  let fd = -1
-  let replaced = false
-  try {
-    fd = openSync(tmpPath, 'wx', mode === null ? 0o666 : mode)
-    writeAllSync(fd, payload)
-    fsyncSync(fd)
-    closeSync(fd)
-    fd = -1
-    if (mode !== null) chmodSync(tmpPath, mode)
-    if (check && !(readFileSync(tmpPath, 'utf8') === payload && check(JSON.parse(payload)))) {
-      throw new Error('The new file does not read back as written')
-    }
-    renameSync(tmpPath, filePath)
-    replaced = true
-    syncParentDir(dirname(filePath))
-  } catch (err) {
-    if (fd !== -1) closeSync(fd)
-    cleanupTempFile(tmpPath)
-    const failure = new StateFileError(
-      'STATE_FILE_WRITE_FAILED',
-      `Failed to write state file ${filePath}: ${err?.message || String(err)}`,
-      { filePath, cause: err }
-    )
-    throw Object.assign(failure, { replaced })
-  }
-}
-
 /**
  * Durably writes a JSON state file via sibling temp file, fsync, atomic rename, and parent dir fsync.
  * Refuses to write when a prior load failed for this path (`STATE_FILE_BLOCKED`) or when an
  * existing file at the destination path is unreadable (`STATE_FILE_UNREADABLE`).
+ * With `check`, the temp file must first read back as written and pass it. The error says in `replaced` if the new
+ * file is in place all the same.
  */
 export function writeJsonState(filePath, value, { mode = null, spaces = 2, check = null } = {}) {
   const key = stateKey(filePath)
@@ -539,23 +509,40 @@ export function writeJsonState(filePath, value, { mode = null, spaces = 2, check
   }
   payload += '\n'
 
-  mkdirSync(dirname(filePath), { recursive: true })
-  replaceFile(filePath, payload, mode, check)
-  blockedPaths.delete(key)
-  explicitlyCleared.delete(key)
-}
+  const dir = dirname(filePath)
+  mkdirSync(dir, { recursive: true })
 
-/**
- * Puts a private state file back as a snapshot saw it: its bytes, whatever they are, or no file. The error says in
- * `replaced` if that is done all the same, and only the folder was not flushed.
- */
-export function restoreStateFile(filePath, raw) {
-  if (raw) return replaceFile(filePath, raw, 0o600)
-  const failure = cleanupTempFile(filePath)
-  if (failure) throw failure
+  tmpCounter += 1
+  const tmpPath = `${filePath}.tmp.${process.pid}.${tmpCounter}`
+  let fd = -1
+  let replaced = false
   try {
-    syncParentDir(dirname(filePath))
+    fd = openSync(tmpPath, 'wx', mode === null ? 0o666 : mode)
+    writeAllSync(fd, payload)
+    fsyncSync(fd)
+    closeSync(fd)
+    fd = -1
+    if (mode !== null) {
+      chmodSync(tmpPath, mode)
+    }
+    if (check && !(readFileSync(tmpPath, 'utf8') === payload && check(JSON.parse(payload)))) {
+      throw new Error('The new file does not read back as written')
+    }
+    renameSync(tmpPath, filePath)
+    replaced = true
+    syncParentDir(dir)
+    blockedPaths.delete(key)
+    explicitlyCleared.delete(key)
   } catch (err) {
-    throw Object.assign(err, { replaced: true })
+    if (fd !== -1) {
+      closeSync(fd)
+    }
+    cleanupTempFile(tmpPath)
+    const failure = new StateFileError(
+      'STATE_FILE_WRITE_FAILED',
+      `Failed to write state file ${filePath}: ${err?.message || String(err)}`,
+      { filePath, cause: err }
+    )
+    throw Object.assign(failure, { replaced })
   }
 }

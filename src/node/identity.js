@@ -1,7 +1,6 @@
 import b4a from 'b4a'
 import sodium from 'sodium-native'
 import { join } from 'node:path'
-import { existsSync, readFileSync } from 'node:fs'
 import {
   deriveIdentityFromSeed,
   formatAccessUri,
@@ -11,7 +10,7 @@ import {
   validateMnemonic
 } from '../mnemonic.js'
 import { HEX64 } from '../protocol.js'
-import { readJsonState, restoreStateFile, writeJsonState } from '../state-file.js'
+import { readJsonState, writeJsonState } from '../state-file.js'
 import { createVaultManager, resolveSetupSlot } from '../vault.js'
 import { logger } from '#logger'
 import { markStorageFormat, openIdentityFolder, requireVaultSeed } from './storage-format.js'
@@ -44,6 +43,9 @@ function parseOptionalSeed({ masterSeed = '', mnemonic = '' } = {}, strict = fal
   return seedHexFromMnemonic(cleanPhrase)
 }
 
+const lockedError = () =>
+  Object.assign(new Error('vault_locked'), { code: 'vault_locked', status: 423 })
+
 export function createIdentity({
   storage,
   mnemonic: mnemonicOpt = null,
@@ -56,7 +58,7 @@ export function createIdentity({
   // Private 0600 identity/vault storage beside settings.json: holds ONLY the derived 32-byte masterSeed
   // and subscriber epoch passes, never the 12-word phrase and never in Corestore.
   const identityFile = join(storage, 'identity.json')
-  let vault = createVaultManager(storage)
+  const vault = createVaultManager(storage)
   const lockListeners = new Set()
   const unlockListeners = new Set()
   const setupListeners = new Set()
@@ -85,11 +87,15 @@ export function createIdentity({
     foundedKey = vaultMeta.founded
   }
   // Channels this device founded before `foundedKey` replaced them; same-store migration still imports their items.
-  let formerFounded = new Set(saved.formerFounded || [])
+  const formerFounded = new Set(saved.formerFounded || [])
   const founderRecord = () => ({ founded: foundedKey || '', formerFounded: [...formerFounded] })
   let dirty = false
   // identity.json holds a readable seed, or the write that empties it is not surely on disk.
   let seedReadable = Boolean(parseOptionalSeed(saved, false))
+  // The device link being checked, with the account `before` it. The new account is only in memory until its commit.
+  let link = null
+  // Channels of the accounts that a switch replaced: identity.json can still hold the seed of one.
+  const leftChannels = new Set()
 
   if (vault.isConfigured()) {
     if (vaultKey) {
@@ -138,13 +144,27 @@ export function createIdentity({
     seedReadable = Boolean(payload.masterSeed)
   }
 
-  // Empties the readable seed if it is the vault's own, or `spent`. Another seed has no other copy, so it stays.
-  function emptyReadableSeed(spent = (seed) => seed === currentSeedHex) {
+  function assertNoLink(
+    message = 'Another device link is still being checked. Try again in a moment.'
+  ) {
+    if (link) throw Object.assign(new Error(message), { code: 'seed_switch_in_progress' })
+  }
+
+  function isSpentSeed(seedHex) {
+    if (seedHex === currentSeedHex) return true
+    const account = deriveIdentityFromSeed(seedHex)
+    const left = leftChannels.has(account.channelKey)
+    account.zeroize()
+    return left
+  }
+
+  // Empties the readable seed of the open account, or of one it replaced. Another seed has no other copy, so it stays.
+  function emptyReadableSeed() {
     const left = seedReadable
       ? readJsonState(identityFile, { onMissing: () => ({}), quarantine: false })
       : {}
     const seed = parseOptionalSeed(left, false)
-    const kept = seed && !spent(seed)
+    const kept = seed && !isSpentSeed(seed)
     if (kept) logger.warn('[vault] identity.json keeps a readable seed that is not in the vault')
     writePlaintextIdentity({
       masterSeed: kept ? seed : '',
@@ -154,7 +174,9 @@ export function createIdentity({
   }
 
   // Throws when identity.json or vault.enc cannot be written: a seed or pass the caller believes is saved must be.
+  // The error says in `replaced` if the first of them is in place all the same.
   function saveIdentity() {
+    assertNoLink()
     if (vault.isConfigured()) {
       if (vault.isLocked()) throw new Error('Vault is locked')
       vault.saveUnlocked(
@@ -166,7 +188,11 @@ export function createIdentity({
           sealPublicKey: idVault?.sealPublicKey || vault.metadata()?.sealPublicKey || ''
         }
       )
-      emptyReadableSeed()
+      try {
+        emptyReadableSeed()
+      } catch (err) {
+        throw Object.assign(err, { replaced: true })
+      }
       dirty = false
       return
     }
@@ -194,6 +220,9 @@ export function createIdentity({
   }
 
   function setupVault(opts = {}) {
+    assertNoLink(
+      'A device link is in progress, so no vault was made. Try again when it has finished.'
+    )
     if (vault.isLocked()) throw new Error('Unlock the existing vault before changing it')
     const hadIdentity = Boolean(idVault)
     const wasDirty = dirty
@@ -241,6 +270,7 @@ export function createIdentity({
 
   function unlockVault(creds = {}) {
     const payload = vault.unlock(creds)
+    dropLink()
     const nextSeed = requireVaultSeed(vault, parseOptionalSeed(payload, false))
     if (idVault) idVault.zeroize()
     currentSeedHex = nextSeed
@@ -275,6 +305,7 @@ export function createIdentity({
         // ast-grep-ignore: js-no-empty-catch -- listener errors must not leave secret keys in RAM
       } catch {}
     }
+    dropLink()
     idVault?.zeroize()
     idVault = null
     currentSeedHex = ''
@@ -285,12 +316,14 @@ export function createIdentity({
   }
 
   function addVaultSlot(slotOpts) {
+    assertNoLink()
     const added = vault.addSlot(slotOpts)
     onUpdate?.()
     return added
   }
 
   function removeVaultSlot(slotId, opts) {
+    assertNoLink()
     const res = vault.removeSlot(slotId, opts)
     onUpdate?.()
     return res
@@ -300,33 +333,49 @@ export function createIdentity({
     return vault.sealPending(record, idVault?.sealPublicKey || '')
   }
 
-  function switchMasterSeed(seedHex) {
-    if (vault.isLocked()) throw new Error('Vault is locked')
+  // Opens an account in memory only, and returns the one before it. The same account stays as it is.
+  function openSeed(seedHex) {
     const cleanSeed = parseOptionalSeed({ masterSeed: seedHex }, true)
-    if (idVault && cleanSeed === currentSeedHex) {
-      if (dirty) saveIdentity()
-      return idVault
-    }
-    const nextVault = deriveIdentityFromSeed(cleanSeed)
     const before = { currentSeedHex, idVault }
-    currentSeedHex = cleanSeed
-    idVault = nextVault
-    let unflushed = null
+    if (!idVault || cleanSeed !== currentSeedHex) {
+      idVault = deriveIdentityFromSeed(cleanSeed)
+      currentSeedHex = cleanSeed
+    }
+    return before
+  }
+
+  function goBack(before) {
+    if (idVault !== before.idVault) idVault?.zeroize()
+    ;({ currentSeedHex, idVault } = before)
+  }
+
+  // Saves the account that `openSeed` opened. Once its first file is in place it stays, and the next save finishes it.
+  // An error before that brings the old account back.
+  function saveSwitch(before) {
+    if (idVault === before.idVault) return saveIdentity()
+    const left = before.idVault?.channelKey
+    if (left) leftChannels.add(left)
     try {
       saveIdentity()
     } catch (err) {
-      if (!err.replaced) {
-        ;({ currentSeedHex, idVault } = before)
-        nextVault.zeroize()
-        throw err
+      if (err.replaced) {
+        dirty = true
+      } else {
+        leftChannels.delete(left)
+        goBack(before)
       }
-      // The new account is on disk, so it stays here too. The same switch again saves it again.
-      unflushed = err
-      dirty = true
+      throw err
+    } finally {
+      if (idVault !== before.idVault) before.idVault?.zeroize()
     }
-    if (before.idVault && before.idVault !== nextVault) before.idVault.zeroize()
-    if (unflushed) throw unflushed
-    return nextVault
+  }
+
+  function switchMasterSeed(seedHex) {
+    assertNoLink()
+    if (vault.isLocked()) throw new Error('Vault is locked')
+    const before = openSeed(seedHex)
+    if (dirty || idVault !== before.idVault) saveSwitch(before)
+    return idVault
   }
 
   function switchMnemonic(phrase) {
@@ -335,6 +384,7 @@ export function createIdentity({
   }
 
   async function addAccessKey({ channel: chHex, epoch, key: keyHex }) {
+    assertNoLink()
     if (vault.isLocked()) throw new Error('Vault is locked')
     const c = String(chHex || '')
       .trim()
@@ -372,112 +422,38 @@ export function createIdentity({
     }
   }
 
+  // Opens the account of a device link so that it can be checked. The files keep the old one until `commit`, and no other
+  // save runs meanwhile. A lock or an unlock ends the link.
   function beginSeedSwitch(seedHex) {
-    if (vault.isLocked()) {
-      throw Object.assign(new Error('vault_locked'), { code: 'vault_locked', status: 423 })
-    }
-    const prevRawFile = existsSync(identityFile) ? readFileSync(identityFile) : null
-    const vaultFile = vault.vaultFile
-    const prevVaultRaw = existsSync(vaultFile) ? readFileSync(vaultFile) : null
-    const prevSeedBuf = currentSeedHex ? b4a.from(currentSeedHex, 'hex') : null
-    const prevSeedReadable = seedReadable
-    const prevAccessKeys = Object.fromEntries(accessKeys)
-    const prevFounded = foundedKey
-    const prevFormerFounded = new Set(formerFounded)
-    let settled = false
-    const isPrevSeed = (seedHex) => {
-      const buf = b4a.from(seedHex, 'hex')
-      const same = Boolean(prevSeedBuf) && b4a.equals(buf, prevSeedBuf)
-      sodium.sodium_memzero(buf)
-      return same
-    }
-    const openPrevSeed = () => {
-      currentSeedHex = prevSeedBuf ? b4a.toString(prevSeedBuf, 'hex') : ''
-      idVault = currentSeedHex ? deriveIdentityFromSeed(currentSeedHex) : null
-    }
-    const cleanup = () => {
-      if (prevSeedBuf) sodium.sodium_memzero(prevSeedBuf)
-      if (prevRawFile) sodium.sodium_memzero(prevRawFile)
-      if (prevVaultRaw) sodium.sodium_memzero(prevVaultRaw)
-    }
-    const link = {
+    if (vault.isLocked()) throw lockedError()
+    assertNoLink()
+    const own = { before: openSeed(seedHex) }
+    link = own
+    return {
       commit() {
-        if (settled) return
-        settled = true
-        try {
-          // A setup that could not empty identity.json left the old seed there. A rollback needed it until now.
-          if (vaultStatus().seedOnDisk && !dirty && !isPrevSeed(currentSeedHex)) {
-            emptyReadableSeed(isPrevSeed)
-          }
-        } catch (err) {
-          logger.warn('[vault] the old seed stays in identity.json:', err?.message || err)
-        } finally {
-          cleanup()
-        }
+        if (link !== own) throw lockedError()
+        link = null
+        saveSwitch(own.before)
+        onUpdate?.()
       },
       rollback() {
-        if (settled) return
-        settled = true
-        let unflushed = null
-        // Runs one step. When its file is in place but not flushed, the rollback goes on and throws at the end.
-        const step = (run) => {
-          try {
-            run()
-          } catch (err) {
-            if (!err.replaced) throw err
-            unflushed ||= err
-          }
-        }
-        try {
-          idVault?.zeroize()
-          idVault = null
-          foundedKey = prevFounded
-          formerFounded = prevFormerFounded
-          const lockedNow = vault.isLocked()
-          if (lockedNow) {
-            if (prevVaultRaw) {
-              step(() => restoreStateFile(vaultFile, prevVaultRaw))
-              vault = createVaultManager(storage)
-            }
-            currentSeedHex = ''
-            accessKeys.clear()
-          } else {
-            openPrevSeed()
-            if (vault.isConfigured()) step(saveIdentity)
-          }
-          step(() => restoreStateFile(identityFile, prevRawFile))
-          seedReadable = prevSeedReadable
-          // A vault made during the switch can hold the only other copy of the seed: it goes after identity.json is
-          // surely back.
-          if (lockedNow && !prevVaultRaw && !unflushed) {
-            step(() => restoreStateFile(vaultFile, null))
-            vault = createVaultManager(storage)
-            openPrevSeed()
-            loadAccessMap(prevAccessKeys)
-          }
-          dirty = Boolean(unflushed)
-          onUpdate?.()
-          if (unflushed) throw unflushed
-        } finally {
-          cleanup()
-        }
+        if (link !== own) return
+        link = null
+        goBack(own.before)
+        onUpdate?.()
       }
     }
-    try {
-      switchMasterSeed(seedHex)
-    } catch (err) {
-      link.rollback()
-      throw err
-    }
-    return link
+  }
+
+  function dropLink() {
+    link?.before.idVault?.zeroize()
+    link = null
   }
 
   function ensureVaultPersisted() {
-    if (vault.isLocked()) {
-      throw Object.assign(new Error('vault_locked'), { code: 'vault_locked', status: 423 })
-    }
+    assertNoLink()
     const v = ensureVault()
-    if (!v) throw Object.assign(new Error('vault_locked'), { code: 'vault_locked', status: 423 })
+    if (!v) throw lockedError()
     if (dirty) saveIdentity()
     onUpdate?.()
     return v

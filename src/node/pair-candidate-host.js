@@ -2,7 +2,7 @@
 // Guards locked vault before QR generation, pins TV Noise public key (pk) with 256-bit candidateSecret,
 // caps valid offers at 1 per session with a 30s unrevealed timeout, runs commit-reveal (`offer` with
 // H(nonceO) -> `ack` with fresh nonceC -> `reveal` with nonceO -> 4-digit SAS), enforces strict wire
-// field byte caps, verifies delivered `channelKey`, switches seed with atomic rollback, and emits UI events.
+// field byte caps, verifies delivered `channelKey`, saves the new seed only after its check, and emits UI events.
 import b4a from 'b4a'
 import { randomBytes } from 'node:crypto'
 import { PAIR_CANDIDATE } from '../../spec/protocols.js'
@@ -31,6 +31,7 @@ import {
   zeroizeBuf,
   zeroizeKeys
 } from './pair-transport.js'
+import { logger } from '#logger'
 
 const ZERO_32 = b4a.alloc(32)
 const MAX_BAD_MACS = 5
@@ -299,10 +300,10 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
     try {
       tx = ctx.identity.beginSeedSwitch(parsed.masterSeedHex)
     } catch (err) {
-      const reason =
-        err?.code === 'vault_locked' || /locked/i.test(err?.message || '')
-          ? 'vault_locked'
-          : 'switch_failed'
+      let reason = 'switch_failed'
+      if (err?.code === 'vault_locked' || /locked/i.test(err?.message || ''))
+        reason = 'vault_locked'
+      else if (err?.code === 'seed_switch_in_progress') reason = err.message
       failActive(reason, 'switch', { target: cur })
       return { linked: false, reason, rolledBack: false }
     }
@@ -323,9 +324,17 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
       emitStage('verifying')
       await verifySwitchedIdentity(ctx, { cur, info: parsed, verifyCandidateLink, emitEvent })
       if (ctx.identity.isVaultLocked()) throw lockedVaultError()
+      // A cancel or a newer code ended this link while its check ran.
+      if (active !== cur) throw new Error('replaced')
       emitStage('refreshing')
 
-      tx.commit()
+      try {
+        tx.commit()
+      } catch (err) {
+        if (!err.replaced) throw err
+        // The new account is in its first file, so this device is linked. The next save finishes it.
+        logger.warn('[pair] could not finish saving the linked account:', err.message)
+      }
       const reopenNeeded = Boolean(
         ctx.channel?.isGuest || ctx.channel?.primaryKey !== parsed.expectedChannelKey
       )

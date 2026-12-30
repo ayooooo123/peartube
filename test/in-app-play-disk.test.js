@@ -225,9 +225,12 @@ test('a closed player gives its film back to the disk', { timeout: 120_000 }, as
 function movableClock(t) {
   const now = Date.now
   let skew = 0
-  t.mock.method(Date, 'now', () => now() + skew)
+  let stopped = null
+  t.mock.method(Date, 'now', () => stopped ?? now() + skew)
   return {
     advance: (ms) => (skew += ms),
+    stop: () => (stopped = Date.now()),
+    start: () => (stopped = null),
     // The 40 s for which a closed film is kept, from the tick that saw the close.
     async hold() {
       await sleep(2500)
@@ -528,6 +531,7 @@ test('a close counts for ten minutes, not for ever', { timeout: 180_000 }, async
 
 test('a closed film is kept 40 s for a second Play', { timeout: 180_000 }, async (t) => {
   const blocks = 48
+  const realNow = Date.now
   // A film on a disk over its limit, whose player has just closed. `left` counts its blocks without touching it.
   async function closeFilm(t, films = {}) {
     const tv = await openTv(t, { film: blocks, ...films })
@@ -575,19 +579,19 @@ test('a closed film is kept 40 s for a second Play', { timeout: 180_000 }, async
   })
 
   await t.test('the next film takes its place, opened in the same millisecond', async (t) => {
-    const { node, media, refs, disk, left } = await closeFilm(t, { next: blocks })
+    const { node, media, refs, clock, disk, left } = await closeFilm(t, { next: blocks })
     const handle = await play(media, refs.next)
-    const at = Date.now()
-    const clock = t.mock.method(Date, 'now', () => at)
+    clock.stop()
     await node.blobCore(refs.film.blobs)
     await node.blobCore(refs.next.blobs)
-    clock.mock.restore()
+    clock.start()
     disk.free = 1900 * MiB
     await node.enforceCacheCeiling()
     assert.equal(await left(), 0, 'the closed film')
     assert.ok((await held(node, refs.next)) > 0, 'the film that plays')
     await media.close(handle)
   })
+  assert.equal(Date.now, realNow, 'the test clock is gone')
 
   await t.test('the next film can take its place at once', async (t) => {
     const { node, media, refs, disk, left } = await closeFilm(t, { next: blocks })

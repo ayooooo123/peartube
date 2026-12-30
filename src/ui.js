@@ -2521,17 +2521,17 @@ function paintBoot () {
 }
 const playerBlocking = () => Boolean(player && !$('playerModal').classList.contains('mini'))
 async function refresh () {
-  if (pressing || playerBlocking()) { refreshQueued = true; return }
+  if (pressing || playerBlocking()) { refreshQueued = true; vaultCheck(); return }
   try {
     // A job missing from a list asked for after it started is gone (dismissed or trimmed), not yet to come.
     const asked = Date.now()
-    const [st, src, ent, jb, pl, set, ident, vlt, pr, ext] = await Promise.all([
+    const [st, src, ent, jb, pl, set, ident, , pr, ext] = await Promise.all([
       api('/v1/status'), api('/v1/sources'), api('/v1/entries'), api('/v1/jobs'),
       api('/v1/plugins').catch(() => ({ plugins: [] })),
       // Another tab, a reopen or the relay itself can change settings; reload them once this page may see them.
       S.settings ? api('/v1/settings').catch(() => S.settings) : null,
       S.settings ? api('/v1/identity').catch(() => S.identity) : null,
-      S.settings ? api('/v1/vault/status').catch(() => S.vault) : null,
+      S.settings ? readVault() : null,
       S.settings ? api('/v1/pair/status').catch(() => S.pair) : null,
       S.settings && !needsToken ? api('/v1/external/config').catch(() => extCfg) : null
     ])
@@ -2540,7 +2540,6 @@ async function refresh () {
     if (typeof recordNetSample === 'function') recordNetSample(st)
     if (set) S.settings = set
     if (ident) S.identity = ident
-    if (vlt) S.vault = vlt
     if (pr) S.pair = pr
     if (ext) {
       extCfg = ext
@@ -2567,11 +2566,51 @@ function refreshSettingsView () {
   if (shown === settingsShown || $('settingsBody').contains(document.activeElement)) return
   renderSettings()
 }
+// ---- The vault's state. Several requests can answer with it at once (the 4-second poll, a relay event, a button);
+// the one asked last wins, so a slow old answer cannot undo a lock. Discover is told of every lock and unlock.
+let vaultAsked = 0, vaultTold = 0
+// Counts the reasons to look at the vault, and the first word on it: see vaultMayHaveTurned.
+let vaultNews = 0
+const vaultLocked = () => Boolean(S.vault && S.vault.configured && S.vault.locked)
+async function askVault (path, opts, key) {
+  const asked = ++vaultAsked
+  const r = await api(path, opts)
+  setVault(key ? r[key] : r, asked)
+  return r
+}
+const readVault = () => askVault('/v1/vault/status').catch(() => null)
+function setVault (vault, asked) {
+  if (!vault || asked < vaultTold) return
+  vaultTold = asked
+  const was = vaultLocked()
+  const first = !S.vault
+  S.vault = vault
+  if (first) vaultNews++
+  if (vaultLocked() !== was) discVaultTurned()
+  else if (first && vaultMayHaveTurned(0) && discState.loaded && !discState.creators.length) reloadDiscover()
+}
+// An empty Discover answer can come from a lock this page never saw, already over: true when there was a reason to
+// look at the vault since the count news was taken, so that the answer is asked for once more.
+const vaultMayHaveTurned = news => news !== vaultNews && Boolean(S.vault && S.vault.configured && !S.vault.locked)
+// Looks for a lock on its own when a full refresh() waits or did not run: at a relay event, behind the player, and
+// when a hidden tab comes back.
+let vaultReading = false, vaultReadAgain = false
+async function vaultCheck () {
+  if (!S.vault || !S.vault.configured) return
+  vaultNews++
+  if (vaultReading) { vaultReadAgain = true; return }
+  vaultReading = true
+  do {
+    vaultReadAgain = false
+    await readVault()
+  } while (vaultReadAgain)
+  vaultReading = false
+}
 let settingsLoaded = false
 async function loadSettings () {
   try { S.settings = await api('/v1/settings') } catch (err) { void err; S.settings = null }
   try { S.identity = S.settings ? await api('/v1/identity') : null } catch (err) { void err; S.identity = null }
-  try { S.vault = S.settings ? await api('/v1/vault/status') : null } catch (err) { void err; S.vault = null }
+  if (S.settings) await readVault()
   if (S.settings && !needsToken) loadExternalConfig()
   settingsLoaded = true
   if (tab === 'settings') renderSettings()
@@ -6446,6 +6485,7 @@ const discState = {
   browseLoading: false,
   browseSeq: 0,
   feedSeq: 0,
+  turn: 0, // counts the reloads and vault turns: an answer to a request from before one is dropped
   feedDirty: false,
   pendingAcquire: new Set()
 }
@@ -6486,11 +6526,16 @@ function discThumbApply (path, url) {
 function discThumbPump () {
   while (discThumbBusy < 4 && discThumbWait.length) {
     const path = discThumbWait.shift()
+    const turn = discState.turn
     discThumbBusy++
     fetch(path, { headers: authHeaders() })
       .then(res => res.status === 200 ? res.blob().then(b => URL.createObjectURL(b)) : null)
       .catch(() => null)
       .then(url => {
+        if (turn !== discState.turn) {
+          if (url) URL.revokeObjectURL(url)
+          return
+        }
         discThumbs.set(path, url)
         while (discThumbs.size > DISC_THUMBS_MAX) {
           const oldest = discThumbs.keys().next().value
@@ -6556,6 +6601,45 @@ function discErrorText (err) {
   return who ? who + ' (' + msg + ')' : msg
 }
 
+// Forgets the followed creators, their feed and every picture, and drops the requests on their way.
+function dropDiscover () {
+  discState.turn++
+  discState.feedSeq++
+  Object.assign(discState, { loaded: false, loadingCreators: false, creators: [], feedItems: [], feedErrors: [], feedLoading: false, feedDirty: false })
+  discThumbWait.length = 0
+  for (const url of discThumbs.values()) if (url) URL.revokeObjectURL(url)
+  discThumbs.clear()
+}
+function reloadDiscover () {
+  dropDiscover()
+  return loadDiscoverInitial()
+}
+// The vault was locked or unlocked. A locked vault hides who is followed: topic results go too, as they mark followed
+// creators. Drawn also when another place is open, or the names would stay in the hidden page.
+function discVaultTurned () {
+  dropDiscover()
+  if (vaultLocked()) {
+    discState.browseSeq++
+    Object.assign(discState, { filterCreator: '', mode: 'feed', browseQuery: '', browseCreators: [], browseItems: [], browseErrors: [], browseLoading: false })
+    say('discFollowMsg', '')
+  } else if (tab === 'discover') loadDiscoverInitial()
+  renderDiscoverV2(true)
+}
+const DISC_LOCKED = 'The vault is locked. Unlock it in Channels to see and follow creators.'
+// Follows or unfollows. Null when the vault turned meanwhile: the answer is then not to be painted.
+async function changeFollows (path, opts) {
+  if (vaultLocked()) throw new Error(DISC_LOCKED)
+  const turn = discState.turn
+  let res = null
+  try { res = await api(path, opts) } catch (err) {
+    if (err.status === 503 && S.vault && S.vault.configured) await readVault()
+    throw vaultLocked() ? new Error(DISC_LOCKED) : err
+  }
+  if (turn === discState.turn) return res
+  if (!vaultLocked()) reloadDiscover()
+  return null
+}
+
 async function loadDiscoverFeed (forceRefresh) {
   if (discState.unavailable) return
   if (!discState.creators.length) {
@@ -6566,6 +6650,7 @@ async function loadDiscoverFeed (forceRefresh) {
     return
   }
   const seq = ++discState.feedSeq
+  const news = vaultNews
   discState.feedLoading = true
   renderDiscoverV2(true)
   const qs = new URLSearchParams()
@@ -6580,6 +6665,7 @@ async function loadDiscoverFeed (forceRefresh) {
     discState.feedItems = Array.isArray(res.items) ? res.items : []
     discState.feedErrors = Array.isArray(res.errors) ? res.errors : []
     discState.updatedAt = Number(res.updatedAt) || Date.now()
+    if (!discState.feedItems.length && !discState.feedErrors.length && vaultMayHaveTurned(news)) reloadDiscover()
   } catch (err) {
     if (seq !== discState.feedSeq) return
     if (err.status === 404) {
@@ -6596,18 +6682,23 @@ async function loadDiscoverFeed (forceRefresh) {
 }
 
 async function loadDiscoverInitial () {
-  if (discState.loaded || discState.loadingCreators || discState.unavailable) return
+  if (discState.loaded || discState.loadingCreators || discState.unavailable || vaultLocked()) return
   if (needsToken && !token) return
+  const turn = discState.turn
+  const news = vaultNews
   discState.loadingCreators = true
   renderDiscoverV2(true)
   try {
     const res = await api('/v1/discover/creators')
+    if (turn !== discState.turn) return
     discState.creators = Array.isArray(res.creators) ? res.creators : []
+    if (!discState.creators.length && vaultMayHaveTurned(news)) return reloadDiscover()
     discState.loaded = true
     discState.loadingCreators = false
     renderDiscoverV2(true)
     if (discState.creators.length) await loadDiscoverFeed(false)
   } catch (err) {
+    if (turn !== discState.turn) return
     discState.loadingCreators = false
     if (err.status === 404) {
       discState.unavailable = true
@@ -6658,7 +6749,8 @@ async function browseDiscoverTopic (topic) {
 
 async function followDiscoverCreator (payload, btn, msgId) {
   return act(btn, async () => {
-    const res = await api('/v1/discover/creators', { body: payload })
+    const res = await changeFollows('/v1/discover/creators', { body: payload })
+    if (!res) return
     discState.creators = Array.isArray(res.creators) ? res.creators : discState.creators
     discState.loaded = true
     const who = (res.creator && res.creator.name) || payload.name || 'Creator'
@@ -6683,7 +6775,8 @@ async function followDiscoverCreator (payload, btn, msgId) {
 
 async function unfollowDiscoverCreator (creator, btn) {
   return act(btn, async () => {
-    const res = await api('/v1/discover/creators/' + encodeURIComponent(creator.id), { method: 'DELETE' })
+    const res = await changeFollows('/v1/discover/creators/' + encodeURIComponent(creator.id), { method: 'DELETE' })
+    if (!res) return
     discState.creators = Array.isArray(res.creators) ? res.creators : discState.creators.filter(c => c.id !== creator.id)
     if (discState.filterCreator === creator.id) discState.filterCreator = ''
     toast('Unfollowed ' + (creator.name || creator.id))
@@ -7039,6 +7132,11 @@ function renderDiscoverV2 (force) {
   if ((isBrowse && discState.browseLoading) || (!isBrowse && (discState.feedLoading || discState.loadingCreators))) {
     const label = isBrowse ? 'Browsing ' + discState.browseQuery + '…' : 'Loading creator drops…'
     gridWrap.replaceChildren(h('div', { class: 'slsk-wait' }, h('span', { class: 'slsk-spin', 'aria-hidden': 'true' }), label))
+    return
+  }
+  if (!isBrowse && vaultLocked()) {
+    gridWrap.replaceChildren(h('p', { class: 'disc-empty' }, DISC_LOCKED), h('div', { class: 'row', style: 'margin-top:12px' },
+      h('button', { class: 'btn', type: 'button', onclick: () => goPlace('#channels', () => $('vaultCard').scrollIntoView({ block: 'center' })) }, 'Open Channels')))
     return
   }
   if (!isBrowse && !discState.creators.length) {
@@ -9281,11 +9379,9 @@ $('vaultPasskeyBtn').onclick = ev => act(ev.currentTarget, async () => {
   const credentialId = bytesToB64Url(cred.rawId)
   const payload = { kind: 'passkey', label: 'Passkey (' + rpId + ')', credentialId, rpId, saltHex, prfOutputHex }
   if (S.vault && S.vault.configured) {
-    const r = await api('/v1/vault/slots', { body: payload })
-    S.vault = r.vault
+    await askVault('/v1/vault/slots', { body: payload }, 'vault')
   } else {
-    const r = await api('/v1/vault/setup', { body: payload })
-    S.vault = r.status
+    await askVault('/v1/vault/setup', { body: payload }, 'status')
   }
   say('vaultMsg', 'Passkey added to vault.')
   refresh()
@@ -9294,12 +9390,10 @@ $('vaultPassBtn').onclick = ev => act(ev.currentTarget, async () => {
   const passphrase = $('vaultPassInput').value
   if (!passphrase || passphrase.length < 4) throw new Error('Enter a passphrase of at least 4 characters.')
   if (S.vault && S.vault.configured) {
-    const r = await api('/v1/vault/slots', { body: { kind: 'passphrase', label: 'Passphrase', passphrase } })
-    S.vault = r.vault
+    await askVault('/v1/vault/slots', { body: { kind: 'passphrase', label: 'Passphrase', passphrase } }, 'vault')
     say('vaultMsg', 'Passphrase slot added.')
   } else {
-    const r = await api('/v1/vault/setup', { body: { passphrase, slotLabel: 'Passphrase' } })
-    S.vault = r.status
+    await askVault('/v1/vault/setup', { body: { passphrase, slotLabel: 'Passphrase' } }, 'status')
     say('vaultMsg', 'Vault encrypted with passphrase.')
   }
   $('vaultPassInput').value = ''
@@ -9323,22 +9417,20 @@ $('vaultUnlockPasskeyBtn').onclick = ev => act(ev.currentTarget, async () => {
   const ext = assertion && assertion.getClientExtensionResults ? assertion.getClientExtensionResults() : {}
   const first = ext && ext.prf && ext.prf.results && ext.prf.results.first
   if (!first) throw new Error('Passkey did not return PRF output.')
-  const r = await api('/v1/vault/unlock', { body: { slotId: slot.id, prfOutputHex: bytesToHex(first) } })
-  S.vault = r.status
+  await askVault('/v1/vault/unlock', { body: { slotId: slot.id, prfOutputHex: bytesToHex(first) } }, 'status')
   say('vaultMsg', 'Vault unlocked with Passkey.')
   refresh()
 }, 'vaultMsg')
 $('vaultUnlockPassBtn').onclick = ev => act(ev.currentTarget, async () => {
   const passphrase = $('vaultPassInput').value
   if (!passphrase) throw new Error('Enter your vault passphrase.')
-  const r = await api('/v1/vault/unlock', { body: { passphrase } })
-  S.vault = r.status
+  await askVault('/v1/vault/unlock', { body: { passphrase } }, 'status')
   $('vaultPassInput').value = ''
   say('vaultMsg', 'Vault unlocked.')
   refresh()
 }, 'vaultMsg')
 $('vaultLockBtn').onclick = ev => act(ev.currentTarget, async () => {
-  S.vault = await api('/v1/vault/lock', { body: {} })
+  await askVault('/v1/vault/lock', { body: {} })
   say('vaultMsg', 'Vault locked and keys cleared from memory.')
   refresh()
 }, 'vaultMsg')
@@ -9479,7 +9571,7 @@ function renderChannels () {
         h('div', { class: 'acts' },
           vlt.locked || (vlt.slots || []).length <= 1
             ? null
-            : h('button', { class: 'btn quiet', onclick: e => act(e.currentTarget, async () => { const r = await api('/v1/vault/slots/' + encodeURIComponent(sl.id), { method: 'DELETE' }); S.vault = r.vault; render() }) }, 'Remove'))))))
+            : h('button', { class: 'btn quiet', onclick: e => act(e.currentTarget, async () => { await askVault('/v1/vault/slots/' + encodeURIComponent(sl.id), { method: 'DELETE' }, 'vault'); render() }) }, 'Remove'))))))
     }
     const pr = S.pair
     if (pr) {
@@ -11809,10 +11901,12 @@ events.onmessage = ev => {
   if (event === 'cast') loadCast()
   else if (event === 'chromecast') loadChromecast()
   else {
+    vaultCheck()
     soon()
     askGlobal().catch(() => {})
   }
 }
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') vaultCheck() })
 setInterval(() => {
   const busy = S.jobs.some(j => j.status === 'running' || j.status === 'queued' || j.status === 'transferring' || j.status === 'announcing') || plugin('p2p-replicate').replicating || plugin('blob-rechunk').running
   if (busy || document.visibilityState === 'visible') refresh()

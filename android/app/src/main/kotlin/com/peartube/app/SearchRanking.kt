@@ -338,6 +338,24 @@ object SearchRanking {
         return trigramSimilarity(q, p)
     }
 
+    /** The library titles that match [query], best first. */
+    fun matchLibrary(query: String, catalog: LibraryCatalog): LibraryMatches {
+        fun <T> List<T>.ranked(threshold: Double, score: (T) -> Double): List<T> =
+            mapNotNull { item -> score(item).let { if (it >= threshold) item to it else null } }
+                .sortedByDescending { it.second }.map { it.first }
+        return LibraryMatches(
+            albums = catalog.albums.ranked(MATCH_THRESHOLD) { alb ->
+                maxOf(
+                    textRelevance(query, alb.album.ifBlank { alb.title }, alb.artist),
+                    textRelevance(query, alb.artist, alb.album.ifBlank { alb.title }) * 0.92,
+                )
+            },
+            tracks = catalog.allTracks.ranked(30.0) { textRelevance(query, it.name, "${it.artist} ${it.albumName}") },
+            films = (catalog.movies + catalog.series).ranked(MATCH_THRESHOLD) { textRelevance(query, it.title, it.year.orEmpty()) },
+            clips = catalog.clips.ranked(MATCH_THRESHOLD) { textRelevance(query, it.title) },
+        )
+    }
+
     /** True if [primary] + [secondary] matches [query] with typo/phonetic tolerance. */
     fun matches(query: String, primary: String, secondary: String = ""): Boolean =
         textRelevance(query, primary, secondary) >= MATCH_THRESHOLD
@@ -886,6 +904,14 @@ object SearchRanking {
         return bestTitle
     }
 }
+
+/** What [SearchRanking.matchLibrary] found, best match first in each list. */
+class LibraryMatches(
+    val albums: List<LibraryTile> = emptyList(),
+    val tracks: List<TrackRow> = emptyList(),
+    val films: List<LibraryTile> = emptyList(),
+    val clips: List<LibraryTile> = emptyList(),
+)
 
 /** One Movies & TV search result: a library copy or a catalog title, with its text relevance to the query. */
 sealed class WatchSearchHit {

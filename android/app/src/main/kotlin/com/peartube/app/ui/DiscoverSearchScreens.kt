@@ -98,6 +98,7 @@ import com.peartube.app.CatalogTitleDetail
 import com.peartube.app.CinemaDiscoverItem
 import com.peartube.app.CinemaTitleMeta
 import com.peartube.app.LibraryKind
+import com.peartube.app.LibraryMatches
 import com.peartube.app.SearchRanking
 import com.peartube.app.WatchSearchHit
 import com.peartube.app.TopSectionKind
@@ -3865,37 +3866,13 @@ fun SearchScreen(
     val followedCreatorUrls = remember(creators) { creators.map { it.url.lowercase(Locale.ROOT) }.toSet() }
 
     // Typo-tolerant, phonetic & popularity-aware local library search
-    val matchedAlbums = remember(catalog.albums, activeQuery, isLink) {
-        if (isLink || activeQuery.length < 2) emptyList()
-        else catalog.albums.mapNotNull { alb ->
-            val score = maxOf(
-                SearchRanking.textRelevance(activeQuery, alb.album.ifBlank { alb.title }, alb.artist),
-                SearchRanking.textRelevance(activeQuery, alb.artist, alb.album.ifBlank { alb.title }) * 0.92,
-            )
-            if (score >= 28.0) alb to score else null
-        }.sortedByDescending { it.second }.map { it.first }
+    val libraryMatches = remember(catalog, activeQuery, isLink) {
+        if (isLink || activeQuery.length < 2) LibraryMatches() else SearchRanking.matchLibrary(activeQuery, catalog)
     }
-    val matchedTracks = remember(catalog.allTracks, activeQuery, isLink) {
-        if (isLink || activeQuery.length < 2) emptyList()
-        else catalog.allTracks.mapNotNull { tr ->
-            val score = SearchRanking.textRelevance(activeQuery, tr.name, "${tr.artist} ${tr.albumName}")
-            if (score >= 30.0) tr to score else null
-        }.sortedByDescending { it.second }.map { it.first }
-    }
-    val matchedFilms = remember(catalog.movies, catalog.series, activeQuery, isLink) {
-        if (isLink || activeQuery.length < 2) emptyList()
-        else (catalog.movies + catalog.series).mapNotNull { tile ->
-            val score = SearchRanking.textRelevance(activeQuery, tile.title, tile.year.orEmpty())
-            if (score >= 28.0) tile to score else null
-        }.sortedByDescending { it.second }.map { it.first }
-    }
-    val matchedClips = remember(catalog.clips, activeQuery, isLink) {
-        if (isLink || activeQuery.length < 2) emptyList()
-        else catalog.clips.mapNotNull { tile ->
-            val score = SearchRanking.textRelevance(activeQuery, tile.title)
-            if (score >= 28.0) tile to score else null
-        }.sortedByDescending { it.second }.map { it.first }
-    }
+    val matchedAlbums = libraryMatches.albums
+    val matchedTracks = libraryMatches.tracks
+    val matchedFilms = libraryMatches.films
+    val matchedClips = libraryMatches.clips
 
     val matchedArtist = remember(catalog.artists, activeQuery, searchable) {
         if (searchable) catalog.libraryArtist(activeQuery)?.takeUnless { it.key == UNKNOWN_ARTIST_KEY } else null

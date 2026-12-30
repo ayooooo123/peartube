@@ -82,8 +82,8 @@ async function hungViewer(t, id) {
 }
 
 // A publisher with one file, and the options of a viewer that follows it.
-async function publisher(t, id, size) {
-  const testnet = await createTestnet(3)
+async function publisher(t, id, size, dhtNodes = 3) {
+  const testnet = await createTestnet(dhtNodes)
   const seeder = await createNode({ storage: tmp(), bootstrap: testnet.bootstrap })
   let closed = false
   const goOffline = async () => {
@@ -107,8 +107,13 @@ async function publisher(t, id, size) {
 }
 
 // A viewer that lists the file but has not opened it, and that cannot reach the holder any more.
-async function cutOffViewer(t, id) {
-  const { pub, seeder, testnet, channel, bootstrap } = await publisher(t, id, 6 * 1024 * 1024)
+async function cutOffViewer(t, id, dhtNodes) {
+  const { pub, seeder, testnet, channel, bootstrap } = await publisher(
+    t,
+    id,
+    6 * 1024 * 1024,
+    dhtNodes
+  )
   const viewer = await createNode({ storage: tmp(), bootstrap })
   t.after(() => viewer.close())
   await viewer.addSource({ key: channel, kind: 'channel' })
@@ -426,30 +431,89 @@ test('a holder that was tried and not reached is an answer', { timeout: 180_000 
   assert.ok(lookedUpAt >= begin && lookedUpAt <= Date.now(), 'the time of the lookup')
 })
 
+// A viewer whose swarm has one place, which another device takes. A lookup finds the holder and cannot try it.
+async function fullViewer(t, id, dhtNodes) {
+  const base = await cutOffViewer(t, id, dhtNodes)
+  const { viewer, seeder, bootstrap } = base
+  const other = new Hyperswarm({ bootstrap })
+  t.after(() => other.destroy())
+  other.on('connection', (conn) => conn.on('error', () => {}))
+  const shared = randomBytes(32)
+  await other.join(shared, { server: true, client: false }).flushed()
+  viewer.swarm.join(shared, { server: false, client: true })
+  const connectedTo = (swarm) =>
+    [...viewer.swarm.connections].some((conn) =>
+      conn.remotePublicKey.equals(swarm.keyPair.publicKey)
+    )
+  assert.ok(await until(() => connectedTo(other)), 'the other device is connected')
+  viewer.swarm.maxPeers = 1
+  for (const conn of viewer.swarm.connections) {
+    if (conn.remotePublicKey.equals(seeder.swarm.keyPair.publicKey)) conn.destroy()
+  }
+  await until(() => !connectedTo(seeder.swarm))
+  return { ...base, other, connectedTo }
+}
+
+// The app goes to the background while the holder waits for a place. The lookup before that has no time.
+async function suspendWhileHolderWaits({
+  viewer,
+  seeder,
+  holderFound,
+  connectedTo,
+  settled,
+  read
+}) {
+  read()
+  await settled()
+  const holder = Buffer.from(seeder.swarm.keyPair.publicKey).toString('hex')
+  assert.ok(
+    holderFound() && !connectedTo(seeder.swarm),
+    'the holder was found and is not connected'
+  )
+  assert.equal(viewer.swarm.peers.get(holder).queued, true, 'the holder waits for a place')
+  await viewer.suspend()
+}
+
+test(
+  'a holder that waited for a place when the app was suspended is dialled after the resume',
+  { timeout: 180_000 },
+  async (t) => {
+    const full = await fullViewer(t, 'mb:testqueued:s01e01', 6)
+    const { viewer, seeder, connectedTo } = full
+    await suspendWhileHolderWaits(full)
+    viewer.swarm.maxPeers = 64
+    await viewer.resume()
+    assert.ok(await until(() => connectedTo(seeder.swarm), 20_000), 'the holder is connected')
+  }
+)
+
+test(
+  'a holder that left while the app was suspended does not keep the time from a new lookup',
+  { timeout: 180_000 },
+  async (t) => {
+    const full = await fullViewer(t, 'mb:testleft:s01e01', 6)
+    const { viewer, pub, seeder, settled } = full
+    await suspendWhileHolderWaits(full)
+    await seeder.close()
+    viewer.swarm.maxPeers = 64
+    await viewer.resume()
+    const base = Date.now()
+    lookUpLater(t, viewer, pub.blobs, 6_000)
+    const { lookedUpAt } = await settled()
+    assert.ok(
+      lookedUpAt >= base + 6_000 && lookedUpAt <= Date.now() + 6_000,
+      'the time of the new lookup'
+    )
+  }
+)
+
 test(
   'a holder that was found but not tried leaves the lookup without a time',
   { timeout: 180_000 },
   async (t) => {
     const id = 'mb:testuntried:s01e01'
-    const { viewer, pub, seeder, bootstrap, holderFound, settled, read } = await cutOffViewer(t, id)
-    // Another device takes the only place that the swarm has.
-    const other = new Hyperswarm({ bootstrap })
-    t.after(() => other.destroy())
-    other.on('connection', (conn) => conn.on('error', () => {}))
-    const shared = randomBytes(32)
-    await other.join(shared, { server: true, client: false }).flushed()
-    viewer.swarm.join(shared, { server: false, client: true })
-    const connectedTo = (swarm) =>
-      [...viewer.swarm.connections].some((conn) =>
-        conn.remotePublicKey.equals(swarm.keyPair.publicKey)
-      )
-    assert.ok(await until(() => connectedTo(other)), 'the other device is connected')
-    viewer.swarm.maxPeers = 1
-    for (const conn of viewer.swarm.connections) {
-      if (conn.remotePublicKey.equals(seeder.swarm.keyPair.publicKey)) conn.destroy()
-    }
-    await until(() => !connectedTo(seeder.swarm))
-
+    const { viewer, pub, seeder, other, connectedTo, holderFound, settled, read } =
+      await fullViewer(t, id)
     read()
     const { lookedUpAt } = await settled()
     assert.ok(holderFound(), 'the lookup found the holder')

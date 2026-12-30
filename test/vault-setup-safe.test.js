@@ -433,6 +433,26 @@ test('a commit keeps the old readable seed while the new account is not surely o
   assert.equal(identity.vaultStatus().seedOnDisk, true)
 })
 
+test('a rollback that removes a vault opens the old account again, with its access keys', async (t) => {
+  for (const save of ['saveIdentity', 'ensureVaultPersisted']) {
+    const { dir, identity } = openPlain(t)
+    const channel = identity.idVault.channelKey
+    await identity.addAccessKey({ channel: 'ab'.repeat(32), epoch: 1, key: 'cd'.repeat(32) })
+    const accessKeys = { [`${'ab'.repeat(32)}:1`]: 'cd'.repeat(32) }
+    const tx = identity.beginSeedSwitch()
+    identity.switchMasterSeed(OTHER_SEED)
+    identity.setupVault({ ...PASS })
+    identity.lockVault()
+    tx.rollback()
+    assert.equal(readableSeed(dir), SEED, 'control: the file is back')
+    identity[save]()
+    assert.equal(readableSeed(dir), SEED, `${save} saves the account that is on disk`)
+    assert.equal(createIdentity({ storage: dir }).idVault.channelKey, channel)
+    const saved = JSON.parse(readFileSync(join(dir, 'identity.json'), 'utf8'))
+    assert.deepEqual(saved.accessKeys, accessKeys)
+  }
+})
+
 test('a rollback that cannot flush identity.json keeps both accounts', (t) => {
   const { dir, identity } = openPlain(t)
   const channel = identity.idVault.channelKey

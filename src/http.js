@@ -1540,7 +1540,7 @@ export function createApi(state) {
       const unchanged = notModified(req, etag)
       res.writeHead(unchanged ? 304 : 200, {
         ...(unchanged ? cors : headers),
-        'cache-control': 'no-cache',
+        'cache-control': 'private, no-cache',
         etag
       })
       res.end(unchanged ? undefined : buf)

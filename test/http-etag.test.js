@@ -63,6 +63,9 @@ for (const path of ['/', '/v1/entries', '/web/player-worker.js']) {
     assert.equal(first.status, 200)
     assert.equal((await ask(path, { 'if-none-match': '*' })).status, 304, 'a second visit')
     const { etag } = first.headers
+    // The library is for the browser that asked, never for a shared proxy.
+    const cacheControl = path === '/v1/entries' ? 'private, no-cache' : 'no-cache'
+    assert.equal(first.headers['cache-control'], cacheControl)
     const digest = Buffer.alloc(32)
     sodium.crypto_generichash(digest, first.body)
     assert.equal(
@@ -76,7 +79,7 @@ for (const path of ['/', '/v1/entries', '/web/player-worker.js']) {
       assert.equal(res.status, 304, value)
       assert.equal(res.body.length, 0, value)
       assert.equal(res.headers.etag, etag, value)
-      assert.equal(res.headers['cache-control'], 'no-cache', value)
+      assert.equal(res.headers['cache-control'], cacheControl, value)
       assert.equal(res.headers['access-control-allow-origin'], '*', value)
     }
     for (const value of stale(etag)) {

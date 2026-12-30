@@ -18,6 +18,7 @@ pub mod keychain;
 #[forbid(unsafe_code)]
 pub mod library_reload;
 pub mod liked_songs;
+pub mod media_ahead;
 pub mod media_source;
 pub mod mini_drag;
 pub mod playback;

@@ -335,37 +335,17 @@ private final class ReadWaitState: @unchecked Sendable {
     private let sem = DispatchSemaphore(value: 0)
     private var signaled = false
     private var cancelled = false
-    private var error: String?
-    private var buffer = Data()
-    private let maxBytes: Int
+    private var data: Data?
 
-    init(maxBytes: Int) {
-        self.maxBytes = maxBytes
-        self.buffer.reserveCapacity(min(maxBytes, 262_144))
-    }
-
-    func append(_ chunk: Data) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        if cancelled || signaled { return false }
-        let remaining = maxBytes - buffer.count
-        if remaining <= 0 { return false }
-        if chunk.count <= remaining {
-            buffer.append(chunk)
-        } else {
-            buffer.append(chunk.prefix(remaining))
-        }
-        return buffer.count < maxBytes
-    }
-
-    func finish(error: String? = nil) {
+    /// `nil` when the read failed.
+    func finish(_ data: Data?) {
         lock.lock()
         if signaled {
             lock.unlock()
             return
         }
         signaled = true
-        self.error = error
+        self.data = data
         lock.unlock()
         sem.signal()
     }
@@ -382,11 +362,11 @@ private final class ReadWaitState: @unchecked Sendable {
         sem.signal()
     }
 
-    func wait() -> (cancelled: Bool, error: String?, data: Data) {
+    func wait() -> (cancelled: Bool, data: Data?) {
         sem.wait()
         lock.lock()
         defer { lock.unlock() }
-        return (cancelled, error, buffer)
+        return (cancelled, data)
     }
 }
 
@@ -431,9 +411,180 @@ private final class OpenWaitState: @unchecked Sendable {
     }
 }
 
+/// Asks the engine for the player's next reads before the player wants them. One player read at a time.
+///
+/// The player reads a film 512 KiB at a time, and the engine fetches no further than the end of a read. One read at a
+/// time therefore costs a round trip to the peer for each 512 KiB. Several reads in flight share that round trip.
+///
+/// A seek has to wait for what was asked before it: Hypercore does not take back a request. So no more reads are in
+/// flight than fit the connection without slowing each other down, and a slow connection stays at one.
+///
+/// The Mac app has the same rule in `desktop/src/media_ahead.rs`.
+actor MediaAhead {
+    typealias Open = @Sendable (_ offset: UInt64, _ length: Int) async throws -> IncomingStream
+
+    /// 4 MiB of the player's reads, which is also the most that is held here.
+    private static let maxReads = 8
+    /// A read that takes longer than this would hold up a seek too long.
+    private static let slowRead = Duration.milliseconds(500)
+    /// Player reads before one more read in flight is tried again after it slowed the others down.
+    private static let holdReads = 32
+    /// A player that stays away this long is full or paused. How long its reads took says nothing about the connection.
+    private static let away = Duration.milliseconds(50)
+
+    private struct Read {
+        let stream: IncomingStream
+        /// Bytes of a chunk that the player has not taken yet.
+        var rest = Data()
+        var left: Int
+        let asked: ContinuousClock.Instant
+        /// How many reads were in flight with this one, or `nil` when its time does not count.
+        var depth: Int?
+        /// Asked for before the player wanted it.
+        var early: Bool
+    }
+
+    private let open: Open
+    private var reads: [Read] = []
+    /// The next byte the player wants if it reads on in order.
+    private var next: UInt64 = 0
+    /// The end of the last read in `reads`.
+    private var end: UInt64 = 0
+    /// How many reads may be in flight.
+    private var depth = 1
+    /// How long a read takes when it is the only one.
+    private var alone = Duration.zero
+    /// Reads to go before `depth` may grow again.
+    private var hold = 0
+    /// When the player got its last read.
+    private var served = ContinuousClock.now
+    private var stopped = false
+
+    init(open: @escaping Open) {
+        self.open = open
+    }
+
+    /// `length` bytes from `offset`, or fewer at the end of the film. Any other offset than the next one ends the reads
+    /// that are in flight. `size` is the film's, or `nil` when the engine does not know it.
+    func read(offset: UInt64, length: Int, size: UInt64?) async throws -> Data {
+        if offset != next { await restart(at: offset) }
+        let wasAway = ContinuousClock.now - served > Self.away
+        for index in reads.indices {
+            reads[index].early = true
+            if wasAway { reads[index].depth = nil }
+        }
+        defer { served = ContinuousClock.now }
+        var out = Data()
+        out.reserveCapacity(length)
+        while out.count < length, !stopped {
+            do {
+                try await ask(step: length, want: length - out.count, size: size)
+                if stopped { break }
+                if reads[0].rest.isEmpty {
+                    let chunk = try await reads[0].stream.makeAsyncIterator().next()
+                    if stopped { break }
+                    guard let chunk else {
+                        let early = reads[0].early
+                        await restart(at: next)
+                        if early { continue }
+                        break
+                    }
+                    reads[0].rest = chunk
+                }
+            } catch {
+                // An engine that was suspended or closed the film meanwhile ended the early reads. What it says now
+                // counts, so ask again, as if nothing had been asked early.
+                let early = reads.first?.early == true
+                await restart(at: next)
+                if early { continue }
+                if out.isEmpty { throw error }
+                break
+            }
+            let take = min(reads[0].rest.count, reads[0].left, length - out.count)
+            out.append(reads[0].rest.prefix(take))
+            reads[0].rest = reads[0].rest.dropFirst(take)
+            reads[0].left -= take
+            next += UInt64(take)
+            if reads[0].left == 0 {
+                let done = reads.removeFirst()
+                if let depth = done.depth { pace(ContinuousClock.now - done.asked, depth: depth) }
+                await done.stream.destroy()
+            }
+        }
+        return out
+    }
+
+    /// Ends every read for good. A `read` that waits returns at once.
+    func stop() async {
+        stopped = true
+        await restart(at: next)
+    }
+
+    private func restart(at offset: UInt64) async {
+        let old = reads
+        reads = []
+        next = offset
+        end = offset
+        depth = 1
+        alone = .zero
+        hold = 0
+        for read in old { await Self.cancel(read.stream) }
+    }
+
+    /// The engine ends a read only when the cancel carries an error; without one it reads on until the film is closed.
+    private static func cancel(_ stream: IncomingStream) async {
+        await stream.destroy(error: RPCRemoteError(message: "The player no longer wants this read.", code: "CANCELLED"))
+    }
+
+    /// Asks for reads until `depth` are in flight: the first for the `want` bytes the player waits for, the others for
+    /// the player's `step`, up to the end of the film.
+    private func ask(step: Int, want: Int, size: UInt64?) async throws {
+        while reads.count < depth, !stopped {
+            let early = !reads.isEmpty
+            var length = want
+            if early {
+                guard let size, size > end else { return }
+                length = Int(min(UInt64(step), size - end))
+            }
+            let asked = ContinuousClock.now
+            let stream: IncomingStream
+            do {
+                stream = try await open(end, length)
+            } catch {
+                if early { return }
+                throw error
+            }
+            if stopped { return await Self.cancel(stream) }
+            reads.append(Read(stream: stream, left: length, asked: asked, depth: reads.count + 1, early: early))
+            end += UInt64(length)
+        }
+    }
+
+    /// One more read in flight while they do not slow each other down, one fewer once they do.
+    private func pace(_ took: Duration, depth asked: Int) {
+        // Asked for before the last step down.
+        if asked > depth { return }
+        if depth == 1 {
+            // Another connection, or the end of what was on the device: what was learned no longer holds.
+            if took > alone * 3 / 2 { hold = 0 }
+            alone = took
+        }
+        if took > Self.slowRead || took > alone * 3 / 2 {
+            if depth > 1 {
+                depth -= 1
+                hold = Self.holdReads
+            }
+        } else if hold > 0 {
+            hold -= 1
+        } else if took <= alone * 5 / 4 {
+            depth = min(Self.maxReads, depth + 1)
+        }
+    }
+}
+
 /// Non-`@MainActor` `ByteSource` adapter owned by `peartube_player_open_source`.
-/// All reads happen synchronously on `peartube-media`'s background read-ahead thread
-/// and stream 60 KiB HRPC chunks directly into the player buffer.
+/// All reads happen synchronously on `peartube-media`'s background read-ahead thread,
+/// one at a time; `MediaAhead` asks the engine for the next ones meanwhile.
 final class IpcByteSourceBox: @unchecked Sendable {
     private let transport: WorkerRPCTransport
     private let entryKey: String
@@ -443,7 +594,8 @@ final class IpcByteSourceBox: @unchecked Sendable {
     private var handle: UInt?
     private var activeOpen: OpenWaitState?
     private var activeRead: ReadWaitState?
-    private var activeStream: IncomingStream?
+    private var ahead: MediaAhead?
+    private var size: UInt64?
 
     init(transport: WorkerRPCTransport, entryKey: String) {
         self.transport = transport
@@ -482,6 +634,7 @@ final class IpcByteSourceBox: @unchecked Sendable {
                 let wasCancelled = self.cancelled || self.released
                 if !wasCancelled {
                     self.handle = opened.handle
+                    self.size = UInt64(exactly: opened.size)
                 }
                 self.lock.unlock()
                 if wasCancelled {
@@ -515,60 +668,32 @@ final class IpcByteSourceBox: @unchecked Sendable {
             lock.unlock()
             return -2
         }
-        let waiter = ReadWaitState(maxBytes: outLen)
+        let waiter = ReadWaitState()
         activeRead = waiter
+        let transport = self.transport
+        let ahead = self.ahead ?? MediaAhead { offset, length in
+            try await transport.mediaRead(handle: h, offset: UInt(offset), length: UInt(length))
+        }
+        self.ahead = ahead
+        let size = self.size
         lock.unlock()
 
-        let transport = self.transport
-        Task.detached(priority: .userInitiated) { [weak self] in
-            do {
-                let stream = try await transport.mediaRead(
-                    handle: h,
-                    offset: UInt(offset),
-                    length: UInt(outLen)
-                )
-                guard let self else {
-                    await stream.destroy()
-                    waiter.cancel()
-                    return
-                }
-                self.lock.lock()
-                if self.cancelled {
-                    self.lock.unlock()
-                    await stream.destroy()
-                    waiter.cancel()
-                    return
-                }
-                self.activeStream = stream
-                self.lock.unlock()
-
-                for try await chunk in stream {
-                    let wantMore = waiter.append(chunk)
-                    if !wantMore {
-                        await stream.destroy()
-                        break
-                    }
-                }
-                waiter.finish()
-            } catch {
-                waiter.finish(error: error.localizedDescription)
-            }
+        Task.detached(priority: .userInitiated) {
+            // A closed worker never answers the reads that were asked ahead, not even with an error.
+            if transport.isClosed { return waiter.finish(nil) }
+            waiter.finish(try? await ahead.read(offset: offset, length: outLen, size: size))
         }
 
         let res = waiter.wait()
         lock.lock()
         if activeRead === waiter { activeRead = nil }
-        activeStream = nil
         let wasCancelled = cancelled || res.cancelled
         lock.unlock()
 
         if wasCancelled { return -2 }
-        if res.error != nil && res.data.isEmpty { return -1 }
-        let count = min(outLen, res.data.count)
-        if count > 0 {
-            res.data.copyBytes(to: outBuf, count: count)
-        }
-        return count
+        guard let data = res.data else { return -1 }
+        data.copyBytes(to: outBuf, count: data.count)
+        return data.count
     }
 
     func cancel() {
@@ -576,15 +701,14 @@ final class IpcByteSourceBox: @unchecked Sendable {
         cancelled = true
         let openWaiter = activeOpen
         let readWaiter = activeRead
-        let stream = activeStream
-        activeStream = nil
+        let ahead = self.ahead
         lock.unlock()
 
         openWaiter?.cancel()
         readWaiter?.cancel()
-        if let stream {
+        if let ahead {
             Task.detached(priority: .userInitiated) {
-                await stream.destroy()
+                await ahead.stop()
             }
         }
     }

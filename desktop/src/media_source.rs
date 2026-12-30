@@ -18,6 +18,7 @@ use player::backend::Backend;
 use player::{ByteSource, Event, Player, PlayerOptions};
 
 use crate::ipc_schema::peartube_ipc::{MediaOpenReq, MediaReadReq};
+use crate::media_ahead::MediaAhead;
 use crate::playback::CODECS;
 use crate::worker::{Entry, worker};
 
@@ -108,6 +109,7 @@ pub struct IpcByteSource {
     size: AtomicI64,
     ext_hint: Option<String>,
     handle: Mutex<Option<u64>>,
+    ahead: Mutex<MediaAhead>,
     cancelled: Arc<AtomicBool>,
     cancel_notify: Arc<tokio::sync::Notify>,
 }
@@ -130,6 +132,7 @@ impl IpcByteSource {
             size: AtomicI64::new(initial_size),
             ext_hint: infer_extension_from_title(&entry.title),
             handle: Mutex::new(None),
+            ahead: Mutex::new(MediaAhead::default()),
             cancelled: Arc::new(AtomicBool::new(false)),
             cancel_notify: Arc::new(tokio::sync::Notify::new()),
         }
@@ -188,30 +191,28 @@ impl ByteSource for IpcByteSource {
         }
         let handle = self.ensure_open()?;
         let w = worker().map_err(|e| io::Error::other(format!("worker unavailable: {e}")))?;
-        let mut written = 0usize;
-        let max_len = buf.len();
-        let res = w.media_read_stream_blocking(
-            MediaReadReq {
+        let mut ahead = self.ahead.lock();
+        let res = w.media_read_ahead_blocking(
+            &mut ahead,
+            &MediaReadReq {
                 handle,
                 offset,
-                length: max_len as u64,
+                length: buf.len() as u64,
             },
+            self.size(),
+            buf,
             &self.cancelled,
             &self.cancel_notify,
-            |chunk| {
-                let take = chunk.len().min(max_len - written);
-                if take > 0 {
-                    buf[written..written + take].copy_from_slice(&chunk[..take]);
-                    written += take;
-                }
-                Ok(written < max_len)
-            },
         );
         match res {
-            Ok(()) => Ok(written),
-            Err(msg) if self.cancelled.load(Ordering::Acquire) || msg == "cancelled" => Err(
-                io::Error::new(io::ErrorKind::Interrupted, "source cancelled"),
-            ),
+            Ok(written) => Ok(written),
+            Err(msg) if self.cancelled.load(Ordering::Acquire) || msg == "cancelled" => {
+                *ahead = MediaAhead::default();
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "source cancelled",
+                ))
+            }
             Err(msg) => Err(io::Error::other(format!("IPC mediaRead failed: {msg}"))),
         }
     }

@@ -28,6 +28,7 @@ use crate::ipc_schema::peartube_ipc::{
     ArtGetReq, ArtGetRes, ControlReq, ControlRes, EventMsg, MediaCloseReq, MediaOpenReq,
     MediaOpenRes, MediaReadReq, OkRes,
 };
+use crate::media_ahead::MediaAhead;
 use crate::settings::{Settings, SourceSpec};
 
 // worklet/worker.js packed by build.rs with bare-pack.
@@ -1621,6 +1622,25 @@ impl Worker {
                     Some(Err(err)) => return Err(err.to_string()),
                     None => return Ok(()),
                 }
+            }
+        })
+    }
+
+    /// `MediaAhead::read_at` for the player's own thread. `cancel_notify` ends it at once.
+    pub fn media_read_ahead_blocking(
+        &self,
+        ahead: &mut MediaAhead,
+        req: &MediaReadReq,
+        size: Option<u64>,
+        buf: &mut [u8],
+        cancel_flag: &AtomicBool,
+        cancel_notify: &tokio::sync::Notify,
+    ) -> Result<usize, String> {
+        self.rt.block_on(async {
+            tokio::select! {
+                biased;
+                () = wait_cancelled(cancel_flag, cancel_notify) => Err("cancelled".into()),
+                res = ahead.read_at(&self.hrpc, req.handle, size, req.offset, buf) => res,
             }
         })
     }

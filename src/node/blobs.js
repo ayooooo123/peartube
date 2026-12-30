@@ -2202,7 +2202,10 @@ export async function createBlobs(ctx) {
       // actually been read must never be cleared from the head mid-playback.
       const freshest = [...lastUsedAt.entries()]
         .filter(([hex]) => blobCores.has(hex) && !closed?.has(hex))
-        .sort((a, b) => b[1] - a[1])[0]?.[0]
+        // Two films can be opened in one millisecond: the order of their opens decides, not the clock.
+        .sort(
+          (a, b) => (lastTouchedSeq.get(b[0]) || 0) - (lastTouchedSeq.get(a[0]) || 0) || b[1] - a[1]
+        )[0]?.[0]
       // An explicit keepHex comes from playback start and is protected
       // outright; without one, only an open, recently-served film is protected
       // so a growth pass mid-playback cannot clear it while cold-boot idle cores

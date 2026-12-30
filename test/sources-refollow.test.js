@@ -724,6 +724,30 @@ describe('the pool of open channels', { concurrency: true }, () => {
     await staysOpen(pubs.slice(0, 2))
   })
 
+  test('a channel in use that a round opens again keeps its place', async (t) => {
+    const { ctx, pubs, sources } = await setupPool(t, 4, { pool: 2 })
+    // No rounds of its own: the calls below open the channels as a round does.
+    ctx.life.suspended = true
+    const roundOpens = (n) => sources.wakeSource(pubs[n].key, { touch: false })
+    const isOpen = (n) => Boolean(sources.extraSources.get(pubs[n].key).bee)
+    await sources.wakeSource(pubs[0].key)
+    await sources.wakeSource(pubs[1].key)
+    await roundOpens(2)
+    assert.equal(isOpen(0), false)
+    await roundOpens(0)
+    await sources.removeSource(pubs[1].key)
+    await roundOpens(2)
+    await roundOpens(3)
+    assert.deepEqual([0, 2, 3].filter(isOpen), [0, 3])
+
+    // Two others are in use now: channel 0 goes back in line with the ones no user opened.
+    await sources.wakeSource(pubs[2].key)
+    await sources.wakeSource(pubs[3].key)
+    assert.equal(isOpen(0), false)
+    await roundOpens(0)
+    assert.equal(sources.extraSources.get(pubs[0].key).touchedAt, 0)
+  })
+
   test('the channels opened at boot give up their places like any other', async (t) => {
     const { pubs, sources } = await setupPool(t, 4, { pool: 2, delay: () => 20 })
     const held = new Set(pubs.slice(0, 2))

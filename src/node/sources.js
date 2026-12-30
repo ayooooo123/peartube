@@ -322,7 +322,8 @@ export async function createSources(ctx) {
         const { bee, beeNs } = opened
         src.bee = bee
         src.cachedRev = -1
-        src.touchedAt = touch ? ++touchClock : 0
+        if (touch) src.touchedAt = ++touchClock
+        else if (!channelsInUse().includes(src)) src.touchedAt = 0
         src.settled = false
         activeSources.add(k)
         registerCachedKeys(src)

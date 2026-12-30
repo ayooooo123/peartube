@@ -1,17 +1,25 @@
 // The relay's Discover. It outlives the node, which opens later and is reopened by some settings, so the vault rules
 // of the follow list come from whichever node is open.
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
 import { send as fetchArt } from './art.js'
 import { createDiscover } from './discover.js'
 import { ubitInfo } from './identify.js'
-import { createVaultManager } from './vault.js'
 
 export function createRelayDiscover({ storage, state, ubitConfigDir, onchange }) {
-  // Without an open node, a configured vault counts as locked: no follow is shown and none is saved.
-  let configured = createVaultManager(storage).isConfigured()
+  // A vault file that the open node does not hold (no node yet, a damaged file, a vault set up behind its back) counts as
+  // a locked vault: no follow is shown and none is saved.
+  const vaultFile = join(storage, 'vault.enc')
+  const vaultStatus = () => {
+    const status = state.node?.vaultStatus()
+    if (status?.configured) return status
+    const present = existsSync(vaultFile)
+    return { configured: present, locked: present }
+  }
   const discover = createDiscover({
     storage,
-    isVaultConfigured: () => (state.node ? state.node.vaultStatus().configured : configured),
-    isVaultLocked: () => (state.node ? state.node.vaultStatus().locked : configured),
+    isVaultConfigured: () => vaultStatus().configured,
+    isVaultLocked: () => vaultStatus().locked,
     encryptAtRest: (payload) => state.node?.encryptAtRest(payload) ?? null,
     decryptAtRest: (envelope) => state.node?.decryptAtRest(envelope) ?? null,
     getMirror: () => state.mirror,
@@ -32,15 +40,18 @@ export function createRelayDiscover({ storage, state, ubitConfigDir, onchange })
     ...discover,
     // Call once `state.node` is the new node.
     nodeOpened(node) {
-      node.onVaultUnlock(discover.reloadFromVault)
-      node.onVaultSetup(discover.reloadFromVault)
-      node.onVaultLock(discover.clearForVaultLock)
-      discover.reloadFromVault()
+      const whileOpen = (fn) => () => {
+        if (state.node === node) fn()
+      }
+      node.onVaultUnlock(whileOpen(discover.reloadFromVault))
+      node.onVaultSetup(whileOpen(discover.reloadFromVault))
+      node.onVaultLock(whileOpen(discover.clearForVaultLock))
+      if (vaultStatus().locked) discover.clearForVaultLock()
+      else discover.reloadFromVault()
     },
     // Call while `state.node` is still the closing node: the next one may open locked.
-    nodeClosing(node) {
-      configured = node.vaultStatus().configured
-      if (configured) discover.clearForVaultLock()
+    nodeClosing() {
+      if (vaultStatus().configured) discover.clearForVaultLock()
     }
   }
 }

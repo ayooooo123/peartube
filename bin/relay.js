@@ -420,7 +420,7 @@ async function closeAll() {
   // ast-grep-ignore: close-error-dropped -- plugin stop failures must not block closing the node (PR #585)
   await mirrorHost?.close().catch(() => {})
   const { node, acquirer, cast } = state
-  if (node) state.discover.nodeClosing(node)
+  if (node) state.discover.nodeClosing()
   state.node = state.acquirer = state.cast = state.mirror = null
   mirrorHost = null
   await autoMirror.wait()

@@ -3,10 +3,19 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import fs, {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createDiscover } from '../src/discover.js'
+import { createRelayDiscover } from '../src/relay-discover.js'
 import { createVaultManager } from '../src/vault.js'
 import { startRelay } from './e2e_unified/lib/relay-harness.mjs'
 
@@ -47,7 +56,10 @@ function readableNames(dir) {
 
 // A Discover with a real, unlocked vault. `disk.full` makes every sealed write fail; `lock` does what lockVault does:
 // it swallows an error of the listener and locks all the same.
-function openDiscover(t, { dir = tempDir(t), fetchBytes = async () => ({ status: 404 }) } = {}) {
+function openDiscover(
+  t,
+  { dir = tempDir(t), fetchBytes = async () => ({ status: 404 }), getEntries } = {}
+) {
   const vault = createVaultManager(dir)
   if (vault.isConfigured()) vault.unlock({ passphrase: PASSPHRASE })
   else {
@@ -60,6 +72,7 @@ function openDiscover(t, { dir = tempDir(t), fetchBytes = async () => ({ status:
   const discover = createDiscover({
     storage: dir,
     fetchBytes,
+    getEntries,
     isVaultConfigured: () => vault.isConfigured(),
     isVaultLocked: () => vault.isLocked(),
     encryptAtRest: (payload) => {
@@ -133,6 +146,165 @@ test('an unlock on a full disk shows the follows, and the next follow does not r
     'Secret Creator 2',
     'Secret Creator 3'
   ])
+})
+
+// Deleting discover.json fails, everything else works.
+function refusePlainDelete(t) {
+  const real = fs.unlinkSync
+  const restore = () => {
+    fs.unlinkSync = real
+    syncBuiltinESMExports()
+  }
+  fs.unlinkSync = (path) => {
+    if (String(path).endsWith('discover.json')) {
+      throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' })
+    }
+    return real(path)
+  }
+  syncBuiltinESMExports()
+  t.after(restore)
+  return restore
+}
+
+test('an unfollow after an unlock on a full disk does not come back', async (t) => {
+  const app = openDiscover(t)
+  await app.discover.followCreator(creator(1))
+  app.lock()
+  savePlain(app.dir, 2)
+  app.disk.full = true
+  app.unlock()
+  app.disk.full = false
+
+  assert.equal(app.discover.unfollowCreator(creator(2).id).removed, true)
+  assert.deepEqual(readableNames(app.dir), [])
+  app.lock()
+  app.unlock()
+  assert.deepEqual(app.listed(), ['Secret Creator 1'])
+})
+
+test('an unfollow that the undeletable plain list would undo is refused', async (t) => {
+  const app = openDiscover(t)
+  await app.discover.followCreator(creator(1))
+  app.lock()
+  savePlain(app.dir, 2)
+  const restore = refusePlainDelete(t)
+  app.unlock()
+
+  assert.throws(() => app.discover.unfollowCreator(creator(2).id), { status: 503 })
+  assert.deepEqual(app.listed(), ['Secret Creator 1', 'Secret Creator 2'], 'it is still followed')
+  assert.equal(app.discover.unfollowCreator(creator(1).id).removed, true, 'this one stays gone')
+  app.lock()
+  app.unlock()
+  assert.deepEqual(app.listed(), ['Secret Creator 2'])
+
+  restore()
+  assert.equal(app.discover.unfollowCreator(creator(2).id).removed, true)
+  app.lock()
+  app.unlock()
+  assert.deepEqual(app.listed(), [])
+})
+
+for (const [step, act] of [
+  ['follow', (app) => app.discover.followCreator(creator(4))],
+  ['unfollow', (app) => app.discover.unfollowCreator(creator(1).id)],
+  ['lock', () => {}]
+]) {
+  test(`a plain list that appears after the first was sealed survives a ${step}`, async (t) => {
+    const app = openDiscover(t)
+    await app.discover.followCreator(creator(1))
+    app.lock()
+    savePlain(app.dir, 2)
+    app.unlock()
+    assert.deepEqual(readableNames(app.dir), [], 'the first plain list is sealed')
+
+    savePlain(app.dir, 3)
+    await act(app)
+    app.lock()
+    app.unlock()
+    assert.ok(app.listed().includes('Secret Creator 3'), `kept: ${app.listed()}`)
+    assert.equal(app.listed().includes('Secret Creator 1'), step !== 'unfollow')
+    assert.deepEqual(readableNames(app.dir), [])
+  })
+}
+
+test('the plain list stays when the sealed copy lost a field of a record', (t) => {
+  const dir = tempDir(t)
+  savePlain(dir, 1)
+  createDiscover({
+    storage: dir,
+    isVaultConfigured: () => true,
+    isVaultLocked: () => false,
+    encryptAtRest: (payload) => ({ nonce: '00', ct: JSON.stringify(payload) }),
+    decryptAtRest: (e) => {
+      const payload = JSON.parse(e.ct)
+      for (const c of payload.creators) delete c.name
+      return payload
+    }
+  })
+  assert.ok(existsSync(plainFile(dir)), 'the only complete copy is kept')
+})
+
+test('with the same creator in both files the sealed record wins', async (t) => {
+  const app = openDiscover(t)
+  await app.discover.followCreator(creator(1))
+  app.lock()
+  writeFileSync(
+    plainFile(app.dir),
+    JSON.stringify({ version: 1, creators: [{ ...creator(1), name: 'Secret Creator old' }] })
+  )
+  app.unlock()
+  assert.deepEqual(app.listed(), ['Secret Creator 1'])
+  assert.deepEqual(readableNames(app.dir), [])
+})
+
+test('a follow under a locked vault is refused with the reason and the way out', async (t) => {
+  const app = openDiscover(t)
+  await app.discover.followCreator(creator(1))
+  app.lock()
+  const refusal = { status: 503, message: /vault is locked.*unlock it/i }
+  await assert.rejects(app.discover.followCreator(creator(2)), refusal)
+  assert.throws(() => app.discover.unfollowCreator(creator(1).id), refusal)
+})
+
+test('a relay whose vault file cannot be read shows and takes no follow', async (t) => {
+  const dir = tempDir(t)
+  savePlain(dir, 1)
+  writeFileSync(join(dir, 'vault.enc'), '{"v":1,"nonce":')
+  const discover = createRelayDiscover({ storage: dir, state: { node: null }, ubitConfigDir: dir })
+  assert.deepEqual(names(discover.listCreators().creators), [])
+  await assert.rejects(discover.followCreator(creator(2)), { status: 503 })
+  assert.deepEqual(readableNames(dir), ['discover.json'], 'the list on disk is left alone')
+})
+
+test('a replaced relay node no longer changes the follow list', (t) => {
+  const dir = tempDir(t)
+  savePlain(dir, 1)
+  const state = { node: null }
+  const discover = createRelayDiscover({ storage: dir, state, ubitConfigDir: dir })
+  const fakeNode = () => {
+    const on = {}
+    return {
+      on,
+      vaultStatus: () => ({ configured: false, locked: false }),
+      onVaultLock: (fn) => (on.lock = fn),
+      onVaultUnlock: (fn) => (on.unlock = fn),
+      onVaultSetup: (fn) => (on.setup = fn)
+    }
+  }
+  const open = (node) => {
+    state.node = node
+    discover.nodeOpened(node)
+  }
+  const old = fakeNode()
+  open(old)
+  discover.nodeClosing(old)
+  const current = fakeNode()
+  open(current)
+
+  old.on.lock()
+  assert.deepEqual(names(discover.listCreators().creators), ['Secret Creator 1'])
+  current.on.lock()
+  assert.deepEqual(names(discover.listCreators().creators), [], 'the open node still can')
 })
 
 test('the plain list is deleted only when the sealed one reads back', (t) => {
@@ -219,6 +391,79 @@ test('a feed that arrives after the lock is neither answered nor kept', async (t
   assert.equal((await app.discover.feed()).items.length, 1)
   assert.ok(asked > before, 'the late rows were not cached')
 })
+
+for (const [source, record] of [
+  ['youtube', creator(1)],
+  [
+    'soundcloud',
+    {
+      id: 'soundcloud:77',
+      source: 'soundcloud',
+      name: 'Secret Creator 1',
+      url: 'https://soundcloud.com/secret-one',
+      channelId: '77'
+    }
+  ]
+]) {
+  test(`a picture of a late ${source} feed cannot be fetched while that feed still waits`, async (t) => {
+    let site = null
+    let library = null
+    const reachedLibrary = Promise.withResolvers()
+    const pages = (url) => {
+      if (/\.(png|jpg)/.test(url)) {
+        return { status: 200, headers: { 'content-type': 'image/png' }, body: TINY_PNG }
+      }
+      if (url.includes('/tracks')) {
+        const collection = [
+          {
+            id: 5,
+            title: 'Secret Title',
+            permalink_url: 'https://soundcloud.com/secret-one/five',
+            artwork_url: 'https://i1.sndcdn.com/artworks-five-large.jpg'
+          }
+        ]
+        return { status: 200, headers: {}, body: Buffer.from(JSON.stringify({ collection })) }
+      }
+      if (url.endsWith('app.js')) {
+        return { status: 200, headers: {}, body: Buffer.from(`client_id:"${'a'.repeat(32)}"`) }
+      }
+      if (url.includes('soundcloud.com')) {
+        const page = '<script crossorigin src="https://a-v2.sndcdn.com/assets/app.js"></script>'
+        return { status: 200, headers: {}, body: Buffer.from(page) }
+      }
+      const entry = `<entry><yt:videoId>aaaaaaaaaaa</yt:videoId><yt:channelId>${channelId(1)}</yt:channelId><title>Secret Title</title><published>2026-12-01T00:00:00+00:00</published></entry>`
+      return {
+        status: 200,
+        headers: {},
+        body: Buffer.from(`<feed><title>C</title>${entry}</feed>`)
+      }
+    }
+    const app = openDiscover(t, {
+      fetchBytes: async (url) => {
+        await site?.promise
+        return pages(url)
+      },
+      getEntries: () => {
+        if (library) reachedLibrary.resolve()
+        return library?.promise ?? []
+      }
+    })
+    await app.discover.followCreator(record)
+    const [row] = (await app.discover.feed()).items
+    const token = row.thumbnail.split('/').pop()
+
+    site = Promise.withResolvers()
+    library = Promise.withResolvers()
+    const running = app.discover.feed({ refresh: true })
+    app.lock()
+    site.resolve()
+    await reachedLibrary.promise
+    assert.equal(await app.discover.thumb(token), null, 'the feed has not ended yet')
+    library.resolve([])
+    assert.deepEqual((await running).items, [])
+    assert.equal(await app.discover.thumb(token), null)
+  })
+}
 
 test(
   'a relay with a vault seals its follow list and honours the lock',

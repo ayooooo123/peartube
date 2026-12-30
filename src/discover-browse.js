@@ -115,7 +115,7 @@ export function createSoundcloudDiscover({
     }
   }
 
-  async function fetchSoundcloudItems(creator) {
+  async function fetchSoundcloudItems(creator, register = registerThumb) {
     const data = await scApiGet(`/users/${encodeURIComponent(creator.channelId)}/tracks?limit=12`)
     let list = []
     if (Array.isArray(data?.collection)) list = data.collection
@@ -144,7 +144,7 @@ export function createSoundcloudDiscover({
         creatorName: artist,
         creatorUrl: creator.url,
         url,
-        thumbnail: rawArt ? registerThumb(rawArt) : '',
+        thumbnail: rawArt ? register(rawArt) : '',
         duration: Number.isFinite(durMs) && durMs > 0 ? Math.round(durMs / 1000) : null,
         publishedAt: Number.isFinite(pubMs) ? pubMs : 0,
         acquireId: acquireIdFor('soundcloud', url),

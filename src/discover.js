@@ -118,7 +118,18 @@ export function createDiscover({
   let creators = store.loadInitial()
   registerCreatorThumbs(creators)
 
+  const assertUnlocked = () => {
+    if (!isVaultLocked()) return
+    throw Object.assign(
+      new Error(
+        'Vault is locked, so your followed creators cannot be read or changed. Unlock it in the vault settings with your passphrase or passkey, then try again.'
+      ),
+      { status: 503, code: 'DISCOVER_VAULT_LOCKED' }
+    )
+  }
+
   const persist = (nextCreators) => {
+    assertUnlocked()
     const saved = store.save(nextCreators)
     if (!saved) {
       throw Object.assign(new Error('Failed to persist followed creators'), {
@@ -274,6 +285,7 @@ export function createDiscover({
   }
 
   async function followCreator(payload = {}) {
+    assertUnlocked()
     const rawUrl = String(payload.url || payload.handle || '').trim()
     const fallbackName = String(payload.name || '')
       .trim()
@@ -304,6 +316,7 @@ export function createDiscover({
         }
       else record = await resolveRumbleCreator(detected, fallbackName)
     }
+    creators = store.mergePlaintext(creators)
     const nextCreators = [...creators]
     const idx = nextCreators.findIndex((c) => c.id === record.id)
     if (idx >= 0) {
@@ -325,35 +338,44 @@ export function createDiscover({
   }
 
   function unfollowCreator(rawId) {
+    assertUnlocked()
     const id = decodeURIComponent(String(rawId || '')).trim()
+    creators = store.mergePlaintext(creators)
     const nextCreators = creators.filter((c) => c.id !== id)
     const removed = nextCreators.length !== creators.length
     if (removed) {
+      if (store.plaintextWouldRestore(id)) {
+        throw Object.assign(
+          new Error(
+            'Failed to persist this unfollow: the old discover.json cannot be read or deleted, and it would bring the creator back'
+          ),
+          { status: 503, code: 'DISCOVER_PERSIST_FAILED' }
+        )
+      }
       persist(nextCreators)
       feedCache.delete(id)
     }
     return { removed, creators: listCreators().creators }
   }
 
-  async function fetchCreatorItems(creator) {
+  async function fetchCreatorItems(creator, register = registerThumb) {
     const fetch = requireFetch()
     if (creator.source === 'youtube') {
-      return fetchYoutubeCreatorItems(creator, fetch, registerThumb, {
+      return fetchYoutubeCreatorItems(creator, fetch, register, {
         feedBase: youtubeFeedBase,
         apiBase: youtubeSiteBase,
         timeoutMs: FETCH_TIMEOUT_MS
       })
     }
-    if (creator.source === 'soundcloud') return fetchSoundcloudItems(creator)
+    if (creator.source === 'soundcloud') return fetchSoundcloudItems(creator, register)
     if (creator.source === 'odysee')
-      return fetchOdyseeChannelItems(creator, fetch, registerThumb, { apiBase: odyseeApiBase })
-    if (creator.source === 'peertube')
-      return fetchPeertubeChannelItems(creator, fetch, registerThumb)
+      return fetchOdyseeChannelItems(creator, fetch, register, { apiBase: odyseeApiBase })
+    if (creator.source === 'peertube') return fetchPeertubeChannelItems(creator, fetch, register)
     return fetchRumbleCreatorItems({
       creator,
       ubitInfo,
       fetchBytes: fetch,
-      registerThumb,
+      registerThumb: register,
       timeoutMs: FETCH_TIMEOUT_MS,
       headers: BROWSER_HEADERS,
       siteOrigin: rumbleSiteOrigin
@@ -377,12 +399,13 @@ export function createDiscover({
     const errors = []
     const tNow = now()
     const locksBefore = locks
+    const register = (url) => (locks === locksBefore ? registerThumb(url) : '')
     const batches = await runPool(selected, 4, async (c) => {
       if (locks !== locksBefore) return []
       const cached = feedCache.get(c.id)
       if (!refresh && cached && tNow - cached.at < FEED_TTL_MS) return cached.items
       try {
-        const items = await fetchCreatorItems(c)
+        const items = await fetchCreatorItems(c, register)
         if (locks === locksBefore) feedCache.set(c.id, { at: tNow, items })
         return items
       } catch (err) {
@@ -397,11 +420,8 @@ export function createDiscover({
     })
     const entries =
       typeof getEntries === 'function' ? await Promise.resolve(getEntries()).catch(() => []) : []
-    if (locks !== locksBefore) {
-      // The late answers registered their picture links again.
-      if (isVaultLocked()) thumbUrls.clear()
+    if (locks !== locksBefore)
       return { creators: listCreators().creators, items: [], errors: [], updatedAt: tNow }
-    }
     const inLib = buildLibraryMatcher(entries)
     const merged = []
     const seen = new Set()

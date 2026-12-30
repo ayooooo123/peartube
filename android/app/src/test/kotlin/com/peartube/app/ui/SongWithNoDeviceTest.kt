@@ -368,7 +368,8 @@ class SongWithNoDeviceTest {
     private fun failSong1() {
         tapSong(1)
         await("the player asks for the song") { opened.isNotEmpty() }
-        await("the song fails", seconds = 40, speed = 10) { model.musicState.value.error != null }
+        // The app must also read the engine's list before the 20 s are over: 4 s are left for that.
+        await("the song fails", seconds = 40, speed = 5) { model.musicState.value.error != null }
     }
 
     private val noneHere = "No device has these songs right now"
@@ -466,7 +467,9 @@ class SongWithNoDeviceTest {
         assertTrue(exists(row(1, noDevice)))
         tapSong(1)
         await("the part that is here plays") { playing("A-1") }
-        pass(6_000, speed = 4)
+        // The app asks for the list after 5 s.
+        pass(5_000, speed = 4)
+        pass(1_000)
         assertTrue("playing it proves nothing", exists(row(1, noDevice)))
         Engine.library = listOf(nobodyHasIt(1).put("cachedBytes", 500_000L))
         await("new bytes end the mark", speed = 4) { !exists(row(1, noDevice)) }
@@ -1163,7 +1166,9 @@ class SongWithNoDeviceTest {
         model.music.next()
         await("Song 2 plays") { playing("A-2") }
         library(devicesHaveIt(1, 1), devicesHaveIt(2, 1), nobodyHasIt(3))
-        pass(6_000, speed = 4)
+        // Loading ahead starts after 4 s.
+        pass(4_000, speed = 4)
+        pass(2_000)
         assertFalse("the lookup ended before the load began", "A-3" in Engine.warmed)
     }
 

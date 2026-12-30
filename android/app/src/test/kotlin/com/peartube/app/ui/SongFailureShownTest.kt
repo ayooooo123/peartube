@@ -80,13 +80,18 @@ class SongFailureShownTest {
 
             /** Reads wait for the app's own limit in real time, not on the app's clock. */
             @Volatile var realLimit = false
+            @Volatile var gotBytes = false
             private val closed = ConcurrentHashMap.newKeySet<Long>()
 
             @JvmStatic @Implementation fun __staticinitialize__() {}
             @JvmStatic @Implementation
             fun openWithSource(size: Long, hint: String?, font: String?, audioMode: String?, frameMode: String?, fel: Boolean, source: ByteSourceCallback): Long {
                 val handle = opens.incrementAndGet()
-                fun read() = if (realLimit) source.readAt(0L, ByteBuffer.allocateDirect(64 * 1024), 64 * 1024) else readOnAppClock(source)
+                fun read(): Int {
+                    val n = if (realLimit) source.readAt(0L, ByteBuffer.allocateDirect(64 * 1024), 64 * 1024) else readOnAppClock(source)
+                    if (n > 0) gotBytes = true
+                    return n
+                }
                 if (retries) {
                     thread(isDaemon = true) { while (handle !in closed && read() < 0) Thread.sleep(50) }
                 } else {
@@ -159,12 +164,26 @@ class SongFailureShownTest {
         ExternalDiscoveryApi.clearnetRequestHook = null
         Player.retries = false
         Player.realLimit = false
+        Player.gotBytes = false
     }
 
     /** The wait limit under test reads the app's clock, which runs [speed] times as fast as the real one. */
     private fun await(what: String, seconds: Long = 5, speed: Long = 1, done: () -> Boolean) {
         awaitOnAppClock(seconds, speed, { "$what; error is: ${model.musicState.value.error}" }, done)
         rule.waitForIdle()
+    }
+
+    /** Lets [ms] pass on the app's clock. */
+    private fun pass(ms: Long, speed: Long) {
+        val end = SystemClock.uptimeMillis() + ms
+        await("$ms ms pass", speed = speed) { SystemClock.uptimeMillis() >= end }
+    }
+
+    /** Ends the first silent read, which lasts 20 s. The clock is back at its normal speed before the read ends. */
+    private fun passFirstRead() {
+        await("the player reads the song") { reads.get() >= 1 }
+        pass(18_000, speed = 10)
+        await("the player reads again", seconds = 10) { reads.get() >= 2 }
     }
 
     private fun assertBarShows(text: String) {
@@ -217,7 +236,8 @@ class SongFailureShownTest {
         playOneSong(refusal = null)
         await("the song starts to load") { model.musicState.value.buffering }
         val start = SystemClock.uptimeMillis()
-        await("the song stops loading", seconds = 40, speed = 10) { model.musicState.value.error != null }
+        passFirstRead()
+        await("the song stops loading", seconds = 40, speed = 4) { model.musicState.value.error != null }
         assertTrue("within 40 s on the app's clock", SystemClock.uptimeMillis() - start < 40_000L)
         assertFalse(model.musicState.value.playing)
         assertFalse(model.musicState.value.buffering)
@@ -243,9 +263,9 @@ class SongFailureShownTest {
         silentReads = 1
         Player.retries = true
         playOneSong(refusal = null)
-        await("the bytes arrive", seconds = 30, speed = 5) { reads.get() >= 2 }
-        val end = SystemClock.uptimeMillis() + 15_000L
-        await("15 s more pass", seconds = 20, speed = 5) { SystemClock.uptimeMillis() >= end }
+        passFirstRead()
+        await("the bytes arrive") { Player.gotBytes }
+        pass(15_000, speed = 10)
         assertEquals(null, model.musicState.value.error)
         assertEquals(1L, Player.opens.get() - opensAtStart)
     }

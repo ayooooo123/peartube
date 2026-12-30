@@ -2958,7 +2958,8 @@ impl PearTube {
             self.fail(error, cx);
         }
 
-        if ended {
+        // A seek may have started the song again since the event.
+        if ended && self.music_state.ended {
             if self.music_queue.next(true).is_some() {
                 self.open_current_music_track(0, window, cx);
             } else {

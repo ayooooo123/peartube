@@ -162,7 +162,7 @@ class ReceiverWorkletSessionTest {
             delay(40)
             transport.emitEvent(JSONObject().put("event", "traffic"))
             delay(40)
-            assertEquals("speeds alone are not a library change", listOf<ReceiverEvent>(ReceiverEvent.Traffic), collected.toList())
+            assertEquals("speeds alone are not a library change", listOf("Traffic"), collected.map { it.toString() })
             transport.emitEvent(JSONObject().put("event", "account"))
             transport.emitEvent(
                 JSONObject()

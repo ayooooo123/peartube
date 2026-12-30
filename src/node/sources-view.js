@@ -178,10 +178,21 @@ const FIRST_SYNC_TRIES = 8
 // turn in the normal round, as its owner may come online later.
 export const inFirstSync = (s) => !s.hydrated && s.tries < FIRST_SYNC_TRIES
 
+export const RETRY_MS = 5 * 60_000
+
+// New tries for every channel once one has used its own up. Says whether one had.
+export function renewTries(extraSources) {
+  const sources = [...extraSources.values()]
+  if (!sources.some((s) => !s.hydrated && !inFirstSync(s))) return false
+  for (const s of sources) s.tries = 0
+  return true
+}
+
 export async function runSourceRotationPass({
   ctx,
   extraSources,
   activeSourceCap,
+  round,
   syncLimiter,
   refreshSourceCache,
   wakeSource
@@ -193,9 +204,12 @@ export async function runSourceRotationPass({
         if (ctx.life.closing || !s.bee || s.closing) return
         await yieldIfBusy(ctx.backoff)
         if (ctx.life.closing || !s.bee || s.closing) return
+        const { bee } = s
         await refreshSourceCache(s, { force: true }).catch((err) => {
           logger.debug('sources-view forced refresh failed:', err?.message || err)
         })
+        // Closed meanwhile, or opened again: that opening has its own turn.
+        if (s.bee !== bee || s.closing) return
         s.lookedAt = Date.now()
         if (!s.hydrated) s.tries++
         s.settled = !inFirstSync(s)
@@ -210,9 +224,12 @@ export async function runSourceRotationPass({
   const seenAt = (s) => Math.max(s.syncedAt, s.lookedAt)
   dormant.sort((a, b) => inFirstSync(b) - inFirstSync(a) || seenAt(a) - seenAt(b))
   const budget = extraSources.size > activeSourceCap ? Math.min(2, activeSourceCap) : dormant.length
-  // One place of each round stays with the channels that never synced, so a late owner is found soon.
+  // First syncs may fill every short round: one place in ten rounds goes to a loaded channel.
+  const loaded = round % 10 === 0 ? dormant.findIndex((s) => s.hydrated) : -1
+  if (loaded > 0) dormant.unshift(...dormant.splice(loaded, 1))
+  // One place of each round stays with the channels that never synced, so a late owner is found.
   const waiting = dormant.findIndex((s) => !s.hydrated)
-  if (waiting >= budget) dormant.splice(budget - 1, 0, ...dormant.splice(waiting, 1))
+  if (budget > 1 && waiting >= budget) dormant.splice(budget - 1, 0, ...dormant.splice(waiting, 1))
   await Promise.allSettled(
     dormant.slice(0, budget).map((s) =>
       withPermits(syncLimiter, async () => {

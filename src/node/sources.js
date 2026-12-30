@@ -10,6 +10,8 @@ import {
   diffChannelView,
   inFirstSync,
   indexChannelRecords,
+  renewTries,
+  RETRY_MS,
   runSourceRotationPass,
   scanChannelView,
   viewHeadInfo
@@ -258,6 +260,11 @@ export async function createSources(ctx) {
     return next
   }
 
+  // The touches of the first `activeSourceCap` channels at boot are not the user's.
+  let bootTouches = 0
+  const closeRank = (s) =>
+    s.touchedAt === touchClock && touchClock > bootTouches ? 2 : s.settled ? 0 : 1
+
   async function wakeSource(key, { touch = true } = {}) {
     const k = String(key || '')
       .trim()
@@ -291,8 +298,10 @@ export async function createSources(ctx) {
             if (ak === k) continue
             const cand = extraSources.get(ak)
             if (!cand?.bee || cand.closing) continue
-            // A channel still on its turn closes last, and then the one open longest goes first.
-            if (!victim || (cand.settled && (!victim.settled || cand.touchedAt < victim.touchedAt)))
+            // The channel the user opened last closes last, and before it one still on its turn. Among
+            // settled ones the one touched longest ago goes first, among the others the one open longest.
+            const order = victim ? closeRank(cand) - closeRank(victim) : -1
+            if (order < 0 || (order === 0 && cand.settled && cand.touchedAt < victim.touchedAt))
               victim = cand
           }
           if (!victim) break
@@ -445,14 +454,19 @@ export async function createSources(ctx) {
     await addSource(s, { wake: bootWoken < activeSourceCap })
     if (extraSources.size > bootWoken) bootWoken = Math.min(activeSourceCap, extraSources.size)
   }
+  bootTouches = touchClock
 
   let rotatingSources = false
   let sourceRotateTimer = null
   let hadPeers = false
+  let retriedAt = 0
+  let round = 0
   async function runSourceRotatorTick() {
     const hasPeers = !ctx.life.suspended && ctx.net.peerConns?.size > 0
-    // Tries made without a network say nothing about the channels: they start again once it is back.
-    if (hasPeers && !hadPeers) for (const s of extraSources.values()) s.tries = 0
+    // Tries made without a network say nothing about the channels: they start again once it is back,
+    // but not each time a peer comes and goes.
+    if (hasPeers && !hadPeers && Date.now() - retriedAt > RETRY_MS && renewTries(extraSources))
+      retriedAt = Date.now()
     hadPeers = hasPeers
     if (rotatingSources || ctx.life.suspended) return
     rotatingSources = true
@@ -461,6 +475,7 @@ export async function createSources(ctx) {
         ctx,
         extraSources,
         activeSourceCap,
+        round: ++round,
         syncLimiter,
         refreshSourceCache,
         wakeSource
@@ -523,6 +538,10 @@ export async function createSources(ctx) {
     addSource,
     removeSource,
     listSources,
+    // The first round after a resume sees the network come back, also when no round ran in between.
+    suspend: () => {
+      hadPeers = false
+    },
     close,
     get sourceRotateTimer() {
       return sourceRotateTimer

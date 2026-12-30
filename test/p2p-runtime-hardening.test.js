@@ -330,6 +330,7 @@ test('lifecycle: suspend() parks storage before swarm, resume() mirrors, and clo
       }
     },
     sources: {
+      suspend() {},
       async close() {
         events.push('sources.close')
       }
@@ -472,6 +473,7 @@ test('lifecycle: resume() mirrors suspend() and close() isolates sibling errors 
       }
     },
     sources: {
+      suspend() {},
       async close() {
         order.push('sources.close')
       }
@@ -566,7 +568,7 @@ function minimalLifecycleCtx(order, store) {
     blobs: { suspend: step('blobs.suspend'), resume: step('blobs.resume'), close() {} },
     meta: { close() {} },
     pairing: { close() {} },
-    sources: { close() {} },
+    sources: { suspend() {}, close() {} },
     channel: { close() {} }
   }
 }

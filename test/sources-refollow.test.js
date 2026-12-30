@@ -9,6 +9,7 @@ import Corestore from 'corestore'
 import hypercoreCrypto from 'hypercore-crypto'
 import { makeApply } from '../src/apply.js'
 import { createSources } from '../src/node/sources.js'
+import { runSourceRotationPass } from '../src/node/sources-view.js'
 
 async function setup(t) {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-refollow-'))
@@ -335,6 +336,104 @@ async function setupPool(t, count, { offline = [], delay = () => 100, dropFirst 
   return { ctx, pubs, sources, state, missing }
 }
 
+// The round alone, on a clock of one second a pass. A pool of eight closes the channel open longest.
+function setupRounds(t, { loaded, dead, tries }) {
+  let now = 1_767_000_000_000
+  t.mock.method(Date, 'now', () => now)
+  const channel = (hydrated) => (_, n) => ({
+    key: `${hydrated ? 'loaded' : 'dead'}-${n}`,
+    hydrated,
+    bee: null,
+    tries: hydrated ? 0 : tries,
+    syncedAt: hydrated ? now - 1000 + n : 0,
+    lookedAt: 0,
+    settled: false,
+    turns: []
+  })
+  const all = [
+    ...Array.from({ length: dead }, channel(false)),
+    ...Array.from({ length: loaded }, channel(true))
+  ]
+  const extraSources = new Map(all.map((s) => [s.key, s]))
+  const open = []
+  let round = 0
+  const pass = async () => {
+    now += 1000
+    round++
+    await runSourceRotationPass({
+      ctx: { life: { closing: false } },
+      extraSources,
+      activeSourceCap: POOL,
+      round,
+      syncLimiter: null,
+      refreshSourceCache: async () => {},
+      wakeSource: async (key) => {
+        const s = extraSources.get(key)
+        if (open.length === POOL) open.shift().bee = null
+        open.push(s)
+        s.bee = {}
+        s.turns.push(round)
+        return s.bee
+      }
+    })
+  }
+  // The longest any of `list` went without a turn, the time before the first and after the last included.
+  const longestWait = (list) =>
+    Math.max(
+      ...list.map((s) => {
+        const at = [0, ...s.turns, round]
+        return Math.max(...at.slice(1).map((r, i) => r - at[i]))
+      })
+    )
+  return { all, pass, longestWait }
+}
+
+test('with more unreachable channels than places, each of them and each loaded one gets its turn', async (t) => {
+  const { all, pass, longestWait } = setupRounds(t, { loaded: 60, dead: 10, tries: 8 })
+  for (let i = 0; i < 200; i++) await pass()
+  const late = longestWait(all.filter((s) => !s.hydrated))
+  assert.ok(late <= 11, `a channel whose owner may be back waited ${late} rounds`)
+  const asleep = longestWait(all.filter((s) => s.hydrated))
+  assert.ok(asleep <= 70, `a loaded channel slept for ${asleep} rounds`)
+})
+
+test('loaded channels get turns while many others are in their first sync', async (t) => {
+  const { all, pass, longestWait } = setupRounds(t, { loaded: 3, dead: 300, tries: 0 })
+  for (let i = 0; i < 60; i++) await pass()
+  const asleep = longestWait(all.filter((s) => s.hydrated))
+  assert.ok(asleep <= 40, `a loaded channel slept for ${asleep} rounds`)
+})
+
+test('a refresh of an earlier opening does not end the turn of the next one', async () => {
+  let release
+  const held = new Promise((resolve) => {
+    release = resolve
+  })
+  const s = {
+    key: 'a',
+    hydrated: true,
+    bee: { update: () => held },
+    tries: 0,
+    syncedAt: 1,
+    lookedAt: 1,
+    settled: false
+  }
+  const pass = runSourceRotationPass({
+    ctx: { life: { closing: false } },
+    extraSources: new Map([[s.key, s]]),
+    activeSourceCap: POOL,
+    syncLimiter: null,
+    refreshSourceCache: (src) => src.bee.update(),
+    wakeSource: async () => null
+  })
+  await sleep(20)
+  s.bee = { update: async () => {} }
+  release()
+  await pass
+  assert.equal(s.settled, false, 'the new opening lost its turn')
+  assert.equal(s.lookedAt, 1)
+})
+
 // Side by side: they wait on timers for most of their time.
 describe('the pool of open channels', { concurrency: true }, () => {
   before(() => {
@@ -399,6 +498,66 @@ describe('the pool of open channels', { concurrency: true }, () => {
       () => `new titles of ${pubs.filter((p) => !state.told.has(title(p.n, 1))).map((p) => p.n)}`,
       8 * ROUND,
       () => pubs.every((p) => state.told.has(title(p.n, 1)))
+    )
+  })
+
+  test('the channel the user opened last stays open while others wait for their first sync', async (t) => {
+    const offline = Array.from({ length: 19 }, (_, n) => n + 1)
+    const { pubs, sources, missing } = await setupPool(t, 20, { offline })
+    const staysOpen = async (pub) => {
+      const bee = await sources.wakeSource(pub.key, { touch: true })
+      const end = Date.now() + 2 * ROUND
+      while (Date.now() < end) {
+        assert.ok(sources.extraSources.get(pub.key).bee === bee, `channel ${pub.n} was closed`)
+        await sleep(20)
+      }
+    }
+    await until(
+      () => 'the online channel has no titles in the app',
+      8_000,
+      () => !missing().includes(0)
+    )
+    await staysOpen(pubs[0])
+    await staysOpen(pubs[19])
+  })
+
+  test('a peer that comes and goes does not keep the short rounds going', async (t) => {
+    const offline = Array.from({ length: 10 }, (_, n) => n)
+    const { ctx, state, missing } = await setupPool(t, 20, { offline })
+    await until(
+      () => `channels ${missing()} have no titles in the app`,
+      8_000,
+      () => missing().every((n) => n < 10)
+    )
+    // There and gone at every other look.
+    let looks = 0
+    ctx.net.peerConns = {
+      get size() {
+        return looks++ % 2
+      }
+    }
+    await sleep(6 * ROUND)
+    const before = state.joins()
+    await sleep(4 * ROUND)
+    const opened = state.joins() - before
+    assert.ok(opened > 0, 'sleeping channels are no longer visited')
+    assert.ok(opened <= 10, `${opened} channels were opened in four rounds`)
+  })
+
+  test('a suspend between two rounds gives the channels new tries', async (t) => {
+    const { ctx, pubs, sources } = await setupPool(t, 9, { offline: [3] })
+    ctx.net.peerConns = { size: 1 }
+    const src = sources.extraSources.get(pubs[3].key)
+    await until(
+      () => `tries at ${src.tries}`,
+      6 * ROUND,
+      () => src.tries > 8
+    )
+    sources.suspend()
+    await until(
+      () => `tries at ${src.tries}`,
+      2 * ROUND,
+      () => src.tries < 8
     )
   })
 

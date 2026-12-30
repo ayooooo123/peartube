@@ -50,6 +50,7 @@ export function createLifecycle(ctx) {
         }
         throw err
       }
+      ctx.sources.suspend()
       ctx.search.suspend()
       ctx.magnetIndex.suspend()
       await ctx.account.suspend()

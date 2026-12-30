@@ -1,14 +1,11 @@
 package com.peartube.app.ui
 
 import android.app.Application
-import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.net.ConnectivityManager
 import android.os.Looper
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasClickAction
@@ -21,7 +18,6 @@ import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
-import androidx.compose.ui.unit.Density
 import com.peartube.app.AppModel
 import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.FreshSessionNetwork
@@ -43,6 +39,7 @@ import com.peartube.shared.CompactDecoder
 import com.peartube.shared.CompactEncoder
 import com.peartube.shared.EngineBridge
 import com.peartube.shared.EngineTransport
+import com.peartube.shared.IpcByteSource
 import com.peartube.shared.MediaOpenRes
 import com.peartube.shared.PearTubeIpcCommands
 import com.peartube.shared.WorkerException
@@ -51,8 +48,13 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
@@ -79,12 +81,58 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
 import kotlin.coroutines.resume
 import kotlin.random.Random
+
+/**
+ * Moves the app's clock by the real time that passed, times [speed], until [done]. Fails with [why] after [seconds] of
+ * real time and 50 turns, so that one slow turn is not taken for an app that hangs.
+ */
+internal fun awaitOnAppClock(seconds: Long, speed: Long, why: () -> String, done: () -> Boolean) {
+    var last = System.nanoTime()
+    val end = last + seconds * 1_000_000_000L
+    var turns = 0
+    while (!done()) {
+        Thread.sleep(20)
+        val now = System.nanoTime()
+        if (now > end && ++turns > 50) fail("timed out: ${why()}")
+        // A slow turn does not make a fast clock jump over a limit under test.
+        val step = minOf((now - last) * speed, maxOf(now - last, 1_000_000_000L))
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofNanos(step))
+        last = now
+    }
+}
+
+/**
+ * Reads the first bytes of [source], an [IpcByteSource]. Its own time limit runs on the real clock. This ends the read
+ * with the same error once that limit has passed on the app's clock, which a test can move faster.
+ */
+internal fun readOnAppClock(source: ByteSourceCallback): Int {
+    fun field(name: String) = IpcByteSource::class.java.getDeclaredField(name).apply { isAccessible = true }
+    val limit = SystemClock.uptimeMillis() + field("MEDIA_READ_CHUNK_TIMEOUT_MS").getLong(null)
+    val job = field("activeJob")
+    val done = AtomicBoolean()
+    thread(isDaemon = true) {
+        while (!done.get() && SystemClock.uptimeMillis() < limit) Thread.sleep(5)
+        val timeout = runBlocking {
+            try { withTimeout(1) { awaitCancellation() } } catch (e: TimeoutCancellationException) { e }
+        }
+        while (!done.get()) {
+            (job.get(source) as Job?)?.cancel(timeout)
+            Thread.sleep(5)
+        }
+    }
+    try {
+        return source.readAt(0L, ByteBuffer.allocateDirect(64 * 1024), 64 * 1024)
+    } finally {
+        done.set(true)
+    }
+}
 
 /**
  * A library song that no device has right now: what the lists say, what the player offers, and what Shuffle does.
@@ -161,7 +209,7 @@ class SongWithNoDeviceTest {
                 val handle = handles.incrementAndGet()
                 states[handle] = LOADING
                 thread(isDaemon = true) {
-                    val read = source.readAt(0L, ByteBuffer.allocateDirect(64 * 1024), 64 * 1024)
+                    val read = readOnAppClock(source)
                     states.replace(handle, if (read > 0) PLAYING else FAILED)
                 }
                 return handle
@@ -264,7 +312,7 @@ class SongWithNoDeviceTest {
             .apply { isAccessible = true }.invoke(model.worker, name, message)
     }
 
-    private fun start(vararg songs: JSONObject, fontScale: Float = 1f) {
+    private fun start(vararg songs: JSONObject) {
         ExternalDiscoveryApi.clearnetRequestHook = { throw CancellationException("network disabled in test") }
         activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().windowFocusChanged(true).get()
         File(activity.filesDir, "ui-prefs.json").writeText(JSONObject().put("onboardingCompleted", true).toString())
@@ -274,9 +322,7 @@ class SongWithNoDeviceTest {
             ActiveEngineBridge.set(b)
         }
         val host = PlayerHost(activity)
-        activity.setContent {
-            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, fontScale)) { App(model, host) }
-        }
+        activity.setContent { App(model, host) }
         model.openMusicLibrary(ListenTab.Tracks)
         pass(20)
         for (song in songs) if (song.has("lookedUpAt")) song.put("lookedUpAt", System.currentTimeMillis())
@@ -295,23 +341,15 @@ class SongWithNoDeviceTest {
         ExternalDiscoveryApi.clearnetRequestHook = null
     }
 
-    /** Moves the app's clock by the real time that passed. */
-    private fun await(what: String, seconds: Long = 10, done: () -> Boolean) {
-        var last = System.nanoTime()
-        val end = last + seconds * 1_000_000_000L
-        while (!done()) {
-            Thread.sleep(20)
-            val now = System.nanoTime()
-            if (now > end) fail("timed out: $what; player: ${model.musicState.value.let { "${it.currentTrack?.key} ${it.error}" }}")
-            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofNanos(now - last))
-            last = now
-        }
+    private fun await(what: String, seconds: Long = 5, speed: Long = 1, done: () -> Boolean) {
+        awaitOnAppClock(seconds, speed, { "$what; player: ${model.musicState.value.let { "${it.currentTrack?.key} ${it.error}" }}" }, done)
         rule.waitForIdle()
     }
 
-    private fun pass(ms: Long) {
-        val end = System.nanoTime() + ms * 1_000_000L
-        await("$ms ms pass") { System.nanoTime() > end }
+    /** Lets [ms] pass on the app's clock. */
+    private fun pass(ms: Long, speed: Long = 1) {
+        val end = SystemClock.uptimeMillis() + ms
+        await("$ms ms pass", speed = speed) { SystemClock.uptimeMillis() >= end }
     }
 
     private fun exists(matcher: SemanticsMatcher) = rule.onAllNodes(matcher).fetchSemanticsNodes().isNotEmpty()
@@ -330,7 +368,7 @@ class SongWithNoDeviceTest {
     private fun failSong1() {
         tapSong(1)
         await("the player asks for the song") { opened.isNotEmpty() }
-        await("the song fails", seconds = 40) { model.musicState.value.error != null }
+        await("the song fails", seconds = 40, speed = 10) { model.musicState.value.error != null }
     }
 
     private val noneHere = "No device has these songs right now"
@@ -428,10 +466,10 @@ class SongWithNoDeviceTest {
         assertTrue(exists(row(1, noDevice)))
         tapSong(1)
         await("the part that is here plays") { playing("A-1") }
-        pass(6_000)
+        pass(6_000, speed = 4)
         assertTrue("playing it proves nothing", exists(row(1, noDevice)))
         Engine.library = listOf(nobodyHasIt(1).put("cachedBytes", 500_000L))
-        await("new bytes end the mark") { !exists(row(1, noDevice)) }
+        await("new bytes end the mark", speed = 4) { !exists(row(1, noDevice)) }
     }
 
     @Test fun aDeviceThatShowsUpEndsTheMark() {
@@ -582,7 +620,7 @@ class SongWithNoDeviceTest {
             while (model.musicState.value.repeat != repeat) model.music.cycleRepeat()
             model.notice.value = null
             model.music.next()
-            await("autoplay $autoplay, repeat $repeat: the app says why", seconds = 30) { model.notice.value == noneLeft }
+            await("autoplay $autoplay, repeat $repeat: the app says why") { model.notice.value == noneLeft }
             assertTrue("autoplay $autoplay, repeat $repeat: the song plays on", playing("A-1") && model.musicState.value.playing)
             assertEquals(null, model.musicState.value.error)
             assertEquals(listOf("A-1"), opened)
@@ -993,7 +1031,7 @@ class SongWithNoDeviceTest {
 
         // Song 3 is asked for, and nobody sends it.
         model.music.playTrackList(songs.drop(2), 0, "Album B", shuffleOn = false)
-        await("the song fails", seconds = 40) { model.musicState.value.error != null }
+        await("the song fails", seconds = 40, speed = 10) { model.musicState.value.error != null }
         pass(600)
         val why = model.musicState.value.error
         model.music.playLast(songs.take(1))
@@ -1121,11 +1159,11 @@ class SongWithNoDeviceTest {
         start(notLookedUp(1), notLookedUp(2), notLookedUp(3))
         tapSong(1)
         await("Song 1 plays") { playing("A-1") }
-        await("the next song is loaded ahead") { "A-2" in Engine.warmed }
+        await("the next song is loaded ahead", speed = 4) { "A-2" in Engine.warmed }
         model.music.next()
         await("Song 2 plays") { playing("A-2") }
         library(devicesHaveIt(1, 1), devicesHaveIt(2, 1), nobodyHasIt(3))
-        pass(6_000)
+        pass(6_000, speed = 4)
         assertFalse("the lookup ended before the load began", "A-3" in Engine.warmed)
     }
 
@@ -1204,34 +1242,5 @@ class SongWithNoDeviceTest {
 
         tapSong(2)
         await("a tap still tries its song") { opened.last() == "A-2" }
-    }
-
-    @Test fun pictures() = takePictures("normal", fontScale = 1f)
-    @Test fun picturesWithLargeText() = takePictures("large", fontScale = 2f)
-
-    /** Not a check: pictures of the list, the album and the player for a person to look at. */
-    private fun takePictures(name: String, fontScale: Float) {
-        val others = arrayOf(saved(2), devicesHaveIt(3, seeders = 2), lookupRuns(4), notLookedUp(5))
-        start(notLookedUp(1), *others, fontScale = fontScale)
-        Engine.library = listOf(nobodyHasIt(1), *others)
-        failSong1()
-        pass(600)
-        capture("$name-tracks")
-        model.pushScreen(Screen.AlbumDetail(model.catalog.value.albums.first().key))
-        capture("$name-album")
-        model.openMusicPlayer()
-        capture("$name-player")
-    }
-
-    private fun capture(name: String) {
-        model.error.value = null
-        pass(800)
-        val window = activity.window.decorView
-        val image = Bitmap.createBitmap(window.width, window.height, Bitmap.Config.ARGB_8888)
-        rule.runOnIdle { window.draw(Canvas(image)) }
-        File("build/no-device").apply { mkdirs() }.resolve("$name.png").outputStream().use {
-            image.compress(Bitmap.CompressFormat.PNG, 100, it)
-        }
-        image.recycle()
     }
 }

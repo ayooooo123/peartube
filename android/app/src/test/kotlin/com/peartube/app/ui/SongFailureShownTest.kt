@@ -1,7 +1,7 @@
 package com.peartube.app.ui
 
 import android.app.Application
-import android.os.Looper
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.ui.test.isRoot
@@ -37,20 +37,19 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import java.io.File
 import java.nio.ByteBuffer
-import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
@@ -78,13 +77,16 @@ class SongFailureShownTest {
         companion object {
             val opens = AtomicLong()
             @Volatile var retries = false
+
+            /** Reads wait for the app's own limit in real time, not on the app's clock. */
+            @Volatile var realLimit = false
             private val closed = ConcurrentHashMap.newKeySet<Long>()
 
             @JvmStatic @Implementation fun __staticinitialize__() {}
             @JvmStatic @Implementation
             fun openWithSource(size: Long, hint: String?, font: String?, audioMode: String?, frameMode: String?, fel: Boolean, source: ByteSourceCallback): Long {
                 val handle = opens.incrementAndGet()
-                fun read() = source.readAt(0L, ByteBuffer.allocateDirect(64 * 1024), 64 * 1024)
+                fun read() = if (realLimit) source.readAt(0L, ByteBuffer.allocateDirect(64 * 1024), 64 * 1024) else readOnAppClock(source)
                 if (retries) {
                     thread(isDaemon = true) { while (handle !in closed && read() < 0) Thread.sleep(50) }
                 } else {
@@ -156,19 +158,12 @@ class SongFailureShownTest {
         (model.worker.field("lifecycle") as ExecutorCoroutineDispatcher).close()
         ExternalDiscoveryApi.clearnetRequestHook = null
         Player.retries = false
+        Player.realLimit = false
     }
 
-    /** Moves the app's clock by the real time that passed: the wait limit under test reads the app's clock. */
-    private fun await(what: String, seconds: Long = 10, done: () -> Boolean) {
-        var last = System.nanoTime()
-        val end = last + seconds * 1_000_000_000L
-        while (!done()) {
-            Thread.sleep(20)
-            val now = System.nanoTime()
-            if (now > end) fail("timed out: $what; error is: ${model.musicState.value.error}")
-            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofNanos(now - last))
-            last = now
-        }
+    /** The wait limit under test reads the app's clock, which runs [speed] times as fast as the real one. */
+    private fun await(what: String, seconds: Long = 5, speed: Long = 1, done: () -> Boolean) {
+        awaitOnAppClock(seconds, speed, { "$what; error is: ${model.musicState.value.error}" }, done)
         rule.waitForIdle()
     }
 
@@ -221,7 +216,9 @@ class SongFailureShownTest {
         Player.retries = true
         playOneSong(refusal = null)
         await("the song starts to load") { model.musicState.value.buffering }
-        await("the song stops loading", seconds = 40) { model.musicState.value.error != null }
+        val start = SystemClock.uptimeMillis()
+        await("the song stops loading", seconds = 40, speed = 10) { model.musicState.value.error != null }
+        assertTrue("within 40 s on the app's clock", SystemClock.uptimeMillis() - start < 40_000L)
         assertFalse(model.musicState.value.playing)
         assertFalse(model.musicState.value.buffering)
         assertBarShows("Not on this phone, and no device that has it answered")
@@ -229,6 +226,7 @@ class SongFailureShownTest {
     }
 
     @Test fun aSongThatIsPartlyHereSaysSo() {
+        Player.realLimit = true
         playOneSong(refusal = null, cachedBytes = 400_000L)
         await("the error shows", seconds = 30) { model.musicState.value.error != null }
         assertBarShows("Only partly on this phone, and no device that has the rest answered")
@@ -236,7 +234,7 @@ class SongFailureShownTest {
 
     @Test fun aSongThatIsStillDownloadingSaysSo() {
         playOneSong(refusal = null, cachedBytes = 400_000L, pinned = true)
-        await("the error shows", seconds = 30) { model.musicState.value.error != null }
+        await("the error shows", seconds = 30, speed = 10) { model.musicState.value.error != null }
         assertBarShows("Still downloading, and no device that has it answered")
     }
 
@@ -245,9 +243,9 @@ class SongFailureShownTest {
         silentReads = 1
         Player.retries = true
         playOneSong(refusal = null)
-        await("the bytes arrive", seconds = 30) { reads.get() >= 2 }
-        val end = System.nanoTime() + 15_000_000_000L
-        await("15 s more pass", seconds = 20) { System.nanoTime() > end }
+        await("the bytes arrive", seconds = 30, speed = 5) { reads.get() >= 2 }
+        val end = SystemClock.uptimeMillis() + 15_000L
+        await("15 s more pass", seconds = 20, speed = 5) { SystemClock.uptimeMillis() >= end }
         assertEquals(null, model.musicState.value.error)
         assertEquals(1L, Player.opens.get() - opensAtStart)
     }

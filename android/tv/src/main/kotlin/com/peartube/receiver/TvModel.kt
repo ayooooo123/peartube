@@ -118,6 +118,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -2416,7 +2417,7 @@ class TvModel(
                 override fun currentStatus(): Status? = _status.value
                 override fun currentWatchHistory(): Map<String, WatchProgress> = _watchHistory.value
                 override fun isVaultLocked(): Boolean =
-                    _vaultStatus.value.configured && _vaultStatus.value.locked
+                    _vaultStatus.value.configured && _vaultStatus.value.locked && !vaultOpenForLink
                 override fun isVaultConfigured(): Boolean = _vaultStatus.value.configured
                 override fun sessionVaultKey(): String? = sessionVaultKey
                 override fun guestDataSummary(): TvGuestDataSummary = this@TvModel.guestDataSummary()
@@ -2493,9 +2494,9 @@ class TvModel(
                     libraryLinking.onApplied(entries)
                 }
                 override fun onVaultStatusUpdated(status: VaultStatus) {
-                    if (savedAccountMark() == null) return
-                    _vaultStatus.value = status
-                    if (status.configured) scrubLocalPersonalFiles()
+                    val ours = savedAccountMark() != null
+                    takeVaultStatus(status, ours)
+                    if (ours && status.configured) scrubLocalPersonalFiles()
                 }
                 override fun onPostLinkExternalRefresh() {
                     loadExternalConfig()
@@ -2880,8 +2881,9 @@ class TvModel(
                 when (ev) {
                     ReceiverEvent.Update -> refreshCore()
                     is ReceiverEvent.Sources -> {
+                        val turn = ++sourcesTurn
                         scope.launch {
-                            if (readSavedAccountMark() == null) return@launch
+                            if (readSavedAccountMark() == null || turn != sourcesTurn) return@launch
                             val cur = _settings.value
                             val merged = cur.copy(sources = ev.list)
                             if (merged != cur) {
@@ -2891,16 +2893,20 @@ class TvModel(
                         }
                         refreshCore()
                     }
-                    // A vault event while the engine is not on the saved account is dropped: the refresh that finds
-                    // the saved account again reads the vault status.
-                    is ReceiverEvent.Vault -> scope.launch {
-                        if (readSavedAccountMark() == null) return@launch
-                        val prevLocked = _vaultStatus.value.locked
-                        _vaultStatus.value = ev.status
-                        if (ev.status.configured) scrubLocalPersonalFiles()
-                        if (!ev.status.locked && prevLocked) {
-                            syncFromAccount()
-                            loadExternalConfig()
+                    // While the engine is not on the saved account, a vault event can only lock: the refresh that
+                    // finds the saved account again reads the vault status.
+                    is ReceiverEvent.Vault -> {
+                        takeVaultStatus(ev.status, ours = false)
+                        val turn = ++vaultTurn
+                        scope.launch {
+                            if (readSavedAccountMark() == null || turn != vaultTurn) return@launch
+                            val prevLocked = _vaultStatus.value.locked
+                            takeVaultStatus(ev.status, ours = true)
+                            if (ev.status.configured) scrubLocalPersonalFiles()
+                            if (!ev.status.locked && prevLocked) {
+                                syncFromAccount()
+                                loadExternalConfig()
+                            }
                         }
                     }
                     ReceiverEvent.Account -> {
@@ -2913,14 +2919,17 @@ class TvModel(
                             }
                         }
                     }
-                    is ReceiverEvent.Pair -> scope.launch {
-                        if (readSavedAccountMark() == null) return@launch
-                        _pairStatus.value = ev.status
-                        if (ev.status.mode != "candidate" &&
-                            ev.status.pendingRequest != null &&
-                            _navState.value.overlay != TvOverlay.PairApprove
-                        ) {
-                            _navState.value = TvStateLogic.openOverlay(_navState.value, TvOverlay.PairApprove)
+                    is ReceiverEvent.Pair -> {
+                        val turn = ++pairTurn
+                        scope.launch {
+                            if (readSavedAccountMark() == null || turn != pairTurn) return@launch
+                            _pairStatus.value = ev.status
+                            if (ev.status.mode != "candidate" &&
+                                ev.status.pendingRequest != null &&
+                                _navState.value.overlay != TvOverlay.PairApprove
+                            ) {
+                                _navState.value = TvStateLogic.openOverlay(_navState.value, TvOverlay.PairApprove)
+                            }
                         }
                     }
                     is ReceiverEvent.PairUpdate -> handleCandidatePairEvent(ev.event)
@@ -3332,12 +3341,44 @@ class TvModel(
         return settled to firstRun.activeAttemptId
     }
 
-    /** savedAccountMark(), after a read of the node status if none has arrived since the app started. */
+    /**
+     * savedAccountMark(), after a read of the node status if none has arrived since the app started. A status that
+     * another call brings ends the wait too, so what waits here is done before any later answer of the engine.
+     */
     private suspend fun readSavedAccountMark(): Pair<Long, Long>? {
         if (_status.value == null) {
-            runCatching { worker.status() }.onSuccess { if (_status.value == null) _status.value = it }
+            coroutineScope {
+                val read = launch {
+                    runCatching { worker.status() }.onSuccess { if (_status.value == null) _status.value = it }
+                }
+                val known = launch {
+                    _status.first { it != null }
+                    read.cancel()
+                }
+                read.join()
+                known.cancel()
+            }
         }
         return savedAccountMark()
+    }
+
+    // Events that wait for the first status: only the newest of each kind counts.
+    private var sourcesTurn = 0L
+    private var vaultTurn = 0L
+    private var pairTurn = 0L
+
+    /** The user unlocked the vault of the engine, but the screen stays locked until the saved account is open. */
+    private var vaultOpenForLink = false
+
+    /**
+     * Shows a vault status of the saved account (`ours`). Of any other status only a lock counts: it hides what a
+     * lock hides, and shows and deletes nothing.
+     */
+    private fun takeVaultStatus(status: VaultStatus, ours: Boolean) {
+        if (!ours && !status.locked) return
+        vaultTurn++
+        if (status.locked) vaultOpenForLink = false
+        _vaultStatus.value = if (ours) status else _vaultStatus.value.copy(locked = true)
     }
 
     private suspend fun refreshAccountDetailsInternal() {
@@ -3347,7 +3388,7 @@ class TvModel(
         }
         read({ worker.identity() }) { _identity.value = it }
         read({ worker.vaultStatus() }) { vst ->
-            _vaultStatus.value = vst
+            takeVaultStatus(vst, ours = true)
             if (vst.configured) scrubLocalPersonalFiles()
         }
         read({ worker.accountSyncStatus() }) { _accountSyncStatus.value = it }
@@ -7709,10 +7750,13 @@ class TvModel(
                         .put("passphrase", clean)
                         .put("slotLabel", defaultTvName()),
                 )
-                check(savedAccountMark() == mark) { "The account of this TV changed during the setup. Try again." }
+                check(savedAccountMark() == mark) {
+                    "A vault was made with this passphrase, but the account of this TV changed meanwhile. " +
+                        "Keep the passphrase: you may need it to unlock the vault."
+                }
                 sessionVaultKey = res.vmkHex.takeIf { it.isNotBlank() }
                 sessionVaultPassphrase = clean
-                _vaultStatus.value = res.status
+                takeVaultStatus(res.status, ours = true)
                 scrubLocalPersonalFiles()
                 saveSettingsToDisk(_settings.value, vaultConfigured = true)
                 _notice.value = "Passphrase vault enabled"
@@ -7734,10 +7778,11 @@ class TvModel(
         _vaultError.value = null
         scope.launch {
             try {
+                val mark = readSavedAccountMark()
                 val unlocked = worker.vaultUnlock(JSONObject().put("passphrase", passphrase))
                 sessionVaultPassphrase = passphrase
-                // Also while a link waits for this unlock, so not savedAccountMark().
-                if (library.settledAccount() != null) _vaultStatus.value = unlocked.status
+                takeVaultStatus(unlocked.status, ours = mark != null && savedAccountMark() == mark)
+                vaultOpenForLink = !unlocked.status.locked
                 if (_navState.value.overlay == TvOverlay.VaultUnlock) {
                     _navState.value = TvStateLogic.dismissOverlay(_navState.value)
                 }
@@ -7768,7 +7813,7 @@ class TvModel(
             // The pending watched marks reach the sealed file before the vault locks.
             if (_vaultStatus.value.configured) withContext(diskIo) { sealedFurthest.flush() }
             runCatching { worker.vaultLock() }.onSuccess {
-                if (mark != null && savedAccountMark() == mark) _vaultStatus.value = it
+                takeVaultStatus(it, ours = mark != null && savedAccountMark() == mark)
                 _notice.value = "Vault locked"
                 refreshAccountDetailsInternal()
             }.onFailure { err ->
@@ -7886,7 +7931,7 @@ class TvModel(
                     }
                 }
                 // If null, the refresh below reads the vault status once the node is on the saved account.
-                if (savedAccountMark() != null) _vaultStatus.value = latestVault
+                takeVaultStatus(latestVault, ours = savedAccountMark() != null)
                 val vaultOutcome = TvStateLogic.evaluatePostReopenVault(hadUnlockedVault, latestVault)
                 if (vaultOutcome.requiresManualUnlock) {
                     _vaultError.value = null

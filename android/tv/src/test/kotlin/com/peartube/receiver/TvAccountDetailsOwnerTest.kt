@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import com.peartube.app.Settings
+import com.peartube.app.Status
 import com.peartube.shared.EngineTransport
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -39,6 +40,8 @@ private class TwoAccountEngine : EngineTransport {
     /** The accounts whose vault is configured. */
     val vaults = CopyOnWriteArrayList<String>()
 
+    @Volatile var locked = false
+
     /** Makes the library read of a link fail. */
     @Volatile var failSearch = false
 
@@ -67,6 +70,9 @@ private class TwoAccountEngine : EngineTransport {
         held.clear()
     }
 
+    /** Answers the newest held call. */
+    fun releaseNewest() = answer(held.removeAt(held.size - 1))
+
     fun update() = say(JSONObject().put("event", "update"))
 
     fun vaultEvent() = say(JSONObject().put("event", "vault").put("vault", vault()))
@@ -85,7 +91,8 @@ private class TwoAccountEngine : EngineTransport {
         ),
     )
 
-    private fun vault() = JSONObject().put("configured", open in vaults).put("channelKey", open)
+    private fun vault() = JSONObject().put("configured", open in vaults).put("locked", locked && open in vaults)
+        .put("channelKey", open)
 
     private fun answer(req: JSONObject) {
         val method = req.getString("method")
@@ -94,6 +101,8 @@ private class TwoAccountEngine : EngineTransport {
             vaultEvent()
         }
         if (method == "vaultSetup") vaults += open
+        if (method == "vaultLock") locked = true
+        if (method == "vaultUnlock") locked = false
         val reply = JSONObject().put("id", req.getInt("id"))
         if (method == "search" && failSearch) return say(reply.put("error", "the library is not ready"))
         val result: Any = when (method) {
@@ -102,6 +111,7 @@ private class TwoAccountEngine : EngineTransport {
                 .put("writers", JSONArray().put(JSONObject().put("key", "device-$open").put("self", true)))
             "vaultStatus", "vaultLock" -> vault()
             "vaultSetup" -> JSONObject().put("vmkHex", "made-up").put("status", vault())
+            "vaultUnlock" -> JSONObject().put("status", vault())
             "accountSyncStatus" -> JSONObject().put("open", true).put("accountKey", "account-$open")
             "accountState" -> JSONObject().put("sources", JSONArray().put(JSONObject().put("key", "c".repeat(64))))
             "pairStatus" -> JSONObject().put("sessionId", "pairing-$open")
@@ -280,7 +290,118 @@ class TvAccountDetailsOwnerTest {
         userLeavesTheFailedLink()
         engine.vaults += CHANNEL_B
         model.lockVault()
+        waitFor("the lock") { model.vaultStatus.value.locked }
         assertAllOfA()
+        assertFalse("channel of B", model.vaultStatus.value.channelKey == CHANNEL_B)
+    }
+
+    private fun aVaultOnA() {
+        engine.vaults += CHANNEL_A
+        engine.update()
+        waitFor("the vault of A") { model.vaultStatus.value.configured }
+    }
+
+    private fun assertLockedOnA() {
+        settle()
+        assertTrue("locked", model.vaultStatus.value.locked)
+        assertEquals(CHANNEL_A, model.vaultStatus.value.channelKey)
+        assertEquals(CHANNEL_A, model.identity.value?.channel)
+    }
+
+    @Test
+    fun theLockButtonLocksTheScreenWhileALinkRuns() {
+        aVaultOnA()
+        linkStarts()
+        model.lockVault()
+        assertLockedOnA()
+    }
+
+    @Test
+    fun aLockOfTheEngineLocksTheScreenWhileALinkRuns() {
+        aVaultOnA()
+        linkStarts()
+        engine.locked = true
+        engine.vaultEvent()
+        assertLockedOnA()
+        // Only the saved account may open the screen again.
+        engine.locked = false
+        engine.vaultEvent()
+        assertLockedOnA()
+    }
+
+    @Test
+    fun aLockOfTheEngineLocksTheScreenBeforeTheFirstStatus() {
+        aVaultOnA()
+        noStatusYet()
+        engine.locked = true
+        engine.vaultEvent()
+        assertLockedOnA()
+        engine.release()
+        assertLockedOnA()
+    }
+
+    @Test
+    fun anUnlockForANewLinkAfterAFailedLinkIsAskedOnce() {
+        aVaultOnA()
+        engine.vaults += CHANNEL_B
+        linkFails()
+        userLeavesTheFailedLink()
+        model.lockVault()
+        settle()
+        model.startLinkCandidate()
+        settle()
+        assertFalse("a link beside a locked vault", "pairStart" in engine.calls)
+        model.unlockPassphraseVault("made-up words")
+        waitFor("the new link") { "pairStart" in engine.calls }
+    }
+
+    /** As after the start of the app; each status call waits for the test. */
+    @Suppress("UNCHECKED_CAST")
+    private fun noStatusYet() {
+        engine.hold = "status"
+        (TvModel::class.java.getDeclaredField("_status").apply { isAccessible = true }
+            .get(model) as MutableStateFlow<Status?>).value = null
+    }
+
+    private fun statusAnswersNewestFirst() {
+        settle()
+        assertTrue("two calls or more", engine.heldCount >= 2)
+        while (engine.heldCount > 0) {
+            engine.releaseNewest()
+            settle()
+        }
+    }
+
+    @Test
+    fun ofTwoVaultEventsBeforeTheFirstStatusTheNewerOneStays() {
+        aVaultOnA()
+        noStatusYet()
+        engine.vaultEvent()
+        engine.locked = true
+        engine.vaultEvent()
+        statusAnswersNewestFirst()
+        assertLockedOnA()
+    }
+
+    @Test
+    fun ofTwoListsOfFollowedChannelsBeforeTheFirstStatusTheNewerOneIsSaved() {
+        noStatusYet()
+        engine.sourcesEvent("e".repeat(64))
+        engine.sourcesEvent("d".repeat(64))
+        statusAnswersNewestFirst()
+        assertEquals(listOf("d".repeat(64)), Settings.load(castDir).sources.map { it.key })
+    }
+
+    @Test
+    fun aVaultMadeWhileALinkStartsIsReportedWithItsPassphrase() {
+        engine.hold = "vaultSetup"
+        model.setupPassphraseVault("made-up words")
+        waitFor("a call on its way") { engine.heldCount == 1 }
+        linkStarts()
+        engine.release()
+        waitFor("the message") { !model.vaultError.value.isNullOrBlank() }
+        assertTrue(model.vaultError.value, "A vault was made with this passphrase" in model.vaultError.value.orEmpty())
+        assertTrue("the watch history file of A", historyFile.isFile)
     }
 
     @Test

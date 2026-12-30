@@ -260,12 +260,12 @@ export async function createSources(ctx) {
   }
 
   // The two channels touched last, the latest first: one to browse and one to play from.
-  let inUse = []
-  const markTouched = (src) => {
-    src.touchedAt = ++touchClock
-    inUse = [src, ...inUse.filter((s) => s !== src)].slice(0, 2)
-  }
-  const closeRank = (s) => (inUse.includes(s) ? 3 - inUse.indexOf(s) : s.settled ? 0 : 1)
+  let bootTouches = 0
+  const channelsInUse = () =>
+    [...extraSources.values()]
+      .filter((s) => s.touchedAt > bootTouches)
+      .sort((a, b) => b.touchedAt - a.touchedAt)
+      .slice(0, 2)
 
   async function wakeSource(key, { touch = true } = {}) {
     const k = String(key || '')
@@ -277,24 +277,26 @@ export async function createSources(ctx) {
     if (ctx.life.closing || extraSources.get(k) !== src) return null
     if (src.bee) {
       if (touch) {
-        markTouched(src)
+        src.touchedAt = ++touchClock
         ctx.net.refreshOverlayTopic(`channel:${k}`)
       }
       return src.bee
     }
     if (src.opening) {
       const b = await src.opening
-      if (b && touch) markTouched(src)
+      if (b && touch) src.touchedAt = ++touchClock
       return b
     }
     src.opening = withPoolLock(async () => {
       try {
         if (src.closing) await src.closing
         if (src.bee) {
-          if (touch) markTouched(src)
+          if (touch) src.touchedAt = ++touchClock
           return src.bee
         }
         while (!ctx.life.closing && activeSources.size >= activeSourceCap) {
+          const inUse = channelsInUse()
+          const closeRank = (s) => (inUse.includes(s) ? 3 - inUse.indexOf(s) : s.settled ? 0 : 1)
           let victim = null
           for (const ak of activeSources) {
             if (ak === k) continue
@@ -320,8 +322,7 @@ export async function createSources(ctx) {
         const { bee, beeNs } = opened
         src.bee = bee
         src.cachedRev = -1
-        if (touch) markTouched(src)
-        else src.touchedAt = 0
+        src.touchedAt = touch ? ++touchClock : 0
         src.settled = false
         activeSources.add(k)
         registerCachedKeys(src)
@@ -458,7 +459,7 @@ export async function createSources(ctx) {
     if (extraSources.size > bootWoken) bootWoken = Math.min(activeSourceCap, extraSources.size)
   }
   // Those touches were not the user's.
-  inUse = []
+  bootTouches = touchClock
 
   let rotatingSources = false
   let sourceRotateTimer = null

@@ -455,10 +455,12 @@ async function setupClock(t, dead) {
   ctx.storage.store.namespace = () => {
     throw new Error('this channel cannot be opened')
   }
-  for (let n = 0; n < dead; n++) {
+  const follow = async () => {
     const id = hypercoreCrypto.keyPair().publicKey.toString('hex')
     await sources.addSource({ key: id, kind: 'channel' }, { wake: false })
+    return sources.extraSources.get(id)
   }
+  for (let n = 0; n < dead; n++) await follow()
   const pass = async (peers) => {
     ctx.net.peerConns = { size: peers }
     const { fn, ms } = next
@@ -476,7 +478,7 @@ async function setupClock(t, dead) {
     return waited
   }
   await pass(1)
-  return { sources, pass, passUntil }
+  return { sources, follow, pass, passUntil }
 }
 
 test('a connection that comes and goes leaves five quiet minutes after every run of short rounds', async (t) => {
@@ -512,6 +514,36 @@ test('a connection that returns during the five minutes gives new tries when the
 
   await passUntil(15_000, 1)
   for (let i = 0; i < 60; i++) assert.equal(await pass(1), 15_000, 'new tries without a reconnect')
+})
+
+test('new follows during the five minutes do not put the new tries off', async (t) => {
+  for (const lastFollow of [240_000, 290_000]) {
+    await t.test(`the last one after ${lastFollow / 1000} s`, async (t) => {
+      const { sources, follow, pass, passUntil } = await setupClock(t, 3)
+      await passUntil(15_000, 1)
+      await pass(0)
+      await passUntil(1_500, 1)
+      await passUntil(15_000, 1)
+      await pass(0)
+      const [first] = sources.extraSources.values()
+      let waited = 15_000
+      let followAt = lastFollow - 240_000
+      let newest = null
+      for (let tries = first.tries; first.tries >= tries;) {
+        tries = first.tries
+        if (waited >= followAt) {
+          newest = await follow()
+          followAt += 240_000
+        }
+        const newestTries = newest?.tries
+        waited += await pass(1)
+        assert.ok(waited <= 345_000, `no new tries after ${waited} ms`)
+        if (first.tries < tries)
+          assert.ok(newestTries >= 8, `new tries while the newest channel had made ${newestTries}`)
+      }
+      assert.ok(waited >= 285_000, `new tries after only ${waited} ms`)
+    })
+  }
 })
 
 test('a suspend between two rounds gives the channels new tries', async (t) => {
@@ -637,6 +669,59 @@ describe('the pool of open channels', { concurrency: true }, () => {
       8_000,
       () => state.told.has(title(0, 1))
     )
+  })
+
+  // Channels 0 and 1 are in use, 0 first, and the only ones with an owner online.
+  async function setupInUse(t) {
+    const pool = await setupPool(t, 10, { offline: [2, 3, 4, 5, 6, 7, 8, 9] })
+    const { pubs, sources, missing } = pool
+    await until(
+      () => `channels ${missing()} have no titles in the app`,
+      8_000,
+      () => missing().every((n) => n > 1)
+    )
+    for (const { key } of pubs.slice(0, 2)) await sources.wakeSource(key)
+    const staysOpen = async (list) => {
+      const bees = list.map(({ key }) => sources.extraSources.get(key).bee)
+      const end = Date.now() + 2 * ROUND
+      while (Date.now() < end) {
+        for (const [i, { n, key }] of list.entries())
+          assert.ok(
+            bees[i] && sources.extraSources.get(key).bee === bees[i],
+            `channel ${n} was closed`
+          )
+        await sleep(20)
+      }
+    }
+    return { ...pool, staysOpen }
+  }
+
+  test('following one of two channels in use again keeps the other one open', async (t) => {
+    const { pubs, sources, staysOpen } = await setupInUse(t)
+    await sources.removeSource(pubs[1].key)
+    await sources.addSource({ key: pubs[1].key, kind: 'channel' })
+    await staysOpen(pubs.slice(0, 2))
+  })
+
+  test('a channel unfollowed while it opens takes no place from the two in use', async (t) => {
+    const { ctx, pubs, sources, staysOpen } = await setupInUse(t)
+    const asleep = () =>
+      pubs.find(({ key }) => {
+        const { bee, opening, closing } = sources.extraSources.get(key)
+        return !bee && !opening && !closing
+      })
+    await until(() => 'a sleeping channel', 8_000, asleep)
+    const { key } = asleep()
+    let removing = null
+    const join = ctx.net.joinOverlayTopic
+    ctx.net.joinOverlayTopic = (id, ...rest) => {
+      join(id, ...rest)
+      if (id === `channel:${key}`) removing ||= sources.removeSource(key)
+    }
+    // The second call waits for the opening of the first, and hears of it after the unfollow.
+    await Promise.all([sources.wakeSource(key), sources.wakeSource(key)])
+    assert.deepEqual(await removing, { removed: true })
+    await staysOpen(pubs.slice(0, 2))
   })
 
   test('the channels opened at boot give up their places like any other', async (t) => {

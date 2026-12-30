@@ -193,10 +193,11 @@ export function createRetries(extraSources) {
       const trying = waiting.filter(inFirstSync).length
       if (hasPeers && !hadPeers && trying < waiting.length) returned = true
       hadPeers = hasPeers
-      spentAt = trying ? 0 : spentAt || Date.now()
+      if (!trying) spentAt ||= Date.now()
       if (trying || !hasPeers || !returned || Date.now() - spentAt < wait) return
       for (const s of waiting) s.tries = 0
       returned = false
+      spentAt = 0
       wait = RETRY_MS
     },
     // The first round after a resume sees the network return, also when no round ran in between.

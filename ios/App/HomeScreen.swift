@@ -193,8 +193,7 @@ struct HomeScreen: View {
 
     private var hasVideoSections: Bool {
         showWatch && (
-            !model.continueVideos.isEmpty
-                || !model.recentWatches.isEmpty
+            !model.recentWatches.isEmpty
                 || !model.catalog.allVideos.isEmpty
                 || !model.becauseYouWatchedShelves.isEmpty
                 || !model.homeCatalogShelves.isEmpty
@@ -253,7 +252,8 @@ struct HomeScreen: View {
     }
 
     private var mainLaunchpadScroll: some View {
-        ScrollView {
+        let continueVideos = showWatch ? model.continueVideos : []
+        return ScrollView {
             LazyVStack(alignment: .leading, spacing: 24) {
                 // Band 1: Crisp All · Music · Liked · Watch scope pills
                 homeScopeStrip
@@ -275,7 +275,7 @@ struct HomeScreen: View {
                 }
 
                 // Band 4: Wave 2 #3 — The Night Table (calm Cinema Seat; collapses cleanly when empty)
-                if showWatch, let seat = model.continueVideos.first {
+                if let seat = continueVideos.first {
                     nightTableCinemaSeat(tile: seat.tile, entry: seat.entry, progress: seat.progress)
                         .padding(.horizontal, 16)
                 }
@@ -364,12 +364,12 @@ struct HomeScreen: View {
                 }
 
                 // Additional Continue Watching items (beyond The Night Table's primary Cinema Seat)
-                if showWatch && model.continueVideos.count > 1 {
-                    additionalContinueWatchingRail
+                if continueVideos.count > 1 {
+                    additionalContinueWatchingRail(continueVideos.dropFirst().prefix(8))
                 }
 
                 // Compact Cinema Spotlight when Night Table is empty or user is in Watch scope
-                if showWatch && (model.continueVideos.isEmpty || scope == .watch) {
+                if showWatch && (continueVideos.isEmpty || scope == .watch) {
                     if let spotlight = spotlightLibraryVideo {
                         compactCinemaSpotlight(tile: spotlight)
                             .padding(.horizontal, 16)
@@ -767,14 +767,16 @@ struct HomeScreen: View {
         }
     }
 
-    private var additionalContinueWatchingRail: some View {
+    private func additionalContinueWatchingRail(
+        _ items: ArraySlice<(tile: LibraryTile, entry: MediaEntry, progress: WatchProgress)>
+    ) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             PTSectionHeader(title: "Continue Watching")
                 .padding(.horizontal, 16)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: 14) {
-                    ForEach(model.continueVideos.dropFirst().prefix(8), id: \.entry.key) { item in
+                    ForEach(items, id: \.entry.key) { item in
                         Button {
                             if item.tile.kind == .show {
                                 model.startShowQueue(for: item.tile, startingAt: item.entry, shuffle: false)

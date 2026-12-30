@@ -246,7 +246,7 @@ test('vault-protected device stays unlocked across single-Corestore pairing reop
 
     // Device B configures an encrypted vault.enc and acquires a file before pairing.
     nodeB = await createNode({ storage: dirB, bootstrap: testnet.bootstrap })
-    const setup = nodeB.setupVault({ slotKind: 'keychain', slotLabel: 'Test Keychain' })
+    const setup = nodeB.setupVault({ vmkHex: 'c1'.repeat(32), slotKind: 'keychain', slotLabel: 'Test Keychain' })
     assert.equal(setup.status.configured, true)
     assert.equal(setup.status.locked, false)
 
@@ -314,7 +314,7 @@ test('unclaimed locked device refuses silent append drop, auto-claims on unlock,
 
     // Device B configures a vault and reopens locked BEFORE ever claiming write access.
     nodeB = await createNode({ storage: dirB, tracker: channelA, masterSeed: SEED_A, join: true, bootstrap: testnet.bootstrap })
-    const setupB = nodeB.setupVault({ slotKind: 'keychain', slotLabel: 'Phone' })
+    const setupB = nodeB.setupVault({ vmkHex: 'c1'.repeat(32), slotKind: 'keychain', slotLabel: 'Phone' })
     const payload = randomBytes(128 * 1024 + 7)
     const op = await nodeB.put({
       id: 'yt:resc12345678:s01e01',

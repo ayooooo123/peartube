@@ -1,7 +1,7 @@
 import b4a from 'b4a'
 import sodium from 'sodium-native'
 import { join } from 'node:path'
-import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import {
   deriveIdentityFromSeed,
   formatAccessUri,
@@ -11,7 +11,7 @@ import {
   validateMnemonic
 } from '../mnemonic.js'
 import { HEX64 } from '../protocol.js'
-import { writeJsonState } from '../state-file.js'
+import { restoreJsonState, writeJsonState } from '../state-file.js'
 import { createVaultManager } from '../vault.js'
 import { markStorageFormat, openIdentityFolder, requireVaultSeed } from './storage-format.js'
 
@@ -236,19 +236,32 @@ export function createIdentity({
 
   function setupVault(opts = {}) {
     if (vault.isLocked()) throw new Error('Unlock the existing vault before changing it')
-    if (!idVault) ensureVault()
-    const slot = resolveSetupSlot(opts)
-    const res = vault.setup({
-      payload: { masterSeed: currentSeedHex || '', accessKeys: Object.fromEntries(accessKeys) },
-      metadata: {
-        channelKey: idVault?.channelKey || '',
-        ownerPublicKey: idVault?.ownerPublicKey || '',
-        founded: foundedKey || '',
-        sealPublicKey: idVault?.sealPublicKey || ''
-      },
-      vmkHex: opts.vmkHex || '',
-      slot
-    })
+    const hadIdentity = Boolean(idVault)
+    const wasDirty = dirty
+    ensureVault()
+    let res
+    try {
+      res = vault.setup({
+        payload: { masterSeed: currentSeedHex || '', accessKeys: Object.fromEntries(accessKeys) },
+        metadata: {
+          channelKey: idVault?.channelKey || '',
+          ownerPublicKey: idVault?.ownerPublicKey || '',
+          founded: foundedKey || '',
+          sealPublicKey: idVault?.sealPublicKey || ''
+        },
+        vmkHex: opts.vmkHex || '',
+        slot: resolveSetupSlot(opts)
+      })
+    } catch (err) {
+      // A guest stays a guest: the identity made for this vault goes with it.
+      if (!hadIdentity) {
+        idVault.zeroize()
+        idVault = null
+        currentSeedHex = ''
+        dirty = wasDirty
+      }
+      throw err
+    }
     writePlaintextIdentity({ masterSeed: '', ...founderRecord(), accessKeys: {} })
     dirty = false
     for (const fn of setupListeners) {
@@ -392,11 +405,9 @@ export function createIdentity({
     if (vault.isLocked()) {
       throw Object.assign(new Error('vault_locked'), { code: 'vault_locked', status: 423 })
     }
-    const hadFile = existsSync(identityFile)
-    const prevRawFile = hadFile ? readFileSync(identityFile) : null
+    const prevRawFile = existsSync(identityFile) ? readFileSync(identityFile) : null
     const vaultFile = vault.vaultFile
-    const hadVaultFile = existsSync(vaultFile)
-    const prevVaultRaw = hadVaultFile ? readFileSync(vaultFile) : null
+    const prevVaultRaw = existsSync(vaultFile) ? readFileSync(vaultFile) : null
     const prevSeedBuf = currentSeedHex ? b4a.from(currentSeedHex, 'hex') : null
     const prevFounded = foundedKey
     const prevFormerFounded = new Set(formerFounded)
@@ -416,41 +427,28 @@ export function createIdentity({
         if (settled) return
         settled = true
         try {
-          if (idVault) {
-            idVault.zeroize()
-            idVault = null
-          }
+          idVault?.zeroize()
+          idVault = null
           foundedKey = prevFounded
           formerFounded = prevFormerFounded
           const lockedNow = vault.isLocked()
           if (lockedNow) {
-            // Restore the encrypted vault.enc bytes on disk and reload the vault manager in locked state.
-            if (hadVaultFile && prevVaultRaw) {
-              writeFileSync(vaultFile + '.tmp', prevVaultRaw, { mode: 0o600 })
-              renameSync(vaultFile + '.tmp', vaultFile)
-            } else if (!hadVaultFile) {
-              try {
-                unlinkSync(vaultFile)
-                // ast-grep-ignore: js-no-empty-catch -- vault.enc may not exist if rolled back before setup
-              } catch {}
+            if (prevVaultRaw) {
+              restoreJsonState(vaultFile, prevVaultRaw)
+              vault = createVaultManager(storage)
             }
-            vault = createVaultManager(storage)
             currentSeedHex = ''
-            idVault = null
             accessKeys.clear()
           } else {
             currentSeedHex = prevSeedBuf ? b4a.toString(prevSeedBuf, 'hex') : ''
             idVault = currentSeedHex ? deriveIdentityFromSeed(currentSeedHex) : null
             if (vault.isConfigured()) saveIdentity()
           }
-          if (hadFile && prevRawFile) {
-            writeFileSync(identityFile + '.tmp', prevRawFile, { mode: 0o600 })
-            renameSync(identityFile + '.tmp', identityFile)
-          } else if (!hadFile) {
-            try {
-              unlinkSync(identityFile)
-              // ast-grep-ignore: js-no-empty-catch -- identity.json may not exist if rolled back before write
-            } catch {}
+          restoreJsonState(identityFile, prevRawFile)
+          // A vault made during the switch holds the only other copy of the seed: it goes after identity.json is back.
+          if (lockedNow && !prevVaultRaw) {
+            restoreJsonState(vaultFile, null)
+            vault = createVaultManager(storage)
           }
           dirty = false
           onUpdate?.()

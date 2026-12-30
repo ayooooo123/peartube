@@ -2,7 +2,14 @@
 // and opens, and a setup never replaces the key of a vault that is there.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import fs, { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import fs, {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
@@ -39,6 +46,55 @@ const readableSeed = (dir) =>
 // The seed that a fresh start reads from vault.enc with these credentials.
 function seedInVault(dir, creds) {
   return createVaultManager(dir).unlock(creds).masterSeed
+}
+
+// The same, or null when this start cannot open the vault.
+function seedAfterRestart(dir, creds) {
+  try {
+    return seedInVault(dir, creds)
+  } catch {
+    return null
+  }
+}
+
+function errorOf(run) {
+  try {
+    run()
+    return null
+  } catch (err) {
+    return err
+  }
+}
+
+const ioError = () => Object.assign(new Error('EIO: i/o error'), { code: 'EIO' })
+
+// A bad disk: the new vault.enc changes once it is flushed, before anything reads it back.
+const spoiled = (dir, change) => ({
+  fsyncSync: (real) => (fd) => {
+    real(fd)
+    for (const file of readdirSync(dir).filter((name) => name.startsWith('vault.enc.tmp'))) {
+      writeFileSync(join(dir, file), change(readFileSync(join(dir, file), 'utf8')))
+    }
+  }
+})
+const SPOILS = {
+  'an empty file': () => '',
+  'a file without its slots': (text) => JSON.stringify({ ...JSON.parse(text), slots: [] })
+}
+
+// The folder cannot be flushed once `file` was renamed into it.
+function noFolderFlushAfter(file) {
+  let renamed = false
+  return {
+    renameSync: (real) => (from, to) => {
+      real(from, to)
+      renamed ||= basename(to) === file
+    },
+    fsyncSync: (real) => (fd) => {
+      if (renamed && fs.fstatSync(fd).isDirectory()) throw ioError()
+      real(fd)
+    }
+  }
 }
 
 // Replaces the `fs` functions named in `patch` (each a function of the original) while `run` runs.
@@ -103,16 +159,23 @@ function fileCalls(dir, run) {
 }
 
 const SAVE = (file) => [`write ${file}`, `flush ${file}`, `rename ${file}`, 'flush folder']
+// The new vault.enc is read back beside the old one, and only then replaces it.
+const SAVE_VAULT = SAVE('vault').toSpliced(2, 0, 'read vault')
 
-test('setup empties the readable seed only after vault.enc is flushed, in place and read back', (t) => {
+test('setup empties the readable seed only after vault.enc is flushed, read back and in place', (t) => {
   const { dir, identity } = openPlain(t)
   const calls = fileCalls(dir, () => identity.setupVault({ ...PASS }))
-  assert.deepEqual(calls, [...SAVE('vault'), 'read vault', ...SAVE('identity')])
+  const written = calls.slice(0, calls.lastIndexOf('write identity'))
+  assert.deepEqual(
+    written.filter((call) => call !== 'read identity'),
+    SAVE_VAULT
+  )
+  assert.deepEqual(calls.slice(written.length), SAVE('identity'))
   assert.equal(readableSeed(dir), '')
   assert.equal(seedInVault(dir, PASS), SEED)
 })
 
-test('every later save of the vault is flushed too', async (t) => {
+test('every later save of the vault is flushed and read back too', async (t) => {
   const { dir, identity } = openPlain(t)
   identity.setupVault({ ...PASS })
   const saves = {
@@ -123,15 +186,15 @@ test('every later save of the vault is flushed too', async (t) => {
   }
   for (const [name, save] of Object.entries(saves)) {
     const calls = fileCalls(dir, save)
-    assert.deepEqual(calls.slice(0, 4), SAVE('vault'), name)
+    assert.deepEqual(calls.slice(0, 5), SAVE_VAULT, name)
   }
   assert.equal(seedInVault(dir, PASS), OTHER_SEED)
 })
 
 test('a failed switch puts both files back with a flush, and never drops a vault before its seed is back', (t) => {
-  const flushedBefore = (calls, file) => {
+  const flushed = (calls, file) => {
     const at = calls.lastIndexOf(`rename ${file}`)
-    return calls[at - 1] === `flush ${file}`
+    return calls[at - 1] === `flush ${file}` && calls[at + 1] === 'flush folder'
   }
   const vaulted = openPlain(t)
   vaulted.identity.setupVault({ ...PASS })
@@ -140,8 +203,8 @@ test('a failed switch puts both files back with a flush, and never drops a vault
   vaulted.identity.switchMasterSeed(OTHER_SEED)
   vaulted.identity.lockVault()
   const back = fileCalls(vaulted.dir, () => restore.rollback())
-  assert.ok(flushedBefore(back, 'vault'), `vault.enc is flushed: ${back}`)
-  assert.ok(flushedBefore(back, 'identity'), `identity.json is flushed: ${back}`)
+  assert.ok(flushed(back, 'vault'), `vault.enc and its folder are flushed: ${back}`)
+  assert.ok(flushed(back, 'identity'), `identity.json and its folder are flushed: ${back}`)
   assert.deepEqual(readFileSync(vaultFile(vaulted.dir)), before)
 
   // A vault set up and locked during the switch goes away again. Until the seed is readable it is the only copy.
@@ -154,31 +217,174 @@ test('a failed switch puts both files back with a flush, and never drops a vault
     calls.indexOf('rename identity') < calls.indexOf('delete vault'),
     `the seed is back first: ${calls}`
   )
+  assert.equal(calls[calls.indexOf('delete vault') + 1], 'flush folder', 'the removal is flushed')
   assert.equal(existsSync(vaultFile(plain.dir)), false)
   assert.equal(readableSeed(plain.dir), SEED)
 })
 
-test('a setup whose vault.enc is empty after the save keeps the readable seed', (t) => {
+test('a failed switch puts back an identity.json that is not JSON, byte for byte', (t) => {
   const { dir, identity } = openPlain(t)
-  // What a power cut leaves of a file that was renamed before its bytes were on disk.
-  const emptied = (real) => (from, to) => {
-    real(from, to)
-    if (basename(to) === 'vault.enc') fs.truncateSync(to, 0)
+  identity.setupVault({ ...PASS })
+  writeFileSync(join(dir, 'identity.json'), 'not { JSON')
+  const vault = readFileSync(vaultFile(dir))
+  const undo = identity.beginSeedSwitch()
+  identity.switchMasterSeed(OTHER_SEED)
+  identity.lockVault()
+  assert.equal(
+    errorOf(() => undo.rollback()),
+    null
+  )
+  assert.equal(readFileSync(join(dir, 'identity.json'), 'utf8'), 'not { JSON')
+  assert.deepEqual(readFileSync(vaultFile(dir)), vault)
+})
+
+test('a failed switch says when it cannot remove the new identity.json', (t) => {
+  const identity = createIdentity({ storage: tempDir(t) })
+  const undo = identity.beginSeedSwitch()
+  identity.switchMasterSeed(OTHER_SEED)
+  const noDelete = () => () => {
+    throw ioError()
   }
-  let failure = null
-  withFs({ renameSync: emptied }, () => {
-    try {
-      identity.setupVault({ ...PASS })
-    } catch (err) {
-      failure = err
+  const failure = errorOf(() => withFs({ unlinkSync: noDelete }, () => undo.rollback()))
+  assert.match(String(failure), /EIO/, 'the next start would open the other account')
+})
+
+for (const [spoil, change] of Object.entries(SPOILS)) {
+  test(`${spoil} as the new vault.enc: a first setup keeps the readable seed`, (t) => {
+    const { dir, identity } = openPlain(t)
+    const failure = errorOf(() =>
+      withFs(spoiled(dir, change), () => identity.setupVault({ ...PASS }))
+    )
+    assert.equal(readableSeed(dir), SEED, 'the only good copy of the seed stays')
+    assert.ok(failure, 'setup says that it failed')
+    assert.equal(identity.vaultStatus().configured, false)
+    assert.deepEqual(
+      readdirSync(dir).filter((name) => name.startsWith('vault.enc')),
+      []
+    )
+    identity.setupVault({ ...PASS })
+    assert.equal(seedInVault(dir, PASS), SEED, 'a retry works')
+  })
+
+  test(`${spoil} as the new vault.enc: a later save leaves the old vault, the only copy of the seed`, (t) => {
+    const saves = {
+      'the same setup sent again': (id) => id.setupVault({ ...PASS, vmkHex: KEY }),
+      'a new slot': (id) => id.addVaultSlot({ ...PASS, kind: 'passphrase' }),
+      'a slot removed': (id) => id.removeVaultSlot('two')
+    }
+    for (const [name, save] of Object.entries(saves)) {
+      const { dir, identity } = openPlain(t)
+      identity.setupVault({ ...PASS, vmkHex: KEY })
+      identity.addVaultSlot({ ...PASS, id: 'two', kind: 'passphrase', passphrase: 'second one' })
+      assert.equal(readableSeed(dir), '', 'control: the vault holds the only copy')
+      const { slots } = identity.vaultStatus()
+      const failure = errorOf(() => withFs(spoiled(dir, change), () => save(identity)))
+      assert.equal(seedAfterRestart(dir, PASS), SEED, `${name}: the old slot still opens it`)
+      assert.ok(failure, `${name}: the save says that it failed`)
+      assert.deepEqual(identity.vaultStatus().slots, slots, name)
+      assert.deepEqual(
+        readdirSync(dir).filter((file) => file.includes('.tmp')),
+        [],
+        name
+      )
     }
   })
-  assert.equal(readableSeed(dir), SEED, 'the only good copy of the seed stays')
-  assert.ok(failure, 'setup says that it failed')
-  assert.equal(identity.vaultStatus().configured, false)
-  assert.equal(existsSync(vaultFile(dir)), false, 'the next start finds no broken vault')
+}
+
+// Each point where setup can no longer fail: vault.enc is in place, and the readable seed is not surely gone.
+const WIPE_FAILS = {
+  'identity.json cannot be written': {
+    renameSync: (real) => (from, to) => {
+      if (basename(to) === 'identity.json') throw ioError()
+      real(from, to)
+    }
+  },
+  'the emptied identity.json is not flushed': () => noFolderFlushAfter('identity.json'),
+  'the new vault.enc is not flushed': () => noFolderFlushAfter('vault.enc')
+}
+for (const [name, patch] of Object.entries(WIPE_FAILS)) {
+  const enroll = (t) => {
+    const { dir, identity } = openPlain(t)
+    const channel = identity.idVault.channelKey
+    const fails = typeof patch === 'function' ? patch() : patch
+    let res = null
+    const failure = errorOf(() =>
+      withFs(fails, () => {
+        res = identity.setupVault({ vmkHex: KEY, slotKind: 'keychain' })
+      })
+    )
+    assert.equal(failure, null, 'the vault is saved, so setup succeeded')
+    assert.equal(res.vmkHex, KEY)
+    assert.deepEqual([res.status.configured, res.status.seedOnDisk], [true, true])
+    return { dir, identity, channel }
+  }
+
+  test(`${name}: setup succeeds, and the unlock after a restart empties the readable seed`, (t) => {
+    const { dir, channel } = enroll(t)
+    const next = createIdentity({ storage: dir })
+    const { locked, seedOnDisk } = next.vaultStatus()
+    assert.deepEqual([locked, seedOnDisk], [true, Boolean(readableSeed(dir))])
+    const { status } = next.unlockVault({ vmkHex: KEY })
+    assert.equal(next.idVault.channelKey, channel)
+    assert.equal(readableSeed(dir), '')
+    assert.equal(status.seedOnDisk, false)
+  })
+
+  test(`${name}: the next save, or a start with the key, empties the readable seed`, (t) => {
+    const { dir, identity } = enroll(t)
+    const started = createIdentity({ storage: dir, vaultKey: KEY })
+    assert.equal(started.isDirty(), Boolean(readableSeed(dir)), 'the start saves what is dirty')
+    identity.saveIdentity()
+    assert.equal(readableSeed(dir), '')
+    assert.equal(identity.vaultStatus().seedOnDisk, false)
+    assert.equal(seedInVault(dir, { vmkHex: KEY }), SEED)
+  })
+}
+
+test('a readable seed that the vault does not hold stays, with its access keys', (t) => {
+  const { dir, identity } = openPlain(t)
   identity.setupVault({ ...PASS })
-  assert.equal(seedInVault(dir, PASS), SEED, 'a retry works')
+  const accessKeys = { [`${'ab'.repeat(32)}:1`]: 'cd'.repeat(32) }
+  const other = { masterSeed: OTHER_SEED, accessKeys }
+  writeFileSync(join(dir, 'identity.json'), JSON.stringify(other))
+  const next = createIdentity({ storage: dir })
+  assert.equal(next.vaultStatus().seedOnDisk, true)
+  next.unlockVault({ ...PASS })
+  next.saveIdentity()
+  const kept = JSON.parse(readFileSync(join(dir, 'identity.json'), 'utf8'))
+  assert.deepEqual([kept.masterSeed, kept.accessKeys], [OTHER_SEED, accessKeys])
+  assert.equal(next.vaultStatus().seedOnDisk, true)
+  assert.equal(seedInVault(dir, PASS), SEED)
+})
+
+test('an account that was never saved stays unsaved until its vault is flushed', (t) => {
+  const dir = tempDir(t)
+  const identity = createIdentity({ storage: dir, masterSeed: SEED })
+  assert.equal(identity.isDirty(), true, 'control')
+  const failure = errorOf(() =>
+    withFs(noFolderFlushAfter('vault.enc'), () => identity.setupVault({ ...PASS }))
+  )
+  assert.equal(failure, null)
+  assert.equal(identity.isDirty(), true)
+  assert.equal(identity.vaultStatus().seedOnDisk, false, 'no seed was ever readable')
+  identity.saveIdentity()
+  assert.equal(identity.isDirty(), false)
+  assert.equal(seedInVault(dir, PASS), SEED)
+})
+
+test('a new slot whose folder flush fails is known to the engine, as it is on disk', (t) => {
+  const { dir, identity } = openPlain(t)
+  identity.setupVault({ ...PASS })
+  const failure = errorOf(() =>
+    withFs(noFolderFlushAfter('vault.enc'), () =>
+      identity.addVaultSlot({ ...PASS, id: 'two', kind: 'passphrase' })
+    )
+  )
+  assert.match(String(failure), /EIO/)
+  const ids = (slots) => slots.map((slot) => slot.id)
+  const onDisk = JSON.parse(readFileSync(vaultFile(dir), 'utf8')).slots
+  assert.equal(onDisk.length, 2, 'control: the new file is in place')
+  assert.deepEqual(ids(identity.vaultStatus().slots), ids(onDisk))
 })
 
 test('a refused or failed setup leaves a guest without an identity, and an identity as it was', (t) => {
@@ -191,6 +397,7 @@ test('a refused or failed setup leaves a guest without an identity, and an ident
     'a short passphrase': [{ passphrase: 'abc' }],
     'an unknown slot kind': [{ slotKind: 'retina' }],
     'a bad master key': [{ vmkHex: 'not a key' }],
+    'no way to open it after a lost reply': [{ slotKind: 'keychain', slotLabel: 'Phone' }],
     'a failed write': [{ ...PASS }, noWrite]
   }
   const state = (identity) => ({
@@ -206,7 +413,10 @@ test('a refused or failed setup leaves a guest without an identity, and an ident
     for (const [who, identity] of Object.entries({ guest, owner })) {
       const before = state(identity)
       assert.equal(before.guest, who === 'guest', 'control')
-      assert.throws(() => withFs(patch, () => identity.setupVault(opts)), `${who}, ${name}`)
+      assert.ok(
+        errorOf(() => withFs(patch, () => identity.setupVault(opts))),
+        `${who}, ${name}`
+      )
       assert.deepEqual(state(identity), before, `${who}, ${name}`)
     }
     assert.equal(readableSeed(dir), SEED, name)
@@ -294,19 +504,17 @@ test('a second setup with the same key keeps the vault and adds only a new way i
   assert.equal(readableSeed(dir), '')
 })
 
-test('the same setup sent again finishes one that could not empty the readable seed', (t) => {
+test('a setup with the same key replaces the slot of the same id, as adding a slot does', (t) => {
   const { dir, identity } = openPlain(t)
-  const setup = { vmkHex: KEY, slotKind: 'keychain' }
-  const noIdentity = (real) => (from, to) => {
-    if (basename(to) === 'identity.json') throw new Error('EIO: i/o error, rename')
-    return real(from, to)
-  }
-  assert.throws(() => withFs({ renameSync: noIdentity }, () => identity.setupVault({ ...setup })))
-  assert.equal(readableSeed(dir), SEED)
-  assert.equal(seedInVault(dir, { vmkHex: KEY }), SEED)
-  identity.setupVault({ ...setup })
-  assert.equal(readableSeed(dir), '')
-  assert.equal(seedInVault(dir, { vmkHex: KEY }), SEED)
+  const slot = { ...PASS, id: 'tv', kind: 'passphrase' }
+  identity.setupVault({ vmkHex: KEY, slot })
+  const again = identity.setupVault({ vmkHex: KEY, slot: { ...slot, passphrase: 'a newer one' } })
+  assert.deepEqual(
+    again.status.slots.map((s) => s.id),
+    ['tv']
+  )
+  assert.equal(seedAfterRestart(dir, { passphrase: 'a newer one' }), SEED)
+  assert.equal(seedAfterRestart(dir, PASS), null)
 })
 
 test('setup keeps a vault.enc that it cannot read', (t) => {

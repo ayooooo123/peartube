@@ -538,3 +538,15 @@ export function writeJsonState(filePath, value, { mode = null, spaces = 2 } = {}
     )
   }
 }
+
+/** Puts a private state file back as a snapshot saw it: its JSON bytes, or no file. */
+export function restoreJsonState(filePath, raw) {
+  if (raw) {
+    writeJsonState(filePath, JSON.parse(raw.toString()), { mode: 0o600 })
+    return
+  }
+  try {
+    unlinkSync(filePath)
+    // ast-grep-ignore: js-no-empty-catch -- the file may not exist if rolled back before it was written
+  } catch {}
+}

@@ -3,8 +3,8 @@
 import b4a from 'b4a'
 import sodium from 'sodium-native'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { existsSync, readFileSync, unlinkSync } from 'node:fs'
+import { join } from 'node:path'
 import {
   DEFAULT_PBKDF2_ITERATIONS,
   HEX48,
@@ -15,6 +15,7 @@ import {
 import { HEX64, HEX144, cleanText } from './protocol.js'
 import { VAULT_PAYLOAD_FIELDS, unknownFields } from './node/storage-format.js'
 import { createSecureSecret } from './secure-buffer.js'
+import { writeJsonState } from './state-file.js'
 import { createVaultPendingQueue } from './vault-pending.js'
 
 export const VAULT_VERSION = 1
@@ -225,13 +226,6 @@ function unwrapFromSlot(slot, creds) {
   return null
 }
 
-function writeAtomic0600(filePath, text) {
-  mkdirSync(dirname(filePath), { recursive: true })
-  const tmp = `${filePath}.tmp`
-  writeFileSync(tmp, text, { mode: 0o600 })
-  renameSync(tmp, filePath)
-}
-
 export function createVaultManager(storage) {
   const vaultFile = join(storage, 'vault.enc')
   let envelope = null
@@ -267,7 +261,7 @@ export function createVaultManager(storage) {
   loadEnvelope()
 
   function saveEnvelope(next) {
-    writeAtomic0600(vaultFile, JSON.stringify(next, null, 2) + '\n')
+    writeJsonState(vaultFile, next, { mode: 0o600 })
     envelope = next
   }
 
@@ -305,7 +299,12 @@ export function createVaultManager(storage) {
     vmk = createSecureSecret(buf)
   }
 
+  // Makes the vault. One that is there keeps its key, which other sealed files and unlock slots need: a setup with the
+  // same key (a retry) saves the payload and adds a new slot, any other setup throws.
   function setup({ payload, metadata: meta = {}, vmkHex = '', slot = null }) {
+    if (!envelope && existsSync(vaultFile)) {
+      throw new Error('The saved vault.enc cannot be read, so it was not replaced')
+    }
     const cleanVmk = String(vmkHex || '')
       .trim()
       .toLowerCase()
@@ -313,10 +312,19 @@ export function createVaultManager(storage) {
     if (!cleanVmk) keyBuf = randomBytes(32)
     else if (HEX64.test(cleanVmk)) keyBuf = b4a.from(cleanVmk, 'hex')
     if (!keyBuf) throw new Error('Vault master key must be 64 hex characters')
+    const before = envelope
     try {
+      if (before && !vmk?.read((current) => sodium.sodium_memcmp(current, keyBuf))) {
+        throw new Error('This device already has a vault, so nothing was changed')
+      }
       const { nonce, ct } = encryptVaultPayload({ ...payload, ...payloadExtras }, keyBuf)
-      const slots = slot ? [buildSlotRecord(keyBuf, slot)] : []
+      const slots = [...(before?.slots || [])]
+      const record = slot && buildSlotRecord(keyBuf, slot)
+      // A slot without a wrapped key only names the holder of the vault key: a retry does not name it twice.
+      const named = slots.some((s) => s.kind === record?.kind && !s.wrappedVmk)
+      if (record && (record.wrappedVmk || !named)) slots.push(record)
       const next = {
+        ...before,
         v: VAULT_VERSION,
         alg: 'xsalsa20-poly1305',
         channelKey: String(meta.channelKey || ''),
@@ -327,7 +335,18 @@ export function createVaultManager(storage) {
         ct,
         slots
       }
-      saveEnvelope(next)
+      try {
+        saveEnvelope(next)
+        // The caller empties the readable seed next, so the file itself must open.
+        if (!loadEnvelope() || !decryptVaultPayload(envelope.nonce, envelope.ct, keyBuf)) {
+          throw new Error('The new vault.enc does not open, so setup stopped')
+        }
+      } catch (err) {
+        envelope = before
+        // The seed is still readable, and the next start must not find half a vault.
+        if (!before && existsSync(vaultFile)) unlinkSync(vaultFile)
+        throw err
+      }
       setVmk(keyBuf)
       return { vmkHex: b4a.toString(keyBuf, 'hex'), status: status() }
     } finally {

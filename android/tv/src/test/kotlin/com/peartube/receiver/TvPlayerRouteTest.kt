@@ -401,6 +401,24 @@ class TvPlayerRouteTest {
     }
 
     @Test
+    fun aShortReplayAfterTheQueueOpenedOffersTheNextFilmAgain() {
+        endWithANextFilm()
+        rule.onNode(hasText("Up Next") and hasClickAction()).performSemanticsAction(SemanticsActions.OnClick)
+        settle(1_500)
+        rule.onNode(hasText("Play Now") and hasClickAction()).assertDoesNotExist()
+        // One step on the main thread: the film plays and ends again before the app can take a sample.
+        rule.runOnUiThread {
+            app.model.remoteVideoController!!.seekTo(3_599_900L)
+            assertFalse("The seek must play the film again", ShadowPlayer.ended)
+            ShadowPlayer.end()
+        }
+        settle(1_500)
+        rule.onNode(hasText("Play Now") and hasClickAction()).assertExists("The second end must offer the next film")
+        settle(8_000)
+        assertEquals(1, app.model.videoQueue.value.currentIndex)
+    }
+
+    @Test
     fun aFilmThatStaysAtItsEndGoesToTheNextOne() {
         ShadowPlayer.playsAgain = false
         endWithANextFilm()

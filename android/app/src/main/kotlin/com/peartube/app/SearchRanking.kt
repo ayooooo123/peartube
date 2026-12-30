@@ -94,8 +94,10 @@ object SearchRanking {
      * Compact English phonetic key (Metaphone-inspired) so sound-alike typos such as
      * "fuentas"/"fuentes", "fantom"/"phantom", "kris"/"chris", "mikel"/"michael" collide.
      */
-    fun phoneticKey(token: String): String {
-        val s = normalize(token).replace(" ", "")
+    fun phoneticKey(token: String): String = phoneticKeyOf(normalize(token).replace(" ", ""))
+
+    /** [phoneticKey] of text that is already normalized and has no spaces. */
+    private fun phoneticKeyOf(s: String): String {
         if (s.length < 3) return s
         var work = s
             .replace("ph", "f")
@@ -171,11 +173,11 @@ object SearchRanking {
     }
 
     /** Dice coefficient over character trigrams in [0.0, 1.0]. */
-    fun trigramSimilarity(a: String, b: String): Double {
+    fun trigramSimilarity(a: String, b: String): Double = trigramSimilarity(a, trigrams(a), b, trigrams(b))
+
+    private fun trigramSimilarity(a: String, ta: Set<String>, b: String, tb: Set<String>): Double {
         if (a.isEmpty() || b.isEmpty()) return 0.0
         if (a == b) return 1.0
-        val ta = trigrams(a)
-        val tb = trigrams(b)
         if (ta.isEmpty() || tb.isEmpty()) return 0.0
         var common = 0
         for (g in ta) {
@@ -184,15 +186,46 @@ object SearchRanking {
         return (2.0 * common) / (ta.size + tb.size)
     }
 
+    /** Everything [textRelevance] needs from one text. It depends on that text only, so a title is prepared once. */
+    class SearchText(raw: String) {
+        internal val norm = normalize(raw)
+        internal val strip = LEADING_ARTICLE.replace(norm, "")
+        internal val compact = norm.replace(" ", "")
+        internal val tokens: Array<String> = if (norm.isEmpty()) emptyArray() else norm.split(' ').toTypedArray()
+        internal val phons = Array(tokens.size) { i -> phoneticKeyOf(tokens[i]).let { if (it == tokens[i]) tokens[i] else it } }
+        internal val meaningful =
+            if (tokens.none { it in STOP_WORDS }) compact else tokens.filterNot { it in STOP_WORDS }.joinToString("")
+        internal val grams = trigrams(norm)
+        internal val compactGrams = if (compact == norm) grams else trigrams(compact)
+        internal val meaningfulGrams = if (meaningful == compact) compactGrams else trigrams(meaningful)
+    }
+
+    /** The search text of one library tile: [name] is its title or album, [by] its year or artist. */
+    class TileText(tile: LibraryTile) {
+        private val isAlbum = tile.kind == LibraryKind.Album
+        val name = SearchText(if (isAlbum) tile.album.ifBlank { tile.title } else tile.title)
+        val by = SearchText(if (isAlbum) tile.artist else tile.year.orEmpty())
+
+        /** Name and "artist album" of each track, in the order of the album's items. */
+        val tracks: List<Pair<SearchText, SearchText>> = if (!isAlbum) emptyList() else {
+            val credits = HashMap<String, SearchText>()
+            tile.items.map { item ->
+                val row = TrackRow(tile, item)
+                SearchText(row.name) to credits.getOrPut("${row.artist} ${row.albumName}") { SearchText("${row.artist} ${row.albumName}") }
+            }
+        }
+    }
+
     private fun maxEditsFor(tokenLen: Int): Int = when {
         tokenLen <= 3 -> 0
         tokenLen <= 6 -> 1
         else -> 2
     }
 
-    /** Score of one query token against candidate tokens in [0.0, 1.0]. */
-    private fun tokenScore(qTok: String, qPhon: String, candTokens: List<String>, candPhons: List<String>): Double {
-        var best = 0.0
+    /** Score of one query token against the tokens of [cand] in [0.0, 1.0], at least [floor]. Synonyms do not count here. */
+    private fun tokenScore(qTok: String, qPhon: String, cand: SearchText, floor: Double = 0.0): Double {
+        var best = floor
+        val candTokens = cand.tokens
         val maxDist = maxEditsFor(qTok.length)
         for (i in candTokens.indices) {
             val cTok = candTokens[i]
@@ -222,36 +255,41 @@ object SearchRanking {
                     }
                 }
             }
-            if (qPhon.length >= 3 && candPhons[i] == qPhon) {
+            if (qPhon.length >= 3 && cand.phons[i] == qPhon) {
                 best = max(best, 0.74)
             }
         }
-        if (best < 0.85) {
-            SYNONYMS[qTok]?.forEach { syn ->
-                if (candTokens.any { it == syn || it.startsWith(syn) }) {
-                    best = max(best, 0.86)
-                }
-            }
-        }
         return best
+    }
+
+    /** A weak [score] of [qTok] is raised when [cand] or [more] holds a synonym of it. */
+    private fun withSynonyms(qTok: String, score: Double, cand: SearchText, more: SearchText? = null): Double {
+        if (score >= 0.85) return score
+        val synonyms = SYNONYMS[qTok] ?: return score
+        fun SearchText.hasSynonym() = tokens.any { token -> synonyms.any { token.startsWith(it) } }
+        return if (cand.hasSynonym() || more?.hasSynonym() == true) 0.86 else score
     }
 
     /**
      * Computes a relevance score in [0.0, 140.0] for a candidate's [primary] title and optional
      * [secondary] subtitle/artist/channel text against [query]. Returns 0.0 if unrelated.
      */
-    fun textRelevance(query: String, primary: String, secondary: String = ""): Double {
-        val qNorm = normalize(query)
+    fun textRelevance(query: String, primary: String, secondary: String = ""): Double =
+        textRelevance(SearchText(query), SearchText(primary), SearchText(secondary))
+
+    /** The same score from prepared text. */
+    fun textRelevance(query: SearchText, primary: SearchText, secondary: SearchText?): Double {
+        val qNorm = query.norm
         if (qNorm.isEmpty()) return 0.0
-        val pNorm = normalize(primary)
-        val sNorm = normalize(secondary)
-        if (pNorm.isEmpty() && sNorm.isEmpty()) return 0.0
+        val pNorm = primary.norm
+        val other = secondary?.takeIf { it.tokens.isNotEmpty() }
+        if (pNorm.isEmpty() && other == null) return 0.0
 
-        val qStrip = LEADING_ARTICLE.replace(qNorm, "")
-        val pStrip = LEADING_ARTICLE.replace(pNorm, "")
+        val qStrip = query.strip
+        val pStrip = primary.strip
 
-        val qCompact = qNorm.replace(" ", "")
-        val pCompact = pNorm.replace(" ", "")
+        val qCompact = query.compact
+        val pCompact = primary.compact
 
         // Fast exact / prefix / compact (space-insensitive) boosts on primary title
         var base = 0.0
@@ -265,24 +303,22 @@ object SearchRanking {
             qCompact.length >= 5 && pCompact.contains(qCompact) -> base = 72.0
         }
 
-        val qTokens = qNorm.split(' ').filter { it.isNotEmpty() }
-        val pTokens = pNorm.split(' ').filter { it.isNotEmpty() }
-        val sTokens = sNorm.split(' ').filter { it.isNotEmpty() }
-        val allTokens = if (sTokens.isEmpty()) pTokens else pTokens + sTokens
-        if (qTokens.isEmpty() || allTokens.isEmpty()) return base
-
-        val pPhons = pTokens.map { phoneticKey(it) }
-        val allPhons = allTokens.map { phoneticKey(it) }
+        val qTokens = query.tokens
+        val pTokens = primary.tokens
 
         var primarySum = 0.0
         var combinedSum = 0.0
         var matchedTokens = 0
         var meaningfulTokens = 0
         var meaningfulMatched = 0
-        for (qt in qTokens) {
-            val qp = phoneticKey(qt)
-            val pScore = tokenScore(qt, qp, pTokens, pPhons)
-            val cScore = if (sTokens.isEmpty()) pScore else max(pScore, tokenScore(qt, qp, allTokens, allPhons) * 0.90)
+        for (i in qTokens.indices) {
+            val qt = qTokens[i]
+            val qp = query.phons[i]
+            val inPrimary = tokenScore(qt, qp, primary)
+            val pScore = withSynonyms(qt, inPrimary, primary)
+            val cScore = if (other == null) pScore else {
+                max(pScore, withSynonyms(qt, tokenScore(qt, qp, other, inPrimary), primary, other) * 0.90)
+            }
             primarySum += pScore
             combinedSum += cScore
             val meaningful = qt !in STOP_WORDS
@@ -297,16 +333,19 @@ object SearchRanking {
         val combinedAvg = combinedSum / qTokens.size
         val coverage = matchedTokens.toDouble() / qTokens.size
 
-        // Whole-string trigram similarity catches merged/split typos ("nickfuentas" vs "nick fuentes")
-        val triSim = max(trigramSimilarity(qNorm, pNorm), trigramSimilarity(qCompact, pCompact))
-
         // Stop words alone never match a query that has a meaningful word; merged or split typos of the
         // meaningful words ("waltns", "lordoftherings") still pass through the trigram check on those words.
         if (base == 0.0 && meaningfulTokens > 0 && meaningfulMatched == 0 &&
-            meaningfulTrigramSimilarity(qTokens, pTokens) < 0.52
+            trigramSimilarity(query.meaningful, query.meaningfulGrams, primary.meaningful, primary.meaningfulGrams) < 0.52
         ) {
             return 0.0
         }
+
+        // Whole-string trigram similarity catches merged/split typos ("nickfuentas" vs "nick fuentes")
+        val triSim = max(
+            trigramSimilarity(qNorm, query.grams, pNorm, primary.grams),
+            trigramSimilarity(qCompact, query.compactGrams, pCompact, primary.compactGrams),
+        )
 
         // Require meaningful match so unrelated items stay at 0
         val minCoverage = if (qTokens.size == 1) 1.0 else if (qTokens.size == 2) 0.5 else 0.6
@@ -332,27 +371,23 @@ object SearchRanking {
         return if (combined < 22.0) 0.0 else combined.coerceIn(0.0, 130.0)
     }
 
-    private fun meaningfulTrigramSimilarity(qTokens: List<String>, pTokens: List<String>): Double {
-        val q = qTokens.filterNot { it in STOP_WORDS }.joinToString("")
-        val p = pTokens.filterNot { it in STOP_WORDS }.joinToString("")
-        return trigramSimilarity(q, p)
-    }
-
-    /** The library titles that match [query], best first. */
+    /** The library titles that match [query], best first. Runs for each typed letter, on [LibraryTile.searchText]. */
     fun matchLibrary(query: String, catalog: LibraryCatalog): LibraryMatches {
-        fun <T> List<T>.ranked(threshold: Double, score: (T) -> Double): List<T> =
-            mapNotNull { item -> score(item).let { if (it >= threshold) item to it else null } }
+        val q = SearchText(query)
+        fun <T> List<T>.ranked(threshold: Double, score: (Int, T) -> Double): List<T> =
+            mapIndexedNotNull { i, item -> score(i, item).let { if (it >= threshold) item to it else null } }
                 .sortedByDescending { it.second }.map { it.first }
+        val tracks = catalog.albums.flatMap { it.searchText.tracks } // one for each row of allTracks
         return LibraryMatches(
-            albums = catalog.albums.ranked(MATCH_THRESHOLD) { alb ->
-                maxOf(
-                    textRelevance(query, alb.album.ifBlank { alb.title }, alb.artist),
-                    textRelevance(query, alb.artist, alb.album.ifBlank { alb.title }) * 0.92,
-                )
+            albums = catalog.albums.ranked(MATCH_THRESHOLD) { _, tile ->
+                val text = tile.searchText
+                max(textRelevance(q, text.name, text.by), textRelevance(q, text.by, text.name) * 0.92)
             },
-            tracks = catalog.allTracks.ranked(30.0) { textRelevance(query, it.name, "${it.artist} ${it.albumName}") },
-            films = (catalog.movies + catalog.series).ranked(MATCH_THRESHOLD) { textRelevance(query, it.title, it.year.orEmpty()) },
-            clips = catalog.clips.ranked(MATCH_THRESHOLD) { textRelevance(query, it.title) },
+            tracks = catalog.allTracks.ranked(30.0) { i, _ -> textRelevance(q, tracks[i].first, tracks[i].second) },
+            films = (catalog.movies + catalog.series).ranked(MATCH_THRESHOLD) { _, tile ->
+                textRelevance(q, tile.searchText.name, tile.searchText.by)
+            },
+            clips = catalog.clips.ranked(MATCH_THRESHOLD) { _, tile -> textRelevance(q, tile.searchText.name, null) },
         )
     }
 
@@ -373,8 +408,9 @@ object SearchRanking {
     ): List<WatchSearchHit> {
         val hits = ArrayList<WatchSearchHit>(libraryTitles.size + rankedCatalog.size)
         val libraryImdb = HashSet<String>()
+        val q = SearchText(query)
         for (tile in libraryTitles) {
-            val rel = textRelevance(query, tile.title, tile.year.orEmpty())
+            val rel = textRelevance(q, tile.searchText.name, tile.searchText.by)
             if (rel < MATCH_THRESHOLD) continue
             hits += WatchSearchHit.Library(tile, rel)
             tile.imdb?.takeIf { it.isNotBlank() }?.let { libraryImdb += it.lowercase(Locale.ROOT) }

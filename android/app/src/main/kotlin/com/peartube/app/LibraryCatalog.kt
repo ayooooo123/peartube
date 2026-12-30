@@ -57,6 +57,11 @@ data class LibraryTile(
     val monogramText: String get() = monogram(if (kind == LibraryKind.Album) album.ifBlank { title } else title)
     val year: String? get() = items.firstNotNullOfOrNull { it.entry.year }
 
+    // Prepared on first use from this tile's own fields. PUBLICATION: two threads may both prepare it, neither waits.
+    private val preparedText = lazy(LazyThreadSafetyMode.PUBLICATION) { SearchRanking.TileText(this) }
+    val searchText: SearchRanking.TileText get() = preparedText.value
+    val hasSearchText: Boolean get() = preparedText.isInitialized()
+
     /**
      * The one identity rule for a tile: its key, any release merged into it, or any copy's entry key,
      * including copies that moved into a track's alts.

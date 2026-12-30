@@ -161,6 +161,7 @@ import com.peartube.shared.formatBytes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import com.peartube.shared.ActiveEngineBridge
 import com.peartube.shared.parseIpcArtUrl
@@ -3866,8 +3867,24 @@ fun SearchScreen(
     val followedCreatorUrls = remember(creators) { creators.map { it.url.lowercase(Locale.ROOT) }.toSet() }
 
     // Typo-tolerant, phonetic & popularity-aware local library search
-    val libraryMatches = remember(catalog, activeQuery, isLink) {
-        if (isLink || activeQuery.length < 2) LibraryMatches() else SearchRanking.matchLibrary(activeQuery, catalog)
+    // A new library prepares its text off the main thread first. The few titles of a normal update do not wait for it.
+    var libraryPrepared by remember(catalog) {
+        mutableStateOf(catalog.tiles.sumOf { if (it.hasSearchText) 0 else it.items.size } <= 50)
+    }
+    LaunchedEffect(catalog) {
+        if (!libraryPrepared) {
+            withContext(Dispatchers.Default) {
+                for (tile in catalog.tiles) {
+                    ensureActive()
+                    tile.searchText
+                }
+            }
+            libraryPrepared = true
+        }
+    }
+    val libraryMatches = remember(catalog, libraryPrepared, activeQuery, isLink) {
+        if (!libraryPrepared || isLink || activeQuery.length < 2) LibraryMatches()
+        else SearchRanking.matchLibrary(activeQuery, catalog)
     }
     val matchedAlbums = libraryMatches.albums
     val matchedTracks = libraryMatches.tracks
@@ -5679,7 +5696,7 @@ fun SearchScreen(
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text(
-                                    text = "No matches in your library for \"$trimmed\".",
+                                    text = if (libraryPrepared) "No matches in your library for \"$trimmed\"." else "",
                                     color = Dim,
                                     fontSize = 14.sp,
                                     textAlign = TextAlign.Center,

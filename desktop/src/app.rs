@@ -23,6 +23,7 @@ use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use peartube::keychain;
+use peartube::library_reload::draw_each;
 use peartube::media_source::{DownloadSource, download_source};
 use peartube::personal_files::{self, AccountCopy, normalize_meta_key, normalize_ts_ms};
 use peartube::refresh_pace::{RefreshPace, Usage};
@@ -374,6 +375,8 @@ pub struct PearTube {
     last_synced_slsk_sig: String,
     pub entries: Vec<Entry>,
     pub catalog: Catalog,
+    /// A list was drawn since `entries` and `catalog` were last cleared.
+    titles_read: bool,
     pub error: Option<SharedString>,
     pub screen: Screen,
     pub room: Room,
@@ -1113,6 +1116,7 @@ impl PearTube {
             last_synced_slsk_sig: String::new(),
             entries: Vec::new(),
             catalog: Catalog::default(),
+            titles_read: false,
             error: None,
             screen,
             room: Room::Home,
@@ -6142,6 +6146,24 @@ impl PearTube {
         }
     }
 
+    /// The engine starts again, perhaps on another account. A restart ends an open pairing.
+    pub(crate) fn forget_account(&mut self) {
+        self.identity = None;
+        self.account_sync = AccountSyncStatus::default();
+        self.pair_status = PairStatus::default();
+    }
+
+    pub(crate) fn forget_titles(&mut self) {
+        self.entries.clear();
+        self.catalog = Catalog::default();
+        self.titles_read = false;
+    }
+
+    /// `text` tells how many titles there are, which nobody knows before the first list.
+    pub(crate) fn titles_or_loading(&self, text: impl Into<String>) -> String {
+        if self.titles_read { text.into() } else { "Loading titles...".into() }
+    }
+
     fn clear_personal_memory_on_lock(&mut self) {
         self.watch_history.clear();
         self.visited_shelves.clear();
@@ -6149,8 +6171,7 @@ impl PearTube {
         self.synced_album_art.clear();
         self.discover_creators.clear();
         self.discover_feed = None;
-        self.entries.clear();
-        self.catalog = Catalog::default();
+        self.forget_titles();
         self.settings_link_open = false;
         self.rename_writer_target = None;
         self.add_modal = None;
@@ -7079,8 +7100,8 @@ impl PearTube {
         }
         self.settings = next_settings.clone();
         self.status = None;
-        self.entries.clear();
-        self.catalog = crate::catalog::Catalog::default();
+        self.forget_account();
+        self.forget_titles();
         self.show_list(cx);
 
         let dev_name = local_device_name();
@@ -10389,35 +10410,18 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
         return;
     }
     let vault_epoch_before = this.read_with(cx, |this, _| this.vault_epoch).unwrap_or(0);
-    let result = futures_util::join!(
-        w.status(),
-        w.search(None),
-        w.identity(false),
-        w.vault_status(),
-        w.account_sync_status(),
-        w.pair_status()
-    );
+    let library = async { futures_util::join!(w.status(), w.search(None), w.vault_status()) };
+    let account = async { futures_util::join!(w.identity(false), w.account_sync_status(), w.pair_status()) };
+    let mut account_cx = cx.clone();
     let mut count_changed = false;
-    let _ = this.update(cx, |this, cx| {
-        if let Ok(ident) = result.2 {
-            this.identity = Some(ident);
-        }
-        if let Ok(vs) = result.3
+    draw_each(library, |(status, entries, vault)| this.update(cx, |this, cx| {
+        // Before the titles: a locked vault shows none.
+        if let Ok(vs) = vault
             && this.vault_epoch == vault_epoch_before
         {
             this.set_vault(vs);
         }
-        if let Ok(acc) = result.4 {
-            this.account_sync = acc;
-        }
-        if let Ok(ps) = result.5 {
-            let active = ps.active;
-            this.pair_status = ps;
-            if active {
-                this.ensure_pair_ttl_ticker(cx);
-            }
-        }
-        match (result.0, result.1) {
+        match (status, entries) {
             (Ok(status), Ok(entries)) => {
                 if this.error.as_deref().is_some_and(|e| e.eq_ignore_ascii_case("Not started")) {
                     this.error = None;
@@ -10427,6 +10431,7 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
                 if this.vault.configured && this.vault.locked {
                     this.clear_personal_memory_on_lock();
                 } else {
+                    this.titles_read = true;
                     count_changed = this.entries.len() != entries.len();
                     // The catalog is a pure function of the entries, and every other writer
                     // clears both together: an unchanged reply keeps the catalog it built.
@@ -10487,7 +10492,22 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
             }
         }
         cx.notify();
-    });
+    }).unwrap_or(()), account, |(identity, account_sync, pair_status)| this.update(&mut account_cx, |this, cx| {
+        if let Ok(ident) = identity {
+            this.identity = Some(ident);
+        }
+        if let Ok(acc) = account_sync {
+            this.account_sync = acc;
+        }
+        if let Ok(ps) = pair_status {
+            let active = ps.active;
+            this.pair_status = ps;
+            if active {
+                this.ensure_pair_ttl_ticker(cx);
+            }
+        }
+        cx.notify();
+    }).unwrap_or(())).await;
     if count_changed {
         std::thread::spawn(peartube::worker::release_unused_memory);
     }

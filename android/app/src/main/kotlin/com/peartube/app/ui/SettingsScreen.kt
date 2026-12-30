@@ -434,6 +434,8 @@ fun SettingsScreen(model: AppModel) {
                                     val vaultSub = when {
                                         !vault.configured -> "KEYS NOT PROTECTED BY HARDWARE LOCK"
                                         vault.locked -> "SECRET KEYS WIPED · BACKGROUND PLAY CONTINUES"
+                                        model.vaultKeychain.lacksVaultKey() ->
+                                            "The key of this vault is not on this phone. Keep your 12 words safe."
                                         else -> "ANDROID KEYSTORE · HARDWARE-BACKED"
                                     }
                                     Column(

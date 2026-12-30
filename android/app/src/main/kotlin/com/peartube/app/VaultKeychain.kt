@@ -86,17 +86,22 @@ class VaultKeychain(private val context: Context) {
         activeFile.takeIf { it.isFile }?.readText()?.trim()?.takeIf { it.isNotEmpty() } ?: FIRST_KEY_ID
 
     /** The keys that can open the vault of this phone, the active one first. */
-    internal fun storedKeyIds(): List<String> = runCatching {
+    internal fun storedKeyIds(): List<String> = runCatching { readStoredKeyIds() }.getOrDefault(emptyList())
+
+    /** True on proof that no key on this phone opens its vault. A key store that does not answer is no proof. */
+    internal fun lacksVaultKey(): Boolean = runCatching { readStoredKeyIds().isEmpty() }.getOrDefault(false)
+
+    private fun readStoredKeyIds(): List<String> {
         val others = context.noBackupFilesDir.listFiles().orEmpty()
             .sortedByDescending { it.lastModified() }
             .mapNotNull { KEY_FILE_NAME.matchEntire(it.name)?.groupValues?.get(1) }
-        val keyStore = loadKeyStore()
+        val keyStore by lazy { loadKeyStore() }
         val stored = (listOf(activeKeyId(), FIRST_KEY_ID) + others).distinct().filter { id ->
             keyFile(id).let { it.isFile && it.length() >= MIN_BLOB_BYTES } && keyStore.containsAlias(keyAlias(id))
         }
         // Android can invalidate one key; it must not hide the others. A single key keeps its own error message.
-        if (stored.size > 1) stored.filter(::isValid).ifEmpty { stored } else stored
-    }.getOrDefault(emptyList())
+        return if (stored.size > 1) stored.filter(::isValid).ifEmpty { stored } else stored
+    }
 
     private fun isValid(id: String): Boolean = runCatching {
         val iv = keyFile(id).readBytes().copyOf(GCM_IV_BYTES)

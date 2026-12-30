@@ -6220,7 +6220,7 @@ class AppModel(private val app: Application) {
             backgroundedAtMs = backgroundedAtMs,
             nowMs = now,
             graceMs = vaultAutoLockGraceMs,
-        )
+        ) && !vaultKeychain.lacksVaultKey()
         backgroundedAtMs = 0L
         var lockEpoch = -1L
         if (shouldLock) {
@@ -6346,7 +6346,8 @@ class AppModel(private val app: Application) {
 
     private fun onDeviceLockOrScreenOff() {
         val curVault = vaultStatus.value
-        if (!curVault.configured) return
+        // No lock by itself where this phone has no key to open the vault again.
+        if (!curVault.configured || vaultKeychain.lacksVaultKey()) return
         pendingVaultLock = true
         val lockEpoch = vaultEpoch.incrementAndGet()
         vaultStatus.value = curVault.copy(locked = true)
@@ -6380,7 +6381,7 @@ class AppModel(private val app: Application) {
             }
             if (inForeground) return@launch
             val latestVault = vaultStatus.value
-            if (!latestVault.configured) return@launch
+            if (!latestVault.configured || vaultKeychain.lacksVaultKey()) return@launch
             pendingVaultLock = true
             val lockEpoch = vaultEpoch.incrementAndGet()
             vaultStatus.value = latestVault.copy(locked = true)

@@ -2521,7 +2521,7 @@ function paintBoot () {
 }
 const playerBlocking = () => Boolean(player && !$('playerModal').classList.contains('mini'))
 async function refresh () {
-  if (pressing || playerBlocking()) { refreshQueued = true; vaultCheck(); return }
+  if (pressing || playerBlocking()) { refreshQueued = true; return }
   try {
     // A job missing from a list asked for after it started is gone (dismissed or trimmed), not yet to come.
     const asked = Date.now()
@@ -11910,6 +11910,7 @@ document.addEventListener('visibilitychange', () => { if (document.visibilitySta
 setInterval(() => {
   const busy = S.jobs.some(j => j.status === 'running' || j.status === 'queued' || j.status === 'transferring' || j.status === 'announcing') || plugin('p2p-replicate').replicating || plugin('blob-rechunk').running
   if (busy || document.visibilityState === 'visible') refresh()
+  if (playerBlocking()) vaultCheck()
 }, 4000)
 setInterval(() => { if (tvsOpen()) loadCast() }, 2000)
 setInterval(() => { if (!tvsOpen() && S.cast && S.cast.session) loadCast() }, 5000)

@@ -137,6 +137,7 @@ function open({ vault = true, owner = true, seals = true, follows = [1, 2] } = {
       addEventListener: (name, listener) => (listeners[name] = listener),
       querySelectorAll: () => everything().filter((n) => n.dataset.dthumb)
     },
+    setInterval: (run) => (listeners.poll = run),
     setTimeout: () => 0,
     clearTimeout: () => {}
   })
@@ -152,6 +153,7 @@ function open({ vault = true, owner = true, seals = true, follows = [1, 2] } = {
     const noop = () => {}
     const noticeJobs = noop, restoreMusic = noop, paintBoot = noop, pollMirrors = noop, srcActive = noop
     const askGlobal = async () => {}
+    const plugin = () => ({})
     const render = () => { if (tab === 'discover') renderDiscover() }
     const soon = () => refresh()
     const redrawKeepingFocus = (box, kids) => box.replaceChildren(...kids)
@@ -166,7 +168,7 @@ function open({ vault = true, owner = true, seals = true, follows = [1, 2] } = {
       between('async function refresh ()', 'let settingsLoaded') +
       between('const hueOf = ', "$('discAsk').onclick") +
       between("$('vaultUnlockPassBtn').onclick", "$('pairStartBtn').onclick") +
-      between('events.onmessage = ', 'setInterval('),
+      between('events.onmessage = ', 'setInterval(() => { if (tvsOpen()'),
     ctx
   )
   const run = (code) => vm.runInContext(code, ctx)
@@ -175,6 +177,7 @@ function open({ vault = true, owner = true, seals = true, follows = [1, 2] } = {
     run,
     text: (id) => $(id).textContent,
     comeBack: () => listeners.visibilitychange?.(),
+    poll: () => listeners.poll(),
     count: (path) => relay.asked.filter((p) => p === path).length,
     // Everything a person could still read or see of the follow list, in the open place or a hidden one.
     secrets() {
@@ -318,7 +321,13 @@ test('a lock in another tab counts at once, also behind the player and in anothe
 })
 
 for (const [when, look] of [
-  ['by the poll, behind the player', (p) => p.run('blocked = true; refresh()')],
+  [
+    'by the poll, behind the player',
+    (p) => {
+      p.run('blocked = true')
+      p.poll()
+    }
+  ],
   ['when a hidden tab comes back', (p) => p.comeBack()]
 ]) {
   test(`a lock that sent the page no event is found ${when}`, async () => {

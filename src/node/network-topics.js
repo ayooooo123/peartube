@@ -246,7 +246,7 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
     const connected = new Set(discoveredPeers(hex).map(keyHex))
     return held.found.every((key) => connected.has(key))
   }
-  // When the oldest query behind the latest round started, or 0 when that is not known.
+  // When the oldest query behind the latest round started, or 0 when that is not known or too few nodes answered.
   const lookupStartedAt = (hex) => lookups.get(hex)?.startedAt || 0
   // The connected peers that the swarm found on this blob's topic. Hyperswarm records every topic it found a
   // peer on.
@@ -284,8 +284,10 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
     held.seen = new Set(discoveredPeers(hex).map(keyHex))
     startSearch(held, startedAt)
     const latest = () => lookups.get(hex) === held && held.round === round
-    held.session
-      .refresh()
+    const refreshed = held.session.refresh()
+    // The query that this round started or joined. The field is private: without it, no answer is known.
+    const query = held.session.discovery?._activeQuery
+    refreshed
       .then(async (found) => {
         if (found === false || swarm.suspended || !latest()) return
         await swarm.flush()
@@ -293,6 +295,9 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
         for (const key of discoveredPeers(hex)) held.seen.add(keyHex(key))
         held.found = [...held.seen]
         held.settled = true
+        // A lookup that no DHT node answers also ends without an error, as on a network that blocks UDP. It says
+        // nothing about who has the file, and neither does one where most nodes failed to answer.
+        if (!(query?.successes > query?.errors)) held.startedAt = 0
       })
       .catch(topicError)
       .then(() => {

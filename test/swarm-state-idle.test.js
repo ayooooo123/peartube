@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import createTestnet from 'hyperdht/testnet.js'
 import hypercoreCrypto from 'hypercore-crypto'
+import Hyperswarm from 'hyperswarm'
 import { createNode } from '../src/index.js'
 import { createApi } from '../src/http.js'
 import { createNetworkTopics } from '../src/node/network-topics.js'
@@ -112,10 +113,21 @@ async function cutOffViewer(t, id) {
   t.after(() => viewer.close())
   await viewer.addSource({ key: channel, kind: 'channel' })
   const hit = await until(() => row(viewer, id))
-  viewer.swarm.dht.findPeer = () => {
-    throw new Error('no route')
-  }
+  const holder = Buffer.from(seeder.swarm.keyPair.publicKey).toString('hex')
+  const topic = hypercoreCrypto.discoveryKey(Buffer.from(pub.blobs, 'hex'))
+  // Whether a lookup of the file found the holder. Hyperswarm forgets a peer that it could not reach.
+  const holderFound = () =>
+    Boolean(viewer.swarm.peers.get(holder)?.topics.some((found) => topic.equals(found)))
+  const tried = []
   const cut = () => {
+    const { dht } = viewer.swarm
+    const connect = dht.connect
+    dht.connect = (key, opts) => {
+      if (Buffer.from(key).toString('hex') === holder && holderFound()) tried.push(Date.now())
+      const conn = connect.call(dht, key, opts)
+      conn.destroy(new Error('no route'))
+      return conn
+    }
     for (const conn of viewer.swarm.connections) conn.destroy()
   }
   const settled = async () => {
@@ -128,7 +140,18 @@ async function cutOffViewer(t, id) {
     return answer
   }
   const read = () => play(hit, 'bytes=0-1023').catch(() => {})
-  return { viewer, pub, seeder, nodes: testnet.nodes, cut, settled, read }
+  return {
+    viewer,
+    pub,
+    seeder,
+    bootstrap,
+    nodes: testnet.nodes,
+    holderFound,
+    tried,
+    cut,
+    settled,
+    read
+  }
 }
 
 test('a published file is idle: closed at rest, and while it plays with no peer', async (t) => {
@@ -386,6 +409,59 @@ test(
     read()
     const { lookedUpAt } = await settled()
     assert.ok(lookedUpAt >= begin && lookedUpAt <= Date.now(), 'the time of the lookup')
+  }
+)
+
+test('a holder that was tried and not reached is an answer', { timeout: 180_000 }, async (t) => {
+  const { tried, cut, settled, read } = await cutOffViewer(t, 'mb:testunreached:s01e01')
+  cut()
+  const begin = Date.now()
+  read()
+  const { lookedUpAt } = await settled()
+  assert.ok(tried.length > 0, 'the lookup found the holder, and it was tried')
+  assert.ok(lookedUpAt >= begin && lookedUpAt <= Date.now(), 'the time of the lookup')
+})
+
+test(
+  'a holder that was found but not tried leaves the lookup without a time',
+  { timeout: 180_000 },
+  async (t) => {
+    const id = 'mb:testuntried:s01e01'
+    const { viewer, pub, seeder, bootstrap, holderFound, settled, read } = await cutOffViewer(t, id)
+    // Another device takes the only place that the swarm has.
+    const other = new Hyperswarm({ bootstrap })
+    t.after(() => other.destroy())
+    other.on('connection', (conn) => conn.on('error', () => {}))
+    const shared = randomBytes(32)
+    await other.join(shared, { server: true, client: false }).flushed()
+    viewer.swarm.join(shared, { server: false, client: true })
+    const connectedTo = (swarm) =>
+      [...viewer.swarm.connections].some((conn) =>
+        conn.remotePublicKey.equals(swarm.keyPair.publicKey)
+      )
+    assert.ok(await until(() => connectedTo(other)), 'the other device is connected')
+    viewer.swarm.maxPeers = 1
+    for (const conn of viewer.swarm.connections) {
+      if (conn.remotePublicKey.equals(seeder.swarm.keyPair.publicKey)) conn.destroy()
+    }
+    await until(() => !connectedTo(seeder.swarm))
+
+    read()
+    const { lookedUpAt } = await settled()
+    assert.ok(holderFound(), 'the lookup found the holder')
+    assert.ok(connectedTo(other) && !connectedTo(seeder.swarm), 'the swarm is still full')
+    assert.equal(lookedUpAt, undefined, 'a holder that nobody asked may have the file')
+
+    await other.destroy()
+    const base = Date.now()
+    lookUpLater(t, viewer, pub.blobs, 6_000)
+    const found = await until(async () => {
+      const r = await row(viewer, id)
+      return r.swarmState === 'settled' && r.seeders === 1 && r
+    })
+    assert.ok(found, 'the holder connects when there is room')
+    assert.equal(found.playable, true)
+    assert.ok(found.lookedUpAt >= base + 6_000, 'the time of the new lookup')
   }
 )
 

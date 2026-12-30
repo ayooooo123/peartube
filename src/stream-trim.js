@@ -35,9 +35,10 @@ export function evictPlan(free, rate) {
   return { keepBehindBytes, maxBytes }
 }
 
-// A player that has hardly begun reads the end of the film for its index. That read says nothing about its place.
+// A player reads the end of the film for its index. That read says nothing about its place. `place`: where the player
+// is, if that is known for sure, as in the app. A quarter into the film such a read is playback.
 // Limit: on a full disk a resume inside this last part stays refused until something else frees space.
-export function isTailProbe({ total, start, length, place }) {
+export function isTailProbe({ total, start, length, place = 0 }) {
   const tailZone = Math.min(16 * 1024 * 1024, Math.floor(total * 0.1))
   return (
     total >= 4 * 1024 * 1024 &&

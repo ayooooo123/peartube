@@ -492,10 +492,7 @@ export function createBlobRangeServer(store, opts = {}) {
       return closeDone
     }
 
-    // Not `progress`: the farthest byte of an earlier viewing says nothing about the player that reads now.
-    const place = server.trimPosition(hex)?.position || 0
-    const plays =
-      !info.probe && !(info.range?.suffix > 0) && !isTailProbe({ total, start, length, place })
+    const plays = !info.probe && !(info.range?.suffix > 0) && !isTailProbe({ total, start, length })
     const streamRec = {
       hex,
       plays,

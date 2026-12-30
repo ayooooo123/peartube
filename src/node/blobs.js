@@ -1873,7 +1873,8 @@ export async function createBlobs(ctx) {
       keepBehindBytes = 64 * 1024 * 1024,
       maxBytes = Infinity,
       film = playingFilm(blobsHex),
-      stopped = false // no player: `playheadByte` is where the last one stopped
+      // What the blob server says of the player that `playheadByte` belongs to, or null if it is no HTTP player.
+      http = film || openReads.has(blobsHex) ? null : server?.trimPosition(blobsHex)
     } = {}
   ) {
     if (
@@ -1895,15 +1896,16 @@ export async function createBlobs(ctx) {
     const tailGuard =
       blob.blockOffset + blob.blockLength - Math.max(4, Math.ceil((2 * 1024 * 1024) / bs))
     const maxBlocks = Math.max(1, Math.floor((32 * 1024 * 1024) / bs))
-    // The player may have closed or gone back since `playheadByte`.
-    const overHttp = httpPositions(blobsHex).length > 0
+    // Asked before each clear: the player may have closed or gone back since `playheadByte`.
     const isNeeded = (end) => {
       const films = openFilms(blobsHex)
-      const http = httpPositions(blobsHex).map((position) => ({ blob, position }))
-      if ((film && !films.includes(film)) || (overHttp && http.length === 0)) return true
+      if (film && !films.includes(film)) return true
+      const now = http && server.trimPosition(blobsHex)
+      if (http && (!now || (http.live && !now.live))) return true
       // The place of a new player that is no HTTP request may be unknown.
-      if (stopped && (films.length > 0 || openReads.has(blobsHex))) return true
-      return [...films, ...http].some(
+      if (http?.live === false && (films.length > 0 || openReads.has(blobsHex))) return true
+      const places = now ? [now.position] : httpPositions(blobsHex)
+      return [...films, ...places.map((position) => ({ blob, position }))].some(
         ({ blob, position }) =>
           position !== undefined && blob.blockOffset + Math.floor(position / bs) - keepBlocks < end
       )
@@ -2251,7 +2253,7 @@ export async function createBlobs(ctx) {
           // A core may hold several films: only the one that plays is trimmed, and none if all are only open.
           const film = playingFilm(playing) || openFilms(playing)[0]
           // Read now: a player may have closed since the pass began. A film that nobody played is not trimmed.
-          const overHttp = film ? null : server?.trimPosition(playing)
+          const http = film ? null : server?.trimPosition(playing)
           await evictBehind(
             playing,
             film?.blob || {
@@ -2261,8 +2263,8 @@ export async function createBlobs(ctx) {
             },
             {
               film,
-              playheadByte: (film ? film.position : overHttp?.position) || 0,
-              stopped: overHttp?.live === false,
+              playheadByte: (film ? film.position : http?.position) || 0,
+              http,
               keepBehindBytes: keepBehind,
               maxBytes: Math.max(0, total - target)
             }

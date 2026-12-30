@@ -1,16 +1,79 @@
 package com.peartube.app
 
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.lang.ref.WeakReference
 import java.text.Normalizer
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
+/** Search scores every text exactly as before titles were prepared once, see [FrozenSearchScore]. */
+class SearchScoreUnchangedTest {
+    private val titles = listOf(
+        "Moonlight", "Moonrise Kingdom", "Dark of the Moon", "The Dark Side of the Moon", "The Waltons", "Interstellar",
+        "The Lord of the Rings: The Fellowship of the Ring", "Schindler's List", "Schindler’s Ark", "12 Monkeys", "S.W.A.T.",
+        "Sci-Fi Nights", "Science Fiction Theatre", "Nicholas Nickleby", "Michael Clayton", "Phantom Thread", "AC/DC Live",
+        "Amélie", "Les Misérables", "Señorita Über Ångström", "İstanbul Işık", "ISTANBUL ışıklar", "Ελλάδα", "Война и мир",
+        "千と千尋の神隠し", "東京 Tokyo Story", "ألف ليلة وليلة", "🎬 Movie Night 🌙", "🌙", "A", "It", "Up", "The The", "To the A",
+        " ", "x".repeat(300), "Very long moon title ".repeat(200), "Moonlight", "Moonlight", "Episode One", "Dan Daniel Dave David",
+    )
+    private val films = LibraryCatalog.build(titles.mapIndexed { i, title ->
+        Entry("k$i", "imdb:tt${1000 + i}", title, 5, "h$i", true, streamUrl = "", sourceKind = "channel", baseTitle = title,
+            year = if (i % 3 == 0) null else "${1960 + i}")
+    }).movies
+
+    private val queries = titles.map { it.take(60) }.flatMap { t ->
+        listOf(
+            t, t.lowercase(), t.take(1), t.take(2), t.take(5), t.replace(" ", ""), t.take(2) + t.drop(3),
+            if (t.length > 4) t.take(2) + t[3] + t[2] + t.drop(4) else t, t.replace('i', 'y'), "$t moon",
+        )
+    }.toSet() + listOf("", "  ", "the", "of the", "sci", "scifi", "ost", "film", "nick", "mike", "fantom thred", "waltns", "lordoftherings", "q".repeat(3000))
+
+    @Test
+    fun scoresRowsAndOrderAreTheSameAsBefore() {
+        assertTrue("${queries.size} queries", queries.size >= 200)
+        var rows = 0
+        for (q in queries) {
+            for ((i, title) in titles.withIndex()) for (second in listOf("", titles[(i * 5 + 1) % titles.size])) {
+                val was = FrozenSearchScore.textRelevance(q, title, second)
+                assertEquals("\"$q\" on \"$title\" + \"$second\"", was, SearchRanking.textRelevance(q, title, second), 0.0)
+            }
+            val before = films.map { it.key to FrozenSearchScore.textRelevance(q, it.title, it.year.orEmpty()) }
+                .filter { it.second >= SearchRanking.MATCH_THRESHOLD }.sortedByDescending { it.second }
+            val now = SearchRanking.watchSearchHits(q, films, emptyList()).map { (it as WatchSearchHit.Library).tile.key to it.relevance }
+            assertEquals(q, before, now)
+            rows += now.size
+        }
+        assertTrue("$rows rows", rows > 500)
+    }
+
+    /** A vault lock or an account switch replaces the library, and nothing may hold the old titles after it. */
+    @Test
+    fun searchKeepsNothingOfAReplacedLibrary() {
+        fun library(title: String) = listOf(Entry("k", "imdb:tt1", title, 5, "h", true, streamUrl = "", sourceKind = "channel", baseTitle = title))
+        var current = LibraryCatalog.build(library("Moonlight"))
+        assertEquals(1, SearchRanking.watchSearchHits("moon", current.movies, emptyList()).size)
+        val old = WeakReference(current.movies.first())
+        current = LibraryCatalog.build(library("Quiet Harbour"), current)
+        for (i in 0 until 50) {
+            if (old.get() == null) break
+            System.gc()
+            Thread.sleep(20)
+        }
+        assertNull(old.get())
+        assertTrue(SearchRanking.watchSearchHits("moon", current.movies, emptyList()).isEmpty())
+    }
+}
+
 /**
- * Search's text score and library matchers as they were at d4836b6f2, before titles were prepared once. Tests compare
- * [SearchRanking] with it. When the score is changed on purpose, delete this file and that comparison.
+ * Search's text score as it was at d4836b6f2, before titles were prepared once. When the score is changed on purpose,
+ * delete this object and the test that uses it.
  */
-internal object FrozenSearchScore {
+private object FrozenSearchScore {
     private val DIACRITICS = Regex("\\p{Mn}+")
     private val NON_ALNUM = Regex("[^a-z0-9]+")
     private val POSSESSIVE = Regex("['\u2019]s\\b")
@@ -307,23 +370,5 @@ internal object FrozenSearchScore {
         val q = qTokens.filterNot { it in STOP_WORDS }.joinToString("")
         val p = pTokens.filterNot { it in STOP_WORDS }.joinToString("")
         return trigramSimilarity(q, p)
-    }
-
-    /** The library titles that match [query], best first. */
-    fun matchLibrary(query: String, catalog: LibraryCatalog): LibraryMatches {
-        fun <T> List<T>.ranked(threshold: Double, score: (T) -> Double): List<T> =
-            mapNotNull { item -> score(item).let { if (it >= threshold) item to it else null } }
-                .sortedByDescending { it.second }.map { it.first }
-        return LibraryMatches(
-            albums = catalog.albums.ranked(MATCH_THRESHOLD) { alb ->
-                maxOf(
-                    textRelevance(query, alb.album.ifBlank { alb.title }, alb.artist),
-                    textRelevance(query, alb.artist, alb.album.ifBlank { alb.title }) * 0.92,
-                )
-            },
-            tracks = catalog.allTracks.ranked(30.0) { textRelevance(query, it.name, "${it.artist} ${it.albumName}") },
-            films = (catalog.movies + catalog.series).ranked(MATCH_THRESHOLD) { textRelevance(query, it.title, it.year.orEmpty()) },
-            clips = catalog.clips.ranked(MATCH_THRESHOLD) { textRelevance(query, it.title) },
-        )
     }
 }

@@ -451,7 +451,8 @@ async function fullViewer(t, id, dhtNodes) {
     if (conn.remotePublicKey.equals(seeder.swarm.keyPair.publicKey)) conn.destroy()
   }
   await until(() => !connectedTo(seeder.swarm))
-  return { ...base, other, connectedTo }
+  const topic = hypercoreCrypto.discoveryKey(Buffer.from(base.pub.blobs, 'hex'))
+  return { ...base, id, topic, other, connectedTo }
 }
 
 // The app goes to the background while the holder waits for a place. The lookup before that has no time.
@@ -481,8 +482,20 @@ test(
     const full = await fullViewer(t, 'mb:testqueued:s01e01', 6)
     const { viewer, seeder, connectedTo } = full
     await suspendWhileHolderWaits(full)
+    // Only the viewer can dial: a call from the holder would connect the two as well.
+    const holder = seeder.swarm.keyPair.publicKey
+    const viewerKey = viewer.swarm.keyPair.publicKey
+    const holderDials = seeder.swarm.dht.connect
+    t.mock.method(seeder.swarm.dht, 'connect', function (key, opts) {
+      const conn = holderDials.call(this, key, opts)
+      if (viewerKey.equals(key)) conn.destroy(new Error('no route'))
+      return conn
+    })
+    const viewerDials = t.mock.method(viewer.swarm.dht, 'connect')
+    const dialled = () => viewerDials.mock.calls.some((call) => holder.equals(call.arguments[0]))
     viewer.swarm.maxPeers = 64
     await viewer.resume()
+    assert.ok(await until(dialled, 20_000), 'the viewer dials the holder')
     assert.ok(await until(() => connectedTo(seeder.swarm), 20_000), 'the holder is connected')
   }
 )
@@ -497,6 +510,9 @@ test(
     await seeder.close()
     viewer.swarm.maxPeers = 64
     await viewer.resume()
+    // The resume looks the file up by itself. A round that joins that lookup has no time, so it must have ended.
+    await until(async () => (await row(viewer, full.id)).swarmState !== 'discovering')
+    await viewer.swarm.status(full.topic).flushed()
     const base = Date.now()
     lookUpLater(t, viewer, pub.blobs, 6_000)
     const { lookedUpAt } = await settled()

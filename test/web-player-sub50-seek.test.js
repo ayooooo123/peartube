@@ -682,7 +682,7 @@ for (const when of ['before', 'after']) {
         const body = {
           getReader: () => ({ read: async () => reads.shift(), cancel: async () => {} })
         }
-        return Promise.resolve({ ok: true, status: 206, headers: { get: () => '' }, body })
+        return Promise.resolve({ ok: true, status: 206, headers: { get: () => null }, body })
       }
     })
     const { instance } = await WebAssembly.instantiate(
@@ -722,7 +722,7 @@ for (const when of ['before', 'after']) {
 
 // The hover of a place gets `answer`; every other request waits.
 function hoverAnswered(answer) {
-  const place = 20 * STREAM_BLOCK + 100 * 1024
+  const { place = 20 * STREAM_BLOCK + 100 * 1024, chunks = 3 } = answer
   const asked = []
   const body = { reads: 0, cancelled: 0 }
   const cancel = async () => void body.cancelled++
@@ -741,9 +741,11 @@ function hoverAnswered(answer) {
               getReader: () => ({
                 cancel,
                 read: async () =>
-                  body.reads++ < 3
-                    ? { done: false, value: new Uint8Array(4 * STREAM_BLOCK) }
-                    : { done: true }
+                  body.reads++ < chunks
+                    ? { done: false, value: new Uint8Array(answer.chunk || 4 * STREAM_BLOCK) }
+                    : answer.stalls
+                      ? new Promise(() => {})
+                      : { done: true }
               })
             }
           })
@@ -759,7 +761,8 @@ function hoverAnswered(answer) {
 
 const wrongAnswers = {
   'the whole film': { status: 200 },
-  'another part': { status: 206, contentRange: 'bytes 0-1048575/104857600' }
+  'another part': { status: 206, contentRange: 'bytes 0-1048575/104857600' },
+  'an unreadable part': { status: 206, contentRange: 'bytes  0-131071/104857600' }
 }
 for (const [what, answer] of Object.entries(wrongAnswers)) {
   for (const when of ['before', 'after']) {
@@ -788,6 +791,36 @@ test('a hover keeps nothing past the part it asked for', async () => {
   assert.equal(sb.evalInWorker('seekPrewarm.cursor - seekPrewarm.end'), 0)
   assert.equal(sb.evalInWorker('seekPrewarm.ready'), true, 'the part itself is used')
   assert.equal(body.cancelled, 1, 'the rest is not downloaded')
+})
+
+test('a hover of the start takes the whole film, but no other answer without a range', async () => {
+  for (const [status, reads] of [
+    [200, 1],
+    [202, 0]
+  ]) {
+    const { sb, body, settle, reply } = hoverAnswered({ status, place: 0 })
+    sb.mem.grow(1024)
+    reply()
+    await settle()
+    assert.equal(body.reads, reads, `status ${status}`)
+  }
+})
+
+test('a hover ends when its part is full, also when the server does not end the answer', async () => {
+  const answer = { status: 206, chunk: 1, chunks: 1, stalls: true }
+  const { sb, body, settle, reply } = hoverAnswered(answer)
+  sb.mem.grow(1024)
+  answer.chunk = sb.evalInWorker('seekPrewarm.end - seekPrewarm.start') // exactly the part
+  sb.evalInWorker(`
+    globalThis.ends = []
+    Object.assign(seekPrewarm, { adopted: true, onChunk() {}, onDone: (ok) => ends.push(ok) })
+    seekPrewarm = null // as a click does that takes the hover over
+  `)
+  reply()
+  await settle()
+  assert.equal(sb.evalInWorker('ends.join()'), 'true', 'the click hears once that it is done')
+  assert.equal(body.reads, 1)
+  assert.equal(body.cancelled, 1)
 })
 
 test('a close ends a click that waits for its hover', async () => {

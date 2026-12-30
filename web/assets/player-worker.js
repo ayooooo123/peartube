@@ -471,7 +471,7 @@ function startSeekPrewarm (targetSecs) {
   }
 }
 
-// False when the answer runs past the place that was asked for: the rest is not kept.
+// False when the place is full: nothing more is read or kept.
 function pushPrewarmChunk (sp, chunk) {
   const u8 = chunk.subarray(0, sp.end - sp.cursor)
   if (u8.byteLength === 0) return false
@@ -485,7 +485,7 @@ function pushPrewarmChunk (sp, chunk) {
     sp.partsLen += u8.byteLength
   }
   sp.cursor += u8.byteLength
-  return u8.byteLength === chunk.byteLength
+  return sp.cursor < sp.end
 }
 
 async function readPrewarmStream (sp, reader, myOpenGen) {
@@ -516,9 +516,9 @@ async function drainSeekPrewarm (sp, clusterOff, end, myOpenGen) {
 
 // Whether the body starts at byte `start`. A server that ignores Range answers 200 and sends the film from byte 0.
 function answersRange (r, start) {
-  if (r?.status !== 206) return Boolean(r?.ok) && start === 0
-  const from = /^bytes (\d+)-/i.exec(r.headers?.get?.('Content-Range') || '')
-  return !from || Number(from[1]) === start
+  if (r?.status !== 206) return r?.status === 200 && start === 0
+  const range = r.headers?.get?.('Content-Range') // null when missing or hidden by CORS
+  return range == null || Number(/^bytes (\d+)-\d+\/(\d+|\*)$/i.exec(range)?.[1]) === start
 }
 
 async function fetchSeekPrewarm (sp, clusterOff, end, myOpenGen) {

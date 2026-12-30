@@ -2080,13 +2080,18 @@ function signInFirst () {
   return new Error('Sign in with the access token first.')
 }
 // Every call goes through here: the token rides along, a 401 asks for it, errors come back as messages.
-async function api (path, { method, body } = {}) {
-  const res = await fetch(path, { method: method || (body !== undefined ? 'POST' : 'GET'), headers: authHeaders(body !== undefined), body: body !== undefined ? JSON.stringify(body) : undefined })
-  let data = null
-  try { data = await res.json() } catch {}
-  if (res.status === 401) throw signInFirst()
-  if (!res.ok) throw Object.assign(new Error((data && data.error) || 'The relay answered ' + res.status), { status: res.status, data })
-  return data
+// limit: give up after this many milliseconds, for a read that others wait for.
+async function api (path, { method, body, limit } = {}) {
+  const cut = limit ? new AbortController() : null
+  const timer = cut ? setTimeout(() => cut.abort(), limit) : 0
+  try {
+    const res = await fetch(path, { method: method || (body !== undefined ? 'POST' : 'GET'), headers: authHeaders(body !== undefined), body: body !== undefined ? JSON.stringify(body) : undefined, signal: cut ? cut.signal : undefined })
+    let data = null
+    try { data = await res.json() } catch (err) { if (cut && cut.signal.aborted) throw err }
+    if (res.status === 401) throw signInFirst()
+    if (!res.ok) throw Object.assign(new Error((data && data.error) || 'The relay answered ' + res.status), { status: res.status, data })
+    return data
+  } finally { clearTimeout(timer) }
 }
 
 let toastTimer = 0
@@ -2532,33 +2537,52 @@ const playerBlocking = () => Boolean(player && !$('playerModal').classList.conta
 // One refresh at a time. A call while one runs gets one more pass after it, never a second set of requests in
 // parallel: /v1/entries is the whole library, and overlapping copies of it starve the first paint on a slow link.
 let refreshing = null, refreshAgain = false
+let refreshTimer = 0, refreshBegan = -Infinity, eventOwed = false
+// A read that hangs fails after this time, so that it cannot hold up every later refresh.
+const READ_LIMIT_MS = 120000
+// A relay event asks for a refresh: 250 ms later, and at least 4 s after the last one began. A busy relay sends many
+// events a second, so a wait is never started again, and events during a refresh get one more after it.
+// A button calls refresh() itself and does not wait here.
+function soon () {
+  if (refreshing) { eventOwed = true; return }
+  if (!refreshTimer) refreshTimer = setTimeout(() => { refreshTimer = 0; refresh() }, Math.max(250, refreshBegan + 4000 - performance.now()))
+}
 function refresh () {
   if (refreshing) { refreshAgain = true; return refreshing }
   refreshing = (async () => {
     try {
       do { refreshAgain = false; await refreshNow() } while (refreshAgain)
-    } finally { refreshing = null }
+    } finally {
+      refreshing = null
+      if (eventOwed) { eventOwed = false; soon() }
+    }
   })()
   return refreshing
 }
 async function refreshNow () {
   if (pressing || playerBlocking()) { refreshQueued = true; return }
+  // This read answers every event so far.
+  refreshBegan = performance.now()
+  clearTimeout(refreshTimer)
+  refreshTimer = 0
+  eventOwed = false
+  const read = path => api(path, { limit: READ_LIMIT_MS })
   try {
     // A job missing from a list asked for after it started is gone (dismissed or trimmed), not yet to come.
     const asked = Date.now()
-    const status = api('/v1/status')
+    const status = read('/v1/status')
     // Before the first library lands, the header shows the relay's real peers instead of "0 peers".
     const first = !S.loaded
     if (first) status.then(st => { S.status = st; recordNetSample(st) }, () => {})
     const [st, src, ent, jb, pl, set, ident, vlt, pr, ext] = await Promise.all([
-      status, api('/v1/sources'), api('/v1/entries'), api('/v1/jobs'),
-      api('/v1/plugins').catch(() => ({ plugins: [] })),
+      status, read('/v1/sources'), read('/v1/entries'), read('/v1/jobs'),
+      read('/v1/plugins').catch(() => ({ plugins: [] })),
       // Another tab, a reopen or the relay itself can change settings; reload them once this page may see them.
-      S.settings ? api('/v1/settings').catch(() => S.settings) : null,
-      S.settings ? api('/v1/identity').catch(() => S.identity) : null,
-      S.settings ? api('/v1/vault/status').catch(() => S.vault) : null,
-      S.settings ? api('/v1/pair/status').catch(() => S.pair) : null,
-      S.settings && !needsToken ? api('/v1/external/config').catch(() => extCfg) : null
+      S.settings ? read('/v1/settings').catch(() => S.settings) : null,
+      S.settings ? read('/v1/identity').catch(() => S.identity) : null,
+      S.settings ? read('/v1/vault/status').catch(() => S.vault) : null,
+      S.settings ? read('/v1/pair/status').catch(() => S.pair) : null,
+      S.settings && !needsToken ? read('/v1/external/config').catch(() => extCfg) : null
     ])
     Object.assign(S, { status: st, sources: src, entries: ent.results || [], jobs: jb.jobs || [], jobsAsked: asked, plugins: pl.plugins || [], offline: false, relayError: null })
     if (videoQueue.length) updateVideoQueueControls()
@@ -2640,8 +2664,6 @@ async function loadChromecast () {
   renderChromecast()
   renderCastBar()
 }
-let refreshTimer = 0
-const soon = () => { clearTimeout(refreshTimer); refreshTimer = setTimeout(refresh, 250) }
 
 function render () {
   paintOfflineBar()
@@ -11827,7 +11849,7 @@ async function pollStatus () {
   if (!S.loaded || refreshing) return
   let answered = false
   try {
-    S.status = await api('/v1/status')
+    S.status = await api('/v1/status', { limit: READ_LIMIT_MS })
     answered = true
     recordNetSample(S.status)
   } catch (err) {

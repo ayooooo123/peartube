@@ -85,6 +85,9 @@ function harness({ jobs = [], loaded = true, hold = '' } = {}) {
     /\nlet refreshing = null, refreshAgain = false\n/.test(script)
       ? 'let refreshing = null, refreshAgain = false'
       : '',
+    'let refreshTimer = 0, refreshBegan = -Infinity, eventOwed = false',
+    'const READ_LIMIT_MS = 120000',
+    block('soon'),
     block('refresh'),
     block('refreshNow'),
     block('noteRelayFailure'),

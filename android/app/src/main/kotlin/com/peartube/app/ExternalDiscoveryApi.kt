@@ -55,7 +55,6 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 
@@ -589,11 +588,17 @@ object ExternalImageCache {
     private const val MAX_LEGACY_LOOPBACK_ORIGINS = 8
 
     private val failedUrls = ConcurrentHashMap<String, Long>()
-    private val diskWriteCounter = AtomicInteger(0)
+    private val diskPruneLock = Any()
+
+    /**
+     * Image bytes in the disk cache, or below zero until the folder is counted. Overwritten files and files that
+     * Android deletes only make it too high, and every prune counts again.
+     */
+    private var diskImageBytes = -1L
     private const val NEGATIVE_TTL_MS = 10 * 60_000L
     private const val SHORT_NEGATIVE_TTL_MS = 15_000L
-    private const val MAX_DISK_FILES = 260
-    private const val PRUNE_EVERY_N_WRITES = 32
+    private const val MAX_DISK_BYTES = 192L * 1024L * 1024L
+    private const val DISK_BYTES_AFTER_PRUNE = MAX_DISK_BYTES / 8 * 7
     private const val DEFAULT_MAX_WIDTH_PX = 640
     private const val DEFAULT_MAX_HEIGHT_PX = 640
 
@@ -640,6 +645,7 @@ object ExternalImageCache {
 
     internal fun setDiskDirectoryForTesting(dir: File?) {
         diskCacheDir = dir
+        synchronized(diskPruneLock) { diskImageBytes = -1L }
         synchronized(legacyOriginsLock) {
             rememberedLoopbackOrigins.clear()
         }
@@ -1239,6 +1245,9 @@ object ExternalImageCache {
             if (bmp != null) {
                 if (needsMigration) {
                     writeDiskAtomic(canonical, bytes)
+                } else {
+                    // The prune deletes the oldest times first, so a read counts as use.
+                    file.setLastModified(System.currentTimeMillis())
                 }
                 return bmp
             }
@@ -1565,8 +1574,8 @@ object ExternalImageCache {
             if (!written) {
                 runCatching { created.delete() }
             }
-            if (diskWriteCounter.incrementAndGet() % PRUNE_EVERY_N_WRITES == 0) {
-                pruneDiskCacheIfNeeded(dir)
+            if (written && file.name.endsWith(".img")) {
+                pruneDiskCacheIfNeeded(dir, bytes.size)
             }
         }.onFailure {
             tmp?.let { runCatching { it.delete() } }
@@ -1574,13 +1583,27 @@ object ExternalImageCache {
         return written
     }
 
-    private fun pruneDiskCacheIfNeeded(dir: File) {
-        val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".img") } ?: return
-        if (files.size <= MAX_DISK_FILES) return
-        files.sortBy { it.lastModified() }
-        val toRemove = files.size - (MAX_DISK_FILES - 40)
-        for (i in 0 until toRemove.coerceAtMost(files.size)) {
-            runCatching { files[i].delete() }
+    /** Lists the folder only on the first image write of a process and when the limit is passed. */
+    private fun pruneDiskCacheIfNeeded(dir: File, writtenBytes: Int) {
+        synchronized(diskPruneLock) {
+            if (diskImageBytes >= 0L) {
+                diskImageBytes += writtenBytes
+                if (diskImageBytes <= MAX_DISK_BYTES) return
+            }
+            val files = dir.listFiles { f -> f.name.endsWith(".img") } ?: return
+            var total = files.sumOf { it.length() }
+            if (total > MAX_DISK_BYTES) {
+                // Reads change the times while this runs, so sort a copy of them.
+                val byTime = files.map { it to it.lastModified() }
+                val now = System.currentTimeMillis()
+                // A time in the future was set before the clock went back, so it is older than any time up to now.
+                for ((file, _) in byTime.sortedWith(compareBy({ it.second <= now }, { it.second }))) {
+                    if (total <= DISK_BYTES_AFTER_PRUNE) break
+                    val length = file.length()
+                    if (file.delete()) total -= length
+                }
+            }
+            diskImageBytes = total
         }
     }
 

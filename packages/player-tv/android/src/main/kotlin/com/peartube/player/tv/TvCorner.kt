@@ -131,11 +131,11 @@ fun TvPlayer.MiniPlayer(
                 drawContent()
                 aperture?.let { video ->
                     drawRoundRect(
-                        color = Color.Transparent,
+                        color = if (videoCovered) Color.Black else Color.Transparent,
                         topLeft = video.topLeft - origin,
                         size = video.size,
                         cornerRadius = CornerRadius(radius),
-                        blendMode = BlendMode.Clear,
+                        blendMode = if (videoCovered) BlendMode.SrcOver else BlendMode.Clear,
                     )
                 }
             }

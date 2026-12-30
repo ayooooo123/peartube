@@ -270,7 +270,7 @@ fun VideoSessionHost(
     var touches by remember { mutableIntStateOf(0) }
     var panel by remember(mode) { mutableStateOf<VideoPanel?>(null) }
     var queueSheetOpen by remember { mutableStateOf(false) }
-    var upNextPrompt by remember(liveEntry.key) { mutableStateOf<VideoQueueItem?>(null) }
+    var upNextPrompt by remember(liveEntry.key) { mutableStateOf<UpNextOffer?>(null) }
     var upNextSecondsLeft by remember(liveEntry.key) { mutableIntStateOf(5) }
     var dismissedSkipKeys by remember(playbackId, liveEntry.key) { mutableStateOf(emptySet<String>()) }
     val isTv = remember(context) {
@@ -439,6 +439,23 @@ fun VideoSessionHost(
         onDispose { lifecycle.removeObserver(observer) }
     }
 
+    var handledEnded by remember { mutableStateOf(false) }
+    /** The film plays, also again after its end: nothing goes on to the next film, and the next end counts. */
+    fun onFilmPlays() {
+        handledEnded = false
+        upNextPrompt = null
+    }
+
+    /** Every seek of the viewer. [h] must be the open player. */
+    fun seekForViewer(h: Long, ms: Long) {
+        resumeController.notifyUserSeek()
+        target = ms
+        seekedAt = SystemClock.uptimeMillis()
+        NativePlayer.seek(h, ms)
+        // The film can end again before the next sample. An older player still says ended here.
+        if (handledEnded && !PlayerState.parse(NativePlayer.state(h)).ended) onFilmPlays()
+    }
+
     // Bridge lockscreen / notification / headset / OS PiP RemoteAction controls into NativePlayer.
     DisposableEffect(handle, liveEntry.key) {
         val h = handle
@@ -511,12 +528,9 @@ fun VideoSessionHost(
 
                     override fun seekTo(positionMs: Long) {
                         if (handle != h) return
-                        resumeController.notifyUserSeek()
                         val curDur = current().durationMs ?: 0L
                         val clamped = if (curDur > 0L) positionMs.coerceIn(0L, curDur) else positionMs.coerceAtLeast(0L)
-                        target = clamped
-                        seekedAt = SystemClock.uptimeMillis()
-                        runCatching { NativePlayer.seek(h, clamped) }
+                        runCatching { seekForViewer(h, clamped) }
                     }
 
                     override fun stop() {
@@ -571,7 +585,7 @@ fun VideoSessionHost(
         val h = handle
         if (h == 0L) return@LaunchedEffect
         var ticks = 0
-        var handledEnded = false
+        handledEnded = false
         var waitingSince = SystemClock.uptimeMillis()
         var healthySince = 0L
         var markedHealthy = false
@@ -593,7 +607,8 @@ fun VideoSessionHost(
             extSession != null &&
             (extSession.isDiscoverVideo || extSession.hasSearchTarget)
         var stallRecoveryTriggered = false
-        while (true) {
+        // Nothing may wait between the handle check and the read: a closed film must not be read.
+        while (handle == h) {
             val st = PlayerState.parse(NativePlayer.state(h))
             ChosenAudio.playing(h, liveEntry.audioFile(extSession), st.audio)
             st.displayAspect?.let { host.fit(it) }
@@ -688,7 +703,7 @@ fun VideoSessionHost(
                     }
                     if (latestMode == VideoDisplayMode.Fullscreen) {
                         upNextSecondsLeft = 5
-                        upNextPrompt = nextQueued
+                        upNextPrompt = UpNextOffer(nextQueued)
                         controls = true
                     } else {
                         model.onVideoPlaybackEnded()
@@ -696,29 +711,31 @@ fun VideoSessionHost(
                     }
                 }
             } else {
-                handledEnded = false
-                upNextPrompt = null // A seek after the end plays the film again.
+                onFilmPlays()
             }
             delay(250)
         }
     }
 
     LaunchedEffect(upNextPrompt) {
-        val prompt = upNextPrompt ?: return@LaunchedEffect
+        val offer = upNextPrompt ?: return@LaunchedEffect
         var sec = 5
         upNextSecondsLeft = sec
         while (sec > 0) {
             delay(1_000L)
+            // While the app is stopped nothing recomposes, so this timer can outlive its offer.
+            if (upNextPrompt !== offer) return@LaunchedEffect
             sec -= 1
             upNextSecondsLeft = sec
         }
-        if (upNextPrompt == prompt) {
-            upNextPrompt = null
-            // A seek since the last sample plays the film again.
-            if (handle != 0L && !PlayerState.parse(NativePlayer.state(handle)).ended) return@LaunchedEffect
-            model.recordWatchProgress(liveEntry, latestState.positionMs, latestState.durationMs, forceSync = true)
-            model.playNextInVideoQueue()
+        upNextPrompt = null
+        // A seek since the last sample plays the film again.
+        if (handle != 0L && !PlayerState.parse(NativePlayer.state(handle)).ended) {
+            onFilmPlays()
+            return@LaunchedEffect
         }
+        model.recordWatchProgress(liveEntry, latestState.positionMs, latestState.durationMs, forceSync = true)
+        model.playNextInVideoQueue()
     }
 
     LaunchedEffect(controls, state.playing, touches, scrubbing, panel, queueSheetOpen, upNextPrompt, mode) {
@@ -884,11 +901,7 @@ fun VideoSessionHost(
     fun seekTo(ms: Long) {
         show()
         if (handle == 0L || length <= 0) return
-        resumeController.notifyUserSeek()
-        val to = ms.coerceIn(0L, length)
-        target = to
-        seekedAt = SystemClock.uptimeMillis()
-        NativePlayer.seek(handle, to)
+        seekForViewer(handle, ms.coerceIn(0L, length))
     }
 
     // While the vault is locked, keep NativePlayer and lockscreen MediaSession audio alive
@@ -1413,7 +1426,7 @@ fun VideoSessionHost(
                 Text("Loading next video…", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             }
         }
-        val pendingNext = upNextPrompt
+        val pendingNext = upNextPrompt?.item
         if (pendingNext != null) {
             UpNextBanner(
                 item = pendingNext,
@@ -3155,6 +3168,9 @@ private fun VideoChip(
         if (value != null) Text(value, color = Dim, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 160.dp))
     }
 }
+
+/** One offer of the next film. Not a data class: two offers of the same film are two offers, each with its own timer. */
+private class UpNextOffer(val item: VideoQueueItem)
 
 private enum class VideoPanel(val title: String, val parent: VideoPanel? = null) {
     Settings("Video settings"),

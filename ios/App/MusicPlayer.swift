@@ -556,6 +556,7 @@ final class MusicController: ObservableObject {
         parkedPositionMs = target
         if audioPlayer.entry?.key == currentTrack?.entry.key {
             audioPlayer.seek(target)
+            noteReplay()
         }
         persist(force: true)
     }
@@ -656,8 +657,7 @@ final class MusicController: ObservableObject {
                 return
             }
         }
-        // A seek after the end plays the song again, so its next end counts too.
-        if err == nil, !st.ended { endedHandled = false }
+        noteReplay()
         if errorMessage != err { errorMessage = err }
         if isPlaying != st.playing { isPlaying = st.playing }
         if isBuffering != st.buffering { isBuffering = st.buffering }
@@ -684,6 +684,16 @@ final class MusicController: ObservableObject {
                 break
             }
         }
+    }
+
+    /// A seek after the end plays the song again: its next end counts too, and the queue has not finished.
+    private func noteReplay() {
+        let st = audioPlayer.state
+        guard st.error.isEmpty, !st.ended else { return }
+        endedHandled = false
+        guard engine.finished else { return }
+        engine.finished = false
+        syncPublished()
     }
 
     private func openAndPlay(_ track: TrackRow, at position: Double) {

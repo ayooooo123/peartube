@@ -23,6 +23,8 @@ const line = (start) => piece(new RegExp('\\n' + start))
 // The page's own code on a clock of its own. Each request takes `took` ms.
 function openPage({ took = 100, vault = null } = {}) {
   let now = 10_000
+  // How far the computer's clock was moved.
+  let moved = 0
   let id = 0
   const timers = new Map()
   const calls = []
@@ -122,21 +124,13 @@ function openPage({ took = 100, vault = null } = {}) {
     }
     at(ms, again)
   }
-  const own = new Function(
-    'fetch',
-    'S',
-    'setTimeout',
-    'clearTimeout',
-    'setInterval',
-    'performance',
-    src
-  )(
+  const own = new Function('fetch', 'S', 'setTimeout', 'clearTimeout', 'setInterval', 'Date', src)(
     fetch,
     S,
     (run, ms) => at(ms, run),
     (t) => timers.delete(t),
     setInterval,
-    { now: () => now }
+    { now: () => now + moved }
   )
   const settle = () => new Promise((resolve) => setImmediate(resolve))
   // Runs the page's clock forward, one timer at a time.
@@ -155,7 +149,8 @@ function openPage({ took = 100, vault = null } = {}) {
     now = end
   }
   const reads = (path = '/v1/entries') => calls.filter((c) => c.path === path).map((c) => c.at)
-  return { ...own, S, net, pass, reads, now: () => now }
+  const moveClock = (ms) => (moved += ms)
+  return { ...own, S, net, pass, reads, moveClock, now: () => now }
 }
 
 test('the first event after a quiet time refreshes the page 250 ms later', async () => {
@@ -168,6 +163,17 @@ test('the first event after a quiet time refreshes the page 250 ms later', async
     p.reads().map((at) => at - t),
     [250]
   )
+})
+
+test('a clock set back an hour does not hold a refresh for longer than 4 s', async () => {
+  const p = openPage()
+  p.refresh()
+  await p.pass(1000)
+  p.moveClock(-3_600_000)
+  const t = p.now()
+  p.event()
+  await p.pass(5000)
+  assert.equal(p.reads().find((at) => at > t) - t, 4000)
 })
 
 test('an event never starts a pending wait again', async () => {

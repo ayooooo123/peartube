@@ -2093,7 +2093,7 @@ async function api (path, { method, body, silence } = {}) {
     if (res.status === 401) throw signInFirst()
     if (!res.ok) throw Object.assign(new Error((data && data.error) || 'The relay answered ' + res.status), { status: res.status, data })
     return data
-  } finally { clearTimeout(timer) }
+  } finally { if (cut) clearTimeout(timer) }
 }
 async function readJson (res, heard) {
   const reader = res.body.getReader(), text = new TextDecoder()
@@ -2557,7 +2557,7 @@ const READ_SILENCE_MS = 120000
 // A button calls refresh() itself and does not wait here.
 function soon () {
   if (refreshing) { eventOwed = true; return }
-  if (!refreshTimer) refreshTimer = setTimeout(() => { refreshTimer = 0; refresh() }, Math.max(250, refreshBegan + 4000 - performance.now()))
+  if (!refreshTimer) refreshTimer = setTimeout(() => { refreshTimer = 0; refresh() }, Math.max(250, Math.min(4000, refreshBegan + 4000 - Date.now())))
 }
 function refresh () {
   if (refreshing) { refreshAgain = true; return refreshing }
@@ -2574,9 +2574,8 @@ function refresh () {
 async function refreshNow () {
   if (pressing || playerBlocking()) { refreshQueued = true; return }
   // This read answers every event so far.
-  refreshBegan = performance.now()
-  clearTimeout(refreshTimer)
-  refreshTimer = 0
+  refreshBegan = Date.now()
+  if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = 0 }
   eventOwed = false
   const read = path => api(path, { silence: READ_SILENCE_MS })
   try {

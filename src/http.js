@@ -1234,7 +1234,13 @@ export function createApi(state) {
         ? 'public, max-age=31536000, immutable'
         : 'no-cache'
       if (notModified(req, etag)) {
-        res.writeHead(304, { ...CORS, ...ISOLATION, etag, 'cache-control': cacheControl })
+        res.writeHead(304, {
+          ...CORS,
+          ...ISOLATION,
+          etag,
+          'cache-control': cacheControl,
+          vary: 'accept-encoding'
+        })
         res.end()
         return
       }

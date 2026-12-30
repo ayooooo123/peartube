@@ -82,6 +82,28 @@ for (const path of ['/', '/v1/entries', '/web/player-worker.js']) {
   })
 }
 
+test('a compressed web asset: the 304 names the same variant as the 200', async (t) => {
+  const { ask } = await relay(t)
+  const path = '/web/peartube_web_lite.wasm'
+  const tags = new Set()
+  for (const encoding of ['br', 'gzip']) {
+    const accept = { 'accept-encoding': encoding }
+    const full = await ask(path, accept)
+    assert.equal(full.status, 200, encoding)
+    assert.equal(full.headers['content-encoding'], encoding)
+    assert.equal(full.headers.vary, 'accept-encoding', encoding)
+    const { etag } = full.headers
+    tags.add(etag)
+    const held = await ask(path, { ...accept, 'if-none-match': etag })
+    assert.equal(held.status, 304, encoding)
+    assert.equal(held.headers.vary, 'accept-encoding', encoding)
+    assert.equal(held.headers.etag, etag, encoding)
+    const plain = await ask(path, { 'if-none-match': etag })
+    assert.equal(plain.status, 200, 'a held compressed copy is not the plain one')
+  }
+  assert.equal(tags.size, 2, 'each encoding has its own tag')
+})
+
 test('/: keeps its headers, answers HEAD, and sends the whole page after a cut download', async (t) => {
   const { ask } = await relay(t)
   const get = await ask('/')

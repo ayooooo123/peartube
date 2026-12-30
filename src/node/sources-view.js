@@ -178,14 +178,32 @@ const FIRST_SYNC_TRIES = 8
 // turn in the normal round, as its owner may come online later.
 export const inFirstSync = (s) => !s.hydrated && s.tries < FIRST_SYNC_TRIES
 
-export const RETRY_MS = 5 * 60_000
+const RETRY_MS = 5 * 60_000
 
-// New tries for every channel once one has used its own up. Says whether one had.
-export function renewTries(extraSources) {
-  const sources = [...extraSources.values()]
-  if (!sources.some((s) => !s.hydrated && !inFirstSync(s))) return false
-  for (const s of sources) s.tries = 0
-  return true
+// Tries made without a network say nothing about the channels, so its return gives new ones, but only
+// after every channel has used its own up and, from the second time on, five minutes later.
+export function createRetries(extraSources) {
+  let hadPeers = false
+  let returned = false
+  let spentAt = 0
+  let wait = 0
+  return {
+    look(hasPeers) {
+      const waiting = [...extraSources.values()].filter((s) => !s.hydrated)
+      const trying = waiting.filter(inFirstSync).length
+      if (hasPeers && !hadPeers && trying < waiting.length) returned = true
+      hadPeers = hasPeers
+      spentAt = trying ? 0 : spentAt || Date.now()
+      if (trying || !hasPeers || !returned || Date.now() - spentAt < wait) return
+      for (const s of waiting) s.tries = 0
+      returned = false
+      wait = RETRY_MS
+    },
+    // The first round after a resume sees the network return, also when no round ran in between.
+    suspend() {
+      hadPeers = false
+    }
+  }
 }
 
 export async function runSourceRotationPass({

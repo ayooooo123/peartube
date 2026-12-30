@@ -7,11 +7,10 @@ import { logger } from '#logger'
 import { createDebouncedLock, createSyncLimiter } from './runtime-guards.js'
 import {
   applyDiffChanges,
+  createRetries,
   diffChannelView,
   inFirstSync,
   indexChannelRecords,
-  renewTries,
-  RETRY_MS,
   runSourceRotationPass,
   scanChannelView,
   viewHeadInfo
@@ -260,10 +259,13 @@ export async function createSources(ctx) {
     return next
   }
 
-  // The touches of the first `activeSourceCap` channels at boot are not the user's.
-  let bootTouches = 0
-  const closeRank = (s) =>
-    s.touchedAt === touchClock && touchClock > bootTouches ? 2 : s.settled ? 0 : 1
+  // The two channels touched last, the latest first: one to browse and one to play from.
+  let inUse = []
+  const markTouched = (src) => {
+    src.touchedAt = ++touchClock
+    inUse = [src, ...inUse.filter((s) => s !== src)].slice(0, 2)
+  }
+  const closeRank = (s) => (inUse.includes(s) ? 3 - inUse.indexOf(s) : s.settled ? 0 : 1)
 
   async function wakeSource(key, { touch = true } = {}) {
     const k = String(key || '')
@@ -275,21 +277,21 @@ export async function createSources(ctx) {
     if (ctx.life.closing || extraSources.get(k) !== src) return null
     if (src.bee) {
       if (touch) {
-        src.touchedAt = ++touchClock
+        markTouched(src)
         ctx.net.refreshOverlayTopic(`channel:${k}`)
       }
       return src.bee
     }
     if (src.opening) {
       const b = await src.opening
-      if (b && touch) src.touchedAt = ++touchClock
+      if (b && touch) markTouched(src)
       return b
     }
     src.opening = withPoolLock(async () => {
       try {
         if (src.closing) await src.closing
         if (src.bee) {
-          if (touch) src.touchedAt = ++touchClock
+          if (touch) markTouched(src)
           return src.bee
         }
         while (!ctx.life.closing && activeSources.size >= activeSourceCap) {
@@ -298,8 +300,8 @@ export async function createSources(ctx) {
             if (ak === k) continue
             const cand = extraSources.get(ak)
             if (!cand?.bee || cand.closing) continue
-            // The channel the user opened last closes last, and before it one still on its turn. Among
-            // settled ones the one touched longest ago goes first, among the others the one open longest.
+            // The channels in use close last, and before them one still on its turn. Among settled
+            // ones the one touched longest ago goes first, among the others the one open longest.
             const order = victim ? closeRank(cand) - closeRank(victim) : -1
             if (order < 0 || (order === 0 && cand.settled && cand.touchedAt < victim.touchedAt))
               victim = cand
@@ -318,7 +320,8 @@ export async function createSources(ctx) {
         const { bee, beeNs } = opened
         src.bee = bee
         src.cachedRev = -1
-        src.touchedAt = touch ? ++touchClock : 0
+        if (touch) markTouched(src)
+        else src.touchedAt = 0
         src.settled = false
         activeSources.add(k)
         registerCachedKeys(src)
@@ -454,20 +457,15 @@ export async function createSources(ctx) {
     await addSource(s, { wake: bootWoken < activeSourceCap })
     if (extraSources.size > bootWoken) bootWoken = Math.min(activeSourceCap, extraSources.size)
   }
-  bootTouches = touchClock
+  // Those touches were not the user's.
+  inUse = []
 
   let rotatingSources = false
   let sourceRotateTimer = null
-  let hadPeers = false
-  let retriedAt = 0
+  const retries = createRetries(extraSources)
   let round = 0
   async function runSourceRotatorTick() {
-    const hasPeers = !ctx.life.suspended && ctx.net.peerConns?.size > 0
-    // Tries made without a network say nothing about the channels: they start again once it is back,
-    // but not each time a peer comes and goes.
-    if (hasPeers && !hadPeers && Date.now() - retriedAt > RETRY_MS && renewTries(extraSources))
-      retriedAt = Date.now()
-    hadPeers = hasPeers
+    retries.look(!ctx.life.suspended && ctx.net.peerConns?.size > 0)
     if (rotatingSources || ctx.life.suspended) return
     rotatingSources = true
     try {
@@ -538,10 +536,7 @@ export async function createSources(ctx) {
     addSource,
     removeSource,
     listSources,
-    // The first round after a resume sees the network come back, also when no round ran in between.
-    suspend: () => {
-      hadPeers = false
-    },
+    suspend: retries.suspend,
     close,
     get sourceRotateTimer() {
       return sourceRotateTimer

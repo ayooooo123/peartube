@@ -97,7 +97,7 @@ async function setup(t) {
 
   await sources.addSource({ key, kind: 'channel' })
   assert.ok(topics.has(topic))
-  return { sources, key, topic, topics, purging, releasePurge, saving, releaseSave }
+  return { ctx, sources, key, topic, topics, purging, releasePurge, saving, releaseSave }
 }
 
 // A follow sent while an unfollow of the same channel cleans up waits for that cleanup. Side by
@@ -196,7 +196,11 @@ async function until(what, ms, ready) {
 // `count` channels, each with its own store, and one follower whose pool holds eight. A channel in
 // the pool gets its connection `delay` ms after its topic is joined, and loses it when the topic is
 // left, so a channel that is closed too early gets nothing.
-async function setupPool(t, count, { offline = [], delay = () => 100, dropFirst = [] } = {}) {
+async function setupPool(
+  t,
+  count,
+  { offline = [], delay = () => 100, dropFirst = [], pool = POOL } = {}
+) {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-pool-'))
   const pubs = []
   for (let n = 0; n < count; n++) {
@@ -263,7 +267,7 @@ async function setupPool(t, count, { offline = [], delay = () => 100, dropFirst 
     opts: {
       storage: dir,
       worklet: true,
-      maxActiveSources: POOL,
+      maxActiveSources: pool,
       sources: pubs.map(({ key }) => ({ key, kind: 'channel' }))
     },
     life: { closing: false, suspended: false },
@@ -434,6 +438,90 @@ test('a refresh of an earlier opening does not end the turn of the next one', as
   assert.equal(s.lookedAt, 1)
 })
 
+// The scheduler of the rounds on a test clock. None of the `dead` channels can be opened, so a try
+// costs nothing. `pass` runs the next round and tells how long the scheduler waited for it.
+async function setupClock(t, dead) {
+  let now = 1_767_000_000_000
+  let next = null
+  t.mock.method(Date, 'now', () => now)
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+    if (ms !== 1_500 && ms !== 15_000) return realSetTimeout(fn, ms, ...args)
+    next = { fn, ms }
+    return {}
+  })
+  const { ctx, sources, key, releasePurge } = await setup(t)
+  releasePurge()
+  await sources.removeSource(key)
+  ctx.storage.store.namespace = () => {
+    throw new Error('this channel cannot be opened')
+  }
+  for (let n = 0; n < dead; n++) {
+    const id = hypercoreCrypto.keyPair().publicKey.toString('hex')
+    await sources.addSource({ key: id, kind: 'channel' }, { wake: false })
+  }
+  const pass = async (peers) => {
+    ctx.net.peerConns = { size: peers }
+    const { fn, ms } = next
+    now += ms
+    await fn()
+    return ms
+  }
+  // Runs rounds until the scheduler waits `ms` for the next one, and tells how much time went by.
+  const passUntil = async (ms, peers) => {
+    let waited = 0
+    while (next.ms !== ms) {
+      waited += await pass(peers)
+      assert.ok(waited < 3_600_000, `no round of ${ms} ms within an hour`)
+    }
+    return waited
+  }
+  await pass(1)
+  return { sources, pass, passUntil }
+}
+
+test('a connection that comes and goes leaves five quiet minutes after every run of short rounds', async (t) => {
+  const { pass } = await setupClock(t, 100)
+  const quiet = []
+  let rounds = 0
+  for (let i = 0; i < 2_600; i++) {
+    if ((await pass(i % 2)) === 15_000) rounds++
+    else if (rounds > 0) {
+      quiet.push(rounds)
+      rounds = 0
+    }
+  }
+  // The first new tries come at once: the ones before may all have been made without a network.
+  assert.ok(quiet.length >= 4, `the short rounds stopped ${quiet.length} times`)
+  assert.ok(
+    quiet.slice(1).every((n) => n >= 20),
+    `quiet rounds: ${quiet}`
+  )
+})
+
+test('a connection that returns during the five minutes gives new tries when they end', async (t) => {
+  const { pass, passUntil } = await setupClock(t, 3)
+  await passUntil(15_000, 1)
+  await pass(0)
+  assert.equal(await passUntil(1_500, 1), 15_000, 'the first new tries came late')
+
+  await passUntil(15_000, 1)
+  await pass(1)
+  await pass(0)
+  const waited = await passUntil(1_500, 1)
+  assert.ok(waited >= 240_000 && waited <= 315_000, `new tries came after ${waited} ms`)
+
+  await passUntil(15_000, 1)
+  for (let i = 0; i < 60; i++) assert.equal(await pass(1), 15_000, 'new tries without a reconnect')
+})
+
+test('a suspend between two rounds gives the channels new tries', async (t) => {
+  const { sources, pass, passUntil } = await setupClock(t, 3)
+  await passUntil(15_000, 1)
+  await pass(1)
+  sources.suspend()
+  assert.equal(await passUntil(1_500, 1), 15_000)
+})
+
 // Side by side: they wait on timers for most of their time.
 describe('the pool of open channels', { concurrency: true }, () => {
   before(() => {
@@ -521,45 +609,47 @@ describe('the pool of open channels', { concurrency: true }, () => {
     await staysOpen(pubs[19])
   })
 
-  test('a peer that comes and goes does not keep the short rounds going', async (t) => {
-    const offline = Array.from({ length: 10 }, (_, n) => n)
-    const { ctx, state, missing } = await setupPool(t, 20, { offline })
+  test('two channels in use both stay open and keep getting new titles', async (t) => {
+    const offline = [2, 3, 4, 5, 6, 7, 8, 9]
+    const { pubs, sources, state, missing } = await setupPool(t, 10, { offline })
     await until(
       () => `channels ${missing()} have no titles in the app`,
       8_000,
-      () => missing().every((n) => n < 10)
+      () => missing().every((n) => n > 1)
     )
-    // There and gone at every other look.
-    let looks = 0
-    ctx.net.peerConns = {
-      get size() {
-        return looks++ % 2
-      }
+    const inUse = []
+    for (const { key } of pubs.slice(0, 2)) inUse.push(await sources.wakeSource(key))
+    const joins = state.joins()
+    await until(
+      () => 'a round that opens other channels',
+      8_000,
+      () => state.joins() >= joins + 2
+    )
+    await pubs[0].publish(1)
+    const end = Date.now() + 2 * ROUND
+    while (Date.now() < end) {
+      for (const [n, bee] of inUse.entries())
+        assert.ok(sources.extraSources.get(pubs[n].key).bee === bee, `channel ${n} was closed`)
+      await sleep(20)
     }
-    await sleep(6 * ROUND)
-    const before = state.joins()
-    await sleep(4 * ROUND)
-    const opened = state.joins() - before
-    assert.ok(opened > 0, 'sleeping channels are no longer visited')
-    assert.ok(opened <= 10, `${opened} channels were opened in four rounds`)
+    await until(
+      () => 'the new title of the channel opened first',
+      8_000,
+      () => state.told.has(title(0, 1))
+    )
   })
 
-  test('a suspend between two rounds gives the channels new tries', async (t) => {
-    const { ctx, pubs, sources } = await setupPool(t, 9, { offline: [3] })
-    ctx.net.peerConns = { size: 1 }
-    const src = sources.extraSources.get(pubs[3].key)
-    await until(
-      () => `tries at ${src.tries}`,
-      6 * ROUND,
-      () => src.tries > 8
-    )
-    sources.suspend()
-    await until(
-      () => `tries at ${src.tries}`,
-      2 * ROUND,
-      () => src.tries < 8
-    )
-  })
+  for (const pool of [1, 2]) {
+    test(`with room for ${pool}, channels in use do not keep the others out`, async (t) => {
+      const { pubs, sources, missing } = await setupPool(t, 4, { pool, delay: () => 20 })
+      for (const { key } of pubs.slice(0, 2)) await sources.wakeSource(key)
+      await until(
+        () => `channels ${missing()} have no titles in the app`,
+        20 * ROUND,
+        () => missing().length === 0
+      )
+    })
+  }
 
   test('a channel slower than its quick tries loads in the normal round', async (t) => {
     // Twelve channels nobody reaches keep every place contested while the slow one waits for its peer.

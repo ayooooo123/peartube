@@ -15,6 +15,7 @@ import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createDiscover } from '../src/discover.js'
+import { createPeerCommands } from '../src/peer-commands.js'
 import { createVaultManager } from '../src/vault.js'
 import { startRelay } from './e2e_unified/lib/relay-harness.mjs'
 
@@ -57,23 +58,25 @@ function readableNames(dir) {
 // it swallows an error of the listener and locks all the same.
 function openDiscover(
   t,
-  { dir = tempDir(t), fetchBytes = async () => ({ status: 404 }), getEntries } = {}
+  { dir = tempDir(t), fetchBytes = async () => ({ status: 404 }), getEntries, ubitInfo } = {}
 ) {
   const vault = createVaultManager(dir)
   if (vault.isConfigured()) vault.unlock({ passphrase: PASSPHRASE })
   else {
     vault.setup({
       payload: { masterSeed: '11'.repeat(32) },
-      slot: { kind: 'passphrase', label: 'Test', passphrase: PASSPHRASE }
+      slot: { kind: 'passphrase', label: 'Test', passphrase: PASSPHRASE, iterations: 10_000 }
     })
   }
   const disk = { full: false }
+  const relay = { strayVaultFile: false }
   const discover = createDiscover({
     storage: dir,
     fetchBytes,
     getEntries,
+    ubitInfo,
     isVaultConfigured: () => vault.isConfigured(),
-    isVaultLocked: () => vault.isLocked(),
+    isVaultLocked: () => relay.strayVaultFile || vault.isLocked(),
     encryptAtRest: (payload) => {
       if (disk.full) throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
       return vault.encryptPayload(payload)
@@ -89,6 +92,7 @@ function openDiscover(
   return {
     dir,
     disk,
+    relay,
     vault,
     discover,
     listed: () => names(discover.listCreators().creators),
@@ -605,6 +609,82 @@ test('a feed that arrives after the lock is neither answered nor kept', async (t
   assert.equal((await app.discover.feed()).items.length, 1)
   assert.ok(asked > before, 'the late rows were not cached')
 })
+
+const rumble = {
+  id: 'rumble:c/secret-one',
+  source: 'rumble',
+  name: 'Secret Creator 1',
+  url: 'https://rumble.com/c/secret-one',
+  channelId: 'c/secret-one'
+}
+const rumbleVideo = 'https://rumble.com/v1abc-demo.html'
+// Opens a video of the followed Rumble creator and runs `during` while the answer waits for `waitsFor`.
+async function watchWhile(t, waitsFor, during) {
+  let lookup = null
+  const reached = Promise.withResolvers()
+  const hold = async (step) => {
+    if (lookup && step === waitsFor) {
+      reached.resolve()
+      await lookup.promise
+    }
+  }
+  const app = openDiscover(t, {
+    fetchBytes: async () => ({
+      status: 200,
+      body: Buffer.from(JSON.stringify({ author_name: 'One', author_url: rumble.url }))
+    }),
+    ubitInfo: async (url) => {
+      if (url === rumble.url) {
+        await hold('the channel lookup')
+        return { entries: [] }
+      }
+      return {
+        id: 'v1abc',
+        title: 'Demo',
+        formats: [{ url: 'https://cdn.example/a.mp4', height: 360 }]
+      }
+    }
+  })
+  await app.discover.followCreator(rumble)
+  const commands = createPeerCommands(() => ({ settings: null, discover: app.discover }), {
+    ensureHttpBridge: async () => {
+      await hold('the stream bridge')
+      return { url: 'http://127.0.0.1:1' }
+    }
+  })
+  const watch = async () =>
+    (await commands.dispatchControl('discover.watch', { url: rumbleVideo })).creator
+  assert.equal((await watch()).followed, true)
+  lookup = Promise.withResolvers()
+  const running = watch()
+  await reached.promise
+  during(app)
+  lookup.resolve()
+  return running
+}
+
+for (const waitsFor of ['the channel lookup', 'the stream bridge']) {
+  for (const [what, during, followed] of [
+    ['a lock', (app) => app.lock(), false],
+    [
+      'a lock, an unlock and an unfollow',
+      (app) => {
+        app.lock()
+        app.unlock()
+        app.discover.unfollowCreator(rumble.id)
+      },
+      false
+    ],
+    ['a vault file behind the open node', (app) => (app.relay.strayVaultFile = true), false],
+    ['nothing', () => {}, true]
+  ]) {
+    test(`a video page that waits for ${waitsFor} says followed: ${followed} after ${what}`, async (t) => {
+      const creator = await watchWhile(t, waitsFor, during)
+      assert.equal(creator.url, rumble.url)
+      assert.equal(creator.followed, followed)
+    })
+  }
+}
 
 test('a channel page from before a lock gives no saved name and no saved picture', async (t) => {
   let site = null

@@ -199,7 +199,6 @@ export async function enrichRumbleWatch({
   fetchBytes,
   ubitInfo,
   registerThumb,
-  isFollowed,
   inLib
 }) {
   let creator = {
@@ -210,8 +209,7 @@ export async function enrichRumbleWatch({
     url: '',
     channelId: '',
     avatar: '',
-    subscriberText: '',
-    followed: false
+    subscriberText: ''
   }
   const related = []
   if (typeof fetchBytes === 'function') {
@@ -237,8 +235,7 @@ export async function enrichRumbleWatch({
           id: ch.id,
           handle: ch.slug,
           url: ch.url,
-          channelId: ch.channelId,
-          followed: isFollowed('rumble', ch.url, ch.id)
+          channelId: ch.channelId
         }
       }
     }

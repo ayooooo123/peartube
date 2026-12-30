@@ -238,7 +238,6 @@ export function createDiscoverVideo({
             fetchBytes,
             ubitInfo,
             registerThumb,
-            isFollowed,
             inLib
           })
         : {
@@ -250,8 +249,7 @@ export function createDiscoverVideo({
               url: '',
               channelId: '',
               avatar: '',
-              subscriberText: '',
-              followed: false
+              subscriberText: ''
             },
             related: []
           }
@@ -266,7 +264,11 @@ export function createDiscoverVideo({
       isLive: Boolean(info.isLive),
       thumbnail: info.thumbnail ? registerThumb(info.thumbnail) : '',
       webpageUrl,
-      creator: enriched.creator,
+      // Read after the last wait: a lock in between must not leave a private "followed" in the answer.
+      creator: {
+        ...enriched.creator,
+        followed: isFollowed(src, enriched.creator.url, enriched.creator.id)
+      },
       selectedQuality: picked.id,
       streamUrl: picked.streamUrl,
       ...(picked.directUrl ? { directUrl: picked.directUrl } : {}),
@@ -502,5 +504,5 @@ export function createDiscoverVideo({
     return describeStreamEntry(entry, token)
   }
 
-  return { watch, channel, serveStream, serveSubtitle, describeStreamToken }
+  return { watch, channel, serveStream, serveSubtitle, describeStreamToken, isFollowed }
 }

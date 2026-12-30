@@ -507,6 +507,7 @@ export function createDiscover({
     clearForVaultLock,
     watch: video.watch,
     channel: video.channel,
+    isFollowed: video.isFollowed,
     serveStream: video.serveStream,
     serveSubtitle: video.serveSubtitle,
     describeStreamToken: video.describeStreamToken

@@ -65,6 +65,65 @@ final class LikedSongsStoreTests: XCTestCase {
         XCTAssertEqual(resolved?.entry.key, "flac-1")
     }
 
+    private func song(_ key: String, _ title: String, _ artist: String) -> MediaEntry {
+        MediaEntry(
+            key: key, mediaID: "album:\(key):s01e01", title: "\(artist) · Album", size: 1_000, local: true,
+            streamURL: "http://127.0.0.1/\(key)", seasonNumber: 1, episodeNumber: 1, seriesKey: "album:\(key)",
+            music: MusicMeta(title: title, artist: artist)
+        )
+    }
+
+    func testCatalogHasSong() {
+        func liked(_ title: String, _ artist: String, key: String = "") -> SavedSongRecord {
+            SavedSongRecord(id: "id", title: title, artist: artist, entryKey: key)
+        }
+        let before = LibraryCatalog.build(entries: [
+            song("a", "Déjà Vu", "Beyoncé"), song("b", "DEJA VU", "beyonce"), song("c", "Intro", ""), song("d", "?!", "")
+        ])
+        XCTAssertTrue(before.hasSong(liked("deja vu", "BEYONCE")))
+        XCTAssertTrue(before.hasSong(liked("Another name", "Someone", key: "a")))
+        XCTAssertTrue(before.hasSong(liked("Déjà Vu", "Beyoncé", key: "gone")))
+        XCTAssertTrue(before.hasSong(liked("intro", "")))
+        XCTAssertFalse(before.hasSong(liked("Déjà Vu", "Katy Perry")))
+        XCTAssertFalse(before.hasSong(liked("Déjà Vu (feat. Jay-Z)", "Beyoncé")))
+        XCTAssertFalse(before.hasSong(liked("", "")))
+        XCTAssertFalse(before.hasSong(liked("...", "")), "a name with no letters matches nothing")
+
+        // A reload makes a new catalog: one song is gone and one is new.
+        let after = LibraryCatalog.build(entries: [song("c", "Intro", ""), song("e", "Halo", "Beyoncé")])
+        XCTAssertFalse(after.hasSong(liked("deja vu", "BEYONCE", key: "a")))
+        XCTAssertTrue(after.hasSong(liked("halo", "beyonce")))
+        XCTAssertFalse(LibraryCatalog.empty.hasSong(liked("halo", "beyonce", key: "e")))
+    }
+
+    func testCatalogReadsTheLibraryOnceForAllLikedSongs() {
+        let catalog = LibraryCatalog.build(entries: (0..<1_000).map { song("k\($0)", "Song \($0)", "Artist \($0)") })
+        let streamed = SavedSongRecord(id: "id", title: "Not here", artist: "Nobody", entryKey: "disc:1")
+        let clock = ContinuousClock()
+        let first = clock.measure { XCTAssertFalse(catalog.hasSong(streamed)) }
+        let next200 = clock.measure { for _ in 0..<200 { _ = catalog.hasSong(streamed) } }
+        // One read of the library costs `first`. Reading it again for each song would cost about 200 times that.
+        XCTAssertLessThan(next200, first * 20)
+    }
+
+    func testCatalogSortsVideosOnce() {
+        func video(_ id: String, _ title: String) -> MediaEntry {
+            MediaEntry(key: id, mediaID: id, title: title, size: 1, local: true, streamURL: "http://127.0.0.1/v")
+        }
+        let catalog = LibraryCatalog.build(entries: [
+            video("imdb:tt0000010", "Film 10"), video("imdb:tt0000002", "film 2"), video("clip", "Éclair"), video("imdb:tt0000003:s01e01", "Alpha")
+        ])
+        XCTAssertEqual(catalog.moviesAndSeries.map(\.title), ["Alpha", "film 2", "Film 10"])
+        XCTAssertEqual(catalog.allVideos.map(\.title), ["Alpha", "Éclair", "film 2", "Film 10"])
+
+        // Both arrays are alive, so the same address means the same array and not a second sort.
+        func sameStorage(_ a: [LibraryTile], _ b: [LibraryTile]) -> Bool {
+            a.withUnsafeBufferPointer { x in b.withUnsafeBufferPointer { y in x.baseAddress == y.baseAddress } }
+        }
+        XCTAssertTrue(sameStorage(catalog.moviesAndSeries, catalog.moviesAndSeries))
+        XCTAssertTrue(sameStorage(catalog.allVideos, catalog.allVideos))
+    }
+
     func testSongCollectionReducerToggleRestoreAndRecent() {
         let song = SavedSongRecord(id: "sig:a|b", title: "B", artist: "A", timestampMs: 100)
         let (afterAdd, liked) = SongCollectionReducer.toggleLiked(current: [], record: song, nowMs: 200)

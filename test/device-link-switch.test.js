@@ -3,6 +3,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs, {
+  cpSync,
   existsSync,
   mkdtempSync,
   readFileSync,
@@ -13,9 +14,11 @@ import fs, {
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
+import Autobee from 'autobee'
+import RocksDB from 'rocksdb-native'
 import { Duplex } from 'streamx'
 import NoiseSecretStream from '@hyperswarm/secret-stream'
-import { accountTopic } from '../src/account-apply.js'
+import { accountTopic, encryptAccountValue } from '../src/account-apply.js'
 import { createDiscover } from '../src/discover.js'
 import { createApi } from '../src/http.js'
 import { deriveIdentityFromSeed } from '../src/mnemonic.js'
@@ -628,10 +631,12 @@ const place = (positionMs) => ({
 const savePlace = (account, positionMs) => account.put(`watch:${FILM}`, place(positionMs))
 const placeIn = async (account) => (await account.get(`watch:${FILM}`))?.value.positionMs
 
-// Runs `run` on the account of `seed` in the store of `dir`, as after a restart.
-async function inAccount(t, dir, seed, run) {
+// Runs `run` on the account of `seed` in the store of `dir`, as after a restart with the start options `opts`.
+async function inAccount(t, dir, seed, run, opts = {}) {
   const identity = createIdentity({ storage: tempDir(t), masterSeed: seed })
-  const account = await createAccountSync(context(identity, fakeNet(), dir))
+  const ctx = context(identity, fakeNet(), dir)
+  Object.assign(ctx.opts, opts)
+  const account = await createAccountSync(ctx)
   try {
     return await run(account)
   } finally {
@@ -644,9 +649,16 @@ async function openTvAccount(t, start) {
   const tv = openTv(t, start)
   if (tv.seed) await inAccount(t, tv.dir, tv.seed, (account) => savePlace(account, 1000))
   await inAccount(t, tv.dir, NEW_SEED, (account) => savePlace(account, 2000))
+  // The open Autobee, for what the account's own calls cannot show: a record of another device, a moment in a write.
+  let bee = null
+  const { ready } = Autobee.prototype
+  t.mock.method(Autobee.prototype, 'ready', function () {
+    bee = this
+    return ready.call(this)
+  })
   tv.ctx.account = await createAccountSync(tv.ctx)
   t.after(() => tv.ctx.account.close())
-  return { ...tv, account: tv.ctx.account }
+  return { ...tv, account: tv.ctx.account, bee: () => bee }
 }
 
 for (const start of ['guest', 'plain', 'vaulted']) {
@@ -801,16 +813,188 @@ test('the screens hear of no account change during the check, and of the old acc
   assert.ok(changes > 0)
 })
 
-test('a linked account that no peer has served yet is joined, never founded, also after a pause', async (t) => {
-  const tv = openTv(t, 'guest')
-  const account = (tv.ctx.account = await createAccountSync(tv.ctx))
-  t.after(() => account.close())
-  assert.equal((await tv.link(NEW_SEED, null)).linked, true)
-  await account.suspend()
+test('a write that a link overtakes before it is saved writes nothing', async (t) => {
+  const { account, bee, identity } = await openTvAccount(t, 'plain')
+  const calls = {
+    put: () => savePlace(account, 3000),
+    del: () => account.del(`watch:${FILM}`),
+    revokeWriter: () => account.revokeWriter('ab'.repeat(32))
+  }
+  for (const [name, call] of Object.entries(calls)) {
+    const { local, view } = bee()
+    const { length } = local
+    // The last look at the account before the write is saved.
+    const { snapshot } = view
+    let tx = null
+    view.snapshot = (...args) => {
+      tx ??= identity.beginSeedSwitch(NEW_SEED)
+      return snapshot.apply(view, args)
+    }
+    await assert.rejects(call(), { message: STILL_CHECKING }, name)
+    view.snapshot = snapshot
+    assert.equal(local.length, length, name)
+    tx.rollback()
+    assert.equal(await placeIn(account), 1000, name)
+  }
+})
+
+for (const [end, seed, linked] of [
+  ['the same account is cancelled', OLD_SEED, false],
+  ['the same account is saved', OLD_SEED, true],
+  ['another account fails', NEW_SEED, false],
+  ['another account is saved', NEW_SEED, true]
+]) {
+  test(`a record of another device during a check is announced when the link to ${end}`, async (t) => {
+    const { account, bee, ...tv } = await openTvAccount(t, 'plain')
+    const { accountEncryptionKey, accountKey } = deriveIdentityFromSeed(seed)
+    const shown = []
+    account.onChange(() => shown.push(tv.identity.idVault.channelKey))
+    let during = null
+    await tv
+      .link(seed, async () => {
+        const record = { logicalKey: `watch:${FILM}`, value: place(7000), rev: 9 }
+        const op = encryptAccountValue(accountEncryptionKey, accountKey, record)
+        await bee().append(Buffer.from(JSON.stringify(op)))
+        await bee().updated()
+        await wait(50)
+        during = shown.length
+        return { linked }
+      })
+      .catch(() => {})
+    await account.status()
+    await wait(50)
+    assert.equal(during, 0, 'nothing is announced during the check')
+    const back = seed === OLD_SEED || linked
+    if (back) assert.equal(shown.length, 1, 'one event')
+    assert.ok(shown.length > 0)
+    assert.deepEqual([...new Set(shown)], [channelOf(back ? seed : OLD_SEED)])
+    assert.equal(await placeIn(account), back ? 7000 : 1000)
+  })
+}
+
+test('a link during which nothing happened to the open account announces nothing', async (t) => {
+  const { account, ...tv } = await openTvAccount(t, 'plain')
+  let changes = 0
+  account.onChange(() => changes++)
+  assert.equal((await tv.link(OLD_SEED, null)).linked, true)
+  await account.status()
+  await wait(50)
+  assert.equal(changes, 0)
+})
+
+test('a link that the app suspends before its account opens is over, and the old account is back', async (t) => {
+  const { account, ctx, ...tv } = await openTvAccount(t, 'plain')
+  tv.listen.event = ({ type }) => {
+    if (type !== 'verifying') return
+    ctx.life.suspended = true
+    void account.suspend()
+  }
+  await tv.link(NEW_SEED, null).catch(() => {})
+  assert.deepEqual(
+    tv.ends().map((ev) => [ev.type, ev.reason]),
+    [['failed', 'account_unavailable']]
+  )
+  assertAccount(tv, OLD_SEED)
+  ctx.life.suspended = false
   await account.resume()
-  const { accountKey } = await account.status()
-  assert.equal(accountKey, deriveIdentityFromSeed(NEW_SEED).accountKey)
-  assert.notEqual(account.localWriterKey(), accountKey)
+  assert.equal(await placeIn(account), 1000)
+})
+
+const NEW_ACCOUNT = deriveIdentityFromSeed(NEW_SEED).accountKey
+const writerKey = (account) => account.localWriterKey()
+
+// The device has its own account in the store already (`plain`, `vaulted`) or not (`guest`): Autobee's local core of
+// the linked account then lies in its own namespace, or in the first one.
+for (const start of ['guest', 'plain', 'vaulted']) {
+  test(`${start}: a linked account that no peer has served yet is joined, never founded`, async (t) => {
+    const tv = openTv(t, start)
+    // As on a phone that made its own channel in this run.
+    if (tv.seed) Object.assign(tv.ctx.opts, { found: true, tracker: channelOf(OLD_SEED) })
+    const account = (tv.ctx.account = await createAccountSync(tv.ctx))
+    t.after(() => account.close())
+    // The folder as an engine leaves it that is killed now.
+    const killed = () => {
+      const dir = tempDir(t)
+      cpSync(tv.dir, dir, { recursive: true })
+      return dir
+    }
+    const folders = {}
+    const check = async () => {
+      folders['killed before the save'] = killed()
+      return { linked: true }
+    }
+    assert.equal((await tv.link(NEW_SEED, check)).linked, true)
+    folders['killed after the save'] = killed()
+    await account.suspend()
+    await account.resume()
+    assert.equal((await account.status()).accountKey, NEW_ACCOUNT)
+    assert.notEqual(writerKey(account), NEW_ACCOUNT, 'after a pause')
+    if (tv.vaulted) {
+      tv.identity.lockVault()
+      tv.identity.unlockVault({ ...SETUP })
+      await account.open()
+      assert.notEqual(writerKey(account), NEW_ACCOUNT, 'after a lock and an unlock')
+    }
+    await account.close()
+    folders.closed = tv.dir
+    for (const [name, dir] of Object.entries(folders)) {
+      for (const tracker of [undefined, KEY, channelOf(NEW_SEED)]) {
+        const writer = await inAccount(t, dir, NEW_SEED, writerKey, { tracker })
+        assert.notEqual(writer, NEW_ACCOUNT, `${name}, tracker ${tracker}`)
+      }
+      const create = { found: true, tracker: channelOf(NEW_SEED) }
+      const writer = await inAccount(t, dir, NEW_SEED, writerKey, create)
+      assert.equal(writer, NEW_ACCOUNT, `${name}: an explicit Create founds`)
+    }
+  })
+}
+
+test('a link that failed still leaves its account to the device that founded it', async (t) => {
+  const tv = openTv(t, 'guest')
+  tv.ctx.account = await createAccountSync(tv.ctx)
+  await tv.link(NEW_SEED, async () => ({ linked: false })).catch(() => {})
+  await tv.ctx.account.close()
+  assert.equal(tv.ends()[0].type, 'failed', 'control')
+  assert.notEqual(await inAccount(t, tv.dir, NEW_SEED, writerKey), NEW_ACCOUNT)
+})
+
+test('an account that a start only joined, as on an iPhone, is founded by the next start as before', async (t) => {
+  const dir = tempDir(t)
+  assert.notEqual(await inAccount(t, dir, NEW_SEED, writerKey, { join: true }), NEW_ACCOUNT)
+  assert.equal(await inAccount(t, dir, NEW_SEED, writerKey), NEW_ACCOUNT)
+})
+
+test('the mark of a linked account is on disk before the link is saved; without it the link fails', async (t) => {
+  const steps = []
+  const { flushWAL } = RocksDB.prototype
+  let full = false
+  t.mock.method(RocksDB.prototype, 'flushWAL', async function () {
+    if (full) throw ioError()
+    await flushWAL.call(this)
+    steps.push('mark flushed')
+  })
+  const undo = patchFs({
+    renameSync: (real) => (from, to) => {
+      real(from, to)
+      if (basename(to) === 'identity.json') steps.push('link saved')
+    }
+  })
+  t.after(undo)
+  const linkFrom = async () => {
+    const tv = openTv(t, 'guest')
+    tv.ctx.account = await createAccountSync(tv.ctx)
+    t.after(() => tv.ctx.account.close())
+    steps.length = 0
+    await tv.link(NEW_SEED, null).catch(() => {})
+    return tv
+  }
+  assertAccount(await linkFrom(), NEW_SEED)
+  assert.deepEqual(steps.slice(0, 2), ['mark flushed', 'link saved'])
+  full = true
+  const tv = await linkFrom()
+  assert.equal(tv.ends()[0].type, 'failed')
+  assert.deepEqual(steps, [])
+  assertAccount(tv, '')
 })
 
 test('a link that is not saved keeps the access keys, and an old account that was not saved yet', async (t) => {

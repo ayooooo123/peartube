@@ -170,22 +170,55 @@ function open({
     if (path.startsWith('/v1/discover/thumb/')) return [hidden() ? 404 : 200, {}]
     return [200, {}]
   }
-  const fetch = async (url, { method = 'GET', body } = {}) => {
+  // An ended request rejects at once, as in a browser: what the relay says later reaches nobody.
+  const orEnded = (signal, wait) =>
+    Promise.race([
+      wait,
+      new Promise((resolve, reject) =>
+        signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+      )
+    ])
+  // The answer in three parts, relay.trickle ms apart.
+  const parts = (signal, text) => {
+    const bytes = new TextEncoder().encode(text)
+    const third = Math.ceil(bytes.length / 3)
+    let at = 0
+    return {
+      getReader: () => ({
+        read: async () => {
+          if (at >= bytes.length) return { done: true }
+          if (relay.trickle) {
+            await orEnded(signal, new Promise((resolve) => clock.set(resolve, relay.trickle)))
+          }
+          return { done: false, value: bytes.slice(at, (at += third)) }
+        }
+      })
+    }
+  }
+  const fetch = async (url, { method = 'GET', body, signal } = {}) => {
     const path = url.split('?')[0]
     relay.asked.push(method === 'GET' ? path : method + ' ' + path)
     if (path === STATUS)
       relay.reading = Math.max(relay.reading || 0, (relay.open = (relay.open || 0) + 1))
-    const [code, data] = relay.fails?.(path)
-      ? [500, { error: 'made-up failure' }]
+    // true fails with 500, a number with that status.
+    const fails = relay.fails?.(path)
+    const [code, data] = fails
+      ? [fails === true ? 500 : fails, { error: 'made-up failure' }]
       : relay.empty?.(path)
         ? [200, { creators: path === CREATORS ? [] : relay.follows, items: [], errors: [] }]
         : answer(path, method, body ? JSON.parse(body) : null)
-    if (clock) await new Promise((resolve) => clock.set(resolve, ANSWER_MS))
-    if (relay.hold?.(path, method)) await new Promise((resolve) => relay.held.push(resolve))
-    if (path === STATUS) relay.open--
+    try {
+      if (clock) await orEnded(signal, new Promise((resolve) => clock.set(resolve, ANSWER_MS)))
+      if (relay.hold?.(path, method)) {
+        await orEnded(signal, new Promise((resolve) => relay.held.push(resolve)))
+      }
+    } finally {
+      if (path === STATUS) relay.open--
+    }
     return {
       status: code,
       ok: code < 400,
+      body: parts(signal, JSON.stringify(data)),
       json: async () => JSON.parse(JSON.stringify(data)),
       blob: async () => path
     }
@@ -217,6 +250,8 @@ function open({
     $,
     h: (tag, attrs, ...kids) => new Node(attrs || {}, kids),
     fetch,
+    AbortController,
+    TextDecoder,
     URLSearchParams,
     URL: {
       createObjectURL: (path) => {
@@ -229,8 +264,12 @@ function open({
     document: {
       visibilityState: 'visible',
       addEventListener: (name, listener) => (listeners[name] = listener),
-      querySelectorAll: () => everything().filter((n) => n.dataset.dthumb)
+      querySelectorAll: (sel) =>
+        sel === '[data-dthumb]' ? everything().filter((n) => n.dataset.dthumb) : [],
+      body: new Node()
     },
+    history: { state: {}, replaceState: () => {} },
+    clearInterval: () => {},
     setInterval: (run, ms) => {
       listeners.poll = run
       clock?.set(run, ms, ms)
@@ -262,12 +301,20 @@ function open({
     const redrawKeepingFocus = (box, kids) => box.replaceChildren(...kids)
     const visitedShelves = () => [], libraryTiles = () => [], artistList = () => []
     const sourceLabel = name => name, duration = String
+    let cameFrom = '', nextTab = 'discover', placeArg = '', savedListenDetail = false, watchSaved = false
+    let infoTimer = 0, afterPlace = null, detailRenderSig = '', detailPlaceKey = ''
+    const readPlace = () => ({ name: nextTab, arg: '' }), savedMusicView = () => false, enterPlace = () => 0
+    const DETAIL_ROOM = {}, PAGE_ROOM = {}, ROOMS = [], PLACES = {}
+    const infoShown = new Map(), infoWatched = new Map()
+    const showFindWords = noop, stopSimilarPage = noop, paintBar = noop, scrollBack = noop
     const signInFirst = () => new Error('sign in')
     ` +
       fn('authHeaders') +
       between('async function api (', '// The button is off') +
       between('async function act (', 'function copyText') +
-      between('async function refresh ()', 'let settingsLoaded') +
+      fn('showTab') +
+      // From below the line of playerBlocking, which has its stand-in above.
+      between('const playerBlocking = ', 'let settingsLoaded').replace(/^.*\n/, '') +
       between('const hueOf = ', "$('discAsk').onclick") +
       between("$('vaultUnlockPassBtn').onclick", "$('pairStartBtn').onclick") +
       between('events.onmessage = ', 'setInterval(() => { if (tvsOpen()'),
@@ -292,6 +339,10 @@ function open({
         .attrs.onclick({ currentTarget: null, stopPropagation() {} }),
     comeBack: () => listeners.visibilitychange?.(),
     poll: () => listeners.poll(),
+    async go(place) {
+      run(`nextTab = '${place}'; showTab()`)
+      await tick()
+    },
     count: (path) => relay.asked.filter((p) => p === path).length,
     // Everything a person could still read or see of the follow list, in the open place or a hidden one.
     secrets() {
@@ -685,6 +736,89 @@ test('while the vault cannot be read, a neutral text and no names; the poll asks
   assertShown(p)
 })
 
+// ---- A vault read that hears nothing for two minutes ends, so the ones after it can run.
+const SILENCE_MS = 120_000
+
+test('a silent vault read ends: the page keeps what it knew, the next refresh asks again, a late answer is ignored', async () => {
+  const clock = virtualClock()
+  const p = open({ clock })
+  p.run('render(); refresh()')
+  await clock.until(5_000)
+  assertShown(p)
+  p.relay.hold = (path) => path === STATUS
+  p.relay.asked = []
+  await clock.until(SILENCE_MS)
+  assert.equal(p.count(STATUS), 1, 'the others wait for the silent read')
+  // The silent one began with the check at 8 s and ended at 128 s; the check at 132 s starts the next.
+  await clock.until(SILENCE_MS + 13_000)
+  assertShown(p, 'a known state stays')
+  assert.equal(p.relay.reading, 1)
+  assert.equal(p.count(STATUS), 2, 'the next one has started')
+
+  // The second one is silent too; the vault locks, and the third is answered.
+  p.relay.locked = true
+  p.relay.hold = null
+  await clock.until(2 * SILENCE_MS + 20_000)
+  assertLocked(p)
+  // Both silent ones answer now, with the unlocked vault of back then.
+  p.relay.asked = []
+  for (const late of p.relay.held.splice(0)) late()
+  await tick()
+  assertLocked(p)
+  assert.deepEqual([p.count(CREATORS), p.count(FEED)], [0, 0])
+})
+
+test('a silent read of an unknown vault: no names before or after its end, nor from its late answer', async () => {
+  const clock = virtualClock()
+  const p = open({ clock, seals: false })
+  p.relay.hold = (path) => path === STATUS
+  p.run('render(); refresh()')
+  for (let at = 10_000; at <= SILENCE_MS + 10_000; at += 10_000) {
+    await clock.until(at)
+    assert.deepEqual(p.secrets(), [], `at ${at} ms`)
+  }
+  assert.match(p.text('discFeedGrid'), /if the vault is locked/)
+  assert.equal(p.count(STATUS), 2, 'asked again after the end')
+  p.relay.held.shift()()
+  await tick()
+  assert.deepEqual(p.secrets(), [], 'the late answer')
+  p.relay.hold = null
+  await p.release()
+  await clock.until(SILENCE_MS + 12_000)
+  assertShown(p)
+})
+
+for (const [what, ms, shown] of [
+  ['is slow but never silent goes on', SILENCE_MS - 20_000, true],
+  ['stops in the middle ends too', SILENCE_MS + 20_000, false]
+]) {
+  test(`a vault answer that ${what}`, async () => {
+    const clock = virtualClock()
+    const p = open({ clock })
+    p.relay.trickle = ms
+    // Only the vault is slow: the list was read before.
+    p.run("discState.loaded = true; tab = 'watch'; readVault()")
+    await clock.until(3 * ms + 1_000)
+    assert.equal(p.run('Boolean(S.vault)'), shown)
+    assert.equal(p.count(STATUS) > 1, !shown)
+    if (!shown) {
+      await p.go('discover')
+      assert.match(p.text('discFeedGrid'), /if the vault is locked/)
+    }
+  })
+}
+
+test('a relay that has no vault route keeps its films on the page when a later read fails', async () => {
+  const p = open()
+  p.relay.fails = (path) => path === STATUS && 404
+  await p.start()
+  assertShown(p)
+  p.relay.fails = (path) => path === STATUS
+  await p.run('readVault()')
+  p.run('render()')
+  assertShown(p)
+})
+
 test('a follow before the first vault answer paints nothing while the vault cannot be read', async () => {
   const p = open()
   p.relay.fails = (path) => path === STATUS
@@ -786,7 +920,7 @@ test('a film asked for before the lock does not open; the next film of a running
 })
 
 for (const fails of [false, true]) {
-  test(`a save ${fails ? 'refused' : 'accepted'} after the lock says nothing`, async () => {
+  test(`a save ${fails ? 'refused after the lock says so without the title' : 'accepted after the lock says nothing'}`, async () => {
     const p = open()
     await p.start()
     p.relay.hold = (path) => path === '/v1/acquire'
@@ -796,9 +930,82 @@ for (const fails of [false, true]) {
     assert.equal(p.relay.held.length, 1)
     await p.lock()
     await p.release()
-    assert.equal(p.text('toast'), '')
+    if (fails) assert.match(p.text('toast'), /^A video could not be added\./)
+    else assert.equal(p.text('toast'), '')
+    assert.deepEqual(p.secrets(), [])
   })
 }
+
+// ---- The way out when a lock the page never saw left Discover empty.
+for (const [path, asked] of [
+  [CREATORS, [1, 1]],
+  [FEED, [1, 1]]
+]) {
+  test(`opening Discover again fills it after ${path} stayed empty, also when the one repeat is used up`, async () => {
+    const p = open()
+    p.relay.noErrors = true
+    await p.start()
+    await p.lock()
+    p.relay.empty = (asked) => asked === path
+    await p.unlock()
+    p.event()
+    await tick()
+    assert.doesNotMatch(p.text('discFeedGrid'), /Secret Film/)
+    p.relay.empty = null
+    p.relay.asked = []
+    p.event()
+    await tick()
+    assert.deepEqual([p.count(CREATORS), p.count(FEED)], [0, 0], 'not by itself')
+    await p.go('home')
+    await p.go('discover')
+    assertShown(p)
+    assert.deepEqual([p.count(CREATORS), p.count(FEED)], asked)
+    // With films on the page an opening asks for nothing.
+    await p.go('home')
+    await p.go('discover')
+    assert.deepEqual([p.count(CREATORS), p.count(FEED)], asked)
+  })
+}
+
+test('Refresh asks for an empty feed again, also when the one repeat is used up', async () => {
+  const p = open()
+  p.relay.noErrors = true
+  p.relay.empty = (path) => path === FEED
+  await p.start()
+  await p.lock()
+  await p.unlock()
+  assert.doesNotMatch(p.text('discFeedGrid'), /Secret Film/)
+  p.relay.empty = null
+  p.relay.asked = []
+  p.press('discCreators', 'Refresh')
+  await tick()
+  assertShown(p)
+  assert.equal(p.count(FEED), 1)
+})
+
+test('opening Discover again asks for nothing while the vault is locked, or without a vault', async () => {
+  for (const vault of [true, false]) {
+    const p = open({ vault, follows: [] })
+    await p.start()
+    if (vault) await p.lock()
+    p.relay.asked = []
+    await p.go('home')
+    await p.go('discover')
+    assert.deepEqual([p.count(CREATORS), p.count(FEED)], [0, 0], `vault ${vault}`)
+  }
+})
+
+test('topic rows show no follow marks before the first vault answer', async () => {
+  const p = open()
+  p.relay.hold = (path) => path === STATUS
+  await p.start()
+  p.press('discTopics', 'Music')
+  await tick()
+  assert.match(p.text('discBrowseCreators'), /Secret Creator 1.*Follow/)
+  assert.doesNotMatch(p.text('discBrowseCreators'), /Following/)
+  await p.release()
+  assert.match(p.text('discBrowseCreators'), /Secret Creator 1.*Following/)
+})
 
 test('a lock gives every picture back, and a late picture is not kept', async () => {
   const p = open()

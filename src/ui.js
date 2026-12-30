@@ -2077,13 +2077,30 @@ function signInFirst () {
   return new Error('Sign in with the access token first.')
 }
 // Every call goes through here: the token rides along, a 401 asks for it, errors come back as messages.
-async function api (path, { method, body } = {}) {
-  const res = await fetch(path, { method: method || (body !== undefined ? 'POST' : 'GET'), headers: authHeaders(body !== undefined), body: body !== undefined ? JSON.stringify(body) : undefined })
-  let data = null
-  try { data = await res.json() } catch {}
-  if (res.status === 401) throw signInFirst()
-  if (!res.ok) throw Object.assign(new Error((data && data.error) || 'The relay answered ' + res.status), { status: res.status, data })
-  return data
+// silence: give up after this many milliseconds without a new byte, for a read that others wait for. A slow one goes on.
+async function api (path, { method, body, silence } = {}) {
+  const cut = silence ? new AbortController() : null
+  let timer = 0
+  const heard = () => { clearTimeout(timer); timer = setTimeout(() => cut.abort(), silence) }
+  if (cut) heard()
+  try {
+    const res = await fetch(path, { method: method || (body !== undefined ? 'POST' : 'GET'), headers: authHeaders(body !== undefined), body: body !== undefined ? JSON.stringify(body) : undefined, signal: cut ? cut.signal : undefined })
+    let data = null
+    try { data = cut ? await readJson(res, heard) : await res.json() } catch (err) { if (cut && cut.signal.aborted) throw err }
+    if (res.status === 401) throw signInFirst()
+    if (!res.ok) throw Object.assign(new Error((data && data.error) || 'The relay answered ' + res.status), { status: res.status, data })
+    return data
+  } finally { if (cut) clearTimeout(timer) }
+}
+async function readJson (res, heard) {
+  const reader = res.body.getReader(), text = new TextDecoder()
+  let all = ''
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) return JSON.parse(all + text.decode())
+    heard()
+    all += text.decode(value, { stream: true })
+  }
 }
 
 let toastTimer = 0
@@ -2330,6 +2347,7 @@ function showTab () {
   if (tab === 'similar') showSimilarPage(place.arg)
   else stopSimilarPage()
   if (tab !== 'sharing' && typeof stopNetScene === 'function') stopNetScene()
+  if (tab === 'discover' && cameFrom !== tab) discoverOpened()
   render()
   paintBar()
   scrollBack(top)
@@ -2520,6 +2538,8 @@ function paintBoot () {
   document.body.classList.toggle('loaded', !!S.loaded)
 }
 const playerBlocking = () => Boolean(player && !$('playerModal').classList.contains('mini'))
+// A read that gets no new byte for this long fails, so that it cannot hold up every later refresh.
+const READ_SILENCE_MS = 120000
 async function refresh () {
   if (pressing || playerBlocking()) { refreshQueued = true; return }
   try {
@@ -2592,8 +2612,8 @@ function readVault () {
   clearTimeout(vaultPause)
   vaultPause = 0
   vaultOwed = false
-  vaultRead = askVault('/v1/vault/status').catch(err => {
-    vaultError = err
+  vaultRead = askVault('/v1/vault/status', { silence: READ_SILENCE_MS }).catch(err => {
+    if (!vaultKnown()) vaultError = err
     if (!S.vault && tab === 'discover') renderDiscoverV2(false)
   }).then(() => {
     vaultRead = null
@@ -6852,8 +6872,7 @@ async function acquireDiscoverItem (item, audioOnly, btn) {
     await act(btn, async () => {
       let job = null
       try { job = await api('/v1/acquire', { body: payload }) } catch (err) {
-        if (locks === vaultLocks) throw err
-        return
+        throw locks === vaultLocks ? err : new Error('A video could not be added.')
       }
       if (!useAudio && item.source === 'youtube') rememberEntrySource(item.acquireId, item.url)
       if (job && job.jobId && !S.jobs.some(j => j.jobId === job.jobId)) S.jobs.unshift(job)
@@ -7022,8 +7041,9 @@ let discoverV2Shown = ''
 let discWaitShown = ''
 function renderDiscoverV2 (force) {
   const isBrowse = discState.mode === 'browse'
-  // The follow list stays off the page until the first word on the vault.
+  // The follow list, and the marks of it in topic results, stay off the page until the first word on the vault.
   const known = vaultKnown()
+  const marked = c => Boolean(known && c.followed)
   const creators = known ? discState.creators : []
   const rawItems = isBrowse ? discState.browseItems : discState.feedItems
   const visibleItems = rawItems.filter(item => {
@@ -7164,12 +7184,12 @@ function renderDiscoverV2 (force) {
         h('div', { class: 'name', title: c.name }, c.name),
         h('div', { class: 'meta' }, discSourceName(c.source))),
       h('button', {
-        class: c.followed ? 'btn quiet' : 'btn',
+        class: marked(c) ? 'btn quiet' : 'btn',
         type: 'button',
-        disabled: Boolean(c.followed),
+        disabled: marked(c),
         'data-fk': 'disc-bfollow-' + c.id,
         onclick: e => followDiscoverCreator({ source: c.source, url: c.url, name: c.name, channelId: c.channelId, handle: c.handle }, e.currentTarget)
-      }, c.followed ? 'Following' : 'Follow'))))
+      }, marked(c) ? 'Following' : 'Follow'))))
   } else {
     bcBox.replaceChildren()
   }
@@ -7256,6 +7276,11 @@ $('discBackFeed').onclick = () => {
   }
 }
 
+// Discover may have stayed empty after a lock this page never saw (see askEmptyAgain): opening it again asks again.
+function discoverOpened () {
+  if (!S.vault || !S.vault.configured || vaultLocked() || !discState.loaded || discState.feedLoading) return
+  if (!discState.feedItems.length && !discState.feedErrors.length) reloadDiscover()
+}
 let discoverShown = ''
 function renderDiscover () {
   // Beside the list, not after it: the first drawing waits for both.

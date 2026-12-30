@@ -80,6 +80,7 @@ import com.peartube.app.getSimilarCatalog
 import com.peartube.app.getExternalConfig
 import com.peartube.app.isUpstreamBadRequestFailure
 import com.peartube.app.normalizeDiscoverUrlKey
+import com.peartube.app.player.AudioFile
 import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerState
 import com.peartube.app.playExternalTitle
@@ -286,6 +287,13 @@ data class TvActivePlayback(
     val canonicalTarget: TvCanonicalMediaIdentity? = null,
 ) {
     val shouldReportCastState: Boolean get() = kind == TvPlaybackKind.Cast
+    internal val audioFile: AudioFile
+        get() = AudioFile(
+            key = entry?.key ?: castSource?.key ?: streamUrl,
+            externalId = external?.id,
+            candidateId = external?.currentCandidateId,
+            externalSize = external?.currentSizeBytes,
+        )
 }
 
 data class TvPickerReplacementPlan(

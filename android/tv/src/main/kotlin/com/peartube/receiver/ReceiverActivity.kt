@@ -96,10 +96,12 @@ import com.peartube.app.ChapterFrameSource
 import com.peartube.app.shownChapterIndex
 import com.peartube.app.normalizePlaybackChapters
 import com.peartube.app.player.Chapter
+import com.peartube.app.player.ChosenAudio
 import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerHost
 import com.peartube.app.player.PlayerState
 import com.peartube.app.player.Track
+import com.peartube.app.player.lostVideo
 import com.peartube.app.plural
 import com.peartube.player.tv.MiniPlayer
 import com.peartube.player.tv.TvPlaybackHUD
@@ -736,6 +738,7 @@ private fun TvAppRoot(
                 runCatching { PlayerState.parse(NativePlayer.state(h)) }.getOrNull()?.let { snap ->
                     state = snap
                     if (curPlay != null) {
+                        ChosenAudio.playing(h, curPlay.audioFile, snap.audio)
                         model.updateRemoteVideoSnapshot(curPlay, snap)
                     }
                     if (TvStateLogic.shouldReportCastState(curPlay?.kind)) {
@@ -991,6 +994,7 @@ private fun TvAppRoot(
                 val h = handle
                 if (h == 0L) return
                 NativePlayer.selectAudio(h, stream)
+                loadedPlayback?.let { ChosenAudio.ask(h, it.audioFile, stream) }
                 val next = state.copy(audio = stream)
                 state = next
                 loadedPlayback?.let { model.updateRemoteVideoSnapshot(it, next) }
@@ -1085,6 +1089,7 @@ private fun TvAppRoot(
             return@LaunchedEffect
         }
         if (opened != 0L) {
+            ChosenAudio.of(play.audioFile)?.let { NativePlayer.selectAudio(opened, it) }
             loadedPlayback = play
             handle = opened
             val lifecycle = (activity as? ReceiverActivity)?.playerLifecycle
@@ -1310,6 +1315,7 @@ private fun TvAppRoot(
             if (fast || ticks % 4 == 0) {
                 val snap = runCatching { PlayerState.parse(NativePlayer.state(h)) }.getOrNull()
                 if (snap != null) {
+                    ChosenAudio.playing(h, curPlay.audioFile, snap.audio)
                     latestHolder.snap = snap
                     model.updateRemoteVideoSnapshot(curPlay, snap)
                     if (curPlay.kind == TvPlaybackKind.Cast && TvMusicCastLogic.isAudioOnlyTracks(snap.tracks)) {
@@ -1846,6 +1852,7 @@ private fun TvAppRoot(
                 host.place(b.left.roundToInt(), b.top.roundToInt(), b.width.roundToInt(), b.height.roundToInt())
             },
         )
+        if (state.lostVideo) Box(Modifier.fillMaxSize().background(Color.Black))
         if (state.buffering && state.error == null && !externalPlayBusy && !playbackRecovery.active && upNextCountdown == null) {
             CircularProgressIndicator(color = TvWhite, modifier = Modifier.align(Alignment.Center))
         }
@@ -2539,6 +2546,7 @@ private fun TvAppRoot(
                                                 onInteraction = ::touchHud,
                                                 onClick = {
                                                     NativePlayer.selectAudio(handle, track.stream)
+                                                    loadedPlayback?.let { ChosenAudio.ask(handle, it.audioFile, track.stream) }
                                                     overlaySheet = null
                                                     syncStateSoon()
                                                 },

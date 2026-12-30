@@ -181,11 +181,15 @@ import com.peartube.app.p2pSummary
 import com.peartube.app.ChapterSegment
 import com.peartube.app.StoryboardFrameSource
 import com.peartube.app.chapterSegments
+import com.peartube.app.player.AudioFile
 import com.peartube.app.player.Chapter
+import com.peartube.app.player.ChosenAudio
 import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerHost
 import com.peartube.app.player.PlayerState
 import com.peartube.app.player.Track
+import com.peartube.app.player.coversVideo
+import com.peartube.app.player.hasFirstFrame
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -328,6 +332,7 @@ fun VideoSessionHost(
             }
             withContext(Dispatchers.Main.immediate + NonCancellable) {
                 if (active.get()) {
+                    if (opened != 0L) ChosenAudio.of(liveEntry.audioFile(model.activeExternalPlayback.value))?.let { NativePlayer.selectAudio(opened, it) }
                     if (opened != 0L && (vaultLocked || latestMode == VideoDisplayMode.BackgroundAudio)) {
                         runCatching { NativePlayer.setBackgroundAudio(opened, true) }
                             .onFailure { Log.w("PearTubePlayer", "initial setBackgroundAudio(true) failed", it) }
@@ -590,6 +595,7 @@ fun VideoSessionHost(
         var stallRecoveryTriggered = false
         while (true) {
             val st = PlayerState.parse(NativePlayer.state(h))
+            ChosenAudio.playing(h, liveEntry.audioFile(extSession), st.audio)
             st.displayAspect?.let { host.fit(it) }
             st.videoFps?.let { host.matchFrameRate(it) }
             host.shown(st.positionMs)
@@ -764,7 +770,8 @@ fun VideoSessionHost(
     val recovering = videoRecovery.active
     val visibleError = if (recovering) null else error
     val busy = handle != 0L && state.buffering && error == null && !recovering
-    val hasFirstFrame = state.videoWidth != null && (!state.buffering || state.positionMs > 0L)
+    val hasFirstFrame = state.hasFirstFrame
+    val videoCovered = state.coversVideo(error)
     val normalizedChapters = remember(state.chapters, activeExternal?.discoverChapters, state.durationMs) {
         normalizePlaybackChapters(
             containerChapters = state.chapters,
@@ -914,7 +921,7 @@ fun VideoSessionHost(
     if (mode == VideoDisplayMode.Pip) {
         Box(Modifier.fillMaxSize()) {
             Slot(host, Modifier.fillMaxSize(), onBoundsInWindow = null)
-            AnimatedVisibility(!hasFirstFrame && error == null, enter = fadeIn(tween(0)), exit = fadeOut(tween(180))) {
+            AnimatedVisibility(videoCovered, enter = fadeIn(tween(0)), exit = fadeOut(tween(180))) {
                 Box(Modifier.fillMaxSize().background(Color.Black))
             }
         }
@@ -1006,7 +1013,12 @@ fun VideoSessionHost(
             length.takeIf { it > 0L }?.let { clock(it) },
         ).joinToString(" · ")
     }
-    val selectAudio: (Int) -> Unit = { if (handle != 0L) NativePlayer.selectAudio(handle, it) }
+    val selectAudio: (Int) -> Unit = {
+        if (handle != 0L) {
+            NativePlayer.selectAudio(handle, it)
+            ChosenAudio.ask(handle, liveEntry.audioFile(model.activeExternalPlayback.value), it)
+        }
+    }
     val selectSubtitle: (Int) -> Unit = if (externalCaptions) {
         { captions.select(captions.tracks.getOrNull(it)) }
     } else {
@@ -1362,7 +1374,7 @@ fun VideoSessionHost(
                         model.updateVideoSourceRect(Rect(fitted.left, fitted.top, fitted.right, fitted.bottom))
                     }
                 }
-                androidx.compose.animation.AnimatedVisibility(!hasFirstFrame && error == null, enter = fadeIn(tween(0)), exit = fadeOut(tween(180))) {
+                androidx.compose.animation.AnimatedVisibility(videoCovered, enter = fadeIn(tween(0)), exit = fadeOut(tween(180))) {
                     Box(Modifier.fillMaxSize().background(Color.Black))
                 }
                 overlay()
@@ -2117,6 +2129,7 @@ private fun FloatingVideoMiniPlayer(
         busy = busy,
         hasFirstFrame = hasFirstFrame,
         error = error,
+        videoCovered = state.coversVideo(error),
         progress = if (length > 0L) (shown.toFloat() / length).coerceIn(0f, 1f) else 0f,
         bottomClearance = bottomClearance,
         onExpand = { model.expandVideo() },
@@ -2140,6 +2153,7 @@ internal fun MiniPlayerContent(
     busy: Boolean,
     hasFirstFrame: Boolean,
     error: String?,
+    videoCovered: Boolean = !hasFirstFrame && error == null,
     progress: Float,
     bottomClearance: Dp,
     onExpand: () -> Unit,
@@ -2376,7 +2390,7 @@ internal fun MiniPlayerContent(
                 },
         ) {
             Slot(host, Modifier.fillMaxSize(), onBoundsInWindow = null)
-            if (!hasFirstFrame && error == null) {
+            if (videoCovered) {
                 Box(Modifier.fillMaxSize().background(Bg))
             }
 
@@ -3223,6 +3237,11 @@ private fun VideoRow(
 }
 
 private data class Option(val label: String, val stream: Int, val selected: Boolean)
+
+internal fun Entry.audioFile(session: ActiveExternalPlayback?): AudioFile {
+    val external = session?.takeIf { sourceKind == "external" }
+    return AudioFile(key, external?.id, external?.currentCandidateId, external?.currentSizeBytes)
+}
 
 private fun Track.option(active: Int?): Option {
     val lang = language?.takeIf { it.isNotBlank() && it != "und" }?.let {

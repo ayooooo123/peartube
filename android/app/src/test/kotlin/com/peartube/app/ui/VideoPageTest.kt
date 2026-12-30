@@ -8,12 +8,15 @@ import android.graphics.Insets
 import android.graphics.Rect
 import android.view.DisplayCutout
 import android.view.View
+import android.view.ViewGroup
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.collectAsState
+import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.performClick
@@ -29,6 +32,7 @@ import com.peartube.app.SourceSpec
 import com.peartube.app.VideoQualityOption
 import com.peartube.app.ShadowNoEngineBridge
 import com.peartube.app.VideoDisplayMode
+import com.peartube.app.VideoRecoveryState
 import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerHost
 import kotlinx.coroutines.CancellationException
@@ -37,6 +41,7 @@ import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -77,32 +82,42 @@ class VideoPageTest {
             var position = 5_000L
             var background = false
             var waitingForPeers = false
+            @Volatile var error: String? = null
+            @Volatile var hasPicture = true
+            @Volatile var stalled = false
+            @Volatile var opened = 0L
+            @Volatile var read = 0L
 
             @JvmStatic @Implementation fun __staticinitialize__() {}
             // The proof also exercises the old five-argument call.
             @JvmStatic @JvmOverloads @Implementation
             fun openWithOptions(url: String, font: String?, audioMode: String?, frameMode: String?, fel: Boolean, isBitTorrent: Boolean = false): Long {
                 waitingForPeers = isBitTorrent
-                return 1L
+                audio = 5 // Each player starts on the file's own track.
+                return ++opened
             }
             @JvmStatic @Implementation fun close(handle: Long) {}
             @JvmStatic @Implementation fun setDisplayVsync(time: Long, period: Long) {}
             @JvmStatic @Implementation fun setBackgroundAudio(handle: Long, enabled: Boolean) { background = enabled }
-            @JvmStatic @Implementation fun selectAudio(handle: Long, stream: Int) { audio = stream }
+            @JvmStatic @Implementation fun selectAudio(handle: Long, stream: Int) { if (handle == opened) audio = stream }
             @JvmStatic @Implementation fun selectSubtitle(handle: Long, stream: Int) { subtitle = stream }
             @JvmStatic @Implementation fun seek(handle: Long, ms: Long) { position = ms }
             // Leave aspect unknown: Robolectric's SurfaceHolder has no decoded frame for PixelCopy.
-            @JvmStatic @Implementation fun state(handle: Long) = if (position == 0L) {
-                """{"positionMs":0,"playing":false,"buffering":true,"ended":false,"tracks":[]}"""
-            } else """{
-                "positionMs":$position,"durationMs":120000,"playing":false,"buffering":false,"ended":false,
-                "videoWidth":1280,"audio":$audio,"subtitle":$subtitle,
+            @JvmStatic @Implementation fun state(handle: Long): String {
+                read = handle
+                return if (position == 0L && error == null) {
+                    """{"positionMs":0,"playing":false,"buffering":true,"ended":false,"tracks":[]}"""
+                } else """{
+                "positionMs":$position,"durationMs":120000,"playing":false,"buffering":$stalled,"ended":false,
+                ${if (hasPicture) "\"videoWidth\":1280," else ""}${error?.let { "\"error\":\"$it\"," }.orEmpty()}
+                "audio":$audio,"subtitle":$subtitle,
                 "tracks":[{"kind":"audio","stream":3,"title":"Main","codec":"aac"},
                           {"kind":"audio","stream":5,"title":"Commentary","codec":"aac"},
                           {"kind":"subtitle","stream":8,"title":"English","codec":"srt"}],
                 "chapters":[{"title":"Opening","startMs":0,"endMs":60000},
                             {"title":"Second part","startMs":60000,"endMs":120000}]
             }"""
+            }
         }
     }
 
@@ -124,6 +139,9 @@ class VideoPageTest {
         Player.subtitle = -1
         Player.position = if (buffering) 0L else 5_000L
         Player.background = false
+        Player.error = null
+        Player.hasPicture = true
+        Player.stalled = false
         model.activeVideo.value = current
         model.videoMode.value = VideoDisplayMode.Fullscreen
         if (library.isNotEmpty()) {
@@ -167,6 +185,66 @@ class VideoPageTest {
     private fun samplePlayer() {
         rule.mainClock.advanceTimeBy(300)
         rule.waitForIdle()
+    }
+
+    /** Whether the UI hides the whole picture. The video lies under the UI, so an open picture is transparent here. */
+    private fun covered(picture: androidx.compose.ui.geometry.Rect?): Boolean {
+        repeat(4) { samplePlayer() }
+        val content = activity.findViewById<ViewGroup>(android.R.id.content)
+        val ui = (0 until content.childCount).map(content::getChildAt).filterIsInstance<ComposeView>().single()
+        val image = Bitmap.createBitmap(ui.width, ui.height, Bitmap.Config.ARGB_8888)
+        rule.runOnIdle { ui.draw(Canvas(image)) }
+        val area = picture ?: androidx.compose.ui.geometry.Rect(0f, 0f, ui.width.toFloat(), ui.height.toFloat())
+        return (0 until 100).all { i ->
+            val x = area.left + area.width * (i % 10 + .5f) / 10
+            val y = area.top + area.height * (i / 10 + .5f) / 10
+            android.graphics.Color.alpha(image.getPixel(x.toInt(), y.toInt())) == 255
+        }
+    }
+
+    /** The sound goes on after either failure. Only a lost video has no size any more. */
+    private fun checkLostVideo(picture: androidx.compose.ui.geometry.Rect?) {
+        assertFalse("A shown picture must stay visible", covered(picture))
+        model.videoRecovery.value = VideoRecoveryState(exhausted = true)
+        Player.error = "no sound"
+        assertFalse("A film without sound must keep its picture", covered(picture))
+        Player.error = "unsupported video"
+        Player.hasPicture = false
+        assertTrue("The last picture of a lost video must be hidden", covered(picture))
+        Player.position = 60_000L
+        assertTrue("A seek must not show it again", covered(picture))
+    }
+
+    @Test fun aLostVideoIsHiddenInFullScreen() {
+        show()
+        checkLostVideo(rule.onNode(hasContentDescription("Video, ", substring = true)).fetchSemanticsNode().boundsInRoot)
+    }
+
+    @Test fun aLostVideoIsHiddenInPictureInPicture() {
+        show()
+        model.videoMode.value = VideoDisplayMode.Pip
+        rule.waitForIdle()
+        checkLostVideo(null)
+    }
+
+    @Test fun aLostVideoIsHiddenInTheMiniPlayer() {
+        show()
+        model.videoMode.value = VideoDisplayMode.Mini
+        samplePlayer()
+        checkLostVideo(rule.onNode(hasTestTag("videoMiniPlayer")).fetchSemanticsNode().boundsInRoot)
+    }
+
+    @Test fun aRecoveryFromTheStartHidesTheOldPictureInTheMiniPlayer() {
+        show()
+        model.videoMode.value = VideoDisplayMode.Mini
+        samplePlayer()
+        val picture = rule.onNode(hasTestTag("videoMiniPlayer")).fetchSemanticsNode().boundsInRoot
+        assertFalse("A shown picture must stay visible", covered(picture))
+        model.videoRecovery.value = VideoRecoveryState(active = true)
+        Player.error = "no sound"
+        Player.stalled = true
+        Player.position = 0L
+        assertTrue("The old picture must be hidden", covered(picture))
     }
 
     @Test fun externalTorrentOpensWithPeerWaitWithoutAnActiveProviderSession() {
@@ -215,6 +293,30 @@ class VideoPageTest {
         rule.onNode(hasText("Decoder")).assertExists()
         back()
         assertEquals(VideoDisplayMode.Fullscreen, model.videoMode.value)
+    }
+
+    /** Shows a file in a new player and waits until the screen reads that player. */
+    private fun open(key: String, playbackId: Long) {
+        val before = Player.opened
+        show(ActiveVideo(video.entry.copy(key = key), playbackId = playbackId))
+        rule.waitUntil(5_000) {
+            rule.waitForIdle()
+            Player.opened > before && Player.read == Player.opened
+        }
+    }
+
+    @Test fun aFileOpenedAgainPlaysTheAudioTrackThePersonChose() {
+        open("harbour", 1L)
+        icon("Audio").performClick()
+        action("Main · AAC").performClick()
+        assertEquals(3, Player.audio)
+        samplePlayer()
+
+        open("harbour", 2L)
+        assertEquals("The new player must be asked for the chosen track", 3, Player.audio)
+
+        open("river", 3L)
+        assertEquals("Another file keeps its own track", 5, Player.audio)
     }
 
     @Test fun chapterSelectionSeeksAndSoundOnlyKeepsTheSession() {

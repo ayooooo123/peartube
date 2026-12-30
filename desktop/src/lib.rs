@@ -15,6 +15,8 @@ pub mod ipc_hrpc {
     include!(concat!(env!("OUT_DIR"), "/peartube_ipc_hrpc.rs"));
 }
 pub mod keychain;
+#[forbid(unsafe_code)]
+pub mod library_reload;
 pub mod liked_songs;
 pub mod media_source;
 pub mod mini_drag;

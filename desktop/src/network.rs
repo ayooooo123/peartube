@@ -165,7 +165,7 @@ impl PearTube {
                                                 .min_w_0()
                                                 .gap_0p5()
                                                 .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(PEARL)).truncate().child(name))
-                                                .child(div().text_xs().text_color(rgb(DIM)).child(format!("Explore library · {}", plural(count, "item", "items")))),
+                                                .child(div().text_xs().text_color(rgb(DIM)).child(format!("Explore library · {}", self.titles_or_loading(plural(count, "item", "items"))))),
                                         )
                                 }))
                                 .children(discovered_sources.into_iter().enumerate().map(|(i, disc)| {

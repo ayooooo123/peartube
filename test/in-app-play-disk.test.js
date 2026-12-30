@@ -3,12 +3,20 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
-import fs, { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import fs, {
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync
+} from 'node:fs'
 import http from 'node:http'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
+import vm from 'node:vm'
 import c from 'compact-encoding'
 import Corestore from 'corestore'
 import Hypercore from 'hypercore'
@@ -194,7 +202,13 @@ function ask(node, ref, range, { relay = null, marks = {} } = {}) {
 }
 
 // Asks for a block that is not here while there is no room for it.
-async function askWithoutRoom(node, ref, range, opts) {
+function askWithoutRoom(node, ref, range, opts) {
+  return withoutRoom(async () => {
+    assert.equal(await ask(node, ref, range, opts), 0, 'it gets no data')
+  })
+}
+
+async function withoutRoom(run) {
   const { get } = Hypercore.prototype
   let refusals = 0
   Hypercore.prototype.get = async function (...args) {
@@ -206,7 +220,7 @@ async function askWithoutRoom(node, ref, range, opts) {
     }
   }
   try {
-    assert.equal(await ask(node, ref, range, opts), 0, 'it gets no data')
+    await run()
   } finally {
     Hypercore.prototype.get = get
   }
@@ -530,6 +544,119 @@ for (const through of ['blob server', 'web server']) {
     }
   )
 }
+
+// The worker of the web player, open on `film` through the web server. A seek lands on the byte `player.place`.
+async function openWebPlayer(t, node, film) {
+  const api = createApi({ node, acquirer: null })
+  await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve))
+  t.after(() => {
+    api.closeAllConnections()
+    return new Promise((resolve) => api.close(resolve))
+  })
+  const origin = `http://127.0.0.1:${api.address().port}`
+  const player = { place: 0 }
+  const memory = new WebAssembly.Memory({ initial: 256 })
+  const abi = new TextEncoder().encode(
+    '{"tier":"full","mode":{"mse":1},"step":{"eof":0},"limits":{}}'
+  )
+  new Uint8Array(memory.buffer).set(abi, 256)
+  const wasm = {
+    memory,
+    pt_abi_json: () => 0,
+    pt_json_ptr: () => 256,
+    pt_json_len: () => abi.length,
+    pt_alloc: () => 4096,
+    pt_free: () => {},
+    pt_configure: () => 0,
+    pt_step: () => 0,
+    pt_seek: () => 0,
+    pt_seek_hint: () => 1,
+    pt_out_dur: () => player.place,
+    pt_cache_block_state: () => 0,
+    pt_cache_seek_offset: () => BigInt(player.place),
+    pt_cache_set_prewarm: () => {},
+    pt_cache_promote_prewarm: () => 1
+  }
+  const self = { origin, performance, postMessage: () => {} }
+  const ctx = vm.createContext({
+    self,
+    wasm,
+    performance,
+    URL,
+    TextDecoder,
+    TextEncoder,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    fetch
+  })
+  vm.runInContext(
+    readFileSync(new URL('../web/assets/player-worker.js', import.meta.url), 'utf8'),
+    ctx
+  )
+  ctx.url = `${origin}/v1/blob${new URL(node.streamUrl(film)).search}`
+  player.eval = (code) => vm.runInContext(code, ctx)
+  player.send = (data) => self.onmessage({ data })
+  player.eval(
+    `activateWasm(globalThis.wasm); closed = false; configured = true; streamingMode = true; streamUrl = url; streamLen = ${film.size}; activeSeq = 1`
+  )
+  t.after(() => player.eval('closed = true; abortWorkerPrefetch(); abortSeekPrewarm(true)'))
+  return player
+}
+
+test(
+  'a hover on the seek bar that is refused gives nothing back',
+  { timeout: 180_000 },
+  async (t) => {
+    const films = { film: 512, idle: 64 }
+    const { node, refs, disk, connect } = await openTv(t, films, { streamServer: true })
+    const { film, idle } = refs
+    const core = await node.blobCore(film.blobs)
+    await core.clear(256, 512)
+    core.emit('append') // the engine counts the blocks again
+    await sleep(200)
+    const player = await openWebPlayer(t, node, film)
+    const close = await readHttp(node, film, 0, 48)
+    await close()
+    const { position } = node.blobServer.trimPosition(film.blobs)
+    const before = await held(node, film, 48)
+    disk.free = 900 * MiB
+    t.after(connect())
+    player.place = 400 * BLOB_BLOCK_SIZE
+    await withoutRoom(async () => {
+      player.send({ cmd: 'prewarmSeek', time: 60 })
+      await player.eval('seekPrewarm.promise')
+    })
+    for (let i = 0; i < 20 && (await held(node, idle)) > 0; i++) await sleep(1000)
+    assert.equal(await held(node, idle), 0, 'the pass ran')
+    await node.enforceCacheCeiling() // to the end of that pass
+    assert.equal(await held(node, film, 48), before, 'the film that nobody watched yet')
+    assert.equal(
+      node.blobServer.trimPosition(film.blobs).position,
+      position,
+      'the viewer did not move'
+    )
+  }
+)
+
+test('a click after the hover moves the place', { timeout: 60_000 }, async (t) => {
+  const { node, refs } = await openTv(t, { film: 512 }, { streamServer: true })
+  const { film } = refs
+  const player = await openWebPlayer(t, node, film)
+  const close = await readHttp(node, film, 0, 48)
+  await close()
+  const place = () => node.blobServer.trimPosition(film.blobs).position
+  const before = place()
+  player.place = 300 * BLOB_BLOCK_SIZE
+  player.send({ cmd: 'prewarmSeek', time: 60 })
+  await player.eval('seekPrewarm.promise')
+  assert.equal(player.eval('seekPrewarm.ready'), true, 'the worker holds the data')
+  while (node.blobServer.activeStreams > 0) await sleep(10)
+  assert.equal(place(), before, 'a hover is no place')
+  player.send({ cmd: 'seek', seq: 2, time: 60, videoStream: 0, audioStream: -1, subStream: -1 })
+  for (let i = 0; i < 200 && place() <= before; i++) await sleep(20)
+  assert.ok(place() >= player.place, `the viewer is at ${place()}`)
+})
 
 // A player reads the end of the film for its index: after the header when it starts, or later when it seeks. The app's
 // own pass runs next.

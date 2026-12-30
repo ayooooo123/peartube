@@ -3101,7 +3101,7 @@ function albumCover (t) {
 async function flacPicture (e) {
   const url = resolveStreamUrl(e.streamUrl)
   const read = async (at, n) => {
-    const r = await fetch(url, { headers: { range: 'bytes=' + at + '-' + (at + n - 1) } })
+    const r = await fetch(url, { headers: asideHeaders(url, at, at + n - 1) })
     // Anything but a range reply would be the whole file.
     if (r.status !== 206) { if (r.body) r.body.cancel(); return new Uint8Array(0) }
     return new Uint8Array(await r.arrayBuffer())
@@ -7822,7 +7822,7 @@ const NO_RELAY = 'Could not reach the relay'
 async function whyUnplayable (err, src) {
   if (err && err.code === 3) return 'The file is damaged and could not be decoded'
   let res
-  try { res = await fetch(src, { headers: { range: 'bytes=0-0' } }) } catch { return NO_RELAY }
+  try { res = await fetch(src, { headers: asideHeaders(src, 0, 0) }) } catch { return NO_RELAY }
   if (res.body) res.body.cancel().catch(() => {})
   if (res.status === 404) return 'The relay does not have this file'
   if (!res.ok) return 'The relay could not send this file (' + res.status + ')'
@@ -11839,6 +11839,15 @@ function resolveStreamUrl (rawUrl) {
   } catch {
     return rawUrl
   }
+}
+
+// For a read that is not where the viewer is: asideHeaders in web/assets/player-worker.js says why.
+function asideHeaders (url, start, end) {
+  const headers = { range: 'bytes=' + start + '-' + end }
+  try {
+    if (new URL(url, location.href).origin === location.origin) headers['x-peartube-probe'] = 'index'
+  } catch {}
+  return headers
 }
 
 // GPU BT.709 / BT.601 / BT.2020 YUV420P WebGL renderer: uploads planar Y/U/V straight to textures in ~0.15ms with zero CPU color conversion.

@@ -57,7 +57,7 @@ function decodeRequest(req) {
     const info = {
       head: req.method === 'HEAD',
       probe: req.headers['x-peartube-probe'] === '1',
-      index: req.headers['x-peartube-probe'] === 'index', // the web player reads the film's index, it plays nothing
+      index: req.headers['x-peartube-probe'] === 'index', // the web player reads away from the viewer, as for the index
       range: parseRange(req.headers.range),
       token: null,
       key: null,

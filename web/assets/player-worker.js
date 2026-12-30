@@ -507,7 +507,7 @@ async function readPrewarmStream (sp, reader, myOpenGen) {
 async function drainSeekPrewarm (sp, clusterOff, end, myOpenGen) {
   try {
     const r = await fetch(streamUrl, {
-      headers: { Range: 'bytes=' + clusterOff + '-' + end },
+      headers: asideHeaders(streamUrl, clusterOff, end),
       priority: 'high',
       signal: sp.ctl.signal
     })
@@ -551,7 +551,7 @@ function startPrewarm (url) {
     if (prewarmCache && prewarmCache.ctl === ctl) abortPrewarm()
   }, 25000)
   const responsePromise = fetch(url, {
-    headers: { Range: 'bytes=0-' + (STREAM_BLOCK - 1) },
+    headers: asideHeaders(url, 0, STREAM_BLOCK - 1),
     priority: 'low',
     signal: ctl.signal
   }).catch(() => null)
@@ -610,9 +610,10 @@ async function readResponseWithWatchdog (r, wd, entry, myOpenGen) {
   return total > 0 ? (parts.length === 1 ? parts[0] : concatChunks(parts, total)) : null
 }
 
-// Tells the relay that a read is for the film's index, so its cache does not take it for the viewer's place. Not on
+// Tells the relay that a read is not where the viewer is (the index, the header, a hover on the seek bar), so its cache
+// does not take it for the viewer's place. The viewer's own reads and the read-ahead from them stay unmarked. Not on
 // another origin: there the header needs a CORS preflight, which a server may refuse.
-function indexHeaders (url, start, end) {
+function asideHeaders (url, start, end) {
   const headers = { Range: 'bytes=' + start + '-' + end }
   try {
     if (new URL(url, self.origin).origin === self.origin) headers['x-peartube-probe'] = 'index'
@@ -649,7 +650,7 @@ function startDeferredTailFetch (highPriority) {
         const reqT0 = performance.now()
         try {
           const r = await fetch(streamUrl, {
-            headers: indexHeaders(streamUrl, offset, end),
+            headers: asideHeaders(streamUrl, offset, end),
             priority: 'high',
             signal: attemptCtl.signal
           })
@@ -993,7 +994,7 @@ async function runAsyncSubBackfill (seq, subStream, curTime, offset, len) {
   const endByte = Math.floor(offset) + Math.floor(len) - 1
   try {
     const res = await fetch(streamUrl, {
-      headers: { Range: 'bytes=' + Math.floor(offset) + '-' + endByte },
+      headers: asideHeaders(streamUrl, Math.floor(offset), endByte),
       signal: ctl.signal
     })
     if (!res || (!res.ok && res.status !== 206)) {
@@ -1089,7 +1090,7 @@ function lookupCachedCue (targetSecs) {
 
 async function fetchCueSlice (url, start, end, signal) {
   const r = await fetch(url, {
-    headers: indexHeaders(url, start, end - 1),
+    headers: asideHeaders(url, start, end - 1),
     priority: 'high',
     signal
   })
@@ -2960,7 +2961,7 @@ async function fetchTailProbe (url, totalLen, seq) {
   const timer = setTimeout(() => { try { ctl.abort() } catch {} }, 1200)
   try {
     const r = await fetch(url, {
-      headers: { Range: 'bytes=' + start + '-' + (totalLen - 1) },
+      headers: asideHeaders(url, start, totalLen - 1),
       priority: 'high',
       signal: ctl.signal
     })
@@ -3076,7 +3077,8 @@ async function probeStream (url, wasmPromise, startAt = 0) {
     if (!response || (response.status !== 200 && response.status !== 206)) {
       ctl = new AbortController()
       response = await fetch(url, {
-        headers: { Range: 'bytes=0-' },
+        // A start in the middle reads only the header here.
+        headers: startAt > 0 ? asideHeaders(url, 0, '') : { Range: 'bytes=0-' },
         priority: 'high',
         signal: ctl.signal
       })
@@ -3218,7 +3220,7 @@ async function probeStream (url, wasmPromise, startAt = 0) {
       }).catch(() => null)
     } else if (cuesSpan > 0 && cuesSpan <= DEFER_TAIL_MAX_SPAN) {
       es.cuePromise = fetch(url, {
-        headers: { Range: 'bytes=' + cuesStart + '-' + (streamLen - 1) },
+        headers: asideHeaders(url, cuesStart, streamLen - 1),
         priority: 'high',
         signal: cueCtl.signal
       }).then(async r => {
@@ -3464,7 +3466,11 @@ function readAtSync (offset, dstPtr, len) {
         void err
       }
       xhr.responseType = 'arraybuffer'
-      xhr.setRequestHeader('Range', 'bytes=' + fetchStart + '-' + fetchEnd)
+      // Opening and seeking read the header and the index. The stream at the new place is a read of its own.
+      const headers = inSeekProbe || !configured
+        ? asideHeaders(streamUrl, fetchStart, fetchEnd)
+        : { Range: 'bytes=' + fetchStart + '-' + fetchEnd }
+      for (const name in headers) xhr.setRequestHeader(name, headers[name])
       xhr.send()
       if (xhr.status >= 400 && xhr.status < 500) break
       const statusOk = xhr.status === 206 || (xhr.status === 200 && fetchStart === 0)

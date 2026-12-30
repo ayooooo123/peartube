@@ -717,6 +717,137 @@ test('two quick clicks leave the place at the second', { timeout: 60_000 }, asyn
   assert.ok(Math.abs(place() - player.place) <= 1, `the viewer is at ${place()}`)
 })
 
+// Watched to 160 MiB, then a click back to 24 MiB, where the page has the data and the relay and its peers do not.
+async function clickBackToLostPart(t) {
+  const { node, refs, disk } = await openTv(t, { film: 512 }, { streamServer: true })
+  const { film } = refs
+  const core = await node.blobCore(film.blobs)
+  const player = await openWebPlayer(t, node, film)
+  const close = await readHttp(node, film, 0, 320)
+  await close()
+  await core.clear(48, 56)
+  core.emit('append') // the engine counts the blocks again
+  player.eval('wasm.pt_cache_block_state = () => 0x80200000 | 0')
+  player.place = 48 * BLOB_BLOCK_SIZE
+  player.send({ cmd: 'seek', seq: 2, time: 60, videoStream: 0, audioStream: -1, subStream: -1 })
+  const { blobServer } = node
+  const place = () => blobServer.trimPosition(film.blobs).position
+  for (let i = 0; i < 100 && place() !== player.place; i++) await sleep(20)
+  assert.equal(place(), player.place, 'the relay knows of the click')
+  return {
+    node,
+    film,
+    place,
+    // Waits for the end of the worker's own request, which nobody can answer.
+    async given(open) {
+      for (let i = 0; i < 100 && blobServer.activeStreams > open; i++) await sleep(50)
+      assert.equal(blobServer.activeStreams, open, 'the relay waits no longer')
+    },
+    async trim() {
+      disk.free = 1900 * MiB
+      for (let i = 0; i < 4; i++) await node.enforceCacheCeiling()
+      assert.ok((await core.count(0, 48)) < 48, 'the pass ran')
+      return core.count(56, 160)
+    }
+  }
+}
+
+test('a click on a lost part keeps the place while the page plays from memory', async (t) => {
+  const { given, place, trim } = await clickBackToLostPart(t)
+  await given(0)
+  assert.equal(place(), 48 * BLOB_BLOCK_SIZE, 'the viewer is where the click was')
+  assert.equal(await trim(), 104, 'what the viewer watches next')
+})
+
+test('a click on a lost part lets the place move on with the viewer', async (t) => {
+  const { node, film, given, place, trim } = await clickBackToLostPart(t)
+  const close = await readHttp(node, film, 56, 244)
+  await given(1)
+  assert.ok(place() >= 300 * BLOB_BLOCK_SIZE, `the viewer is at ${place()}`)
+  assert.equal(await trim(), 0, 'what was watched makes room')
+  await close()
+})
+
+// The first click is far ahead of the second, and its request ends last.
+for (const [what, here] of [
+  ['got nothing', false],
+  ['got data', true]
+]) {
+  test(`an older request that ${what} does not take the place back`, async (t) => {
+    const { node, refs } = await openTv(t, { film: 512 }, { streamServer: true })
+    const { film } = refs
+    const core = await node.blobCore(film.blobs)
+    if (!here) await core.clear(200, 208)
+    const { blobServer } = node
+    let close = null
+    if (here) {
+      close = await readHttp(node, film, 200, 1)
+      await sleep(500) // it is full: the relay gives it no more
+    } else {
+      const from = 200 * BLOB_BLOCK_SIZE
+      const headers = { range: `bytes=${from}-${from}` }
+      const req = http.get(node.streamUrl(film), { headers, agent: false })
+      req.on('error', () => {})
+      close = () => req.destroy()
+      while (blobServer.activeStreams === 0) await sleep(10)
+    }
+    const at = 48 * BLOB_BLOCK_SIZE
+    assert.equal(await ask(node, film, `${at}-${at}`), 1)
+    await close()
+    while (blobServer.activeStreams > 0) await sleep(10)
+    assert.equal(blobServer.trimPosition(film.blobs).position, at + 1, 'the second click')
+  })
+}
+
+test('a long read that ends after a short one says where the viewer is', async (t) => {
+  const { node, refs } = await openTv(t, { film: 512 }, { streamServer: true })
+  const { film } = refs
+  const { blobServer } = node
+  const place = () => blobServer.trimPosition(film.blobs).position
+  const headers = { range: 'bytes=0-' }
+  const res = await new Promise((resolve, reject) => {
+    const req = http.get(node.streamUrl(film), { headers, agent: false }, resolve)
+    req.once('error', reject)
+  })
+  res.on('error', () => {})
+  let got = 0
+  let end = 100 * BLOB_BLOCK_SIZE
+  res.on('data', (chunk) => {
+    got += chunk.length
+    if (got >= end) res.pause()
+  })
+  while (got < end) await sleep(10)
+  // A second reader far behind holds the place back while both are open.
+  const at = 40 * BLOB_BLOCK_SIZE
+  const close = await readHttp(node, film, 40, 1)
+  assert.ok(place() >= at && place() < end, `the earlier of the two, not ${place()}`)
+  await close()
+  end = 200 * BLOB_BLOCK_SIZE
+  res.resume()
+  while (got < end) await sleep(10)
+  res.destroy()
+  while (blobServer.activeStreams > 0) await sleep(10)
+  assert.ok(place() >= end, `the viewer is at ${place()}`)
+})
+
+test('a film opened while the first pass of a start runs is kept', async (t) => {
+  const { node, refs, disk } = await openTv(t, { one: 48, two: 48 })
+  const { clear } = Hypercore.prototype
+  let opened = null
+  t.mock.method(Hypercore.prototype, 'clear', async function (...args) {
+    if (!opened) {
+      opened = refs.one.blobs === this.key.toString('hex') ? refs.two : refs.one
+      await node.blobCore(opened.blobs)
+    }
+    return clear.apply(this, args)
+  })
+  disk.free = 900 * MiB
+  await node.enforceCacheCeiling()
+  const other = opened === refs.one ? refs.two : refs.one
+  assert.equal(await held(node, other), 0, 'the pass ran')
+  assert.equal(await held(node, opened), 48, 'the film that was opened')
+})
+
 // A player reads the end of the film for its index: after the header when it starts, or later when it seeks. The app's
 // own pass runs next.
 const end = `${512 * BLOB_BLOCK_SIZE - 4096}-`

@@ -97,7 +97,7 @@ export async function createBlobs(ctx) {
     }, 2000)
     lruTimer.unref?.()
   }
-  let touchSeq = 0
+  let touchSeq = 1 // the order of a pass that starts before the first touch; 0 is no order
   const lastTouchedSeq = new Map()
   function touchCached(hex) {
     if (!hex || ctx.life.closing) return

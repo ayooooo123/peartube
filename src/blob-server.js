@@ -8,33 +8,11 @@ import HypercoreId from 'hypercore-id-encoding'
 import hypercoreCrypto from 'hypercore-crypto'
 import ByteStream from 'hypercore-byte-stream'
 import b4a from 'b4a'
+import { blobSpecEncoding } from './media-session.js'
 import { BLOB_BLOCK_SIZE, isUniform512 } from './protocol.js'
 import { requestPlays } from './stream-trim.js'
 
 const noop = () => {}
-
-const blobId = {
-  preencode(state, b) {
-    c.uint.preencode(state, b.blockOffset)
-    c.uint.preencode(state, b.blockLength)
-    c.uint.preencode(state, b.byteOffset)
-    c.uint.preencode(state, b.byteLength)
-  },
-  encode(state, b) {
-    c.uint.encode(state, b.blockOffset)
-    c.uint.encode(state, b.blockLength)
-    c.uint.encode(state, b.byteOffset)
-    c.uint.encode(state, b.byteLength)
-  },
-  decode(state) {
-    return {
-      blockOffset: c.uint.decode(state),
-      blockLength: c.uint.decode(state),
-      byteOffset: c.uint.decode(state),
-      byteLength: c.uint.decode(state)
-    }
-  }
-}
 
 function parseRange(raw) {
   if (!raw || !raw.startsWith('bytes=')) return null
@@ -69,7 +47,8 @@ function decodeRequest(req) {
     for (const part of req.url.slice(qAt + 1).split('&')) {
       if (part.startsWith('token=')) info.token = part.slice(6)
       else if (part.startsWith('key=')) info.key = HypercoreId.decode(part.slice(4))
-      else if (part.startsWith('blob=')) info.blob = c.decode(blobId, z32.decode(part.slice(5)))
+      else if (part.startsWith('blob='))
+        info.blob = c.decode(blobSpecEncoding, z32.decode(part.slice(5)))
       else if (part.startsWith('type=')) info.type = decodeURIComponent(part.slice(5))
     }
     if (!info.key || !info.blob) return null
@@ -109,7 +88,8 @@ export function createBlobRangeServer(store, opts = {}) {
   const activeStreams = new Set()
   const opening = new Set() // requests whose film is not open yet: { hex, position }
   const progress = new Map() // hex -> farthest byte read
-  const stoppedAt = new Map() // hex -> where the last player of a film stopped
+  const stoppedAt = new Map() // hex -> where the last player of a film stopped: { position, turn }
+  let turns = 0 // orders the requests by their arrival, or by the last data they gave
   let listeningPromise = null
   let closingPromise = null
   let suspended = false
@@ -145,7 +125,7 @@ export function createBlobRangeServer(store, opts = {}) {
     // An arriving request may still be refused: it can only hold the trim back. Without a player: null.
     trimPosition(hex) {
       const live = [...activeStreams].some((rec) => rec.hex === hex && rec.plays)
-      const stopped = live ? undefined : stoppedAt.get(hex)
+      const stopped = live ? undefined : stoppedAt.get(hex)?.position
       if (!live && stopped === undefined) return null
       return { position: Math.min(stopped ?? Infinity, ...server.readPositions(hex)), live }
     },
@@ -185,7 +165,7 @@ export function createBlobRangeServer(store, opts = {}) {
           ? ''
           : `:${linkPort}`
       const k = typeof key === 'string' ? key : HypercoreId.encode(key)
-      const b = z32.encode(c.encode(blobId, blob))
+      const b = z32.encode(c.encode(blobSpecEncoding, blob))
       const t = encodeURIComponent(mime)
       const tok = token ? `&token=${token}` : ''
       return `${protocol}://${linkHost}${portPart}/?key=${k}&blob=${b}&type=${t}${tok}`
@@ -272,7 +252,8 @@ export function createBlobRangeServer(store, opts = {}) {
     const from = range?.suffix > 0 ? blob.byteLength - range.suffix : range?.start
     const request = {
       hex: b4a.toString(info.key, 'hex'),
-      position: info.probe || info.head ? undefined : Math.max(0, from || 0)
+      position: info.probe || info.head ? undefined : Math.max(0, from || 0),
+      turn: ++turns
     }
     opening.add(request)
     info.request = request
@@ -500,21 +481,26 @@ export function createBlobRangeServer(store, opts = {}) {
       plays: plays(),
       // Also of a look at the end: it can only hold a trim back.
       position: info.probe ? undefined : start,
+      turn: info.request.turn,
       abort: () => cleanup(true)
     }
     activeStreams.add(streamRec)
     let served = 0
     // A refused request counts too: only a trim behind the place it asked for makes room for the next try. Asked again
-    // here: a player with several requests open has reached this one only now.
+    // here: a player with several requests open has reached this one only now. One byte is the web player's note of
+    // where it landed (tellPlace): it counts without an answer. A request that ends late never replaces a newer place.
     const leave = () => {
-      if (!activeStreams.delete(streamRec) || !(served > 0 || refused)) return
-      if (streamRec.plays || plays()) stoppedAt.set(hex, streamRec.position)
+      if (!activeStreams.delete(streamRec) || !(served > 0 || refused || length === 1)) return
+      const { position, turn } = streamRec
+      if (turn < stoppedAt.get(hex)?.turn) return
+      if (streamRec.plays || plays()) stoppedAt.set(hex, { position, turn })
     }
     advanceWindow()
 
     rs.on('data', (chunk) => {
       chunksRead++
       served += chunk.byteLength
+      streamRec.turn = ++turns
       // The ceiling keeps a window around `position` and trims behind it when one film alone exceeds the budget.
       if (!info.probe) streamRec.position = start + served
       if (streamRec.plays) progress.set(hex, Math.max(progress.get(hex) || 0, streamRec.position))

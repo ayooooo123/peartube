@@ -263,6 +263,7 @@ function openLanding() {
     }
   })
   env.selfObj.origin = 'http://127.0.0.1'
+  env.evalInWorker(`streamUrl = 'http://127.0.0.1/v1/blob?key=a&blob=b'`)
   env.sandbox.URL = URL
   env.wasm = env.sandbox.__wasm
   env.setHintOffset(LAND)
@@ -309,6 +310,19 @@ test('every start and seek tells the relay once where it landed', async () => {
       env.evalInWorker('pump()')
       assert.equal(env.reads.filter((r) => r.from === r.to).length, bytes.length, `${name}: once`)
     }
+  }
+})
+
+test('the place goes to the relay only for its own films', async () => {
+  for (const [path, asks] of [
+    ['/v1/blob?key=a&blob=b', 1],
+    ['/v1/external/stream/token', 0]
+  ]) {
+    const env = openLanding()
+    env.evalInWorker(`streamUrl = 'http://127.0.0.1${path}'`)
+    cached(env)
+    await env.land('seek', 2)
+    assert.equal(env.reads.filter((r) => r.from === r.to).length, asks, path)
   }
 })
 

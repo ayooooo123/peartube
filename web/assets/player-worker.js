@@ -630,12 +630,15 @@ function noteViewerRead (start) {
 
 // Hovers and seek probes are marked, so a landing served from memory would leave the relay at the old place. One byte
 // at the landing tells it, unless a read of the viewer's own began there. An unknown landing waits for the first pump.
+// Only the relay's own films: another source keeps no place, and may answer one byte with the whole film. Not for
+// long: while the relay waits for a byte that nobody has, it holds the place there, though the viewer plays on.
 function tellPlace (off) {
   if (!(off >= 0 && off < streamLen)) return
   const told = landingReads?.some(start => start <= off && off < start + STREAM_BLOCK)
   landingReads = null
-  if (told) return
-  placeCtl = new AbortController()
+  if (told || !streamUrl.startsWith(self.origin + '/v1/blob?')) return
+  const ctl = placeCtl = new AbortController()
+  setTimeout(() => ctl.abort(), 2000)
   fetch(streamUrl, { headers: { Range: 'bytes=' + off + '-' + off }, priority: 'low', signal: placeCtl.signal })
     .then(r => r.arrayBuffer())
     .catch(() => {})

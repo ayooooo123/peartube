@@ -95,6 +95,7 @@ class VideoPageTest {
             @Volatile var playsAgain = true
             @Volatile var opened = 0L
             @Volatile var read = 0L
+            @Volatile var reads = 0
 
             @JvmStatic @Implementation fun __staticinitialize__() {}
             // The proof also exercises the old five-argument call.
@@ -116,6 +117,7 @@ class VideoPageTest {
             // Leave aspect unknown: Robolectric's SurfaceHolder has no decoded frame for PixelCopy.
             @JvmStatic @Implementation fun state(handle: Long): String {
                 read = handle
+                reads++
                 return if (position == 0L && error == null) {
                     """{"positionMs":0,"playing":false,"buffering":true,"ended":false,"tracks":[]}"""
                 } else """{
@@ -339,6 +341,14 @@ class VideoPageTest {
 
     /** Plays the first of two films to its end, then picks a chapter while the next film is offered. */
     private fun endThenPickAChapter(playsAgain: Boolean) {
+        endWithANextFilm(playsAgain)
+        action("2 Second part").performSemanticsAction(SemanticsActions.OnClick)
+        assertEquals(60_000L, Player.position)
+        settle(8_000)
+    }
+
+    /** Plays the first of two films to its end, with the chapters open. */
+    private fun endWithANextFilm(playsAgain: Boolean = true) {
         show()
         Player.playsAgain = playsAgain
         ReflectionHelpers.getField<MutableStateFlow<VideoQueueState>>(model, "_videoQueue").value = VideoQueueState(
@@ -353,9 +363,36 @@ class VideoPageTest {
         Player.ended = true
         settle(600)
         rule.onNode(hasText("Play Now")).assertExists()
-        action("2 Second part").performSemanticsAction(SemanticsActions.OnClick)
-        assertEquals(60_000L, Player.position)
-        settle(8_000)
+    }
+
+    /** Runs the clock until the app reads the player once more. Returns the time that took. */
+    private fun stepToTheNextRead(): Int {
+        val before = Player.reads
+        var ms = 0
+        while (Player.reads == before && ms < 300) {
+            rule.mainClock.advanceTimeBy(1, ignoreFrameDuration = true)
+            ms++
+        }
+        assertEquals("The app must read the player once", before + 1, Player.reads)
+        return ms
+    }
+
+    @Test fun aReplayThatOnlyTheEndOfTheCountdownSeesStillEndsAgain() {
+        endWithANextFilm()
+        rule.mainClock.autoAdvance = false
+        val last = rule.onNode(hasText("UP NEXT IN 1s"))
+        repeat(500) { if (runCatching { last.assertExists() }.isFailure) rule.mainClock.advanceTimeByFrame() }
+        last.assertExists()
+        rule.mainClock.advanceTimeBy(800, ignoreFrameDuration = true)
+        // The film plays between a sample and the last check of the countdown, and ends before the next sample.
+        stepToTheNextRead()
+        Player.ended = false
+        assertTrue("The countdown must check before the next sample", stepToTheNextRead() < 250)
+        Player.ended = true
+        assertEquals("The film that plays again must stay", 0, model.videoQueue.value.currentIndex)
+        rule.mainClock.autoAdvance = true
+        settle(10_000)
+        assertEquals("The second end must offer the next film too", 1, model.videoQueue.value.currentIndex)
     }
 
     @Test fun aSeekAfterTheEndKeepsTheFilmUntilItEndsAgain() {

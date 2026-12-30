@@ -381,12 +381,16 @@ test(
       t,
       'mb:testunanswered:s01e01'
     )
-    for (const node of nodes) await node.suspend()
+    // The nodes ignore requests but keep their ports. A freed port can go to a node of another test, which answers.
+    for (const { io } of nodes) t.mock.method(io, 'onrequest', () => {})
     cut()
     read()
     assert.equal((await settled()).lookedUpAt, undefined, 'nobody was asked, so nothing is known')
 
-    for (const node of nodes) await node.resume()
+    for (const { io } of nodes) io.onrequest.mock.restore()
+    // The viewer can have dropped the silent nodes from its table. An answer puts them back.
+    for (const node of nodes)
+      await viewer.swarm.dht.ping({ host: '127.0.0.1', port: node.address().port })
     await seeder.close()
     const base = Date.now()
     lookUpLater(t, viewer, pub.blobs, 6_000)

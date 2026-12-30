@@ -56,6 +56,21 @@ export function requestPlays({ probe, index, range }, { total, start, length }, 
   return !isTailProbe({ total, start, length }) || start <= place + 2 * 1024 * 1024
 }
 
+// Another core with the same file can serve a film: the one whose reader gave data last. `recs` are the readers now and
+// the places where players stopped.
+export function lastServedFrom(film, recs) {
+  const readers = recs.filter((rec) => rec.film === film && rec.position >= 0)
+  return readers.sort((a, b) => b.turn - a.turn)[0]?.hex || film
+}
+
+// A film without a place is trimmed as one that nobody played since the start.
+const MAX_PLACES = 500
+export function rememberPlace(places, place) {
+  places.delete(place.hex)
+  places.set(place.hex, place)
+  if (places.size > MAX_PLACES) places.delete(places.keys().next().value)
+}
+
 // A disk inside the reserve trims every three seconds instead of every fifteen.
 export function trimDue(free, sinceLastMs) {
   return sinceLastMs >= (free < STREAM_RESERVE_BYTES ? 3000 : EVICT_EVERY_MS)

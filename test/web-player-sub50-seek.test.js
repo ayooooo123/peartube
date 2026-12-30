@@ -189,8 +189,8 @@ function loadWorkerSandbox({ fetchImpl, xhrFactory } = {}) {
   }
 }
 
-// Every way a start or seek can land. [what serves the target, what the relay hears, the setup]. `byte`: one byte at
-// the target. `read`: the read that fetches the target says it, so no second one is sent.
+// Every way a start or seek can land. [what serves the target, what the relay hears, the setup]. `note`: a message with
+// the target. `read`: the read that fetches the target says it, so no note is sent.
 const MiB = 1024 * 1024
 const LAND = 40 * MiB + 300 * 1024
 const cached = (env) => (env.wasm.pt_cache_block_state = () => 0x80200000 | 0)
@@ -210,14 +210,14 @@ const mp4 = (env, step) => {
   }
 }
 const landings = [
-  ['a finished hover', 'byte', (env) => env.hover()],
-  ['a finished hover, main stream', 'byte', (env) => (stream(env), env.hover())],
-  ['a hover that still loads', 'byte', (env) => ((env.endless = true), env.hover())],
-  ['the block cache', 'byte', cached],
+  ['a finished hover', 'note', (env) => env.hover()],
+  ['a finished hover, main stream', 'note', (env) => (stream(env), env.hover())],
+  ['a hover that still loads', 'note', (env) => ((env.endless = true), env.hover())],
+  ['the block cache', 'note', cached],
   ['the block cache, main stream', 'read', (env) => (stream(env), cached(env))],
   [
     'a blocking read of the seek',
-    'byte',
+    'note',
     (env) => {
       cached(env)
       env.wasm.pt_seek_ex = env.wasm.pt_seek = () =>
@@ -226,7 +226,7 @@ const landings = [
   ],
   ['a seek burst', 'read', () => {}],
   ['the main stream', 'read', stream],
-  ['an MP4 in the block cache', 'byte', (env) => (cached(env), mp4(env))],
+  ['an MP4 in the block cache', 'note', (env) => (cached(env), mp4(env))],
   [
     'an MP4 that is read',
     'read',
@@ -236,13 +236,13 @@ const landings = [
 
 function openLanding() {
   const reads = []
-  const note = (headers, signal) => {
-    const [, from, to] = /^bytes=(\d+)-(\d*)$/.exec(headers.Range)
-    reads.push({ from: +from, to: +to, mark: headers['x-peartube-probe'], signal })
+  const record = (headers, method) => {
+    const [, from] = /^bytes=(\d+)-/.exec(headers.Range)
+    reads.push({ from: +from, mark: headers['x-peartube-probe'], method })
   }
   const env = loadWorkerSandbox({
-    fetchImpl: async (_url, { headers, signal }) => {
-      note(headers, signal)
+    fetchImpl: async (_url, { headers, method }) => {
+      record(headers, method)
       let left = env.endless ? 1 : 0
       const read = () =>
         left-- > 0
@@ -256,7 +256,7 @@ function openLanding() {
       this.open = () => {}
       this.setRequestHeader = (name, value) => (headers[name] = value)
       this.send = () => {
-        note(headers)
+        record(headers)
         this.status = 206
         this.response = new ArrayBuffer(4096)
       }
@@ -278,8 +278,10 @@ function openLanding() {
     })
     await new Promise((resolve) => setTimeout(resolve, 5))
     env.evalInWorker('pump()')
+    await new Promise((resolve) => setImmediate(resolve))
   }
   env.reads = reads
+  env.notes = () => reads.filter((r) => r.mark === 'place')
   return env
 }
 
@@ -294,21 +296,18 @@ test('every start and seek tells the relay once where it landed', async () => {
       const env = openLanding()
       await setup(env)
       await env.land(cmd, 2, opts)
-      const own = env.reads.filter((r) => !r.mark)
-      const bytes = own.filter((r) => r.from === r.to)
-      assert.deepEqual(
-        bytes.map((r) => r.from),
-        heard === 'byte' ? [LAND] : [],
-        name
-      )
+      const told = [{ from: LAND, mark: 'place', method: 'HEAD' }]
+      assert.deepEqual(env.notes(), heard === 'note' ? told : [], name)
       if (heard === 'read') {
+        const own = env.reads.filter((r) => !r.mark)
         assert.ok(
           own.some((r) => r.from <= LAND && r.from > LAND - 2 * MiB),
           `${name} reads the target`
         )
       }
       env.evalInWorker('pump()')
-      assert.equal(env.reads.filter((r) => r.from === r.to).length, bytes.length, `${name}: once`)
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.equal(env.notes().length, heard === 'note' ? 1 : 0, `${name}: once`)
     }
   }
 })
@@ -322,24 +321,8 @@ test('the place goes to the relay only for its own films', async () => {
     env.evalInWorker(`streamUrl = 'http://127.0.0.1${path}'`)
     cached(env)
     await env.land('seek', 2)
-    assert.equal(env.reads.filter((r) => r.from === r.to).length, asks, path)
+    assert.equal(env.notes().length, asks, path)
   }
-})
-
-test('a newer seek drops the place of the older one', async () => {
-  const env = openLanding()
-  cached(env)
-  await env.land('seek', 2)
-  env.setHintOffset(20 * MiB)
-  await env.land('seek', 3)
-  const bytes = env.reads.filter((r) => r.from === r.to)
-  assert.deepEqual(
-    bytes.map((r) => [r.from, r.signal.aborted]),
-    [
-      [LAND, true],
-      [20 * MiB, false]
-    ]
-  )
 })
 
 test('the page marks its own reads of a file, only for its own origin', async () => {

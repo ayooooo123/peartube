@@ -243,7 +243,7 @@ let deferredTailCtl = null
 let continuousStream = null
 // Where the viewer's own reads began since a start or seek; null once the relay knows the landing.
 let landingReads = null
-let placeCtl = null
+let placeNote = Promise.resolve()
 let lastReadOff = 0
 let mkvMeta = null
 let binaryCueCache = { gen: -1, cues: [], ranges: [] }
@@ -628,20 +628,18 @@ function noteViewerRead (start) {
   landingReads?.push(start)
 }
 
-// Hovers and seek probes are marked, so a landing served from memory would leave the relay at the old place. One byte
-// at the landing tells it, unless a read of the viewer's own began there. An unknown landing waits for the first pump.
-// Only the relay's own films: another source keeps no place, and may answer one byte with the whole film. Not for
-// long: while the relay waits for a byte that nobody has, it holds the place there, though the viewer plays on.
+// Hovers and seek probes are marked, so a landing served from memory would leave the relay at the old place. This note
+// tells it, unless a read of the viewer's own began there. An unknown landing waits for the first pump. Only the
+// relay's own films: another source keeps no place. HEAD: a relay that does not know the mark gives and reads no data.
 function tellPlace (off) {
   if (!(off >= 0 && off < streamLen)) return
   const told = landingReads?.some(start => start <= off && off < start + STREAM_BLOCK)
   landingReads = null
   if (told || !streamUrl.startsWith(self.origin + '/v1/blob?')) return
-  const ctl = placeCtl = new AbortController()
-  setTimeout(() => ctl.abort(), 2000)
-  fetch(streamUrl, { headers: { Range: 'bytes=' + off + '-' + off }, priority: 'low', signal: placeCtl.signal })
-    .then(r => r.arrayBuffer())
-    .catch(() => {})
+  const url = streamUrl
+  const headers = { Range: 'bytes=' + off + '-' + off, 'x-peartube-probe': 'place' }
+  // One at a time: the relay takes the note that arrives last.
+  placeNote = placeNote.then(() => fetch(url, { method: 'HEAD', headers })).catch(() => {})
 }
 
 function startDeferredTailFetch (highPriority) {
@@ -2127,7 +2125,6 @@ function pumpParallelAheadBlocks (anchorBlock) {
 function abortWorkerPrefetch () {
   fetchGen++
   landingReads = []
-  placeCtl?.abort()
   const hadStream = abortContinuousStream()
   const hadAny = hadStream || workerInFlight.size > 0
   if (hadAny) pendingAbortFlush = true

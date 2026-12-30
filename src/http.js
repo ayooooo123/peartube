@@ -1253,8 +1253,9 @@ export function createApi(state) {
       }
       if (res.destroyed) return
       const headers = req.headers.range ? { range: req.headers.range } : {}
-      // The web player marks the reads that are not where the viewer is. `1` is only for the relay's own reads.
-      if (req.headers['x-peartube-probe'] === 'index') headers['x-peartube-probe'] = 'index'
+      // The web player marks reads away from the viewer, and notes of the viewer's place. `1` is the relay's own mark.
+      const mark = req.headers['x-peartube-probe']
+      if (mark === 'index' || mark === 'place') headers['x-peartube-probe'] = mark
       const up = httpRequest(
         {
           host: blobHost(),

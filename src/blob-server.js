@@ -10,7 +10,7 @@ import ByteStream from 'hypercore-byte-stream'
 import b4a from 'b4a'
 import { blobSpecEncoding } from './media-session.js'
 import { BLOB_BLOCK_SIZE, isUniform512 } from './protocol.js'
-import { requestPlays } from './stream-trim.js'
+import { lastServedFrom, rememberPlace, requestPlays } from './stream-trim.js'
 
 const noop = () => {}
 
@@ -88,7 +88,9 @@ export function createBlobRangeServer(store, opts = {}) {
   const activeStreams = new Set()
   const opening = new Set() // requests whose film is not open yet: { hex, position }
   const progress = new Map() // hex -> farthest byte read
-  const stoppedAt = new Map() // hex -> where the last player of a film stopped: { start, position, turn }
+  // hex -> where the last player of a film stopped: { film, hex, start, position, turn }. `film` is the core that was
+  // asked for, `hex` the one that served it.
+  const stoppedAt = new Map()
   let turns = 0 // orders the requests by their arrival, or by the last data they gave
   let listeningPromise = null
   let closingPromise = null
@@ -250,10 +252,21 @@ export function createBlobRangeServer(store, opts = {}) {
     }
     const { range, blob } = info
     const from = range?.suffix > 0 ? blob.byteLength - range.suffix : range?.start
+    const film = b4a.toString(info.key, 'hex')
     const request = {
-      hex: b4a.toString(info.key, 'hex'),
+      film,
+      hex: film,
       position: info.probe || info.head ? undefined : Math.max(0, from || 0),
       turn: ++turns
+    }
+    // The viewer landed on data that the web player holds: no read shows it. The note counts now and opens no film.
+    if (info.head && req.headers['x-peartube-probe'] === 'place') {
+      const hex = lastServedFrom(film, [...activeStreams, ...stoppedAt.values()])
+      const at = { total: blob.byteLength, start: range?.start, length: 1 }
+      if (at.start < at.total && requestPlays(info, at, server.trimPosition(hex)?.position))
+        rememberPlace(stoppedAt, { ...request, hex, start: from, position: from })
+      res.statusCode = 204
+      return res.end()
     }
     opening.add(request)
     info.request = request
@@ -431,7 +444,7 @@ export function createBlobRangeServer(store, opts = {}) {
       prefetch: false,
       highWaterMark: 2 * 1024 * 1024
     })
-    const hex = b4a.toString(info.key, 'hex')
+    const { hex } = info.request
     const winBlocks = needPrefetch ? Math.max(16, Math.ceil(windowBytes / bs)) : 0
     const lowWater = Math.max(8, winBlocks - Math.max(8, winBlocks >> 2))
     let dlRange = null
@@ -477,28 +490,26 @@ export function createBlobRangeServer(store, opts = {}) {
     const plays = () =>
       requestPlays(info, { total, start, length }, server.trimPosition(hex)?.position)
     const streamRec = {
-      hex,
+      ...info.request,
       plays: plays(),
       // Also of a look at the end: it can only hold a trim back.
       position: info.probe ? undefined : start,
-      turn: info.request.turn,
       abort: () => cleanup(true)
     }
     activeStreams.add(streamRec)
     let served = 0
     // A refused request counts too: only a trim behind the place it asked for makes room for the next try. Asked again
-    // here: a player with several requests open has reached this one only now. One byte is the web player's note of
-    // where it landed (tellPlace): it counts without an answer.
+    // here: a player with several requests open has reached this one only now.
     // The place is that of the request that gave data last. An older one that ends later moves it back, but forward
     // only when it went on exactly from there: where that is wrong, the trim only keeps more.
     const leave = () => {
-      if (!activeStreams.delete(streamRec) || !(served > 0 || refused || length === 1)) return
+      if (!activeStreams.delete(streamRec) || !(served > 0 || refused)) return
       const { position, turn } = streamRec
       const last = stoppedAt.get(hex)
       const goesOn = last?.position === start && last.start < start
       if (turn < last?.turn && position > last.position && !goesOn) return
-      if (streamRec.plays || plays())
-        stoppedAt.set(hex, { start, position, turn: Math.max(turn, last?.turn || 0) })
+      const place = { ...info.request, start, position, turn: Math.max(turn, last?.turn || 0) }
+      if (streamRec.plays || plays()) rememberPlace(stoppedAt, place)
     }
     advanceWindow()
 

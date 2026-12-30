@@ -664,6 +664,37 @@ for (const when of ['before', 'after']) {
   })
 }
 
+test('a close ends a click that waits for its hover', async () => {
+  const asked = []
+  const sb = loadWorkerSandbox({
+    fetchImpl: (_url, init) => {
+      asked.push(init.headers.Range)
+      return new Promise((_resolve, reject) => {
+        init.signal?.addEventListener('abort', () => reject(new Error('aborted')))
+      })
+    }
+  })
+  sb.setHintOffset(20 * STREAM_BLOCK + 100 * 1024, 0)
+  const settle = () => new Promise((resolve) => setImmediate(resolve))
+  const seek = {
+    cmd: 'seek',
+    time: 120,
+    videoStream: 0,
+    audioStream: 1,
+    subStream: -1,
+    useMse: true
+  }
+
+  sb.evalInWorker('startSeekPrewarm(120)')
+  sb.selfObj.onmessage({ data: { ...seek, seq: 2 } })
+  await settle()
+  assert.equal(asked.length, 1, 'the click waits for the fetch of its hover')
+  sb.selfObj.onmessage({ data: { cmd: 'close' } })
+  await settle()
+  assert.equal(asked.length, 1, 'nothing asks for the closed film')
+  assert.equal(sb.evalInWorker('closed'), true)
+})
+
 test('a refused hover does not stop the next one or hold sockets back', async () => {
   let asked = 0
   let refuse

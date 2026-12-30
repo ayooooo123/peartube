@@ -5271,7 +5271,11 @@ self.onmessage = ev => {
     return
   }
   if (msg.cmd === 'seek' || msg.cmd === 'close' || msg.cmd === 'open') {
-    if (msg.cmd === 'close') abortPrewarm()
+    if (msg.cmd === 'close') {
+      abortPrewarm()
+      // The close runs in its turn, but a seek that waits or is queued ends now: it is older.
+      latestQueuedSeq = Math.floor(latestQueuedSeq) + 0.5
+    }
     if (msg.cmd === 'close' || msg.cmd === 'open') {
       openGen++
       resetBinaryCueCache()

@@ -199,8 +199,10 @@ export async function verifySwitchedIdentity(ctx, { cur, info, verifyCandidateLi
   }
   if (ctx.account?.open) {
     const accountKey = await ctx.account.open({ join: true })
-    if (accountKey && accountKey !== info.derivedAccountKey) {
-      throw Object.assign(new Error('account_mismatch'), { code: 'account_mismatch' })
+    if (accountKey !== info.derivedAccountKey) {
+      // No key: the app was suspended or closed before the account opened.
+      const code = accountKey ? 'account_mismatch' : 'account_unavailable'
+      throw Object.assign(new Error(code), { code })
     }
   }
   if (ctx.identity.isVaultLocked()) throw lockedVaultError()

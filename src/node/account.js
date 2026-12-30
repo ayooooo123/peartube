@@ -23,7 +23,12 @@ import {
 } from '../account-sync.js'
 import { createAccountAuth } from './account-auth.js'
 import { openCorestore } from './corestore-open.js'
-import { signsGenesis as localSignsGenesis, storeSignsGenesis } from './founder.js'
+import {
+  signsGenesis as localSignsGenesis,
+  markLinked,
+  readLocalCore,
+  storeSignsGenesis
+} from './founder.js'
 import {
   WORKLET_ACCOUNT_STORAGE_OPTS,
   announceAccountWakeup,
@@ -54,8 +59,8 @@ export async function createAccountSync(ctx) {
 
   const writerCores = new Map()
   const changeListeners = new Set()
-  // Accounts that a device link opened: another device founded them, so this one never does.
-  const joinedAccounts = new Set()
+  // An account changed during a device link, and no listener has heard of it yet.
+  let unheard = false
 
   function serial(fn) {
     const next = lifecycle.then(fn)
@@ -66,7 +71,8 @@ export async function createAccountSync(ctx) {
   let flushScheduler = null
 
   function notifyChange() {
-    if (ctx.identity.isLinkOpen()) return
+    unheard = ctx.identity.isLinkOpen()
+    if (unheard) return
     lastSyncAt = Date.now()
     for (const fn of changeListeners) {
       try {
@@ -173,7 +179,6 @@ export async function createAccountSync(ctx) {
     const targetAccKey = canBlind ? explicitKey : idVault.accountKey
     // `topicSession`: an open that was cancelled half way does not count.
     if (topicSession && currentAccountKey === targetAccKey && blindMirror === canBlind) return
-    if (join) joinedAccounts.add(targetAccKey)
     const epoch = lockEpoch
     const cancelled = () =>
       ctx.life.closing || epoch !== lockEpoch || ctx.identity.idVault !== idVault
@@ -189,22 +194,17 @@ export async function createAccountSync(ctx) {
     blindMirror = canBlind
 
     const legacyNs = accountStore.namespace('account')
-    const probeLocal = legacyNs.get({ name: 'local', active: false })
-    await probeLocal.ready()
-    let localHex = b4a.toString(probeLocal.key, 'hex')
-    let hasLocal = probeLocal.length > 0
-    const legacyRef = await probeLocal.getUserData('referrer')
-    await probeLocal.close()
-    const refHex = legacyRef ? b4a.toString(legacyRef, 'hex') : ''
+    let local = await readLocalCore(legacyNs)
+    const { hasLocal: hasLegacy, refHex } = local
 
     const founded = ctx.identity.foundedKey() || meta?.founded || ''
     let ns = legacyNs
     const legacyHasOtherFounder = Boolean(founded && idVault && founded !== idVault.channelKey)
     let matchesLegacy =
-      (!hasLocal && !refHex && !legacyHasOtherFounder) ||
+      (!hasLegacy && !refHex && !legacyHasOtherFounder) ||
       refHex === targetAccKey ||
-      localHex === targetAccKey
-    if (!matchesLegacy && hasLocal && !refHex) {
+      local.localHex === targetAccKey
+    if (!matchesLegacy && hasLegacy && !refHex) {
       const tb = legacyNs.get({ key: b4a.from(targetAccKey, 'hex'), active: false })
       await tb.ready()
       matchesLegacy = Boolean(
@@ -215,29 +215,27 @@ export async function createAccountSync(ctx) {
     if (!matchesLegacy) {
       await legacyNs.close()
       ns = accountStore.namespace(`account:${targetAccKey}`)
-      const probeNs = ns.get({ name: 'local', active: false })
-      await probeNs.ready()
-      localHex = b4a.toString(probeNs.key, 'hex')
-      hasLocal = probeNs.length > 0
-      await probeNs.close()
+      local = await readLocalCore(ns)
+    }
+    if (join) {
+      await markLinked(ns, targetAccKey)
+      local.linkedHex = targetAccKey
     }
 
     if (cancelled()) return
     // A Create retried over an account first opened by key founded it there; that core never stores its signer.
     const isExistingFounder =
-      (hasLocal && localHex === targetAccKey) || (await storeSignsGenesis(ns, targetAccKey))
+      (local.hasLocal && local.localHex === targetAccKey) ||
+      (await storeSignsGenesis(ns, targetAccKey))
     // Connecting to a home relay or third-party content tracker does NOT mean joining another
     // device's personal Account Autobee (which is keyed by idVault.accountKey).
-    // "Create channel" (`found`) names its own channel as the tracker and founds the account too.
-    const joiningOwnChannel = Boolean(
-      !ctx.opts.found && ctx.opts.tracker && ctx.opts.tracker === idVault?.channelKey
-    )
+    // "Create channel" (`found`) names its own channel as the tracker and founds the account too, also after a link.
+    const ownTracker = Boolean(ctx.opts.tracker && ctx.opts.tracker === idVault?.channelKey)
     const isNewFounder =
-      !hasLocal &&
+      !local.hasLocal &&
       !joinOpt &&
-      !joinedAccounts.has(targetAccKey) &&
       !ctx.identity.isGuest() &&
-      !joiningOwnChannel &&
+      (ownTracker ? ctx.opts.found : local.linkedHex !== targetAccKey) &&
       (!founded || founded === idVault.channelKey)
     const useFounder = Boolean(!canBlind && idVault && (isExistingFounder || isNewFounder))
     accountBee = new Autobee(ns, useFounder ? null : b4a.from(targetAccKey, 'hex'), {
@@ -274,17 +272,15 @@ export async function createAccountSync(ctx) {
     notifyChange()
   }
 
-  async function appendOp(op) {
-    const bee = accountBee
-    if (!bee || !ctx.identity.idVault || ctx.life.closing || ctx.life.suspended)
-      throw new Error('Account sync requires an unlocked vault')
+  // Appends to the account that `openSession` opened, or throws.
+  async function appendOp({ idVault, bee, accountKey, ensureOpen }, op) {
+    if (ctx.life.suspended) throw new Error('Account sync requires an unlocked vault')
     if (!bee.writable && authPeers.size === 0 && ctx.net.peerConns.size === 0)
       throw new Error('Account sync requires a connected peer to index first write')
-    const idVault = ctx.identity.idVault
     const writerHex = b4a.toString(bee.local.key, 'hex')
     const payload =
       !bee.writable && op.type !== 'claim'
-        ? { ...op, claim: idVault.signClaim(currentAccountKey, writerHex) }
+        ? { ...op, claim: idVault.signClaim(accountKey, writerHex) }
         : op
     const dry = await dryRunAccountOp(bee, payload, writerHex)
     // apply would drop a rejected op, so the caller must not report it as written.
@@ -294,6 +290,7 @@ export async function createAccountSync(ctx) {
       })
     }
     if (!dry.changed) return { skipped: true, ok: true, changed: false, reason: 'noop' }
+    ensureOpen()
     const before = bee.local.length
     await bee.append(b4a.from(JSON.stringify(payload)), { optimistic: !bee.writable })
     await bee.updated()
@@ -355,10 +352,11 @@ export async function createAccountSync(ctx) {
       ctx.update()
       return deleted ? { key, deleted: true, ...sealed } : { key, ...sealed }
     }
-    const { idVault, bee, accountKey, ensureOpen } = await openSession()
+    const session = await openSession()
+    const { idVault, accountKey } = session
     const slotKey = deriveAccountSlotKey(idVault.accountEncryptionKey, key)
-    const rev = (await readCurrentRev(bee, slotKey)) + 1
-    ensureOpen()
+    const rev = (await readCurrentRev(session.bee, slotKey)) + 1
+    session.ensureOpen()
     const ts = Date.now()
     const op = encryptAccountValue(idVault.accountEncryptionKey, accountKey, {
       logicalKey: key,
@@ -367,21 +365,19 @@ export async function createAccountSync(ctx) {
       rev,
       ts
     })
-    await appendOp(op)
+    await appendOp(session, op)
     return deleted
       ? { key, slotKey, rev, ts, deleted }
       : { key, value: cleanValue, slotKey, rev, ts }
   }
 
   async function claimDevice(alias = '') {
-    const { idVault, bee, accountKey } = await openSession()
+    const session = await openSession()
+    const { idVault, bee, accountKey } = session
     const writerHex = b4a.toString(bee.local.key, 'hex')
     if (bee.writable) return { claimed: true, writer: writerHex }
-    await appendOp({
-      type: 'claim',
-      sig: idVault.signClaim(accountKey, writerHex),
-      alias: cleanText(alias)
-    })
+    const sig = idVault.signClaim(accountKey, writerHex)
+    await appendOp(session, { type: 'claim', sig, alias: cleanText(alias) })
     return { claimed: true, writer: writerHex }
   }
 
@@ -390,9 +386,10 @@ export async function createAccountSync(ctx) {
       .trim()
       .toLowerCase()
     if (!HEX64.test(wHex)) throw new Error('Writer key must be 64 hex characters')
-    const { bee } = await openSession()
+    const session = await openSession()
+    const { bee } = session
     if (!bee.writable || wHex === b4a.toString(bee.local.key, 'hex')) return { revoked: false }
-    await appendOp({ type: 'revoke', writer: wHex })
+    await appendOp(session, { type: 'revoke', writer: wHex })
     return { revoked: true, writer: wHex }
   }
 
@@ -528,8 +525,12 @@ export async function createAccountSync(ctx) {
   const resume = () =>
     serial(() => openUnlocked({ resuming: true })).then(() => (canFlush() ? scheduleFlush() : null))
   return {
-    // Resolves with the key of the account whose session is open now.
-    open: (opts) => serial(() => openUnlocked(opts)).then(() => currentAccountKey),
+    // Resolves with the key of the account whose session is open now, '' for none. The end of a device link calls it.
+    open: (opts) =>
+      serial(() => openUnlocked(opts)).then(() => {
+        if (unheard && accountBee) notifyChange()
+        return currentAccountKey
+      }),
     suspend: () => serial(() => closeUnlocked()),
     resume,
     close,

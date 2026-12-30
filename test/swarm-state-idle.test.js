@@ -94,7 +94,41 @@ async function publisher(t, id, size) {
   t.after(goOffline)
   const bytes = randomBytes(size)
   const pub = await seeder.publish({ id, title: 'Test file' }, Readable.from([bytes]))
-  return { bytes, pub, goOffline, channel: seeder.status().channel, bootstrap: testnet.bootstrap }
+  return {
+    bytes,
+    pub,
+    seeder,
+    testnet,
+    goOffline,
+    channel: seeder.status().channel,
+    bootstrap: testnet.bootstrap
+  }
+}
+
+// A viewer that lists the file but has not opened it, and that cannot reach the holder any more.
+async function cutOffViewer(t, id) {
+  const { pub, seeder, testnet, channel, bootstrap } = await publisher(t, id, 6 * 1024 * 1024)
+  const viewer = await createNode({ storage: tmp(), bootstrap })
+  t.after(() => viewer.close())
+  await viewer.addSource({ key: channel, kind: 'channel' })
+  const hit = await until(() => row(viewer, id))
+  viewer.swarm.dht.findPeer = () => {
+    throw new Error('no route')
+  }
+  const cut = () => {
+    for (const conn of viewer.swarm.connections) conn.destroy()
+  }
+  const settled = async () => {
+    const answer = await until(async () => {
+      const r = await row(viewer, id)
+      return r.swarmState === 'settled' && r
+    })
+    assert.ok(answer, 'the lookup settles')
+    assert.equal(answer.playable, false)
+    return answer
+  }
+  const read = () => play(hit, 'bytes=0-1023').catch(() => {})
+  return { viewer, pub, seeder, nodes: testnet.nodes, cut, settled, read }
 }
 
 test('a published file is idle: closed at rest, and while it plays with no peer', async (t) => {
@@ -242,16 +276,25 @@ test(
     const { dht } = viewer.swarm
     const lookup = dht.lookup
     const answers = []
-    dht.lookup = (target, opts) =>
-      Buffer.compare(target, topic) !== 0
-        ? lookup.call(dht, target, opts)
-        : {
-            closestNodes: [],
-            destroy() {},
-            [Symbol.asyncIterator]: () => ({
-              next: () => new Promise((resolve) => answers.push(() => resolve({ done: true })))
-            })
-          }
+    dht.lookup = (target, opts) => {
+      if (Buffer.compare(target, topic) !== 0) return lookup.call(dht, target, opts)
+      const query = {
+        successes: 0,
+        errors: 0,
+        closestNodes: [],
+        destroy() {},
+        [Symbol.asyncIterator]: () => ({
+          next: () =>
+            new Promise((resolve) =>
+              answers.push((successes = 3, errors = 0) => {
+                Object.assign(query, { successes, errors })
+                resolve({ done: true })
+              })
+            )
+        })
+      }
+      return query
+    }
     t.after(() => delete dht.lookup)
 
     const base = Date.now()
@@ -277,6 +320,72 @@ test(
     answers[2]()
     assert.equal((await settled()).lookedUpAt, undefined, 'a start that is not known is not given')
     assert.equal(answers.length, 3)
+
+    lookUpLater(t, viewer, pub.blobs, 160_000)
+    await until(() => answers.length === 4)
+    answers[3](1, 3)
+    assert.equal(
+      (await settled()).lookedUpAt,
+      undefined,
+      'one answer among many failures proves nothing'
+    )
+
+    // A round whose query was answered still waits for its connections when the next round gets no answer.
+    const held = []
+    viewer.swarm.flush = () => new Promise((resolve) => held.push(resolve))
+    lookUpLater(t, viewer, pub.blobs, 200_000)
+    await until(() => answers.length === 5)
+    answers[4]()
+    await until(() => held.length >= 1)
+    lookUpLater(t, viewer, pub.blobs, 240_000)
+    await until(() => answers.length === 6)
+    delete viewer.swarm.flush
+    answers[5](0, 3)
+    for (const resolve of held) resolve(true)
+    assert.equal(
+      (await settled()).lookedUpAt,
+      undefined,
+      'an unanswered query gets no time from another one'
+    )
+  }
+)
+
+test(
+  'a lookup that no DHT node answered has no time, and a later answered one has its own',
+  { timeout: 180_000 },
+  async (t) => {
+    const { viewer, pub, seeder, nodes, cut, settled, read } = await cutOffViewer(
+      t,
+      'mb:testunanswered:s01e01'
+    )
+    for (const node of nodes) await node.suspend()
+    cut()
+    read()
+    assert.equal((await settled()).lookedUpAt, undefined, 'nobody was asked, so nothing is known')
+
+    for (const node of nodes) await node.resume()
+    await seeder.close()
+    const base = Date.now()
+    lookUpLater(t, viewer, pub.blobs, 6_000)
+    const { lookedUpAt } = await settled()
+    assert.ok(
+      lookedUpAt >= base + 6_000 && lookedUpAt <= Date.now() + 6_000,
+      'the time of the answered lookup'
+    )
+  }
+)
+
+test(
+  'a lookup that DHT nodes answered has a time when nobody has the file',
+  { timeout: 180_000 },
+  async (t) => {
+    const { seeder, cut, settled, read } = await cutOffViewer(t, 'mb:testnobody:s01e01')
+    await seeder.close()
+    cut()
+    const begin = Date.now()
+    read()
+    const { lookedUpAt } = await settled()
+    assert.ok(lookedUpAt >= begin && lookedUpAt <= Date.now(), 'the time of the lookup')
   }
 )
 

@@ -297,11 +297,17 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
         held.settled = true
         // A lookup that no DHT node answers also ends without an error, as on a network that blocks UDP. It says
         // nothing about who has the file, and neither does one where most nodes failed to answer. A swarm at its
-        // connection limit ends the flush while found peers still wait in its queue: they may have the file.
+        // connection limit ends the flush while found peers still wait in its queue or are being dialled: they may
+        // have the file. The field with the running dials is private: without it, no answer is known.
+        const dials = swarm._allConnections
+        const connected = new Set(held.found)
         const untried = [...swarm.peers.values()].some(
-          (info) => info.queued && info.topics.some((t) => b4a.equals(t, held.topic))
+          ({ queued, publicKey, topics }) =>
+            (queued || dials?.has(publicKey)) &&
+            !connected.has(keyHex(publicKey)) &&
+            topics.some((t) => b4a.equals(t, held.topic))
         )
-        if (untried || !(query?.successes > query?.errors)) held.startedAt = 0
+        if (!dials || untried || !(query?.successes > query?.errors)) held.startedAt = 0
       })
       .catch(topicError)
       .then(() => {

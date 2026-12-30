@@ -57,7 +57,7 @@ oxideav-core = "*"
 [dev-dependencies]
 futures-executor = "0.3"
 sha2 = "0.10"
-tokio = { version = "1", features = ["macros", "time"] }
+tokio = { version = "1", features = ["macros", "test-util"] }
 ureq = { version = "3", default-features = false }
 
 [build-dependencies]

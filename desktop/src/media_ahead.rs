@@ -8,11 +8,16 @@
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(test))]
+use std::time::Instant;
 
 use bytes::{Buf, Bytes};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+// The tests run on tokio's paused clock: it moves only when every task waits, so a busy machine changes no result.
+#[cfg(test)]
+use tokio::time::Instant;
 
 use crate::ipc_hrpc::HrpcClient;
 use crate::ipc_schema::peartube_ipc::MediaReadReq;
@@ -340,7 +345,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn reads_in_order_share_the_round_trip() {
         let (engine, hrpc) = Engine {
             delay: Duration::from_millis(60),
@@ -374,7 +379,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_slow_connection_gets_one_read_at_a_time() {
         let slow = SLOW_READ + Duration::from_millis(20);
         let (engine, hrpc) = Engine {
@@ -390,7 +395,7 @@ mod tests {
         assert_eq!(engine.most.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_full_connection_gets_no_more_reads() {
         let (engine, hrpc) = Engine {
             delay: Duration::from_millis(40),
@@ -413,7 +418,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_paused_player_does_not_look_like_a_slow_connection() {
         let (_engine, hrpc) = Engine {
             delay: Duration::from_millis(60),
@@ -438,7 +443,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_seek_ends_the_reads_ahead() {
         let (engine, hrpc) = Engine {
             delay: Duration::from_millis(20),
@@ -463,7 +468,7 @@ mod tests {
         assert_eq!(engine.open.load(Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_dropped_reader_leaves_no_read_open() {
         let (engine, hrpc) = Engine {
             delay: Duration::from_millis(100),
@@ -484,7 +489,7 @@ mod tests {
 
     /// A suspended engine ends its reads with an error, and one that closes the film ends them early. The player was
     /// paused, so it must read on as if the reads ahead had never been.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_end_while_the_player_is_paused_is_not_the_next_reads_end() {
         for fault in [Some("suspending"), None] {
             let (engine, hrpc) = Engine {

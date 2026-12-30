@@ -23,7 +23,7 @@ final class MediaAheadTests: XCTestCase {
     }
 
     func testAFullConnectionGetsNoMoreReads() async throws {
-        let engine = FakeEngine(size: size, delay: .milliseconds(40), oneByOne: true)
+        let engine = FakeEngine(size: size, delay: .milliseconds(150), oneByOne: true)
         let ahead = MediaAhead(open: engine.open)
         for i in 0..<24 {
             if i == 8 {

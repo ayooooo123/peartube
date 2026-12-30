@@ -110,6 +110,22 @@ async function updated(app, count) {
   assert.equal(app.updates, count)
 }
 
+// The feed while the sites keep their answers back: it has to come without them.
+async function feedAtOnce(app) {
+  let timer
+  const late = new Promise((resolve) => (timer = setTimeout(resolve, 3000, null)))
+  const feed = await Promise.race([app.discover.feed(), late])
+  clearTimeout(timer)
+  assert.ok(feed, 'the feed must not wait for a site')
+  return feed
+}
+
+function savedFile(ctx, name) {
+  const path = join(ctx.dir, name)
+  assert.ok(existsSync(path), `${name} is saved`)
+  return readFileSync(path, 'utf8')
+}
+
 // A session that followed `count` creators and showed their feed once, then stopped.
 async function seed(ctx, count) {
   const first = ctx.start()
@@ -136,11 +152,7 @@ for (const vault of [false, true]) {
     ctx.site.hold()
     const app = ctx.start()
 
-    const first = await Promise.race([
-      app.discover.feed(),
-      new Promise((resolve) => setTimeout(resolve, 500, null))
-    ])
-    assert.ok(first, 'the feed must not wait for a site')
+    const first = await feedAtOnce(app)
     assert.equal(first.items.length, 6)
     assert.ok(
       titles(first).every((title) => title.endsWith('v1')),
@@ -174,7 +186,7 @@ test('rows older than ten minutes are shown at once too, and unchanged ones send
   const before = app.updates
   ctx.clock.now += TEN_MINUTES
   ctx.site.hold()
-  const feed = await app.discover.feed()
+  const feed = await feedAtOnce(app)
   assert.deepEqual(titles(feed), ['Secret Title 1 v1'])
   assert.equal(feed.refreshing, true)
   ctx.site.release()
@@ -208,6 +220,7 @@ test('with the vault on, the saved files hold no creator, title or link', async 
 test('without a vault the rows are private to the user, and setting one up seals them', async (t) => {
   const ctx = setup(t)
   await seed(ctx, 2)
+  savedFile(ctx, PLAIN)
   assert.equal(statSync(join(ctx.dir, PLAIN)).mode & 0o777, 0o600)
   const app = ctx.start()
   app.setupVault()
@@ -223,13 +236,13 @@ test('a lock during a refresh leaves no rows in memory and writes none', async (
   const app = ctx.start()
   ctx.site.version = 2
   ctx.site.hold()
-  const shown = await app.discover.feed()
-  const saved = readFileSync(join(ctx.dir, SEALED), 'utf8')
+  const shown = await feedAtOnce(app)
+  const saved = savedFile(ctx, SEALED)
   app.discover.clearForVaultLock()
   app.vault.lock()
   ctx.site.release()
   await settle()
-  assert.equal(readFileSync(join(ctx.dir, SEALED), 'utf8'), saved)
+  assert.equal(savedFile(ctx, SEALED), saved)
   assert.equal(existsSync(join(ctx.dir, PLAIN)), false)
   assert.equal(app.updates, 0)
   assert.deepEqual((await app.discover.feed()).items, [])
@@ -259,7 +272,7 @@ test('an unfollow during a refresh removes the rows from the answer and from the
   await seed(ctx, 6)
   const app = ctx.start()
   ctx.site.hold()
-  await app.discover.feed()
+  await feedAtOnce(app)
   // 1 is being asked now or waits its turn; so does 6.
   for (const n of [1, 6]) await app.discover.unfollowCreator(creatorId(n))
   const gone = () => /Secret (?:Title|Creator) [16]\b/.test(savedText(ctx.dir))
@@ -276,14 +289,14 @@ test('a closed session writes nothing over the next one', async (t) => {
   await seed(ctx, 2)
   const old = ctx.start()
   ctx.site.hold()
-  await old.discover.feed()
+  await feedAtOnce(old)
   old.discover.close()
   const next = ctx.start()
   await next.discover.unfollowCreator(creatorId(1))
-  const saved = readFileSync(join(ctx.dir, PLAIN), 'utf8')
+  const saved = savedFile(ctx, PLAIN)
   ctx.site.release()
   await settle()
-  assert.equal(readFileSync(join(ctx.dir, PLAIN), 'utf8'), saved)
+  assert.equal(savedFile(ctx, PLAIN), saved)
   assert.equal(old.updates, 0)
 })
 
@@ -291,7 +304,7 @@ test('a saved file that cannot be used starts empty and is replaced', async (t) 
   const ctx = setup(t)
   await seed(ctx, 1)
   const path = join(ctx.dir, PLAIN)
-  const good = readFileSync(path, 'utf8')
+  const good = savedFile(ctx, PLAIN)
   const rows = (row) => JSON.stringify({ version: 1, feeds: [{ id: creatorId(1), rows: [row] }] })
   const cases = {
     empty: '',
@@ -306,7 +319,7 @@ test('a saved file that cannot be used starts empty and is replaced', async (t) 
     writeFileSync(path, text)
     const app = ctx.start()
     assert.deepEqual(titles(await app.discover.feed()), ['Secret Title 1 v1'], name)
-    assert.equal(readFileSync(path, 'utf8'), good, `${name}: a good file again`)
+    assert.equal(savedFile(ctx, PLAIN), good, `${name}: a good file again`)
     app.discover.close()
   }
   assert.equal(
@@ -320,7 +333,7 @@ test('rows sealed by another vault are dropped', async (t) => {
   const ctx = setup(t, { vault: true })
   await seed(ctx, 1)
   const path = join(ctx.dir, SEALED)
-  const sealed = JSON.parse(readFileSync(path, 'utf8'))
+  const sealed = JSON.parse(savedFile(ctx, SEALED))
   sealed.ct = sealed.ct.replace(/^../, (byte) => (byte === '00' ? '11' : '00'))
   writeFileSync(path, JSON.stringify(sealed))
   assert.deepEqual(titles(await ctx.start().discover.feed()), ['Secret Title 1 v1'])
@@ -388,7 +401,7 @@ test('two feed calls at once ask each site once and send one update', async (t) 
   ctx.site.version = 2
   const app = ctx.start()
   ctx.site.hold()
-  const both = await Promise.all([app.discover.feed(), app.discover.feed()])
+  const both = await Promise.all([feedAtOnce(app), feedAtOnce(app)])
   for (const feed of both) assert.equal(feed.refreshing, true)
   assert.equal(ctx.site.asked.length, 4, 'four sites at a time, not eight')
   // A pull to refresh in the middle of the round joins it.
@@ -459,7 +472,7 @@ test('the saved file stays small for 200 creators', async (t) => {
   }))
   writeFileSync(join(ctx.dir, 'discover.json'), JSON.stringify({ version: 1, creators }))
   await seed(ctx, 0)
-  const saved = JSON.parse(readFileSync(join(ctx.dir, PLAIN), 'utf8'))
+  const saved = JSON.parse(savedFile(ctx, PLAIN))
   assert.equal(saved.feeds.flatMap((f) => f.rows).length, 500)
   assert.ok(statSync(join(ctx.dir, PLAIN)).size < 1024 * 1024)
   assert.equal((await ctx.start().discover.feed()).items.length, 40)

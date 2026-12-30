@@ -178,6 +178,7 @@ test('Bug 12: refresh() runs in mini-player mode and setMiniPlayer(true) flushes
     recordNetSample: () => {},
     pollMirrors: () => {},
     srcActive: () => false,
+    discState: { feedRefreshing: false, feedLoading: false },
     refreshSettingsView: () => {},
     showPlayerChrome: () => {},
     playerState: 0,

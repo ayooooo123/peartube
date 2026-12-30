@@ -17,6 +17,34 @@ const tick = async () => {
   for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve))
 }
 
+// A virtual clock for the event stream tests: timers and answers run in order, without real waiting.
+function virtualClock() {
+  const timers = new Map()
+  let id = 0
+  const clock = {
+    now: 0,
+    set(run, ms = 0, every = 0) {
+      timers.set(++id, { at: clock.now + ms, run, every })
+      return id
+    },
+    clear: (timer) => timers.delete(timer),
+    async until(end) {
+      for (;;) {
+        const due = [...timers].filter(([, t]) => t.at <= end).sort((a, b) => a[1].at - b[1].at)[0]
+        if (!due) break
+        const [key, timer] = due
+        clock.now = timer.at
+        if (timer.every) timer.at += timer.every
+        else timers.delete(key)
+        timer.run()
+        await tick()
+      }
+      clock.now = end
+    }
+  }
+  return clock
+}
+
 class Node {
   constructor(attrs = {}, kids = []) {
     this.dataset = {}
@@ -72,13 +100,14 @@ const item = (n) => ({
   url: 'https://www.youtube.com/watch?v=' + n,
   thumbnail: '/v1/discover/thumb/film' + n
 })
+const ANSWER_MS = 300
 const FEED = '/v1/discover/feed'
 const CREATORS = '/v1/discover/creators'
 const STATUS = '/v1/vault/status'
 
 // seals: the relay hides the follow list while its vault is locked, as the apps do. A relay without that rule goes
 // on answering with the names, and the page has to hide them all the same.
-function open({ vault = true, owner = true, seals = true, follows = [1, 2] } = {}) {
+function open({ vault = true, owner = true, seals = true, follows = [1, 2], clock = null } = {}) {
   const relay = { locked: false, follows: follows.map(creator), asked: [], held: [], hold: null }
   const status = () => ({ configured: vault, locked: vault && relay.locked, slots: [] })
   const hidden = () => seals && relay.locked
@@ -110,7 +139,12 @@ function open({ vault = true, owner = true, seals = true, follows = [1, 2] } = {
   const fetch = async (url, { method = 'GET', body } = {}) => {
     const path = url.split('?')[0]
     relay.asked.push(method === 'GET' ? path : method + ' ' + path)
-    const [code, data] = answer(path, method, body ? JSON.parse(body) : null)
+    const [code, data] = relay.fails?.(path)
+      ? [500, { error: 'made-up failure' }]
+      : relay.empty?.(path)
+        ? [200, { creators: path === CREATORS ? [] : relay.follows, items: [], errors: [] }]
+        : answer(path, method, body ? JSON.parse(body) : null)
+    if (clock) await new Promise((resolve) => clock.set(resolve, ANSWER_MS))
     if (relay.hold?.(path, method)) await new Promise((resolve) => relay.held.push(resolve))
     return {
       status: code,
@@ -137,9 +171,12 @@ function open({ vault = true, owner = true, seals = true, follows = [1, 2] } = {
       addEventListener: (name, listener) => (listeners[name] = listener),
       querySelectorAll: () => everything().filter((n) => n.dataset.dthumb)
     },
-    setInterval: (run) => (listeners.poll = run),
-    setTimeout: () => 0,
-    clearTimeout: () => {}
+    setInterval: (run, ms) => {
+      listeners.poll = run
+      clock?.set(run, ms, ms)
+    },
+    setTimeout: clock ? clock.set : () => 0,
+    clearTimeout: clock ? clock.clear : () => {}
   })
   // `window` of the page: no IntersectionObserver, so every picture is asked for at once.
   ctx.window = ctx
@@ -155,7 +192,8 @@ function open({ vault = true, owner = true, seals = true, follows = [1, 2] } = {
     const askGlobal = async () => {}
     const plugin = () => ({})
     const render = () => { if (tab === 'discover') renderDiscover() }
-    const soon = () => refresh()
+    let refreshTimer = null
+    ${clock ? between('const soon = ', '\n') : 'const soon = () => refresh()'}
     const redrawKeepingFocus = (box, kids) => box.replaceChildren(...kids)
     const visitedShelves = () => [], libraryTiles = () => [], artistList = () => []
     const sourceLabel = name => name, duration = String
@@ -373,6 +411,148 @@ for (const path of [CREATORS, FEED]) {
   })
 }
 
+// Five relay events a second for 30 s, each answer 300 ms late: a job at work on the relay.
+const STREAM_MS = 30_000
+const EVENT_MS = 200
+// One read of the vault per second of pause plus the answer (24 in 30 s), and one per 4-second poll (7).
+const VAULT_LIMIT = 31
+// An event can come just after a read began: the rest of that read, the pause of one second, and the next answer.
+const SEEN_LIMIT_MS = ANSWER_MS + 1000 + ANSWER_MS
+async function stream(t, opts, during = async () => {}) {
+  const clock = virtualClock()
+  const p = open({ ...opts, clock })
+  Object.assign(p.relay, opts.relay)
+  p.run('render(); refresh()')
+  const events = clock.set(() => p.event(), EVENT_MS, EVENT_MS)
+  await during(p, clock)
+  await clock.until(STREAM_MS)
+  t.diagnostic(`creators ${p.count(CREATORS)}, feed ${p.count(FEED)}, vault ${p.count(STATUS)}`)
+  clock.clear(events)
+  return p
+}
+const atMost = (p, creators, feed, vault = VAULT_LIMIT) => {
+  const asked = [p.count(CREATORS), p.count(FEED), p.count(STATUS)]
+  assert.ok(
+    asked[0] <= creators && asked[1] <= feed && asked[2] <= vault,
+    `asked ${asked} (creators, feed, vault), at most ${[creators, feed, vault]}`
+  )
+  assert.doesNotMatch(p.text('discFeedGrid'), /Loading/)
+}
+
+test('event stream, no follows: an empty list is asked for again once at most', async (t) => {
+  atMost(await stream(t, { follows: [] }), 2, 0)
+})
+
+test('event stream, follows with an empty feed: both are asked for again once at most', async (t) => {
+  const p = await stream(t, {
+    relay: { empty: (path) => path === FEED }
+  })
+  atMost(p, 2, 2)
+})
+
+test('event stream, follows with films: nothing is asked for again', async (t) => {
+  const p = await stream(t, {})
+  atMost(p, 1, 1)
+  assertShown(p)
+})
+
+test('event stream, a lock and an unlock in the middle: each is seen in time, then one load', async (t) => {
+  let slowest = 0
+  const turned = async (p, clock, locked, at) => {
+    await clock.until(at)
+    p.relay.locked = locked
+    const seen = () => /vault is locked/.test(p.text('discFeedGrid')) === locked
+    while (!seen() && clock.now < at + 5000) {
+      await clock.until(clock.now + 10)
+    }
+    slowest = Math.max(slowest, clock.now - at)
+  }
+  // Every 50 ms of a whole pause and answer, so that the lock falls into each part of it.
+  for (let shift = 0; shift < 1400; shift += 50) {
+    const p = await stream({ diagnostic() {} }, {}, async (p, clock) => {
+      await turned(p, clock, true, 9_000 + shift)
+      assertLocked(p)
+      await turned(p, clock, false, 18_000 + shift)
+    })
+    atMost(p, 2, 2)
+    assertShown(p)
+  }
+  t.diagnostic(`longest time until a turn is seen: ${slowest} ms`)
+  assert.ok(slowest <= SEEN_LIMIT_MS + EVENT_MS, `${slowest} ms`)
+})
+
+test('one event in the pause after a read is not lost', async () => {
+  const clock = virtualClock()
+  const p = open({ clock })
+  p.run('render(); refresh()')
+  await clock.until(8_600)
+  p.event()
+  await clock.until(9_000)
+  p.relay.locked = true
+  p.event()
+  // Before the next 4-second poll, at 12 s.
+  await clock.until(9_000 + SEEN_LIMIT_MS)
+  assertLocked(p)
+})
+
+test('event stream, an unlock whose first answer is empty: the names come with the second', async (t) => {
+  const p = await stream(t, {}, async (p, clock) => {
+    await clock.until(9_000)
+    p.relay.locked = true
+    await clock.until(15_000)
+    let first = true
+    p.relay.empty = (path) => path === CREATORS && first && !(first = false)
+    p.relay.locked = false
+  })
+  atMost(p, 3, 2)
+  assertShown(p)
+})
+
+test('event stream, an unlock always answered empty: once more per unlock, then the page rests', async (t) => {
+  const p = await stream(t, { follows: [] }, async (p, clock) => {
+    await clock.until(9_000)
+    p.relay.locked = true
+    await clock.until(15_000)
+    p.relay.locked = false
+  })
+  atMost(p, 4, 0)
+})
+
+for (const [what, path] of [
+  ['creators', CREATORS],
+  ['vault', STATUS]
+]) {
+  test(`event stream, failed ${what} requests: no storm, and the page recovers`, async (t) => {
+    const p = await stream(t, {}, async (p, clock) => {
+      await clock.until(5_000)
+      p.relay.fails = (asked) => asked === path
+      p.relay.locked = true
+      await clock.until(8_000)
+      p.relay.locked = false
+      await clock.until(20_000)
+      p.relay.fails = null
+    })
+    // A failed list is asked for again at each redraw of the 4-second poll, as before.
+    atMost(p, 9, 2)
+    assertShown(p)
+  })
+}
+
+test('a follow refused while an older read of the vault is on its way says why', async () => {
+  const p = open()
+  await p.start()
+  p.relay.hold = (path) => path === STATUS
+  p.event()
+  p.relay.hold = null
+  p.relay.locked = true
+  const followed = p.follow('3')
+  await tick()
+  await p.release()
+  await followed
+  assert.match(p.text('discFollowMsg'), /vault is locked/)
+  assertLocked(p)
+})
+
 test('a follow refused while the vault is locked says why', async () => {
   const p = open()
   await p.start()
@@ -404,6 +584,7 @@ for (const [who, opts] of [
     await p.start()
     assertShown(p)
     p.event()
+    await tick()
     p.event()
     await tick()
     assertShown(p)

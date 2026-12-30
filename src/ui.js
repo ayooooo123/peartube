@@ -2569,7 +2569,7 @@ function refreshSettingsView () {
 // ---- The vault's state. Several requests can answer with it at once (the 4-second poll, a relay event, a button);
 // the one asked last wins, so a slow old answer cannot undo a lock. Discover is told of every lock and unlock.
 let vaultAsked = 0, vaultTold = 0
-// Counts the reasons to look at the vault, and the first word on it: see vaultMayHaveTurned.
+// Counts the reasons to look at the vault, and the first word on it: see askEmptyAgain.
 let vaultNews = 0
 const vaultLocked = () => Boolean(S.vault && S.vault.configured && S.vault.locked)
 async function askVault (path, opts, key) {
@@ -2578,7 +2578,20 @@ async function askVault (path, opts, key) {
   setVault(key ? r[key] : r, asked)
   return r
 }
-const readVault = () => askVault('/v1/vault/status').catch(() => null)
+// All readers share the read on its way. After its answer comes a pause: vaultCheck() then waits for the end of it.
+const VAULT_PAUSE_MS = 1000
+let vaultRead = null, vaultPause = 0, vaultOwed = false
+function readVault () {
+  if (vaultRead) return vaultRead
+  clearTimeout(vaultPause)
+  vaultPause = 0
+  vaultOwed = false
+  vaultRead = askVault('/v1/vault/status').catch(() => null).then(() => {
+    vaultRead = null
+    vaultPause = setTimeout(() => { vaultPause = 0; if (vaultOwed) readVault() }, VAULT_PAUSE_MS)
+  })
+  return vaultRead
+}
 function setVault (vault, asked) {
   if (!vault || asked < vaultTold) return
   vaultTold = asked
@@ -2586,25 +2599,25 @@ function setVault (vault, asked) {
   const first = !S.vault
   S.vault = vault
   if (first) vaultNews++
-  if (vaultLocked() !== was) discVaultTurned()
-  else if (first && vaultMayHaveTurned(0) && discState.loaded && !discState.creators.length) reloadDiscover()
+  if (vaultLocked() !== was) {
+    emptyAsked = false
+    discVaultTurned()
+  } else if (first && discState.loaded && !discState.creators.length && askEmptyAgain(0)) reloadDiscover()
 }
-// An empty Discover answer can come from a lock this page never saw, already over: true when there was a reason to
-// look at the vault since the count news was taken, so that the answer is asked for once more.
-const vaultMayHaveTurned = news => news !== vaultNews && Boolean(S.vault && S.vault.configured && !S.vault.locked)
+// An empty Discover answer can come from a lock this page never saw, already over. True when there was a reason to
+// look at the vault since the count news was taken, and only once until the vault turns: a busy relay sends many events.
+let emptyAsked = false
+function askEmptyAgain (news) {
+  if (emptyAsked || news === vaultNews || !S.vault || !S.vault.configured || S.vault.locked) return false
+  return (emptyAsked = true)
+}
 // Looks for a lock on its own when a full refresh() waits or did not run: at a relay event, behind the player, and
 // when a hidden tab comes back.
-let vaultReading = false, vaultReadAgain = false
-async function vaultCheck () {
+function vaultCheck () {
   if (!S.vault || !S.vault.configured) return
   vaultNews++
-  if (vaultReading) { vaultReadAgain = true; return }
-  vaultReading = true
-  do {
-    vaultReadAgain = false
-    await readVault()
-  } while (vaultReadAgain)
-  vaultReading = false
+  if (vaultRead || vaultPause) vaultOwed = true
+  else readVault()
 }
 let settingsLoaded = false
 async function loadSettings () {
@@ -6632,7 +6645,11 @@ async function changeFollows (path, opts) {
   const turn = discState.turn
   let res = null
   try { res = await api(path, opts) } catch (err) {
-    if (err.status === 503 && S.vault && S.vault.configured) await readVault()
+    if (err.status === 503 && S.vault && S.vault.configured) {
+      // A read already on its way may be older than the lock.
+      await vaultRead
+      await readVault()
+    }
     throw vaultLocked() ? new Error(DISC_LOCKED) : err
   }
   if (turn === discState.turn) return res
@@ -6665,7 +6682,7 @@ async function loadDiscoverFeed (forceRefresh) {
     discState.feedItems = Array.isArray(res.items) ? res.items : []
     discState.feedErrors = Array.isArray(res.errors) ? res.errors : []
     discState.updatedAt = Number(res.updatedAt) || Date.now()
-    if (!discState.feedItems.length && !discState.feedErrors.length && vaultMayHaveTurned(news)) reloadDiscover()
+    if (!discState.feedItems.length && !discState.feedErrors.length && askEmptyAgain(news)) reloadDiscover()
   } catch (err) {
     if (seq !== discState.feedSeq) return
     if (err.status === 404) {
@@ -6692,7 +6709,7 @@ async function loadDiscoverInitial () {
     const res = await api('/v1/discover/creators')
     if (turn !== discState.turn) return
     discState.creators = Array.isArray(res.creators) ? res.creators : []
-    if (!discState.creators.length && vaultMayHaveTurned(news)) return reloadDiscover()
+    if (!discState.creators.length && askEmptyAgain(news)) return reloadDiscover()
     discState.loaded = true
     discState.loadingCreators = false
     renderDiscoverV2(true)

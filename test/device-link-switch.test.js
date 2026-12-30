@@ -15,9 +15,11 @@ import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { Duplex } from 'streamx'
 import NoiseSecretStream from '@hyperswarm/secret-stream'
+import { accountTopic } from '../src/account-apply.js'
 import { createDiscover } from '../src/discover.js'
 import { createApi } from '../src/http.js'
 import { deriveIdentityFromSeed } from '../src/mnemonic.js'
+import { createAccountSync } from '../src/node/account.js'
 import { createIdentity } from '../src/node/identity.js'
 import { createCandidateDialer } from '../src/node/pair-candidate-dialer.js'
 import { createCandidateHost } from '../src/node/pair-candidate-host.js'
@@ -93,9 +95,10 @@ const noFolderFlush = (file) => () => {
 
 const files = (dir) =>
   Object.fromEntries(
-    readdirSync(dir)
+    readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isFile())
+      .map(({ name }) => [name, readFileSync(join(dir, name), 'utf8')])
       .sort()
-      .map((name) => [name, readFileSync(join(dir, name), 'utf8')])
   )
 const saved = (dir) => JSON.parse(readFileSync(join(dir, 'identity.json'), 'utf8'))
 const channelOf = (seed) => (seed ? deriveIdentityFromSeed(seed).channelKey : undefined)
@@ -459,33 +462,48 @@ async function noisePair(hostKeyPair, phoneKeyPair) {
   return pair
 }
 
-const fakeNet = () => ({
-  swarm: {
-    keyPair: NoiseSecretStream.keyPair(),
-    join: () => ({ refresh: async () => {}, destroy: async () => {} }),
-    joinPeer: () => {}
-  },
-  lan: null,
-  peerConns: new Set(),
-  connListeners: new Set(),
-  joinLanTopic: () => {},
-  leaveLanTopic: () => {}
+const fakeNet = () => {
+  const topics = []
+  return {
+    topics,
+    swarm: {
+      keyPair: NoiseSecretStream.keyPair(),
+      join: (topic) => {
+        topics.push(topic.toString('hex'))
+        return { refresh: async () => {}, destroy: async () => {} }
+      },
+      joinPeer: () => {}
+    },
+    lan: null,
+    peerConns: new Set(),
+    connListeners: new Set(),
+    joinLanTopic: () => {},
+    leaveLanTopic: () => {}
+  }
+}
+
+const context = (identity, net, storage) => ({
+  identity,
+  net,
+  opts: { storage },
+  life: { closing: false, suspended: false },
+  update: () => {},
+  replication: { attachSecondaryStore: () => {}, detachSecondaryStore: () => {} }
 })
 
 // A TV that shows link codes, and phones that link it to their account.
 function openTv(t, start) {
   const s = open(t, start)
   const net = fakeNet()
+  const ctx = context(s.identity, net, s.dir)
   const events = []
-  const context = (identity, ownNet) => ({
-    identity,
-    net: ownNet,
-    life: { closing: false },
-    update: () => {}
-  })
-  const host = createCandidateHost(context(s.identity, net), {
-    notify: () => {},
-    emitEvent: (ev) => events.push(ev)
+  const listen = { event: () => {}, notify: () => {} }
+  const host = createCandidateHost(ctx, {
+    notify: () => listen.notify(),
+    emitEvent: (ev) => {
+      events.push(ev)
+      listen.event(ev)
+    }
   })
   t.after(() => host.close())
   const link = async (seed, verifyLink) => {
@@ -514,26 +532,42 @@ function openTv(t, start) {
     return phone.approve(requestId)
   }
   const ends = () => events.filter((ev) => ev.type === 'linked' || ev.type === 'failed')
-  return { ...s, before: files(s.dir), host, link, ends }
+  return { ...s, before: files(s.dir), ctx, host, link, listen, events, ends }
+}
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+// Links to NEW_SEED with a check that hangs until `release`. Resolves once the check runs.
+async function openHangingLink(tv) {
+  let release
+  const result = new Promise((resolve) => (release = resolve))
+  let linking
+  await new Promise((resolve) => {
+    const check = () => {
+      resolve()
+      return result
+    }
+    linking = tv.link(NEW_SEED, check).catch(() => {})
+  })
+  return async () => {
+    release({ linked: true })
+    await linking
+    await wait(50)
+  }
 }
 
 for (const start of Object.keys(STARTS)) {
-  test(`${start}: a link cancelled or replaced during its check is not saved when the check passes`, async (t) => {
+  test(`${start}: a link cancelled or replaced during its check is over at once, and a late pass saves nothing`, async (t) => {
     for (const [name, end] of Object.entries({
       cancelled: (tv) => tv.host.cancel(),
       replaced: (tv) => tv.host.start({ deviceName: 'Made-up TV' })
     })) {
       const tv = openTv(t, start)
-      let checked
-      const passed = new Promise((resolve) => (checked = resolve))
-      const linking = tv
-        .link(NEW_SEED, async () => {
-          end(tv)
-          setTimeout(checked, 50)
-          return { linked: true }
-        })
-        .catch(() => {})
-      await Promise.all([linking, passed])
+      const pass = await openHangingLink(tv)
+      end(tv)
+      assert.equal(tv.identity.idVault?.channelKey, channelOf(tv.seed), `${name}: back at once`)
+      if (tv.seed) tv.identity.ensureVaultPersisted()
+      await pass()
       assert.deepEqual(files(tv.dir), tv.before, name)
       assert.deepEqual(
         tv.ends().map((ev) => [ev.type, ev.reason]),
@@ -544,26 +578,269 @@ for (const start of Object.keys(STARTS)) {
   })
 }
 
-test('a second link during a check is refused with a text for the user, and the first one still links', async (t) => {
+test('a newer code links its phone while the check of the first one hangs, whose late pass changes nothing', async (t) => {
   const tv = openTv(t, 'plain')
-  // The new code ends the first phone's connection, so only the second phone's answer counts here.
-  const second = await new Promise((resolve) => {
-    const check = async () => {
-      resolve(await tv.link(THIRD_SEED, null).catch((err) => err))
-      return { linked: true }
-    }
-    tv.link(NEW_SEED, check).catch(() => {})
-  })
-  await new Promise((resolve) => setTimeout(resolve, 50))
-  assert.equal(second.linked, false)
-  assert.equal(second.reason, STILL_CHECKING)
+  const pass = await openHangingLink(tv)
+  assert.equal((await tv.link(THIRD_SEED, null)).linked, true)
+  await pass()
   assert.deepEqual(
-    tv.ends().map((ev) => [ev.type, ev.reason]),
-    [['failed', STILL_CHECKING]]
+    tv.ends().map((ev) => ev.type),
+    ['linked']
   )
-  assertAccount(tv, OLD_SEED, 'the second code replaced the first link')
+  assertAccount(tv, THIRD_SEED)
+})
+
+for (const start of Object.keys(STARTS)) {
+  test(`${start}: a listener that cancels at any stage of the check leaves the old account`, async (t) => {
+    for (const stage of ['reopening', 'verifying', 'refreshing']) {
+      for (const from of ['event', 'notify']) {
+        const what = `${stage}, ${from}`
+        const tv = openTv(t, start)
+        tv.listen[from] = () => {
+          if (tv.host.status()?.state !== stage) return
+          tv.listen[from] = () => {}
+          tv.host.cancel()
+        }
+        const res = await tv.link(NEW_SEED, null).catch(() => null)
+        await wait(20)
+        assert.ok(!res?.linked, what)
+        assert.deepEqual(
+          tv.ends().map((ev) => [ev.type, ev.reason]),
+          [['failed', 'cancelled']],
+          what
+        )
+        assert.equal(tv.events.at(-1).type, 'failed', `${what}: no stage after the end`)
+        assert.deepEqual(files(tv.dir), tv.before, what)
+        assertAccount(tv, tv.seed, what)
+      }
+    }
+  })
+}
+
+const FILM = 'imdb:tt0133093'
+const place = (positionMs) => ({
+  key: FILM,
+  id: FILM,
+  positionMs,
+  durationMs: 600_000,
+  updatedAt: 1_700_000_000_000 + positionMs
+})
+const savePlace = (account, positionMs) => account.put(`watch:${FILM}`, place(positionMs))
+const placeIn = async (account) => (await account.get(`watch:${FILM}`))?.value.positionMs
+
+// Runs `run` on the account of `seed` in the store of `dir`, as after a restart.
+async function inAccount(t, dir, seed, run) {
+  const identity = createIdentity({ storage: tempDir(t), masterSeed: seed })
+  const account = await createAccountSync(context(identity, fakeNet(), dir))
+  try {
+    return await run(account)
+  } finally {
+    await account.close()
+  }
+}
+
+// A TV with the real account store. The film stands at 1000 in the old account and at 2000 in the new one.
+async function openTvAccount(t, start) {
+  const tv = openTv(t, start)
+  if (tv.seed) await inAccount(t, tv.dir, tv.seed, (account) => savePlace(account, 1000))
+  await inAccount(t, tv.dir, NEW_SEED, (account) => savePlace(account, 2000))
+  tv.ctx.account = await createAccountSync(tv.ctx)
+  t.after(() => tv.ctx.account.close())
+  return { ...tv, account: tv.ctx.account }
+}
+
+for (const start of ['guest', 'plain', 'vaulted']) {
+  for (const cancelled of [false, true]) {
+    const end = cancelled ? 'cancelled' : 'failed'
+    test(`${start}: during a check that is ${end} no screen reads or writes the new account`, async (t) => {
+      const { account, ...tv } = await openTvAccount(t, start)
+      const before = await account.status()
+      const calls = {
+        put: () => savePlace(account, 3000),
+        del: () => account.del(`watch:${FILM}`),
+        get: () => account.get(`watch:${FILM}`),
+        state: () => account.state(),
+        mergePlan: () => account.mergePlan(),
+        claimDevice: () => account.claimDevice('Made-up TV'),
+        revokeWriter: () => account.revokeWriter('ab'.repeat(32)),
+        sealPending: async () =>
+          tv.identity.sealPending({ type: 'put', key: `watch:${FILM}`, value: place(3000) })
+      }
+      const answers = {}
+      let during = null
+      await tv
+        .link(NEW_SEED, async () => {
+          during = await account.status()
+          for (const [name, call] of Object.entries(calls)) {
+            answers[name] = await call().then(
+              () => 'done',
+              (err) => err.message
+            )
+          }
+          if (cancelled) tv.host.cancel()
+          return { linked: cancelled }
+        })
+        .catch(() => {})
+      for (const name of Object.keys(calls)) assert.equal(answers[name], STILL_CHECKING, name)
+      assert.deepEqual([during.open, during.accountKey, during.recordCount], [false, '', 0])
+      const after = await account.status()
+      assert.deepEqual([after.open, after.accountKey], [before.open, before.accountKey])
+      assert.equal(tv.identity.vaultStatus().pendingCount, 0)
+      if (tv.seed) {
+        assert.equal(await placeIn(account), 1000)
+        await savePlace(account, 4000)
+      }
+      await account.close()
+      assert.equal(await inAccount(t, tv.dir, NEW_SEED, placeIn), 2000)
+      if (tv.seed) assert.equal(await inAccount(t, tv.dir, tv.seed, placeIn), 4000)
+    })
+  }
+
+  test(`${start}: after a saved link the account writes go to the new account only`, async (t) => {
+    const { account, ...tv } = await openTvAccount(t, start)
+    assert.equal((await tv.link(NEW_SEED, null)).linked, true)
+    assert.equal(await placeIn(account), 2000)
+    await savePlace(account, 3000)
+    await account.close()
+    assert.equal(await inAccount(t, tv.dir, NEW_SEED, placeIn), 3000)
+    if (tv.seed) assert.equal(await inAccount(t, tv.dir, tv.seed, placeIn), 1000)
+  })
+}
+
+test('a write that the old account queued waits for it, and never goes to the linked one', async (t) => {
+  const { account, identity } = await openTvAccount(t, 'vaulted')
+  identity.lockVault()
+  assert.equal((await savePlace(account, 3000)).queued, true)
+  identity.unlockVault({ ...SETUP })
+  const tx = identity.beginSeedSwitch(NEW_SEED)
+  await account.open({ join: true })
+  tx.commit()
+  await account.open()
+  await savePlace(account, 5000)
+  await wait(100)
+  assert.equal(await placeIn(account), 5000)
+  assert.equal(identity.vaultStatus().pendingCount, 1)
+  identity.switchMasterSeed(OLD_SEED)
+  await account.open()
+  for (let i = 0; i < 100 && identity.vaultStatus().pendingCount > 0; i++) await wait(50)
+  assert.equal(await placeIn(account), 3000)
+})
+
+test('a call that began before the link neither opens the new account nor answers from it', async (t) => {
+  const { account, ctx, identity } = await openTvAccount(t, 'plain')
+  const topic = accountTopic(deriveIdentityFromSeed(NEW_SEED).accountKey).toString('hex')
+  for (const call of [placeIn, (acc) => savePlace(acc, 3000), (acc) => acc.state()]) {
+    const begun = call(account)
+    const tx = identity.beginSeedSwitch(NEW_SEED)
+    await assert.rejects(begun, { message: STILL_CHECKING })
+    tx.rollback()
+    await account.open()
+    assert.equal(await placeIn(account), 1000)
+  }
+  assert.ok(!ctx.net.topics.includes(topic))
+})
+
+test('a write that began during the check is refused, also when the link is saved before it ends', async (t) => {
+  const { account, identity } = await openTvAccount(t, 'plain')
+  const tx = identity.beginSeedSwitch(NEW_SEED)
+  await account.open({ join: true })
+  const begun = savePlace(account, 3000)
+  tx.commit()
+  await assert.rejects(begun, { message: STILL_CHECKING })
+  assert.equal(await placeIn(account), 2000)
+})
+
+test('an old account that still opened when a link began is open after it', async (t) => {
+  const { account, ctx, identity } = await openTvAccount(t, 'plain')
+  const topic = accountTopic(deriveIdentityFromSeed(OLD_SEED).accountKey).toString('hex')
+  await account.suspend()
+  ctx.net.topics.length = 0
+  // The open asks for this key half way, with the store open and the account not yet.
+  const { foundedKey } = identity
+  let tx = null
+  identity.foundedKey = () => {
+    tx ??= identity.beginSeedSwitch(NEW_SEED)
+    return foundedKey()
+  }
+  await account.open()
+  tx.rollback()
+  assert.deepEqual(ctx.net.topics, [], 'control: the open was stopped')
+  await account.open()
+  assert.ok(ctx.net.topics.includes(topic), 'its peers are looked for')
+  assert.equal(await placeIn(account), 1000)
+})
+
+test('a link that ends while the new account still opens leaves the old one open', async (t) => {
+  const { account, ctx, identity } = await openTvAccount(t, 'plain')
+  const { accountKey } = await account.status()
+  const topic = accountTopic(deriveIdentityFromSeed(NEW_SEED).accountKey).toString('hex')
+  const joins = () => ctx.net.topics.filter((joined) => joined === topic).length
+  for (const ms of [0, 1, 3, 10, 30]) {
+    const tx = identity.beginSeedSwitch(NEW_SEED)
+    const opening = account.open({ join: true })
+    await wait(ms)
+    tx.rollback()
+    const joined = joins()
+    await Promise.all([opening, account.open()])
+    assert.equal(joins(), joined, `after ${ms} ms: the new account is not joined any more`)
+    assert.equal((await account.status()).accountKey, accountKey, `after ${ms} ms`)
+    assert.equal(await placeIn(account), 1000, `after ${ms} ms`)
+  }
+})
+
+test('the screens hear of no account change during the check, and of the old account after it', async (t) => {
+  const { account, identity } = await openTvAccount(t, 'plain')
+  const tx = identity.beginSeedSwitch(NEW_SEED)
+  let changes = 0
+  account.onChange(() => changes++)
+  await account.open({ join: true })
+  await wait(50)
+  assert.equal(changes, 0)
+  tx.rollback()
+  await account.open()
+  assert.ok(changes > 0)
+})
+
+test('a linked account that no peer has served yet is joined, never founded, also after a pause', async (t) => {
+  const tv = openTv(t, 'guest')
+  const account = (tv.ctx.account = await createAccountSync(tv.ctx))
+  t.after(() => account.close())
   assert.equal((await tv.link(NEW_SEED, null)).linked, true)
-  assertAccount(tv, NEW_SEED)
+  await account.suspend()
+  await account.resume()
+  const { accountKey } = await account.status()
+  assert.equal(accountKey, deriveIdentityFromSeed(NEW_SEED).accountKey)
+  assert.notEqual(account.localWriterKey(), accountKey)
+})
+
+test('a link that is not saved keeps the access keys, and an old account that was not saved yet', async (t) => {
+  const ends = {
+    rollback: (s, tx) => tx.rollback(),
+    'failed save': (s, tx) => {
+      const fault = noRename(s.vaulted ? 'vault.enc' : 'identity.json')
+      assert.match(String(errorOf(() => withFs(fault(), () => tx.commit()))), /EIO/)
+    }
+  }
+  for (const [name, end] of Object.entries(ends)) {
+    for (const start of ['plain', 'vaulted']) {
+      const what = `${name}, ${start}`
+      const s = open(t, start)
+      await s.identity.addAccessKey(ACCESS)
+      const keys = [...s.identity.accessKeys]
+      assert.equal(keys.length, 1, 'control')
+      end(s, s.identity.beginSeedSwitch(NEW_SEED))
+      assert.deepEqual([...s.identity.accessKeys], keys, what)
+      assertAccount(s, OLD_SEED, what)
+      assert.deepEqual([...restart(s).accessKeys], keys, `${what}: after a save and a restart`)
+    }
+    const dir = tempDir(t)
+    const identity = createIdentity({ storage: dir, masterSeed: OLD_SEED })
+    assert.equal(identity.isDirty(), true, 'control')
+    end({ vaulted: false }, identity.beginSeedSwitch(NEW_SEED))
+    assert.equal(identity.isDirty(), true, `${name}: still to be saved`)
+    identity.ensureVaultPersisted()
+    assert.equal(restart({ dir }).idVault?.channelKey, channelOf(OLD_SEED), name)
+  }
 })
 
 test('a link whose first file is in place is reported as linked; one that wrote nothing as failed', async (t) => {

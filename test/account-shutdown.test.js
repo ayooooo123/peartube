@@ -97,6 +97,8 @@ function accountCtx(storage) {
       isGuest: () => false,
       isVaultConfigured: () => true,
       isVaultLocked: () => locked,
+      isLinkOpen: () => false,
+      assertNoLink() {},
       vaultStatus: () => ({ pendingCount: 0 }),
       readSealedPending: () => [],
       clearSealedPending() {},

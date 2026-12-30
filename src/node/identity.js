@@ -44,42 +44,6 @@ function parseOptionalSeed({ masterSeed = '', mnemonic = '' } = {}, strict = fal
   return seedHexFromMnemonic(cleanPhrase)
 }
 
-function validatePersistedIdentity(val) {
-  if (val === null || typeof val !== 'object' || Array.isArray(val)) return false
-  if (val.masterSeed !== undefined) {
-    if (typeof val.masterSeed !== 'string') return false
-    const clean = val.masterSeed.trim().toLowerCase()
-    if (clean && !HEX64.test(clean)) return false
-  }
-  if (val.mnemonic !== undefined) {
-    if (typeof val.mnemonic !== 'string') return false
-    const clean = normalizeMnemonic(val.mnemonic)
-    if (clean && !validateMnemonic(clean)) return false
-  }
-  if (val.founded !== undefined) {
-    if (typeof val.founded !== 'string') return false
-    const clean = val.founded.trim().toLowerCase()
-    if (clean && !HEX64.test(clean)) return false
-  }
-  if (val.formerFounded !== undefined) {
-    if (!Array.isArray(val.formerFounded)) return false
-    if (!val.formerFounded.every((k) => typeof k === 'string' && HEX64.test(k))) return false
-  }
-  if (val.accessKeys !== undefined) {
-    if (
-      val.accessKeys === null ||
-      typeof val.accessKeys !== 'object' ||
-      Array.isArray(val.accessKeys)
-    ) {
-      return false
-    }
-    for (const v of Object.values(val.accessKeys)) {
-      if (typeof v !== 'string' || !HEX64.test(v.trim().toLowerCase())) return false
-    }
-  }
-  return true
-}
-
 export function createIdentity({
   storage,
   mnemonic: mnemonicOpt = null,
@@ -99,7 +63,7 @@ export function createIdentity({
 
   // Refuses a folder a newer engine wrote, or an identity it cannot read, before anything here writes.
   // No closure may read `saved`: it would keep the plaintext seeds in memory after the vault enrolls and locks.
-  const folder = openIdentityFolder(storage, vault, validatePersistedIdentity)
+  const folder = openIdentityFolder(storage, vault)
   const { format, saved, extraFields } = folder
 
   const accessKeys = new Map()
@@ -174,13 +138,13 @@ export function createIdentity({
     seedReadable = Boolean(payload.masterSeed)
   }
 
-  // Empties the readable seed that the open vault holds too. Another seed has no other copy, so it stays.
-  function emptyReadableSeed() {
+  // Empties the readable seed if it is the vault's own, or `spent`. Another seed has no other copy, so it stays.
+  function emptyReadableSeed(spent = (seed) => seed === currentSeedHex) {
     const left = seedReadable
       ? readJsonState(identityFile, { onMissing: () => ({}), quarantine: false })
       : {}
     const seed = parseOptionalSeed(left, false)
-    const kept = seed && seed !== currentSeedHex
+    const kept = seed && !spent(seed)
     if (kept) logger.warn('[vault] identity.json keeps a readable seed that is not in the vault')
     writePlaintextIdentity({
       masterSeed: kept ? seed : '',
@@ -347,14 +311,21 @@ export function createIdentity({
     const before = { currentSeedHex, idVault }
     currentSeedHex = cleanSeed
     idVault = nextVault
+    let unflushed = null
     try {
       saveIdentity()
     } catch (err) {
-      ;({ currentSeedHex, idVault } = before)
-      nextVault.zeroize()
-      throw err
+      if (!err.replaced) {
+        ;({ currentSeedHex, idVault } = before)
+        nextVault.zeroize()
+        throw err
+      }
+      // The new account is on disk, so it stays here too. The same switch again saves it again.
+      unflushed = err
+      dirty = true
     }
     if (before.idVault && before.idVault !== nextVault) before.idVault.zeroize()
+    if (unflushed) throw unflushed
     return nextVault
   }
 
@@ -413,6 +384,12 @@ export function createIdentity({
     const prevFounded = foundedKey
     const prevFormerFounded = new Set(formerFounded)
     let settled = false
+    const isPrevSeed = (seedHex) => {
+      const buf = b4a.from(seedHex, 'hex')
+      const same = Boolean(prevSeedBuf) && b4a.equals(buf, prevSeedBuf)
+      sodium.sodium_memzero(buf)
+      return same
+    }
     const cleanup = () => {
       if (prevSeedBuf) sodium.sodium_memzero(prevSeedBuf)
       if (prevRawFile) sodium.sodium_memzero(prevRawFile)
@@ -422,11 +399,30 @@ export function createIdentity({
       commit() {
         if (settled) return
         settled = true
-        cleanup()
+        try {
+          // A setup that could not empty identity.json left the old seed there. A rollback needed it until now.
+          if (vaultStatus().seedOnDisk && !dirty && !isPrevSeed(currentSeedHex)) {
+            emptyReadableSeed(isPrevSeed)
+          }
+        } catch (err) {
+          logger.warn('[vault] the old seed stays in identity.json:', err?.message || err)
+        } finally {
+          cleanup()
+        }
       },
       rollback() {
         if (settled) return
         settled = true
+        let unflushed = null
+        // Runs one step. When its file is in place but not flushed, the rollback goes on and throws at the end.
+        const step = (run) => {
+          try {
+            run()
+          } catch (err) {
+            if (!err.replaced) throw err
+            unflushed ||= err
+          }
+        }
         try {
           idVault?.zeroize()
           idVault = null
@@ -435,7 +431,7 @@ export function createIdentity({
           const lockedNow = vault.isLocked()
           if (lockedNow) {
             if (prevVaultRaw) {
-              restoreStateFile(vaultFile, prevVaultRaw)
+              step(() => restoreStateFile(vaultFile, prevVaultRaw))
               vault = createVaultManager(storage)
             }
             currentSeedHex = ''
@@ -443,17 +439,19 @@ export function createIdentity({
           } else {
             currentSeedHex = prevSeedBuf ? b4a.toString(prevSeedBuf, 'hex') : ''
             idVault = currentSeedHex ? deriveIdentityFromSeed(currentSeedHex) : null
-            if (vault.isConfigured()) saveIdentity()
+            if (vault.isConfigured()) step(saveIdentity)
           }
-          restoreStateFile(identityFile, prevRawFile)
+          step(() => restoreStateFile(identityFile, prevRawFile))
           seedReadable = prevSeedReadable
-          // A vault made during the switch holds the only other copy of the seed: it goes after identity.json is back.
-          if (lockedNow && !prevVaultRaw) {
-            restoreStateFile(vaultFile, null)
+          // A vault made during the switch can hold the only other copy of the seed: it goes after identity.json is
+          // surely back.
+          if (lockedNow && !prevVaultRaw && !unflushed) {
+            step(() => restoreStateFile(vaultFile, null))
             vault = createVaultManager(storage)
           }
-          dirty = false
+          dirty = Boolean(unflushed)
           onUpdate?.()
+          if (unflushed) throw unflushed
         } finally {
           cleanup()
         }

@@ -360,10 +360,12 @@ export function createVaultManager(storage) {
       if (!cleanVmk && !record?.wrappedVmk) {
         throw new Error('A vault needs a key or an unlock slot that can open it')
       }
-      const slots = (before?.slots || []).filter((s) => s.id !== record?.id)
-      // A slot without a wrapped key only names the holder of the vault key: a retry does not name it twice.
-      const named = slots.some((s) => s.kind === record?.kind && !s.wrappedVmk)
-      if (record && (record.wrappedVmk || !named)) slots.push(record)
+      let slots = before?.slots || []
+      // A slot without a wrapped key only names the holder of the vault key: it takes no other slot's place, and a
+      // retry does not name it twice.
+      const named = (s) => s.id === record.id || (s.kind === record.kind && !s.wrappedVmk)
+      if (record?.wrappedVmk) slots = [...slots.filter((s) => s.id !== record.id), record]
+      else if (record && !slots.some(named)) slots = [...slots, record]
       const next = {
         ...before,
         v: VAULT_VERSION,

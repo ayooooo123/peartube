@@ -1,5 +1,7 @@
 import { existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { normalizeMnemonic, validateMnemonic } from '../mnemonic.js'
+import { HEX64 } from '../protocol.js'
 import { readJsonState, writeJsonState } from '../state-file.js'
 import { logger } from '#logger'
 
@@ -90,15 +92,55 @@ function identityUnreadable(detail, cause) {
   )
 }
 
+function validatePersistedIdentity(val) {
+  if (val === null || typeof val !== 'object' || Array.isArray(val)) return false
+  if (val.masterSeed !== undefined) {
+    if (typeof val.masterSeed !== 'string') return false
+    const clean = val.masterSeed.trim().toLowerCase()
+    if (clean && !HEX64.test(clean)) return false
+  }
+  if (val.mnemonic !== undefined) {
+    if (typeof val.mnemonic !== 'string') return false
+    const clean = normalizeMnemonic(val.mnemonic)
+    if (clean && !validateMnemonic(clean)) return false
+  }
+  if (val.founded !== undefined) {
+    if (typeof val.founded !== 'string') return false
+    const clean = val.founded.trim().toLowerCase()
+    if (clean && !HEX64.test(clean)) return false
+  }
+  if (val.formerFounded !== undefined) {
+    if (!Array.isArray(val.formerFounded)) return false
+    if (!val.formerFounded.every((k) => typeof k === 'string' && HEX64.test(k))) return false
+  }
+  if (val.accessKeys !== undefined) {
+    if (
+      val.accessKeys === null ||
+      typeof val.accessKeys !== 'object' ||
+      Array.isArray(val.accessKeys)
+    ) {
+      return false
+    }
+    for (const v of Object.values(val.accessKeys)) {
+      if (typeof v !== 'string' || !HEX64.test(v.trim().toLowerCase())) return false
+    }
+  }
+  return true
+}
+
 // The folder format, identity.json as found, and the fields this engine does not read. A folder a newer engine wrote,
 // or an identity.json or vault.enc this engine cannot read, stays as it is, byte for byte: the open throws and mints
 // nothing.
-export function openIdentityFolder(storage, vault, validate) {
+export function openIdentityFolder(storage, vault) {
   const format = assertStorageFormat(storage)
   const identityFile = join(storage, 'identity.json')
   let saved
   try {
-    saved = readJsonState(identityFile, { onMissing: () => ({}), quarantine: false, validate })
+    saved = readJsonState(identityFile, {
+      onMissing: () => ({}),
+      quarantine: false,
+      validate: validatePersistedIdentity
+    })
   } catch (err) {
     throw identityUnreadable(`cannot read ${identityFile} (${err?.message || err})`, err)
   }

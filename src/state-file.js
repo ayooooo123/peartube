@@ -545,10 +545,17 @@ export function writeJsonState(filePath, value, { mode = null, spaces = 2, check
   explicitlyCleared.delete(key)
 }
 
-/** Puts a private state file back as a snapshot saw it: its bytes, whatever they are, or no file. */
+/**
+ * Puts a private state file back as a snapshot saw it: its bytes, whatever they are, or no file. The error says in
+ * `replaced` if that is done all the same, and only the folder was not flushed.
+ */
 export function restoreStateFile(filePath, raw) {
   if (raw) return replaceFile(filePath, raw, 0o600)
   const failure = cleanupTempFile(filePath)
   if (failure) throw failure
-  syncParentDir(dirname(filePath))
+  try {
+    syncParentDir(dirname(filePath))
+  } catch (err) {
+    throw Object.assign(err, { replaced: true })
+  }
 }

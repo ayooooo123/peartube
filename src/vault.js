@@ -3,7 +3,7 @@
 import b4a from 'b4a'
 import sodium from 'sodium-native'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { existsSync, readFileSync, unlinkSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   DEFAULT_PBKDF2_ITERATIONS,
@@ -226,6 +226,35 @@ function unwrapFromSlot(slot, creds) {
   return null
 }
 
+// The unlock slot that the options of a vault setup ask for.
+export function resolveSetupSlot(opts) {
+  if (opts.slot) return opts.slot
+  if (opts.passphrase) {
+    return {
+      kind: 'passphrase',
+      label: opts.slotLabel || 'Passphrase',
+      passphrase: opts.passphrase,
+      saltHex: opts.saltHex,
+      iterations: opts.iterations
+    }
+  }
+  if (opts.credentialId) {
+    return {
+      kind: 'passkey',
+      label: opts.slotLabel || 'Passkey',
+      credentialId: opts.credentialId,
+      rpId: opts.rpId || '',
+      saltHex: opts.saltHex,
+      prfOutputHex: opts.prfOutputHex
+    }
+  }
+  return {
+    kind: opts.slotKind || 'keychain',
+    label: opts.slotLabel || 'Device Keychain',
+    rawKeyHex: opts.rawKeyHex || ''
+  }
+}
+
 export function createVaultManager(storage) {
   const vaultFile = join(storage, 'vault.enc')
   let envelope = null
@@ -260,8 +289,16 @@ export function createVaultManager(storage) {
   }
   loadEnvelope()
 
+  // The old file can hold the only copy of the seed, so a new one must open before it takes its place.
   function saveEnvelope(next) {
-    writeJsonState(vaultFile, next, { mode: 0o600 })
+    const check = ({ nonce, ct }) =>
+      Boolean(vmk.read((keyBuf) => decryptVaultPayload(nonce, ct, keyBuf)))
+    try {
+      writeJsonState(vaultFile, next, { mode: 0o600, check })
+    } catch (err) {
+      if (err.replaced) envelope = next
+      throw err
+    }
     envelope = next
   }
 
@@ -300,7 +337,8 @@ export function createVaultManager(storage) {
   }
 
   // Makes the vault. One that is there keeps its key, which other sealed files and unlock slots need: a setup with the
-  // same key (a retry) saves the payload and adds a new slot, any other setup throws.
+  // same key (a retry) saves the payload and adds a new slot, any other setup throws. Once the new vault.enc is in place
+  // setup has succeeded: `flushError` then says that a power cut can still undo it.
   function setup({ payload, metadata: meta = {}, vmkHex = '', slot = null }) {
     if (!envelope && existsSync(vaultFile)) {
       throw new Error('The saved vault.enc cannot be read, so it was not replaced')
@@ -318,8 +356,11 @@ export function createVaultManager(storage) {
         throw new Error('This device already has a vault, so nothing was changed')
       }
       const { nonce, ct } = encryptVaultPayload({ ...payload, ...payloadExtras }, keyBuf)
-      const slots = [...(before?.slots || [])]
       const record = slot && buildSlotRecord(keyBuf, slot)
+      if (!cleanVmk && !record?.wrappedVmk) {
+        throw new Error('A vault needs a key or an unlock slot that can open it')
+      }
+      const slots = (before?.slots || []).filter((s) => s.id !== record?.id)
       // A slot without a wrapped key only names the holder of the vault key: a retry does not name it twice.
       const named = slots.some((s) => s.kind === record?.kind && !s.wrappedVmk)
       if (record && (record.wrappedVmk || !named)) slots.push(record)
@@ -335,20 +376,18 @@ export function createVaultManager(storage) {
         ct,
         slots
       }
+      if (!before) setVmk(keyBuf)
+      let flushError = null
       try {
         saveEnvelope(next)
-        // The caller empties the readable seed next, so the file itself must open.
-        if (!loadEnvelope() || !decryptVaultPayload(envelope.nonce, envelope.ct, keyBuf)) {
-          throw new Error('The new vault.enc does not open, so setup stopped')
-        }
       } catch (err) {
-        envelope = before
-        // The seed is still readable, and the next start must not find half a vault.
-        if (!before && existsSync(vaultFile)) unlinkSync(vaultFile)
-        throw err
+        if (!err.replaced) {
+          if (!before) lock()
+          throw err
+        }
+        flushError = err
       }
-      setVmk(keyBuf)
-      return { vmkHex: b4a.toString(keyBuf, 'hex'), status: status() }
+      return { vmkHex: b4a.toString(keyBuf, 'hex'), status: status(), flushError }
     } finally {
       sodium.sodium_memzero(keyBuf)
     }

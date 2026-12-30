@@ -299,6 +299,19 @@ class VaultKeyKeptTest {
         Engine.locked = locked
     }
 
+    /**
+     * A phone with an older vault key and the newer one that this returns: apps from before could replace a vault,
+     * and left both keys. Its locked vault opens with the older key.
+     */
+    private fun phoneWithTwoKeys(): String {
+        val model = start()
+        setUpVault(model)
+        shutDown(model)
+        val newKey = Engine.vaultKey
+        phoneWithOldVault(locked = true)
+        return newKey
+    }
+
     private fun start() = AppModel(app).also { models += it }
 
     private fun until(what: String, done: () -> Boolean) {
@@ -340,13 +353,11 @@ class VaultKeyKeptTest {
     }
 
     @Test
-    fun theOldKeyStaysUntilTheNewKeyHasOpenedTheVault() {
-        phoneWithOldVault(locked = false)
-        val oldVault = Engine.vaultKey
-        assertOldKeyIsKept("after the engine saved the new vault") { setUpVault(start()) }
-        assertFalse("the engine saved a new vault", Engine.vaultKey == oldVault)
+    fun theOldKeyGoesOnceTheNewKeyHasOpenedTheVault() {
+        Engine.vaultKey = phoneWithTwoKeys()
+        assertTrue("control: vault-key.bin is there", oldFile.exists())
 
-        assertVaultOpens("after the change")
+        assertVaultOpens("with two keys")
         assertFalse("vault-key.bin is still there", oldFile.exists())
         assertEquals("only the key of the vault is left", 1, keys.keys.count { it.startsWith(VAULT_ALIAS) })
         assertVaultOpens("with only the new key")
@@ -363,36 +374,39 @@ class VaultKeyKeptTest {
             wipe()
             Engine.reset()
             Prompt.error = null
-            phoneWithOldVault(locked = false)
             arrange()
             val model = start()
-            assertOldKeyIsKept(why) { setUpVault(model) }
+            setUpVault(model)
             assertTrue("$why: the person sees why", !model.vaultError.value.isNullOrBlank())
-            shutDown(model)
+            assertEquals("$why: an unused key is left", emptyList<String>(), keys.keys.filter { it.startsWith(VAULT_ALIAS) })
+            assertEquals("$why: an unused key file is left", emptyList<File>(), keyFiles())
             Prompt.error = null
             Engine.refuses = false
-            assertVaultOpens(why)
+            setUpVault(model)
+            shutDown(model)
+            assertVaultOpens("$why, then a setup that works")
         }
     }
 
     @Test
     fun aVaultThatWasSavedOpensAlsoWhenTheReplyWasLost() {
-        listOf(true, false).forEach { hadVault ->
-            wipe()
-            Engine.reset()
-            if (hadVault) phoneWithOldVault(locked = false)
-            Engine.losesReply = true
-            val model = start()
-            setUpVault(model)
-            shutDown(model)
-            assertVaultOpens("reply lost, had a vault: $hadVault")
-        }
+        Engine.losesReply = true
+        val model = start()
+        setUpVault(model)
+        shutDown(model)
+        assertVaultOpens("reply lost")
     }
 
     @Test
-    fun aVaultThatIsLockedOrCannotBeCheckedNeverStartsSetup() {
+    fun aPhoneThatHasAVaultOrCannotCheckNeverStartsSetup() {
         val states = mapOf<String, () -> Unit>(
             "locked vault" to { phoneWithOldVault(locked = true) },
+            "open vault" to { phoneWithOldVault(locked = false) },
+            "open vault without a key on the phone" to {
+                phoneWithOldVault(locked = false)
+                keys.remove(OLD_ALIAS)
+                oldFile.delete()
+            },
             "status call fails" to {
                 phoneWithOldVault(locked = false)
                 Engine.statusFails = true
@@ -426,9 +440,11 @@ class VaultKeyKeptTest {
             Prompt.shown = 0
             arrange()
             val model = start()
+            val before = keys.keys.toSet()
             assertOldKeyIsKept(why) { setUpVault(model) }
             assertFalse("$why: the engine was asked for a new vault", "vaultSetup" in Engine.calls)
             assertEquals("$why: a prompt was shown", 0, Prompt.shown)
+            assertEquals("$why: a key was made", before, keys.keys.toSet())
             assertTrue("$why: the person sees why", !model.vaultError.value.isNullOrBlank())
             shutDown(model)
         }
@@ -458,15 +474,15 @@ class VaultKeyKeptTest {
 
     @Test
     fun anAppThatDiesAtAnyStepLeavesAKeyThatOpensTheVault() {
-        listOf(true, false).forEach { hadVault ->
+        listOf(true, false).forEach { twoKeys ->
             wipe()
             Engine.reset()
             steps.clear()
-            if (hadVault) phoneWithOldVault(locked = false)
+            if (twoKeys) Engine.vaultKey = phoneWithTwoKeys()
             recording = true
             val model = start()
-            setUpVault(model)
-            record("the setup is done")
+            if (!twoKeys) setUpVault(model)
+            record("the vault is there")
             Engine.locked = true
             model.unlockVaultWithBiometrics(activity)
             until("the vault opens") { !Engine.locked && !model.vaultBusy.value }
@@ -475,10 +491,10 @@ class VaultKeyKeptTest {
             shutDown(model)
 
             val withVault = steps.filter { it.vaultKey.isNotEmpty() }
-            assertTrue("too few steps: ${steps.map { it.step }}", withVault.size >= if (hadVault) 6 else 4)
+            assertTrue("too few steps: ${steps.map { it.step }}", withVault.size >= 4)
             withVault.forEach { phone ->
                 phone.restart()
-                assertVaultOpens("the app died when ${phone.step}, had a vault: $hadVault")
+                assertVaultOpens("the app died when ${phone.step}, two keys: $twoKeys")
             }
         }
     }
@@ -503,13 +519,9 @@ class VaultKeyKeptTest {
 
     @Test
     fun aVaultThatIsAlreadyOpenDoesNotRemoveAnyKey() {
-        phoneWithOldVault(locked = false)
-        val oldVault = Engine.vaultKey
+        // The phone tries the new key first, but this vault opens with the old one.
+        phoneWithTwoKeys()
         val model = start()
-        setUpVault(model)
-        // The phone has two keys and tries the new one first, but this vault opens with the old one.
-        Engine.vaultKey = oldVault
-        Engine.locked = true
         Engine.notStarted = true
         assertOldKeyIsKept("the engine was open already") {
             model.unlockVaultWithBiometrics(activity)
@@ -521,7 +533,6 @@ class VaultKeyKeptTest {
 
     @Test
     fun twoSetupsAtOnceMakeOneVault() {
-        phoneWithOldVault(locked = false)
         val model = start()
         // The stand-ins answer at once, so without this wait the first setup can end before the second call.
         Prompt.waits = true

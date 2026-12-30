@@ -30,6 +30,7 @@ import com.peartube.app.ExternalStreamingConfig
 import com.peartube.app.PendingCast
 import com.peartube.app.ShadowLanTvDiscovery
 import com.peartube.app.ShadowNoEngineBridge
+import com.peartube.app.VaultStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.cancel
@@ -145,6 +146,18 @@ class SettingsRoomTest {
         rule.onNodeWithText("This phone").performClick()
         assertEquals(false, model.showTvsDialog.value)
         assertEquals(null, model.pendingCast.value)
+    }
+
+    @Test fun onlyAPhoneWithoutAVaultOffersToMakeOne() {
+        activity.setContent { SettingsScreen(model) }
+        tap("Sharing")
+        show("Protect with Biometrics / PIN")
+        // An open vault whose key is not on this phone: a new vault is refused, and a locked one would stay locked.
+        model.vaultStatus.value = VaultStatus(configured = true)
+        rule.onNodeWithText("Protect with Biometrics / PIN").assertDoesNotExist()
+        rule.onNodeWithText("Lock Vault Now").assertDoesNotExist()
+        model.vaultStatus.value = VaultStatus(configured = true, locked = true)
+        show("Unlock Vault")
     }
 
     @Test fun emptyCastEntryDoesNotOfferToPlayANonexistentItem() {

@@ -18,7 +18,7 @@ final class MediaAheadTests: XCTestCase {
         XCTAssertEqual(past, 0, "a read past the end")
         let (most, first) = await (engine.most, engine.asked.first)
         XCTAssertGreaterThanOrEqual(most, 4, "one read at a time costs a round trip for each")
-        XCTAssertLessThanOrEqual(most, 8)
+        XCTAssertLessThanOrEqual(most, 9, "8 at a time, and one that the engine is just ending")
         XCTAssertEqual(first, FakeEngine.Asked(offset: 0, length: step), "the first read asks for no more than the player")
     }
 

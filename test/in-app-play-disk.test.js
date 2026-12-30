@@ -574,6 +574,21 @@ test('a closed film is kept 40 s for a second Play', { timeout: 180_000 }, async
     assert.ok(await gone(), 'after the 40 s, though it was touched')
   })
 
+  await t.test('the next film takes its place, opened in the same millisecond', async (t) => {
+    const { node, media, refs, disk, left } = await closeFilm(t, { next: blocks })
+    const handle = await play(media, refs.next)
+    const at = Date.now()
+    const clock = t.mock.method(Date, 'now', () => at)
+    await node.blobCore(refs.film.blobs)
+    await node.blobCore(refs.next.blobs)
+    clock.mock.restore()
+    disk.free = 1900 * MiB
+    await node.enforceCacheCeiling()
+    assert.equal(await left(), 0, 'the closed film')
+    assert.ok((await held(node, refs.next)) > 0, 'the film that plays')
+    await media.close(handle)
+  })
+
   await t.test('the next film can take its place at once', async (t) => {
     const { node, media, refs, disk, left } = await closeFilm(t, { next: blocks })
     const handle = await play(media, refs.next)

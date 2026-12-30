@@ -6,6 +6,7 @@ import { createPrivateSwarm } from '../private-overlay.js'
 import { SEARCH_TOPIC } from '../search.js'
 import { MAGNET_INDEX_TOPIC } from '../magnet-index.js'
 import { connectHomeRelay } from './home-relay.js'
+import { createLinkCheck } from './link-check.js'
 import { createNetworkTopics, scopeOfOverlayId } from './network-topics.js'
 import { loadDhtNodes, saveDhtNodes } from './dht-cache.js'
 
@@ -134,7 +135,14 @@ export async function createNetwork(ctx) {
       })
   const flushDhtCache = () =>
     !isPrivate && !bootstrap ? saveDhtNodes(ctx.opts.storage, swarm.dht) : 0
-  if (!isPrivate) tuneDht(swarm.dht)
+  if (!isPrivate) {
+    tuneDht(swarm.dht)
+    createLinkCheck({
+      swarm,
+      conns: peerConns,
+      stopped: () => ctx.life.closing || ctx.life.suspended
+    })
+  }
   // dht-rpc takes another port without an error when the fixed one is busy, so a port forward would point at nothing.
   // It binds one tick after construction: listen in the same turn, with no await in between.
   if (!isPrivate && Number.isInteger(dhtPort) && dhtPort > 0) {

@@ -1,4 +1,4 @@
-import test from 'node:test'
+import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -174,77 +174,83 @@ async function setup(t, count, { offline = [], delay = () => 100, dropFirst = []
   return { ctx, pubs, sources, state, missing }
 }
 
-test('every online channel loads when more are followed than the pool holds', async (t) => {
-  const { state, missing, sources } = await setup(t, 14, { delay: () => 250, dropFirst: [2, 11] })
-  await until(
-    () => `channels ${missing()} have no titles in the app`,
-    8_000,
-    () => missing().length === 0
-  )
-  assert.ok(sources.activeSources.size <= POOL)
-  assert.ok(state.updates > 0)
-})
+// Side by side: they wait on timers for most of their time.
+describe('the pool of open channels', { concurrency: true }, () => {
+  test('every online channel loads when more are followed than the pool holds', async (t) => {
+    const { state, missing, sources } = await setup(t, 14, { delay: () => 250, dropFirst: [2, 11] })
+    await until(
+      () => `channels ${missing()} have no titles in the app`,
+      8_000,
+      () => missing().length === 0
+    )
+    assert.ok(sources.activeSources.size <= POOL)
+    assert.ok(state.updates > 0)
+  })
 
-test('an unreachable channel causes no steady updates, and its late owner is still found', async (t) => {
-  const { pubs, state, missing } = await setup(t, 12, { offline: [3] })
-  await until(
-    () => `channels ${missing()} have no titles in the app`,
-    8_000,
-    () => missing().every((n) => n === 3)
-  )
-  // Long enough for its quick tries to run out.
-  await sleep(3 * ROUND)
+  test('an unreachable channel causes no steady updates, and its late owner is still found', async (t) => {
+    const { pubs, state, missing } = await setup(t, 12, { offline: [3] })
+    await until(
+      () => `channels ${missing()} have no titles in the app`,
+      8_000,
+      () => missing().every((n) => n === 3)
+    )
+    // Long enough for its quick tries to run out.
+    await sleep(3 * ROUND)
 
-  const before = { updates: state.updates, joins: state.joins() }
-  await sleep(3 * ROUND)
-  assert.equal(state.updates - before.updates, 0, 'updates were sent with nothing new to show')
-  const opened = state.joins() - before.joins
-  assert.ok(opened > 0, 'sleeping channels are no longer visited')
-  assert.ok(opened <= 8, `${opened} channels were opened in three rounds: two a round is the pace`)
+    const before = { updates: state.updates, joins: state.joins() }
+    await sleep(3 * ROUND)
+    assert.equal(state.updates - before.updates, 0, 'updates were sent with nothing new to show')
+    const opened = state.joins() - before.joins
+    assert.ok(opened > 0, 'sleeping channels are no longer visited')
+    assert.ok(
+      opened <= 8,
+      `${opened} channels were opened in three rounds: two a round is the pace`
+    )
 
-  pubs[3].online = true
-  await until(
-    () => 'the channel whose owner came online late',
-    5 * ROUND,
-    () => missing().length === 0
-  )
-})
+    pubs[3].online = true
+    await until(
+      () => 'the channel whose owner came online late',
+      5 * ROUND,
+      () => missing().length === 0
+    )
+  })
 
-test('a new title in any followed channel, open or asleep, still reaches the app', async (t) => {
-  const { pubs, state, missing } = await setup(t, 12)
-  await until(
-    () => `channels ${missing()} have no titles in the app`,
-    8_000,
-    () => missing().length === 0
-  )
-  await sleep(ROUND)
-  for (const pub of pubs) await pub.publish(1)
-  await until(
-    () => `new titles of ${pubs.filter((p) => !state.told.has(title(p.n, 1))).map((p) => p.n)}`,
-    8 * ROUND,
-    () => pubs.every((p) => state.told.has(title(p.n, 1)))
-  )
-})
+  test('a new title in any followed channel, open or asleep, still reaches the app', async (t) => {
+    const { pubs, state, missing } = await setup(t, 12)
+    await until(
+      () => `channels ${missing()} have no titles in the app`,
+      8_000,
+      () => missing().length === 0
+    )
+    await sleep(ROUND)
+    for (const pub of pubs) await pub.publish(1)
+    await until(
+      () => `new titles of ${pubs.filter((p) => !state.told.has(title(p.n, 1))).map((p) => p.n)}`,
+      8 * ROUND,
+      () => pubs.every((p) => state.told.has(title(p.n, 1)))
+    )
+  })
 
-test('a channel slower than its quick tries loads in the normal round', async (t) => {
-  // Twelve channels nobody reaches keep every place contested while the slow one waits for its peer.
-  const offline = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
-  const { missing } = await setup(t, 13, { offline, delay: (n) => (n === 12 ? 1_000 : 100) })
-  await until(
-    () => 'the slow channel',
-    20 * ROUND,
-    () => !missing().includes(12)
-  )
-})
+  test('a channel slower than its quick tries loads in the normal round', async (t) => {
+    // Twelve channels nobody reaches keep every place contested while the slow one waits for its peer.
+    const offline = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    const { missing } = await setup(t, 13, { offline, delay: (n) => (n === 12 ? 1_000 : 100) })
+    await until(
+      () => 'the slow channel',
+      20 * ROUND,
+      () => !missing().includes(12)
+    )
+  })
 
-test('tries made without a network do not slow the first syncs once it is back', async (t) => {
-  const offline = Array.from({ length: 16 }, (_, n) => n)
-  const { pubs, missing } = await setup(t, 16, { offline })
-  await sleep(6 * ROUND)
-  for (const pub of pubs) pub.online = true
-  await until(
-    () => `channels ${missing()} have no titles in the app`,
-    3 * ROUND,
-    () => missing().length === 0
-  )
+  test('tries made without a network do not slow the first syncs once it is back', async (t) => {
+    const offline = Array.from({ length: 16 }, (_, n) => n)
+    const { pubs, missing } = await setup(t, 16, { offline })
+    await sleep(6 * ROUND)
+    for (const pub of pubs) pub.online = true
+    await until(
+      () => `channels ${missing()} have no titles in the app`,
+      3 * ROUND,
+      () => missing().length === 0
+    )
+  })
 })

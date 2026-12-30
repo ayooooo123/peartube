@@ -96,6 +96,11 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
     const cur = active
     if (!cur || (target && cur !== target)) return
     active = null
+    if (cur.tx) {
+      // Not saved: the old account is back at once, and its account sync as soon as the lifecycle queue gets there.
+      cur.tx.rollback()
+      ctx.account?.open().catch((err) => logger.warn('[pair] account sync:', err?.message || err))
+    }
     clearTimeout(cur.timer)
     unpairAll()
     const cleanReason = capUtf8Bytes(reason, PAIR_CANDIDATE_MAX_ERROR_BYTES)
@@ -296,19 +301,20 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
 
     cur.delivering = true
     clearTimeout(cur.timer)
-    let tx = null
     try {
-      tx = ctx.identity.beginSeedSwitch(parsed.masterSeedHex)
+      cur.tx = ctx.identity.beginSeedSwitch(parsed.masterSeedHex)
     } catch (err) {
-      let reason = 'switch_failed'
-      if (err?.code === 'vault_locked' || /locked/i.test(err?.message || ''))
-        reason = 'vault_locked'
-      else if (err?.code === 'seed_switch_in_progress') reason = err.message
+      const reason =
+        err?.code === 'vault_locked' || /locked/i.test(err?.message || '')
+          ? 'vault_locked'
+          : 'switch_failed'
       failActive(reason, 'switch', { target: cur })
       return { linked: false, reason, rolledBack: false }
     }
 
     const emitStage = (stage) => {
+      // A cancel or a newer code ended this link, also from a listener. `commit` then refuses too.
+      if (active !== cur) throw new Error('replaced')
       cur.state = stage
       emitEvent({
         type: stage,
@@ -324,12 +330,10 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
       emitStage('verifying')
       await verifySwitchedIdentity(ctx, { cur, info: parsed, verifyCandidateLink, emitEvent })
       if (ctx.identity.isVaultLocked()) throw lockedVaultError()
-      // A cancel or a newer code ended this link while its check ran.
-      if (active !== cur) throw new Error('replaced')
       emitStage('refreshing')
 
       try {
-        tx.commit()
+        cur.tx.commit()
       } catch (err) {
         if (!err.replaced) throw err
         // The new account is in its first file, so this device is linked. The next save finishes it.
@@ -350,7 +354,6 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
       endActive('', { target: cur, closePeer: false, emitFailed: false })
       return { linked: true, reason: '', rolledBack: false }
     } catch (err) {
-      tx.rollback()
       const reason = capUtf8Bytes(
         err?.code || err?.message || 'verification_failed',
         PAIR_CANDIDATE_MAX_ERROR_BYTES
@@ -444,6 +447,7 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
       validOffers: 0,
       badMacs: 0,
       delivering: false,
+      tx: null,
       timer,
       peer: null
     }

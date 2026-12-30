@@ -330,6 +330,7 @@ export function createIdentity({
   }
 
   function sealPending(record) {
+    assertNoLink()
     return vault.sealPending(record, idVault?.sealPublicKey || '')
   }
 
@@ -434,13 +435,11 @@ export function createIdentity({
         if (link !== own) throw lockedError()
         link = null
         saveSwitch(own.before)
-        onUpdate?.()
       },
       rollback() {
         if (link !== own) return
         link = null
         goBack(own.before)
-        onUpdate?.()
       }
     }
   }
@@ -481,6 +480,8 @@ export function createIdentity({
     ensureVault,
     ensureVaultPersisted,
     beginSeedSwitch,
+    assertNoLink,
+    isLinkOpen: () => Boolean(link),
     foundedKey: () => foundedKey,
     formerFoundedKeys: () => [...formerFounded],
     markFounded: (key) => {

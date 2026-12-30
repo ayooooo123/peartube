@@ -198,9 +198,8 @@ export async function verifySwitchedIdentity(ctx, { cur, info, verifyCandidateLi
     throw Object.assign(new Error('channel_mismatch'), { code: 'channel_mismatch' })
   }
   if (ctx.account?.open) {
-    await ctx.account.open({ join: true })
-    const accSt = await ctx.account.status?.()
-    if (accSt?.accountKey && accSt.accountKey !== info.derivedAccountKey) {
+    const accountKey = await ctx.account.open({ join: true })
+    if (accountKey && accountKey !== info.derivedAccountKey) {
       throw Object.assign(new Error('account_mismatch'), { code: 'account_mismatch' })
     }
   }

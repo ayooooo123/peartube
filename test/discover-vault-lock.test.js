@@ -1,0 +1,263 @@
+// The Discover follow list under a vault: the relay seals it like the apps do, a lock empties the memory even when the
+// disk refuses a write, and a stop or a full disk at any step loses no follow. Creators and pictures are synthetic.
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createDiscover } from '../src/discover.js'
+import { createVaultManager } from '../src/vault.js'
+import { startRelay } from './e2e_unified/lib/relay-harness.mjs'
+
+const PASSPHRASE = 'synthetic-passphrase'
+const VMK = '5a'.repeat(32)
+const TINY_PNG = Buffer.from(
+  '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360f8ffff3f0005fe02fea7d6a4a40000000049454e44ae426082',
+  'hex'
+)
+
+const channelId = (n) => `UCsynthetic${String(n).padStart(13, '0')}`
+const creator = (n) => ({
+  id: `youtube:${channelId(n)}`,
+  source: 'youtube',
+  name: `Secret Creator ${n}`,
+  url: `https://www.youtube.com/channel/${channelId(n)}`,
+  channelId: channelId(n),
+  avatarUrl: `https://img.example/${n}.png`,
+  followedAt: 1_000 + n
+})
+const names = (list) => list.map((c) => c.name).sort()
+const plainFile = (dir) => join(dir, 'discover.json')
+const sealedFile = (dir) => join(dir, 'discover.enc')
+const savePlain = (dir, ...ns) =>
+  writeFileSync(plainFile(dir), JSON.stringify({ version: 1, creators: ns.map(creator) }))
+
+function tempDir(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'discover-lock-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  return dir
+}
+
+function readableNames(dir) {
+  return readdirSync(dir, { withFileTypes: true })
+    .filter((f) => f.isFile() && /Secret Creator/.test(readFileSync(join(dir, f.name), 'latin1')))
+    .map((f) => f.name)
+}
+
+// A Discover with a real, unlocked vault. `disk.full` makes every sealed write fail; `lock` does what lockVault does:
+// it swallows an error of the listener and locks all the same.
+function openDiscover(t, { dir = tempDir(t), fetchBytes = async () => ({ status: 404 }) } = {}) {
+  const vault = createVaultManager(dir)
+  if (vault.isConfigured()) vault.unlock({ passphrase: PASSPHRASE })
+  else {
+    vault.setup({
+      payload: { masterSeed: '11'.repeat(32) },
+      slot: { kind: 'passphrase', label: 'Test', passphrase: PASSPHRASE }
+    })
+  }
+  const disk = { full: false }
+  const discover = createDiscover({
+    storage: dir,
+    fetchBytes,
+    isVaultConfigured: () => vault.isConfigured(),
+    isVaultLocked: () => vault.isLocked(),
+    encryptAtRest: (payload) => {
+      if (disk.full) throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
+      return vault.encryptPayload(payload)
+    },
+    decryptAtRest: (e) => vault.decryptPayload(e.nonce, e.ct)
+  })
+  const quietly = (fn) => {
+    try {
+      fn()
+      // ast-grep-ignore: js-no-empty-catch -- node/identity.js drops listener errors the same way
+    } catch {}
+  }
+  return {
+    dir,
+    disk,
+    discover,
+    listed: () => names(discover.listCreators().creators),
+    lock: () => {
+      quietly(() => discover.clearForVaultLock())
+      vault.lock()
+    },
+    unlock: () => {
+      vault.unlock({ passphrase: PASSPHRASE })
+      quietly(() => discover.reloadFromVault())
+    }
+  }
+}
+
+test('a lock on a full disk still empties the memory and keeps the saved follows', async (t) => {
+  const app = openDiscover(t)
+  await app.discover.followCreator(creator(1))
+  const picture = app.discover.listCreators().creators[0].avatar.split('/').pop()
+  const saved = readFileSync(sealedFile(app.dir))
+
+  app.disk.full = true
+  app.lock()
+  assert.deepEqual(app.listed(), [], 'no name stays in memory')
+  assert.equal(await app.discover.thumb(picture), null)
+  assert.deepEqual(readFileSync(sealedFile(app.dir)), saved)
+
+  app.disk.full = false
+  app.unlock()
+  assert.deepEqual(app.listed(), ['Secret Creator 1'])
+})
+
+test('a follow that a full disk refuses fails in front of the user, so a lock has nothing unsaved to lose', async (t) => {
+  const app = openDiscover(t)
+  await app.discover.followCreator(creator(1))
+  app.disk.full = true
+  await assert.rejects(app.discover.followCreator(creator(2)))
+  assert.deepEqual(app.listed(), ['Secret Creator 1'], 'the refused follow is not shown as saved')
+})
+
+test('an unlock on a full disk shows the follows, and the next follow does not replace them', async (t) => {
+  const app = openDiscover(t)
+  await app.discover.followCreator(creator(1))
+  app.lock()
+  savePlain(app.dir, 2)
+
+  app.disk.full = true
+  app.unlock()
+  assert.deepEqual(app.listed(), ['Secret Creator 1', 'Secret Creator 2'])
+  assert.ok(existsSync(plainFile(app.dir)), 'the plain list stays until it is sealed')
+
+  app.disk.full = false
+  await app.discover.followCreator(creator(3))
+  assert.deepEqual(openDiscover(t, { dir: app.dir }).listed(), [
+    'Secret Creator 1',
+    'Secret Creator 2',
+    'Secret Creator 3'
+  ])
+})
+
+test('the plain list is deleted only when the sealed one reads back', (t) => {
+  const dir = tempDir(t)
+  savePlain(dir, 1, 2)
+  const discover = createDiscover({
+    storage: dir,
+    isVaultConfigured: () => true,
+    isVaultLocked: () => false,
+    encryptAtRest: () => ({ nonce: '00', ct: 'damaged' }),
+    decryptAtRest: () => null
+  })
+  assert.ok(existsSync(plainFile(dir)), 'the only readable copy is kept')
+  assert.equal(discover.listCreators().creators.length, 2)
+})
+
+test('a kill between the sealed write and the plain delete loses no follow', (t) => {
+  const { dir } = openDiscover(t)
+  rmSync(sealedFile(dir), { force: true })
+  savePlain(dir, 1, 2)
+  // The read-back runs right after the sealed file is on disk and before the plain one goes.
+  const child = spawnSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `import { createDiscover } from ${JSON.stringify(new URL('../src/discover.js', import.meta.url).href)}
+import { createVaultManager } from ${JSON.stringify(new URL('../src/vault.js', import.meta.url).href)}
+const vault = createVaultManager(process.argv[1])
+vault.unlock({ passphrase: ${JSON.stringify(PASSPHRASE)} })
+createDiscover({
+  storage: process.argv[1],
+  isVaultConfigured: () => true,
+  isVaultLocked: () => false,
+  encryptAtRest: (p) => vault.encryptPayload(p),
+  decryptAtRest: () => process.kill(process.pid, 'SIGKILL')
+})`,
+      dir
+    ],
+    { timeout: 30_000 }
+  )
+  assert.equal(child.signal, 'SIGKILL', `the sealed copy is read back: ${child.stderr}`)
+  assert.ok(existsSync(sealedFile(dir)) && existsSync(plainFile(dir)), 'stopped between the two')
+
+  assert.deepEqual(openDiscover(t, { dir }).listed(), ['Secret Creator 1', 'Secret Creator 2'])
+  assert.deepEqual(readableNames(dir), [])
+})
+
+test('a picture that arrives after the lock is not kept', async (t) => {
+  const site = Promise.withResolvers()
+  const app = openDiscover(t, { fetchBytes: () => site.promise })
+  await app.discover.followCreator(creator(1))
+  const token = app.discover.listCreators().creators[0].avatar.split('/').pop()
+  const running = app.discover.thumb(token)
+  app.lock()
+  site.resolve({ status: 200, headers: { 'content-type': 'image/png' }, body: TINY_PNG })
+  assert.equal(await running, null)
+  assert.equal(await app.discover.thumb(token), null, 'it is not in the picture cache either')
+})
+
+test('a feed that arrives after the lock is neither answered nor kept', async (t) => {
+  let asked = 0
+  const site = Promise.withResolvers()
+  const app = openDiscover(t, {
+    fetchBytes: () => {
+      asked++
+      return site.promise
+    }
+  })
+  await app.discover.followCreator(creator(1))
+  const running = app.discover.feed()
+  app.lock()
+  const entry = `<entry><yt:videoId>aaaaaaaaaaa</yt:videoId><yt:channelId>${channelId(1)}</yt:channelId><title>Secret Title</title><published>2026-12-01T00:00:00+00:00</published></entry>`
+  site.resolve({
+    status: 200,
+    headers: {},
+    body: Buffer.from(`<feed><title>C</title>${entry}</feed>`)
+  })
+  const late = await running
+  assert.deepEqual([late.creators, late.items, late.errors], [[], [], []])
+
+  app.unlock()
+  const before = asked
+  assert.equal((await app.discover.feed()).items.length, 1)
+  assert.ok(asked > before, 'the late rows were not cached')
+})
+
+test(
+  'a relay with a vault seals its follow list and honours the lock',
+  { timeout: 240_000 },
+  async (t) => {
+    const dir = tempDir(t)
+    savePlain(dir, 1)
+    let relay = await startRelay({ env: { PEARTUBE_STORAGE: dir } })
+    t.after(() => relay.close())
+    const post = async (path, body = {}) => {
+      const res = await relay.apiJson(path, { method: 'POST', body })
+      return res.status
+    }
+    const listed = async () => names((await relay.apiJson('/v1/discover/creators')).data.creators)
+    const both = ['Secret Creator 1', 'Secret Creator 2']
+
+    assert.deepEqual(await listed(), ['Secret Creator 1'], 'no vault: the plain list, as before')
+    assert.equal(await post('/v1/vault/setup', { passphrase: PASSPHRASE, vmkHex: VMK }), 200)
+    assert.deepEqual(readableNames(dir), [], 'the vault setup seals the plain list')
+    assert.equal(await post('/v1/discover/creators', creator(2)), 200)
+    assert.deepEqual(readableNames(dir), [])
+    assert.deepEqual(await listed(), both)
+
+    assert.equal(await post('/v1/vault/lock'), 200)
+    assert.deepEqual(await listed(), [], 'the lock reaches Discover')
+    assert.equal(await post('/v1/discover/creators', creator(3)), 503)
+    assert.equal(await post('/v1/vault/unlock', { passphrase: PASSPHRASE }), 200)
+    assert.deepEqual(await listed(), both)
+
+    assert.equal(await post('/v1/restart'), 200)
+    assert.deepEqual(await listed(), [], 'the reopened node is locked')
+    assert.equal(await post('/v1/vault/unlock', { passphrase: PASSPHRASE }), 200)
+    assert.deepEqual(await listed(), both)
+
+    await relay.close()
+    // A plain list that an older relay left beside the vault.
+    savePlain(dir, 4)
+    relay = await startRelay({ env: { PEARTUBE_STORAGE: dir, PEARTUBE_VAULT_KEY: VMK } })
+    assert.deepEqual(await listed(), [...both, 'Secret Creator 4'], 'the env key opens it at start')
+    assert.deepEqual(readableNames(dir), [])
+  }
+)

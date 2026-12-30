@@ -12,9 +12,8 @@ import { createMirrorHost } from '../src/mirror.js'
 import { createCastController } from '../src/cast.js'
 import { createChromecastController } from '../src/cast-chromecast.js'
 import { createSettings, relayKeyPair } from '../src/settings.js'
-import { createDiscover } from '../src/discover.js'
+import { createRelayDiscover } from '../src/relay-discover.js'
 import { createExternalStreaming } from '../src/external/manager.js'
-import { send as fetchArt } from '../src/art.js'
 import {
   identify,
   posterUrl,
@@ -120,21 +119,11 @@ state.onMetaSourcesChanged = (list) => {
   }
 }
 const api = createApi(state)
-state.discover = createDiscover({
+state.discover = createRelayDiscover({
   storage,
-  getMirror: () => state.mirror,
-  getEntries: () => state.node?.search(null) ?? [],
-  onchange: () => api.notify('update'),
-  ubitInfo: (u, opts) => ubitInfo(u, { configDir: ubitConfigDir, ...opts }),
-  fetchBytes: (url, opts = {}) =>
-    fetchArt(url, {
-      method: opts.method || 'GET',
-      body: opts.body ?? null,
-      binary: true,
-      timeoutMs: opts.timeoutMs || 12_000,
-      maxBytes: opts.maxBytes || 4 * 1024 * 1024,
-      headers: opts.headers || {}
-    })
+  state,
+  ubitConfigDir,
+  onchange: () => api.notify('update')
 })
 state.external = createExternalStreaming({
   storage,
@@ -329,6 +318,7 @@ async function start() {
   }
   state.fallbackStatus.tracker = node.status().tracker
   state.node = node
+  state.discover.nodeOpened(node)
   node.setCacheMaxBytes(cfg('cacheMaxGb') * 1e9)
   node.onAccountChange?.(() => {
     state.external?.syncFromAccount().catch(() => {})
@@ -430,6 +420,7 @@ async function closeAll() {
   // ast-grep-ignore: close-error-dropped -- plugin stop failures must not block closing the node (PR #585)
   await mirrorHost?.close().catch(() => {})
   const { node, acquirer, cast } = state
+  if (node) state.discover.nodeClosing(node)
   state.node = state.acquirer = state.cast = state.mirror = null
   mirrorHost = null
   await autoMirror.wait()

@@ -82,6 +82,8 @@ export function createDiscover({
   const thumbUrls = new Map()
   const thumbCache = new Map()
   const feedCache = new Map()
+  // Counts the vault locks. A request that was running during one must not put anything back in memory.
+  let locks = 0
 
   function registerThumb(rawUrl) {
     if (typeof rawUrl !== 'string') return ''
@@ -159,11 +161,18 @@ export function createDiscover({
   }
 
   function clearForVaultLock() {
-    store.flushBeforeLock(creators)
-    creators = []
-    feedCache.clear()
-    thumbUrls.clear()
-    thumbCache.clear()
+    // A failed write here loses no follow: `persist` saves every change before it is shown, or fails that request.
+    try {
+      store.flushBeforeLock(creators)
+    } catch (err) {
+      logger.error('discover follows save before the vault lock failed:', err?.message || err)
+    } finally {
+      locks++
+      creators = []
+      feedCache.clear()
+      thumbUrls.clear()
+      thumbCache.clear()
+    }
   }
   const requireFetch = () => {
     if (typeof fetchBytes !== 'function') {
@@ -367,12 +376,14 @@ export function createDiscover({
     )
     const errors = []
     const tNow = now()
+    const locksBefore = locks
     const batches = await runPool(selected, 4, async (c) => {
+      if (locks !== locksBefore) return []
       const cached = feedCache.get(c.id)
       if (!refresh && cached && tNow - cached.at < FEED_TTL_MS) return cached.items
       try {
         const items = await fetchCreatorItems(c)
-        feedCache.set(c.id, { at: tNow, items })
+        if (locks === locksBefore) feedCache.set(c.id, { at: tNow, items })
         return items
       } catch (err) {
         errors.push({
@@ -386,6 +397,11 @@ export function createDiscover({
     })
     const entries =
       typeof getEntries === 'function' ? await Promise.resolve(getEntries()).catch(() => []) : []
+    if (locks !== locksBefore) {
+      // The late answers registered their picture links again.
+      if (isVaultLocked()) thumbUrls.clear()
+      return { creators: listCreators().creators, items: [], errors: [], updatedAt: tNow }
+    }
     const inLib = buildLibraryMatcher(entries)
     const merged = []
     const seen = new Set()
@@ -424,6 +440,7 @@ export function createDiscover({
     if (cached) return cached
     const url = thumbUrls.get(token)
     if (!url || typeof fetchBytes !== 'function') return null
+    const locksBefore = locks
     let res
     try {
       res = await fetchBytes(url, {
@@ -435,6 +452,7 @@ export function createDiscover({
       return null
     }
     if (
+      locks !== locksBefore ||
       !res ||
       res.status !== 200 ||
       !res.body ||

@@ -2085,6 +2085,7 @@ async function api (path, { method, body, silence } = {}) {
   if (cut) heard()
   try {
     const res = await fetch(path, { method: method || (body !== undefined ? 'POST' : 'GET'), headers: authHeaders(body !== undefined), body: body !== undefined ? JSON.stringify(body) : undefined, signal: cut ? cut.signal : undefined })
+    if (cut && res.status === 401) throw signInFirst()
     let data = null
     try { data = cut ? await readJson(res, heard) : await res.json() } catch (err) { if (cut && cut.signal.aborted) throw err }
     if (res.status === 401) throw signInFirst()
@@ -2593,10 +2594,11 @@ let vaultAsked = 0, vaultTold = 0
 let vaultNews = 0
 // Counts the locks: what was asked for before one must not name anyone after it.
 let vaultLocks = 0
-// Why the last read failed. Until the first word on the vault nobody knows if the follow list may be shown. A relay
-// that refuses this page the vault, or has none, refuses it the list too, or has nothing to hide.
+// Why the last read failed. Until the first clear answer on the vault nobody knows if the follow list may be shown.
+// Only an old relay without the route (404) has nothing to hide; a refusal or a broken answer says nothing.
 let vaultError = null
-const vaultKnown = () => Boolean(S.vault || needsToken || (vaultError && [403, 404].includes(vaultError.status)))
+const vaultKnown = () => Boolean(S.vault || (vaultError && vaultError.status === 404))
+const vaultClear = v => Boolean(v) && typeof v.configured === 'boolean' && typeof v.locked === 'boolean'
 const vaultLocked = () => Boolean(S.vault && S.vault.configured && S.vault.locked)
 async function askVault (path, opts, key) {
   const asked = ++vaultAsked
@@ -2612,7 +2614,9 @@ function readVault () {
   clearTimeout(vaultPause)
   vaultPause = 0
   vaultOwed = false
-  vaultRead = askVault('/v1/vault/status', { silence: READ_SILENCE_MS }).catch(err => {
+  vaultRead = askVault('/v1/vault/status', { silence: READ_SILENCE_MS }).then(r => {
+    if (!vaultClear(r)) throw new Error(DISC_UNKNOWN)
+  }).catch(err => {
     if (!vaultKnown()) vaultError = err
     if (!S.vault && tab === 'discover') renderDiscoverV2(false)
   }).then(() => {
@@ -2622,7 +2626,7 @@ function readVault () {
   return vaultRead
 }
 function setVault (vault, asked) {
-  if (!vault || asked < vaultTold) return
+  if (!vaultClear(vault) || asked < vaultTold) return
   vaultTold = asked
   const was = vaultLocked()
   const first = !S.vault
@@ -6684,9 +6688,11 @@ const DISC_UNKNOWN = 'The relay has not said yet if the vault is locked. The pag
 const discIds = list => JSON.stringify((list || []).map(c => c.id))
 // Follows or unfollows. Null when the vault turned meanwhile: the answer is then not to be painted.
 async function changeFollows (path, opts) {
+  const locks = vaultLocks
   if (!vaultKnown()) await readVault()
-  if (!vaultKnown()) throw new Error(DISC_UNKNOWN)
+  if (!vaultKnown()) throw vaultError && vaultError.status === 403 ? vaultError : new Error(DISC_UNKNOWN)
   if (vaultLocked()) throw new Error(DISC_LOCKED)
+  if (locks !== vaultLocks) return null
   const turn = discState.turn
   let res = null
   try { res = await api(path, opts) } catch (err) {
@@ -7054,7 +7060,7 @@ function renderDiscoverV2 (force) {
   const errors = isBrowse ? discState.browseErrors : known ? discState.feedErrors : []
   const itemStates = visibleItems.map(it => it.id + ':' + discItemState(it))
   const sig = JSON.stringify([
-    known, Boolean(vaultError),
+    known, Boolean(vaultError), needsToken,
     discState.loaded, discState.loadingCreators, discState.unavailable,
     discState.mode, discState.browseQuery, discState.browseLoading, discState.feedLoading,
     discState.filterSource, discState.filterCreator,
@@ -7186,7 +7192,7 @@ function renderDiscoverV2 (force) {
       h('button', {
         class: marked(c) ? 'btn quiet' : 'btn',
         type: 'button',
-        disabled: marked(c),
+        disabled: !known || marked(c),
         'data-fk': 'disc-bfollow-' + c.id,
         onclick: e => followDiscoverCreator({ source: c.source, url: c.url, name: c.name, channelId: c.channelId, handle: c.handle }, e.currentTarget)
       }, marked(c) ? 'Following' : 'Follow'))))
@@ -7200,7 +7206,7 @@ function renderDiscoverV2 (force) {
   errBox.textContent = errLines.length ? 'Some sources could not be reached: ' + errLines.join(' · ') : ''
 
   const gridWrap = $('discFeedGrid')
-  const loading = isBrowse ? discState.browseLoading : known ? discState.feedLoading || discState.loadingCreators : !vaultError
+  const loading = isBrowse ? discState.browseLoading : known ? discState.feedLoading || discState.loadingCreators : !vaultError && !needsToken
   const wait = discState.unavailable || !loading ? '' : isBrowse ? 'Browsing ' + discState.browseQuery + '…' : 'Loading creator drops…'
   if (wait && wait === discWaitShown) return
   discWaitShown = wait
@@ -7284,7 +7290,7 @@ function discoverOpened () {
 let discoverShown = ''
 function renderDiscover () {
   // Beside the list, not after it: the first drawing waits for both.
-  if (!vaultKnown() && !vaultRead && !vaultPause) readVault()
+  if (!vaultKnown() && !needsToken && !vaultRead && !vaultPause) readVault()
   if (!discState.loaded && !discState.loadingCreators && !discState.unavailable) loadDiscoverInitial()
   renderDiscoverV2(false)
   const shelves = visitedShelves()

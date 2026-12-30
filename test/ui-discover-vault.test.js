@@ -139,7 +139,10 @@ function open({
       return [200, { streamUrl: '/s', title: 'Secret Film', creator: { name: 'Secret Creator 1' } }]
     }
     if (path === '/v1/discover/browse') {
-      const rows = relay.follows.map((c) => ({ ...c, followed: true }))
+      const rows = [
+        ...relay.follows.map((c) => ({ ...c, followed: true })),
+        { ...creator(7), followed: false }
+      ]
       return [200, { creators: rows, items: [item(1)], errors: [] }]
     }
     if (path.startsWith(CREATORS + '/') && method === 'DELETE') {
@@ -179,13 +182,14 @@ function open({
       )
     ])
   // The answer in three parts, relay.trickle ms apart.
-  const parts = (signal, text) => {
+  const parts = (signal, text, stuck) => {
     const bytes = new TextEncoder().encode(text)
     const third = Math.ceil(bytes.length / 3)
     let at = 0
     return {
       getReader: () => ({
         read: async () => {
+          if (stuck) await orEnded(signal, new Promise(() => {}))
           if (at >= bytes.length) return { done: true }
           if (relay.trickle) {
             await orEnded(signal, new Promise((resolve) => clock.set(resolve, relay.trickle)))
@@ -215,11 +219,12 @@ function open({
     } finally {
       if (path === STATUS) relay.open--
     }
+    const text = relay.raw?.(path) ?? JSON.stringify(data)
     return {
       status: code,
       ok: code < 400,
-      body: parts(signal, JSON.stringify(data)),
-      json: async () => JSON.parse(JSON.stringify(data)),
+      body: parts(signal, text, relay.stuck?.(path)),
+      json: async () => JSON.parse(text),
       blob: async () => path
     }
   }
@@ -307,7 +312,7 @@ function open({
     const DETAIL_ROOM = {}, PAGE_ROOM = {}, ROOMS = [], PLACES = {}
     const infoShown = new Map(), infoWatched = new Map()
     const showFindWords = noop, stopSimilarPage = noop, paintBar = noop, scrollBack = noop
-    const signInFirst = () => new Error('sign in')
+    const signInFirst = () => { needsToken = true; return new Error('sign in') }
     ` +
       fn('authHeaders') +
       between('async function api (', '// The button is off') +
@@ -1136,13 +1141,115 @@ test('control: without a vault relay events change nothing on the page', async (
   assert.match(p.text('discCreators'), /Secret Creator 3/)
 })
 
-test('control: without owner rights the page asks for the vault once and looks as before', async () => {
+// ---- Only a clear answer says how the vault is.
+const vaultFails = (code) => (p) => (p.relay.fails = (path) => path === STATUS && code)
+const vaultSays = (text) => (p) => (p.relay.raw = (path) => (path === STATUS ? text : undefined))
+for (const [what, answer] of [
+  ['401', vaultFails(401)],
+  ['403', vaultFails(403)],
+  ['500', vaultFails(500)],
+  ['an empty 200', vaultSays('')],
+  ['a broken 200', vaultSays('{"configured":')],
+  ['null', vaultSays('null')],
+  ['{}', vaultSays('{}')],
+  ['no word on the lock', vaultSays('{"configured":true}')],
+  ['no word on a vault', vaultSays('{"locked":false}')],
+  ['text for true or false', vaultSays('{"configured":"no","locked":"no"}')]
+]) {
+  test(`${what} is no word on the vault: no names, no endless loading, and what was known stays`, async () => {
+    const first = open({ seals: false })
+    answer(first)
+    await first.start()
+    assert.deepEqual(first.secrets(), [])
+    assert.match(first.text('discFeedGrid'), /if the vault is locked/)
+    assert.equal(first.run('needsToken'), what === '401', 'the sign-in form')
+    first.relay.fails = first.relay.raw = null
+    first.run('needsToken = false; render()')
+    await tick()
+    first.run('render()')
+    await tick()
+    assertShown(first, 'the next clear answer')
+
+    for (const locked of [true, false]) {
+      const p = open({ seals: false })
+      await p.start()
+      if (locked) await p.lock()
+      answer(p)
+      await p.run('readVault()')
+      await tick()
+      if (locked) assertLocked(p)
+      else assertShown(p)
+    }
+  })
+}
+
+test('a 401 whose body never comes asks for the sign-in at once', async () => {
+  const p = open()
+  vaultFails(401)(p)
+  p.relay.stuck = (path) => path === STATUS
+  await p.start()
+  assert.equal(p.run('needsToken'), true)
+  assert.equal(p.run('vaultRead'), null, 'the read is over')
+})
+
+test('a page that waits for the sign-in does not load for ever and asks for nothing', async () => {
+  const p = open()
+  p.run('needsToken = true; render()')
+  await tick()
+  assert.deepEqual(p.relay.asked, [])
+  assert.doesNotMatch(p.text('discFeedGrid'), /Loading/)
+})
+
+test('a follow without owner rights sends nothing and says the reason of the relay', async () => {
+  const p = open()
+  vaultFails(403)(p)
+  await p.start()
+  await p.follow('3')
+  assert.equal(p.count('POST ' + CREATORS), 0)
+  assert.equal(p.text('discFollowMsg'), 'made-up failure')
+})
+
+test('before the first vault answer every topic Follow button is off and looks the same', async () => {
+  const p = open()
+  p.relay.hold = (path) => path === STATUS
+  await p.start()
+  p.press('discTopics', 'Music')
+  await tick()
+  const buttons = () =>
+    p
+      .node('discBrowseCreators')
+      .all()
+      .filter((n) => String(n.attrs['data-fk']).startsWith('disc-bfollow-'))
+      .map((n) => [n.textContent, n.attrs.disabled, n.attrs.class])
+  const off = ['Follow', true, 'btn']
+  assert.deepEqual(buttons(), [off, off, off])
+  await p.release()
+  const followed = ['Following', true, 'btn quiet']
+  assert.deepEqual(buttons(), [followed, followed, ['Follow', false, 'btn']])
+})
+
+test('a follow that waited for the vault across a lock and unlock is dropped', async () => {
+  const p = open()
+  p.relay.hold = (path) => path === STATUS
+  await p.start()
+  const follow = p.follow('3')
+  await tick()
+  await p.lock()
+  await p.unlock()
+  await p.release()
+  await follow
+  assert.equal(p.count('POST ' + CREATORS), 0)
+  assertShown(p)
+})
+
+test('control: without owner rights the page shows no names and asks at most once per redraw', async () => {
   const p = open({ owner: false })
   await p.start()
   p.event()
   await tick()
   p.event()
   await tick()
-  assert.match(p.text('discFeedGrid'), /Pick a topic above/)
-  assert.ok(p.count(STATUS) <= 1)
+  assert.match(p.text('discFeedGrid'), /if the vault is locked/)
+  assert.deepEqual(p.secrets(), [])
+  assert.ok(p.count(STATUS) <= 4, `asked ${p.count(STATUS)} times`)
 })

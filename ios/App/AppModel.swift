@@ -4585,9 +4585,7 @@ final class AppModel: ObservableObject {
             }
             let res = try await VaultEnrollment.run(
                 configured: { (try? await worker.vaultStatus())?["configured"] as? Bool },
-                vaultFileExists: {
-                    FileManager.default.fileExists(atPath: storage.node.appendingPathComponent("vault.enc").path)
-                },
+                vaultFileExists: { VaultEnrollment.mayHoldVault(in: storage.root) },
                 saveKey: { try VaultKeychain.saveKey(vmkData) },
                 setup: {
                     try await worker.vaultSetup([

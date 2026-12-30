@@ -34,6 +34,10 @@ enum VaultEnrollment {
         let errorDescription: String?
     }
 
+    static func mayHoldVault(in root: URL) -> Bool {
+        FileManager.default.fileExists(atPath: root.appendingPathComponent("node/vault.enc").path)
+    }
+
     /// `configured` is the engine's answer, nil when it gives none. `saveKey` replaces the key stored before, so it
     /// needs proof that there is no vault. A stored key alone is no sign of one: it outlives a deleted app.
     /// A failed setup can have saved the vault, and then the new key is the one that opens it.
@@ -64,7 +68,11 @@ enum VaultEnrollment {
 /// Hardware-backed iOS Keychain storage for the 32-byte Vault Master Key (stored as 64-byte UTF-8 hex).
 /// Protected by `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` and `.biometryCurrentSet | .devicePasscode`.
 enum VaultKeychain {
-    static let service = "com.peartube.vault.vmk.v1"
+    static let service = service(storage: nil)
+
+    static func service(storage: String?) -> String {
+        "com.peartube.vault.vmk.v1"
+    }
     private static let account = "vmk"
 
     /// Human-readable label for the device's available authentication method.

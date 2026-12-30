@@ -62,6 +62,44 @@ final class VaultEnrollmentTests: XCTestCase {
         }
     }
 
+    /// Builds before #769 kept each engine store in `trackers/<folder>`. Its vault needs the same one key.
+    func testAVaultInAnyFolderOfTheAppCounts() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let store = root.appendingPathComponent("trackers/old", isDirectory: true)
+        let trackers = store.deletingLastPathComponent()
+        defer {
+            for folder in [trackers, store] {
+                try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+            }
+            try? fm.removeItem(at: root)
+        }
+        let found = { VaultEnrollment.mayHoldVault(in: root) }
+        try fm.createDirectory(at: root.appendingPathComponent("node"), withIntermediateDirectories: true)
+        XCTAssertFalse(found(), "a new app")
+        try fm.createDirectory(at: store, withIntermediateDirectories: true)
+        try Data().write(to: trackers.appendingPathComponent(".DS_Store"))
+        XCTAssertFalse(found(), "an old store without a vault, and a stray file")
+        for folder in [trackers, store] {
+            try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: folder.path)
+            XCTAssertTrue(found(), "cannot read \(folder.lastPathComponent)")
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        }
+        let old = store.appendingPathComponent("vault.enc")
+        try Data().write(to: old)
+        XCTAssertTrue(found(), "a vault in an old store")
+        try fm.removeItem(at: old)
+        try Data().write(to: root.appendingPathComponent("node/vault.enc"))
+        XCTAssertTrue(found(), "the vault of the app")
+    }
+
+    func testATestStorageHasItsOwnKeychainItem() {
+        let app = VaultKeychain.service(storage: nil)
+        XCTAssertEqual(app, "com.peartube.vault.vmk.v1", "the key of installed apps")
+        let names = Set([app, VaultKeychain.service(storage: "a"), VaultKeychain.service(storage: "b")])
+        XCTAssertEqual(names.count, 3)
+    }
+
     func testAFailedSetupKeepsTheNewKeyUnlessNoVaultWasSaved() async {
         let outcomes: [(String, Bool?, Bool, String?)] = [
             ("nothing saved", false, false, nil),

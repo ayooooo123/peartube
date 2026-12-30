@@ -1,7 +1,12 @@
 package com.peartube.receiver
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
 import android.view.KeyEvent
 import android.view.Surface
+import android.view.ViewGroup
+import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
@@ -315,6 +320,35 @@ class TvPlayerRouteTest {
         assertEquals(listOf("seek 90000"), ShadowPlayer.commands)
     }
 
+    /** Whether the UI hides the whole picture. The video lies under the UI, so an open picture is transparent here. */
+    private fun covered(): Boolean {
+        settle(1_500)
+        val content = controller.get().findViewById<ViewGroup>(android.R.id.content)
+        val ui = (0 until content.childCount).map(content::getChildAt).filterIsInstance<ComposeView>().single()
+        val image = Bitmap.createBitmap(ui.width, ui.height, Bitmap.Config.ARGB_8888)
+        rule.runOnIdle { ui.draw(Canvas(image)) }
+        return (0 until 100).all { i ->
+            Color.alpha(image.getPixel(ui.width * (2 * (i % 10) + 1) / 20, ui.height * (2 * (i / 10) + 1) / 20)) == 255
+        }
+    }
+
+    @Test
+    fun aLostVideoIsHiddenInFullScreen() {
+        ShadowPlayer.videoWidth = 1920
+        play()
+        assertFalse("A shown picture must stay visible", covered())
+        // A recovery that is under way: no second one starts, and no error page covers the film.
+        ReflectionHelpers.getField<MutableStateFlow<TvPlaybackRecoveryState>>(app.model, "_playbackRecovery").value =
+            TvPlaybackRecoveryState(active = true)
+        ShadowPlayer.error = "no sound"
+        assertFalse("A film without sound must keep its picture", covered())
+        ShadowPlayer.error = "unsupported video"
+        ShadowPlayer.videoWidth = null
+        assertTrue("The last picture of a lost video must be hidden", covered())
+        ShadowPlayer.positionMs = 1_200_000L
+        assertTrue("A seek must not show it again", covered())
+    }
+
     private companion object {
         const val ACTIVITY_CONTEXTS = "robolectric.createActivityContexts"
     }
@@ -328,6 +362,8 @@ class TvPlayerRouteTest {
             @Volatile var chapters = JSONArray()
             @Volatile var tracks = JSONArray()
             @Volatile var audio = 1
+            @Volatile var error: String? = null
+            @Volatile var videoWidth: Int? = null
             @Volatile var opened = 0L
             @Volatile var read = 0L
             @Volatile private var playing = true
@@ -338,6 +374,8 @@ class TvPlayerRouteTest {
                 positionMs = 935_000L
                 chapters = JSONArray()
                 tracks = JSONArray()
+                error = null
+                videoWidth = null
                 playing = true
             }
 
@@ -391,6 +429,7 @@ class TvPlayerRouteTest {
                     .put("playing", playing).put("buffering", false).put("ended", false)
                     .put("tracks", tracks).put("audio", audio).put("chapters", chapters)
                     .put("presentedFrames", 100L).put("lastPresentedPtsMs", positionMs)
+                    .putOpt("error", error).putOpt("videoWidth", videoWidth)
                     .toString()
             }
 

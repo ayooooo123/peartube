@@ -3,7 +3,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
-import { Readable } from 'node:stream'
+import { Duplex, Readable } from 'node:stream'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -466,6 +466,54 @@ test(
     assert.ok(found, 'the holder connects when there is room')
     assert.equal(found.playable, true)
     assert.ok(found.lookedUpAt >= base + 6_000, 'the time of the new lookup')
+  }
+)
+
+test(
+  'a holder that is still being dialled leaves the lookup without a time',
+  { timeout: 180_000 },
+  async (t) => {
+    const { viewer, seeder, bootstrap, holderFound, settled, read } = await cutOffViewer(
+      t,
+      'mb:testdialling:s01e01'
+    )
+    const { swarm } = viewer
+    const other = new Hyperswarm({ bootstrap })
+    t.after(() => other.destroy())
+    const shared = randomBytes(32)
+    await other.join(shared, { server: true, client: false }).flushed()
+    // From here on each dial hangs until the test ends it.
+    const dials = []
+    t.mock.method(swarm.dht, 'connect', (key) => {
+      const conn = new Duplex({ read() {}, write() {} })
+      conn.remotePublicKey = key
+      dials.push(conn)
+      return conn
+    })
+    const dialled = (peer) =>
+      dials.find((conn) => !conn.destroyed && conn.remotePublicKey.equals(peer.keyPair.publicKey))
+    try {
+      swarm.join(shared, { server: false, client: true })
+      assert.ok(await until(() => dialled(other)), 'the other device is being dialled')
+      // That dial takes the only place.
+      swarm.maxPeers = 1
+      for (const conn of swarm.connections) conn.destroy()
+      await until(() => swarm.connections.size === 0)
+
+      const flush = t.mock.method(swarm, 'flush')
+      read()
+      await until(() => flush.mock.callCount() > 0 && swarm._pendingFlushes.length > 0)
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      assert.ok(holderFound() && !dialled(seeder.swarm), 'the holder waits for a place')
+      // The failed dial ends the flush, and its place goes to the holder.
+      dialled(other).destroy(new Error('no route'))
+      const { lookedUpAt } = await settled()
+      assert.ok(dialled(seeder.swarm), 'the holder is being dialled')
+      assert.equal(lookedUpAt, undefined, 'a holder that has not answered yet may have the file')
+    } finally {
+      swarm.dht.connect.mock.restore()
+      for (const conn of dials) conn.destroy()
+    }
   }
 )
 

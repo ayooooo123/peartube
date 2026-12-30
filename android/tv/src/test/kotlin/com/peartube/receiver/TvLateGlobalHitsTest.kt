@@ -56,6 +56,7 @@ private class LateHitEngine(var apiUrl: String? = null) : EngineTransport {
     var hold: CompletableDeferred<Unit>? = null
     var onCachedRead: () -> Unit = {}
     var mute = false // a cached read gets no answer at all
+    var library: CompletableDeferred<Boolean>? = null // the library read answers once this ends: true with a list, false with an error
     val awake = MutableStateFlow(true)
     private val incoming = Channel<String>(Channel.UNLIMITED)
     private val later = CoroutineScope(Dispatchers.Default)
@@ -80,7 +81,14 @@ private class LateHitEngine(var apiUrl: String? = null) : EngineTransport {
                     else -> JSONArray()
                 }
             }
-            "search" -> JSONArray()
+            "search" -> {
+                val gate = library ?: return reply(id, JSONArray())
+                later.launch {
+                    if (gate.await()) reply(id, JSONArray())
+                    else incoming.trySend(JSONObject().put("id", id).put("error", "no answer").toString())
+                }
+                return
+            }
             "status" -> JSONObject().apply { apiUrl?.let { put("apiUrl", it) } }
             else -> JSONObject()
         }
@@ -242,7 +250,7 @@ class TvLateGlobalHitsTest {
         model.externalSearchState.value.result?.peartube?.global.orEmpty().map { it.title }
 
     @Test
-    fun trafficReadsTheStatusAndTheLibraryOnlyEvery30Seconds() {
+    fun trafficReadsTheLibraryOnlyEvery30Seconds() {
         val engine = LateHitEngine()
         val model = TvModel(ctx, workerOn(ctx, engine))
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(31))
@@ -253,14 +261,23 @@ class TvLateGlobalHitsTest {
             settle()
             return engine.methods.toList()
         }
-        methodsAfter("update")
-        methodsAfter("traffic") // the first one after 30 s reads the library
-
-        assertEquals(listOf("status"), methodsAfter("traffic"))
+        assertEquals("an update", 1, methodsAfter("update").count { it == "search" })
+        assertEquals("speeds alone ask for nothing", emptyList<String>(), methodsAfter("traffic"))
         assertEquals("an update still reads the library", 1, methodsAfter("update").count { it == "search" })
 
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(31))
         assertEquals("the 30 s read", 1, methodsAfter("traffic").count { it == "search" })
+        assertEquals(false, model.libraryLoad.value.failed)
+
+        engine.library = CompletableDeferred(false)
+        methodsAfter("update")
+        assertEquals(true, model.libraryLoad.value.failed)
+        val slow = CompletableDeferred<Boolean>()
+        engine.library = slow
+        assertEquals("a failed read is tried again at once", 1, methodsAfter("traffic").count { it == "search" })
+        assertEquals("the retry that runs is left to finish", emptyList<String>(), methodsAfter("traffic"))
+        slow.complete(true)
+        settle()
         assertEquals(false, model.libraryLoad.value.failed)
     }
 

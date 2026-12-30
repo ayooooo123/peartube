@@ -418,8 +418,8 @@ final class AppModel: ObservableObject {
     private let lifecycleObservers = ObserverBag()
     private var refreshInFlight = false
     private var refreshAgain = false
-    /// The last read of the library failed, or an update came while the app was in the background.
-    private var libraryDue = true
+    /// When the last read of the library began, in system uptime. Nil: it failed, or an update came in the background.
+    private var libraryReadAt: TimeInterval?
     private var pollTask: Task<Void, Never>?
     private static let onboardingDefaultsKey = "peartube.onboarding.completed"
     private var historySaved = Date.distantPast
@@ -637,8 +637,7 @@ final class AppModel: ObservableObject {
                     self.player.poll(); self.tickCount += 1
                     self.recordProgress()
                     if self.tickCount % 8 == 0 {
-                        // The engine sends `update` when the library changes. Every 30 s it is read all the same.
-                        if self.libraryDue || self.tickCount % 120 == 0 { await self.refresh() } else { await self.refreshStatus() }
+                        await self.refreshWhenDue()
                         if self.hasActiveJobs || self.showAdd {
                             await self.refreshJobs(silent: true)
                         }
@@ -770,13 +769,19 @@ final class AppModel: ObservableObject {
             }
         } catch { self.error = error.localizedDescription }
     }
-    private func receive(_ event: [String: Any]) {
+    func receive(_ event: [String: Any]) {
         switch event.string("event") {
         case "update": Task {
             await refresh()
             // Later answers to a recent global search arrive as updates: ask the same query again.
             if !globalBusy && Date().timeIntervalSince(globalAskedAt) < 60 { await fetchGlobal() }
         }
+        case "traffic":
+            // The speeds and totals of the status. Another writer means another account's node: its status is on the way.
+            let traffic = event.object("traffic")
+            if running, traffic.string("writer") == status.string("writer") {
+                status.merge(traffic) { _, next in next }
+            }
         case "cast": cast = event.object("cast"); recordProgress(); reconcileBackground()
         case "vault":
             let nextVault = VaultStatus(event.object("vault"))
@@ -824,7 +829,7 @@ final class AppModel: ObservableObject {
         writeEvidence(force: true)
     }
     func refresh() async {
-        guard running, !background || !session.isEmpty else { libraryDue = true; return }
+        guard running, !background || !session.isEmpty else { libraryReadAt = nil; return }
         if refreshInFlight { refreshAgain = true; return }
         refreshInFlight = true
         defer { refreshInFlight = false }
@@ -832,6 +837,7 @@ final class AppModel: ObservableObject {
             refreshAgain = false
             do {
                 guard let worker else { return }
+                libraryReadAt = ProcessInfo.processInfo.systemUptime
                 status = try await worker.request("status") as? [String: Any] ?? [:]
                 recordNetworkSample()
                 let rows = try await worker.request("search", ["id": NSNull()]) as? [[String: Any]] ?? []
@@ -856,20 +862,16 @@ final class AppModel: ObservableObject {
                 let listed = liveEntries + seedExtras
                 // Setting `entries` builds the catalog again and redraws every screen.
                 if listed != entries { entries = listed } else { music.restoreIfNeeded(catalog: catalog) }
-                libraryDue = false
                 if showCast || showRemote || !session.isEmpty { await refreshCast() }
-            } catch { libraryDue = true; self.error = error.localizedDescription; break }
+            } catch { libraryReadAt = nil; self.error = error.localizedDescription; break }
         } while refreshAgain && running
         writeEvidence(force: true)
     }
-    /// The speeds, peers, totals and cast state, without the library.
-    private func refreshStatus() async {
-        guard running, !refreshInFlight, let worker else { return }
-        do {
-            status = try await worker.request("status") as? [String: Any] ?? [:]
-            recordNetworkSample()
-            if showCast || showRemote || !session.isEmpty { await refreshCast() }
-        } catch { self.error = error.localizedDescription }
+    /// The engine sends `update` when the library changes. It is read all the same once the last read is 30 s old.
+    private func refreshWhenDue() async {
+        guard let readAt = libraryReadAt, ProcessInfo.processInfo.systemUptime - readAt < 30 else { return await refresh() }
+        recordNetworkSample()
+        if showCast || showRemote || !session.isEmpty { await refreshCast() }
     }
     var apiBaseURL: URL? {
         let raw = status.string("apiUrl")

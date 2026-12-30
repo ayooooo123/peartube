@@ -5943,7 +5943,6 @@ class AppModel(private val app: Application) {
 
     private val starts = Channel<Settings>(Channel.UNLIMITED)
     private val refreshes = Channel<Unit>(Channel.CONFLATED)
-    private val statusReads = Channel<Unit>(Channel.CONFLATED)
     @Volatile private var libraryReadAt = 0L // 0: a read failed, or the player kept it from being read
     private val lookups = RunningLookups()
     private var lookupEnds: Job? = null
@@ -6025,13 +6024,7 @@ class AppModel(private val app: Application) {
             worker.events.collect { event ->
                 when (event) {
                     Worker.Event.Update -> refreshes.trySend(Unit)
-                    // The library is read every 30 s all the same: that read also starts a failed load again.
-                    Worker.Event.Traffic ->
-                        if (libraryReadAt == 0L || android.os.SystemClock.elapsedRealtime() - libraryReadAt >= 30_000L) {
-                            refreshes.trySend(Unit)
-                        } else {
-                            statusReads.trySend(Unit)
-                        }
+                    is Worker.Event.Traffic -> onTraffic(event.status)
                     is Worker.Event.Sources -> {
                         val next = settings.value.copy(sources = event.list)
                         runCatching { saveSettingsToDisk(next) }
@@ -6086,11 +6079,6 @@ class AppModel(private val app: Application) {
                         vaultError.value = "Engine failed to start: ${e.message ?: e}"
                     }
                 }
-            }
-        }
-        scope.launch {
-            for (unit in statusReads) {
-                runCatching { worker.status() }.onSuccess(::recordStatus)
             }
         }
         scope.launch {
@@ -13111,6 +13099,21 @@ class AppModel(private val app: Application) {
         networkHistory.value = networkHistory.value.append(st.downBps, st.upBps, maxSamples = 40)
     }
 
+    /**
+     * Shows the speeds the engine sent. Another writer means another account's node: its status is on the way.
+     * With traffic, the library is read again once the last read failed or is 30 s old.
+     */
+    private fun onTraffic(traffic: Status) {
+        status.value?.takeIf { it.writer == traffic.writer }?.let { recordStatus(it.withTraffic(traffic)) }
+        val due = libraryReadAt == 0L || android.os.SystemClock.elapsedRealtime() - libraryReadAt >= 30_000L
+        if (due && !videoRuns()) refreshes.trySend(Unit)
+    }
+
+    private fun videoRuns(): Boolean {
+        val videoOpen = activeVideo.value != null && videoMode.value != VideoDisplayMode.Closed
+        return (videoOpen || screen.value is Screen.Play) && playStarted
+    }
+
     /** Puts a list from the engine on screen. When a lookup in it is overdue, ends it and asks the engine again. */
     private fun showEntries(loaded: List<Entry>) {
         fun now() = android.os.SystemClock.elapsedRealtime()
@@ -13132,8 +13135,7 @@ class AppModel(private val app: Application) {
     private suspend fun refresh() {
         try {
             // Keep the worklet's QuickJS thread wide open once video frames are flowing.
-            val videoOpen = activeVideo.value != null && videoMode.value != VideoDisplayMode.Closed
-            if ((videoOpen || screen.value is Screen.Play) && playStarted) {
+            if (videoRuns()) {
                 libraryReadAt = 0L
                 recordStatus(worker.status())
             } else {

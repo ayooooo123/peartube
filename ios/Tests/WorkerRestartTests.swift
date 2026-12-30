@@ -177,16 +177,32 @@ final class WorkerRestartTests: XCTestCase {
 
     // MARK: Refresh
 
-    func testIdleTimerReadsTheStatusAndNotTheLibrary() async throws {
+    func testIdleTimerDoesNotReadTheLibrary() async throws {
         let model = try await runningModel()
         await model.refresh()
-        func count(_ name: String) -> Int { model.status[name] as? Int ?? 0 }
-        let (searches, statuses) = (count("searches"), count("statuses"))
+        func searches() -> Int { model.status["searches"] as? Int ?? 0 }
+        let (before, samples) = (searches(), model.downBpsHistory.count)
 
-        await waitUntil { count("statuses") >= statuses + 4 }
+        await waitUntil { model.downBpsHistory.count >= samples + 4 }
+        XCTAssertGreaterThanOrEqual(model.downBpsHistory.count, samples + 4, "The speed graph goes on")
+        await model.refresh()
 
-        XCTAssertGreaterThanOrEqual(count("statuses"), statuses + 4, "Speeds and peers stay live")
-        XCTAssertLessThanOrEqual(count("searches"), searches + 1, "An idle timer does not read the library each time")
+        XCTAssertLessThanOrEqual(searches(), before + 2, "Four ticks of the timer do not read the library four times")
+    }
+
+    func testTrafficShowsTheSpeedOfThisNodeOnly() async throws {
+        let model = try await runningModel()
+        await model.refresh()
+
+        model.receive(["event": "traffic", "traffic": ["downBps": 300]])
+        XCTAssertEqual(model.status.number("downBps"), 300)
+        XCTAssertNotNil(model.status["searches"], "The rest of the status stays")
+
+        model.receive(["event": "traffic", "traffic": ["writer": "another node", "downBps": 900]])
+        XCTAssertEqual(model.status.number("downBps"), 300)
+
+        model.receive(["event": "traffic", "traffic": ["downBps": 0]])
+        XCTAssertEqual(model.status.number("downBps"), 0)
     }
 
     func testAnUnchangedLibraryIsNotPublishedAgain() async throws {

@@ -29,7 +29,7 @@ class ShadowTrafficEngineBridge {
     fun call(method: String, params: JSONObject, continuation: Continuation<Any?>): Any? {
         methods += method
         if (method == "search" && fail) throw WorkerException("no answer")
-        return if (method == "search") JSONArray() else JSONObject().put("downBps", 300)
+        return if (method == "search") JSONArray() else JSONObject().put("writer", "w1").put("peers", 2).put("downBps", 100)
     }
 
     companion object {
@@ -55,24 +55,30 @@ class TrafficEventModelTest {
         owner.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(owner)!!
 
     @Test
-    fun trafficReadsTheStatusAndTheLibraryOnlyEvery30Seconds() {
+    fun trafficShowsItsSpeedsAndReadsTheLibraryOnlyEvery30Seconds() {
         val model = AppModel(RuntimeEnvironment.getApplication())
         val dispatch = Worker::class.java
             .getDeclaredMethod("dispatchEvent", String::class.java, JSONObject::class.java)
             .apply { isAccessible = true }
 
-        fun after(event: String): Map<String, Int> {
+        fun after(event: String, downBps: Int = 300, writer: String = "w1"): Map<String, Int> {
             settle()
             ShadowTrafficEngineBridge.methods.clear()
-            dispatch.invoke(model.worker, event, JSONObject())
+            val traffic = JSONObject().put("writer", writer).put("downBps", downBps)
+            dispatch.invoke(model.worker, event, JSONObject().put("traffic", traffic))
             settle()
             return ShadowTrafficEngineBridge.methods.filter { it == "search" || it == "status" }.groupingBy { it }.eachCount()
         }
 
         try {
             assertEquals("a change", mapOf("status" to 1, "search" to 1), after("update"))
-            assertEquals("speeds alone", mapOf("status" to 1), after("traffic"))
-            assertEquals("the speed on screen", 300L, model.status.value?.downBps?.toLong())
+            assertEquals("speeds alone ask for nothing", emptyMap<String, Int>(), after("traffic"))
+            assertEquals("the speed on screen", 300L, model.status.value?.downBps)
+            assertEquals("the rest of the status stays", 2L, model.status.value?.peers)
+            after("traffic", downBps = 900, writer = "another account")
+            assertEquals("the speed of another node", 300L, model.status.value?.downBps)
+            after("traffic", downBps = 0)
+            assertEquals("the last speed", 0L, model.status.value?.downBps)
             shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(31))
             assertEquals("the 30 s read", mapOf("status" to 1, "search" to 1), after("traffic"))
 
@@ -80,7 +86,7 @@ class TrafficEventModelTest {
             after("update")
             ShadowTrafficEngineBridge.fail = false
             assertEquals("a failed read is tried again at once", mapOf("status" to 1, "search" to 1), after("traffic"))
-            assertEquals(mapOf("status" to 1), after("traffic"))
+            assertEquals(emptyMap<String, Int>(), after("traffic"))
         } finally {
             ShadowTrafficEngineBridge.fail = false
             model.onCleared()

@@ -440,7 +440,10 @@ async function openNode(
       }
       return ctx.sources.wakeSource(key, { touch: true }).then((b) => Boolean(b))
     },
-    setPlayerActive: (active) => (ctx.blobs.setPlayerActive(active), { ok: true }),
+    setPlayerActive: (active) => {
+      ctx.blobs.setPlayerActive(active)
+      return { ok: true }
+    },
     activeSourceCount: () => ctx.sources.activeSources.size,
     overlayTopicCount: () => ctx.net.discoveries.size,
     discoveredSources: ctx.catalog.discoveredSources,
@@ -512,9 +515,7 @@ async function openNode(
     libraryMark: ctx.blobs.libraryMark,
     streamUrl: ctx.blobs.streamUrl,
     httpViewing: () => Date.now() - ctx.blobs.lastHttpViewAt() < 3000,
-    markBulkPeer: (hex, on) => {
-      if (hex) on ? ctx.blobs.bulkPeers.add(hex) : ctx.blobs.bulkPeers.delete(hex)
-    },
+    markBulkPeer: ctx.blobs.markBulkPeer,
     isSourcePeer: (hex) => ctx.blobs.sourcePeers.has(hex),
     get blobServer() {
       return ctx.blobs.server

@@ -3245,30 +3245,20 @@ class TvModel(
         )
     }
 
-    private var trafficReloadAt = 0L
-    private var trafficRead: Job? = null
+    private var refreshStartedAt = -30_000L
 
-    // Only the speeds moved, so only the status is read. The library is read as well every 30 s, and at once after a
-    // failed search or a link flow that ended without a list: nothing else starts those again.
+    // Only the speeds moved, and no TV screen shows them. With traffic, the library is read again when the last refresh
+    // began 30 s ago, and at once after a failed search or a link flow that ended without a list: nothing else starts
+    // those again. A refresh that runs is left to finish.
     private fun onTraffic() {
         val load = library.state.value
-        val now = SystemClock.elapsedRealtime()
-        if (load.failed || load.unlinked || now - trafficReloadAt >= 30_000L) {
-            trafficReloadAt = now
-            refreshCore()
-            return
-        }
-        if (trafficRead?.isActive == true) return
-        trafficRead = scope.launch {
-            runCatching { worker.status() }.onSuccess { st ->
-                _status.value = st
-                handleApiUrlCandidate(st.apiUrl)
-            }
-        }
+        val retry = (load.failed || load.unlinked) && refreshJob?.isActive != true
+        if (retry || SystemClock.uptimeMillis() - refreshStartedAt >= 30_000L) refreshCore()
     }
 
     fun refreshCore() {
         refreshJob?.cancel()
+        refreshStartedAt = SystemClock.uptimeMillis()
         refreshJob = scope.launch {
             library.recoverWith(
                 status = {

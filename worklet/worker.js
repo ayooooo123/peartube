@@ -8,7 +8,7 @@
 // Host events {event, ...} are dispatched on Bare's 'appEvent' channel; iOS
 // uses this for the system Bonjour adapter without raw multicast sockets.
 // 'update' means the tracker, the library, the peer set or LAN discovery changed: an app reads everything again.
-// 'traffic' means only the speeds and totals in `status` moved. 'sources' carries the followed channels as
+// 'traffic' carries the speeds and totals of `status` when only those moved. 'sources' carries the followed channels as
 // settings.json stores them ({key, kind, alias}; the node's own channel excluded). start and
 // status return the core's status plus `lan` (see lanNote).
 // Some of LAN discovery's dependencies use the global `process`, which Bare
@@ -39,6 +39,7 @@ import {
   noteFor,
   openOrRecoverPeerApi,
   openStartStorage,
+  readStatus,
   receiverNodeExtra,
   recoverExternalLegacyDirs,
   rememberLegacyDirs,
@@ -437,8 +438,7 @@ const methods = {
   // finished: answer with an empty node rather than throwing into the UI.
   status: async () => {
     await serial.idle()
-    if (!node) return { ...report(), discoveredSources: [] }
-    return { ...report(), discoveredSources: await node.discoveredSources() }
+    return readStatus(() => node, report)
   },
   // Before the first start (no channel yet) a channel link is only parsed: the app saves it and starts.
   openUri: async ({ uri }) => {
@@ -550,7 +550,7 @@ function start({ ipc: channel }, ready) {
   const lanTimer = setInterval(() => serialLan(moveLan).catch(fatal), 10_000)
   const checkTransfer = createTransferCheck({
     update,
-    traffic: () => send({ event: 'traffic' })
+    traffic: (traffic) => send({ event: 'traffic', traffic })
   })
   const transferTimer = setInterval(() => {
     if (node && !suspended) checkTransfer(node)

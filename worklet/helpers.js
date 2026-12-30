@@ -67,8 +67,8 @@ export function createDebouncedUpdate({ hasNode, notifyApi, emit }) {
 
 // One tick of the 2 s transfer check. `update` makes an app read its whole library again, so it goes out only when a
 // row may have changed (the node's `libraryMark`) or the peer counts did (LAN peers have no event of their own).
-// Keep-alive bytes alone move all the time while a peer is connected: they send `traffic`, for which an app reads the
-// status only. One more goes out when traffic ends, so the last speed on screen falls to 0.
+// Keep-alive bytes alone move all the time while a peer is connected: they send `traffic` with the values of the status
+// that moved, so an app asks for nothing. One more goes out when traffic ends, so the last speed on screen falls to 0.
 export function createTransferCheck({ update, traffic }) {
   let checked = null
   let mark = null
@@ -82,9 +82,43 @@ export function createTransferCheck({ update, traffic }) {
     checked = node
     mark = next
     if (changed) update()
-    else if (active || wasActive) traffic()
+    else if (active || wasActive) traffic(trafficOf(st))
     wasActive = active
   }
+}
+
+// What `traffic` carries: the values of the status that can move without an `update`. `writer` names the node, so an
+// app never puts the speeds of one account on the status of another.
+const trafficOf = ({
+  writer,
+  downBps,
+  upBps,
+  rxBytes,
+  txBytes,
+  routes,
+  inflightBlocks,
+  rtt,
+  retransmits,
+  reciprocity
+}) => ({
+  writer,
+  downBps,
+  upBps,
+  rxBytes,
+  txBytes,
+  routes,
+  inflightBlocks,
+  rtt,
+  retransmits,
+  reciprocity
+})
+
+// The app's `status`. The lookup can be slow, so the numbers are read after it: an answer is then never older than a
+// `traffic` or `update` event sent before it, and never describes a node that was replaced meanwhile.
+export async function readStatus(getNode, report) {
+  const node = getNode()
+  const discoveredSources = node ? await node.discoveredSources() : []
+  return { ...report(), discoveredSources: getNode() === node ? discoveredSources : [] }
 }
 
 export function receiverNodeExtra(opts, seed) {

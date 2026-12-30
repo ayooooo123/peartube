@@ -25,8 +25,8 @@ import java.util.concurrent.Executors
 class Worker(context: Context) {
     sealed interface Event {
         data object Update : Event
-        /** Only the speeds and totals of the status moved. */
-        data object Traffic : Event
+        /** Only the speeds and totals of the status moved; [status] holds those and the writer, nothing else. */
+        data class Traffic(val status: Status) : Event
         data class Sources(val list: List<SourceSpec>) : Event
         data class Cast(val status: CastStatus) : Event
         data class Vault(val status: VaultStatus) : Event
@@ -397,7 +397,7 @@ class Worker(context: Context) {
     private fun dispatchEvent(event: String, msg: JSONObject) {
         when (event) {
             "update" -> _events.tryEmit(Event.Update)
-            "traffic" -> _events.tryEmit(Event.Traffic)
+            "traffic" -> msg.optJSONObject("traffic")?.let { _events.tryEmit(Event.Traffic(Status.from(it))) }
             "sources" -> {
                 val arr = msg.optJSONArray("sources")
                 if (arr != null) {

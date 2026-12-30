@@ -267,6 +267,19 @@ data class Status(
     val discoveredSources: List<DiscoveredSource> = emptyList(),
     val reciprocity: Reciprocity = Reciprocity(),
 ) {
+    /** This status with the speeds and totals of a `traffic` event (trafficOf in worklet/helpers.js). */
+    fun withTraffic(next: Status) = copy(
+        downBps = next.downBps,
+        upBps = next.upBps,
+        rxBytes = next.rxBytes,
+        txBytes = next.txBytes,
+        routes = next.routes,
+        inflightBlocks = next.inflightBlocks,
+        rtt = next.rtt,
+        retransmits = next.retransmits,
+        reciprocity = next.reciprocity,
+    )
+
     companion object {
         fun from(json: JSONObject): Status {
             val srcArr = json.optJSONArray("sources")

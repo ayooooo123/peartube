@@ -466,9 +466,13 @@ export async function createBlobs(ctx) {
   // Copies this node keeps for its own channel (a mirror that took another channel's core instead of downloading
   // the file again): never cleared as cache. Private, beside settings.json.
   const kept = createKeptCopies(storage, { freshLocked: ctx.storage.freshLocked })
+  // Moves with each change of a listed row that no sum or open core shows: which copies are kept or pinned, which copy
+  // of a file serves, and the address of the stream server. Two films of one size can trade places in every sum.
+  let rowChanges = 0
   function commitKeptChange(hex, on) {
     try {
       kept.set(hex, on)
+      rowChanges++
     } catch (err) {
       logger.warn('blobs kept-copies persist failed:', err?.message || err)
       throw err
@@ -521,6 +525,7 @@ export async function createBlobs(ctx) {
       if (!complete || !held) return false
       // settle adds to the live set, including holds acquired during the scan.
       kept.settle([...copies, ...before, ...held, ...pendingKeep])
+      rowChanges++
       return true
     })()
       .catch((err) => {
@@ -620,6 +625,7 @@ export async function createBlobs(ctx) {
     } else {
       pins.delete(key)
     }
+    rowChanges++
   }
   const PIN_CONCURRENCY = 3
   const PIN_PEER_WAIT_MS = 30_000
@@ -1162,6 +1168,9 @@ export async function createBlobs(ctx) {
 
   // Multi-cursor 16 MiB parallel read-ahead across libuv workers for human viewers (skipped for bulkPeers so HiveRelays never thrash array disks).
   const bulkPeers = new Set()
+  const markBulkPeer = (hex, on) => {
+    if (hex) on ? bulkPeers.add(hex) : bulkPeers.delete(hex)
+  }
   // Peers that have sent this node verified blocks. Only their `peartube/bulk-busy` claims count (src/traffic.js).
   const sourcePeers = new Set() // peer key hex, forgotten with the peer's last connection
   const servedBy = new WeakSet() // Hypercore peers already recorded
@@ -2953,6 +2962,7 @@ export async function createBlobs(ctx) {
         })
         await next.listen()
         server = next
+        rowChanges++
         return next
       })().finally(() => {
         serverInit = null
@@ -3091,6 +3101,7 @@ export async function createBlobs(ctx) {
       const alt = blobCores.get(current.blobs)
       if (alt?.opened && (alt.peers.length > 0 || wholeHere(alt))) return current
       failovers.delete(tag)
+      rowChanges++
     }
     // While the listed core has peers, take its last block (one block, from the swarm already being read), so a
     // later failover can compute its tree hash without them.
@@ -3109,6 +3120,7 @@ export async function createBlobs(ctx) {
           : null
       if (same === true) {
         failovers.set(tag, alt)
+        rowChanges++
         return alt
       }
       // Different trees of two whole files never become equal (cores only append), so a proven refusal stands.
@@ -3137,8 +3149,8 @@ export async function createBlobs(ctx) {
       const lookup = settled ? 'settled' : ctx.net.isLookingUp(hex)
       open.push(`${hex}:${localBlocks(core)}:${wholePeers(core)}:${lookup}`)
     }
-    const totals = `${cachedTotalBytes()}:${heldTotalBytes()}:${failovers.size}`
-    return `${ctx.channel.viewEpoch()}:${totals}|${open.sort().join('|')}`
+    const totals = `${ctx.channel.viewEpoch()}:${rowChanges}:${cachedTotalBytes()}`
+    return `${totals}|${open.sort().join('|')}`
   }
   const wholePeers = (core) =>
     core.peers.filter((p) => core.length > 0 && p.remoteContiguousLength >= core.length).length
@@ -3294,7 +3306,7 @@ export async function createBlobs(ctx) {
     syncBlockCounter,
     localBlocks,
     ensureBlockCounter,
-    bulkPeers,
+    markBulkPeer,
     sourcePeers,
     absentDisc,
     blobDisc,

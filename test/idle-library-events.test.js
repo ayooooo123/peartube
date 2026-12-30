@@ -70,9 +70,10 @@ async function world(t) {
       Readable.from([randomBytes(size)])
     )
   const ids = async () => (await app.call('search')).map((row) => row.id).sort()
-  // The rows as an app has them: read again only when an `update` came.
-  const shown = async (check, what) => {
-    let seen = -1
+  // The rows as an app has them after `act`: read again only when an `update` came since.
+  const shown = async (act, check, what) => {
+    let seen = count('update')
+    await act()
     return until(async () => {
       const now = count('update')
       if (now === seen) return false
@@ -97,67 +98,99 @@ test(
   async (t) => {
     const { publisher, pub, app, count, film, shown, quiet } = await world(t)
     await film(pub, 1)
-    await app.call('addSource', { key: pub.status().channel, kind: 'channel' })
-    await shown((rows) => rows.length === 1, 'the titles of a new follow, once its channel synced')
+    const follow = (node) => app.call('addSource', { key: node.status().channel, kind: 'channel' })
+    await shown(
+      () => follow(pub),
+      (rows) => rows.length === 1,
+      'the titles of a new follow, once its channel synced'
+    )
 
     const stopTalking = keepTalking(t, pub)
     await quiet()
     const before = { update: count('update'), traffic: count('traffic') }
+    const read = await app.call('status')
     await sleep(12_000)
+    const now = await app.call('status')
     assert.equal(count('update') - before.update, 0, 'nothing changed in 12 s')
     assert.ok(count('traffic') - before.traffic >= 4, 'the speeds stay live')
-    assert.ok(rate(await app.call('status')) > 0)
+    const { traffic } = app.events.findLast((e) => e.event === 'traffic')
+    assert.ok(rate(traffic || {}) > 0, 'the event carries the speeds')
+    const moved = Object.keys(now).filter(
+      (key) => JSON.stringify(read[key]) !== JSON.stringify(now[key])
+    )
+    assert.deepEqual(
+      moved.filter((key) => !(key in traffic)),
+      [],
+      'the event carries every value of the status that moved'
+    )
 
-    const added = await film(pub, 2)
-    await shown((rows) => rows.length === 2, 'a new title')
+    let added
+    await shown(
+      async () => (added = await film(pub, 2)),
+      (rows) => rows.length === 2,
+      'a new title'
+    )
 
     await quiet()
     const [row] = (await app.call('search')).filter((r) => r.id === 'imdb:tt0000002')
     assert.equal(row.cachedBytes, 0)
-    void app.call('warm', { key: row.key, full: true })
     await shown(
+      () => void app.call('warm', { key: row.key, full: true }),
       (rows) => rows.some((r) => r.key === row.key && r.cachedBytes >= added.size),
       'a finished download'
     )
 
     await quiet()
-    await pub.remove((await pub.search('imdb:tt0000001'))[0].key)
-    await shown((rows) => rows.every((r) => r.id !== 'imdb:tt0000001'), 'a deleted title')
+    const [gone] = await pub.search('imdb:tt0000001')
+    await shown(
+      () => pub.remove(gone.key),
+      (rows) => rows.every((r) => r.id !== 'imdb:tt0000001'),
+      'a deleted title'
+    )
 
     const second = await publisher('second')
     await film(second, 3)
     await quiet()
-    await app.call('addSource', { key: second.status().channel, kind: 'channel' })
-    await shown((rows) => rows.some((r) => r.id === 'imdb:tt0000003'), 'a second follow')
+    await shown(
+      () => follow(second),
+      (rows) => rows.some((r) => r.id === 'imdb:tt0000003'),
+      'a second follow'
+    )
 
-    // What an app shows as the speed: the status it read on the last event of either kind.
+    // What an app shows as the speed: the last `traffic`, or the status it read on a later `update`.
     let speed = null
-    let read = 0
+    let handled = app.events.length
+    const show = async () => {
+      while (handled < app.events.length) {
+        const e = app.events[handled++]
+        if (e.event === 'traffic') speed = rate(e.traffic)
+        if (e.event === 'update') speed = rate(await app.call('status'))
+      }
+      return speed
+    }
     stopTalking()
     await pub.close()
     await second.close()
-    await until(async () => {
-      const events = count('update') + count('traffic')
-      if (events !== read) speed = rate(await app.call('status'))
-      read = events
-      return speed === 0
-    }, 'the last speed falls to 0')
+    await until(async () => (await show()) === 0, 'the last speed falls to 0')
     await sleep(5_000)
-    if (count('update') + count('traffic') !== read) speed = rate(await app.call('status'))
-    assert.equal(speed, 0)
+    assert.equal(await show(), 0)
   }
 )
 
 test('the transfer check tells speeds, rows and peers apart', () => {
   const sent = []
+  const carried = []
   assert.equal(typeof helpers.createTransferCheck, 'function')
   const check = helpers.createTransferCheck({
     update: () => sent.push('update'),
-    traffic: () => sent.push('traffic')
+    traffic: (values) => {
+      sent.push('traffic')
+      carried.push(values)
+    }
   })
   const st = { downBps: 0, upBps: 0, inflightBlocks: 0, peers: 1, lanPeers: 0 }
   let mark = 'a'
-  const node = { status: () => st, libraryMark: () => mark }
+  let node = { status: () => st, libraryMark: () => mark }
   const tick = (change = {}) => {
     Object.assign(st, change)
     sent.length = 0
@@ -169,11 +202,41 @@ test('the transfer check tells speeds, rows and peers apart', () => {
   assert.equal(tick({ upBps: 300 }), 'traffic')
   assert.equal(tick(), 'traffic')
   assert.equal(tick({ upBps: 0 }), 'traffic', 'once more, so the speed falls to 0')
+  assert.equal(carried.at(-1)?.upBps, 0)
   assert.equal(tick(), '')
+  assert.equal(tick({ inflightBlocks: 2 }), 'traffic', 'blocks asked for, none here yet')
+  assert.equal(carried.at(-1)?.inflightBlocks, 2)
+  assert.equal(tick({ inflightBlocks: 0 }), 'traffic')
+  assert.equal(tick({ peers: 2 }), 'update', 'a peer came')
   assert.equal(tick({ lanPeers: 1 }), 'update', 'a LAN peer has no event of its own')
   mark = 'b'
   assert.equal(tick(), 'update', 'bytes arrived')
   assert.equal(tick(), '')
+  node = { ...node }
+  assert.equal(tick(), 'update', 'another node with the same mark')
+  assert.equal(tick(), '')
+})
+
+test('a status answer is never older than the events before it', async () => {
+  assert.equal(typeof helpers.readStatus, 'function')
+  let downBps = 300
+  let found
+  let node = { discoveredSources: () => new Promise((resolve) => (found = resolve)) }
+  const read = () =>
+    helpers.readStatus(
+      () => node,
+      () => ({ downBps })
+    )
+
+  const first = read()
+  downBps = 0
+  found(['x'])
+  assert.deepEqual(await first, { downBps: 0, discoveredSources: ['x'] })
+
+  const second = read()
+  node = { discoveredSources: async () => [] }
+  found(['of the old account'])
+  assert.deepEqual((await second).discoveredSources, [])
 })
 
 test(

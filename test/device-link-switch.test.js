@@ -838,6 +838,97 @@ test('a write that a link overtakes before it is saved writes nothing', async (t
   }
 })
 
+test('a write that a pause overtakes before it is saved writes nothing', async (t) => {
+  const { account, bee, ctx } = await openTvAccount(t, 'plain')
+  const { local, view } = bee()
+  const { length } = local
+  const { snapshot } = view
+  view.snapshot = (...args) => {
+    ctx.life.suspended = true
+    return snapshot.apply(view, args)
+  }
+  await assert.rejects(savePlace(account, 3000), { message: /suspended/ })
+  view.snapshot = snapshot
+  assert.equal(local.length, length)
+  ctx.life.suspended = false
+  assert.equal(await placeIn(account), 1000)
+})
+
+test('a claim that a link or a pause overtakes before it is saved claims nothing', async (t) => {
+  const tv = openTv(t, 'plain')
+  tv.ctx.opts.join = true
+  let bee = null
+  const { ready, append } = Autobee.prototype
+  t.mock.method(Autobee.prototype, 'ready', function () {
+    bee = this
+    return ready.call(this)
+  })
+  let appended = 0
+  t.mock.method(Autobee.prototype, 'append', function (...args) {
+    appended++
+    return append.apply(this, args)
+  })
+  const account = (tv.ctx.account = await createAccountSync(tv.ctx))
+  t.after(() => account.close())
+  // A claim needs a peer.
+  tv.ctx.net.peerConns.add({})
+  const { view } = bee
+  const { snapshot } = view
+  const overtakenBy = (start) => {
+    view.snapshot = (...args) => {
+      start()
+      return snapshot.apply(view, args)
+    }
+    return account.claimDevice('Made-up TV')
+  }
+  let tx = null
+  const link = () => (tx ??= tv.identity.beginSeedSwitch(NEW_SEED))
+  await assert.rejects(overtakenBy(link), { message: STILL_CHECKING })
+  tx.rollback()
+  await assert.rejects(
+    overtakenBy(() => (tv.ctx.life.suspended = true)),
+    { message: /suspended/ }
+  )
+  assert.equal(appended, 0)
+})
+
+// The app is going to sleep: the pause has begun, and the account of the link is still open.
+for (const end of ['failed', 'cancelled']) {
+  for (const next of ['resumed', 'closed']) {
+    test(`a link that is ${end} while the app pauses shows no account of the link, ${next}`, async (t) => {
+      const { account, ctx, ...tv } = await openTvAccount(t, 'plain')
+      const own = account.localWriterKey()
+      const events = []
+      account.onChange(() =>
+        events.push([tv.identity.idVault?.channelKey, account.localWriterKey()])
+      )
+      await tv
+        .link(NEW_SEED, async () => {
+          ctx.life.suspended = true
+          if (end === 'cancelled') tv.host.cancel()
+          return { linked: false }
+        })
+        .catch(() => {})
+      const { open, accountKey } = await account.status()
+      await wait(50)
+      assert.deepEqual([open, accountKey], [false, ''])
+      assert.deepEqual(events, [], 'nothing is announced in the pause')
+      if (next === 'closed') {
+        ctx.life.closing = true
+        ctx.life.suspended = false
+        await account.open()
+        await account.close()
+        return assert.deepEqual(events, [])
+      }
+      await account.suspend()
+      ctx.life.suspended = false
+      await account.resume()
+      assert.deepEqual(events, [[channelOf(OLD_SEED), own]], 'one event, for the old account')
+      assert.equal(await placeIn(account), 1000)
+    })
+  }
+}
+
 for (const [end, seed, linked] of [
   ['the same account is cancelled', OLD_SEED, false],
   ['the same account is saved', OLD_SEED, true],
@@ -872,44 +963,77 @@ for (const [end, seed, linked] of [
   })
 }
 
-test('a link during which nothing happened to the open account announces nothing', async (t) => {
+test('a link to the open account announces that account once', async (t) => {
   const { account, ...tv } = await openTvAccount(t, 'plain')
   let changes = 0
   account.onChange(() => changes++)
   assert.equal((await tv.link(OLD_SEED, null)).linked, true)
   await account.status()
   await wait(50)
-  assert.equal(changes, 0)
+  assert.equal(changes, 1)
 })
 
-test('a link that the app suspends before its account opens is over, and the old account is back', async (t) => {
-  const { account, ctx, ...tv } = await openTvAccount(t, 'plain')
-  tv.listen.event = ({ type }) => {
-    if (type !== 'verifying') return
-    ctx.life.suspended = true
-    void account.suspend()
-  }
-  await tv.link(NEW_SEED, null).catch(() => {})
-  assert.deepEqual(
-    tv.ends().map((ev) => [ev.type, ev.reason]),
-    [['failed', 'account_unavailable']]
-  )
-  assertAccount(tv, OLD_SEED)
-  ctx.life.suspended = false
-  await account.resume()
-  assert.equal(await placeIn(account), 1000)
-})
+for (const [name, seed] of [
+  ['another account', NEW_SEED],
+  ['the open account', OLD_SEED]
+]) {
+  test(`a link to ${name} that the app suspends before it opens is over, and the old account is back`, async (t) => {
+    const { account, ctx, ...tv } = await openTvAccount(t, 'plain')
+    tv.listen.event = ({ type }) => {
+      if (type === 'verifying') ctx.life.suspended = true
+    }
+    await tv.link(seed, null).catch(() => {})
+    assert.deepEqual(
+      tv.ends().map((ev) => [ev.type, ev.reason]),
+      [['failed', 'account_unavailable']]
+    )
+    assertAccount(tv, OLD_SEED)
+    await account.suspend()
+    ctx.life.suspended = false
+    await account.resume()
+    assert.equal(await placeIn(account), 1000)
+  })
+}
 
+const OLD_ACCOUNT = deriveIdentityFromSeed(OLD_SEED).accountKey
 const NEW_ACCOUNT = deriveIdentityFromSeed(NEW_SEED).accountKey
 const writerKey = (account) => account.localWriterKey()
 
-// The device has its own account in the store already (`plain`, `vaulted`) or not (`guest`): Autobee's local core of
-// the linked account then lies in its own namespace, or in the first one.
-for (const start of ['guest', 'plain', 'vaulted']) {
-  test(`${start}: a linked account that no peer has served yet is joined, never founded`, async (t) => {
+test('a link to an account that is open and only joined keeps it joined after a restart', async (t) => {
+  const tv = openTv(t, 'plain')
+  tv.ctx.opts.tracker = channelOf(OLD_SEED)
+  const account = (tv.ctx.account = await createAccountSync(tv.ctx))
+  t.after(() => account.close())
+  assert.notEqual(writerKey(account), OLD_ACCOUNT, 'control: joined')
+  assert.equal((await tv.link(OLD_SEED, null)).linked, true)
+  await account.close()
+  assert.notEqual(await inAccount(t, tv.dir, OLD_SEED, writerKey), OLD_ACCOUNT)
+})
+
+test('a link to the account that this device founded keeps its writer and its data', async (t) => {
+  const { account, ...tv } = await openTvAccount(t, 'plain')
+  assert.equal(writerKey(account), OLD_ACCOUNT, 'control: founded')
+  assert.equal((await tv.link(OLD_SEED, null)).linked, true)
+  assert.equal(writerKey(account), OLD_ACCOUNT)
+  await savePlace(account, 3000)
+  await account.close()
+  assert.equal(await inAccount(t, tv.dir, OLD_SEED, writerKey), OLD_ACCOUNT)
+  assert.equal(await inAccount(t, tv.dir, OLD_SEED, placeIn), 3000)
+})
+
+// As on a phone that made its own channel in this run.
+const FOUNDS = { found: true, tracker: channelOf(OLD_SEED) }
+// A device that joined its old account holds that account in the first namespace of the store. The linked account then
+// lies in a namespace of its own.
+for (const [name, start, opts] of [
+  ['guest', 'guest', {}],
+  ['plain', 'plain', FOUNDS],
+  ['vaulted', 'vaulted', FOUNDS],
+  ['a device that joined its old account', 'plain', { tracker: channelOf(OLD_SEED) }]
+]) {
+  test(`${name}: a linked account that no peer has served yet is joined, never founded`, async (t) => {
     const tv = openTv(t, start)
-    // As on a phone that made its own channel in this run.
-    if (tv.seed) Object.assign(tv.ctx.opts, { found: true, tracker: channelOf(OLD_SEED) })
+    Object.assign(tv.ctx.opts, opts)
     const account = (tv.ctx.account = await createAccountSync(tv.ctx))
     t.after(() => account.close())
     // The folder as an engine leaves it that is killed now.

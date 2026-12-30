@@ -349,6 +349,64 @@ class TvPlayerRouteTest {
         assertTrue("A seek must not show it again", covered())
     }
 
+    /** Plays the first of two films to its end. The next one has no source, so going on to it only moves the queue. */
+    private fun endWithANextFilm() {
+        play()
+        ReflectionHelpers.getField<MutableStateFlow<TvVideoQueueState>>(app.model, "_videoQueue").value = TvVideoQueueState(
+            items = listOf(
+                TvVideoQueueItem(kind = TvVideoQueueItemKind.External, title = "A walk along the coast"),
+                TvVideoQueueItem(kind = TvVideoQueueItemKind.Local, title = "A walk in the hills"),
+            ),
+            currentIndex = 0,
+        )
+        end()
+    }
+
+    private fun end() {
+        ShadowPlayer.end()
+        settle(1_500)
+        rule.onNode(hasText("Play Now") and hasClickAction()).assertExists()
+    }
+
+    @Test
+    fun aSeekDuringTheCountdownKeepsTheFilmUntilItEndsAgain() {
+        endWithANextFilm()
+        press(KeyEvent.KEYCODE_MEDIA_REWIND)
+        assertFalse("The key must reach the player", ShadowPlayer.ended)
+        ShadowPlayer.positionMs = 1_000_000L
+        settle(8_000)
+        assertEquals("The film that plays again must stay", 0, app.model.videoQueue.value.currentIndex)
+        rule.onNode(hasText("Play Now") and hasClickAction()).assertDoesNotExist()
+
+        end()
+        settle(8_000)
+        assertEquals("The second end must go on too", 1, app.model.videoQueue.value.currentIndex)
+    }
+
+    @Test
+    fun aFilmPlayedAgainFromTheQueueGoesOnAtItsSecondEnd() {
+        endWithANextFilm()
+        rule.onNode(hasText("Up Next") and hasClickAction()).performSemanticsAction(SemanticsActions.OnClick)
+        settle(8_000)
+        assertEquals("The open queue stops the countdown", 0, app.model.videoQueue.value.currentIndex)
+        rule.runOnUiThread { app.model.remoteVideoController!!.seekTo(60_000L) }
+        settle(1_500)
+        assertFalse(ShadowPlayer.ended)
+
+        ShadowPlayer.end()
+        settle(10_000)
+        assertEquals("The second end must be seen", 1, app.model.videoQueue.value.currentIndex)
+    }
+
+    @Test
+    fun aFilmThatStaysAtItsEndGoesToTheNextOne() {
+        ShadowPlayer.playsAgain = false
+        endWithANextFilm()
+        press(KeyEvent.KEYCODE_MEDIA_REWIND)
+        settle(8_000)
+        assertEquals(1, app.model.videoQueue.value.currentIndex)
+    }
+
     private companion object {
         const val ACTIVITY_CONTEXTS = "robolectric.createActivityContexts"
     }
@@ -364,6 +422,9 @@ class TvPlayerRouteTest {
             @Volatile var audio = 1
             @Volatile var error: String? = null
             @Volatile var videoWidth: Int? = null
+            @Volatile var ended = false
+            /** Whether a seek after the end plays the film again. In an older player it only moves the clock. */
+            @Volatile var playsAgain = true
             @Volatile var opened = 0L
             @Volatile var read = 0L
             @Volatile private var playing = true
@@ -376,7 +437,15 @@ class TvPlayerRouteTest {
                 tracks = JSONArray()
                 error = null
                 videoWidth = null
+                ended = false
+                playsAgain = true
                 playing = true
+            }
+
+            fun end() {
+                positionMs = 3_600_000L
+                ended = true
+                playing = false
             }
 
             @JvmStatic @Implementation
@@ -419,6 +488,10 @@ class TvPlayerRouteTest {
             fun seek(handle: Long, ms: Long) {
                 commands.add("seek $ms")
                 positionMs = ms
+                if (ended && playsAgain) {
+                    ended = false
+                    playing = true
+                }
             }
 
             @JvmStatic @Implementation
@@ -426,7 +499,7 @@ class TvPlayerRouteTest {
                 read = handle
                 return JSONObject()
                     .put("positionMs", positionMs).put("durationMs", 3_600_000L)
-                    .put("playing", playing).put("buffering", false).put("ended", false)
+                    .put("playing", playing).put("buffering", false).put("ended", ended)
                     .put("tracks", tracks).put("audio", audio).put("chapters", chapters)
                     .put("presentedFrames", 100L).put("lastPresentedPtsMs", positionMs)
                     .putOpt("error", error).putOpt("videoWidth", videoWidth)

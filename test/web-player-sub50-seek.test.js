@@ -632,6 +632,64 @@ test('scheduleAudioChunk uses 15 ms lead-in without double-fade on seek prime an
   )
 })
 
+// Hovering the seek bar fetches that place ahead. A click there takes the fetch over.
+for (const when of ['before', 'after']) {
+  test(`a click plays on when its hover was refused ${when} the click`, async () => {
+    const asked = []
+    let refuse
+    const sb = loadWorkerSandbox({
+      fetchImpl: (_url, init) => {
+        asked.push(init.headers.Range)
+        return new Promise((resolve) => {
+          refuse ||= () => resolve({ ok: false, status: 502, headers: { get: () => '' } })
+        })
+      }
+    })
+    const place = 20 * STREAM_BLOCK + 100 * 1024
+    sb.setHintOffset(place, 0)
+    const settle = () => new Promise((resolve) => setImmediate(resolve))
+    const asksForPlace = () => asked.filter((range) => range.startsWith(`bytes=${place}-`)).length
+
+    sb.evalInWorker('startSeekPrewarm(120)')
+    assert.equal(asksForPlace(), 1, 'the hover asks for the place')
+    if (when === 'before') refuse()
+    await settle()
+    sb.evalInWorker(
+      "handleCmd({ cmd: 'seek', seq: 2, time: 120, videoStream: 0, audioStream: 1, subStream: -1, useMse: true })"
+    )
+    await settle()
+    if (when === 'after') refuse()
+    await settle()
+    assert.ok(asksForPlace() > 1, 'the click asks for the place again')
+  })
+}
+
+test('a refused hover does not stop the next one or hold sockets back', async () => {
+  let asked = 0
+  let refuse
+  const sb = loadWorkerSandbox({
+    fetchImpl: () => {
+      asked++
+      return new Promise((resolve) => {
+        refuse = () => resolve({ ok: false, status: 502, headers: { get: () => '' } })
+      })
+    }
+  })
+  sb.setHintOffset(20 * STREAM_BLOCK, 0)
+  sb.evalInWorker('playerPrimed = true; mseBufferedAheadSec = 3.5')
+  const sockets = () => sb.evalInWorker('workerDesiredConcurrency(1, 0)')
+  const before = sockets()
+  assert.ok(before > 1)
+
+  sb.evalInWorker('startSeekPrewarm(120)')
+  assert.equal(sockets(), 1, 'a hover that runs goes first')
+  refuse()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(sockets(), before, 'the refused hover gives the sockets back')
+  sb.evalInWorker('startSeekPrewarm(120)')
+  assert.equal(asked, 2, 'the next hover asks again')
+})
+
 test('player-worker.js protects active seek burst partial_data in readAtSync, prewarms at 0.35s/paused up to 4 MiB, prefetches block N+1 at 256 KiB, and pumps prewarmed seeks synchronously', async () => {
   const fetchCalls = []
   let burstPush = null

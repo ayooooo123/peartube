@@ -505,41 +505,43 @@ async function readPrewarmStream (sp, reader, myOpenGen) {
 }
 
 async function drainSeekPrewarm (sp, clusterOff, end, myOpenGen) {
-  try {
-    const r = await fetch(streamUrl, {
-      headers: { Range: 'bytes=' + clusterOff + '-' + end },
-      priority: 'high',
-      signal: sp.ctl.signal
-    })
-    if (!r || (!r.ok && r.status !== 206)) return false
-    if (closed || myOpenGen !== openGen || sp.ctl.signal.aborted) return false
-    if (r.body && typeof r.body.getReader === 'function') {
-      const ok = await readPrewarmStream(sp, r.body.getReader(), myOpenGen)
-      if (!ok) return false
-    } else {
-      const ab = await r.arrayBuffer()
-      if (closed || myOpenGen !== openGen || sp.ctl.signal.aborted || !ab || ab.byteLength === 0) return false
-      pushPrewarmChunk(sp, new Uint8Array(ab))
-    }
-    if (!sp.adopted && seekPrewarm === sp) {
-      if (sp.inRustPrewarm || (sp.streamToPartial && sp.streamedBytes > 0)) {
-        sp.ready = true
-      } else if (sp.partsLen > 0) {
-        const u8 = sp.parts.length === 1 ? sp.parts[0] : concatChunks(sp.parts, sp.partsLen)
-        sp.parts = []
-        sp.partsLen = 0
-        storePrewarmInRust(clusterOff, u8)
-        sp.ready = true
-      }
-    }
-    sp.done = true
-    if (sp.adopted && sp.onDone) sp.onDone(true)
-    return true
-  } catch {
-    sp.done = true
-    if (sp.adopted && sp.onDone) sp.onDone(false)
-    return false
+  const ok = await fetchSeekPrewarm(sp, clusterOff, end, myOpenGen).catch(() => false)
+  // Also after a refusal: a click on this place waits for the end, or asks again itself.
+  sp.done = true
+  if (sp.adopted && sp.onDone) sp.onDone(ok)
+  // A hover that got nothing to use must not stop the next one, nor hold sockets back.
+  if (!sp.ready && seekPrewarm === sp) abortSeekPrewarm(true)
+  return ok
+}
+
+async function fetchSeekPrewarm (sp, clusterOff, end, myOpenGen) {
+  const r = await fetch(streamUrl, {
+    headers: { Range: 'bytes=' + clusterOff + '-' + end },
+    priority: 'high',
+    signal: sp.ctl.signal
+  })
+  if (!r || (!r.ok && r.status !== 206)) return false
+  if (closed || myOpenGen !== openGen || sp.ctl.signal.aborted) return false
+  if (r.body && typeof r.body.getReader === 'function') {
+    const ok = await readPrewarmStream(sp, r.body.getReader(), myOpenGen)
+    if (!ok) return false
+  } else {
+    const ab = await r.arrayBuffer()
+    if (closed || myOpenGen !== openGen || sp.ctl.signal.aborted || !ab || ab.byteLength === 0) return false
+    pushPrewarmChunk(sp, new Uint8Array(ab))
   }
+  if (!sp.adopted && seekPrewarm === sp) {
+    if (sp.inRustPrewarm || (sp.streamToPartial && sp.streamedBytes > 0)) {
+      sp.ready = true
+    } else if (sp.partsLen > 0) {
+      const u8 = sp.parts.length === 1 ? sp.parts[0] : concatChunks(sp.parts, sp.partsLen)
+      sp.parts = []
+      sp.partsLen = 0
+      storePrewarmInRust(clusterOff, u8)
+      sp.ready = true
+    }
+  }
+  return true
 }
 
 function startPrewarm (url) {

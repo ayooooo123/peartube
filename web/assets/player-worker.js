@@ -241,9 +241,6 @@ let deferredTailPromise = null
 let deferredTailTimer = null
 let deferredTailCtl = null
 let continuousStream = null
-// Where the viewer's own reads began since a start or seek; null once the relay knows the landing.
-let landingReads = null
-let placeCtl = null
 let lastReadOff = 0
 let mkvMeta = null
 let binaryCueCache = { gen: -1, cues: [], ranges: [] }
@@ -622,25 +619,6 @@ function asideHeaders (url, start, end) {
     if (new URL(url, self.origin).origin === self.origin) headers['x-peartube-probe'] = 'index'
   } catch {}
   return headers
-}
-
-function noteViewerRead (start) {
-  landingReads?.push(start)
-}
-
-// Hovers and seek probes are marked, so a landing served from memory would leave the relay at the old place. This note
-// tells it, unless a read of the viewer's own began there. An unknown landing waits for the first pump. Only the
-// relay's own films: another source keeps no place. HEAD: a relay that does not know the mark gives and reads no data.
-function tellPlace (off) {
-  placeCtl?.abort() // also when a read shows the new place: an older note must not arrive after it
-  if (!(off >= 0 && off < streamLen)) return
-  const told = landingReads?.some(start => start <= off && off < start + STREAM_BLOCK)
-  landingReads = null
-  if (told || !streamUrl.startsWith(self.origin + '/v1/blob?')) return
-  const ctl = placeCtl = new AbortController()
-  const headers = { Range: 'bytes=' + off + '-' + off, 'x-peartube-probe': 'place' }
-  const timer = setTimeout(() => ctl.abort(), 5000)
-  fetch(streamUrl, { method: 'HEAD', headers, signal: ctl.signal }).catch(() => {}).then(() => clearTimeout(timer))
 }
 
 function startDeferredTailFetch (highPriority) {
@@ -1715,7 +1693,6 @@ function startContinuousStream (rawStartOff, opts = {}) {
     try { preFetch.ctl?.abort?.() } catch {}
   }
   const ctl = usePreFetch ? preFetch.ctl : new AbortController()
-  noteViewerRead(startOff)
   const st = {
     startOff,
     cursor: startOff,
@@ -1948,7 +1925,6 @@ function startStripedWorkerBlockFetch (idx) {
   const seq = activeSeq
   const gen = fetchGen
   const ctls = ranges.map(() => new AbortController())
-  noteViewerRead(start)
   const entry = { idx, ctl: ctls[0], ctls, readers: [], reader: null, striped: true, activeSockets: ranges.length, startedAt: performance.now(), lastProgressAt: performance.now(), isPriority: true }
   workerInFlight.set(idx, entry)
   wasm?.pt_cache_set_inflight?.(idx >>> 0, 1)
@@ -2125,7 +2101,6 @@ function pumpParallelAheadBlocks (anchorBlock) {
 
 function abortWorkerPrefetch () {
   fetchGen++
-  landingReads = []
   const hadStream = abortContinuousStream()
   const hadAny = hadStream || workerInFlight.size > 0
   if (hadAny) pendingAbortFlush = true
@@ -2307,7 +2282,6 @@ function startWorkerTailFetch (idx, tailStart, blockEnd) {
   const seq = activeSeq
   const gen = fetchGen
   const ctl = new AbortController()
-  noteViewerRead(tailStart)
   const entry = { idx, endBlk: idx, startOff: tailStart, endOff: blockEnd, isTail: true, ctl, reader: null, startedAt: performance.now(), lastProgressAt: performance.now(), isPriority: true }
   workerInFlight.set(key, entry)
   wasm?.pt_cache_set_inflight?.(idx >>> 0, 1)
@@ -2409,7 +2383,6 @@ function startSeekBurst (clusterOff, needEnd, seq) {
   const key = 'tail:' + startBlk
   const gen = fetchGen
   const ctl = new AbortController()
-  noteViewerRead(clusterOff)
   const entry = { idx: startBlk, endBlk, startOff: clusterOff, endOff: burstEnd, isTail: true, ctl, reader: null, startedAt: performance.now(), lastProgressAt: performance.now(), isPriority: true }
   workerInFlight.set(key, entry)
   for (let b = startBlk; b <= endBlk; b++) wasm?.pt_cache_set_inflight?.(b >>> 0, 1)
@@ -2738,7 +2711,6 @@ function startWorkerBlockFetch (idx, isPriority) {
   const seq = activeSeq
   const gen = fetchGen
   const ctl = new AbortController()
-  noteViewerRead(reqStart)
   const entry = { idx, ctl, reader: null, startedAt: performance.now(), lastProgressAt: performance.now(), isPriority }
   workerInFlight.set(idx, entry)
   wasm?.pt_cache_set_inflight?.(idx >>> 0, 1)
@@ -3104,7 +3076,6 @@ async function probeStream (url, wasmPromise, startAt = 0) {
     response = prewarmed ? await prewarmed.responsePromise : null
     if (!response || (response.status !== 200 && response.status !== 206)) {
       ctl = new AbortController()
-      if (startAt <= 0) noteViewerRead(0)
       response = await fetch(url, {
         // A start in the middle reads only the header here.
         headers: startAt > 0 ? asideHeaders(url, 0, '') : { Range: 'bytes=0-' },
@@ -3496,11 +3467,9 @@ function readAtSync (offset, dstPtr, len) {
       }
       xhr.responseType = 'arraybuffer'
       // Opening and seeking read the header and the index. The stream at the new place is a read of its own.
-      const aside = inSeekProbe || !configured
-      const headers = aside
+      const headers = inSeekProbe || !configured
         ? asideHeaders(streamUrl, fetchStart, fetchEnd)
         : { Range: 'bytes=' + fetchStart + '-' + fetchEnd }
-      if (!aside) noteViewerRead(fetchStart)
       for (const name in headers) xhr.setRequestHeader(name, headers[name])
       xhr.send()
       if (xhr.status >= 400 && xhr.status < 500) break
@@ -3818,9 +3787,7 @@ async function upgradeToFullWasm (targetPack = '') {
   if (wasmTier === 'full' && wasm && wasmFullUrl === targetUrl) return true
   const prevWasm = wasm
   const prevStreaming = streamingMode
-  const reads = landingReads
   abortWorkerPrefetch()
-  landingReads = reads // the same landing goes on
   configured = false
   streamingMode = false
   let upgradeHead = headProbeBytes
@@ -4467,7 +4434,6 @@ function pump () {
       if (prefetchAnchorBlock < 0) adoptDeferredPrefetchAnchor(lb)
     }
   }
-  if (landingReads && seq >= latestQueuedSeq && wasm?.pt_cache_seek_offset) tellPlace(Number(wasm.pt_cache_seek_offset()))
   resumeContinuousStream()
   armWatchdog()
 }
@@ -4651,7 +4617,6 @@ async function runStart (msg, isAutoStart = false) {
   tailProbeBytes = null
   lastConfiguredKey = `${msg.videoStream}:${msg.audioStream}:${msg.subStream}:${modeInt}:${useMseAudio ? 1 : 0}`
   let landedBlock = 0
-  let landedOff = 0
   let landedSecs = startAt
   if (startAt > 0) {
     const hadActive = abortWorkerPrefetch() || pendingAbortFlush
@@ -4753,7 +4718,6 @@ async function runStart (msg, isAutoStart = false) {
       inSeekProbe = false
     }
     const seekOff = wasm.pt_cache_seek_offset ? Number(wasm.pt_cache_seek_offset()) : (hintClusterOff >= 0 ? hintClusterOff : -1)
-    landedOff = seekOff >= 0 ? seekOff : hintClusterOff
     // Discard any stale readBlock request queued during pt_seek so kickPrefetchAfterSeek
     // launches mid-block tail fetch FIRST instead of a redundant full 2 MiB block download.
     wasm.pt_cache_take_read_req?.()
@@ -4774,7 +4738,6 @@ async function runStart (msg, isAutoStart = false) {
     }
   }
   prefetchAnchorBlock = landedBlock
-  tellPlace(landedOff)
   configured = true
   resumeContinuousStream()
   if (wasm?.pt_cache_block_state) pumpWorkerPrefetch(prefetchAnchorBlock)
@@ -5024,7 +4987,6 @@ async function handleCmd (msg) {
     } else {
       prefetchAnchorBlock = kickPrefetchAfterSeek(seekOff)
     }
-    tellPlace(seekOff >= 0 ? seekOff : hintClusterOff)
     configured = true
     if (prefetchAnchorBlock >= 0) {
       resumeContinuousStream()
@@ -5323,7 +5285,6 @@ self.onmessage = ev => {
     return
   }
   if (msg.cmd === 'seek' || msg.cmd === 'close' || msg.cmd === 'open') {
-    placeCtl?.abort()
     if (msg.cmd === 'close') abortPrewarm()
     if (msg.cmd === 'close' || msg.cmd === 'open') {
       openGen++

@@ -266,10 +266,7 @@ mod tests {
                         engine.asked.lock().push((req.offset, req.length));
                         let open = engine.open.fetch_add(1, Ordering::SeqCst) + 1;
                         engine.most.fetch_max(open, Ordering::SeqCst);
-                        let fault = tokio::select! {
-                            () = out.cancelled() => None,
-                            fault = engine.serve(&req, &mut out) => fault,
-                        };
+                        let fault = engine.serve(&req, &mut out).await;
                         engine.open.fetch_sub(1, Ordering::SeqCst);
                         if let Some(Some(why)) = fault {
                             let _ = out.abort(RemoteError::new(why)).await;
@@ -296,12 +293,19 @@ mod tests {
                 return Some(fault);
             }
             let bytes = async {
-                let _turn = if self.one_by_one {
-                    Some(self.turn.lock().await)
-                } else {
-                    None
+                let wait = async {
+                    let turn = if self.one_by_one {
+                        Some(self.turn.lock().await)
+                    } else {
+                        None
+                    };
+                    tokio::time::sleep(self.delay).await;
+                    turn
                 };
-                tokio::time::sleep(self.delay).await;
+                let _turn = tokio::select! {
+                    () = out.cancelled() => return,
+                    turn = wait => turn,
+                };
                 let end = (req.offset + req.length).min(SIZE);
                 let bytes: Vec<u8> = (req.offset..end).map(byte).collect();
                 for chunk in bytes.chunks(1000) {

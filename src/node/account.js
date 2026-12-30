@@ -22,6 +22,7 @@ import {
   groupAccountRecords
 } from '../account-sync.js'
 import { createAccountAuth } from './account-auth.js'
+import { createRecordCounter } from './account-count.js'
 import { openCorestore } from './corestore-open.js'
 import { signsGenesis as localSignsGenesis, storeSignsGenesis } from './founder.js'
 import {
@@ -51,9 +52,11 @@ export async function createAccountSync(ctx) {
   let currentTopic = null
   let lifecycle = Promise.resolve()
   let lockEpoch = 0
+  let viewUpdates = 0
 
   const writerCores = new Map()
   const changeListeners = new Set()
+  const records = createRecordCounter()
 
   function serial(fn) {
     const next = lifecycle.then(fn)
@@ -147,6 +150,7 @@ export async function createAccountSync(ctx) {
     accountStore = null
     currentAccountKey = ''
     blindMirror = false
+    records.reset()
     ctx.replication.detachSecondaryStore(st, wk)
     if (wk) wk.destroy()
     if (bee) await bee.close().catch(() => {})
@@ -235,7 +239,9 @@ export async function createAccountSync(ctx) {
     accountBee = new Autobee(ns, useFounder ? null : b4a.from(targetAccKey, 'hex'), {
       ...(useFounder ? { keyPair: idVault.accountKeyPair } : {}),
       apply: makeAccountApply(() => currentAccountKey),
-      update: () => {
+      update: (_view, changes) => {
+        viewUpdates++
+        if (!changes.get('view').incremental) records.reset()
         syncWriterCores().catch(() => {})
         notifyChange()
         if (accountBee?.writable) scheduleFlush()
@@ -287,6 +293,7 @@ export async function createAccountSync(ctx) {
     }
     if (!dry.changed) return { skipped: true, ok: true, changed: false, reason: 'noop' }
     const before = bee.local.length
+    const updatesBefore = viewUpdates
     await bee.append(b4a.from(JSON.stringify(payload)), { optimistic: !bee.writable })
     await bee.updated()
     const deadline = Date.now() + 15_000
@@ -299,7 +306,8 @@ export async function createAccountSync(ctx) {
     }
     await syncWriterCores()
     announceAccountWakeup(accountWakeup, accountBee)
-    notifyChange()
+    // The view update of this write already told every listener, once the write could be read.
+    if (viewUpdates === updatesBefore) notifyChange()
   }
 
   async function readCurrentRev(bee, slotKey) {
@@ -463,17 +471,7 @@ export async function createAccountSync(ctx) {
     const bee = accountBee
     if (bee) {
       await applied(bee).catch(() => {})
-      if (bee === accountBee) {
-        try {
-          for await (const _ of bee.view.createReadStream({
-            gte: b4a.from('a/'),
-            lt: b4a.from('a/\xff')
-          }))
-            recordCount++
-        } catch {
-          recordCount = 0
-        }
-      }
+      if (bee === accountBee) recordCount = await records.count(bee).catch(() => 0)
     }
     return {
       open: Boolean(accountBee),

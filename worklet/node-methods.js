@@ -44,6 +44,20 @@ export function createNodeMethods({
     return controller[method](params, check)
   }
 
+  // worker.js sends `account` for every change of the account, this write's own included. A write that changed nothing
+  // has no such event, so it is sent here.
+  async function writeAccount(write) {
+    const n = await current()
+    let told = false
+    const off = n.onAccountChange?.(() => {
+      told = true
+    })
+    const res = await write(n).finally(() => off?.())
+    if (res?.queued) send({ event: 'vault', vault: n.vaultStatus() })
+    else if (!told) send({ event: 'account' })
+    return res
+  }
+
   return {
     // `downloadUrl` saves a film through the loopback API, which names it by sniffing its container
     // (Content-Disposition), so the apps save with the right extension without sniffing bytes themselves.
@@ -144,20 +158,8 @@ export function createNodeMethods({
     accountGet: async ({ key } = {}) => (await current()).accountGet(key),
     accountMergePlan: async ({ localSnapshot, local } = {}) =>
       (await current()).accountMergePlan(localSnapshot ?? local ?? {}),
-    accountPut: async ({ key, value } = {}) => {
-      const n = await current()
-      const res = await n.accountPut(key, value)
-      if (res?.queued) send({ event: 'vault', vault: n.vaultStatus() })
-      else send({ event: 'account' })
-      return res
-    },
-    accountDelete: async ({ key } = {}) => {
-      const n = await current()
-      const res = await n.accountDelete(key)
-      if (res?.queued) send({ event: 'vault', vault: n.vaultStatus() })
-      else send({ event: 'account' })
-      return res
-    },
+    accountPut: async ({ key, value } = {}) => writeAccount((n) => n.accountPut(key, value)),
+    accountDelete: async ({ key } = {}) => writeAccount((n) => n.accountDelete(key)),
     pairStart: async (params) => (await current()).pairStart(params),
     pairCancel: async ({ reason = 'cancelled' } = {}) => (await current()).pairCancel(reason),
     pairStatus: async () => (await current()).pairStatus(),

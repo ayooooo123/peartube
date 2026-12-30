@@ -121,10 +121,10 @@ export function createExternalStreaming({
 
   async function syncFromAccount() {
     const node = getNode?.()
-    if (!node?.accountState) return false
+    if (!node?.accountGet) return false
     if (node.vaultStatus?.()?.locked) return false
-    const acc = await node.accountState().catch(() => null)
-    const remote = acc?.externalConfig || acc?.raw?.['external:config']?.value
+    const record = await node.accountGet('external:config').catch(() => null)
+    const remote = record?.value
     if (!remote) return false
     const changed = store.importFromSync(remote)
     if (changed) {

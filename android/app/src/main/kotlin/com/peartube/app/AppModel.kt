@@ -1194,9 +1194,14 @@ class AppModel(private val app: Application) {
         .map { it.lastOrNull() ?: Screen.Main }
         .stateIn(scope, SharingStarted.Eagerly, Screen.Main)
 
+    /** The catalog that [showEntries] built off the main thread, with the list it was built from. */
+    private var builtCatalog: Pair<List<Entry>, LibraryCatalog>? = null
+
     // Each rebuild keeps the previous catalog's unchanged tiles, so screens compare catalog lists by identity.
     val catalog: StateFlow<LibraryCatalog> = entries
-        .runningFold(LibraryCatalog.Empty) { previous, list -> LibraryCatalog.build(list, previous) }
+        .runningFold(LibraryCatalog.Empty) { previous, list ->
+            builtCatalog?.takeIf { it.first === list }?.second ?: LibraryCatalog.build(list, previous)
+        }
         .stateIn(scope, SharingStarted.Eagerly, LibraryCatalog.Empty)
 
     val cast = MutableStateFlow(CastStatus())
@@ -5945,6 +5950,8 @@ class AppModel(private val app: Application) {
     private val refreshes = Channel<Unit>(Channel.CONFLATED)
     private val lookups = RunningLookups()
     private var lookupEnds: Job? = null
+    private var libraryReads = 0 // library reads begun
+    private var libraryShown = 0 // the newest read on screen; it and every older one may not show again
 
     init {
         val initial = settings.value
@@ -6290,6 +6297,7 @@ class AppModel(private val app: Application) {
         }
         syncLocalMetaConfig()
         entries.value = emptyList()
+        libraryShown = libraryReads
         navStack.value = listOf(Screen.Main)
         starts.trySend(clean)
     }
@@ -10693,16 +10701,12 @@ class AppModel(private val app: Application) {
         pushAccountPut("music:state", payload)
     }
 
+    /** What this device holds, without the watch history: [syncFromAccount] adds that off the main thread. */
     private fun buildAccountLocalSnapshot(): JSONObject {
         val curSettings = settings.value
         val ownChannel = status.value?.channel?.takeIf { it.isNotBlank() } ?: curSettings.tracker
         val sourcesArr = JSONArray().apply {
             curSettings.sources.forEach { put(it.toJson()) }
-        }
-        val watchObj = JSONObject().apply {
-            for ((k, prog) in watchHistory.value) {
-                put(k, prog.accountJson())
-            }
         }
         val ms = musicState.value
         val musicObj = JSONObject().put("updatedAt", ms.updatedAt)
@@ -10746,7 +10750,6 @@ class AppModel(private val app: Application) {
             .put("ownChannel", ownChannel.lowercase(Locale.ROOT))
             .put("trackerKey", curSettings.tracker.lowercase(Locale.ROOT))
             .put("sources", sourcesArr)
-            .put("watchHistory", watchObj)
             .put("musicState", musicObj)
             .put("musicUpdatedAt", ms.updatedAt)
             .put("musicPlaying", ms.playing)
@@ -10760,8 +10763,21 @@ class AppModel(private val app: Application) {
     suspend fun syncFromAccount(unlockVaultKey: String? = null) {
         runCatching { worker.accountSyncStatus() }.onSuccess { accountSyncStatus.value = it }
         if (vaultStatus.value.locked || pendingVaultLock) return
+        // Every state is read here, in one step on the main thread. The history map is never changed in place.
+        val starts = worker.starts
         val localSnapshot = buildAccountLocalSnapshot()
-        val plan = runCatching { worker.accountMergePlan(localSnapshot) }.getOrNull() ?: return
+        val history = watchHistory.value
+        val plan = withContext(Dispatchers.Default) {
+            val watched = JSONObject()
+            for ((k, prog) in history) watched.put(k, prog.accountJson())
+            runCatching { worker.accountMergePlan(localSnapshot.put("watchHistory", watched)) }.getOrNull()
+        } ?: return
+        // A plan from before a lock or a restart may be about another account.
+        if (vaultStatus.value.locked || pendingVaultLock) return
+        if (worker.starts != starts) {
+            accountSyncTriggers.trySend(Unit)
+            return
+        }
         applyingRemoteSync = true
         try {
             applyRemoteSourcesPlan(plan.sources)
@@ -13097,14 +13113,28 @@ class AppModel(private val app: Application) {
         networkHistory.value = networkHistory.value.append(st.downBps, st.upBps, maxSamples = 40)
     }
 
-    /** Puts a list from the engine on screen. When a lookup in it is overdue, ends it and asks the engine again. */
-    private fun showEntries(loaded: List<Entry>) {
+    /**
+     * Puts the list of library read number [turn] on screen. Its catalog is built off the main thread; a read that
+     * is [replaced] by then, or older than the one on screen, is dropped.
+     * When a lookup in it is overdue, ends it and asks the engine again.
+     */
+    private suspend fun showEntries(loaded: List<Entry>, turn: Int, replaced: () -> Boolean) {
         fun now() = android.os.SystemClock.elapsedRealtime()
         fun publish(list: List<Entry>) {
             entries.value = list
             music.refreshEntries(list)
         }
-        publish(lookups.read(loaded, now()))
+        val shown = entries.value
+        val previous = catalog.value
+        val next = lookups.ended(loaded, now())
+        val built = withContext(Dispatchers.Default) {
+            if (next == shown) null else next to LibraryCatalog.build(next, previous)
+        }
+        if (turn <= libraryShown || replaced()) return
+        libraryShown = turn
+        builtCatalog = built
+        // A lookup that ended during the build makes another list, which gets its own catalog.
+        publish(lookups.read(loaded, now()).let { if (it == next) built?.first ?: shown else it })
         lookupEnds?.cancel()
         lookupEnds = scope.launch {
             while (true) {
@@ -13124,6 +13154,11 @@ class AppModel(private val app: Application) {
             } else {
                 coroutineScope {
                     val epochBefore = vaultEpoch.get()
+                    val turn = ++libraryReads
+                    val starts = worker.starts
+                    val locked = vaultStatus.value.locked
+                    // Read before a restart, an account switch, a lock or an unlock: not this library any more.
+                    fun replaced() = worker.starts != starts || vaultStatus.value.locked != locked
                     val st = async { worker.status() }
                     val en = async { worker.search() }
                     val id = async { runCatching { worker.identity(false) }.getOrNull() }
@@ -13131,7 +13166,8 @@ class AppModel(private val app: Application) {
                     val ac = async { runCatching { worker.accountSyncStatus() }.getOrNull() }
                     recordStatus(st.await())
                     val loaded = en.await()
-                    showEntries(loaded)
+                    showEntries(loaded, turn, ::replaced)
+                    if (replaced()) refreshes.trySend(Unit)
                     id.await()?.let { identity.value = it }
                     vt.await()?.let {
                         val effective = if (pendingVaultLock && !it.locked) it.copy(locked = true) else it

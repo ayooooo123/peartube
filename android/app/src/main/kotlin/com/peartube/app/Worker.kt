@@ -13,6 +13,7 @@ import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import to.holepunch.bare.kit.Ipc
@@ -95,6 +96,10 @@ class Worker(context: Context) {
         }
     }
 
+    /** Moves at both ends of every [start]. An answer to a call from before the move may be about the old account. */
+    var starts = 0
+        private set
+
     suspend fun start(
         settings: Settings,
         masterSeed: String? = null,
@@ -108,7 +113,12 @@ class Worker(context: Context) {
             .put("settings", settingsJson)
         if (!masterSeed.isNullOrBlank()) params.put("masterSeed", masterSeed)
         if (!vaultKey.isNullOrBlank()) params.put("vaultKey", vaultKey)
-        return Status.from(call("start", params) as JSONObject)
+        starts++
+        try {
+            return Status.from(call("start", params) as JSONObject)
+        } finally {
+            starts++
+        }
     }
 
     suspend fun normalizeSettings(raw: JSONObject, requireChannel: Boolean): Settings {
@@ -128,11 +138,11 @@ class Worker(context: Context) {
     }
 
     /** Every entry across subscribed trackers and channels. */
-    suspend fun search(id: String? = null, source: String? = null): List<Entry> {
+    suspend fun search(id: String? = null, source: String? = null): List<Entry> = withContext(Dispatchers.Default) {
         val params = JSONObject().put("id", id ?: JSONObject.NULL)
         if (!source.isNullOrBlank()) params.put("source", source)
         val list = call("search", params) as JSONArray
-        return List(list.length()) { Entry.from(list.getJSONObject(it)) }
+        List(list.length()) { Entry.from(list.getJSONObject(it)) }
     }
 
     suspend fun focusSource(key: String) {

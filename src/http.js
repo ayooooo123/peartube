@@ -86,8 +86,26 @@ const ISOLATION = {
   'cross-origin-embedder-policy': 'credentialless'
 }
 
+// The ETag is the bytes' SHA-256, so a changed library, page or same-size asset never answers 304.
+const etagOf = (buf) => '"' + createHash('sha256').update(buf).digest('hex').slice(0, 32) + '"'
+// If-None-Match may be `*`, a list, or a tag that a proxy made weak (`W/"…"`). A tag holds no quote inside, so finding
+// the quoted tag anywhere in the header is a match.
+const notModified = (req, etag) => {
+  const sent = String(req.headers['if-none-match'] || '')
+  return sent.trim() === '*' || sent.includes(etag)
+}
+// The page is one constant, so it is encoded and hashed once. That waits for the first visit, because the apps'
+// worklet imports this file and may never serve the page.
+let pageAsset = null
+function readPage() {
+  if (!pageAsset) {
+    const buf = Buffer.from(page, 'utf8')
+    pageAsset = { buf, etag: etagOf(buf) }
+  }
+  return pageAsset
+}
+
 // Caches compiled WASM player flesh in memory on first lick so browser streams open instantly on relays and daemons.
-// The ETag is the bytes' SHA-256, so a rebuilt asset of the same size never answers 304.
 const webCache = new Map()
 function readWebAsset(name) {
   if (webCache.has(name)) return webCache.get(name)
@@ -105,10 +123,7 @@ function readWebAsset(name) {
     } catch {
       continue
     }
-    const asset = {
-      buf,
-      etag: '"' + createHash('sha256').update(buf).digest('hex').slice(0, 32) + '"'
-    }
+    const asset = { buf, etag: etagOf(buf) }
     webCache.set(name, asset)
     return asset
   }
@@ -1125,14 +1140,20 @@ export function createApi(state) {
       return
     }
     const url = new URL(req.url, 'http://127.0.0.1')
-    if (req.method === 'GET' && url.pathname === '/') {
+    if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/') {
+      const { buf, etag } = readPage()
+      const headers = { ...CORS, ...ISOLATION, 'cache-control': 'no-cache', etag }
+      if (notModified(req, etag)) {
+        res.writeHead(304, headers)
+        res.end()
+        return
+      }
       res.writeHead(200, {
-        ...CORS,
-        ...ISOLATION,
-        'cache-control': 'no-cache',
-        'content-type': 'text/html; charset=utf-8'
+        ...headers,
+        'content-type': 'text/html; charset=utf-8',
+        'content-length': String(buf.byteLength)
       })
-      res.end(page)
+      res.end(req.method === 'HEAD' ? undefined : buf)
       return
     }
     if (
@@ -1212,7 +1233,7 @@ export function createApi(state) {
       const cacheControl = url.searchParams.get('v')
         ? 'public, max-age=31536000, immutable'
         : 'no-cache'
-      if (req.headers['if-none-match'] === etag) {
+      if (notModified(req, etag)) {
         res.writeHead(304, { ...CORS, ...ISOLATION, etag, 'cache-control': cacheControl })
         res.end()
         return
@@ -1498,7 +1519,22 @@ export function createApi(state) {
     }
     // Reads of public state are open to players on other origins; writes and the owner's routes are not.
     const cors = isWrite(req) || ownerPath(url.pathname) ? CORP : CORS
-    res.writeHead(status, { ...cors, 'content-type': 'application/json' })
+    const headers = { ...cors, 'content-type': 'application/json' }
+    if (status === 200 && url.pathname === '/v1/entries') {
+      // The whole library on every visit: a browser that holds this exact answer gets 304 and no body. The links in it
+      // name the host the client asked for, so the tag covers the finished bytes.
+      const buf = Buffer.from(JSON.stringify(payload), 'utf8')
+      const etag = etagOf(buf)
+      const unchanged = notModified(req, etag)
+      res.writeHead(unchanged ? 304 : 200, {
+        ...(unchanged ? cors : headers),
+        'cache-control': 'no-cache',
+        etag
+      })
+      res.end(unchanged ? undefined : buf)
+      return
+    }
+    res.writeHead(status, headers)
     res.end(JSON.stringify(payload))
   }
   const trackedSockets = new Set()

@@ -2572,6 +2572,8 @@ class TvModel(
     private val _discoverVideoSource = MutableStateFlow("")
     val discoverVideoSource: StateFlow<String> = _discoverVideoSource.asStateFlow()
 
+    /** The shown feed rows are old and the engine is fetching new ones: an update follows. */
+    private var discoverFeedRefreshing = false
     private val _discoverVideoBusy = MutableStateFlow(false)
     val discoverVideoBusy: StateFlow<Boolean> = _discoverVideoBusy.asStateFlow()
 
@@ -2877,7 +2879,10 @@ class TvModel(
         scope.launch {
             worker.events.collect { ev ->
                 when (ev) {
-                    ReceiverEvent.Update -> refreshCore()
+                    ReceiverEvent.Update -> {
+                        refreshCore()
+                        if (discoverFeedRefreshing && !_discoverVideoBusy.value) refreshDiscoverVideos()
+                    }
                     is ReceiverEvent.Sources -> {
                         val cur = _settings.value
                         val merged = cur.copy(sources = ev.list)
@@ -3693,6 +3698,7 @@ class TvModel(
                         limit = 40,
                     )
                     res.onSuccess { feed ->
+                        discoverFeedRefreshing = feed.refreshing
                         _discoverCreators.value = feed.creators
                         _discoverVideoItems.value = feed.items
                         _discoverVideoError.value = if (feed.items.isEmpty()) {
@@ -3705,6 +3711,7 @@ class TvModel(
                         _discoverVideoError.value = err.message ?: "Could not load followed videos."
                     }
                 } else {
+                    discoverFeedRefreshing = false
                     coroutineScope {
                         val creatorsDef = async {
                             if (_discoverCreators.value.isEmpty()) {

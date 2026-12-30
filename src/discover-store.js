@@ -1,8 +1,29 @@
 import { existsSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { DISCOVER_SOURCE_SET } from './discover-feeds.js'
-import { readJsonState, writeJsonState } from './state-file.js'
+import { clearStateFileBlock, readJsonState, writeJsonState } from './state-file.js'
 import { logger } from '#logger'
+
+// Saved feed rows: the newest ones over all creators, each of bounded size.
+const FEED_ROWS_MAX = 500
+const FEED_ROW_MAX_CHARS = 4096
+
+const isFeedRow = (row) =>
+  typeof row?.item?.id === 'string' &&
+  typeof row.item.title === 'string' &&
+  Number.isFinite(row.item.publishedAt) &&
+  Array.isArray(row.thumbs)
+
+function newestFeedRows(feeds) {
+  const newest = new Set(
+    feeds
+      .flatMap((f) => f.rows)
+      .sort((a, b) => b.item.publishedAt - a.item.publishedAt)
+      .slice(0, FEED_ROWS_MAX)
+      .filter((row) => JSON.stringify(row).length <= FEED_ROW_MAX_CHARS)
+  )
+  return feeds.map((f) => ({ id: f.id, rows: f.rows.filter((row) => newest.has(row)) }))
+}
 
 function sanitizeCreatorList(list) {
   return Array.isArray(list)
@@ -127,7 +148,8 @@ export function mergeCreatorLists(primary, fallback) {
 /**
  * Vault-aware persistence for followed Discover creators:
  * plaintext `<storage>/discover.json` (0600) without a vault, or VMK AEAD-encrypted
- * `<storage>/discover.enc` (0600) when a Recovery Vault is configured.
+ * `<storage>/discover.enc` (0600) when a Recovery Vault is configured. The last feed rows follow the same rule in
+ * `discover-feed.json` / `discover-feed.enc`; they can be fetched again, so a file that cannot be used is deleted.
  */
 export function createDiscoverStore({
   storage,
@@ -240,5 +262,68 @@ export function createDiscoverStore({
     return encRes.ok ? mergeCreatorLists(encRes.creators, plainRes.creators) : null
   }
 
-  return { loadInitial, save, loadForVaultUnlock, flushBeforeLock, loadFrom }
+  const feedFile = join(storage, 'discover-feed.json')
+  const feedEncFile = join(storage, 'discover-feed.enc')
+  const removeFeedFile = (path) => {
+    try {
+      unlinkSync(path)
+    } catch (err) {
+      if (err?.code !== 'ENOENT') logger.warn('discover feed unlink failed:', err?.message || err)
+    }
+    clearStateFileBlock(path)
+  }
+
+  function dropFeed() {
+    removeFeedFile(feedFile)
+    removeFeedFile(feedEncFile)
+  }
+
+  function loadFeed() {
+    const sealed = isVaultConfigured()
+    removeFeedFile(sealed ? feedFile : feedEncFile)
+    if (sealed && isVaultLocked()) return []
+    const path = sealed ? feedEncFile : feedFile
+    try {
+      const raw = readJsonState(path, { quarantine: false })
+      if (!raw) return []
+      const saved = sealed ? decryptAtRest(raw) : raw
+      if (saved?.version === 1 && Array.isArray(saved.feeds)) {
+        return saved.feeds
+          .filter((f) => typeof f?.id === 'string' && Array.isArray(f.rows))
+          .map((f) => ({ id: f.id, rows: f.rows.filter(isFeedRow) }))
+      }
+    } catch (err) {
+      logger.warn('saved discover feed is not usable:', err?.message || err)
+    }
+    removeFeedFile(path)
+    return []
+  }
+
+  // False when nothing was written: the vault is locked, or the disk refused.
+  function saveFeed(feeds) {
+    const sealed = isVaultConfigured()
+    if (sealed) removeFeedFile(feedFile)
+    if (sealed && isVaultLocked()) return false
+    try {
+      const value = { version: 1, feeds: newestFeedRows(feeds) }
+      const out = sealed ? encryptAtRest?.(value) : value
+      if (!out) return false
+      writeJsonState(sealed ? feedEncFile : feedFile, out, { mode: 0o600, spaces: 0 })
+      return true
+    } catch (err) {
+      logger.warn('discover feed save failed:', err?.message || err)
+      return false
+    }
+  }
+
+  return {
+    loadInitial,
+    save,
+    loadForVaultUnlock,
+    flushBeforeLock,
+    loadFrom,
+    loadFeed,
+    saveFeed,
+    dropFeed
+  }
 }

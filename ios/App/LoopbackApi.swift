@@ -1287,9 +1287,11 @@ struct DiscoverFeed: Codable, Hashable {
     var items: [DiscoverItem]
     var errors: [DiscoverFeedError]
     var updatedAt: Double
+    /// These rows are old and the engine is fetching new ones: an update follows.
+    var refreshing = false
 
     enum CodingKeys: String, CodingKey {
-        case creators, items, errors, updatedAt
+        case creators, items, errors, updatedAt, refreshing
     }
 
     init(
@@ -1310,6 +1312,7 @@ struct DiscoverFeed: Codable, Hashable {
         self.items = (try? c.decodeIfPresent([DiscoverItem].self, forKey: .items)) ?? []
         self.errors = (try? c.decodeIfPresent([DiscoverFeedError].self, forKey: .errors)) ?? []
         self.updatedAt = (try? c.decodeIfPresent(FlexibleDouble.self, forKey: .updatedAt))?.value ?? 0
+        self.refreshing = (try? c.decodeIfPresent(Bool.self, forKey: .refreshing)) ?? false
     }
 }
 

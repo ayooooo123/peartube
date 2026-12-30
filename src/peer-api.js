@@ -390,6 +390,7 @@ export async function openPeerApi({
     unsubAcqUnlock?.()
     unsubDiscoverLock?.()
     unsubDiscoverSetup?.()
+    state.discover?.close?.()
     unsubPairChange?.()
     unsubPairEvent?.()
     acquirer.close()

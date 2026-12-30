@@ -2652,6 +2652,8 @@ pub struct DiscoverFeed {
     pub items: Vec<DiscoverItem>,
     pub errors: Vec<DiscoverFeedError>,
     pub updated_at: u64,
+    /// These rows are old and the engine is fetching new ones: an update follows.
+    pub refreshing: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

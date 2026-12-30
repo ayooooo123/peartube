@@ -2558,6 +2558,7 @@ async function refresh () {
   if (pressing || playerBlocking()) { refreshQueued = true; return }
   render()
   if (S.jobs.some(srcActive)) pollMirrors()
+  if (discState.feedRefreshing && !discState.feedLoading) loadDiscoverFeed(false, true)
   if (tab === 'settings') refreshSettingsView()
 }
 let settingsShown = ''
@@ -6435,6 +6436,8 @@ const discState = {
   feedItems: [],
   feedErrors: [],
   feedLoading: false,
+  // The last answer held old rows and the peer is fetching new ones: an update follows.
+  feedRefreshing: false,
   updatedAt: 0,
   filterSource: '',
   filterCreator: '',
@@ -6556,18 +6559,21 @@ function discErrorText (err) {
   return who ? who + ' (' + msg + ')' : msg
 }
 
-async function loadDiscoverFeed (forceRefresh) {
+async function loadDiscoverFeed (forceRefresh, quiet = false) {
   if (discState.unavailable) return
   if (!discState.creators.length) {
     discState.feedItems = []
     discState.feedErrors = []
     discState.feedLoading = false
+    discState.feedRefreshing = false
     renderDiscoverV2(true)
     return
   }
   const seq = ++discState.feedSeq
-  discState.feedLoading = true
-  renderDiscoverV2(true)
+  if (!quiet) {
+    discState.feedLoading = true
+    renderDiscoverV2(true)
+  }
   const qs = new URLSearchParams()
   if (discState.filterSource) qs.set('source', discState.filterSource)
   if (discState.filterCreator) qs.set('creator', discState.filterCreator)
@@ -6580,6 +6586,7 @@ async function loadDiscoverFeed (forceRefresh) {
     discState.feedItems = Array.isArray(res.items) ? res.items : []
     discState.feedErrors = Array.isArray(res.errors) ? res.errors : []
     discState.updatedAt = Number(res.updatedAt) || Date.now()
+    discState.feedRefreshing = res.refreshing === true
   } catch (err) {
     if (seq !== discState.feedSeq) return
     if (err.status === 404) {

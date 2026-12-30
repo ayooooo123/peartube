@@ -37,6 +37,8 @@ const ALLOWED_STORAGE_ENTRIES = new Set([
   'plugins',
   'discover.json',
   'discover.enc',
+  'discover-feed.json',
+  'discover-feed.enc',
   'cache-lru.json',
   'kept-copies.json',
   'kept-copies.json.bak',

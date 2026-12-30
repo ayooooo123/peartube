@@ -1043,6 +1043,8 @@ data class DiscoverFeed(
     val items: List<DiscoverItem> = emptyList(),
     val errors: List<DiscoverFeedError> = emptyList(),
     val updatedAt: Long = 0L,
+    /** These rows are old and the engine is fetching new ones: an update follows. */
+    val refreshing: Boolean = false,
 ) {
     companion object {
         fun from(json: JSONObject): DiscoverFeed {
@@ -1059,6 +1061,7 @@ data class DiscoverFeed(
                 items = items,
                 errors = DiscoverFeedError.listFrom(json),
                 updatedAt = optPositiveLong(json, "updatedAt") ?: 0L,
+                refreshing = json.optBoolean("refreshing"),
             )
         }
     }

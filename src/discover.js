@@ -1,10 +1,12 @@
 // Creator discovery and feed controller for PearTube peers and relays:
 //   - Persists followed creators (YouTube, SoundCloud, Rumble) privately in `<storage>/discover.json` (0600)
+//   - Keeps the last feed rows beside them (`discover-feed.js`)
 //   - Fetches public feeds via injected SSRF-guarded `fetchBytes` and proxies thumbnails through `/v1/discover/thumb/:token`
 //   - Supports on-demand browsing (`browse`) over YouTube, SoundCloud, and Rumble via the peer's mirror host
 import { buildDirectCreatorRecord, createDiscoverStore } from './discover-store.js'
 import { createDiscoverBrowse, createSoundcloudDiscover } from './discover-browse.js'
 import { fetchYoutubeCreatorItems } from './discover-channels.js'
+import { THUMB_PATH, createDiscoverFeed } from './discover-feed.js'
 import {
   fetchOdyseeChannelItems,
   fetchPeertubeChannelItems,
@@ -18,7 +20,6 @@ import {
   DISCOVER_SOURCES,
   THUMB_HEADERS,
   asText,
-  buildLibraryMatcher,
   detectSourceFromInput,
   extractYoutubeChannelId,
   metaContent,
@@ -31,26 +32,12 @@ import { logger } from '#logger'
 export { DISCOVER_SOURCES, parseYoutubeFeedXml }
 
 const MAX_CREATORS = 200
-const FEED_TTL_MS = 10 * 60 * 1000
 const FETCH_TIMEOUT_MS = 12_000
 const THUMB_MAX_BYTES = 4 * 1024 * 1024
 const THUMB_URLS_MAX = 2048
 const THUMB_CACHE_MAX = 512
 const THUMB_TOKEN = /^[0-9a-f]{20}$/
 const IMAGE_MIME = /^image\/(jpe?g|png|webp|gif)\b/i
-
-async function runPool(items, concurrency, fn) {
-  const results = new Array(items.length)
-  let next = 0
-  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
-    while (next < items.length) {
-      const idx = next++
-      results[idx] = await fn(items[idx], idx)
-    }
-  })
-  await Promise.all(workers)
-  return results
-}
 
 export function createDiscover({
   storage,
@@ -81,7 +68,6 @@ export function createDiscover({
   })
   const thumbUrls = new Map()
   const thumbCache = new Map()
-  const feedCache = new Map()
 
   function registerThumb(rawUrl) {
     if (typeof rawUrl !== 'string') return ''
@@ -91,7 +77,7 @@ export function createDiscover({
     const token = sha256Hex(clean).slice(0, 20)
     thumbUrls.set(token, clean)
     while (thumbUrls.size > THUMB_URLS_MAX) thumbUrls.delete(thumbUrls.keys().next().value)
-    return `/v1/discover/thumb/${token}`
+    return `${THUMB_PATH}${token}`
   }
 
   function hydrateCreator(c) {
@@ -115,6 +101,18 @@ export function createDiscover({
 
   let creators = store.loadInitial()
   registerCreatorThumbs(creators)
+  const feeds = createDiscoverFeed({
+    store,
+    getCreators: () => creators,
+    hydrateCreator,
+    fetchCreatorItems,
+    registerThumb,
+    thumbUrls,
+    getEntries,
+    now,
+    onchange
+  })
+  feeds.restore()
 
   const persist = (nextCreators) => {
     const saved = store.save(nextCreators)
@@ -135,6 +133,7 @@ export function createDiscover({
       merged.length !== creators.length || merged.some((c, i) => c.id !== creators[i]?.id)
     creators = merged
     registerCreatorThumbs(creators)
+    feeds.reload()
     if (changed) onchange?.()
     return changed
   }
@@ -161,7 +160,7 @@ export function createDiscover({
   function clearForVaultLock() {
     store.flushBeforeLock(creators)
     creators = []
-    feedCache.clear()
+    feeds.forget()
     thumbUrls.clear()
     thumbCache.clear()
   }
@@ -311,7 +310,7 @@ export function createDiscover({
       nextCreators.unshift(record)
     }
     persist(nextCreators)
-    feedCache.delete(record.id)
+    feeds.drop(record.id)
     return { creator: hydrateCreator(record), creators: listCreators().creators }
   }
 
@@ -321,7 +320,7 @@ export function createDiscover({
     const removed = nextCreators.length !== creators.length
     if (removed) {
       persist(nextCreators)
-      feedCache.delete(id)
+      feeds.remove(id)
     }
     return { removed, creators: listCreators().creators }
   }
@@ -349,60 +348,6 @@ export function createDiscover({
       headers: BROWSER_HEADERS,
       siteOrigin: rumbleSiteOrigin
     })
-  }
-
-  async function feed({
-    source = '',
-    creator: creatorFilter = '',
-    refresh = false,
-    limit = 40
-  } = {}) {
-    const srcFilter = String(source || '')
-      .trim()
-      .toLowerCase()
-    const cidFilter = String(creatorFilter || '').trim()
-    const cap = Math.max(1, Math.min(100, Math.trunc(Number(limit)) || 40))
-    const selected = creators.filter(
-      (c) => (!srcFilter || c.source === srcFilter) && (!cidFilter || c.id === cidFilter)
-    )
-    const errors = []
-    const tNow = now()
-    const batches = await runPool(selected, 4, async (c) => {
-      const cached = feedCache.get(c.id)
-      if (!refresh && cached && tNow - cached.at < FEED_TTL_MS) return cached.items
-      try {
-        const items = await fetchCreatorItems(c)
-        feedCache.set(c.id, { at: tNow, items })
-        return items
-      } catch (err) {
-        errors.push({
-          creatorId: c.id,
-          source: c.source,
-          name: c.name,
-          message: String(err?.message || err).slice(0, 200)
-        })
-        return cached ? cached.items : []
-      }
-    })
-    const entries =
-      typeof getEntries === 'function' ? await Promise.resolve(getEntries()).catch(() => []) : []
-    const inLib = buildLibraryMatcher(entries)
-    const merged = []
-    const seen = new Set()
-    for (const batch of batches) {
-      for (const item of batch) {
-        if (seen.has(item.id)) continue
-        seen.add(item.id)
-        merged.push({ ...item, inLibrary: inLib(item) })
-      }
-    }
-    merged.sort((a, b) => b.publishedAt - a.publishedAt || a.title.localeCompare(b.title))
-    return {
-      creators: creators.map(hydrateCreator),
-      items: merged.slice(0, cap),
-      errors,
-      updatedAt: tNow
-    }
   }
 
   const browse = createDiscoverBrowse({
@@ -475,12 +420,14 @@ export function createDiscover({
     listCreators,
     followCreator,
     unfollowCreator,
-    feed,
+    feed: feeds.feed,
     browse,
     thumb,
     reloadFromVault,
     importLegacyFollows,
     clearForVaultLock,
+    // The follow list stays: a follow that is still resolving would otherwise save a list without the others.
+    close: feeds.close,
     watch: video.watch,
     channel: video.channel,
     serveStream: video.serveStream,

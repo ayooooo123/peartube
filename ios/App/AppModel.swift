@@ -773,6 +773,7 @@ final class AppModel: ObservableObject {
             await refresh()
             // Later answers to a recent global search arrive as updates: ask the same query again.
             if !globalBusy && Date().timeIntervalSince(globalAskedAt) < 60 { await fetchGlobal() }
+            if discoverFeed?.refreshing == true && !discoverLoading { await loadDiscoverFeed() }
         }
         case "cast": cast = event.object("cast"); recordProgress(); reconcileBackground()
         case "vault":

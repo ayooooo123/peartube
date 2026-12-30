@@ -6084,6 +6084,9 @@ class AppModel(private val app: Application) {
                 refresh()
                 // Later answers to a recent global search arrive as updates: ask the same query again.
                 if (globalLive) fetchGlobal()
+                if (discoverFeed.value.refreshing && !discoverLoading.value && discoverActiveTopic.value == null) {
+                    loadDiscoverFeed(refresh = false)
+                }
                 kotlinx.coroutines.delay(250)
             }
         }

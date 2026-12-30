@@ -10199,6 +10199,14 @@ async fn follow(this: WeakEntity<PearTube>, mut window_shown: UnboundedReceiver<
             if reads.player {
                 refresh(&this, cx).await;
             }
+            let _ = this.update(cx, |this, cx| {
+                if this.discover_feed.as_ref().is_some_and(|feed| feed.refreshing)
+                    && !this.discover_loading
+                    && this.discover_active_topic.is_none()
+                {
+                    this.refresh_discover_feed(false, cx);
+                }
+            });
             // Peers and rates stay live between two paced reloads.
             if reads.status
                 && let Ok(status) = w.status().await

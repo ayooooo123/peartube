@@ -172,6 +172,12 @@ export async function diffChannelView(snap, prevVersion, currentViewKey, backoff
   return diffOps
 }
 
+const FIRST_SYNC_TRIES = 8
+
+// A channel that never synced gets short rounds until its tries are used up. After that it takes its
+// turn in the normal round, as its owner may come online later.
+export const inFirstSync = (s) => !s.hydrated && s.tries < FIRST_SYNC_TRIES
+
 export async function runSourceRotationPass({
   ctx,
   extraSources,
@@ -180,7 +186,6 @@ export async function runSourceRotationPass({
   refreshSourceCache,
   wakeSource
 }) {
-  const prevEpoch = ctx.channel.viewEpoch()
   const awake = [...extraSources.values()].filter((s) => s.bee && !s.closing)
   await Promise.allSettled(
     awake.map((s) =>
@@ -191,6 +196,9 @@ export async function runSourceRotationPass({
         await refreshSourceCache(s, { force: true }).catch((err) => {
           logger.debug('sources-view forced refresh failed:', err?.message || err)
         })
+        s.lookedAt = Date.now()
+        if (!s.hydrated) s.tries++
+        s.settled = !inFirstSync(s)
       })
     )
   )
@@ -198,17 +206,21 @@ export async function runSourceRotationPass({
   for (const s of extraSources.values()) {
     if (!s.bee && !s.opening && !s.closing) dormant.push(s)
   }
-  dormant.sort((a, b) => {
-    if (a.hydrated === b.hydrated) return a.syncedAt - b.syncedAt
-    return a.hydrated ? 1 : -1
-  })
+  // First syncs first, then the channel looked at longest ago.
+  const seenAt = (s) => Math.max(s.syncedAt, s.lookedAt)
+  dormant.sort((a, b) => inFirstSync(b) - inFirstSync(a) || seenAt(a) - seenAt(b))
   const budget = extraSources.size > activeSourceCap ? Math.min(2, activeSourceCap) : dormant.length
+  // One place of each round stays with the channels that never synced, so a late owner is found soon.
+  const waiting = dormant.findIndex((s) => !s.hydrated)
+  if (waiting >= budget) dormant.splice(budget - 1, 0, ...dormant.splice(waiting, 1))
   await Promise.allSettled(
     dormant.slice(0, budget).map((s) =>
       withPermits(syncLimiter, async () => {
         if (ctx.life.closing) return
         await yieldIfBusy(ctx.backoff)
         if (ctx.life.closing) return
+        s.lookedAt = Date.now()
+        if (!s.hydrated) s.tries++
         const bee = await wakeSource(s.key, { touch: false })
         if (bee) {
           await refreshSourceCache(s).catch((err) => {
@@ -218,5 +230,4 @@ export async function runSourceRotationPass({
       })
     )
   )
-  if (ctx.channel.viewEpoch() !== prevEpoch && !ctx.life.closing) ctx.update()
 }

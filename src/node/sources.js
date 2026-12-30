@@ -8,6 +8,7 @@ import { createDebouncedLock, createSyncLimiter } from './runtime-guards.js'
 import {
   applyDiffChanges,
   diffChannelView,
+  inFirstSync,
   indexChannelRecords,
   runSourceRotationPass,
   scanChannelView,
@@ -57,8 +58,7 @@ export async function createSources(ctx) {
     src.syncedAt = Date.now()
     scheduleCatalogSave(src.key)
     if (bumped) ctx.channel.bumpView()
-    if (prevVer >= 0 && (prevVer !== head.length || prevKey !== head.key || prevFork !== head.fork))
-      ctx.update()
+    if (prevVer !== head.length || prevKey !== head.key || prevFork !== head.fork) ctx.update()
   }
 
   async function runRefreshSourceCache(src, { waitSync = true, force = false } = {}) {
@@ -201,6 +201,9 @@ export async function createSources(ctx) {
       pendingForceRefresh: false,
       touchedAt: 0,
       syncedAt: 0,
+      lookedAt: 0,
+      tries: 0,
+      settled: false,
       entries: [],
       byId: new Map(),
       bySub: new Map(),
@@ -288,7 +291,9 @@ export async function createSources(ctx) {
             if (ak === k) continue
             const cand = extraSources.get(ak)
             if (!cand?.bee || cand.closing) continue
-            if (!victim || cand.touchedAt < victim.touchedAt) victim = cand
+            // A channel still on its turn closes last, and then the one open longest goes first.
+            if (!victim || (cand.settled && (!victim.settled || cand.touchedAt < victim.touchedAt)))
+              victim = cand
           }
           if (!victim) break
           await hibernateSource(victim)
@@ -305,6 +310,7 @@ export async function createSources(ctx) {
         src.bee = bee
         src.cachedRev = -1
         src.touchedAt = touch ? ++touchClock : 0
+        src.settled = false
         activeSources.add(k)
         registerCachedKeys(src)
         ctx.net.joinOverlayTopic(`channel:${k}`, bee.key, bee.discoveryKey)
@@ -314,9 +320,8 @@ export async function createSources(ctx) {
           .then(() => {
             if (!ctx.life.closing && src.bee === bee) {
               src.cachedRev = -1
-              refreshSourceCache(src)
-                .then(() => ctx.update())
-                .catch(() => {})
+              // `commitSync` tells the app when the view changed: a wake with nothing new is silent.
+              refreshSourceCache(src).catch(() => {})
             }
           })
           .catch(() => {})
@@ -443,7 +448,12 @@ export async function createSources(ctx) {
 
   let rotatingSources = false
   let sourceRotateTimer = null
+  let hadPeers = false
   async function runSourceRotatorTick() {
+    const hasPeers = !ctx.life.suspended && ctx.net.peerConns?.size > 0
+    // Tries made without a network say nothing about the channels: they start again once it is back.
+    if (hasPeers && !hadPeers) for (const s of extraSources.values()) s.tries = 0
+    hadPeers = hasPeers
     if (rotatingSources || ctx.life.suspended) return
     rotatingSources = true
     try {
@@ -464,7 +474,7 @@ export async function createSources(ctx) {
     if (ctx.life.closing) return
     let unhydrated = false
     for (const s of extraSources.values()) {
-      if (!s.hydrated) {
+      if (inFirstSync(s)) {
         unhydrated = true
         break
       }

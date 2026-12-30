@@ -7574,8 +7574,8 @@ class AppModel(private val app: Application) {
                             }
                         }
                         if (keyOpenedVault && unlocked.status.configured && !unlocked.status.locked) {
-                            runCatching { vaultKeychain.keepOnly(keyId) }
-                                .onFailure { android.util.Log.w("PearTube", "removing unused vault keys failed", it) }
+                            runCatching { vaultKeychain.activate(keyId) }
+                                .onFailure { android.util.Log.w("PearTube", "could not mark the vault key to try first", it) }
                         }
                         pendingVaultLock = false
                         manualVaultLocked = false

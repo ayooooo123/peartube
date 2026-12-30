@@ -69,9 +69,8 @@ internal class ActivityVaultPromptHost(
  * - id `v1`: Keystore entry `peartube.vault.vmk.v1`, file `vault-key.bin` (all phones before ids existed).
  * - any other id: Keystore entry `peartube.vault.vmk.<id>`, file `vault-key-<id>.bin`.
  *
- * `vault-key-active` names the key to try first; without that file it is `v1`. Any other stored key stays a
- * candidate for unlock until [keepOnly], which runs only after a key has opened the vault. So an app that dies
- * at any point leaves the key of the vault on the phone.
+ * `vault-key-active` names the key to try first; without that file it is `v1`. Every other stored key stays a
+ * candidate for unlock: a vault in the folder of an older app can need it. Only a new key that no vault uses goes.
  */
 class VaultKeychain(private val context: Context) {
     private val activeFile: File
@@ -326,15 +325,9 @@ class VaultKeychain(private val context: Context) {
         attempt.start()
     }
 
-    /** The engine has saved the vault under key [id]: try it first from now on. Every other key stays. */
-    internal fun activate(id: String) = writeAtomic0600(activeFile, id.toByteArray())
-
-    /** Key [id] has just opened the vault, so no other stored key can: remove the others. */
-    internal fun keepOnly(id: String) {
-        if (activeKeyId() != id) activate(id)
-        val files = context.noBackupFilesDir.list().orEmpty().mapNotNull { KEY_FILE_NAME.matchEntire(it)?.groupValues?.get(1) }
-        val aliases = loadKeyStore().aliases().toList().filter { it.startsWith(ALIAS_PREFIX) }.map { it.removePrefix(ALIAS_PREFIX) }
-        (files + aliases + FIRST_KEY_ID).distinct().filter { it != id }.forEach(::deleteKey)
+    /** The vault was saved under key [id], or has just opened with it: try it first from now on. Every other key stays. */
+    internal fun activate(id: String) {
+        if (activeKeyId() != id) writeAtomic0600(activeFile, id.toByteArray())
     }
 
     /** Removes a new key that no vault uses. */

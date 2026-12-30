@@ -381,6 +381,7 @@ export function createIdentity({
     const prevVaultRaw = existsSync(vaultFile) ? readFileSync(vaultFile) : null
     const prevSeedBuf = currentSeedHex ? b4a.from(currentSeedHex, 'hex') : null
     const prevSeedReadable = seedReadable
+    const prevAccessKeys = Object.fromEntries(accessKeys)
     const prevFounded = foundedKey
     const prevFormerFounded = new Set(formerFounded)
     let settled = false
@@ -389,6 +390,10 @@ export function createIdentity({
       const same = Boolean(prevSeedBuf) && b4a.equals(buf, prevSeedBuf)
       sodium.sodium_memzero(buf)
       return same
+    }
+    const openPrevSeed = () => {
+      currentSeedHex = prevSeedBuf ? b4a.toString(prevSeedBuf, 'hex') : ''
+      idVault = currentSeedHex ? deriveIdentityFromSeed(currentSeedHex) : null
     }
     const cleanup = () => {
       if (prevSeedBuf) sodium.sodium_memzero(prevSeedBuf)
@@ -437,8 +442,7 @@ export function createIdentity({
             currentSeedHex = ''
             accessKeys.clear()
           } else {
-            currentSeedHex = prevSeedBuf ? b4a.toString(prevSeedBuf, 'hex') : ''
-            idVault = currentSeedHex ? deriveIdentityFromSeed(currentSeedHex) : null
+            openPrevSeed()
             if (vault.isConfigured()) step(saveIdentity)
           }
           step(() => restoreStateFile(identityFile, prevRawFile))
@@ -448,6 +452,8 @@ export function createIdentity({
           if (lockedNow && !prevVaultRaw && !unflushed) {
             step(() => restoreStateFile(vaultFile, null))
             vault = createVaultManager(storage)
+            openPrevSeed()
+            loadAccessMap(prevAccessKeys)
           }
           dirty = Boolean(unflushed)
           onUpdate?.()

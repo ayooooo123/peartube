@@ -243,7 +243,7 @@ let deferredTailCtl = null
 let continuousStream = null
 // Where the viewer's own reads began since a start or seek; null once the relay knows the landing.
 let landingReads = null
-let placeNote = Promise.resolve()
+let placeCtl = null
 let lastReadOff = 0
 let mkvMeta = null
 let binaryCueCache = { gen: -1, cues: [], ranges: [] }
@@ -632,14 +632,15 @@ function noteViewerRead (start) {
 // tells it, unless a read of the viewer's own began there. An unknown landing waits for the first pump. Only the
 // relay's own films: another source keeps no place. HEAD: a relay that does not know the mark gives and reads no data.
 function tellPlace (off) {
+  placeCtl?.abort() // also when a read shows the new place: an older note must not arrive after it
   if (!(off >= 0 && off < streamLen)) return
   const told = landingReads?.some(start => start <= off && off < start + STREAM_BLOCK)
   landingReads = null
   if (told || !streamUrl.startsWith(self.origin + '/v1/blob?')) return
-  const url = streamUrl
+  const ctl = placeCtl = new AbortController()
   const headers = { Range: 'bytes=' + off + '-' + off, 'x-peartube-probe': 'place' }
-  // One at a time: the relay takes the note that arrives last.
-  placeNote = placeNote.then(() => fetch(url, { method: 'HEAD', headers })).catch(() => {})
+  const timer = setTimeout(() => ctl.abort(), 5000)
+  fetch(streamUrl, { method: 'HEAD', headers, signal: ctl.signal }).catch(() => {}).then(() => clearTimeout(timer))
 }
 
 function startDeferredTailFetch (highPriority) {
@@ -5322,6 +5323,7 @@ self.onmessage = ev => {
     return
   }
   if (msg.cmd === 'seek' || msg.cmd === 'close' || msg.cmd === 'open') {
+    placeCtl?.abort()
     if (msg.cmd === 'close') abortPrewarm()
     if (msg.cmd === 'close' || msg.cmd === 'open') {
       openGen++

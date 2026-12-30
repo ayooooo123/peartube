@@ -3005,10 +3005,12 @@ export async function createBlobs(ctx) {
     return await core.has(blob.blockOffset, end).catch(() => false)
   }
 
+  const isLocked = (hex) => encryptedBlobs.has(hex) && !resolveBlobEncryptionKey(hex)
+
   async function resolveBlob(key, info) {
     const hex = b4a.toString(key, 'hex')
+    if (isLocked(hex)) return null
     const encryptionKey = resolveBlobEncryptionKey(hex)
-    if (encryptedBlobs.has(hex) && !encryptionKey) return null
     ctx.net.wantContent(hex)
     if (!isWorklet && !info?.head) lastHttpViewAt = Date.now()
     let blobLocal = false
@@ -3069,6 +3071,11 @@ export async function createBlobs(ctx) {
           windowBytes: blobWindowBytes,
           cacheRoomBytes,
           onwait: requireCacheRoom,
+          isLocked,
+          // The viewer is in this film, also when the page plays it from memory.
+          onplace: (hex) => {
+            if (cachedBlobs.has(hex) && !isHeld(hex)) touchCached(hex)
+          },
           resolve: resolveBlob
         })
         await next.listen()

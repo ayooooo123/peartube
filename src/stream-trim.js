@@ -56,10 +56,10 @@ export function requestPlays({ probe, index, range }, { total, start, length }, 
   return !isTailProbe({ total, start, length }) || start <= place + 2 * 1024 * 1024
 }
 
-// Another core with the same file can serve a film: the one whose reader gave data last. `recs` are the readers now and
-// the places where players stopped.
+// Another core with the same file can serve a film: the one that gave data to a player last. `recs` are the readers now
+// and the places where players stopped.
 export function lastServedFrom(film, recs) {
-  const readers = recs.filter((rec) => rec.film === film && rec.position >= 0)
+  const readers = recs.filter((rec) => rec.film === film && rec.gave)
   return readers.sort((a, b) => b.turn - a.turn)[0]?.hex || film
 }
 
@@ -69,6 +69,38 @@ export function rememberPlace(places, place) {
   places.delete(place.hex)
   places.set(place.hex, place)
   if (places.size > MAX_PLACES) places.delete(places.keys().next().value)
+}
+
+// The web player says where the viewer is. `request` is the note. It holds until a request that arrived later gives
+// data (`readPlace`), and one that arrived earlier never moves the place. Returns the film's core, or null for no place.
+export function notePlace(places, request, { info, reads, trimPosition }) {
+  const hex = lastServedFrom(request.film, [...reads, ...places.values()])
+  const total = info.blob.byteLength
+  const start = info.range?.start
+  const plays = requestPlays(info, { total, start, length: 1 }, trimPosition(hex)?.position)
+  if (!(start < total) || !plays) return null
+  const { gave } = places.get(hex) || {}
+  const place = { ...request, hex, start, position: start, gave }
+  rememberPlace(places, { ...place, note: request.arrived, holds: true })
+  return hex
+}
+
+export function readPlace(places, read) {
+  read.gave = true
+  const place = places.get(read.hex)
+  if (read.arrived > place?.note) place.holds = false
+}
+
+// A read ended. The place is that of the request that gave data last. An older one that ends later moves it back, but
+// forward only when it went on exactly from there: where that is wrong, the trim only keeps more.
+export function leavePlace(places, read) {
+  const { arrived, start, position } = read
+  const last = places.get(read.hex)
+  if (arrived < last?.note) return
+  const goesOn = last?.position === start && last.start < start
+  if (read.turn < last?.turn && position > last.position && !goesOn) return
+  const turn = Math.max(read.turn, last?.turn || 0)
+  rememberPlace(places, { ...read, turn, gave: read.gave || last?.gave, note: last?.note })
 }
 
 // A disk inside the reserve trims every three seconds instead of every fifteen.

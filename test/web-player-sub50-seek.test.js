@@ -236,13 +236,14 @@ const landings = [
 
 function openLanding() {
   const reads = []
-  const record = (headers, method) => {
+  const record = (headers, method, signal) => {
     const [, from] = /^bytes=(\d+)-/.exec(headers.Range)
-    reads.push({ from: +from, mark: headers['x-peartube-probe'], method })
+    reads.push({ from: +from, mark: headers['x-peartube-probe'], method, signal })
   }
   const env = loadWorkerSandbox({
-    fetchImpl: async (_url, { headers, method }) => {
-      record(headers, method)
+    fetchImpl: async (_url, { headers, method, signal }) => {
+      record(headers, method, signal)
+      if (method === 'HEAD') await env.answer
       let left = env.endless ? 1 : 0
       const read = () =>
         left-- > 0
@@ -282,6 +283,8 @@ function openLanding() {
   }
   env.reads = reads
   env.notes = () => reads.filter((r) => r.mark === 'place')
+  // The places of the notes that still go to the relay.
+  env.sent = () => env.notes().flatMap((r) => (r.signal?.aborted ? [] : r.from))
   return env
 }
 
@@ -296,8 +299,11 @@ test('every start and seek tells the relay once where it landed', async () => {
       const env = openLanding()
       await setup(env)
       await env.land(cmd, 2, opts)
-      const told = [{ from: LAND, mark: 'place', method: 'HEAD' }]
-      assert.deepEqual(env.notes(), heard === 'note' ? told : [], name)
+      assert.deepEqual(env.sent(), heard === 'note' ? [LAND] : [], name)
+      assert.ok(
+        env.notes().every((r) => r.method === 'HEAD'),
+        name
+      )
       if (heard === 'read') {
         const own = env.reads.filter((r) => !r.mark)
         assert.ok(
@@ -310,6 +316,66 @@ test('every start and seek tells the relay once where it landed', async () => {
       assert.equal(env.notes().length, heard === 'note' ? 1 : 0, `${name}: once`)
     }
   }
+})
+
+// The relay does not answer the first note until all clicks are done.
+async function openSlowRelay() {
+  const env = openLanding()
+  let answer
+  env.answer = new Promise((resolve) => (answer = resolve))
+  env.settle = async () => {
+    answer()
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  env.click = async (seq, off, inMemory) => {
+    env.setHintOffset(off)
+    env.wasm.pt_cache_block_state = () => (inMemory ? 0x80200000 | 0 : 0)
+    await env.land('seek', seq)
+  }
+  await env.click(2, 10 * MiB, true)
+  assert.deepEqual(env.sent(), [10 * MiB])
+  return env
+}
+
+test('an older note does not follow a click that a read shows', async () => {
+  const env = await openSlowRelay()
+  await env.click(3, 80 * MiB, true)
+  await env.click(4, 12 * MiB, false)
+  assert.ok(
+    env.reads.some((r) => !r.mark && r.from === 12 * MiB),
+    'a read shows the last click'
+  )
+  await env.settle()
+  assert.deepEqual(env.sent(), [])
+})
+
+test('a new click takes back the note of the one before it', async () => {
+  const env = await openSlowRelay()
+  await env.click(3, 80 * MiB, true)
+  assert.deepEqual(env.sent(), [80 * MiB])
+})
+
+test('a click that lands late still takes back the older note', async () => {
+  const env = await openSlowRelay()
+  env.evalInWorker(`landingReads = [${12 * MiB}]; tellPlace(${12 * MiB})`)
+  assert.deepEqual(env.sent(), [])
+})
+
+for (const cmd of ['seek', 'close', 'open']) {
+  test(`${cmd} takes back a note at once`, async () => {
+    const env = await openSlowRelay()
+    env.evalInWorker('cmdChain = new Promise(() => {})') // the work before it goes on
+    env.selfObj.onmessage({ data: { cmd, seq: 3 } })
+    assert.deepEqual(env.sent(), [])
+  })
+}
+
+test('a note is given up when the relay does not answer', async () => {
+  const env = await openSlowRelay()
+  const limit = env.timers.find((timer) => timer.ms === 5000 && !timer.cleared)
+  assert.ok(limit, 'the note has a time limit')
+  limit.fn()
+  assert.deepEqual(env.sent(), [])
 })
 
 test('the place goes to the relay only for its own films', async () => {

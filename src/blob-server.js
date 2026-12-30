@@ -10,7 +10,7 @@ import ByteStream from 'hypercore-byte-stream'
 import b4a from 'b4a'
 import { blobSpecEncoding } from './media-session.js'
 import { BLOB_BLOCK_SIZE, isUniform512 } from './protocol.js'
-import { lastServedFrom, rememberPlace, requestPlays } from './stream-trim.js'
+import { leavePlace, notePlace, readPlace, requestPlays } from './stream-trim.js'
 
 const noop = () => {}
 
@@ -88,8 +88,9 @@ export function createBlobRangeServer(store, opts = {}) {
   const activeStreams = new Set()
   const opening = new Set() // requests whose film is not open yet: { hex, position }
   const progress = new Map() // hex -> farthest byte read
-  // hex -> where the last player of a film stopped: { film, hex, start, position, turn }. `film` is the core that was
-  // asked for, `hex` the one that served it.
+  // hex -> where the last player of a film stopped: { film, hex, start, position, turn, gave, note, holds }. `film` is
+  // the core that was asked for, `hex` the one that served it. `gave`: it gave data to a player. `note`: when the web
+  // player last said where the viewer is. That holds until a request that arrived later gives data.
   const stoppedAt = new Map()
   let turns = 0 // orders the requests by their arrival, or by the last data they gave
   let listeningPromise = null
@@ -127,9 +128,10 @@ export function createBlobRangeServer(store, opts = {}) {
     // An arriving request may still be refused: it can only hold the trim back. Without a player: null.
     trimPosition(hex) {
       const live = [...activeStreams].some((rec) => rec.hex === hex && rec.plays)
-      const stopped = live ? undefined : stoppedAt.get(hex)?.position
-      if (!live && stopped === undefined) return null
-      return { position: Math.min(stopped ?? Infinity, ...server.readPositions(hex)), live }
+      const place = stoppedAt.get(hex)
+      if (!live && !place) return null
+      const stopped = live && !place?.holds ? Infinity : place.position
+      return { position: Math.min(stopped, ...server.readPositions(hex)), live }
     },
     forgetPosition(hex) {
       stoppedAt.delete(hex)
@@ -257,15 +259,16 @@ export function createBlobRangeServer(store, opts = {}) {
       film,
       hex: film,
       position: info.probe || info.head ? undefined : Math.max(0, from || 0),
-      turn: ++turns
+      turn: ++turns,
+      arrived: turns
     }
     // The viewer landed on data that the web player holds: no read shows it. The note counts now and opens no film.
     if (info.head && req.headers['x-peartube-probe'] === 'place') {
-      const hex = lastServedFrom(film, [...activeStreams, ...stoppedAt.values()])
-      const at = { total: blob.byteLength, start: range?.start, length: 1 }
-      if (at.start < at.total && requestPlays(info, at, server.trimPosition(hex)?.position))
-        rememberPlace(stoppedAt, { ...request, hex, start: from, position: from })
-      res.statusCode = 204
+      const locked = opts.isLocked?.(film)
+      const state = { info, reads: activeStreams, trimPosition: server.trimPosition }
+      const hex = locked ? null : notePlace(stoppedAt, request, state)
+      if (hex) opts.onplace?.(hex)
+      res.statusCode = locked ? 404 : 204
       return res.end()
     }
     opening.add(request)
@@ -500,16 +503,11 @@ export function createBlobRangeServer(store, opts = {}) {
     let served = 0
     // A refused request counts too: only a trim behind the place it asked for makes room for the next try. Asked again
     // here: a player with several requests open has reached this one only now.
-    // The place is that of the request that gave data last. An older one that ends later moves it back, but forward
-    // only when it went on exactly from there: where that is wrong, the trim only keeps more.
     const leave = () => {
       if (!activeStreams.delete(streamRec) || !(served > 0 || refused)) return
+      if (!streamRec.plays && !plays()) return
       const { position, turn } = streamRec
-      const last = stoppedAt.get(hex)
-      const goesOn = last?.position === start && last.start < start
-      if (turn < last?.turn && position > last.position && !goesOn) return
-      const place = { ...info.request, start, position, turn: Math.max(turn, last?.turn || 0) }
-      if (streamRec.plays || plays()) rememberPlace(stoppedAt, place)
+      leavePlace(stoppedAt, { ...info.request, start, position, turn, gave: served > 0 })
     }
     advanceWindow()
 
@@ -519,7 +517,10 @@ export function createBlobRangeServer(store, opts = {}) {
       streamRec.turn = ++turns
       // The ceiling keeps a window around `position` and trims behind it when one film alone exceeds the budget.
       if (!info.probe) streamRec.position = start + served
-      if (streamRec.plays) progress.set(hex, Math.max(progress.get(hex) || 0, streamRec.position))
+      if (streamRec.plays) {
+        readPlace(stoppedAt, streamRec)
+        progress.set(hex, Math.max(progress.get(hex) || 0, streamRec.position))
+      }
       advanceWindow()
       if (!res.write(chunk)) rs.pause()
     })

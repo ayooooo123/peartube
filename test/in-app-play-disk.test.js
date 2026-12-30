@@ -11,6 +11,7 @@ import fs, {
   statSync,
   writeFileSync
 } from 'node:fs'
+import { once } from 'node:events'
 import http from 'node:http'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -21,7 +22,7 @@ import c from 'compact-encoding'
 import Corestore from 'corestore'
 import Hypercore from 'hypercore'
 import { createBlobRangeServer } from '../src/blob-server.js'
-import { lastServedFrom, rememberPlace } from '../src/stream-trim.js'
+import { rememberPlace } from '../src/stream-trim.js'
 import hypercoreCrypto from 'hypercore-crypto'
 import { createApi } from '../src/http.js'
 import { createNode } from '../src/index.js'
@@ -226,6 +227,7 @@ function holdBlock(t, film, at) {
     if (args[0] === at && this.key.toString('hex') === film.blobs) await released
     return get.apply(this, args)
   })
+  return release
 }
 
 // Asks for a block that is not here while there is no room for it.
@@ -857,12 +859,6 @@ test('a note counts only for a place in the film, and not at its unread end', as
   assert.equal(other.trimPosition(copy.blobs).position, 10, 'the first read')
   assert.equal(await tellPlace(link, at), 204)
   assert.equal(other.trimPosition(copy.blobs).position, at)
-  // The relay's own look at the film does not show which copy plays.
-  const look = { film: 'film', hex: 'film', position: undefined, turn: 2 }
-  assert.equal(
-    lastServedFrom('film', [look, { ...look, hex: 'copy', position: 0, turn: 1 }]),
-    'copy'
-  )
   // The copy is remembered as long as its place: a cleared copy gets no note.
   other.forgetPosition(copy.blobs)
   assert.equal(await tellPlace(link, at), 204)
@@ -879,20 +875,104 @@ test('the relay remembers the places of the last 500 films', () => {
   assert.equal(places.has('film 1'), false, 'the one that was used longest ago')
 })
 
-test('the web player sends the note of a click after the one before it', async (t) => {
-  const { node, refs } = await openTv(t, { film: 64 }, { streamServer: true })
-  const player = await openWebPlayer(t, node, refs.film)
-  player.eval(`
-    globalThis.notes = []
-    fetch = (_url, { headers }) => new Promise((resolve) => notes.push({ at: headers.Range, resolve }))
-    tellPlace(5)
-    tellPlace(9)
-  `)
-  await sleep(0)
-  assert.equal(player.eval('notes.map((note) => note.at).join()'), 'bytes=5-5')
-  player.eval('notes[0].resolve()')
-  await sleep(0)
-  assert.equal(player.eval('notes.map((note) => note.at).join()'), 'bytes=5-5,bytes=9-9')
+// Only a request that gave data to a player shows which copy plays.
+for (const [what, marks, gives] of [
+  ['that is still opening', {}, false],
+  ['for the index', { 'x-peartube-probe': 'index' }, true]
+]) {
+  test(`a request ${what} does not take the note to its copy`, async (t) => {
+    const { node, refs } = await openTv(t, { film: 64, copy: 64 }, { streamServer: true })
+    const { film, copy } = refs
+    let served = film
+    const resolve = () => ({ key: Buffer.from(served.blobs, 'hex'), blob: served.blob })
+    const relay = createBlobRangeServer(node.openStoreSession(), { resolve })
+    t.after(() => relay.close())
+    await relay.listen()
+    const link = relay.getLink(film.blobs, { blob: film.blob })
+    assert.equal(await ask({ streamUrl: () => link }, film, '0-9'), 10)
+    while (relay.activeStreams > 0) await sleep(10)
+    served = copy
+    holdBlock(t, copy, gives ? 9 : 8)
+    const headers = { range: `bytes=${8 * BLOB_BLOCK_SIZE}-`, ...marks }
+    const req = http.get(link, { headers, agent: false })
+    req.on('error', () => {})
+    t.after(() => req.destroy())
+    if (gives) {
+      const [res] = await once(req, 'response')
+      await once(res, 'data')
+    } else while (relay.activeStreams === 0) await sleep(10)
+    const at = 5 * BLOB_BLOCK_SIZE
+    assert.equal(await tellPlace(link, at), 204)
+    assert.equal(relay.trimPosition(film.blobs).position, at, 'the copy that gave data')
+  })
+}
+
+// A read from block `from` that waits for block `hold`, and a note at block `at` that comes after it.
+async function noteAfterRead(t, from, hold, at) {
+  const { node, refs } = await openTv(t, { film: 512 }, { streamServer: true })
+  const { film } = refs
+  const { blobServer } = node
+  const release = holdBlock(t, film, hold)
+  const close = await readHttp(node, film, from, hold - from)
+  const [before] = blobServer.readPositions(film.blobs)
+  assert.equal(await tellPlace(node.streamUrl(film), at * BLOB_BLOCK_SIZE), 204)
+  return {
+    node,
+    film,
+    place: () => blobServer.trimPosition(film.blobs).position / BLOB_BLOCK_SIZE,
+    async goOn() {
+      release()
+      while (blobServer.readPositions(film.blobs)[0] <= before) await sleep(10)
+    },
+    async close() {
+      const open = blobServer.activeStreams
+      await close()
+      while (blobServer.activeStreams >= open) await sleep(10)
+    }
+  }
+}
+
+test('an older read that goes on after a click does not take the place', async (t) => {
+  const { place, goOn, close } = await noteAfterRead(t, 200, 201, 48)
+  assert.equal(place(), 48, 'while the read waits')
+  await goOn()
+  assert.equal(place(), 48, 'while the read goes on')
+  await close()
+  assert.equal(place(), 48, 'after the read')
+})
+
+test('an older read before the click holds the trim back only while it lives', async (t) => {
+  const { place, close } = await noteAfterRead(t, 12, 13, 400)
+  assert.equal(place(), 13)
+  await close()
+  assert.equal(place(), 400)
+})
+
+test('a read that comes after a click moves the place on', async (t) => {
+  const { node, film, place, close } = await noteAfterRead(t, 200, 201, 48)
+  holdBlock(t, film, 60)
+  const closeNew = await readHttp(node, film, 48, 12)
+  assert.equal(place(), 60, 'the new read, although the older one still lives')
+  await close()
+  assert.equal(place(), 60)
+  await closeNew()
+  assert.equal(place(), 60)
+})
+
+test('a click in a film that was paused for long keeps what comes next', async (t) => {
+  const { node, refs, disk } = await openTv(t, { film: 512 }, { streamServer: true })
+  const { film } = refs
+  await (
+    await readHttp(node, film, 0, 320)
+  )()
+  while (node.blobServer.activeStreams > 0) await sleep(10)
+  const { now } = Date
+  t.mock.method(Date, 'now', () => now() + 11 * 60 * 1000)
+  assert.equal(await tellPlace(node.streamUrl(film), 300 * BLOB_BLOCK_SIZE), 204)
+  disk.free = 1900 * MiB
+  for (let i = 0; i < 4; i++) await node.enforceCacheCeiling()
+  assert.ok((await held(node, film)) < 512, 'the pass ran')
+  assert.equal(await held(node, film, 300), 212, 'what the viewer watches next')
 })
 
 test('an older read does not take the place back from a click', async (t) => {

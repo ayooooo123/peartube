@@ -370,6 +370,12 @@ test('lockVault zeroizes unlockedVideoKeys, aborts private blob streams, and end
     assert.equal(node.pairStatus().active, false, 'lockVault cancels active pairing session')
     const lockedRes = await fetch(pub.streamUrl)
     assert.equal(lockedRes.status, 404, 'lockVault clears unlockedVideoKeys so private stream refuses with 404')
+    // The web player's note of where the viewer is gets the same answer as a read.
+    const hex = pub.blobs
+    const { position } = node.blobServer.trimPosition(hex)
+    const headers = { range: 'bytes=3-3', 'x-peartube-probe': 'place' }
+    assert.equal((await fetch(pub.streamUrl, { method: 'HEAD', headers })).status, 404)
+    assert.equal(node.blobServer.trimPosition(hex).position, position, 'a locked film keeps its place')
 
     node.unlockVault({ passphrase: 'zero-ram-passphrase' })
     const relockedRes = await fetch(pub.streamUrl)

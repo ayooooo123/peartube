@@ -268,6 +268,14 @@ test('a follow from before a lock does not undo a later unfollow', async (t) => 
   assert.deepEqual(end, { status: 409, listed: ['Secret Creator 2'] })
 })
 
+test('a follow from before a lock is refused after a quick unlock', async (t) => {
+  const end = await followWhile(t, (app) => {
+    app.lock()
+    app.unlock()
+  })
+  assert.deepEqual(end, { status: 409, listed: ['Secret Creator 1', 'Secret Creator 2'] })
+})
+
 test('a waiting follow does not undo an unfollow of the same creator', async (t) => {
   const end = await followWhile(t, (app) => app.discover.unfollowCreator(creator(1).id))
   assert.deepEqual(end, { status: 409, listed: ['Secret Creator 2'] })
@@ -334,6 +342,61 @@ test('without a vault a record that cannot be read survives a follow', async (t)
     saved.filter((c) => c.id === unreadable.id),
     [unreadable]
   )
+})
+
+// An unfollow of creator 7, whose only or second saved record cannot be read. Creator 8 cannot be read either.
+const unreadableOther = { ...creator(8), url: null }
+for (const vaulted of [true, false]) {
+  for (const twin of [true, false]) {
+    const title = `an unfollow also removes the unreadable record of that creator (${vaulted ? 'vault' : 'no vault'}, ${twin ? 'beside a readable one' : 'alone'})`
+    test(title, async (t) => {
+      const dir = tempDir(t)
+      const app = vaulted ? openDiscover(t, { dir }) : null
+      app?.lock()
+      const list = { version: 1, creators: [unreadable, unreadableOther] }
+      writeFileSync(plainFile(dir), JSON.stringify(list))
+      app?.unlock()
+      const discover = app?.discover ?? createDiscover({ storage: dir })
+      const saved = () => {
+        const file = JSON.parse(readFileSync(vaulted ? sealedFile(dir) : plainFile(dir), 'utf8'))
+        return (app ? app.vault.decryptPayload(file.nonce, file.ct) : file).creators
+      }
+      if (twin) await discover.followCreator(creator(7))
+
+      if (app) {
+        app.disk.full = true
+        assert.throws(() => discover.unfollowCreator(unreadable.id))
+        app.disk.full = false
+        await discover.followCreator(creator(1))
+        assert.ok(
+          saved().some((c) => c.note === unreadable.note),
+          'a refused unfollow drops nothing'
+        )
+        discover.unfollowCreator(creator(1).id)
+      }
+
+      assert.equal(discover.unfollowCreator(unreadable.id).removed, true)
+      assert.deepEqual(saved(), [unreadableOther])
+      await discover.followCreator(creator(2))
+      app?.lock()
+      app?.unlock()
+      assert.deepEqual(
+        saved().map((c) => c.id),
+        [creator(2).id, unreadableOther.id]
+      )
+    })
+  }
+}
+
+test('an unfollow is refused while an undeletable plain list holds an unreadable record of that creator', async (t) => {
+  const app = openDiscover(t)
+  await app.discover.followCreator(creator(7))
+  app.lock()
+  writeFileSync(plainFile(app.dir), JSON.stringify({ version: 1, creators: [unreadable] }))
+  refusePlainDelete(t)
+  app.unlock()
+  assert.throws(() => app.discover.unfollowCreator(unreadable.id), { status: 503 })
+  assert.deepEqual(app.listed(), ['Secret Creator 7'])
 })
 
 test('with the same creator in both files the sealed record wins', async (t) => {
@@ -512,6 +575,66 @@ test('a feed that arrives after the lock is neither answered nor kept', async (t
   const before = asked
   assert.equal((await app.discover.feed()).items.length, 1)
   assert.ok(asked > before, 'the late rows were not cached')
+})
+
+test('a channel page from before a lock gives no saved name and no saved picture', async (t) => {
+  let site = null
+  const app = openDiscover(t, {
+    fetchBytes: async (url) => {
+      await site?.promise
+      if (!url.endsWith('.png')) return { status: 404 }
+      return { status: 200, headers: { 'content-type': 'image/png' }, body: TINY_PNG }
+    }
+  })
+  await app.discover.followCreator(creator(1))
+  const picture = app.discover.listCreators().creators[0].avatar.split('/').pop()
+  site = Promise.withResolvers()
+  const running = app.discover.channel({ creatorId: creator(1).id })
+  app.lock()
+  site.resolve()
+  const [page] = await Promise.allSettled([running])
+  assert.doesNotMatch(JSON.stringify(page.value ?? page.reason.message), /Secret Creator/)
+  assert.equal(page.reason?.status, 503)
+  assert.equal(await app.discover.thumb(picture), null)
+
+  app.unlock()
+  const { creator: shown } = await app.discover.channel({ creatorId: creator(1).id })
+  assert.equal(shown.name, 'Secret Creator 1', 'after the unlock the page opens again')
+})
+
+test('a channel page gives no saved name once a vault file appears behind the open node', async (t) => {
+  const dir = tempDir(t)
+  // The address guard refuses this site at once, so nothing leaves the machine; the library is what the page waits for.
+  const saved = {
+    ...creator(1),
+    id: 'peertube:one',
+    source: 'peertube',
+    url: 'http://127.0.0.1:1/c/one'
+  }
+  writeFileSync(plainFile(dir), JSON.stringify({ version: 1, creators: [saved] }))
+  const library = Promise.withResolvers()
+  const asked = Promise.withResolvers()
+  const node = {
+    vaultStatus: () => ({ configured: false, locked: false }),
+    search: () => {
+      asked.resolve()
+      return library.promise
+    },
+    onVaultLock() {},
+    onVaultUnlock() {},
+    onVaultSetup() {}
+  }
+  const discover = await relayDiscover({ storage: dir, state: { node }, ubitConfigDir: dir })
+  discover.nodeOpened(node)
+  const picture = discover.listCreators().creators[0].avatar.split('/').pop()
+  const running = discover.channel({ creatorId: saved.id })
+  await asked.promise
+  writeFileSync(join(dir, 'vault.enc'), '{}')
+  library.resolve([])
+  const [page] = await Promise.allSettled([running])
+  assert.doesNotMatch(JSON.stringify(page.value ?? page.reason.message), /Secret Creator/)
+  assert.equal(page.reason?.status, 503)
+  assert.equal(await discover.thumb(picture), null)
 })
 
 for (const [source, record] of [

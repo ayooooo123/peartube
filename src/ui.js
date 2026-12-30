@@ -2558,7 +2558,6 @@ async function refresh () {
   if (pressing || playerBlocking()) { refreshQueued = true; return }
   render()
   if (S.jobs.some(srcActive)) pollMirrors()
-  if (discState.feedRefreshing && !discState.feedLoading) loadDiscoverFeed(false, true)
   if (tab === 'settings') refreshSettingsView()
 }
 let settingsShown = ''
@@ -7105,6 +7104,7 @@ $('discBackFeed').onclick = () => {
 let discoverShown = ''
 function renderDiscover () {
   if (!discState.loaded && !discState.loadingCreators && !discState.unavailable) loadDiscoverInitial()
+  else if (discState.feedRefreshing && !discState.feedLoading) loadDiscoverFeed(false, true)
   renderDiscoverV2(false)
   const shelves = visitedShelves()
   const artists = artistList(libraryTiles().filter(t => t.kind === 'album')).filter(a => a.name !== 'Unknown artist')

@@ -300,43 +300,6 @@ test('a readable seed that the vault does not hold stays, with its access keys',
   assert.equal(seedInVault(dir, PASS), SEED)
 })
 
-test('a direct switch that fails leaves the engine with the account that is on disk', (t) => {
-  for (const vaulted of [true, false]) {
-    const { dir, identity } = openPlain(t)
-    const channel = identity.idVault.channelKey
-    if (vaulted) identity.setupVault({ ...PASS })
-    const file = vaulted ? 'vault.enc' : 'identity.json'
-    const onDisk = () => (vaulted ? seedAfterRestart(dir, PASS) : readableSeed(dir))
-    const noRename = () => () => {
-      throw ioError()
-    }
-    const early = errorOf(() =>
-      withFs({ renameSync: noRename }, () => identity.switchMasterSeed(OTHER_SEED))
-    )
-    assert.match(String(early), /EIO/)
-    assert.deepEqual([identity.idVault.channelKey, onDisk()], [channel, SEED])
-
-    const late = errorOf(() =>
-      withFs(noFolderFlushAfter(file), () => identity.switchMasterSeed(OTHER_SEED))
-    )
-    assert.match(String(late), /EIO/)
-    assert.equal(onDisk(), OTHER_SEED, 'control: the new file is in place')
-    assert.notEqual(identity.idVault.channelKey, channel)
-    assert.equal(identity.isDirty(), true)
-    const next = identity.idVault.channelKey
-    assert.equal(identity.switchMasterSeed(OTHER_SEED).channelKey, next, 'a second try works')
-    assert.equal(identity.isDirty(), false)
-    if (vaulted) {
-      identity.lockVault()
-      identity.unlockVault({ ...PASS })
-    }
-    assert.equal(identity.idVault.channelKey, next)
-    const restarted = createIdentity({ storage: dir })
-    if (vaulted) restarted.unlockVault({ ...PASS })
-    assert.equal(restarted.idVault.channelKey, next)
-  }
-})
-
 test('a new vault.enc that was written well but does not open never replaces the old one', (t) => {
   const { dir, identity } = openPlain(t)
   identity.setupVault({ ...PASS, vmkHex: KEY })

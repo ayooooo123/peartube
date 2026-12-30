@@ -388,6 +388,35 @@ for (const vaulted of [true, false]) {
   }
 }
 
+test('an unfollow whose save fails keeps the unreadable record of that creator, also after a restart', async (t) => {
+  const first = openDiscover(t)
+  await first.discover.followCreator(creator(7))
+  first.lock()
+  writeFileSync(plainFile(first.dir), JSON.stringify({ version: 1, creators: [unreadable] }))
+  first.unlock()
+  const kept = (app) => {
+    const { nonce, ct } = JSON.parse(readFileSync(sealedFile(app.dir), 'utf8'))
+    return app.vault.decryptPayload(nonce, ct).creators.filter((c) => c.note)
+  }
+
+  first.disk.full = true
+  assert.throws(() => first.discover.unfollowCreator(unreadable.id), { code: 'ENOSPC' })
+  first.disk.full = false
+  assert.deepEqual(kept(first), [unreadable], 'the refused unfollow left the file alone')
+  await first.discover.followCreator(creator(2))
+  assert.deepEqual(kept(first), [unreadable], 'the next save still carries the record')
+
+  const second = openDiscover(t, { dir: first.dir })
+  assert.deepEqual(second.listed(), ['Secret Creator 2', 'Secret Creator 7'])
+  assert.deepEqual(kept(second), [unreadable])
+  assert.equal(second.discover.unfollowCreator(unreadable.id).removed, true)
+  assert.deepEqual(kept(second), [])
+
+  const third = openDiscover(t, { dir: first.dir })
+  assert.deepEqual(third.listed(), ['Secret Creator 2'])
+  assert.equal(third.discover.unfollowCreator(unreadable.id).removed, false)
+})
+
 test('an unfollow is refused while an undeletable plain list holds an unreadable record of that creator', async (t) => {
   const app = openDiscover(t)
   await app.discover.followCreator(creator(7))

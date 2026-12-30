@@ -45,8 +45,8 @@ class MiniPlayerVideoEdgeTest {
         activity.setContent {
             Box(Modifier.fillMaxSize().background(Color.White)) {
                 MiniPlayerContent(
-                    host, "Video", 16f / 9f, playing = true, busy = false, videoCovered = false,
-                    progress = 0f, bottomClearance = 12.dp,
+                    host, "Video", 16f / 9f, playing = true, busy = false, hasFirstFrame = true,
+                    error = null, progress = 0f, bottomClearance = 12.dp,
                     onExpand = {}, onSendToBackground = {}, onTogglePlay = {}, onSeekBack = {},
                     onSeekForward = {}, onClose = {}, onCutoutProviderChanged = {}, onSourceRectChanged = {},
                 )

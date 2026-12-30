@@ -357,6 +357,78 @@ test('a readable seed that the vault does not hold stays, with its access keys',
   assert.equal(seedInVault(dir, PASS), SEED)
 })
 
+// Setup could not empty identity.json, and then the account is switched: the old seed is readable until the commit.
+function switchedAfterFailedWipe(t) {
+  const { dir, identity } = openPlain(t)
+  withFs(WIPE_FAILS['identity.json cannot be written'], () =>
+    identity.setupVault({ vmkHex: KEY, slotKind: 'keychain' })
+  )
+  const tx = identity.beginSeedSwitch()
+  identity.switchMasterSeed(OTHER_SEED)
+  assert.equal(readableSeed(dir), SEED, 'a rollback still needs it')
+  return { dir, identity, tx }
+}
+
+test('a committed switch empties the readable seed of the account it left, locked or not', (t) => {
+  for (const lock of [false, true]) {
+    const { dir, identity, tx } = switchedAfterFailedWipe(t)
+    if (lock) identity.lockVault()
+    tx.commit()
+    assert.equal(readableSeed(dir), '')
+    assert.equal(identity.vaultStatus().seedOnDisk, false)
+    assert.equal(seedAfterRestart(dir, { vmkHex: KEY }), OTHER_SEED)
+  }
+})
+
+test('a rolled back switch opens the old account, whose seed is still readable', (t) => {
+  const { dir, identity, tx } = switchedAfterFailedWipe(t)
+  tx.rollback()
+  assert.equal(readableSeed(dir), SEED)
+  assert.equal(identity.vaultStatus().seedOnDisk, true)
+  assert.equal(seedAfterRestart(dir, { vmkHex: KEY }), SEED)
+})
+
+test('a committed switch keeps a readable seed of a third account, with its access keys', (t) => {
+  const { dir, identity, tx } = switchedAfterFailedWipe(t)
+  const third = {
+    masterSeed: '7c'.repeat(32),
+    accessKeys: { [`${'ab'.repeat(32)}:1`]: 'cd'.repeat(32) }
+  }
+  writeFileSync(join(dir, 'identity.json'), JSON.stringify(third))
+  tx.commit()
+  const kept = JSON.parse(readFileSync(join(dir, 'identity.json'), 'utf8'))
+  assert.deepEqual([kept.masterSeed, kept.accessKeys], [third.masterSeed, third.accessKeys])
+  assert.equal(identity.vaultStatus().seedOnDisk, true)
+})
+
+test('a committed switch stands when the old readable seed cannot be emptied', (t) => {
+  const { dir, identity, tx } = switchedAfterFailedWipe(t)
+  let tried = false
+  const noWrite = (real) => (from, to) => {
+    if (basename(to) !== 'identity.json') return real(from, to)
+    tried = true
+    throw ioError()
+  }
+  const failure = errorOf(() => withFs({ renameSync: noWrite }, () => tx.commit()))
+  assert.equal(failure, null)
+  assert.equal(tried, true, 'the commit tried to empty it')
+  assert.equal(identity.vaultStatus().seedOnDisk, true)
+  tx.rollback()
+  assert.equal(seedAfterRestart(dir, { vmkHex: KEY }), OTHER_SEED)
+})
+
+test('a switch to the same account, or without a vault, keeps the readable seed', (t) => {
+  const plain = openPlain(t)
+  const same = plain.identity.beginSeedSwitch()
+  plain.identity.switchMasterSeed(SEED)
+  same.commit()
+  assert.equal(readableSeed(plain.dir), SEED)
+  const other = plain.identity.beginSeedSwitch()
+  plain.identity.switchMasterSeed(OTHER_SEED)
+  other.commit()
+  assert.equal(readableSeed(plain.dir), OTHER_SEED)
+})
+
 test('an account that was never saved stays unsaved until its vault is flushed', (t) => {
   const dir = tempDir(t)
   const identity = createIdentity({ storage: dir, masterSeed: SEED })

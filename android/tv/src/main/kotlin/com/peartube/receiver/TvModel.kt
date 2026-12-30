@@ -112,6 +112,7 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -422,6 +423,9 @@ data class TvPromptReadinessStep(
 
 /** How long an empty sources answer can still change: IDLE_MS of src/search.js, the engine's life of a lookup. */
 private const val LATE_RELAY_MS = 60_000L
+
+/** An engine call has no time limit of its own: after this long, a waiting update replaces the running refresh. */
+private const val REFRESH_LIMIT_MS = 30_000L
 
 data class TvExternalSearchState(
     val target: TvExternalSourcesTarget? = null,
@@ -2695,6 +2699,9 @@ class TvModel(
 
     private var lastLoadedApiUrl: String? = null
     private var refreshJob: Job? = null
+    private var refreshStartedAt = 0L
+    // Set while an engine update waits for the running refresh; ends that wait at REFRESH_LIMIT_MS.
+    private var waitingUpdate: Job? = null
     private var catalogBrowseJob: Job? = null
     private var homeShelvesJob: Job? = null
     private var discoverShelvesJob: Job? = null
@@ -2877,7 +2884,7 @@ class TvModel(
         scope.launch {
             worker.events.collect { ev ->
                 when (ev) {
-                    ReceiverEvent.Update -> refreshCore()
+                    ReceiverEvent.Update -> refreshAfterUpdate()
                     is ReceiverEvent.Sources -> {
                         val cur = _settings.value
                         val merged = cur.copy(sources = ev.list)
@@ -3244,8 +3251,28 @@ class TvModel(
         )
     }
 
+    // A busy engine sends an update each 1.5 s. If each one replaced the running refresh, a refresh that takes longer
+    // than that would never show its list. So the running one ends first, and one more follows for all updates that
+    // came meanwhile. While the node changes to another account, an update still replaces it at once.
+    private fun refreshAfterUpdate() {
+        val firstRun = _firstRunState.value
+        val accountChanges = TvFirstRunLogic.shouldDeferRemoteNetworkReopen(firstRun) ||
+            (firstRun.activeStep as? TvFirstRunStep.ConfirmNewChannel)?.busy == true
+        val left = refreshStartedAt + REFRESH_LIMIT_MS - SystemClock.uptimeMillis()
+        if (refreshJob?.isActive != true || accountChanges || left <= 0) return refreshCore()
+        if (waitingUpdate != null) return
+        waitingUpdate = scope.launch {
+            delay(left)
+            refreshCore()
+        }
+    }
+
+    // Replaces the running refresh, so the list it shows comes from a search that starts after this call.
     fun refreshCore() {
         refreshJob?.cancel()
+        waitingUpdate?.cancel()
+        waitingUpdate = null
+        refreshStartedAt = SystemClock.uptimeMillis()
         refreshJob = scope.launch {
             library.recoverWith(
                 status = {
@@ -3261,6 +3288,9 @@ class TvModel(
             library.refresh()
             showLateGlobalHits()
             refreshAccountDetailsInternal()
+            // The calls above also catch a cancel: a replaced refresh must not start another one.
+            ensureActive()
+            if (waitingUpdate != null) refreshCore()
         }
     }
 

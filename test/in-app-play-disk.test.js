@@ -799,6 +799,38 @@ for (const [what, here] of [
   })
 }
 
+test('a short read further on does not move the place past the read that plays', async (t) => {
+  const { node, refs } = await openTv(t, { film: 512 }, { streamServer: true })
+  const { film } = refs
+  const { blobServer } = node
+  const close = await readHttp(node, film, 48, 8)
+  await sleep(500) // it is full: the relay gives it no more
+  const at = 300 * BLOB_BLOCK_SIZE
+  assert.equal(await ask(node, film, `${at}-${at + 4095}`), 4096)
+  await close()
+  while (blobServer.activeStreams > 0) await sleep(10)
+  const { position } = blobServer.trimPosition(film.blobs)
+  assert.ok(position >= 56 * BLOB_BLOCK_SIZE && position < at, `the viewer is at ${position}`)
+})
+
+for (const [what, off] of [
+  ['a gap', -1],
+  ['an overlap', 1]
+]) {
+  test(`two requests at once with ${what} keep the place of the earlier part`, async (t) => {
+    const { node, refs } = await openTv(t, { film: 512 }, { streamServer: true })
+    const { film } = refs
+    const { blobServer } = node
+    const close = await readHttp(node, film, 48, 8)
+    await sleep(500) // it is full: the relay gives it no more
+    const end = 48 * BLOB_BLOCK_SIZE + off
+    assert.equal(await ask(node, film, `${end - 4096}-${end - 1}`), 4096)
+    await close()
+    while (blobServer.activeStreams > 0) await sleep(10)
+    assert.equal(blobServer.trimPosition(film.blobs).position, end)
+  })
+}
+
 test('a second click on one spot keeps the place there when the first read ends last', async (t) => {
   const { node, refs } = await openTv(t, { film: 512 }, { streamServer: true })
   const { film } = refs

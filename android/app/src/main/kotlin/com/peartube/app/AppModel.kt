@@ -1194,7 +1194,7 @@ class AppModel(private val app: Application) {
         .map { it.lastOrNull() ?: Screen.Main }
         .stateIn(scope, SharingStarted.Eagerly, Screen.Main)
 
-    /** The catalog that [showEntries] built off the main thread, with the list it was built from. */
+    /** The catalog that [refresh] built off the main thread, with the list it was built from. */
     private var builtCatalog: Pair<List<Entry>, LibraryCatalog>? = null
 
     // Each rebuild keeps the previous catalog's unchanged tiles, so screens compare catalog lists by identity.
@@ -13113,28 +13113,15 @@ class AppModel(private val app: Application) {
         networkHistory.value = networkHistory.value.append(st.downBps, st.upBps, maxSamples = 40)
     }
 
-    /**
-     * Puts the list of library read number [turn] on screen. Its catalog is built off the main thread; a read that
-     * is [replaced] by then, or older than the one on screen, is dropped.
-     * When a lookup in it is overdue, ends it and asks the engine again.
-     */
-    private suspend fun showEntries(loaded: List<Entry>, turn: Int, replaced: () -> Boolean) {
+    /** Puts a list from the engine on screen. When a lookup in it is overdue, ends it and asks the engine again. */
+    private fun showEntries(loaded: List<Entry>) {
         fun now() = android.os.SystemClock.elapsedRealtime()
         fun publish(list: List<Entry>) {
             entries.value = list
             music.refreshEntries(list)
         }
-        val shown = entries.value
-        val previous = catalog.value
-        val next = lookups.ended(loaded, now())
-        val built = withContext(Dispatchers.Default) {
-            if (next == shown) null else next to LibraryCatalog.build(next, previous)
-        }
-        if (turn <= libraryShown || replaced()) return
-        libraryShown = turn
-        builtCatalog = built
-        // A lookup that ended during the build makes another list, which gets its own catalog.
-        publish(lookups.read(loaded, now()).let { if (it == next) built?.first ?: shown else it })
+        // The list that [refresh] built a catalog for, unless a lookup has ended since: that one gets its own.
+        publish(lookups.read(loaded, now()).let { list -> builtCatalog?.first?.takeIf { it == list } ?: list })
         lookupEnds?.cancel()
         lookupEnds = scope.launch {
             while (true) {
@@ -13166,7 +13153,17 @@ class AppModel(private val app: Application) {
                     val ac = async { runCatching { worker.accountSyncStatus() }.getOrNull() }
                     recordStatus(st.await())
                     val loaded = en.await()
-                    showEntries(loaded, turn, ::replaced)
+                    val shown = entries.value
+                    val previous = catalog.value
+                    val next = lookups.ended(loaded, android.os.SystemClock.elapsedRealtime())
+                    val built = withContext(Dispatchers.Default) {
+                        if (loaded == shown) shown to previous else next to LibraryCatalog.build(next, previous)
+                    }
+                    if (turn > libraryShown && !replaced()) {
+                        libraryShown = turn
+                        builtCatalog = built
+                        showEntries(if (built.first === shown) shown else loaded)
+                    }
                     if (replaced()) refreshes.trySend(Unit)
                     id.await()?.let { identity.value = it }
                     vt.await()?.let {

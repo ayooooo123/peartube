@@ -34,8 +34,20 @@ enum VaultEnrollment {
         let errorDescription: String?
     }
 
+    /// Whether the app's folder `root` holds a vault, also one that an older build left in `trackers/<folder>`: the
+    /// Keychain has one key for all of them. A folder that cannot be read counts as one with a vault.
     static func mayHoldVault(in root: URL) -> Bool {
-        FileManager.default.fileExists(atPath: root.appendingPathComponent("node/vault.enc").path)
+        func isAbsent(_ url: URL) -> Bool {
+            var info = stat()
+            return lstat(url.path, &info) != 0 && (errno == ENOENT || errno == ENOTDIR)
+        }
+        let trackers = root.appendingPathComponent("trackers")
+        var folders = [root.appendingPathComponent("node")]
+        if !isAbsent(trackers) {
+            guard let stores = try? FileManager.default.contentsOfDirectory(at: trackers, includingPropertiesForKeys: nil) else { return true }
+            folders += stores
+        }
+        return !folders.allSatisfy { isAbsent($0.appendingPathComponent("vault.enc")) }
     }
 
     /// `configured` is the engine's answer, nil when it gives none. `saveKey` replaces the key stored before, so it
@@ -68,10 +80,12 @@ enum VaultEnrollment {
 /// Hardware-backed iOS Keychain storage for the 32-byte Vault Master Key (stored as 64-byte UTF-8 hex).
 /// Protected by `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` and `.biometryCurrentSet | .devicePasscode`.
 enum VaultKeychain {
-    static let service = service(storage: nil)
+    /// The `-peartube-storage` name of a test launch. Its files lie in their own folder, and its key in its own item.
+    static let testStorage = ProcessInfo.processInfo.arguments.drop { $0 != "-peartube-storage" }.dropFirst().first
+    static let service = service(storage: testStorage)
 
     static func service(storage: String?) -> String {
-        "com.peartube.vault.vmk.v1"
+        "com.peartube.vault.vmk.v1" + (storage.map { ".e2e-\($0)" } ?? "")
     }
     private static let account = "vmk"
 

@@ -533,9 +533,7 @@ final class AppModel: ObservableObject {
     init() {
         do {
             let args = ProcessInfo.processInfo.arguments
-            let suffixIndex = args.firstIndex(of: "-peartube-storage")
-            let suffix = suffixIndex.flatMap { args.indices.contains($0 + 1) ? args[$0 + 1] : nil }
-            let storage = try AppStorage(suffix: suffix); self.storage = storage
+            let storage = try AppStorage(suffix: VaultKeychain.testStorage); self.storage = storage
             settings = storage.load("settings.json", fallback: Settings())
             let savedOnboarding = UserDefaults.standard.bool(forKey: Self.onboardingDefaultsKey)
             let isAutomatedLaunch = args.contains("-peartube-e2e")

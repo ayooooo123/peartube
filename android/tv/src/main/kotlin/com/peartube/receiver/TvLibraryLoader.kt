@@ -162,6 +162,12 @@ class TvLibraryLoader(
     fun mark(): Long = generation
 
     /**
+     * A mark of the settled account; null while an account change runs or ended without its link. Another answer of
+     * the engine belongs to the account on screen only if this mark is the same, not null, before the call and after.
+     */
+    fun settledAccount(): Long? = if (switching) null else epoch
+
+    /**
      * The list of a verified and saved link, whose fetch started at mark() `since`, after the node opened the
      * account. A search that started after `since` is newer and of the same account: its list (also one withheld
      * while switching) stays or goes on screen, or replaces this one when it arrives. A search that started before

@@ -471,7 +471,10 @@ function startSeekPrewarm (targetSecs) {
   }
 }
 
-function pushPrewarmChunk (sp, u8) {
+// False when the answer runs past the place that was asked for: the rest is not kept.
+function pushPrewarmChunk (sp, chunk) {
+  const u8 = chunk.subarray(0, sp.end - sp.cursor)
+  if (u8.byteLength === 0) return false
   if (sp.adopted && sp.onChunk) {
     sp.onChunk(u8)
   } else if (appendPrewarmChunkInRust(sp.start, sp.cursor - sp.start, u8)) {
@@ -482,6 +485,7 @@ function pushPrewarmChunk (sp, u8) {
     sp.partsLen += u8.byteLength
   }
   sp.cursor += u8.byteLength
+  return u8.byteLength === chunk.byteLength
 }
 
 async function readPrewarmStream (sp, reader, myOpenGen) {
@@ -492,7 +496,10 @@ async function readPrewarmStream (sp, reader, myOpenGen) {
       reader.cancel().catch(() => {})
       return false
     }
-    if (value && value.byteLength > 0) pushPrewarmChunk(sp, value)
+    if (value && value.byteLength > 0 && !pushPrewarmChunk(sp, value)) {
+      reader.cancel().catch(() => {})
+      return true
+    }
     if (done) return true
   }
 }
@@ -507,13 +514,23 @@ async function drainSeekPrewarm (sp, clusterOff, end, myOpenGen) {
   return ok
 }
 
+// Whether the body starts at byte `start`. A server that ignores Range answers 200 and sends the film from byte 0.
+function answersRange (r, start) {
+  if (r?.status !== 206) return Boolean(r?.ok) && start === 0
+  const from = /^bytes (\d+)-/i.exec(r.headers?.get?.('Content-Range') || '')
+  return !from || Number(from[1]) === start
+}
+
 async function fetchSeekPrewarm (sp, clusterOff, end, myOpenGen) {
   const r = await fetch(streamUrl, {
     headers: { Range: 'bytes=' + clusterOff + '-' + end },
     priority: 'high',
     signal: sp.ctl.signal
   })
-  if (!r || (!r.ok && r.status !== 206)) return false
+  if (!answersRange(r, clusterOff)) {
+    r?.body?.cancel?.().catch(() => {})
+    return false
+  }
   if (closed || myOpenGen !== openGen || sp.ctl.signal.aborted) return false
   if (r.body && typeof r.body.getReader === 'function') {
     const ok = await readPrewarmStream(sp, r.body.getReader(), myOpenGen)

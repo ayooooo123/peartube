@@ -720,6 +720,76 @@ for (const when of ['before', 'after']) {
   })
 }
 
+// The hover of a place gets `answer`; every other request waits.
+function hoverAnswered(answer) {
+  const place = 20 * STREAM_BLOCK + 100 * 1024
+  const asked = []
+  const body = { reads: 0, cancelled: 0 }
+  const cancel = async () => void body.cancelled++
+  let reply
+  const sb = loadWorkerSandbox({
+    fetchImpl: (_url, init) => {
+      asked.push(init.headers.Range)
+      return new Promise((resolve) => {
+        reply ||= () =>
+          resolve({
+            ok: true,
+            status: answer.status,
+            headers: { get: (name) => (name === 'Content-Range' ? answer.contentRange : null) },
+            body: {
+              cancel,
+              getReader: () => ({
+                cancel,
+                read: async () =>
+                  body.reads++ < 3
+                    ? { done: false, value: new Uint8Array(4 * STREAM_BLOCK) }
+                    : { done: true }
+              })
+            }
+          })
+      })
+    }
+  })
+  sb.setHintOffset(place, 0)
+  sb.evalInWorker('startSeekPrewarm(120)')
+  const settle = () => new Promise((resolve) => setImmediate(resolve))
+  const asksForPlace = () => asked.filter((range) => range.startsWith(`bytes=${place}-`)).length
+  return { sb, body, settle, asksForPlace, reply: () => reply() }
+}
+
+const wrongAnswers = {
+  'the whole film': { status: 200 },
+  'another part': { status: 206, contentRange: 'bytes 0-1048575/104857600' }
+}
+for (const [what, answer] of Object.entries(wrongAnswers)) {
+  for (const when of ['before', 'after']) {
+    test(`a hover answered with ${what} ${when} the click keeps nothing of it`, async () => {
+      const { sb, body, settle, asksForPlace, reply } = hoverAnswered(answer)
+      if (when === 'before') reply()
+      await settle()
+      sb.evalInWorker(
+        "handleCmd({ cmd: 'seek', seq: 2, time: 120, videoStream: 0, audioStream: 1, subStream: -1, useMse: true })"
+      )
+      await settle()
+      if (when === 'after') reply()
+      await settle()
+      assert.equal(body.reads, 0, 'no byte of it is read')
+      assert.equal(body.cancelled, 1, 'the rest is not downloaded')
+      assert.equal(asksForPlace(), 2, 'the click asks for the place itself')
+    })
+  }
+}
+
+test('a hover keeps nothing past the part it asked for', async () => {
+  const { sb, body, settle, reply } = hoverAnswered({ status: 206 })
+  sb.mem.grow(1024) // the sandbox has less than one hover fetches
+  reply()
+  await settle()
+  assert.equal(sb.evalInWorker('seekPrewarm.cursor - seekPrewarm.end'), 0)
+  assert.equal(sb.evalInWorker('seekPrewarm.ready'), true, 'the part itself is used')
+  assert.equal(body.cancelled, 1, 'the rest is not downloaded')
+})
+
 test('a close ends a click that waits for its hover', async () => {
   const asked = []
   const sb = loadWorkerSandbox({

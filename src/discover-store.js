@@ -186,11 +186,13 @@ export function createDiscoverStore({
     return merged
   }
 
+  const rejectedOf = (id) => [...rejected].filter((c) => JSON.parse(c)?.id === id)
+
   // Whether a discover.json that could not be deleted would bring this creator back at the next unlock.
   function plaintextWouldRestore(id) {
     if (!isVaultConfigured() || !existsSync(file)) return false
     const plain = loadPlaintextCreators(file)
-    return !plain.ok || plain.creators.some((c) => c.id === id)
+    return !plain.ok || [...plain.creators, ...plain.rejected].some((c) => c?.id === id)
   }
 
   // `currentCreators`, the sealed list and discover.json as one list; the earlier one wins on the same creator.
@@ -222,6 +224,19 @@ export function createDiscoverStore({
     return !isVaultLocked() && saveEncryptedCreators(encFile, withRejected(creators), encryptAtRest)
   }
 
+  // Saves the list after an unfollow of `id`, without the rejected records of that creator. A failed save keeps them.
+  function saveUnfollow(creators, id) {
+    const dropped = rejectedOf(id)
+    let saved = false
+    try {
+      for (const c of dropped) rejected.delete(c)
+      saved = save(creators)
+    } finally {
+      if (!saved) for (const c of dropped) rejected.add(c)
+    }
+    return saved
+  }
+
   function loadForVaultUnlock(currentCreators) {
     return !isVaultConfigured() || isVaultLocked() ? null : loadUnlocked(currentCreators)
   }
@@ -251,6 +266,8 @@ export function createDiscoverStore({
   return {
     loadInitial,
     save,
+    saveUnfollow,
+    hasRejected: (id) => rejectedOf(id).length > 0,
     mergePlaintext,
     plaintextWouldRestore,
     loadForVaultUnlock,

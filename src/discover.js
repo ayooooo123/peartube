@@ -150,9 +150,9 @@ export function createDiscover({
     )
   }
 
-  const persist = (nextCreators) => {
+  const persist = (nextCreators, save = store.save) => {
     assertUnlocked()
-    const saved = store.save(nextCreators)
+    const saved = save(nextCreators)
     if (!saved) {
       throw Object.assign(new Error('Failed to persist followed creators'), {
         status: 503,
@@ -326,7 +326,7 @@ export function createDiscover({
     const id = decodeURIComponent(String(rawId || '')).trim()
     creators = store.mergePlaintext(creators)
     const nextCreators = creators.filter((c) => c.id !== id)
-    const removed = nextCreators.length !== creators.length
+    const removed = nextCreators.length !== creators.length || store.hasRejected(id)
     if (removed) {
       if (store.plaintextWouldRestore(id)) {
         throw Object.assign(
@@ -336,7 +336,7 @@ export function createDiscover({
           { status: 503, code: 'DISCOVER_PERSIST_FAILED' }
         )
       }
-      persist(nextCreators)
+      persist(nextCreators, (list) => store.saveUnfollow(list, id))
       feedCache.delete(id)
     }
     for (const unfollowed of waitingFollows) unfollowed.add(id)
@@ -484,6 +484,7 @@ export function createDiscover({
     registerThumb,
     getEntries: () => (typeof getEntries === 'function' ? getEntries() : []),
     getFollowedCreators: visibleCreators,
+    lockRound,
     fetchCreatorItems,
     resolveYoutubeCreator,
     resolveRumbleCreator,

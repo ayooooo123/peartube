@@ -25,6 +25,7 @@ export function createDiscoverChannel({
   registerThumb,
   getEntries,
   getFollowedCreators,
+  lockRound,
   fetchCreatorItems,
   resolveYoutubeCreator,
   resolveRumbleCreator,
@@ -34,7 +35,22 @@ export function createDiscoverChannel({
   rumbleSiteOrigin,
   isFollowed
 }) {
+  // The page can carry the saved record of a followed creator, so it is not given out once a lock came in between.
   async function channel(payload = {}) {
+    const round = lockRound()
+    const page = await loadChannel(payload, (url) =>
+      lockRound() === round ? registerThumb(url) : ''
+    )
+    if (lockRound() === round) return page
+    throw Object.assign(
+      new Error(
+        'The vault was locked while this channel was loading. Unlock it and open the channel again.'
+      ),
+      { status: 503, code: 'DISCOVER_VAULT_LOCKED' }
+    )
+  }
+
+  async function loadChannel(payload, register) {
     const rawUrl = String(payload.url || '').trim()
     const explicitSource = String(payload.source || '')
       .trim()
@@ -67,7 +83,7 @@ export function createDiscoverChannel({
       ]
       for (const ref of refs) {
         try {
-          const yt = await fetchYoutubeChannelPage(ref, fetchBytes, registerThumb, {
+          const yt = await fetchYoutubeChannelPage(ref, fetchBytes, register, {
             apiBase: youtubeApiBase,
             tab: payload.tab || '',
             cursor: payload.cursor || ''
@@ -77,8 +93,8 @@ export function createDiscoverChannel({
             return {
               creator: {
                 ...yt.creator,
-                avatar: yt.creator.avatarUrl ? registerThumb(yt.creator.avatarUrl) : '',
-                banner: yt.creator.bannerUrl ? registerThumb(yt.creator.bannerUrl) : '',
+                avatar: yt.creator.avatarUrl ? register(yt.creator.avatarUrl) : '',
+                banner: yt.creator.bannerUrl ? register(yt.creator.bannerUrl) : '',
                 followed: isFollowed('youtube', yt.creator.url, yt.creator.id)
               },
               items: yt.items.map((it) => ({ ...it, inLibrary: inLib(it) })),
@@ -120,12 +136,13 @@ export function createDiscoverChannel({
     const errors = []
     try {
       if (record.source === 'odysee')
-        items = await fetchOdyseeChannelItems(record, fetchBytes, registerThumb, {
+        items = await fetchOdyseeChannelItems(record, fetchBytes, register, {
           apiBase: odyseeApiBase
         })
       else if (record.source === 'peertube')
-        items = await fetchPeertubeChannelItems(record, fetchBytes, registerThumb)
-      else if (typeof fetchCreatorItems === 'function') items = await fetchCreatorItems(record)
+        items = await fetchPeertubeChannelItems(record, fetchBytes, register)
+      else if (typeof fetchCreatorItems === 'function')
+        items = await fetchCreatorItems(record, register)
     } catch (err) {
       errors.push({
         creatorId: record.id,
@@ -144,8 +161,8 @@ export function createDiscoverChannel({
         name: record.name || record.handle || record.id,
         url: record.url,
         channelId: record.channelId || '',
-        avatar: record.avatarUrl ? registerThumb(record.avatarUrl) : record.avatar || '',
-        banner: record.bannerUrl ? registerThumb(record.bannerUrl) : '',
+        avatar: record.avatarUrl ? register(record.avatarUrl) : record.avatar || '',
+        banner: record.bannerUrl ? register(record.bannerUrl) : '',
         description: record.description || '',
         subscriberText: record.subscriberText || '',
         followed: isFollowed(record.source, record.url, record.id)

@@ -4,17 +4,17 @@ import { DISCOVER_SOURCE_SET } from './discover-feeds.js'
 import { readJsonState, writeJsonState } from './state-file.js'
 import { logger } from '#logger'
 
-function sanitizeCreatorList(list) {
-  return Array.isArray(list)
-    ? list.filter(
-        (c) =>
-          c &&
-          DISCOVER_SOURCE_SET.has(c.source) &&
-          typeof c.id === 'string' &&
-          typeof c.url === 'string'
-      )
-    : []
-}
+const isCreator = (c) =>
+  Boolean(c?.id) &&
+  DISCOVER_SOURCE_SET.has(c.source) &&
+  typeof c.id === 'string' &&
+  typeof c.url === 'string'
+
+// `rejected`: records this version cannot show (damaged, or from a newer version). They are saved again unchanged.
+const splitRecords = (list) => ({
+  creators: list.filter(isCreator),
+  rejected: list.filter((c) => !isCreator(c))
+})
 
 function loadPlaintextCreators(file) {
   try {
@@ -27,17 +27,17 @@ function loadPlaintextCreators(file) {
     })
     return {
       ok: true,
-      creators: parsed ? sanitizeCreatorList(parsed.creators) : [],
+      ...splitRecords(parsed ? parsed.creators : []),
       contents: JSON.stringify(parsed)
     }
   } catch (err) {
     logger.error('discover.json load failed:', err?.message || err)
-    return { ok: false, creators: [] }
+    return { ok: false, creators: [], rejected: [] }
   }
 }
 
 function loadEncryptedCreators(file, decryptAtRest) {
-  if (typeof decryptAtRest !== 'function') return { ok: true, creators: [] }
+  if (typeof decryptAtRest !== 'function') return { ok: true, creators: [], rejected: [] }
   let envelope
   try {
     envelope = readJsonState(file, {
@@ -53,19 +53,19 @@ function loadEncryptedCreators(file, decryptAtRest) {
     })
   } catch (err) {
     logger.error('discover.enc load failed:', err?.message || err)
-    return { ok: false, creators: [] }
+    return { ok: false, creators: [], rejected: [] }
   }
-  if (!envelope) return { ok: true, creators: [] }
+  if (!envelope) return { ok: true, creators: [], rejected: [] }
   try {
     const decrypted = decryptAtRest(envelope)
     if (!decrypted || typeof decrypted !== 'object' || !Array.isArray(decrypted.creators)) {
       logger.error('discover.enc decryption failed; refusing to overwrite encrypted follow list')
-      return { ok: false, creators: [] }
+      return { ok: false, creators: [], rejected: [] }
     }
-    return { ok: true, creators: sanitizeCreatorList(decrypted.creators) }
+    return { ok: true, ...splitRecords(decrypted.creators) }
   } catch (err) {
     logger.error('discover.enc decryption threw:', err?.message || err)
-    return { ok: false, creators: [] }
+    return { ok: false, creators: [], rejected: [] }
   }
 }
 
@@ -153,6 +153,10 @@ export function createDiscoverStore({
   }
 
   let encryptedBlocked = false
+  // The rejected records of the files read so far, as JSON. Every save writes them behind the creators.
+  const rejected = new Set()
+  const keepRejected = (list) => list.forEach((c) => rejected.add(JSON.stringify(c)))
+  const withRejected = (creators) => [...creators, ...[...rejected].map((c) => JSON.parse(c))]
 
   // The only place that deletes discover.json while a vault is on. Returns `creators` with the follows of that file
   // added. The file goes only when the sealed list, read back, holds every one of those records whole, and only when the
@@ -164,12 +168,14 @@ export function createDiscoverStore({
     const plain = loadPlaintextCreators(file)
     if (!plain.ok) return creators
     const merged = mergeCreatorLists(creators, plain.creators)
+    keepRejected(plain.rejected)
+    const records = withRejected(merged)
     try {
-      if (saveEncryptedCreators(encFile, merged, encryptAtRest)) {
+      if (saveEncryptedCreators(encFile, records, encryptAtRest)) {
         const sealed = loadEncryptedCreators(encFile, decryptAtRest)
         if (
           sealed.ok &&
-          JSON.stringify(sealed.creators) === JSON.stringify(merged) &&
+          JSON.stringify([...sealed.creators, ...sealed.rejected]) === JSON.stringify(records) &&
           loadPlaintextCreators(file).contents === plain.contents
         )
           removePlaintext()
@@ -191,26 +197,29 @@ export function createDiscoverStore({
   function loadUnlocked(currentCreators) {
     const sealed = loadEncryptedCreators(encFile, decryptAtRest)
     encryptedBlocked = !sealed.ok
+    keepRejected(sealed.rejected)
     const creators = mergeCreatorLists(currentCreators, sealed.creators)
     if (sealed.ok) return mergePlaintext(creators)
     return mergeCreatorLists(creators, loadPlaintextCreators(file).creators)
   }
 
   function loadInitial() {
-    if (!isVaultConfigured()) return loadPlaintextCreators(file).creators
-    return isVaultLocked() ? [] : loadUnlocked([])
+    if (isVaultConfigured()) return isVaultLocked() ? [] : loadUnlocked([])
+    const plain = loadPlaintextCreators(file)
+    keepRejected(plain.rejected)
+    return plain.creators
   }
 
   function save(creators) {
     if (!isVaultConfigured()) {
-      savePlaintextCreators(file, creators)
+      savePlaintextCreators(file, withRejected(creators))
       return true
     }
     if (encryptedBlocked) {
       logger.error('Refusing to overwrite discover.enc after a prior load/decrypt failure')
       return false
     }
-    return !isVaultLocked() && saveEncryptedCreators(encFile, creators, encryptAtRest)
+    return !isVaultLocked() && saveEncryptedCreators(encFile, withRejected(creators), encryptAtRest)
   }
 
   function loadForVaultUnlock(currentCreators) {
@@ -218,9 +227,13 @@ export function createDiscoverStore({
   }
 
   function flushBeforeLock(currentCreators) {
-    if (encryptedBlocked || !isVaultConfigured() || isVaultLocked()) return
-    const creators = mergePlaintext(currentCreators)
-    if (creators.length > 0) saveEncryptedCreators(encFile, creators, encryptAtRest)
+    try {
+      if (encryptedBlocked || !isVaultConfigured() || isVaultLocked()) return
+      const creators = mergePlaintext(currentCreators)
+      if (creators.length > 0) saveEncryptedCreators(encFile, withRejected(creators), encryptAtRest)
+    } finally {
+      rejected.clear()
+    }
   }
 
   // Another store folder's follow list, read with this store's vault key. Null when any follow file there cannot be

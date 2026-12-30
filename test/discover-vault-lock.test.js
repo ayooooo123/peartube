@@ -89,6 +89,7 @@ function openDiscover(
   return {
     dir,
     disk,
+    vault,
     discover,
     listed: () => names(discover.listCreators().creators),
     lock: () => {
@@ -243,6 +244,98 @@ test('the plain list stays when the sealed copy lost a field of a record', (t) =
   assert.ok(existsSync(plainFile(dir)), 'the only complete copy is kept')
 })
 
+// `during` runs while the follow of creator 1 still waits for its site.
+async function followWhile(t, during) {
+  const site = Promise.withResolvers()
+  const app = openDiscover(t, { fetchBytes: () => site.promise })
+  await app.discover.followCreator(creator(1))
+  await app.discover.followCreator(creator(2))
+  const follow = app.discover.followCreator({ url: creator(1).url })
+  during(app)
+  site.resolve({ status: 404 })
+  const [result] = await Promise.allSettled([follow])
+  app.lock()
+  app.unlock()
+  return { status: result.reason?.status ?? 200, listed: app.listed() }
+}
+
+test('a follow from before a lock does not undo a later unfollow', async (t) => {
+  const end = await followWhile(t, (app) => {
+    app.lock()
+    app.unlock()
+    app.discover.unfollowCreator(creator(1).id)
+  })
+  assert.deepEqual(end, { status: 409, listed: ['Secret Creator 2'] })
+})
+
+test('a waiting follow does not undo an unfollow of the same creator', async (t) => {
+  const end = await followWhile(t, (app) => app.discover.unfollowCreator(creator(1).id))
+  assert.deepEqual(end, { status: 409, listed: ['Secret Creator 2'] })
+})
+
+test('a waiting follow goes on when another creator is unfollowed', async (t) => {
+  const end = await followWhile(t, (app) => app.discover.unfollowCreator(creator(2).id))
+  assert.equal(end.status, 200)
+  assert.equal(end.listed.length, 1)
+})
+
+const unreadable = { ...creator(7), url: null, note: 'kept as it is' }
+const mixedList = { version: 1, creators: [unreadable, creator(1)] }
+
+for (const [where, write] of [
+  ['plain', (app) => writeFileSync(plainFile(app.dir), JSON.stringify(mixedList))],
+  [
+    'sealed',
+    (app, sealed) => {
+      writeFileSync(sealedFile(app.dir), JSON.stringify(sealed))
+      savePlain(app.dir, 2)
+    }
+  ]
+]) {
+  test(`a record of the ${where} list that cannot be read is kept, and never shown`, async (t) => {
+    const app = openDiscover(t)
+    const sealed = app.vault.encryptPayload(mixedList)
+    app.lock()
+    write(app, sealed)
+    app.unlock()
+    const kept = (step) => {
+      const { nonce, ct } = JSON.parse(readFileSync(sealedFile(app.dir), 'utf8'))
+      const saved = app.vault.decryptPayload(nonce, ct).creators
+      assert.deepEqual(
+        saved.filter((c) => c.id === unreadable.id),
+        [unreadable],
+        step
+      )
+      assert.ok(!app.listed().includes(unreadable.name), step)
+    }
+    kept('after the unlock')
+    assert.deepEqual(readableNames(app.dir), [], 'the plain file is gone')
+    await app.discover.followCreator(creator(3))
+    app.discover.unfollowCreator(creator(1).id)
+    kept('after a follow and an unfollow')
+    app.lock()
+    app.unlock()
+    await app.discover.followCreator(creator(4))
+    kept('after a lock and a new follow')
+  })
+}
+
+test('without a vault a record that cannot be read survives a follow', async (t) => {
+  const dir = tempDir(t)
+  writeFileSync(plainFile(dir), JSON.stringify(mixedList))
+  const discover = createDiscover({ storage: dir })
+  await discover.followCreator(creator(2))
+  assert.deepEqual(names(discover.listCreators().creators), [
+    'Secret Creator 1',
+    'Secret Creator 2'
+  ])
+  const saved = JSON.parse(readFileSync(plainFile(dir), 'utf8')).creators
+  assert.deepEqual(
+    saved.filter((c) => c.id === unreadable.id),
+    [unreadable]
+  )
+})
+
 test('with the same creator in both files the sealed record wins', async (t) => {
   const app = openDiscover(t)
   await app.discover.followCreator(creator(1))
@@ -279,6 +372,30 @@ test('a relay whose vault file cannot be read shows and takes no follow', async 
   assert.deepEqual(names(discover.listCreators().creators), [])
   await assert.rejects(discover.followCreator(creator(2)), { status: 503 })
   assert.deepEqual(readableNames(dir), ['discover.json'], 'the list on disk is left alone')
+})
+
+test('a relay shows no follow once a vault file appears that its open node does not hold', async (t) => {
+  const dir = tempDir(t)
+  savePlain(dir, 1)
+  const node = {
+    vaultStatus: () => ({ configured: false, locked: false }),
+    search: () => [],
+    onVaultLock() {},
+    onVaultUnlock() {},
+    onVaultSetup() {}
+  }
+  const discover = await relayDiscover({ storage: dir, state: { node }, ubitConfigDir: dir })
+  discover.nodeOpened(node)
+  const picture = discover.listCreators().creators[0].avatar.split('/').pop()
+
+  writeFileSync(join(dir, 'vault.enc'), '{}')
+  assert.deepEqual(discover.listCreators().creators, [])
+  const { creators, items, errors } = await discover.feed({ refresh: true })
+  assert.deepEqual({ creators, items, errors }, { creators: [], items: [], errors: [] })
+  assert.equal(await discover.thumb(picture), null)
+
+  rmSync(join(dir, 'vault.enc'))
+  assert.deepEqual(names(discover.listCreators().creators), ['Secret Creator 1'], 'nothing is lost')
 })
 
 test('a replaced relay node no longer changes the follow list', async (t) => {

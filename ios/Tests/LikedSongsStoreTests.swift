@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import PearTube
 
@@ -122,6 +123,40 @@ final class LikedSongsStoreTests: XCTestCase {
         }
         XCTAssertTrue(sameStorage(catalog.moviesAndSeries, catalog.moviesAndSeries))
         XCTAssertTrue(sameStorage(catalog.allVideos, catalog.allVideos))
+    }
+
+    @MainActor
+    func testHomeWorksOutContinueWatchingOncePerDraw() throws {
+        let model = AppModel()
+        // Few shows with many episodes: only the continue list reads every episode, so it is most of a draw.
+        model.entries = (0..<60_000).map {
+            let id = String(format: "imdb:tt%07d:s01e%03d", $0 / 300, $0 % 300 + 1)
+            return MediaEntry(key: "e\($0)", mediaID: id, title: "Show \($0 / 300)", size: 1, local: true)
+        }
+        model.history = [
+            "e1": WatchProgress(positionMs: 600_000, durationMs: 6_000_000, updatedAt: 1),
+            "e900": WatchProgress(positionMs: 600_000, durationMs: 6_000_000, updatedAt: 2)
+        ]
+        _ = (model.catalog.allVideos, model.catalog.moviesAndSeries)
+        XCTAssertEqual(model.continueVideos.map(\.entry.key), ["e900", "e1"])
+
+        let clock = ContinuousClock()
+        func best(_ work: () -> Void) -> Duration { (0..<3).map { _ in clock.measure(work) }.min()! }
+        let once = best { _ = model.continueVideos }
+        // SwiftUI draws only in a window on a scene. The tests run inside the app, so there is one.
+        let window = UIWindow(windowScene: try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene))
+        defer { window.isHidden = true }
+        window.isHidden = false
+        let draw = best {
+            window.rootViewController = UIHostingController(
+                rootView: HomeScreen(model: model, music: model.music, onNavigate: { _ in })
+            )
+            window.layoutIfNeeded()
+        }
+        print("Home draw / one continue list: \(draw / once)")
+        XCTAssertGreaterThan(draw, once * 0.8, "Home did not draw")
+        // Home shows the list in several places. A draw that works it out for each of them costs five times `once`.
+        XCTAssertLessThan(draw, once * 3)
     }
 
     func testSongCollectionReducerToggleRestoreAndRecent() {

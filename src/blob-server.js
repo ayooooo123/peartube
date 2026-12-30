@@ -122,12 +122,15 @@ export function createBlobRangeServer(store, opts = {}) {
         .map((rec) => rec.position)
     },
     // Where a trim may start: the earliest player or, between two requests of one player, where the last one stopped.
-    // An arriving request may still be refused: it can only hold the trim back. Without a player: null.
+    // A request without data yet may wait for good: it can only hold the trim back. Without a player: null.
     trimPosition(hex) {
-      const live = [...activeStreams].some((rec) => rec.hex === hex && rec.plays)
-      const stopped = live ? undefined : stoppedAt.get(hex)?.position
-      if (!live && stopped === undefined) return null
-      return { position: Math.min(stopped ?? Infinity, ...server.readPositions(hex)), live }
+      const last = stoppedAt.get(hex)
+      const live = [...activeStreams].some(
+        (rec) => rec.hex === hex && rec.plays && (rec.fed || !last)
+      )
+      if (!live && !last) return null
+      const stopped = live ? Infinity : last.position
+      return { position: Math.min(stopped, ...server.readPositions(hex)), live }
     },
     forgetPosition(hex) {
       stoppedAt.delete(hex)
@@ -482,6 +485,7 @@ export function createBlobRangeServer(store, opts = {}) {
       // Also of a look at the end: it can only hold a trim back.
       position: info.probe ? undefined : start,
       turn: info.request.turn,
+      fed: false,
       abort: () => cleanup(true)
     }
     activeStreams.add(streamRec)
@@ -496,8 +500,10 @@ export function createBlobRangeServer(store, opts = {}) {
       const last = stoppedAt.get(hex)
       const goesOn = last?.position === start && last.start < start
       if (turn < last?.turn && position > last.position && !goesOn) return
-      if (streamRec.plays || plays())
-        stoppedAt.set(hex, { start, position, turn: Math.max(turn, last?.turn || 0) })
+      if (!streamRec.plays && !plays()) return
+      stoppedAt.delete(hex) // the newest film goes last
+      stoppedAt.set(hex, { start, position, turn: Math.max(turn, last?.turn || 0) })
+      if (stoppedAt.size > 500) stoppedAt.delete(stoppedAt.keys().next().value)
     }
     advanceWindow()
 
@@ -505,6 +511,7 @@ export function createBlobRangeServer(store, opts = {}) {
       chunksRead++
       served += chunk.byteLength
       streamRec.turn = ++turns
+      streamRec.fed = true
       // The ceiling keeps a window around `position` and trims behind it when one film alone exceeds the budget.
       if (!info.probe) streamRec.position = start + served
       if (streamRec.plays) progress.set(hex, Math.max(progress.get(hex) || 0, streamRec.position))

@@ -2628,7 +2628,11 @@ async function prepareSeekHintData (clusterOff, relPos, seq, preFetch = null) {
   }
   const needEnd = Math.min(streamLen, clusterOff + Math.max(64 * 1024, relPos + 8 * 1024))
   const minStreamReadyEnd = Math.min(streamLen, clusterOff + 64 * 1024)
-  if (seekPrewarm && clusterOff >= seekPrewarm.start && clusterOff < seekPrewarm.end) {
+  // The first read after a click shows the relay where the viewer is, but not in the last part of the film
+  // (src/stream-trim.js). So a hover that reaches into it from before is not used: the click reads from its landing.
+  const lastPart = streamLen - Math.min(16 * 1024 * 1024, Math.floor(streamLen * 0.1))
+  const hidesPlace = clusterOff < lastPart && seekPrewarm?.end >= lastPart
+  if (seekPrewarm && !hidesPlace && clusterOff >= seekPrewarm.start && clusterOff < seekPrewarm.end) {
     const sp = seekPrewarm
     if (sp.ready) {
       dropPreFetch()

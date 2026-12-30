@@ -365,15 +365,27 @@ const httpPlays = {
     onClear(await read(0, 400))
     return { needed: 8 + 64, trimmed: true }
   },
-  'a player that closes before any data stops the trim, also beside a look at the end': async (
-    tv
-  ) => {
+  'a request that waits for its first data gives nothing back, also beside a look at the end':
+    async (tv) => {
+      const close = await tv.read(0, 100)
+      await close()
+      await dropBlock(tv)
+      await tv.read(-32, 1)
+      await openWithoutData(tv, `${300 * BLOB_BLOCK_SIZE}-`)
+      return { needed: 100, missing: 1, trimmed: true }
+    },
+  'a seek forward that is refused makes room for its next try': async (tv) => {
     const close = await tv.read(0, 100)
     await close()
-    await dropBlock(tv)
-    await tv.read(-32, 1)
-    tv.onClear(await openWithoutData(tv, `${300 * BLOB_BLOCK_SIZE}-`))
-    return { needed: 8 + 64, missing: 1, trimmed: true }
+    await withoutBlock(tv, async (range) => {
+      tv.disk.free = 900 * MiB
+      const cut = tv.connect()
+      await askWithoutRoom(tv.node, tv.film, range)
+      cut()
+    })
+    const { position } = tv.node.blobServer.trimPosition(tv.film.blobs)
+    assert.equal(position, 300 * BLOB_BLOCK_SIZE, 'the place it asked for')
+    return { needed: 300, trimmed: true }
   }
 }
 for (const [what, run] of Object.entries(httpPlays)) {
@@ -658,10 +670,12 @@ test('a click after the hover moves the place', { timeout: 60_000 }, async (t) =
   assert.ok(place() >= player.place, `the viewer is at ${place()}`)
 })
 
-// The hovered part serves the click, so the relay hears of it with the next read. A known limit: in the last 16 MiB
-// that read counts as a look at the index, and playback stops at the cap until something else makes room.
+// The hovered part serves the click, so the relay hears of it with the next read. Where that read would start in the
+// last 16 MiB it counts as a look at the index, so a click before them reads from its landing. A known limit: after a
+// click inside them playback stops at the cap until something else makes room.
 for (const [where, at] of [
   ['before the last part makes room', 400],
+  ['that reaches into the last part makes room', 476],
   ['in the last part makes no room', 484]
 ]) {
   test(`a click on a finished hover ${where}`, { timeout: 180_000 }, async (t) => {
@@ -690,13 +704,14 @@ for (const [where, at] of [
       await node.enforceCacheCeiling()
     }
     const watched = (await held(node, film)) - (await held(node, film, 256))
-    const next = await held(node, film, at + 8)
-    if (at === 400) {
+    if (at < 480) {
       assert.ok(watched < 256, 'the part that was watched makes room')
-      assert.ok(next > 0, 'the film goes on')
+      // The next request of a player: the one in this test takes no block as whole and asks for the first one again.
+      const next = `${(at + 8) * BLOB_BLOCK_SIZE}-${(at + 12) * BLOB_BLOCK_SIZE - 1}`
+      assert.equal(await ask(node, film, next), 4 * BLOB_BLOCK_SIZE, 'the film goes on')
     } else {
       assert.equal(watched, 256, 'nothing is given back')
-      assert.equal(next, 0, 'the film waits')
+      assert.equal(await held(node, film, at + 8), 0, 'the film waits')
     }
     assert.equal(await held(node, unfinished), 24, 'the save stays')
   })

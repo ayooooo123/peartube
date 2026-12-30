@@ -30,7 +30,13 @@ enum VaultKeychainError: LocalizedError {
 
 /// Makes the vault of this device around a new Keychain key.
 enum VaultEnrollment {
-    /// `configured` is the engine's answer, nil when it gives none. `saveKey` replaces the key stored before.
+    private struct Refused: LocalizedError {
+        let errorDescription: String?
+    }
+
+    /// `configured` is the engine's answer, nil when it gives none. `saveKey` replaces the key stored before, so it
+    /// needs proof that there is no vault. A stored key alone is no sign of one: it outlives a deleted app.
+    /// A failed setup can have saved the vault, and then the new key is the one that opens it.
     @MainActor
     static func run<T>(
         configured: () async -> Bool?,
@@ -39,11 +45,17 @@ enum VaultEnrollment {
         setup: () async throws -> T,
         deleteKey: () -> Void
     ) async throws -> T {
+        guard let found = await configured() else {
+            throw Refused(errorDescription: "PearTube could not check the vault on this device. Nothing was changed. Try again.")
+        }
+        if found || vaultFileExists() {
+            throw Refused(errorDescription: "This device already has a vault. Nothing was changed.")
+        }
         try saveKey()
         do {
             return try await setup()
         } catch {
-            deleteKey()
+            if await configured() == false, !vaultFileExists() { deleteKey() }
             throw error
         }
     }

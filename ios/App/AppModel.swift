@@ -4607,6 +4607,7 @@ final class AppModel: ObservableObject {
             notice = "Vault encrypted and protected with \(VaultKeychain.biometryLabel)"
             await refresh()
         } catch {
+            await refreshVaultStatus()
             vaultError = error.localizedDescription
         }
     }

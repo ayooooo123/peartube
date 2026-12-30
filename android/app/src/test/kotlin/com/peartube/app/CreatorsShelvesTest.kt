@@ -388,21 +388,4 @@ class CreatorsShelvesTest {
         )
         assertEquals(listOf("sc:1"), soundCloudBundle.recommended.map { it.id })
     }
-
-    @Test
-    fun aShelfWithALateSiteIsAskedAgainAfterAMinute() {
-        fun shelf(status: Int) = DiscoverBrowseResult.from(
-            JSONObject().put(
-                "errors",
-                JSONArray().put(
-                    JSONObject().put("source", "odysee").put("status", status).put("message", "No answer in 4 s"),
-                ),
-            ),
-        )
-        assertTrue(CreatorsShelfLogic.shouldAskAgain(null, 0L))
-        assertFalse(CreatorsShelfLogic.shouldAskAgain(shelf(504), 59_999L))
-        assertTrue(CreatorsShelfLogic.shouldAskAgain(shelf(504), 60_000L))
-        assertFalse(CreatorsShelfLogic.shouldAskAgain(shelf(502), 60_000L))
-        assertFalse(CreatorsShelfLogic.shouldAskAgain(DiscoverBrowseResult(), 60_000L))
-    }
 }

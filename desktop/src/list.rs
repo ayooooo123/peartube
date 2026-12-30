@@ -1293,7 +1293,7 @@ impl PearTube {
             summary_parts.push(plural(tracks_count, "track", "tracks"));
         }
         let summary_line = if summary_parts.is_empty() {
-            "No media announced yet · syncing from peers…".to_string()
+            self.titles_or_loading("No media announced yet · syncing from peers…")
         } else {
             summary_parts.join(" · ")
         };

@@ -6146,6 +6146,13 @@ impl PearTube {
         }
     }
 
+    /// The engine starts again, perhaps on another account. A restart ends an open pairing.
+    pub(crate) fn forget_account(&mut self) {
+        self.identity = None;
+        self.account_sync = AccountSyncStatus::default();
+        self.pair_status = PairStatus::default();
+    }
+
     pub(crate) fn forget_titles(&mut self) {
         self.entries.clear();
         self.catalog = Catalog::default();
@@ -7093,7 +7100,7 @@ impl PearTube {
         }
         self.settings = next_settings.clone();
         self.status = None;
-        self.identity = None;
+        self.forget_account();
         self.forget_titles();
         self.show_list(cx);
 

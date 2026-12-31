@@ -219,7 +219,7 @@ final class WorkerRPCTransport: @unchecked Sendable {
     }
 
     /// Runs one RPC call and fails it as soon as the transport closes.
-    private func call<T>(_ body: @escaping (HRPC) async throws -> T) async throws -> T {
+    fileprivate func call<T>(_ body: @escaping (HRPC) async throws -> T) async throws -> T {
         let rpc = self.hrpc
         let id = UUID()
         do {
@@ -487,13 +487,18 @@ actor MediaAhead {
                         let early = reads[0].early
                         await restart(at: next)
                         if early { continue }
+                        // The player takes 0 bytes as the end of the film and asks no more.
+                        if out.isEmpty, let size, next < size {
+                            throw WorkerError(message: "The read ended before the film's end.")
+                        }
                         break
                     }
                     reads[0].rest = chunk
                 }
             } catch {
                 // An engine that was suspended or closed the film meanwhile ended the early reads. What it says now
-                // counts, so ask again, as if nothing had been asked early.
+                // counts, so ask once more, as if nothing had been asked early. The player hears only of a second
+                // failure.
                 let early = reads.first?.early == true
                 await restart(at: next)
                 if early { continue }
@@ -679,9 +684,10 @@ final class IpcByteSourceBox: @unchecked Sendable {
         lock.unlock()
 
         Task.detached(priority: .userInitiated) {
-            // A closed worker never answers the reads that were asked ahead, not even with an error.
-            if transport.isClosed { return waiter.finish(nil) }
-            waiter.finish(try? await ahead.read(offset: offset, length: outLen, size: size))
+            // As a call, because a worker that dies never ends its open streams, not even with an error.
+            waiter.finish(
+                try? await transport.call { _ in try await ahead.read(offset: offset, length: outLen, size: size) }
+            )
         }
 
         let res = waiter.wait()

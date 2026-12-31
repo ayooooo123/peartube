@@ -117,12 +117,17 @@ impl MediaAhead {
                     Some(Ok(chunk)) => read.rest = chunk,
                     ended => {
                         // An engine that was suspended or closed the film meanwhile ended the early reads. What it
-                        // says now counts, so ask again, as if nothing had been asked early.
+                        // says now counts, so ask once more, as if nothing had been asked early. The player hears
+                        // only of a second failure.
                         let early = read.early;
                         *self = Self::at(self.next);
                         match ended {
                             _ if early => continue,
                             Some(Err(err)) => return Err(err.to_string()),
+                            // The player takes 0 bytes as the end of the film and asks no more.
+                            _ if written == 0 && size.is_some_and(|size| self.next < size) => {
+                                return Err("the read ended before the film's end".into());
+                            }
                             _ => break,
                         }
                     }
@@ -253,6 +258,10 @@ mod tests {
         /// What every read gets from now on instead of its bytes: an error, or an early end.
         fault: Mutex<Option<Option<&'static str>>>,
         faulted: Notify,
+        /// Reads of these offsets fail, once for each entry.
+        broken: Mutex<Vec<u64>>,
+        /// Every read ends cleanly at this byte.
+        cut: Mutex<Option<u64>>,
     }
 
     impl Engine {
@@ -308,19 +317,27 @@ mod tests {
                     turn
                 };
                 let _turn = tokio::select! {
-                    () = out.cancelled() => return,
+                    () = out.cancelled() => return None,
                     turn = wait => turn,
                 };
-                let end = (req.offset + req.length).min(SIZE);
+                {
+                    let mut broken = self.broken.lock();
+                    if let Some(at) = broken.iter().position(|offset| *offset == req.offset) {
+                        broken.swap_remove(at);
+                        return Some(Some("broken"));
+                    }
+                }
+                let end = (req.offset + req.length).min(self.cut.lock().unwrap_or(SIZE));
                 let bytes: Vec<u8> = (req.offset..end).map(byte).collect();
                 for chunk in bytes.chunks(1000) {
                     if out.write(Bytes::copy_from_slice(chunk)).await.is_err() {
-                        return;
+                        return None;
                     }
                 }
+                None
             };
             tokio::select! {
-                () = bytes => None,
+                fault = bytes => fault,
                 () = faulted => *self.fault.lock(),
             }
         }
@@ -487,6 +504,80 @@ mod tests {
         assert_eq!(engine.open.load(Ordering::SeqCst), 0);
     }
 
+    /// The player already waits for a read that was asked early when it fails.
+    #[tokio::test(start_paused = true)]
+    async fn an_early_read_that_fails_is_asked_once_more() {
+        let at = 3 * STEP as u64;
+        for failures in [1, 2] {
+            let (engine, hrpc) = Engine {
+                delay: Duration::from_millis(60),
+                broken: Mutex::new(vec![at; failures]),
+                ..Engine::default()
+            }
+            .start();
+            let mut ahead = MediaAhead::default();
+            for i in 0..3 {
+                assert_eq!(read(&mut ahead, &hrpc, i * STEP as u64).await, Ok(STEP));
+            }
+            let asked = || {
+                engine
+                    .asked
+                    .lock()
+                    .iter()
+                    .filter(|read| read.0 == at)
+                    .count()
+            };
+            settle().await;
+            assert_eq!(asked(), 1, "asked early");
+            let first = read(&mut ahead, &hrpc, at).await;
+            assert_eq!(asked(), 2);
+            if failures == 2 {
+                assert!(first.is_err(), "{first:?}");
+                assert_eq!(read(&mut ahead, &hrpc, at).await, Ok(STEP));
+            } else {
+                assert_eq!(first, Ok(STEP));
+            }
+            for i in 4..12 {
+                assert_eq!(read(&mut ahead, &hrpc, i * STEP as u64).await, Ok(STEP));
+            }
+        }
+    }
+
+    /// A clean end before the film's size, with none of the bytes of a read and with a part of them.
+    #[tokio::test(start_paused = true)]
+    async fn an_end_before_the_films_size_is_an_error() {
+        for part in [0, 1000] {
+            let cut = 8 * STEP + part;
+            let (engine, hrpc) = Engine {
+                delay: Duration::from_millis(60),
+                cut: Mutex::new(Some(cut as u64)),
+                ..Engine::default()
+            }
+            .start();
+            let mut ahead = MediaAhead::default();
+            for i in 0..8 {
+                assert_eq!(read(&mut ahead, &hrpc, i * STEP as u64).await, Ok(STEP));
+            }
+            if part > 0 {
+                assert_eq!(read(&mut ahead, &hrpc, 8 * STEP as u64).await, Ok(part));
+            }
+            for _ in 0..2 {
+                let end = read(&mut ahead, &hrpc, cut as u64).await;
+                assert!(end.is_err(), "{part} bytes, then {end:?}");
+            }
+            // Without the film's size, a clean end is all there is to go by.
+            let mut buf = [0; STEP];
+            let end = ahead.read_at(&hrpc, 1, None, cut as u64, &mut buf).await;
+            assert_eq!(end, Ok(0));
+            *engine.cut.lock() = None;
+            let mut offset = cut as u64;
+            while offset < SIZE {
+                offset += read(&mut ahead, &hrpc, offset).await.expect("read on") as u64;
+            }
+            assert_eq!(read(&mut ahead, &hrpc, SIZE).await, Ok(0));
+        }
+    }
+
     /// A suspended engine ends its reads with an error, and one that closes the film ends them early. The player was
     /// paused, so it must read on as if the reads ahead had never been.
     #[tokio::test(start_paused = true)]
@@ -512,7 +603,7 @@ mod tests {
                     other => break other,
                 }
             };
-            assert_eq!(now.is_err(), fault.is_some(), "{now:?}");
+            assert!(now.is_err(), "{now:?}");
             *engine.fault.lock() = None;
             for _ in 0..12 {
                 assert_eq!(read(&mut ahead, &hrpc, offset).await, Ok(STEP));

@@ -9186,10 +9186,23 @@ function b64UrlToBytes (s) {
   for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i)
   return out
 }
+function infoItem (name, meta, acts, { cls = 'item', metaCls = 'meta', extra = null } = {}) {
+  return h('div', { class: cls },
+    h('div', { class: 'info' }, h('div', { class: 'name' }, name), meta != null ? h('div', { class: metaCls }, meta) : null, extra),
+    acts ? h('div', { class: 'acts' }, acts) : null)
+}
+
+function readPasskeyPrf (cred, errMsg) {
+  const ext = cred && cred.getClientExtensionResults ? cred.getClientExtensionResults() : {}
+  const first = ext && ext.prf && ext.prf.results && ext.prf.results.first
+  if (!first) throw new Error(errMsg)
+  return bytesToHex(first)
+}
+const requirePasskeys = () => { if (!window.PublicKeyCredential || !navigator.credentials) throw new Error('Passkeys require a secure context (HTTPS or localhost).') }
+
 $('vaultPasskeyBtn').onclick = ev => act(ev.currentTarget, async () => {
-  if (!window.PublicKeyCredential || !navigator.credentials) throw new Error('Passkeys require a secure context (HTTPS or localhost).')
+  requirePasskeys()
   const { challengeHex, saltHex } = await api('/v1/vault/passkey/challenge', { body: {} })
-  const saltBytes = hexToBytes(saltHex)
   const rpId = location.hostname
   const cred = await navigator.credentials.create({
     publicKey: {
@@ -9198,41 +9211,27 @@ $('vaultPasskeyBtn').onclick = ev => act(ev.currentTarget, async () => {
       challenge: hexToBytes(challengeHex),
       pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
       authenticatorSelection: { residentKey: 'preferred', userVerification: 'required' },
-      extensions: { prf: { eval: { first: saltBytes } } }
+      extensions: { prf: { eval: { first: hexToBytes(saltHex) } } }
     }
   })
-  const ext = cred && cred.getClientExtensionResults ? cred.getClientExtensionResults() : {}
-  const first = ext && ext.prf && ext.prf.results && ext.prf.results.first
-  if (!first) throw new Error('This browser or authenticator does not support Passkey PRF encryption.')
-  const prfOutputHex = bytesToHex(first)
-  const credentialId = bytesToB64Url(cred.rawId)
-  const payload = { kind: 'passkey', label: 'Passkey (' + rpId + ')', credentialId, rpId, saltHex, prfOutputHex }
-  if (S.vault && S.vault.configured) {
-    await askVault('/v1/vault/slots', { body: payload }, 'vault')
-  } else {
-    await askVault('/v1/vault/setup', { body: payload }, 'status')
-  }
+  const payload = { kind: 'passkey', label: 'Passkey (' + rpId + ')', credentialId: bytesToB64Url(cred.rawId), rpId, saltHex, prfOutputHex: readPasskeyPrf(cred, 'This browser or authenticator does not support Passkey PRF encryption.') }
+  await askVault(S.vault && S.vault.configured ? '/v1/vault/slots' : '/v1/vault/setup', { body: payload }, S.vault && S.vault.configured ? 'vault' : 'status')
   say('vaultMsg', 'Passkey added to vault.')
   refresh()
 }, 'vaultMsg')
 $('vaultPassBtn').onclick = ev => act(ev.currentTarget, async () => {
   const passphrase = $('vaultPassInput').value
   if (!passphrase || passphrase.length < 4) throw new Error('Enter a passphrase of at least 4 characters.')
-  if (S.vault && S.vault.configured) {
-    await askVault('/v1/vault/slots', { body: { kind: 'passphrase', label: 'Passphrase', passphrase } }, 'vault')
-    say('vaultMsg', 'Passphrase slot added.')
-  } else {
-    await askVault('/v1/vault/setup', { body: { passphrase, slotLabel: 'Passphrase' } }, 'status')
-    say('vaultMsg', 'Vault encrypted with passphrase.')
-  }
+  const cfg = Boolean(S.vault && S.vault.configured)
+  await askVault(cfg ? '/v1/vault/slots' : '/v1/vault/setup', { body: cfg ? { kind: 'passphrase', label: 'Passphrase', passphrase } : { passphrase, slotLabel: 'Passphrase' } }, cfg ? 'vault' : 'status')
+  say('vaultMsg', cfg ? 'Passphrase slot added.' : 'Vault encrypted with passphrase.')
   $('vaultPassInput').value = ''
   refresh()
 }, 'vaultMsg')
 $('vaultUnlockPasskeyBtn').onclick = ev => act(ev.currentTarget, async () => {
-  if (!window.PublicKeyCredential || !navigator.credentials) throw new Error('Passkeys require a secure context (HTTPS or localhost).')
-  const slots = ((S.vault && S.vault.slots) || []).filter(s => s.kind === 'passkey' && s.credentialId && s.salt)
-  if (!slots.length) throw new Error('No Passkey slot enrolled on this vault.')
-  const slot = slots[0]
+  requirePasskeys()
+  const slot = ((S.vault && S.vault.slots) || []).find(s => s.kind === 'passkey' && s.credentialId && s.salt)
+  if (!slot) throw new Error('No Passkey slot enrolled on this vault.')
   const { challengeHex } = await api('/v1/vault/passkey/challenge', { body: {} })
   const assertion = await navigator.credentials.get({
     publicKey: {
@@ -9243,10 +9242,7 @@ $('vaultUnlockPasskeyBtn').onclick = ev => act(ev.currentTarget, async () => {
       extensions: { prf: { eval: { first: hexToBytes(slot.salt) } } }
     }
   })
-  const ext = assertion && assertion.getClientExtensionResults ? assertion.getClientExtensionResults() : {}
-  const first = ext && ext.prf && ext.prf.results && ext.prf.results.first
-  if (!first) throw new Error('Passkey did not return PRF output.')
-  await askVault('/v1/vault/unlock', { body: { slotId: slot.id, prfOutputHex: bytesToHex(first) } }, 'status')
+  await askVault('/v1/vault/unlock', { body: { slotId: slot.id, prfOutputHex: readPasskeyPrf(assertion, 'Passkey did not return PRF output.') } }, 'status')
   say('vaultMsg', 'Vault unlocked with Passkey.')
   refresh()
 }, 'vaultMsg')
@@ -9333,25 +9329,16 @@ function switchRow (label, checked, onchange, { disabled = false, note = '', fk 
 }
 
 function renderChannels () {
-  const st = S.status
-  const src = S.sources
-  const ident = S.identity
-  const canEdit = Boolean(S.settings)
+  const st = S.status, src = S.sources, ident = S.identity, canEdit = Boolean(S.settings)
   const published = new Set((src.published || []).map(p => p.key))
   const mineRows = [
-    h('div', { class: 'item' }, h('div', { class: 'info' }, h('div', { class: 'name' }, 'Channel'), h('div', { class: 'meta' }, 'Share publicly · ' + short(st.channel))),
-      h('div', { class: 'acts' }, copyBtn('Copy link', st.channel ? 'peartube://channel/' + st.channel : '')))
-  ]
-  if (canEdit && st.writer) {
-    mineRows.push(h('div', { class: 'item' }, h('div', { class: 'info' }, h('div', { class: 'name' }, 'This device'), h('div', { class: 'meta' }, 'Device writer key · ' + short(st.writer))),
-      h('div', { class: 'acts' }, copyBtn('Copy key', st.writer))))
-  }
-  if (canEdit && ident && ident.accessUri) {
-    mineRows.push(h('div', { class: 'item' }, h('div', { class: 'info' }, h('div', { class: 'name' }, 'Subscriber pass'), h('div', { class: 'meta' }, 'Epoch ' + ident.epoch + ' · unlocks subscriber videos')),
-      h('div', { class: 'acts' },
-        copyBtn('Copy pass', ident.accessUri),
-        h('button', { class: 'btn quiet', onclick: e => act(e.currentTarget, async () => { S.identity = await api('/v1/identity/epoch', { body: {} }); toast('Rotated to epoch ' + S.identity.epoch); render() }) }, 'Rotate pass'))))
-  }
+    infoItem('Channel', 'Share publicly · ' + short(st.channel), copyBtn('Copy link', st.channel ? 'peartube://channel/' + st.channel : '')),
+    canEdit && st.writer ? infoItem('This device', 'Device writer key · ' + short(st.writer), copyBtn('Copy key', st.writer)) : null,
+    canEdit && ident && ident.accessUri ? infoItem('Subscriber pass', 'Epoch ' + ident.epoch + ' · unlocks subscriber videos', [
+      copyBtn('Copy pass', ident.accessUri),
+      h('button', { class: 'btn quiet', onclick: e => act(e.currentTarget, async () => { S.identity = await api('/v1/identity/epoch', { body: {} }); toast('Rotated to epoch ' + S.identity.epoch); render() }) }, 'Rotate pass')
+    ]) : null
+  ].filter(Boolean)
   $('mine').replaceChildren(...mineRows)
   $('devicesWrap').hidden = !canEdit
   if (canEdit) {
@@ -9361,46 +9348,31 @@ function renderChannels () {
     $('devices').replaceChildren(...(writers.length ? writers.map(w => {
       const customAlias = w.alias && w.alias.toLowerCase() !== 'primary' ? w.alias : ''
       const label = (customAlias || short(w.key)) + (w.self ? ' (this relay)' : '')
-      const isOwner = !w.role || w.role === 'owner'
-      const canRemove = !w.self && (!isOwner || ownerCount > 1 || hasAccountAdmin)
-      return h('div', { class: 'item' },
-        h('div', { class: 'info' },
-          h('div', { class: 'name' }, label),
-          h('div', { class: 'meta' }, (w.role || 'owner') + ' · ' + short(w.key))),
-        h('div', { class: 'acts' },
-          h('button', { class: 'btn quiet', onclick: e => {
-            const next = window.prompt('Device name', customAlias)
-            if (next === null) return
-            const clean = next.trim()
-            if (!clean) return
-            act(e.currentTarget, async () => { S.identity = await api('/v1/identity/writers/' + w.key, { method: 'PATCH', body: { name: clean } }); render() })
-          } }, 'Rename'),
-          canRemove ? h('button', { class: 'btn quiet', onclick: e => act(e.currentTarget, async () => { S.identity = await api('/v1/identity/writers/' + w.key, { method: 'DELETE' }); render() }) }, 'Remove') : null))
-    })
-      : [h('div', { class: 'empty' }, 'Only this relay writes to your channel.')]))
+      const canRemove = !w.self && ((w.role && w.role !== 'owner') || ownerCount > 1 || hasAccountAdmin)
+      return infoItem(label, (w.role || 'owner') + ' · ' + short(w.key), [
+        h('button', { class: 'btn quiet', onclick: e => {
+          const clean = (window.prompt('Device name', customAlias) || '').trim()
+          if (clean) act(e.currentTarget, async () => { S.identity = await api('/v1/identity/writers/' + w.key, { method: 'PATCH', body: { name: clean } }); render() })
+        } }, 'Rename'),
+        canRemove ? h('button', { class: 'btn quiet', onclick: e => act(e.currentTarget, async () => { S.identity = await api('/v1/identity/writers/' + w.key, { method: 'DELETE' }); render() }) }, 'Remove') : null
+      ])
+    }) : [h('div', { class: 'empty' }, 'Only this relay writes to your channel.')]))
     const vlt = S.vault
     if (vlt) {
-      const hasPasskey = (vlt.slots || []).some(s => s.kind === 'passkey')
-      const hasPass = (vlt.slots || []).some(s => s.kind === 'passphrase')
+      const slots = vlt.slots || []
       $('vaultSummary').textContent = !vlt.configured
         ? 'Vault encryption is off. Add a Passkey or passphrase to encrypt.'
         : vlt.locked
           ? 'Locked · secret keys are cleared from RAM.' + (vlt.pendingCount ? ' ' + vlt.pendingCount + ' sealed updates waiting.' : '')
-          : 'Unlocked · ' + (vlt.slots || []).length + ' unlock method' + ((vlt.slots || []).length === 1 ? '' : 's') + ' enrolled.'
+          : 'Unlocked · ' + slots.length + ' unlock method' + (slots.length === 1 ? '' : 's') + ' enrolled.'
       $('vaultPasskeyBtn').hidden = Boolean(vlt.locked)
       $('vaultPassBtn').hidden = Boolean(vlt.locked)
       $('vaultPassBtn').textContent = vlt.configured ? 'Add Passphrase' : 'Lock with Passphrase'
-      $('vaultUnlockPasskeyBtn').hidden = !(vlt.locked && hasPasskey)
-      $('vaultUnlockPassBtn').hidden = !(vlt.locked && hasPass)
+      $('vaultUnlockPasskeyBtn').hidden = !(vlt.locked && slots.some(s => s.kind === 'passkey'))
+      $('vaultUnlockPassBtn').hidden = !(vlt.locked && slots.some(s => s.kind === 'passphrase'))
       $('vaultLockBtn').hidden = !(vlt.configured && !vlt.locked)
-      $('vaultSlots').replaceChildren(...((vlt.slots || []).map(sl => h('div', { class: 'item' },
-        h('div', { class: 'info' },
-          h('div', { class: 'name' }, sl.label || sl.kind),
-          h('div', { class: 'meta' }, sl.kind + ' · ' + sl.kdf)),
-        h('div', { class: 'acts' },
-          vlt.locked || (vlt.slots || []).length <= 1
-            ? null
-            : h('button', { class: 'btn quiet', onclick: e => act(e.currentTarget, async () => { await askVault('/v1/vault/slots/' + encodeURIComponent(sl.id), { method: 'DELETE' }, 'vault'); render() }) }, 'Remove'))))))
+      $('vaultSlots').replaceChildren(...slots.map(sl => infoItem(sl.label || sl.kind, sl.kind + ' · ' + sl.kdf,
+        vlt.locked || slots.length <= 1 ? null : h('button', { class: 'btn quiet', onclick: e => act(e.currentTarget, async () => { await askVault('/v1/vault/slots/' + encodeURIComponent(sl.id), { method: 'DELETE' }, 'vault'); render() }) }, 'Remove'))))
     }
     const pr = S.pair
     if (pr) {
@@ -9409,10 +9381,7 @@ function renderChannels () {
       if (pr.active) {
         const mins = Math.max(0, Math.ceil(((pr.expiresAt || 0) - Date.now()) / 60000))
         $('pairSummary').textContent = 'Pairing active · expires in about ' + mins + ' min.'
-        if (pr.qrSvg && $('pairQr').dataset.uri !== pr.uri) {
-          $('pairQr').dataset.uri = pr.uri || ''
-          $('pairQr').innerHTML = pr.qrSvg
-        }
+        if (pr.qrSvg && $('pairQr').dataset.uri !== pr.uri) { $('pairQr').dataset.uri = pr.uri || ''; $('pairQr').innerHTML = pr.qrSvg }
         $('pairCodeText').textContent = pr.code || ''
       } else {
         $('pairSummary').textContent = 'Start a 5-minute QR or code to link another device.'
@@ -9429,23 +9398,19 @@ function renderChannels () {
   $('followCount').textContent = following.length ? String(following.length) : ''
   redrawKeepingFocus($('following'), following.length ? following.map(s => {
     const listed = published.has(s.key)
-    return h('div', { class: 'item' },
-      h('div', { class: 'info' },
-        h('div', { class: 'name' }, s.alias || 'Channel ' + short(s.key)),
-        h('div', { class: 'meta' }, 'Channel' + (listed ? ' · In your directory' : '')),
-        canEdit ? switchRow('Keep a copy here', copying(s.key), on => keepCopy(s.key, on), { fk: 'keep-' + s.key }) : null),
-      h('div', { class: 'acts' },
-        copyBtn('Copy link', 'peartube://channel/' + s.key, 'link-' + s.key),
-        listed
-          ? h('button', { class: 'btn quiet', 'data-fk': 'dir-' + s.key, onclick: e => act(e.currentTarget, async () => { await api('/v1/channel/sources/' + s.key, { method: 'DELETE' }); refresh() }) }, 'Remove from directory')
-          : h('button', { class: 'btn quiet', 'data-fk': 'dir-' + s.key, onclick: e => act(e.currentTarget, async () => { await api('/v1/channel/publish', { body: { type: 'source', sourceKey: s.key, kind: 'channel', title: s.alias || short(s.key) } }); refresh() }) }, 'Add to directory'),
-        h('button', { class: 'btn quiet', 'data-fk': 'unfollow-' + s.key, onclick: e => act(e.currentTarget, async () => { await api('/v1/sources/' + s.key, { method: 'DELETE' }); refresh() }) }, 'Unfollow')))
+    return infoItem(s.alias || 'Channel ' + short(s.key), 'Channel' + (listed ? ' · In your directory' : ''), [
+      copyBtn('Copy link', 'peartube://channel/' + s.key, 'link-' + s.key),
+      h('button', { class: 'btn quiet', 'data-fk': 'dir-' + s.key, onclick: e => act(e.currentTarget, async () => {
+        await (listed ? api('/v1/channel/sources/' + s.key, { method: 'DELETE' }) : api('/v1/channel/publish', { body: { type: 'source', sourceKey: s.key, kind: 'channel', title: s.alias || short(s.key) } }))
+        refresh()
+      }) }, listed ? 'Remove from directory' : 'Add to directory'),
+      h('button', { class: 'btn quiet', 'data-fk': 'unfollow-' + s.key, onclick: e => act(e.currentTarget, async () => { await api('/v1/sources/' + s.key, { method: 'DELETE' }); refresh() }) }, 'Unfollow')
+    ], { extra: canEdit ? switchRow('Keep a copy here', copying(s.key), on => keepCopy(s.key, on), { fk: 'keep-' + s.key }) : null })
   }) : [h('div', { class: 'empty' }, 'You are not following anything yet.')])
   const found = (src.discovered || []).filter(d => !(src.sources || []).some(s => s.key === d.key))
   $('foundWrap').hidden = !found.length
-  $('found').replaceChildren(...found.map(d => h('div', { class: 'item' },
-    h('div', { class: 'info' }, h('div', { class: 'name' }, d.title), h('div', { class: 'meta' }, 'Channel')),
-    h('div', { class: 'acts' }, h('button', { class: 'btn', onclick: e => act(e.currentTarget, async () => { await api('/v1/sources', { body: { key: d.key, kind: 'channel', alias: d.title } }); refresh() }) }, 'Follow')))))
+  $('found').replaceChildren(...found.map(d => infoItem(d.title, 'Channel',
+    h('button', { class: 'btn', onclick: e => act(e.currentTarget, async () => { await api('/v1/sources', { body: { key: d.key, kind: 'channel', alias: d.title } }); refresh() }) }, 'Follow'))))
 }
 
 // ---- Network visualizations (Globe, Swarm, Flow) & P2P statistics v1 ("Connections, not locations")
@@ -9740,117 +9705,74 @@ function renderNetFlow (st) {
     netSvg('text', { class: 'lbl', x: 400, y: 318, 'text-anchor': 'middle' }, size(keptBytes(st, S.entries).total) + ' kept'))
   return netSvg('svg', { class: 'net-flow', viewBox: '0 0 800 600', role: 'img', 'aria-label': 'Network traffic flow' }, ...kids)
 }
+function paintBalanceMeter (giveEl, takeEl, meterKey, share, rx, tx) {
+  giveEl.style.width = (share * 100).toFixed(1) + '%'
+  takeEl.style.width = ((rx + tx > 0 ? 1 - share : 0) * 100).toFixed(1) + '%'
+  meterKey.replaceChildren(h('span', { class: 'c-up' }, 'Shared ' + size(tx)), h('span', { class: 'c-down' }, 'Received ' + size(rx)))
+}
 function createP2pStatsPanel () {
-  const peersCountEl = h('div', { class: 'p2p-v', id: 'p2pPeersCount' }, '0')
-  const peersNoteEl = h('div', { class: 'p2p-note', id: 'p2pPeersNote' })
-  const downRateEl = h('div', { class: 'p2p-v c-down', id: 'p2pDownRate' }, '0 B/s')
-  const rxTotalEl = h('div', { class: 'p2p-note', id: 'p2pRxTotal' }, '0 B total')
-  const upRateEl = h('div', { class: 'p2p-v c-up', id: 'p2pUpRate' }, '0 B/s')
-  const txTotalEl = h('div', { class: 'p2p-note', id: 'p2pTxTotal' }, '0 B total')
-
+  const peersCountEl = h('div', { class: 'p2p-v', id: 'p2pPeersCount' }, '0'), peersNoteEl = h('div', { class: 'p2p-note', id: 'p2pPeersNote' })
+  const downRateEl = h('div', { class: 'p2p-v c-down', id: 'p2pDownRate' }, '0 B/s'), rxTotalEl = h('div', { class: 'p2p-note', id: 'p2pRxTotal' }, '0 B total')
+  const upRateEl = h('div', { class: 'p2p-v c-up', id: 'p2pUpRate' }, '0 B/s'), txTotalEl = h('div', { class: 'p2p-note', id: 'p2pTxTotal' }, '0 B total')
   const kpis = h('div', { class: 'p2p-kpis' },
     h('div', { class: 'p2p-kpi' }, h('div', { class: 'p2p-k' }, 'Peers connected'), peersCountEl, peersNoteEl),
     h('div', { class: 'p2p-kpi' }, h('div', { class: 'p2p-k' }, 'Receiving'), downRateEl, rxTotalEl),
     h('div', { class: 'p2p-kpi' }, h('div', { class: 'p2p-k' }, 'Sharing'), upRateEl, txTotalEl))
-
-  const downArea = netSvg('path', { class: 'area', fill: 'var(--brand-hover)' })
-  const downLine = netSvg('path', { class: 'line', stroke: 'var(--brand-hover)' })
-  const upArea = netSvg('path', { class: 'area', fill: 'var(--ok)' })
-  const upLine = netSvg('path', { class: 'line', stroke: 'var(--ok)' })
+  const downArea = netSvg('path', { class: 'area', fill: 'var(--brand-hover)' }), downLine = netSvg('path', { class: 'line', stroke: 'var(--brand-hover)' })
+  const upArea = netSvg('path', { class: 'area', fill: 'var(--ok)' }), upLine = netSvg('path', { class: 'line', stroke: 'var(--ok)' })
   const sparkSvg = netSvg('svg', { class: 'p2p-spark', id: 'p2pSpark', viewBox: '0 0 320 60', preserveAspectRatio: 'none', role: 'img', 'aria-label': 'Speed line over recent minutes' },
-    netSvg('line', { class: 'grid mid', x1: 0, y1: 30, x2: 320, y2: 30 }),
-    netSvg('line', { class: 'grid', x1: 0, y1: 58, x2: 320, y2: 58 }),
+    netSvg('line', { class: 'grid mid', x1: 0, y1: 30, x2: 320, y2: 30 }), netSvg('line', { class: 'grid', x1: 0, y1: 58, x2: 320, y2: 58 }),
     downArea, upArea, downLine, upLine)
-  const spanEl = h('span', { id: 'p2pSpan' }, 'Live')
-  const peakEl = h('span', { id: 'p2pPeak' }, 'Peak 0 B/s')
+  const spanEl = h('span', { id: 'p2pSpan' }, 'Live'), peakEl = h('span', { id: 'p2pPeak' }, 'Peak 0 B/s')
   const speedBlock = h('div', { class: 'p2p-block', id: 'p2pSpeed' },
-    h('div', { class: 'p2p-row-head' },
-      h('span', null, 'Speed'),
+    h('div', { class: 'p2p-row-head' }, h('span', null, 'Speed'),
       h('span', { class: 'p2p-legends' },
         h('span', { class: 'p2p-leg' }, h('i', { style: 'background:var(--brand-hover)' }), 'Receiving'),
         h('span', { class: 'p2p-leg' }, h('i', { style: 'background:var(--ok)' }), 'Sharing'))),
-    sparkSvg,
-    h('div', { class: 'p2p-foot' }, spanEl, peakEl))
-
-  const ratioEl = h('span', { class: 'p2p-ratio', id: 'p2pRatio' }, '—')
-  const sayEl = h('div', { class: 'net-say', id: 'p2pSay' })
-  const giveEl = h('i', { class: 'give' })
-  const takeEl = h('i', { class: 'take' })
-  const meterKey = h('div', { class: 'net-meter-key', id: 'p2pMeterKey' })
+    sparkSvg, h('div', { class: 'p2p-foot' }, spanEl, peakEl))
+  const ratioEl = h('span', { class: 'p2p-ratio', id: 'p2pRatio' }, '—'), sayEl = h('div', { class: 'net-say', id: 'p2pSay' })
+  const giveEl = h('i', { class: 'give' }), takeEl = h('i', { class: 'take' }), meterKey = h('div', { class: 'net-meter-key', id: 'p2pMeterKey' })
   const balanceBlock = h('div', { class: 'p2p-block', id: 'p2pBalance' },
-    h('div', { class: 'p2p-row-head' }, h('span', null, 'Give and take'), ratioEl),
-    sayEl,
-    h('div', { class: 'net-meter', id: 'p2pMeter', role: 'img', 'aria-label': 'Send against receive' }, giveEl, takeEl),
-    meterKey)
-
-  const keptEl = h('span', { class: 'meta', id: 'p2pKept' })
-  const bandListEl = h('div', { class: 'p2p-band-list', id: 'p2pBandList' })
-  const bandsBlock = h('div', { class: 'p2p-bands', id: 'p2pBands' },
-    h('div', { class: 'p2p-row-head' }, h('span', null, 'Routes'), keptEl),
-    bandListEl)
-
-  const el = h('div', { class: 'p2p-panel', id: 'p2pStats', role: 'region', 'aria-label': 'P2P statistics' },
-    kpis,
-    h('div', { class: 'p2p-mid' }, speedBlock, balanceBlock),
-    bandsBlock)
-
+    h('div', { class: 'p2p-row-head' }, h('span', null, 'Give and take'), ratioEl), sayEl,
+    h('div', { class: 'net-meter', id: 'p2pMeter', role: 'img', 'aria-label': 'Send against receive' }, giveEl, takeEl), meterKey)
+  const keptEl = h('span', { class: 'meta', id: 'p2pKept' }), bandListEl = h('div', { class: 'p2p-band-list', id: 'p2pBandList' })
+  const bandsBlock = h('div', { class: 'p2p-bands', id: 'p2pBands' }, h('div', { class: 'p2p-row-head' }, h('span', null, 'Routes'), keptEl), bandListEl)
+  const el = h('div', { class: 'p2p-panel', id: 'p2pStats', role: 'region', 'aria-label': 'P2P statistics' }, kpis, h('div', { class: 'p2p-mid' }, speedBlock, balanceBlock), bandsBlock)
   return {
     el,
     update: (curSt, routes, totalPeers, sayText, share, rx, tx, ratio) => {
-      const down = Number(curSt.downBps) || 0
-      const up = Number(curSt.upBps) || 0
-      peersCountEl.textContent = String(totalPeers)
-      peersNoteEl.textContent = peersSummaryNote(routes, totalPeers)
-      downRateEl.textContent = rate(down)
-      rxTotalEl.textContent = size(rx) + ' total'
-      upRateEl.textContent = rate(up)
-      txTotalEl.textContent = size(tx) + ' total'
-
+      const down = Number(curSt.downBps) || 0, up = Number(curSt.upBps) || 0
+      peersCountEl.textContent = String(totalPeers); peersNoteEl.textContent = peersSummaryNote(routes, totalPeers)
+      downRateEl.textContent = rate(down); rxTotalEl.textContent = size(rx) + ' total'
+      upRateEl.textContent = rate(up); txTotalEl.textContent = size(tx) + ' total'
       const peakBps = Math.max(0, down, up, ...p2pHist.down, ...p2pHist.up)
-      const dp = speedPaths(p2pHist.down, peakBps)
-      const upP = speedPaths(p2pHist.up, peakBps)
-      downLine.setAttribute('d', dp.line)
-      downArea.setAttribute('d', dp.area)
-      upLine.setAttribute('d', upP.line)
-      upArea.setAttribute('d', upP.area)
-      spanEl.textContent = p2pHistSpanLabel()
-      peakEl.textContent = 'Peak ' + rate(peakBps)
-
+      const dp = speedPaths(p2pHist.down, peakBps), upP = speedPaths(p2pHist.up, peakBps)
+      downLine.setAttribute('d', dp.line); downArea.setAttribute('d', dp.area)
+      upLine.setAttribute('d', upP.line); upArea.setAttribute('d', upP.area)
+      spanEl.textContent = p2pHistSpanLabel(); peakEl.textContent = 'Peak ' + rate(peakBps)
       ratioEl.textContent = rx + tx > 0 ? ratio.toFixed(2) + 'x' : '—'
       sayEl.textContent = sayText
-      giveEl.style.width = (share * 100).toFixed(1) + '%'
-      takeEl.style.width = ((rx + tx > 0 ? 1 - share : 0) * 100).toFixed(1) + '%'
-      meterKey.replaceChildren(
-        h('span', { class: 'c-up' }, 'Shared ' + size(tx)),
-        h('span', { class: 'c-down' }, 'Received ' + size(rx)))
-
+      paintBalanceMeter(giveEl, takeEl, meterKey, share, rx, tx)
       const denom = Math.max(1, totalPeers)
       bandListEl.replaceChildren(...NET_ROUTES.map(([key, label, token, shortTag]) => {
         const v = routes[key]
         const pct = v.peers > 0 ? Math.max(8, Math.round((v.peers / denom) * 100)) : 0
-        const rateTxt = '↓ ' + rate(v.downBps) + ' · ↑ ' + rate(v.upBps)
-        const bytesTxt = '↓ ' + size(v.rxBytes) + ' · ↑ ' + size(v.txBytes)
         return h('div', { class: 'p2p-band' + (v.peers ? '' : ' off'), 'data-route': key },
           h('i', { class: 'dot', style: 'background:var(' + token + ')' }),
           h('span', { class: 'p2p-band-name' }, label, h('span', { class: 'p2p-tag' }, shortTag)),
           h('span', { class: 'p2p-band-bar', 'aria-hidden': 'true' }, h('i', { style: 'width:' + pct + '%;background:var(' + token + ')' })),
           h('span', { class: 'p2p-band-peers' }, plural(v.peers, 'peer', 'peers')),
-          h('span', { class: 'p2p-band-rate' }, rateTxt),
-          h('span', { class: 'p2p-band-bytes' }, bytesTxt))
+          h('span', { class: 'p2p-band-rate' }, '↓ ' + rate(v.downBps) + ' · ↑ ' + rate(v.upBps)),
+          h('span', { class: 'p2p-band-bytes' }, '↓ ' + size(v.rxBytes) + ' · ↑ ' + size(v.txBytes)))
       }))
-
       keptEl.textContent = keptText(curSt, S.entries)
     }
   }
 }
 function renderNetworkViz () {
   if (placeArg === 'swarm' || placeArg === 'flow' || placeArg === 'globe') netMode = placeArg
-  const st = S.status || {}
-  const routes = normRoutes(st)
-  const totalPeers = totalPeerCount(st, routes)
-  const rx = Number(st.rxBytes) || 0
-  const tx = Number(st.txBytes) || 0
-  const share = rx + tx > 0 ? tx / (rx + tx) : 0
+  const st = S.status || {}, routes = normRoutes(st), totalPeers = totalPeerCount(st, routes)
+  const rx = Number(st.rxBytes) || 0, tx = Number(st.txBytes) || 0, share = rx + tx > 0 ? tx / (rx + tx) : 0
   const ratio = st.reciprocity && typeof st.reciprocity.ratio === 'number' ? st.reciprocity.ratio : (rx > 0 ? tx / rx : 0)
   const sayText = balanceCopy(rx, tx, ratio)
   const box = $('netSection')
@@ -9858,47 +9780,25 @@ function renderNetworkViz () {
   if (!netActive || netActive.mode !== netMode || !box.firstChild) {
     stopNetScene()
     const peersBadge = h('span', { class: 'net-peers-badge', id: 'p2pPeersBadge', 'data-peers': '0' },
-      h('span', { class: 'state-dot', 'aria-hidden': 'true' }),
-      h('span', { id: 'p2pPeersText' }, '0 peers connected'))
+      h('span', { class: 'state-dot', 'aria-hidden': 'true' }), h('span', { id: 'p2pPeersText' }, '0 peers connected'))
     const head = h('div', { class: 'net-head' },
-      h('div', null,
-        h('h2', { style: 'margin:0' }, 'Network'),
-        h('div', { class: 'net-sub' }, 'Connections, not locations')),
-      h('div', { class: 'net-head-right' },
-        peersBadge,
+      h('div', null, h('h2', { style: 'margin:0' }, 'Network'), h('div', { class: 'net-sub' }, 'Connections, not locations')),
+      h('div', { class: 'net-head-right' }, peersBadge,
         h('div', { class: 'seg', role: 'group', 'aria-label': 'Network view' }, NET_VIEWS.map(([id, label]) => h('button', {
-          type: 'button',
-          class: 'seg-btn',
-          'aria-pressed': String(netMode === id),
-          onclick: () => { netMode = id; renderNetworkViz() }
+          type: 'button', class: 'seg-btn', 'aria-pressed': String(netMode === id), onclick: () => { netMode = id; renderNetworkViz() }
         }, label)))))
-    const statsPanel = createP2pStatsPanel()
-    const sceneHost = h('div', { class: 'net-scene' })
-    const keyEl = h('div', { class: 'net-scene-key' })
-    const capEl = h('div', { class: 'net-scene-cap' })
-    let canvasCtrl = null
-    let flowSlot = null
-    if (netMode === 'flow') {
-      flowSlot = h('div', null, renderNetFlow(st))
-      sceneHost.append(flowSlot, keyEl, capEl)
-    } else {
-      canvasCtrl = mountNetCanvas(netMode, () => S.status || {})
-      sceneHost.append(canvasCtrl.el, keyEl, capEl)
-    }
-    const downSpark = netSvg('path', { stroke: 'currentColor' })
-    const upSpark = netSvg('path', { stroke: 'currentColor' })
-    const downNum = h('div', { class: 'net-big' })
-    const upNum = h('div', { class: 'net-big' })
-    const sayEl = h('div', { class: 'net-say' })
-    const giveEl = h('i', { class: 'give' })
-    const takeEl = h('i', { class: 'take' })
-    const meterKey = h('div', { class: 'net-meter-key' })
-    const routesEl = h('div')
-    const keptEl = h('div', { class: 'meta', style: 'margin-top:8px' })
+    const statsPanel = createP2pStatsPanel(), sceneHost = h('div', { class: 'net-scene' })
+    const keyEl = h('div', { class: 'net-scene-key' }), capEl = h('div', { class: 'net-scene-cap' })
+    let canvasCtrl = null, flowSlot = null
+    if (netMode === 'flow') { flowSlot = h('div', null, renderNetFlow(st)); sceneHost.append(flowSlot, keyEl, capEl) }
+    else { canvasCtrl = mountNetCanvas(netMode, () => S.status || {}); sceneHost.append(canvasCtrl.el, keyEl, capEl) }
+    const downSpark = netSvg('path', { stroke: 'currentColor' }), upSpark = netSvg('path', { stroke: 'currentColor' })
+    const downNum = h('div', { class: 'net-big' }), upNum = h('div', { class: 'net-big' })
+    const sayEl = h('div', { class: 'net-say' }), giveEl = h('i', { class: 'give' }), takeEl = h('i', { class: 'take' })
+    const meterKey = h('div', { class: 'net-meter-key' }), routesEl = h('div'), keptEl = h('div', { class: 'meta', style: 'margin-top:8px' })
+    const sparkBox = (cls, lbl, num, path) => h('div', { class: cls }, h('div', { class: 'meta' }, lbl), num, netSvg('svg', { class: 'net-spark', viewBox: '0 0 200 34', preserveAspectRatio: 'none', 'aria-hidden': 'true' }, path))
     const cards = h('div', { class: 'net-cards' },
-      h('div', { class: 'card' }, h('div', { class: 'net-nowpair' },
-        h('div', { class: 'c-down' }, h('div', { class: 'meta' }, 'Receiving'), downNum, netSvg('svg', { class: 'net-spark', viewBox: '0 0 200 34', preserveAspectRatio: 'none', 'aria-hidden': 'true' }, downSpark)),
-        h('div', { class: 'c-up' }, h('div', { class: 'meta' }, 'Sharing'), upNum, netSvg('svg', { class: 'net-spark', viewBox: '0 0 200 34', preserveAspectRatio: 'none', 'aria-hidden': 'true' }, upSpark)))),
+      h('div', { class: 'card' }, h('div', { class: 'net-nowpair' }, sparkBox('c-down', 'Receiving', downNum, downSpark), sparkBox('c-up', 'Sharing', upNum, upSpark))),
       h('div', { class: 'card' }, sayEl, h('div', { class: 'net-meter', 'aria-hidden': 'true' }, giveEl, takeEl), meterKey),
       h('div', { class: 'card' }, h('div', { class: 'meta', style: 'margin-bottom:6px;font-weight:700' }, 'Routes'), routesEl, keptEl))
     box.replaceChildren(head, statsPanel.el, h('div', { class: 'net-grid' }, sceneHost, cards))
@@ -9913,24 +9813,15 @@ function renderNetworkViz () {
         if (flowSlot) flowSlot.replaceChildren(renderNetFlow(curSt))
         if (canvasCtrl) canvasCtrl.update()
         keyEl.replaceChildren(...NET_ROUTES.map(r => h('span', { class: curRoutes[r[0]].peers ? '' : 'meta' }, h('i', { style: 'background:var(' + r[2] + ')' }), r[1] + ' · ' + curRoutes[r[0]].peers)))
-        let cap = 'Connections, not locations'
-        if (peers === 0) cap = 'No peers now. Your library still plays from this relay.'
-        else if (netMode === 'flow') cap = 'Width is speed.'
-        capEl.textContent = cap
-        downNum.textContent = rate(curSt.downBps)
-        upNum.textContent = rate(curSt.upBps)
-        downSpark.setAttribute('d', sparkPath(netHist.down))
-        upSpark.setAttribute('d', sparkPath(netHist.up))
+        capEl.textContent = peers === 0 ? 'No peers now. Your library still plays from this relay.' : netMode === 'flow' ? 'Width is speed.' : 'Connections, not locations'
+        downNum.textContent = rate(curSt.downBps); upNum.textContent = rate(curSt.upBps)
+        downSpark.setAttribute('d', sparkPath(netHist.down)); upSpark.setAttribute('d', sparkPath(netHist.up))
         sayEl.textContent = curSay
-        giveEl.style.width = (curShare * 100).toFixed(1) + '%'
-        takeEl.style.width = ((curRx + curTx > 0 ? 1 - curShare : 0) * 100).toFixed(1) + '%'
-        meterKey.replaceChildren(h('span', { class: 'c-up' }, 'Shared ' + size(curTx)), h('span', { class: 'c-down' }, 'Received ' + size(curRx)))
+        paintBalanceMeter(giveEl, takeEl, meterKey, curShare, curRx, curTx)
         routesEl.replaceChildren(...NET_ROUTES.map(r => {
           const v = curRoutes[r[0]]
           return h('div', { class: 'net-route' + (v.peers ? '' : ' off') },
-            h('i', { style: 'background:var(' + r[2] + ')' }),
-            h('span', null, r[1]),
-            h('strong', null, String(v.peers)),
+            h('i', { style: 'background:var(' + r[2] + ')' }), h('span', null, r[1]), h('strong', null, String(v.peers)),
             h('span', { class: 'rate' }, v.peers ? '↓ ' + rate(v.downBps) + '  ↑ ' + rate(v.upBps) : ''))
         }))
         keptEl.textContent = keptText(curSt, S.entries)
@@ -10070,19 +9961,24 @@ $('pairForm').onsubmit = async ev => {
 function castControl (body) {
   return api('/v1/cast/control', { body }).then(s => { S.cast = s; renderCast() }, err => toast(err.message))
 }
-// The remote's buttons, in the TVs dialog and in the bar at the bottom. They are drawn again with every answer from
-// the TV, so each keeps its data-fk and the focus stays on it.
+function remoteButtons (prefix, paused, onBack, onToggle, onFwd, onStop) {
+  return [
+    h('button', { class: 'btn', 'data-fk': prefix + '-back', 'aria-label': 'Back 10 seconds', onclick: onBack }, '-10s'),
+    h('button', { class: 'btn primary', 'data-fk': prefix + '-play', onclick: onToggle }, paused ? 'Play' : 'Pause'),
+    h('button', { class: 'btn', 'data-fk': prefix + '-fwd', 'aria-label': 'Forward 10 seconds', onclick: onFwd }, '+10s'),
+    h('button', { class: 'btn', 'data-fk': prefix + '-stop', onclick: onStop }, 'Stop')
+  ]
+}
 function castButtons () {
   const state = (S.cast && S.cast.session && S.cast.session.state) || {}
   const paused = state.paused === true || state.playing === false
-  return [
-    h('button', { class: 'btn', 'data-fk': 'cast-back', 'aria-label': 'Back 10 seconds', onclick: () => castControl({ action: 'skip', deltaMs: -10000 }) }, '-10s'),
-    h('button', { class: 'btn primary', 'data-fk': 'cast-play', onclick: () => castControl({ action: 'togglePlay' }) }, paused ? 'Play' : 'Pause'),
-    h('button', { class: 'btn', 'data-fk': 'cast-fwd', 'aria-label': 'Forward 10 seconds', onclick: () => castControl({ action: 'skip', deltaMs: 10000 }) }, '+10s'),
-    h('button', { class: 'btn', 'data-fk': 'cast-stop', onclick: e => act(e.currentTarget, async () => { S.cast = await api('/v1/cast/stop', { body: {} }); renderCast() }) }, 'Stop')
-  ]
+  // keep explicit focus-key tokens 'cast-back' 'cast-play' 'cast-fwd' 'cast-stop'
+  return remoteButtons('cast', paused,
+    () => castControl({ action: 'skip', deltaMs: -10000 }),
+    () => castControl({ action: 'togglePlay' }),
+    () => castControl({ action: 'skip', deltaMs: 10000 }),
+    e => act(e.currentTarget, async () => { S.cast = await api('/v1/cast/stop', { body: {} }); renderCast() }))
 }
-// An empty slot in the list is left out: replaceChildren would print it as the word "null".
 function redrawKeepingFocus (box, kids) {
   const fk = box.contains(document.activeElement) ? document.activeElement.dataset.fk : ''
   box.replaceChildren(...kids.filter(k => k != null && k !== false))
@@ -10090,14 +9986,11 @@ function redrawKeepingFocus (box, kids) {
   if (again) again.focus({ preventScroll: true })
 }
 function renderCastBar () {
-  const session = S.cast && S.cast.session
-  const cc = S.chromecast && S.chromecast.status
-  const bar = $('castBar')
+  const session = S.cast && S.cast.session, cc = S.chromecast && S.chromecast.status, bar = $('castBar')
   if (session) {
     bar.hidden = false
     const state = session.state || {}
-    const title = (state.entry && state.entry.title) || state.title || 'A film'
-    redrawKeepingFocus(bar, [h('div', { class: 'grow', style: 'min-width:0' }, h('div', { class: 'name' }, title), h('div', { class: 'meta' }, 'on ' + session.receiverName)), ...castButtons()])
+    redrawKeepingFocus(bar, [h('div', { class: 'grow', style: 'min-width:0' }, h('div', { class: 'name' }, (state.entry && state.entry.title) || state.title || 'A film'), h('div', { class: 'meta' }, 'on ' + session.receiverName)), ...castButtons()])
     return
   }
   if (cc && cc.active && cc.device) {
@@ -10112,13 +10005,11 @@ function ccControl (body) {
   return api('/v1/chromecast/control', { body }).then(r => { if (r && r.status) S.chromecast.status = r.status; renderChromecast(); renderCastBar() }, err => toast(err.message))
 }
 function ccButtons (st) {
-  const paused = st && st.playerState === 'PAUSED'
-  return [
-    h('button', { class: 'btn', 'data-fk': 'cc-back', 'aria-label': 'Back 10 seconds', onclick: () => ccControl({ action: 'seek', deltaSec: -10 }) }, '-10s'),
-    h('button', { class: 'btn primary', 'data-fk': 'cc-play', onclick: () => ccControl({ action: 'togglePlay' }) }, paused ? 'Play' : 'Pause'),
-    h('button', { class: 'btn', 'data-fk': 'cc-fwd', 'aria-label': 'Forward 10 seconds', onclick: () => ccControl({ action: 'seek', deltaSec: 10 }) }, '+10s'),
-    h('button', { class: 'btn', 'data-fk': 'cc-stop', onclick: e => act(e.currentTarget, async () => { await api('/v1/chromecast/stop', { body: {} }); await loadChromecast() }) }, 'Stop')
-  ]
+  return remoteButtons('cc', Boolean(st && st.playerState === 'PAUSED'),
+    () => ccControl({ action: 'seek', deltaSec: -10 }),
+    () => ccControl({ action: 'togglePlay' }),
+    () => ccControl({ action: 'seek', deltaSec: 10 }),
+    e => act(e.currentTarget, async () => { await api('/v1/chromecast/stop', { body: {} }); await loadChromecast() }))
 }
 function fmtSummaryLine (f) {
   const parts = []
@@ -10307,32 +10198,18 @@ function renderCast () {
       kids.push(h('div', { class: 'meta' }, fmtClock(posSec)))
     }
     const tracks = Array.isArray(state.tracks) ? state.tracks : []
-    const audioTracks = tracks.filter(t => t.kind === 'audio')
-    const subTracks = tracks.filter(t => t.kind === 'subtitle')
-    const curAudioIdx = audioTracks.findIndex(t => t.stream === state.audio)
-    const curSubIdx = subTracks.findIndex(t => t.stream === state.subtitle)
-    const audioBtn = audioTracks.length
-      ? h('button', {
-        class: 'cast-ic',
-        'data-fk': 'cast-audio',
-        'aria-label': 'Switch audio track',
-        onclick: () => cycleCastAudio(state, audioTracks)
-      }, castSvg('audio'), h('span', null, curAudioIdx >= 0 ? castTrackShort(audioTracks[curAudioIdx], curAudioIdx) : 'Audio'))
-      : h('span', { style: 'min-width:44px', 'aria-hidden': 'true' })
-    const subBtn = subTracks.length
-      ? h('button', {
-        class: 'cast-ic',
-        'data-fk': 'cast-sub',
-        'aria-label': 'Switch subtitles',
-        onclick: () => cycleCastSub(state, subTracks)
-      }, castSvg('subs'), h('span', null, curSubIdx >= 0 ? castTrackShort(subTracks[curSubIdx], curSubIdx) : 'Off'))
-      : h('span', { style: 'min-width:44px', 'aria-hidden': 'true' })
+    const trackBtn = (kind, fk, aria, icon, fallback, curId, onCycle) => {
+      const list = tracks.filter(t => t.kind === kind)
+      if (!list.length) return h('span', { style: 'min-width:44px', 'aria-hidden': 'true' })
+      const ci = list.findIndex(t => t.stream === curId)
+      return h('button', { class: 'cast-ic', 'data-fk': fk, 'aria-label': aria, onclick: () => onCycle(state, list) }, castSvg(icon), h('span', null, ci >= 0 ? castTrackShort(list[ci], ci) : fallback))
+    }
     kids.push(h('div', { class: 'cast-transport' },
-      audioBtn,
+      trackBtn('audio', 'cast-audio', 'Switch audio track', 'audio', 'Audio', state.audio, cycleCastAudio),
       h('button', { class: 'cast-ic', 'data-fk': 'cast-back', 'aria-label': 'Back 15 seconds', onclick: () => castControl({ action: 'skip', deltaMs: -15000 }) }, castSvg('rew'), h('span', null, '15s')),
       h('button', { class: 'cast-play-disc', 'data-fk': 'cast-play', 'aria-label': paused ? 'Play' : 'Pause', onclick: () => castControl({ action: 'togglePlay' }) }, castSvg(paused ? 'play' : 'pause', true)),
       h('button', { class: 'cast-ic', 'data-fk': 'cast-fwd', 'aria-label': 'Forward 15 seconds', onclick: () => castControl({ action: 'skip', deltaMs: 15000 }) }, castSvg('fwd'), h('span', null, '15s')),
-      subBtn))
+      trackBtn('subtitle', 'cast-sub', 'Switch subtitles', 'subs', 'Off', state.subtitle, cycleCastSub)))
     redrawKeepingFocus($('castNow'), kids)
   } else $('castNow').replaceChildren()
   // The list is drawn again only when a TV or its state changes, so a Forget that waits for its second press stays.
@@ -10710,6 +10587,20 @@ async function ensureExternalConfig () {
   return loadExternalConfig()
 }
 
+function extTitleBody (item) {
+  return { id: item.id, imdbId: item.imdbId, type: item.type || 'movie', title: item.title, year: item.year || null, season: item.season ?? null, episode: item.episode ?? null }
+}
+function extPlayerEntry (norm, r, meta, fallbackTitle) {
+  return {
+    key: 'ext:' + norm.token,
+    id: meta.id || (meta.imdbId ? ('imdb:' + meta.imdbId) : ''),
+    title: (meta.title || fallbackTitle || 'Stream') + (r.provider ? ' · ' + r.provider : ''),
+    streamUrl: r.streamUrl, externalToken: norm.token, canSaveToPearTube: norm.canSave,
+    homeRelayConfigured: Boolean(r.homeRelayConfigured),
+    year: meta.year || null, season: meta.season ?? null, episode: meta.episode ?? null
+  }
+}
+
 async function playExternalTitle (item, btn, fromQueue = false) {
   if (!fromQueue) primeAudioGesture()
   const run = async () => {
@@ -10717,61 +10608,27 @@ async function playExternalTitle (item, btn, fromQueue = false) {
       clearVideoQueue()
       const isMovie = (item.type === 'movie') || (!item.type && item.season == null && item.episode == null)
       if (!isMovie && Array.isArray(item.related) && item.related.length) {
-        const nextItems = []
-        const seen = new Set([item.id || item.imdbId || item.title])
+        const nextItems = [], seen = new Set([item.id || item.imdbId || item.title])
         for (const rel of item.related) {
-          if (!rel) continue
-          const rk = rel.id || rel.imdbId || rel.title
-          if (!rk || seen.has(rk)) continue
+          const rk = rel && (rel.id || rel.imdbId || rel.title)
+          if (!rk || seen.has(rk) || isEpisodeWatched(rel)) continue
           seen.add(rk)
-          if (isEpisodeWatched(rel)) continue
           nextItems.push({ kind: 'external', item: rel, title: rel.title || rel.id || 'Next video', sub: rel.sub || 'Related', id: rel.id || rk })
           if (nextItems.length >= 25) break
         }
         if (nextItems.length) {
-          const curItem = { kind: 'external', item, title: item.title || item.id || 'Video', sub: item.sub || '', id: item.id || '' }
-          videoQueue = [curItem, ...nextItems]
-          videoQueueIdx = 0
-          videoQueueShuffle = false
-          videoQueueLabel = item.feedTitle || item.title || 'Up next'
-          updateVideoQueueControls()
-          prewarmNextVideo()
+          videoQueue = [{ kind: 'external', item, title: item.title || item.id || 'Video', sub: item.sub || '', id: item.id || '' }, ...nextItems]
+          videoQueueIdx = 0; videoQueueShuffle = false; videoQueueLabel = item.feedTitle || item.title || 'Up next'
+          updateVideoQueueControls(); prewarmNextVideo()
         }
       }
     }
     toast('Finding best stream…')
-    const r = await api('/v1/external/play', {
-      body: {
-        id: item.id,
-        imdbId: item.imdbId,
-        type: item.type || 'movie',
-        title: item.title,
-        year: item.year || null,
-        season: item.season ?? null,
-        episode: item.episode ?? null
-      }
-    })
+    const r = await api('/v1/external/play', { body: extTitleBody(item) })
     const norm = normalizePlayReply(r)
-    if (norm.isPeartube) {
-      openPlayer(r.entry, 0)
-      return
-    }
-    const extEntry = {
-      key: 'ext:' + norm.token,
-      id: item.id || ('imdb:' + (item.imdbId || '')),
-      title: item.title + (r.provider ? ' · ' + r.provider : ''),
-      streamUrl: r.streamUrl,
-      externalToken: norm.token,
-      canSaveToPearTube: norm.canSave,
-      homeRelayConfigured: Boolean(r.homeRelayConfigured),
-      year: item.year || null,
-      season: item.season ?? null,
-      episode: item.episode ?? null
-    }
-    openPlayer(extEntry, 0)
+    openPlayer(norm.isPeartube ? r.entry : extPlayerEntry(norm, r, item), 0)
   }
-  if (btn) return act(btn, run)
-  return run().catch(err => toast(err.message))
+  return btn ? act(btn, run) : run().catch(err => toast(err.message))
 }
 
 async function saveExternalStream (payload, btn) {
@@ -10780,99 +10637,60 @@ async function saveExternalStream (payload, btn) {
     toast(r.target === 'relay' ? 'Queued on Home Relay: ' + r.title : 'Saving to PearTube: ' + r.title)
     refresh()
   }
-  if (btn) return act(btn, run)
-  return run().catch(err => toast(err.message))
+  return btn ? act(btn, run) : run().catch(err => toast(err.message))
 }
 
 function collectPearTubeSourceRows (r) {
-  const seen = new Set()
-  const out = []
+  const seen = new Set(), out = []
   const rawList = Array.isArray(r.peartubeHits) && r.peartubeHits.length
     ? r.peartubeHits
-    : [
-        ...((r.peartube && r.peartube.library) || []).map(e => ({ ...e, sourceKind: 'peartube-library' })),
-        ...((r.peartube && r.peartube.global) || []).map(e => ({ ...e, sourceKind: 'peartube-global' }))
-      ]
+    : [...((r.peartube && r.peartube.library) || []).map(e => ({ ...e, sourceKind: 'peartube-library' })),
+       ...((r.peartube && r.peartube.global) || []).map(e => ({ ...e, sourceKind: 'peartube-global' }))]
   for (const e of rawList) {
     const isGlobal = e.sourceKind === 'peartube-global' || (!e.streamUrl && Boolean(e.magnetUrl))
     const k = (isGlobal ? 'g:' : 'l:') + (e.key || e.id || e.magnetUrl || '')
-    if (seen.has(k)) continue
-    seen.add(k)
-    out.push({ entry: e, isGlobal })
+    if (!seen.has(k)) { seen.add(k); out.push({ entry: e, isGlobal }) }
   }
   return out
 }
 
 function externalCandidateRow (c, meta, homeRelayConfigured, msgId, onPlayResolve) {
-  let kindLabel = 'Magnet'
-  if (c.cached) kindLabel = 'Cached'
-  else if (c.kind === 'nzb') kindLabel = 'Usenet'
-  else if (c.sourceKind === 'p2p-magnet') kindLabel = 'P2P Magnet'
-  const metaBits = [
-    kindLabel,
-    ...(c.badges || []),
-    size(c.sizeBytes),
-    c.seeders ? c.seeders + ' peers' : '',
-    c.relays ? plural(c.relays, 'relay', 'relays') : '',
-    (c.indexers || []).join(', ')
-  ].filter(Boolean)
+  const kindLabel = c.cached ? 'Cached' : c.kind === 'nzb' ? 'Usenet' : c.sourceKind === 'p2p-magnet' ? 'P2P Magnet' : 'Magnet'
+  const metaBits = [kindLabel, ...(c.badges || []), size(c.sizeBytes), c.seeders ? c.seeders + ' peers' : '', c.relays ? plural(c.relays, 'relay', 'relays') : '', (c.indexers || []).join(', ')].filter(Boolean)
   const itemTitle = meta.title || c.title || 'Stream'
   const itemId = meta.id || (c.imdbId ? ('imdb:' + c.imdbId) : '')
-  return h('div', { class: 'item' },
-    h('div', { class: 'info' },
-      h('div', { class: 'name' }, c.title),
-      h('div', { class: 'meta' }, metaBits.join(' · ') + (c.rejectedReason ? ' (' + c.rejectedReason + ')' : ''))),
-    h('div', { class: 'acts' },
-      h('button', { class: 'btn primary', onclick: ev => { primeAudioGesture(); return act(ev.currentTarget, async () => {
-        const res = await api('/v1/external/resolve', { body: { candidateId: c.id } })
-        const norm = normalizePlayReply(res)
-        if (onPlayResolve) await onPlayResolve()
-        if (!(meta && meta.season != null && meta.episode != null)) clearVideoQueue()
-        openPlayer({
-          key: 'ext:' + norm.token,
-          id: itemId,
-          title: itemTitle + (res.provider ? ' · ' + res.provider : ''),
-          streamUrl: res.streamUrl,
-          externalToken: norm.token,
-          canSaveToPearTube: norm.canSave,
-          homeRelayConfigured: Boolean(res.homeRelayConfigured),
-          year: meta.year || null,
-          season: meta.season ?? null,
-          episode: meta.episode ?? null
-        }, 0)
-      }, msgId) } }, 'Play'),
-      h('button', { class: 'btn', onclick: ev => saveExternalStream({
-        candidateId: c.id,
-        id: itemId,
-        title: itemTitle,
-        year: meta.year || null,
-        season: meta.season ?? null,
-        episode: meta.episode ?? null
-      }, ev.currentTarget) }, homeRelayConfigured ? 'Save to Relay' : 'Save to PearTube')))
+  return infoItem(c.title, metaBits.join(' · ') + (c.rejectedReason ? ' (' + c.rejectedReason + ')' : ''), [
+    h('button', { class: 'btn primary', onclick: ev => { primeAudioGesture(); return act(ev.currentTarget, async () => {
+      const res = await api('/v1/external/resolve', { body: { candidateId: c.id } })
+      const norm = normalizePlayReply(res)
+      if (onPlayResolve) await onPlayResolve()
+      if (!(meta && meta.season != null && meta.episode != null)) clearVideoQueue()
+      openPlayer(extPlayerEntry(norm, res, { ...meta, id: itemId, title: itemTitle }), 0)
+    }, msgId) } }, 'Play'),
+    h('button', { class: 'btn', onclick: ev => saveExternalStream({ candidateId: c.id, id: itemId, title: itemTitle, year: meta.year || null, season: meta.season ?? null, episode: meta.episode ?? null }, ev.currentTarget) }, homeRelayConfigured ? 'Save to Relay' : 'Save to PearTube')
+  ])
 }
 
 function pearTubeSourceRow ({ entry: e, isGlobal }, msgId, onPlayResolve) {
   const meta = isGlobal
     ? ['PearTube P2P', e.relays ? plural(e.relays, 'relay', 'relays') : ''].filter(Boolean).join(' · ')
     : 'PearTube Library' + ((e.local || (e.size > 0 && e.cachedBytes >= e.size)) ? ' · Saved here' : ' · P2P')
-  return h('div', { class: 'item' },
-    h('div', { class: 'info' },
-      h('div', { class: 'name' }, e.title || e.id),
-      h('div', { class: 'meta' }, meta)),
-    h('div', { class: 'acts' },
-      h('button', { class: 'btn primary', onclick: ev => {
-        return act(ev.currentTarget, async () => {
-          const entry = e.streamUrl ? e : (await api('/v1/open', { body: { uri: e.magnetUrl } })).entry
-          if (!e.streamUrl) refresh()
-          if (onPlayResolve) await onPlayResolve()
-          if (isGlobal || publicFileId(entry)) playRelayEntry(entry)
-          else play(entry, 0)
-        }, msgId)
-      } }, 'Play')))
+  return infoItem(e.title || e.id, meta, h('button', { class: 'btn primary', onclick: ev => act(ev.currentTarget, async () => {
+    const entry = e.streamUrl ? e : (await api('/v1/open', { body: { uri: e.magnetUrl } })).entry
+    if (!e.streamUrl) refresh()
+    if (onPlayResolve) await onPlayResolve()
+    if (isGlobal || publicFileId(entry)) playRelayEntry(entry)
+    else play(entry, 0)
+  }, msgId) }, 'Play'))
 }
 
-// Release search that shows each source's results as it answers: onUpdate(r) for every merged
-// answer until every source is done or isCurrent() turns false. Resolves with the last answer.
+function buildExtSourceRows (r, meta, msgId, onPlayResolve) {
+  return [
+    ...collectPearTubeSourceRows(r).map(hit => pearTubeSourceRow(hit, msgId, onPlayResolve)),
+    ...(r.candidates || []).map(c => externalCandidateRow(c, meta, r.homeRelayConfigured, msgId, onPlayResolve))
+  ]
+}
+
 async function streamExternalSearch (body, onUpdate, isCurrent) {
   let r = await api('/v1/external/search', { body: { ...body, partial: true } })
   for (;;) {
@@ -10892,29 +10710,12 @@ async function openExternalSources (item, trigger) {
   say('extSourcesMsg', 'Searching PearTube and configured indexers…')
   $('extSourcesList').replaceChildren()
   openOverlay(dlg, trigger)
-  const body = {
-    id: item.id,
-    imdbId: item.imdbId,
-    type: item.type || 'movie',
-    title: item.title,
-    year: item.year || null,
-    season: item.season ?? null,
-    episode: item.episode ?? null
-  }
   try {
-    await streamExternalSearch(body, r => {
-      const rows = []
-      for (const hit of collectPearTubeSourceRows(r)) {
-        rows.push(pearTubeSourceRow(hit, 'extSourcesMsg', () => closeOverlay('ui')))
-      }
-      for (const c of r.candidates || []) {
-        rows.push(externalCandidateRow(c, item, r.homeRelayConfigured, 'extSourcesMsg', () => closeOverlay('ui')))
-      }
+    await streamExternalSearch(extTitleBody(item), r => {
+      const rows = buildExtSourceRows(r, item, 'extSourcesMsg', () => closeOverlay('ui'))
       const more = r.complete === false ? ' Still asking ' + (r.pending || []).join(', ') + '…' : ''
       if (!rows.length) {
-        let emptyMsg = 'No sources found. Configure indexers in Settings.'
-        if (r.errors && r.errors.length) emptyMsg = r.errors.map(x => x.indexer + ': ' + x.error).join('; ')
-        else if (r.warnings && r.warnings.length) emptyMsg = r.warnings.join('; ')
+        const emptyMsg = r.errors?.length ? r.errors.map(x => x.indexer + ': ' + x.error).join('; ') : r.warnings?.length ? r.warnings.join('; ') : 'No sources found. Configure indexers in Settings.'
         say('extSourcesMsg', more ? 'Searching…' + more : emptyMsg)
         return
       }
@@ -10928,22 +10729,17 @@ async function openExternalSources (item, trigger) {
 
 function renderCatalogItemRow (item) {
   const sub = [item.year ? String(item.year) : '', item.type === 'series' ? 'Series' : 'Movie', item.rating ? 'IMDb ' + item.rating : '', item.inLibrary ? 'In PearTube' : ''].filter(Boolean).join(' · ')
-  return h('div', { class: 'item' },
-    h('div', { class: 'info' },
-      h('div', { class: 'name' }, item.title),
-      h('div', { class: 'meta' }, sub)),
-    h('div', { class: 'acts' },
-      item.type === 'series'
-        ? [
-            h('button', { class: 'btn primary', onclick: ev => startCatalogSeriesQueue(item, false, ev.currentTarget) }, 'Play'),
-            h('button', { class: 'btn', onclick: ev => startCatalogSeriesQueue(item, true, ev.currentTarget) }, 'Shuffle'),
-            h('button', { class: 'btn quiet', onclick: ev => openExternalSources({ ...item, season: 1, episode: 1, id: item.id + ':s01e01' }, ev.currentTarget) }, 'Sources S1E1')
-          ]
-        : [
-            h('button', { class: 'btn primary', onclick: ev => playExternalTitle(item, ev.currentTarget) }, 'Play'),
-            h('button', { class: 'btn', onclick: ev => enqueueVideo({ kind: 'external', item, title: item.title, sub: item.year ? String(item.year) : 'Movie', id: item.id }) }, 'Queue'),
-            h('button', { class: 'btn quiet', onclick: ev => openExternalSources(item, ev.currentTarget) }, 'Sources')
-          ]))
+  return infoItem(item.title, sub, item.type === 'series'
+    ? [
+        h('button', { class: 'btn primary', onclick: ev => startCatalogSeriesQueue(item, false, ev.currentTarget) }, 'Play'),
+        h('button', { class: 'btn', onclick: ev => startCatalogSeriesQueue(item, true, ev.currentTarget) }, 'Shuffle'),
+        h('button', { class: 'btn quiet', onclick: ev => openExternalSources({ ...item, season: 1, episode: 1, id: item.id + ':s01e01' }, ev.currentTarget) }, 'Sources S1E1')
+      ]
+    : [
+        h('button', { class: 'btn primary', onclick: ev => playExternalTitle(item, ev.currentTarget) }, 'Play'),
+        h('button', { class: 'btn', onclick: ev => enqueueVideo({ kind: 'external', item, title: item.title, sub: item.year ? String(item.year) : 'Movie', id: item.id }) }, 'Queue'),
+        h('button', { class: 'btn quiet', onclick: ev => openExternalSources(item, ev.currentTarget) }, 'Sources')
+      ])
 }
 
 // ==== Unified Video Playback Queue (Sequential, Shuffle & Manual Up Next) ====
@@ -11104,46 +10900,25 @@ function startVideoQueue (items, startIdx = 0, opts = {}) {
   return playVideoQueueAt(Math.max(0, Math.min(startIdx, list.length - 1)), opts.at ?? null, 0, { ...opts, list })
 }
 
+function sortEpisodes (list, wantSpecials) {
+  const filtered = list.filter(x => { const s = Number(x.season), e = Number(x.episode); return Number.isFinite(e) && (wantSpecials || !Number.isFinite(s) || s > 0) })
+  return (filtered.length ? filtered : list).slice().sort((a, b) => ((Number(a.season) || 0) - (Number(b.season) || 0)) || ((Number(a.episode) || 0) - (Number(b.episode) || 0)))
+}
+
 function startShowQueue (t, startItem, doShuffle, startAt, direct = false) {
-  if (startItem && (!playable(startItem.e) || !t.items.some(i => i.e.key === startItem.e.key))) {
-    return toast('This episode is not available to play.')
-  }
-  const startSeason = startItem && startItem.season != null
-    ? Number(startItem.season)
-    : (startItem && startItem.e && startItem.e.season != null ? Number(startItem.e.season) : null)
-  const wantSpecials = startSeason === 0
-  const filtered = t.items.filter(i => {
-    if (!playable(i.e)) return false
-    const s = Number(i.season)
-    return wantSpecials || !Number.isFinite(s) || s > 0
-  })
-  const sorted = (filtered.length ? filtered : t.items.filter(i => playable(i.e))).slice().sort((a, b) => {
-    const sa = Number(a.season) || 0
-    const sb = Number(b.season) || 0
-    if (sa !== sb) return sa - sb
-    return (Number(a.episode) || 0) - (Number(b.episode) || 0)
-  })
-  const seenEp = new Set()
-  const deduped = []
+  if (startItem && (!playable(startItem.e) || !t.items.some(i => i.e.key === startItem.e.key))) return toast('This episode is not available to play.')
+  const startSeason = startItem?.season != null ? Number(startItem.season) : (startItem?.e?.season != null ? Number(startItem.e.season) : null)
+  const sorted = sortEpisodes(t.items.filter(i => playable(i.e)), startSeason === 0)
+  const seenEp = new Set(), deduped = []
   for (const i of sorted) {
-    const epKey = String(i.season) + ':' + String(i.episode)
-    if (startItem && i.season === startItem.season && i.episode === startItem.episode && playable(startItem.e)) {
-      if (!seenEp.has(epKey)) {
-        seenEp.add(epKey)
-        deduped.push(startItem)
-      }
-      continue
-    }
+    const epKey = i.season + ':' + i.episode
     if (seenEp.has(epKey)) continue
     seenEp.add(epKey)
-    deduped.push(i)
+    deduped.push(startItem && i.season === startItem.season && i.episode === startItem.episode && playable(startItem.e) ? startItem : i)
   }
   const ordered = deduped.map(i => videoEntry(i.e, t.title + ' · ' + epCode(i), epWords(i)))
   if (!ordered.length) return toast('No playable episodes yet.')
-  if (doShuffle) {
-    startVideoQueue(shuffled(ordered), 0, { shuffle: true, label: t.title, at: 0 })
-    return
-  }
+  if (doShuffle) return startVideoQueue(shuffled(ordered), 0, { shuffle: true, label: t.title, at: 0 })
   const idx = startItem ? ordered.findIndex(x => x.entry.key === startItem.e.key) : 0
   if (idx < 0) return toast('This episode is not available to play.')
   startVideoQueue(ordered, idx, { shuffle: false, label: t.title, at: startAt == null ? null : startAt, direct })
@@ -11154,31 +10929,14 @@ async function startCatalogSeriesQueue (item, doShuffle, btn) {
   const run = async () => {
     const det = await api('/v1/catalog/title/' + encodeURIComponent(item.imdbId) + '?type=series')
     const rawEps = (det && det.episodes) || []
-    if (!rawEps.length) {
-      await playExternalTitle({ ...item, season: 1, episode: 1, id: item.id + ':s01e01' }, null)
-      return
-    }
-    const wantSpecials = Number(item.season) === 0
-    const filtered = rawEps.filter(ep => {
-      const s = Number(ep.season)
-      const e = Number(ep.episode)
-      if (!Number.isFinite(s) || !Number.isFinite(e)) return false
-      return wantSpecials || s > 0
-    })
-    const eps = (filtered.length ? filtered : rawEps).slice().sort((a, b) => {
-      const sa = Number(a.season) || 0
-      const sb = Number(b.season) || 0
-      if (sa !== sb) return sa - sb
-      return (Number(a.episode) || 0) - (Number(b.episode) || 0)
-    })
+    if (!rawEps.length) return playExternalTitle({ ...item, season: 1, episode: 1, id: item.id + ':s01e01' }, null)
+    const eps = sortEpisodes(rawEps, Number(item.season) === 0)
     const items = eps.map(ep => {
       const code = 'S' + String(ep.season).padStart(2, '0') + 'E' + String(ep.episode).padStart(2, '0')
       return {
         kind: 'external',
         item: { id: ep.id, imdbId: item.imdbId, type: 'series', title: item.title + ' ' + code, year: item.year || null, season: ep.season, episode: ep.episode },
-        title: item.title + ' · ' + code + (ep.title ? ' — ' + ep.title : ''),
-        sub: code,
-        id: ep.id
+        title: item.title + ' · ' + code + (ep.title ? ' — ' + ep.title : ''), sub: code, id: ep.id
       }
     })
     let startIdx = 0
@@ -11188,8 +10946,7 @@ async function startCatalogSeriesQueue (item, doShuffle, btn) {
     }
     startVideoQueue(doShuffle ? shuffled(items) : items, startIdx, { shuffle: doShuffle, label: item.title, at: 0 })
   }
-  if (btn) return act(btn, run)
-  return run().catch(err => toast(err.message))
+  return btn ? act(btn, run) : run().catch(err => toast(err.message))
 }
 
 function enqueueVideo (item, playNext = false) {
@@ -11235,25 +10992,15 @@ function renderVideoQueueDialog () {
   const modeLabel = videoQueueShuffle ? 'Shuffle queue' : 'Up next'
   $('videoQueueTitle').textContent = videoQueueLabel ? (videoQueueLabel + ' — ' + modeLabel) : modeLabel
   say('videoQueueMsg', videoQueue.length ? plural(Math.max(0, videoQueue.length - Math.max(0, videoQueueIdx) - 1), 'video', 'videos') + ' remaining.' : 'Queue is empty.')
-  const rows = videoQueue.map((item, i) => {
+  list.replaceChildren(...videoQueue.map((item, i) => {
     const isNow = i === videoQueueIdx
-    return h('div', { class: 'item' + (isNow ? ' active' : '') },
-      h('div', { class: 'info' },
-        h('div', { class: 'name' }, (isNow ? '▶ ' : '') + (item.title || item.id)),
-        h('div', { class: 'meta' }, isNow ? 'Now playing' : (item.sub || (item.kind === 'external' ? 'External / PearTube' : 'Library')))),
-      h('div', { class: 'acts' },
-        !isNow ? h('button', { class: 'btn primary', onclick: async () => {
-          // Finish popping the dialog before replacing the player's history entry.
-          await closeOverlay('ui')
-          if (videoQueue[i] === item) playVideoQueueAt(i, 0)
-        } }, 'Play') : null,
-        !isNow ? h('button', { class: 'btn quiet', onclick: () => {
-          videoQueue.splice(i, 1)
-          if (i < videoQueueIdx) videoQueueIdx -= 1
-          updateVideoQueueControls()
-        } }, 'Remove') : null))
-  })
-  list.replaceChildren(...rows)
+    return infoItem((isNow ? '▶ ' : '') + (item.title || item.id),
+      isNow ? 'Now playing' : (item.sub || (item.kind === 'external' ? 'External / PearTube' : 'Library')),
+      isNow ? null : [
+        h('button', { class: 'btn primary', onclick: async () => { await closeOverlay('ui'); if (videoQueue[i] === item) playVideoQueueAt(i, 0) } }, 'Play'),
+        h('button', { class: 'btn quiet', onclick: () => { videoQueue.splice(i, 1); if (i < videoQueueIdx) videoQueueIdx -= 1; updateVideoQueueControls() } }, 'Remove')
+      ], { cls: 'item' + (isNow ? ' active' : '') })
+  }))
 }
 
 if ($('pNextBtn')) $('pNextBtn').onclick = () => playNextQueuedVideo()
@@ -11341,26 +11088,17 @@ async function searchUnifiedStreams (words) {
   list.replaceChildren()
   try {
     await streamExternalSearch(parsed, r => {
-      const rows = []
-      for (const hit of collectPearTubeSourceRows(r)) {
-        rows.push(pearTubeSourceRow(hit, 'extUnifiedMsg', null))
-      }
-      for (const c of r.candidates || []) {
-        rows.push(externalCandidateRow(c, parsed, r.homeRelayConfigured, 'extUnifiedMsg', null))
-      }
+      const rows = buildExtSourceRows(r, parsed, 'extUnifiedMsg', null)
       const more = r.complete === false ? ' Still asking ' + (r.pending || []).join(', ') + '…' : ''
       if (!rows.length) {
         if (more) return say('extUnifiedMsg', 'Searching…' + more)
-        wrap.hidden = true
-        list.replaceChildren()
-        return
+        wrap.hidden = true; list.replaceChildren(); return
       }
       say('extUnifiedMsg', plural(rows.length, 'stream', 'streams') + ' found.' + more)
       list.replaceChildren(...rows.slice(0, 24))
     }, () => seq === unifiedSearchSeq)
   } catch (err) {
-    if (seq !== unifiedSearchSeq) return
-    say('extUnifiedMsg', err.message, true)
+    if (seq === unifiedSearchSeq) say('extUnifiedMsg', err.message, true)
   }
 }
 
@@ -11481,37 +11219,22 @@ function paintExternalSettings () {
   }
   parts.push(btForm)
 
-  const debridRows = (extCfg.debrid || []).map(d => h('div', { class: 'item' },
-    h('div', { class: 'info' },
-      h('div', { class: 'name' }, d.name + ' (' + (DEBRID_LABELS[d.type] || d.type) + ')'),
-      h('div', { class: 'meta' }, d.hasApiKey ? 'Key ' + d.apiKeyPreview : 'No API key')),
-    h('div', { class: 'acts' },
+  const extListSection = (labelText, list, kind, cfgKey, nameFn, metaFn, okText) => {
+    const rows = (list || []).map(x => infoItem(nameFn(x), metaFn(x), [
       h('button', { class: 'btn', onclick: ev => act(ev.currentTarget, async () => {
-        const res = await api('/v1/external/test', { body: { kind: 'debrid', id: d.id } })
-        toast(res.detail || 'Connected')
+        const res = await api('/v1/external/test', { body: { kind, id: x.id } })
+        toast(res.detail || okText)
       }, 'extCfgMsg') }, 'Test'),
       h('button', { class: 'btn quiet', onclick: ev => act(ev.currentTarget, async () => {
-        extCfg = await api('/v1/external/config', { method: 'PUT', body: { debrid: extCfg.debrid.filter(x => x.id !== d.id) } })
+        extCfg = await api('/v1/external/config', { method: 'PUT', body: { [cfgKey]: extCfg[cfgKey].filter(y => y.id !== x.id) } })
         paintExternalSettings()
-      }, 'extCfgMsg') }, 'Remove'))))
-  parts.push(h('div', { class: 'field' }, h('label', null, 'Debrid providers'),
-    debridRows.length ? h('div', { class: 'list' }, debridRows) : h('div', { class: 'hint' }, 'None configured yet.')))
-
-  const ixRows = (extCfg.indexers || []).map(ix => h('div', { class: 'item' },
-    h('div', { class: 'info' },
-      h('div', { class: 'name' }, ix.name + ' (' + ix.type + ')'),
-      h('div', { class: 'meta' }, ix.url)),
-    h('div', { class: 'acts' },
-      h('button', { class: 'btn', onclick: ev => act(ev.currentTarget, async () => {
-        const res = await api('/v1/external/test', { body: { kind: 'indexer', id: ix.id } })
-        toast(res.detail || 'Indexer reachable')
-      }, 'extCfgMsg') }, 'Test'),
-      h('button', { class: 'btn quiet', onclick: ev => act(ev.currentTarget, async () => {
-        extCfg = await api('/v1/external/config', { method: 'PUT', body: { indexers: extCfg.indexers.filter(x => x.id !== ix.id) } })
-        paintExternalSettings()
-      }, 'extCfgMsg') }, 'Remove'))))
-  parts.push(h('div', { class: 'field' }, h('label', null, 'Magnet & NZB indexers'),
-    ixRows.length ? h('div', { class: 'list' }, ixRows) : h('div', { class: 'hint' }, 'None configured yet.')))
+      }, 'extCfgMsg') }, 'Remove')
+    ]))
+    return h('div', { class: 'field' }, h('label', null, labelText), rows.length ? h('div', { class: 'list' }, rows) : h('div', { class: 'hint' }, 'None configured yet.'))
+  }
+  parts.push(
+    extListSection('Debrid providers', extCfg.debrid, 'debrid', 'debrid', d => d.name + ' (' + (DEBRID_LABELS[d.type] || d.type) + ')', d => d.hasApiKey ? 'Key ' + d.apiKeyPreview : 'No API key', 'Connected'),
+    extListSection('Magnet & NZB indexers', extCfg.indexers, 'indexer', 'indexers', ix => ix.name + ' (' + ix.type + ')', ix => ix.url, 'Indexer reachable'))
 
   const summary = [
     plural(caps.debridCount || 0, 'debrid', 'debrid'),
@@ -11524,81 +11247,61 @@ function paintExternalSettings () {
 }
 
 function externalSettingsCard () {
-  const dyn = h('div', { id: 'extSettingsDyn' })
-  const msg = h('div', { class: 'msg', id: 'extCfgMsg', role: 'status' })
-
-  const dType = h('select', { id: 'extDebridType' },
-    ...Object.entries(DEBRID_LABELS).map(([k, v]) => h('option', { value: k }, v)))
-  const dKey = h('input', { id: 'extDebridKey', type: 'password', autocomplete: 'off', placeholder: 'e.g. rd_api_token_1234' })
-  const addDebridForm = h('form', { class: 'panel', style: 'margin-top:8px' },
-    h('div', { class: 'field' }, h('label', { for: 'extDebridType' }, 'Add debrid provider'), dType),
-    h('div', { class: 'field' }, h('label', { for: 'extDebridKey' }, 'Debrid API key'),
-      h('div', { class: 'row' }, dKey, h('button', { class: 'btn primary', type: 'submit' }, 'Add'))))
-  addDebridForm.onsubmit = ev => {
-    ev.preventDefault()
-    const key = dKey.value.trim()
-    if (!key) { say('extCfgMsg', 'Paste an API key first.', true); return }
-    act(addDebridForm.querySelector('button[type=submit]'), async () => {
-      const next = [...((extCfg && extCfg.debrid) || []), { type: dType.value, name: DEBRID_LABELS[dType.value] || dType.value, apiKey: key }]
-      extCfg = await api('/v1/external/config', { method: 'PUT', body: { debrid: next } })
-      dKey.value = ''
-      paintExternalSettings()
-      say('extCfgMsg', 'Debrid provider saved.')
-    }, 'extCfgMsg')
+  const dyn = h('div', { id: 'extSettingsDyn' }), msg = h('div', { class: 'msg', id: 'extCfgMsg', role: 'status' })
+  const field = (idFor, lbl, ...kids) => h('div', { class: 'field' }, h('label', { for: idFor }, lbl), ...kids)
+  const extPanel = (fields, onSave) => {
+    const f = h('form', { class: 'panel', style: 'margin-top:8px' }, ...fields)
+    f.onsubmit = ev => { ev.preventDefault(); onSave(f.querySelector('button[type=submit]')) }
+    return f
   }
+  const dType = h('select', { id: 'extDebridType' }, ...Object.entries(DEBRID_LABELS).map(([k, v]) => h('option', { value: k }, v)))
+  const dKey = h('input', { id: 'extDebridKey', type: 'password', autocomplete: 'off', placeholder: 'e.g. rd_api_token_1234' })
+  const addDebridForm = extPanel([
+    field('extDebridType', 'Add debrid provider', dType),
+    field('extDebridKey', 'Debrid API key', h('div', { class: 'row' }, dKey, h('button', { class: 'btn primary', type: 'submit' }, 'Add')))
+  ], btn => {
+    const key = dKey.value.trim()
+    if (!key) return say('extCfgMsg', 'Paste an API key first.', true)
+    act(btn, async () => {
+      extCfg = await api('/v1/external/config', { method: 'PUT', body: { debrid: [...((extCfg && extCfg.debrid) || []), { type: dType.value, name: DEBRID_LABELS[dType.value] || dType.value, apiKey: key }] } })
+      dKey.value = ''; paintExternalSettings(); say('extCfgMsg', 'Debrid provider saved.')
+    }, 'extCfgMsg')
+  })
 
-  const iType = h('select', { id: 'extIxType' },
-    ...Object.entries(INDEXER_LABELS).map(([k, v]) => h('option', { value: k }, v)))
+  const iType = h('select', { id: 'extIxType' }, ...Object.entries(INDEXER_LABELS).map(([k, v]) => h('option', { value: k }, v)))
   const iUrl = h('input', { id: 'extIxUrl', type: 'url', spellcheck: 'false', placeholder: 'https://torrentio.strem.fun' })
   const iKey = h('input', { id: 'extIxKey', type: 'password', autocomplete: 'off', placeholder: 'Optional API key for Torznab/Newznab' })
-  const addIxForm = h('form', { class: 'panel', style: 'margin-top:8px' },
-    h('div', { class: 'field' }, h('label', { for: 'extIxType' }, 'Add indexer'), iType),
-    h('div', { class: 'field' }, h('label', { for: 'extIxUrl' }, 'Indexer URL'), iUrl),
-    h('div', { class: 'field' }, h('label', { for: 'extIxKey' }, 'Indexer API key'),
-      h('div', { class: 'row' }, iKey, h('button', { class: 'btn primary', type: 'submit' }, 'Add'))))
-  addIxForm.onsubmit = ev => {
-    ev.preventDefault()
+  const addIxForm = extPanel([
+    field('extIxType', 'Add indexer', iType),
+    field('extIxUrl', 'Indexer URL', iUrl),
+    field('extIxKey', 'Indexer API key', h('div', { class: 'row' }, iKey, h('button', { class: 'btn primary', type: 'submit' }, 'Add')))
+  ], btn => {
     const url = iUrl.value.trim()
-    if (!url) { say('extCfgMsg', 'Enter an indexer URL first.', true); return }
-    act(addIxForm.querySelector('button[type=submit]'), async () => {
-      const next = [...((extCfg && extCfg.indexers) || []), { type: iType.value, name: iType.value, url, apiKey: iKey.value.trim() }]
-      extCfg = await api('/v1/external/config', { method: 'PUT', body: { indexers: next } })
-      iUrl.value = ''
-      iKey.value = ''
-      paintExternalSettings()
-      say('extCfgMsg', 'Indexer saved.')
+    if (!url) return say('extCfgMsg', 'Enter an indexer URL first.', true)
+    act(btn, async () => {
+      extCfg = await api('/v1/external/config', { method: 'PUT', body: { indexers: [...((extCfg && extCfg.indexers) || []), { type: iType.value, name: iType.value, url, apiKey: iKey.value.trim() }] } })
+      iUrl.value = ''; iKey.value = ''; paintExternalSettings(); say('extCfgMsg', 'Indexer saved.')
     }, 'extCfgMsg')
-  }
+  })
 
   const hrUrl = h('input', { id: 'extHomeRelayUrl', type: 'url', spellcheck: 'false', placeholder: 'http://192.168.1.50:8174', value: (extCfg && extCfg.homeRelay && extCfg.homeRelay.url) || '' })
   const hrTok = h('input', { id: 'extHomeRelayToken', type: 'password', autocomplete: 'off', placeholder: 'Optional relay access token' })
-  const hrForm = h('form', { class: 'panel', style: 'margin-top:8px' },
-    h('div', { class: 'field' }, h('label', { for: 'extHomeRelayUrl' }, 'Home relay for Save to PearTube'), hrUrl,
-      h('div', { class: 'hint' }, 'With a URL set, this device also connects directly to that relay when both are at home.')),
-    h('div', { class: 'field' }, h('label', { for: 'extHomeRelayToken' }, 'Home relay token'),
-      h('div', { class: 'row' }, hrTok, h('button', { class: 'btn', type: 'submit' }, 'Save relay'))))
-  hrForm.onsubmit = ev => {
-    ev.preventDefault()
+  const hrForm = extPanel([
+    field('extHomeRelayUrl', 'Home relay for Save to PearTube', hrUrl, h('div', { class: 'hint' }, 'With a URL set, this device also connects directly to that relay when both are at home.')),
+    field('extHomeRelayToken', 'Home relay token', h('div', { class: 'row' }, hrTok, h('button', { class: 'btn', type: 'submit' }, 'Save relay')))
+  ], btn => {
     const url = hrUrl.value.trim()
-    act(hrForm.querySelector('button[type=submit]'), async () => {
-      // This page has no switch for where saves go: the same URL keeps what another page set.
+    act(btn, async () => {
       const cur = (extCfg && extCfg.homeRelay) || {}
-      const enabled = url === cur.url ? Boolean(cur.enabled) : Boolean(url)
-      extCfg = await api('/v1/external/config', { method: 'PUT', body: { homeRelay: { enabled, url, apiToken: hrTok.value.trim() } } })
-      hrTok.value = ''
-      paintExternalSettings()
-      say('extCfgMsg', url ? 'Home relay saved.' : 'Home relay cleared.')
+      extCfg = await api('/v1/external/config', { method: 'PUT', body: { homeRelay: { enabled: url === cur.url ? Boolean(cur.enabled) : Boolean(url), url, apiToken: hrTok.value.trim() } } })
+      hrTok.value = ''; paintExternalSettings(); say('extCfgMsg', url ? 'Home relay saved.' : 'Home relay cleared.')
     }, 'extCfgMsg')
-  }
+  })
 
   return h('div', { class: 'card', id: 'externalSettingsCard' },
     h('h3', null, 'Streaming providers & indexers'),
     h('div', { class: 'hint', style: 'margin:-2px 0 6px' }, 'Play titles not yet seeded on PearTube, then save if desired.'),
-    dyn,
-    addDebridForm,
-    addIxForm,
-    hrForm,
-    msg)
+    dyn, addDebridForm, addIxForm, hrForm, msg)
 }
 
 if ($('extBrowseMovies')) $('extBrowseMovies').onclick = ev => loadExtBrowse('movie', ev.currentTarget)
@@ -13547,76 +13250,70 @@ function normalizeBitmapSubRgba (buf, durSec = 0) {
   const data = buf instanceof Uint8Array ? buf : new Uint8Array(buf)
   const len = data.byteLength
   if (len < 4) return
-  const cHist = new Uint32Array(256)
-  const aHist = new Uint32Array(256)
-  let cCount = 0
-  let aCount = 0
+  const cHi = new Uint32Array(256), cLo = new Uint32Array(256), aHist = new Uint32Array(256)
+  let cHiN = 0, cLoN = 0, aCount = 0
   for (let i = 0; i < len; i += 4) {
     const a = data[i + 3]
     if (a < 128) continue
-    const r = data[i]
-    const g = data[i + 1]
-    const b = data[i + 2]
+    const r = data[i], g = data[i + 1], b = data[i + 2]
     const cmax = r > g ? (r > b ? r : b) : (g > b ? g : b)
     if (cmax < 64) continue
-    aHist[a]++
-    aCount++
-    if (a >= 192) {
-      cHist[cmax]++
-      cCount++
-    }
+    aHist[a]++; aCount++
+    cLo[cmax]++; cLoN++
+    if (a >= 192) { cHi[cmax]++; cHiN++ }
   }
-  if (cCount < 16 && aCount >= 16) {
-    cHist.fill(0)
-    cCount = 0
-    for (let i = 0; i < len; i += 4) {
-      const a = data[i + 3]
-      if (a < 128) continue
-      const r = data[i]
-      const g = data[i + 1]
-      const b = data[i + 2]
-      const cmax = r > g ? (r > b ? r : b) : (g > b ? g : b)
-      if (cmax >= 64) {
-        cHist[cmax]++
-        cCount++
-      }
-    }
-  }
+  const cHist = cHiN >= 16 ? cHi : cLo
+  const cCount = cHiN >= 16 ? cHiN : cLoN
   if (cCount < 16) return
   const pct98 = (hist, total) => {
     const target = Math.max(1, Math.ceil(total * 0.98))
     let acc = 0
-    for (let v = 0; v < 256; v++) {
-      acc += hist[v]
-      if (acc >= target) return v
-    }
+    for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc >= target) return v }
     return 255
+  }
+  const makeLut = (scale) => {
+    const lut = new Uint8Array(256)
+    for (let v = 0; v < 256; v++) lut[v] = Math.min(255, Math.round(v * scale))
+    return lut
   }
   const peak = pct98(cHist, cCount)
   const peakAlpha = aCount >= 16 ? pct98(aHist, aCount) : 255
-  let rgbLut = null
-  if (peak >= 80 && peak < 235) {
-    const scale = Math.min(248 / peak, 1.85)
-    rgbLut = new Uint8Array(256)
-    for (let v = 0; v < 256; v++) rgbLut[v] = Math.min(255, Math.round(v * scale))
-  }
-  let alphaLut = null
-  if (!(durSec > 0 && durSec < 0.8) && peakAlpha >= 165 && peakAlpha <= 235) {
-    const aScale = Math.min(255 / peakAlpha, 1.35)
-    alphaLut = new Uint8Array(256)
-    for (let v = 0; v < 256; v++) alphaLut[v] = Math.min(255, Math.round(v * aScale))
-  }
+  const rgbLut = peak >= 80 && peak < 235 ? makeLut(Math.min(248 / peak, 1.85)) : null
+  const alphaLut = !(durSec > 0 && durSec < 0.8) && peakAlpha >= 165 && peakAlpha <= 235 ? makeLut(Math.min(255 / peakAlpha, 1.35)) : null
   if (!rgbLut && !alphaLut) return
   for (let i = 0; i < len; i += 4) {
     const a = data[i + 3]
     if (a === 0) continue
-    if (rgbLut) {
-      data[i] = rgbLut[data[i]]
-      data[i + 1] = rgbLut[data[i + 1]]
-      data[i + 2] = rgbLut[data[i + 2]]
-    }
+    if (rgbLut) { data[i] = rgbLut[data[i]]; data[i + 1] = rgbLut[data[i + 1]]; data[i + 2] = rgbLut[data[i + 2]] }
     if (alphaLut) data[i + 3] = alphaLut[a]
   }
+}
+
+function clearMseTracking (p, full = false) {
+  p.mseSeekAppended = false; p.msePaintedSeek = false; p.msePaintedAt = 0
+  p.mseNewStart = null; p.mseNewEnd = null; p.mseInFlightItem = null
+  p.mseAudioSeekAppended = false; p.mseAudioNewStart = null; p.mseAudioNewEnd = null; p.mseAudioInFlightItem = null
+  if (p.msePrimeWaitTimer) { clearTimeout(p.msePrimeWaitTimer); p.msePrimeWaitTimer = 0 }
+  if (full) {
+    p.mseReady = false; p.mseReusedSb = false; p.mseInitSentStream = -1
+    p.staleMseRange = null; p.staleMseAudioRange = null
+    p.pendingClearAll = false; p.pendingAudioClearAll = false
+    p.mseQuotaBackpressure = false
+  }
+}
+
+function clearPlayerSubs (p, resetCanvas = false) {
+  for (const c of p.subCues) { c.closed = true; try { c.bitmap?.close?.() } catch {} }
+  p.subCues.length = 0; p.lastSubBmp = null; p.lastSubRect = null; p.subBackfillPending = false
+  $('pSubText').textContent = ''
+  const sc = $('pSubCanvas')
+  if (sc && sc.width > 0 && sc.height > 0) sc.getContext('2d')?.clearRect(0, 0, sc.width, sc.height)
+  if (sc?.style) sc.style.visibility = 'hidden'
+  if (resetCanvas && sc) { sc.width = 0; sc.height = 0 }
+}
+
+function abortPrefetch (p) {
+  if (p.prefetchInFlight) { for (const ctl of p.prefetchInFlight.values()) { try { ctl.abort() } catch {} } p.prefetchInFlight.clear() }
 }
 
 function closePlayer (opts = {}) {
@@ -13628,11 +13325,11 @@ function closePlayer (opts = {}) {
   if (!player) return
   const drop = !opts.keepEntry && history.state && history.state.player === playerState
   const opener = playerOpener
-  clearTimeout(seekTimer)
-  clearTimeout(chromeTimer)
+  clearTimeout(seekTimer); clearTimeout(chromeTimer)
   hideStatus()
-  $('playerModal').classList.remove('mini', 'chrome-hidden')
-  $('playerModal').setAttribute('aria-modal', 'true')
+  const modal = $('playerModal')
+  modal.classList.remove('mini', 'chrome-hidden', 'open')
+  modal.setAttribute('aria-modal', 'true')
   seekTarget = null
   const p = player
   if (p.primed && p.duration > 0 && !p.seeking) {
@@ -13642,149 +13339,75 @@ function closePlayer (opts = {}) {
   player = null
   try { p.domAbort?.abort?.() } catch {}
   releaseChapterSheets(p)
-  $('playerModal').classList.remove('open')
-  cancelAnimationFrame(p.raf)
-  clearInterval(p.creditTimer)
-  clearInterval(p.frameTimer)
-  clearTimeout(p.audioUnlockTimer)
-  if (p.prefetchInFlight) { for (const ctl of p.prefetchInFlight.values()) { try { ctl.abort() } catch {} } p.prefetchInFlight.clear() }
+  cancelAnimationFrame(p.raf); clearInterval(p.creditTimer); clearInterval(p.frameTimer); clearTimeout(p.audioUnlockTimer)
+  if (p.rebufferDebounceTimer) { clearTimeout(p.rebufferDebounceTimer); p.rebufferDebounceTimer = 0 }
+  if (p.mseDecodeReadyTimer) { clearTimeout(p.mseDecodeReadyTimer); p.mseDecodeReadyTimer = 0 }
+  abortPrefetch(p)
   try { p.worker?.postMessage({ cmd: 'close' }) } catch {}
-  if (p.worker) {
-    p.worker.onmessage = null
-    p.worker.onerror = null
-  }
+  if (p.worker) { p.worker.onmessage = null; p.worker.onerror = null }
   while (p.swFrames?.length > 0) p.releaseFrame?.(p.swFrames.shift())
-  p.audioRing.length = 0
-  p.pendingAudio.length = 0
-  p.mseQueue.length = 0
+  p.audioRing.length = 0; p.pendingAudio.length = 0; p.mseQueue.length = 0
   if (p.mseAudioQueue) p.mseAudioQueue.length = 0
   p.sb = null
   p.audioSb = null
   p.ms = null
-  p.mseQuotaBackpressure = false
   p.useMseAudio = false
-  p.mseAudioSeekAppended = false
-  p.mseAudioNewStart = null
-  p.mseAudioNewEnd = null
-  p.mseAudioInFlightItem = null
-  p.staleMseAudioRange = null
-  p.pendingAudioClearAll = false
-  p.mseSeekAppended = false
-  p.msePaintedSeek = false
-  p.msePaintedAt = 0
-  if (p.msePrimeWaitTimer) { clearTimeout(p.msePrimeWaitTimer); p.msePrimeWaitTimer = 0 }
-  if (p.rebufferDebounceTimer) { clearTimeout(p.rebufferDebounceTimer); p.rebufferDebounceTimer = 0 }
-  if (p.mseDecodeReadyTimer) { clearTimeout(p.mseDecodeReadyTimer); p.mseDecodeReadyTimer = 0 }
-  p.mseNewStart = null
-  p.mseNewEnd = null
-  p.mseInFlightItem = null
+  clearMseTracking(p, true)
   stopDoviP5(p)
-  for (const c of p.subCues) { c.closed = true; try { c.bitmap?.close?.() } catch {} }
-  p.subCues.length = 0
-  p.lastSubBmp = null
-  p.lastSubRect = null
-  p.subIdleSinceMs = 0
-  p.imgData = null
-  p.nextAudioFrame = 0
-  p.nextAudioCtxTime = 0
-  p.staleMseRange = null
+  clearPlayerSubs(p, true)
+  p.subIdleSinceMs = 0; p.imgData = null; p.nextAudioFrame = 0; p.nextAudioCtxTime = 0
   rotateAudioGenGain(p, false)
   if (p.audioCtx) {
     const closingCtx = p.audioCtx
     try { closingCtx.onstatechange = null } catch {}
-    if (closingCtx.state === 'running' && typeof setTimeout === 'function') {
-      setTimeout(() => { try { closingCtx.close() } catch {} }, 15)
-    } else {
-      try { closingCtx.close() } catch {}
-    }
+    if (closingCtx.state === 'running' && typeof setTimeout === 'function') setTimeout(() => { try { closingCtx.close() } catch {} }, 15)
+    else { try { closingCtx.close() } catch {} }
   }
   const v = $('pVideo')
   v.onloadeddata = null
   v.oncanplay = null
   v.onseeked = null
   v.onerror = null
-  v.pause()
-  v.muted = true
-  v.removeAttribute('src')
-  v.load()
-  if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch (err) { void err } }
+  v.pause(); v.muted = true; v.removeAttribute('src'); v.load()
+  if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch {} }
   p.msUrl = ''
-  $('pSubText').textContent = ''
   $('pBackdrop').style.backgroundImage = ''
   $('pBackdrop').classList.remove('vis')
-  const sc = $('pSubCanvas')
-  sc.getContext('2d')?.clearRect(0, 0, sc.width, sc.height)
-  if (sc.style) sc.style.visibility = 'hidden'
-  sc.width = 0
-  sc.height = 0
-  const c2d = $('pCanvas')
-  c2d.width = 0
-  c2d.height = 0
-  const glc = $('pGlCanvas')
-  glc.width = 0
-  glc.height = 0
+  for (const id of ['pCanvas', 'pGlCanvas']) { const c = $(id); c.width = 0; c.height = 0 }
   if (yuvGl) {
     const { gl, texY, texU, texV, texInternalFmt, texFmt } = yuvGl
     if (gl && !gl.isContextLost?.()) {
       try {
         const px = new Uint8Array(4)
-        gl.activeTexture(gl.TEXTURE0)
-        gl.bindTexture(gl.TEXTURE_2D, texY)
-        gl.texImage2D(gl.TEXTURE_2D, 0, texInternalFmt, 1, 1, 0, texFmt, gl.UNSIGNED_BYTE, px)
-        gl.activeTexture(gl.TEXTURE1)
-        gl.bindTexture(gl.TEXTURE_2D, texU)
-        gl.texImage2D(gl.TEXTURE_2D, 0, texInternalFmt, 1, 1, 0, texFmt, gl.UNSIGNED_BYTE, px)
-        gl.activeTexture(gl.TEXTURE2)
-        gl.bindTexture(gl.TEXTURE_2D, texV)
-        gl.texImage2D(gl.TEXTURE_2D, 0, texInternalFmt, 1, 1, 0, texFmt, gl.UNSIGNED_BYTE, px)
-      } catch (err) { void err }
+        ;[texY, texU, texV].forEach((tex, u) => { gl.activeTexture(gl.TEXTURE0 + u); gl.bindTexture(gl.TEXTURE_2D, tex); gl.texImage2D(gl.TEXTURE_2D, 0, texInternalFmt, 1, 1, 0, texFmt, gl.UNSIGNED_BYTE, px) })
+      } catch {}
     }
-    yuvGl.w = 0
-    yuvGl.h = 0
+    yuvGl.w = 0; yuvGl.h = 0
   }
-  if (!opts.transitioning) {
-    setPlayerFsActive(false)
-    restoreDeferredLibraryImages()
-  }
+  if (!opts.transitioning) { setPlayerFsActive(false); restoreDeferredLibraryImages() }
   playerOpener = null
-  // Focus goes back to what opened the player, whichever way it closed (its own control, Escape, or Back).
   let back = opener
-  if (back && $('playerModal').contains(back)) back = document.querySelector('#detail [data-play]') || null
+  if (back && modal.contains(back)) back = document.querySelector('#detail [data-play]') || null
   if (back && back.isConnected && !opts.noFocus) back.focus({ preventScroll: true })
   if (!opts.keepEntry && drop) history.back()
   if (!opts.keepEntry) {
     clearTimeout(workerIdleTimer)
-    const idleMs = lastWorkerWasmBytes > WORKER_BLOAT_BYTES ? 3000 : 15000
     workerIdleTimer = setTimeout(() => {
       workerIdleTimer = 0
-      if (!player && sharedWorker) {
-        try { sharedWorker.terminate() } catch (err) { void err }
-        sharedWorker = null
-        workerWarm = false
-        lastWorkerWasmBytes = 0
-      }
-    }, idleMs)
+      if (!player && sharedWorker) { try { sharedWorker.terminate() } catch {} sharedWorker = null; workerWarm = false; lastWorkerWasmBytes = 0 }
+    }, lastWorkerWasmBytes > WORKER_BLOAT_BYTES ? 3000 : 15000)
   }
   if (refreshQueued) { refreshQueued = false; setTimeout(refresh, 50) }
 }
 
 function prewarmEntry (e) {
-  if (player || !e || !playable(e) || !e.streamUrl || e.externalToken || e._externalStream) return
-  if (typeof Worker !== 'function') return
+  if (player || !e || !playable(e) || !e.streamUrl || e.externalToken || e._externalStream || typeof Worker !== 'function') return
+  clearTimeout(workerIdleTimer); workerIdleTimer = 0
   if (sharedWorker && lastWorkerWasmBytes > WORKER_BLOAT_BYTES) {
-    clearTimeout(workerIdleTimer)
-    workerIdleTimer = 0
-    try { sharedWorker.terminate() } catch (err) { void err }
-    sharedWorker = null
-    workerWarm = false
-    lastWorkerWasmBytes = 0
+    try { sharedWorker.terminate() } catch {}
+    sharedWorker = null; workerWarm = false; lastWorkerWasmBytes = 0
   }
-  clearTimeout(workerIdleTimer)
-  workerIdleTimer = 0
-  try {
-    const w = getWorker()
-    w.postMessage({ cmd: 'prewarm', streamUrl: resolveStreamUrl(e.streamUrl), wasmUrl: location.origin + '/web/peartube_web.wasm' + ASSET_VER })
-  } catch (err) { void err }
+  try { getWorker().postMessage({ cmd: 'prewarm', streamUrl: resolveStreamUrl(e.streamUrl), wasmUrl: location.origin + '/web/peartube_web.wasm' + ASSET_VER }) } catch {}
 }
 
 function openPlayer (entry, at = 0, savedOnly = false) {
@@ -13957,109 +13580,26 @@ function openPlayer (entry, at = 0, savedOnly = false) {
 
   const initialAt = Math.max(0, Number(at) || 0)
   const p = {
-    entry,
-    savedOnly,
-    startAt: initialAt,
-    streamUrl,
-    worker,
-    audioCtx,
-    gainNode,
-    audioGenGain: null,
-    audioFadeGen: 0,
-    audioResampler: createAudioResampler(),
-    audioCreatedAt: performance.now(),
-    audioRateChecked: false,
-    audioUnlockTimer: 0,
-    pendingAudio: [],
-    audioNodes: [],
-    audioRing: [],
-    lastAudioPts: 0,
-    nextAudioFrame: 0,
-    nextAudioCtxTime: 0,
-    audioBaseMedia: initialAt,
-    audioBaseCtx: 0,
-    audioStarted: false,
-    hasPlayedAudioOnce: false,
-    seekAudioPrime: false,
-    freeBaseMedia: initialAt,
-    freeBasePerf: performance.now(),
-    primed: false,
-    primedAt: 0,
-    rebuffering: false,
-    lastRebufCheckWall: 0,
-    paused: false,
-    seeking: false,
-    seq,
-    domAbort: new AbortController(),
-    manifest: null,
-    videoStream: -1,
-    audioStream: -1,
-    subStream: -1,
-    videoCrop: null,
-    lastReadBlock: -1,
-    workerPrefetch: false,
-    prefetchInFlight: new Map(),
-    prefetchDone: new Set(),
-    useMse: false,
-    mseAudioSupported,
-    useMseAudio: false,
-    allowWebCodecs: false,
-    usingWebCodecs: false,
-    workerGlPrimed: false,
-    ms: null,
-    msUrl: '',
-    sb: null,
-    audioSb: null,
-    mseQueue: [],
-    mseAudioQueue: [],
-    mseAudioSeekAppended: false,
-    mseAudioNewStart: null,
-    mseAudioNewEnd: null,
-    mseAudioInFlightItem: null,
-    staleMseAudioRange: null,
-    pendingAudioClearAll: false,
-    measuredNetBps: 0,
-    measuredSrttMs: 0,
-    rebufStreak: 0,
-    rebufLastExitWall: 0,
-    mseReady: false,
-    mseSeekAppended: false,
-    msePaintedSeek: false,
-    msePaintedAt: 0,
-    msePrimeWaitTimer: 0,
-    mseNewStart: null,
-    mseNewEnd: null,
-    mseInFlightItem: null,
-    mseQuotaBackpressure: false,
-    mseLazyClear: true,
-    mseReusedSb: false,
-    mseKeyframes: [],
-    mseRecoverTries: 0,
-    mseRecoverAt: 0,
-    mseInitSentStream: -1,
-    staleMseRange: null,
-    pendingClearAll: false,
-    lastMseTime: 0,
-    lastMseAdvanceWall: 0,
-    lastHardSync: 0,
-    swFrames: [],
-    lastSwPts: null,
-    drawnFrames: 0,
-    imgData: null,
-    consumedVideoSec: 0,
-    consumedAudioSec: 0,
-    subCues: [],
-    subBackfillPending: false,
-    eof: false,
-    isEpisode: isSeriesEpisodeEntry(entry),
-    dismissedSkipKeys: new Set(),
-    activeSkipPrompt: null,
-    lastSkipKey: '',
-    lastSkipText: '',
-    lastClockSec: -1,
-    lastClockDur: -1,
-    frameTimer: 0,
-    raf: 0
+    entry, savedOnly, startAt: initialAt, streamUrl, worker, audioCtx, gainNode,
+    audioGenGain: null, audioFadeGen: 0, audioResampler: createAudioResampler(),
+    audioCreatedAt: performance.now(), audioRateChecked: false, audioUnlockTimer: 0,
+    pendingAudio: [], audioNodes: [], audioRing: [], lastAudioPts: 0, nextAudioFrame: 0, nextAudioCtxTime: 0,
+    audioBaseMedia: initialAt, audioBaseCtx: 0, audioStarted: false, hasPlayedAudioOnce: false, seekAudioPrime: false,
+    freeBaseMedia: initialAt, freeBasePerf: performance.now(), primed: false, primedAt: 0,
+    rebuffering: false, lastRebufCheckWall: 0, paused: false, seeking: false, seq, domAbort: new AbortController(),
+    manifest: null, videoStream: -1, audioStream: -1, subStream: -1, videoCrop: null,
+    lastReadBlock: -1, workerPrefetch: false, prefetchInFlight: new Map(), prefetchDone: new Set(),
+    useMse: false, mseAudioSupported, useMseAudio: false, allowWebCodecs: false, usingWebCodecs: false, workerGlPrimed: false,
+    ms: null, msUrl: '', sb: null, audioSb: null, mseQueue: [], mseAudioQueue: [],
+    mseAudioSeekAppended: false, mseAudioNewStart: null, mseAudioNewEnd: null, mseAudioInFlightItem: null, staleMseAudioRange: null, pendingAudioClearAll: false,
+    measuredNetBps: 0, measuredSrttMs: 0, rebufStreak: 0, rebufLastExitWall: 0,
+    mseReady: false, mseSeekAppended: false, msePaintedSeek: false, msePaintedAt: 0, msePrimeWaitTimer: 0,
+    mseNewStart: null, mseNewEnd: null, mseInFlightItem: null, mseQuotaBackpressure: false, mseLazyClear: true, mseReusedSb: false,
+    mseKeyframes: [], mseRecoverTries: 0, mseRecoverAt: 0, mseInitSentStream: -1, staleMseRange: null, pendingClearAll: false,
+    lastMseTime: 0, lastMseAdvanceWall: 0, lastHardSync: 0, swFrames: [], lastSwPts: null, drawnFrames: 0, imgData: null,
+    consumedVideoSec: 0, consumedAudioSec: 0, subCues: [], subBackfillPending: false, eof: false,
+    isEpisode: isSeriesEpisodeEntry(entry), dismissedSkipKeys: new Set(), activeSkipPrompt: null,
+    lastSkipKey: '', lastSkipText: '', lastClockSec: -1, lastClockDur: -1, frameTimer: 0, raf: 0
   }
   player = p
   showPlayerChrome()
@@ -14252,30 +13792,21 @@ function openPlayer (entry, at = 0, savedOnly = false) {
       if (mode === 'blocked') {
         p.audioCtx.resume?.().catch(() => {})
         const ageMs = performance.now() - (p.audioCreatedAt || 0)
-        if (p.audioCtx.state === 'suspended' && ageMs < 450 && p.pendingAudio.length < 16) {
-          p.pendingAudio.push(m)
+        const armUnlock = () => {
           if (!p.audioUnlockTimer) {
             p.audioUnlockTimer = setTimeout(() => {
               p.audioUnlockTimer = 0
-              if (player === p && !p.paused && !p.rebuffering && p.audioCtx && p.audioCtx.state !== 'running') {
-                showAudioUnlockPrompt()
-              }
+              if (player === p && !p.paused && !p.rebuffering && p.audioCtx && p.audioCtx.state !== 'running') showAudioUnlockPrompt()
             }, Math.max(20, 450 - ageMs))
           }
-          return
+        }
+        if (p.audioCtx.state === 'suspended' && ageMs < 450 && p.pendingAudio.length < 16) {
+          p.pendingAudio.push(m); armUnlock(); return
         }
         recycleAudioBuf(m)
         p.consumedAudioSec += m.samples / (m.rate || 48000)
-        if (ageMs >= 450) {
-          showAudioUnlockPrompt()
-        } else if (!p.audioUnlockTimer) {
-          p.audioUnlockTimer = setTimeout(() => {
-            p.audioUnlockTimer = 0
-            if (player === p && !p.paused && !p.rebuffering && p.audioCtx && p.audioCtx.state !== 'running') {
-              showAudioUnlockPrompt()
-            }
-          }, Math.max(20, 450 - ageMs))
-        }
+        if (ageMs >= 450) showAudioUnlockPrompt()
+        else armUnlock()
         return
       }
       recycleAudioBuf(m)
@@ -14357,29 +13888,23 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     return s
   }
   p.scheduleAudioChunk = scheduleAudioChunk
-  function mseAudioBufferedAhead (atTime) {
-    if (!p.audioSb) return 0
+  function sbBufferedAhead (sb, atTime) {
+    if (!sb) return 0
     let best = 0
-    for (let i = 0; i < p.audioSb.buffered.length; i++) {
-      const bs = p.audioSb.buffered.start(i), be = p.audioSb.buffered.end(i)
-      if (atTime + 0.35 >= bs && atTime <= be + 0.05) {
-        best = Math.max(best, be - Math.max(atTime, bs))
-      }
+    for (let i = 0; i < sb.buffered.length; i++) {
+      const bs = sb.buffered.start(i), be = sb.buffered.end(i)
+      if (atTime + 0.35 >= bs && atTime <= be + 0.05) best = Math.max(best, be - Math.max(atTime, bs))
     }
     return best
   }
+  const mseAudioBufferedAhead = atTime => sbBufferedAhead(p.audioSb, atTime)
   function queuedAudioAheadSec () {
-    if (p.useMseAudio && p.audioStream >= 0) {
-      return mseAudioBufferedAhead(video.currentTime > 0 ? video.currentTime : p.freeBaseMedia)
-    }
-    const queued = (p.audioCtx && p.audioNodes.length > 0)
-      ? Math.max(0, p.audioNodes[p.audioNodes.length - 1].endCtx - p.audioCtx.currentTime)
-      : 0
+    if (p.useMseAudio && p.audioStream >= 0) return mseAudioBufferedAhead(video.currentTime > 0 ? video.currentTime : p.freeBaseMedia)
+    const queued = (p.audioCtx && p.audioNodes.length > 0) ? Math.max(0, p.audioNodes[p.audioNodes.length - 1].endCtx - p.audioCtx.currentTime) : 0
     const pend = pendingAudioSec()
     if (p.rebuffering && p.useMse && p.audioRing.length > 0) {
       const vt = video.currentTime > 0 ? video.currentTime : p.freeBaseMedia
-      const ringAhead = Math.max(0, p.audioRing[p.audioRing.length - 1].endPts - vt)
-      return Math.max(queued + pend, ringAhead)
+      return Math.max(queued + pend, Math.max(0, p.audioRing[p.audioRing.length - 1].endPts - vt))
     }
     return queued + pend
   }
@@ -14388,65 +13913,36 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     let best = 0
     for (let i = 0; i < p.sb.buffered.length; i++) {
       const bs = p.sb.buffered.start(i), be = p.sb.buffered.end(i)
-      if (atTime + 0.35 >= bs && atTime <= be + 0.05) {
-        best = Math.max(best, be - Math.max(atTime, bs))
-      }
+      if (atTime + 0.35 >= bs && atTime <= be + 0.05) best = Math.max(best, be - Math.max(atTime, bs))
     }
-    if (p.useMseAudio && p.audioStream >= 0 && p.audioSb) {
-      return Math.min(best, mseAudioBufferedAhead(atTime))
-    }
-    return best
+    return (p.useMseAudio && p.audioStream >= 0 && p.audioSb) ? Math.min(best, mseAudioBufferedAhead(atTime)) : best
   }
   p.mseBufferedAhead = mseBufferedAhead
   function mseActiveRange (atTime) {
     if (!p.useMse) return { b0: -1, bEnd: -1 }
-    const buf = video.buffered
+    const buf = video.buffered, hasNew = typeof p.mseNewStart === 'number' && typeof p.mseNewEnd === 'number'
     if (buf && buf.length > 0) {
-      for (let i = 0; i < buf.length; i++) {
-        const bs = buf.start(i), be = buf.end(i)
-        if (atTime + 0.35 >= bs && atTime <= be + 0.35) return { b0: bs, bEnd: be }
-      }
-      if (typeof p.mseNewStart === 'number' && typeof p.mseNewEnd === 'number') {
-        for (let i = 0; i < buf.length; i++) {
-          const bs = buf.start(i), be = buf.end(i)
-          if (be >= p.mseNewStart - 0.15 && bs <= p.mseNewEnd + 0.15) return { b0: bs, bEnd: be }
-        }
+      for (let i = 0; i < buf.length; i++) { const bs = buf.start(i), be = buf.end(i); if (atTime + 0.35 >= bs && atTime <= be + 0.35) return { b0: bs, bEnd: be } }
+      if (hasNew) {
+        for (let i = 0; i < buf.length; i++) { const bs = buf.start(i), be = buf.end(i); if (be >= p.mseNewStart - 0.15 && bs <= p.mseNewEnd + 0.15) return { b0: bs, bEnd: be } }
         return { b0: p.mseNewStart, bEnd: p.mseNewEnd }
       }
-      if (!p.staleMseRange) {
-        return { b0: buf.start(0), bEnd: buf.end(buf.length - 1) }
-      }
-      return { b0: -1, bEnd: -1 }
+      return !p.staleMseRange ? { b0: buf.start(0), bEnd: buf.end(buf.length - 1) } : { b0: -1, bEnd: -1 }
     }
-    if (typeof p.mseNewStart === 'number' && typeof p.mseNewEnd === 'number') {
-      return { b0: p.mseNewStart, bEnd: p.mseNewEnd }
-    }
-    return { b0: -1, bEnd: -1 }
+    return hasNew ? { b0: p.mseNewStart, bEnd: p.mseNewEnd } : { b0: -1, bEnd: -1 }
   }
   function mseVideoActiveRange (atTime) {
     if (!p.useMse) return { b0: -1, bEnd: -1 }
-    const buf = p.sb?.buffered
+    const buf = p.sb?.buffered, hasNew = typeof p.mseNewStart === 'number' && typeof p.mseNewEnd === 'number'
     if (buf && buf.length > 0) {
-      for (let i = 0; i < buf.length; i++) {
-        const bs = buf.start(i), be = buf.end(i)
-        if (atTime + 0.35 >= bs && atTime <= be + 0.35) return { b0: bs, bEnd: be }
-      }
-      if (typeof p.mseNewStart === 'number' && typeof p.mseNewEnd === 'number') {
-        for (let i = 0; i < buf.length; i++) {
-          const bs = buf.start(i), be = buf.end(i)
-          if (be >= p.mseNewStart - 0.15 && bs <= p.mseNewEnd + 0.15) return { b0: bs, bEnd: be }
-        }
+      for (let i = 0; i < buf.length; i++) { const bs = buf.start(i), be = buf.end(i); if (atTime + 0.35 >= bs && atTime <= be + 0.35) return { b0: bs, bEnd: be } }
+      if (hasNew) {
+        for (let i = 0; i < buf.length; i++) { const bs = buf.start(i), be = buf.end(i); if (be >= p.mseNewStart - 0.15 && bs <= p.mseNewEnd + 0.15) return { b0: bs, bEnd: be } }
         return { b0: p.mseNewStart, bEnd: p.mseNewEnd }
       }
-      if (!p.staleMseRange) {
-        return { b0: buf.start(0), bEnd: buf.end(buf.length - 1) }
-      }
-      return { b0: -1, bEnd: -1 }
+      return !p.staleMseRange ? { b0: buf.start(0), bEnd: buf.end(buf.length - 1) } : { b0: -1, bEnd: -1 }
     }
-    if (typeof p.mseNewStart === 'number' && typeof p.mseNewEnd === 'number') {
-      return { b0: p.mseNewStart, bEnd: p.mseNewEnd }
-    }
-    return { b0: -1, bEnd: -1 }
+    return hasNew ? { b0: p.mseNewStart, bEnd: p.mseNewEnd } : { b0: -1, bEnd: -1 }
   }
   function computeRebufferExitSec (st) {
     const dur = st.duration || st.manifest?.duration || 0
@@ -14484,68 +13980,58 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     if (!p.rebuffering || player !== p) return
     syncWorkerClock(p.freeBaseMedia, !p.paused)
   }
-  function resyncAudioToVideo (targetSecs) {
-    if (!p.useMse || p.audioStream < 0 || !p.audioCtx || !p.gainNode || p.audioRing.length === 0) return false
-    const first = p.audioRing[0]
-    const last = p.audioRing[p.audioRing.length - 1]
-    if (targetSecs < first.pts - 0.1 || targetSecs > last.endPts - 0.05) return false
+  function scheduleAudioRingFrom (targetSecs, { leadSec, rampSec, minDur, useExactSamples, fallbackGenGain }) {
     const dstGain = typeof rotateAudioGenGain === 'function' ? rotateAudioGenGain(p, true) : null
     if (!dstGain) {
       for (const s of p.audioNodes) { try { s.node.stop(); s.node.disconnect() } catch {} }
       p.audioNodes.length = 0
     }
-    p.nextAudioFrame = 0
-    p.nextAudioCtxTime = 0
+    p.nextAudioFrame = 0; p.nextAudioCtxTime = 0
     const ctxRate = p.audioCtx.sampleRate || 48000
     const nowCtx = p.audioCtx.currentTime
-    let cursorFrame = Math.round((nowCtx + 0.02) * ctxRate)
+    let cursorFrame = Math.round((nowCtx + leadSec) * ctxRate)
     let firstStartCtx = cursorFrame / ctxRate
-    let scheduledAny = false
+    let firstPts = targetSecs, scheduledAny = false, queuedSec = 0
     for (const seg of p.audioRing) {
       if (seg.endPts <= targetSecs + 0.005) continue
       const bufRate = seg.buf.sampleRate || ctxRate
       const offSamples = Math.round(Math.max(0, targetSecs - seg.pts) * bufRate)
       const off = offSamples / bufRate
       const rem = seg.buf.duration - off
-      if (rem <= 0.004) continue
-      const startCtx = cursorFrame / ctxRate
-      const remFrames = Math.max(1, Math.round(rem * ctxRate))
+      const totalSamples = seg.buf.length || Math.round(seg.buf.duration * bufRate)
+      const playSamples = totalSamples - offSamples
+      if (rem <= minDur || (useExactSamples && playSamples <= 0)) continue
       const node = p.audioCtx.createBufferSource()
       node.buffer = seg.buf
-      node.connect(dstGain || ensureAudioGenGain(p) || p.gainNode)
-      cursorFrame += remFrames
-      const endCtx = cursorFrame / ctxRate
-      const rec = { node, startCtx, endCtx, pts: seg.pts + off, dur: rem }
+      node.connect(dstGain || (fallbackGenGain ? ensureAudioGenGain(p) : null) || p.gainNode)
+      const startCtx = cursorFrame / ctxRate
+      cursorFrame += (useExactSamples && bufRate === ctxRate) ? playSamples : Math.max(1, Math.round(rem * ctxRate))
+      const rec = { node, startCtx, endCtx: cursorFrame / ctxRate, pts: seg.pts + off, dur: rem }
       p.audioNodes.push(rec)
-      node.onended = () => {
-        const idx = p.audioNodes.indexOf(rec)
-        if (idx !== -1) p.audioNodes.splice(idx, 1)
-        if (player === p) p.consumedAudioSec += rec.dur
-      }
+      node.onended = () => { const idx = p.audioNodes.indexOf(rec); if (idx !== -1) p.audioNodes.splice(idx, 1); if (player === p) p.consumedAudioSec += rec.dur }
       node.start(startCtx, off)
-      if (!scheduledAny) {
-        firstStartCtx = startCtx
-        p.audioStarted = true
-        p.audioBaseMedia = seg.pts + off
-        p.audioBaseCtx = startCtx
-        scheduledAny = true
-      }
+      queuedSec += rem
+      if (!scheduledAny) { firstStartCtx = startCtx; firstPts = seg.pts + off; scheduledAny = true }
     }
-    if (!scheduledAny) return false
-    if (dstGain && dstGain !== p.gainNode && typeof dstGain.gain?.linearRampToValueAtTime === 'function') {
+    if (scheduledAny && dstGain && dstGain !== p.gainNode && typeof dstGain.gain?.linearRampToValueAtTime === 'function') {
       try {
-        dstGain.gain.cancelScheduledValues?.(nowCtx)
-        dstGain.gain.setValueAtTime(0, nowCtx)
-        dstGain.gain.setValueAtTime(0, firstStartCtx)
-        dstGain.gain.linearRampToValueAtTime(1, firstStartCtx + 0.008)
-        p.audioRecoverEnd = firstStartCtx + 0.008
+        dstGain.gain.cancelScheduledValues?.(nowCtx); dstGain.gain.setValueAtTime(0, nowCtx)
+        dstGain.gain.setValueAtTime(0, firstStartCtx); dstGain.gain.linearRampToValueAtTime(1, firstStartCtx + rampSec)
+        if (rampSec >= 0.008) p.audioRecoverEnd = firstStartCtx + rampSec
       } catch {}
     }
-    p.nextAudioFrame = cursorFrame
-    p.nextAudioCtxTime = cursorFrame / ctxRate
-    armAudioUnderrunGuard(p, nowCtx, p.nextAudioCtxTime, firstStartCtx)
-    p.freeBaseMedia = targetSecs
-    p.freeBasePerf = performance.now()
+    return { scheduledAny, cursorFrame, ctxRate, nowCtx, firstStartCtx, firstPts, queuedSec }
+  }
+  function resyncAudioToVideo (targetSecs) {
+    if (!p.useMse || p.audioStream < 0 || !p.audioCtx || !p.gainNode || p.audioRing.length === 0) return false
+    const first = p.audioRing[0], last = p.audioRing[p.audioRing.length - 1]
+    if (targetSecs < first.pts - 0.1 || targetSecs > last.endPts - 0.05) return false
+    const r = scheduleAudioRingFrom(targetSecs, { leadSec: 0.02, rampSec: 0.008, minDur: 0.004, useExactSamples: false, fallbackGenGain: true })
+    if (!r.scheduledAny) return false
+    p.audioStarted = true; p.audioBaseMedia = r.firstPts; p.audioBaseCtx = r.firstStartCtx
+    p.nextAudioFrame = r.cursorFrame; p.nextAudioCtxTime = r.cursorFrame / r.ctxRate
+    armAudioUnderrunGuard(p, r.nowCtx, p.nextAudioCtxTime, r.firstStartCtx)
+    p.freeBaseMedia = targetSecs; p.freeBasePerf = performance.now()
     return true
   }
   function enforceMseAvSync () {
@@ -14764,10 +14250,8 @@ function openPlayer (entry, at = 0, savedOnly = false) {
   function tryInstantInBufferSeek (targetSecs) {
     if (!canInstantInBufferSeek(targetSecs)) return false
     if (p.useMseAudio) {
-      p.freeBaseMedia = targetSecs
-      p.freeBasePerf = performance.now()
-      p.lastMseTime = targetSecs
-      p.lastMseAdvanceWall = p.freeBasePerf
+      p.freeBaseMedia = targetSecs; p.freeBasePerf = performance.now()
+      p.lastMseTime = targetSecs; p.lastMseAdvanceWall = p.freeBasePerf
       try { video.currentTime = targetSecs } catch {}
       if (!p.paused && video.paused) video.play().catch(() => {})
       hideStatus()
@@ -14775,67 +14259,35 @@ function openPlayer (entry, at = 0, savedOnly = false) {
       return true
     }
     const dstGain = typeof rotateAudioGenGain === 'function' ? rotateAudioGenGain(p, true) : null
-    if (!dstGain) {
-      for (const s of p.audioNodes) { try { s.node.stop(); s.node.disconnect() } catch {} }
-      p.audioNodes.length = 0
-    }
-    p.pendingAudio.length = 0
-    p.nextAudioFrame = 0
-    p.nextAudioCtxTime = 0
+    if (!dstGain) { for (const s of p.audioNodes) { try { s.node.stop(); s.node.disconnect() } catch {} } p.audioNodes.length = 0 }
+    p.pendingAudio.length = 0; p.nextAudioFrame = 0; p.nextAudioCtxTime = 0
     let newAudioQueued = 0
     if (p.audioStream >= 0 && p.audioCtx && p.gainNode) {
-      const ctxRate = p.audioCtx.sampleRate || 48000
-      const nowCtx = p.audioCtx.currentTime
-      let cursorFrame = Math.round((nowCtx + 0.015) * ctxRate)
-      let firstStartCtx = cursorFrame / ctxRate
-      let scheduledAny = false
+      const ctxRate = p.audioCtx.sampleRate || 48000, nowCtx = p.audioCtx.currentTime
+      let cursorFrame = Math.round((nowCtx + 0.015) * ctxRate), firstStartCtx = cursorFrame / ctxRate, scheduledAny = false
       for (const seg of p.audioRing) {
         if (seg.endPts <= targetSecs + 0.005) continue
-        const bufRate = seg.buf.sampleRate || ctxRate
-        const rawOff = Math.max(0, targetSecs - seg.pts)
-        const offsetSamples = Math.round(rawOff * bufRate)
-        const offsetInBuf = offsetSamples / bufRate
-        const totalSamples = seg.buf.length || Math.round(seg.buf.duration * bufRate)
-        const playSamples = totalSamples - offsetSamples
-        const playDur = seg.buf.duration - offsetInBuf
+        const bufRate = seg.buf.sampleRate || ctxRate, offSamples = Math.round(Math.max(0, targetSecs - seg.pts) * bufRate), off = offSamples / bufRate
+        const totalSamples = seg.buf.length || Math.round(seg.buf.duration * bufRate), playSamples = totalSamples - offSamples, playDur = seg.buf.duration - off
         if (playDur <= 0.005 || playSamples <= 0) continue
-        const node = p.audioCtx.createBufferSource()
-        node.buffer = seg.buf
-        node.connect(dstGain || p.gainNode)
+        const node = p.audioCtx.createBufferSource(); node.buffer = seg.buf; node.connect(dstGain || p.gainNode)
         const startCtx = cursorFrame / ctxRate
-        const stepFrames = bufRate === ctxRate ? playSamples : Math.round(playDur * ctxRate)
-        cursorFrame += stepFrames
+        cursorFrame += bufRate === ctxRate ? playSamples : Math.round(playDur * ctxRate)
         if (!scheduledAny) { firstStartCtx = startCtx; scheduledAny = true }
-        const rec = { node, startCtx, endCtx: cursorFrame / ctxRate, pts: seg.pts + offsetInBuf, dur: playDur }
+        const rec = { node, startCtx, endCtx: cursorFrame / ctxRate, pts: seg.pts + off, dur: playDur }
         p.audioNodes.push(rec)
-        node.onended = () => {
-          const idx = p.audioNodes.indexOf(rec)
-          if (idx !== -1) p.audioNodes.splice(idx, 1)
-          if (player === p) p.consumedAudioSec += rec.dur
-        }
-        node.start(startCtx, offsetInBuf)
-        newAudioQueued += playDur
+        node.onended = () => { const idx = p.audioNodes.indexOf(rec); if (idx !== -1) p.audioNodes.splice(idx, 1); if (player === p) p.consumedAudioSec += rec.dur }
+        node.start(startCtx, off); newAudioQueued += playDur
       }
-      p.nextAudioFrame = scheduledAny ? cursorFrame : 0
-      p.nextAudioCtxTime = scheduledAny ? cursorFrame / ctxRate : 0
+      p.nextAudioFrame = scheduledAny ? cursorFrame : 0; p.nextAudioCtxTime = scheduledAny ? cursorFrame / ctxRate : 0
       if (scheduledAny && dstGain && dstGain !== p.gainNode && typeof dstGain.gain?.linearRampToValueAtTime === 'function') {
-        try {
-          dstGain.gain.cancelScheduledValues?.(nowCtx)
-          dstGain.gain.setValueAtTime(0, nowCtx)
-          dstGain.gain.setValueAtTime(0, firstStartCtx)
-          dstGain.gain.linearRampToValueAtTime(1, firstStartCtx + 0.005)
-        } catch {}
+        try { dstGain.gain.cancelScheduledValues?.(nowCtx); dstGain.gain.setValueAtTime(0, nowCtx); dstGain.gain.setValueAtTime(0, firstStartCtx); dstGain.gain.linearRampToValueAtTime(1, firstStartCtx + 0.005) } catch {}
       }
-      p.audioStarted = scheduledAny
-      if (scheduledAny) p.hasPlayedAudioOnce = true
-      p.audioBaseMedia = targetSecs
-      p.audioBaseCtx = firstStartCtx
+      p.audioStarted = scheduledAny; if (scheduledAny) p.hasPlayedAudioOnce = true
+      p.audioBaseMedia = targetSecs; p.audioBaseCtx = firstStartCtx
     }
-    p.freeBaseMedia = targetSecs
-    p.freeBasePerf = performance.now()
-    p.lastMseTime = targetSecs
-    p.lastMseAdvanceWall = p.freeBasePerf
-    p.lastHardSync = p.freeBasePerf
+    p.freeBaseMedia = targetSecs; p.freeBasePerf = performance.now()
+    p.lastMseTime = targetSecs; p.lastMseAdvanceWall = p.freeBasePerf; p.lastHardSync = p.freeBasePerf
     try { video.currentTime = targetSecs } catch {}
     if (!p.paused && video.paused) video.play().catch(() => {})
     hideStatus()
@@ -14845,80 +14297,37 @@ function openPlayer (entry, at = 0, savedOnly = false) {
   p.tryInstantInBufferSeek = tryInstantInBufferSeek
 
   function reuseOrSetupMse (startAt) {
-    p.mseReusedSb = false
-    p.mseSeekAppended = false
-    p.msePaintedSeek = false
-    p.msePaintedAt = 0
+    p.mseReusedSb = false; p.mseSeekAppended = false; p.msePaintedSeek = false; p.msePaintedAt = 0
+    p.mseNewStart = null; p.mseNewEnd = null; p.mseInFlightItem = null
+    p.mseAudioSeekAppended = false; p.mseAudioNewStart = null; p.mseAudioNewEnd = null; p.mseAudioInFlightItem = null
     if (p.msePrimeWaitTimer) { clearTimeout(p.msePrimeWaitTimer); p.msePrimeWaitTimer = 0 }
-    p.mseNewStart = null
-    p.mseNewEnd = null
-    p.mseInFlightItem = null
     if (p.mseAudioQueue) p.mseAudioQueue.length = 0
-    p.mseAudioSeekAppended = false
-    p.mseAudioNewStart = null
-    p.mseAudioNewEnd = null
-    p.mseAudioInFlightItem = null
     const wantAudioSb = Boolean(p.useMseAudio && p.audioStream >= 0)
-    const audioSbMatches = wantAudioSb === Boolean(p.audioSb)
-    if (p.ms?.readyState === 'open' && p.sb && audioSbMatches) {
+    if (p.ms?.readyState === 'open' && p.sb && wantAudioSb === Boolean(p.audioSb)) {
       try {
-        video.pause()
-        video.playbackRate = 1
-        p.mseQueue.length = 0
-        p.mseKeyframes = []
-        p.mseReady = false
-        p.mseStartAt = startAt
-        p.pendingEvictTo = 0
-        let abortedUpdating = false
-        if (p.sb.updating) {
-          p.sb.abort()
-          abortedUpdating = true
-        }
-        if (p.audioSb && p.audioSb.updating) {
-          p.audioSb.abort()
-        }
-        if (p.mseLazyClear) {
-          p.pendingClearAll = false
-          p.pendingAudioClearAll = false
-          if (p.sb.buffered.length > 0) {
-            p.staleMseRange = {
-              start: p.sb.buffered.start(0),
-              end: p.sb.buffered.end(p.sb.buffered.length - 1)
-            }
+        video.pause(); video.playbackRate = 1
+        p.mseQueue.length = 0; p.mseKeyframes = []; p.mseReady = false; p.mseStartAt = startAt; p.pendingEvictTo = 0
+        const abortedUpdating = Boolean(p.sb.updating)
+        if (abortedUpdating) p.sb.abort()
+        if (p.audioSb?.updating) p.audioSb.abort()
+        const prepSb = (sb, staleKey, clearKey) => {
+          if (!sb) { p[staleKey] = null; p[clearKey] = false; return }
+          if (p.mseLazyClear) {
+            p[clearKey] = false
+            p[staleKey] = sb.buffered.length > 0 ? { start: sb.buffered.start(0), end: sb.buffered.end(sb.buffered.length - 1) } : null
+          } else if (sb.buffered.length > 0) {
+            p[clearKey] = true
+            sb.remove(0, Math.max(p.duration || 0, sb.buffered.end(sb.buffered.length - 1) + 10))
           } else {
-            p.staleMseRange = null
-          }
-          if (p.audioSb && p.audioSb.buffered.length > 0) {
-            p.staleMseAudioRange = {
-              start: p.audioSb.buffered.start(0),
-              end: p.audioSb.buffered.end(p.audioSb.buffered.length - 1)
-            }
-          } else {
-            p.staleMseAudioRange = null
-          }
-          p.mseReusedSb = !abortedUpdating && p.mseInitSentStream === p.videoStream
-        } else {
-          if (p.sb.buffered.length > 0) {
-            const removeEnd = Math.max(p.duration || 0, p.sb.buffered.end(p.sb.buffered.length - 1) + 10)
-            p.pendingClearAll = true
-            p.sb.remove(0, removeEnd)
-          } else {
-            p.pendingClearAll = false
-          }
-          if (p.audioSb && p.audioSb.buffered.length > 0) {
-            const removeEnd = Math.max(p.duration || 0, p.audioSb.buffered.end(p.audioSb.buffered.length - 1) + 10)
-            p.pendingAudioClearAll = true
-            p.audioSb.remove(0, removeEnd)
-          } else {
-            p.pendingAudioClearAll = false
+            p[clearKey] = false
           }
         }
+        prepSb(p.sb, 'staleMseRange', 'pendingClearAll')
+        prepSb(p.audioSb, 'staleMseAudioRange', 'pendingAudioClearAll')
+        if (p.mseLazyClear) p.mseReusedSb = !abortedUpdating && p.mseInitSentStream === p.videoStream
         return
       } catch {
-        p.pendingClearAll = false
-        p.pendingAudioClearAll = false
-        p.staleMseRange = null
-        p.staleMseAudioRange = null
+        p.pendingClearAll = false; p.pendingAudioClearAll = false; p.staleMseRange = null; p.staleMseAudioRange = null
       }
     }
     setupMse(startAt)
@@ -14926,53 +14335,23 @@ function openPlayer (entry, at = 0, savedOnly = false) {
 
   function resetMediaOutputs (targetSecs) {
     rotateAudioGenGain(p, true)
-    p.audioRing.length = 0
-    p.lastAudioPts = 0
-    p.pendingAudio.length = 0
-    p.nextAudioFrame = 0
-    p.nextAudioCtxTime = 0
-    p.audioResampler = createAudioResampler()
-    p.audioStarted = false
-    p.hasPlayedAudioOnce = false
-    p.seekAudioPrime = true
-    p.primed = false
-    p.primedAt = 0
-    p.primingAudioFlush = false
-    p.audioResuming = false
-    p.audioRecoverEnd = 0
+    p.audioRing.length = 0; p.lastAudioPts = 0; p.pendingAudio.length = 0
+    p.nextAudioFrame = 0; p.nextAudioCtxTime = 0; p.audioResampler = createAudioResampler()
+    p.audioStarted = false; p.hasPlayedAudioOnce = false; p.seekAudioPrime = true
+    p.primed = false; p.primedAt = 0; p.primingAudioFlush = false; p.audioResuming = false; p.audioRecoverEnd = 0
     if (p.rebufferDebounceTimer) { clearTimeout(p.rebufferDebounceTimer); p.rebufferDebounceTimer = 0 }
     if (p.mseDecodeReadyTimer) { clearTimeout(p.mseDecodeReadyTimer); p.mseDecodeReadyTimer = 0 }
-    p.mseReadyAt = 0
-    p.rebuffering = false
-    p.rebufStreak = 0
-    p.rebufLastExitWall = 0
-    p.returnSyncPending = false
-    p.audioBaseMedia = targetSecs
-    p.freeBaseMedia = targetSecs
-    p.freeBasePerf = performance.now()
+    p.mseReadyAt = 0; p.rebuffering = false; p.rebufStreak = 0; p.rebufLastExitWall = 0; p.returnSyncPending = false
+    p.audioBaseMedia = targetSecs; p.freeBaseMedia = targetSecs; p.freeBasePerf = performance.now()
     while (p.swFrames.length > 0) releaseFrame(p.swFrames.shift())
-    p.videoCrop = null
-    p.workerGlPrimed = false
-    p.lastSwPts = null
-    p.lastDrawWall = 0
-    p.lastMseAdvanceWall = 0
-    p.lastHardSync = 0
-    p.mseSeekAppended = false
-    p.msePaintedSeek = false
-    p.msePaintedAt = 0
+    p.videoCrop = null; p.workerGlPrimed = false; p.lastSwPts = null
+    p.lastDrawWall = 0; p.lastMseAdvanceWall = 0; p.lastHardSync = 0
+    p.mseSeekAppended = false; p.msePaintedSeek = false; p.msePaintedAt = 0
     if (p.msePrimeWaitTimer) { clearTimeout(p.msePrimeWaitTimer); p.msePrimeWaitTimer = 0 }
-    p.mseNewStart = null
-    p.mseNewEnd = null
-    p.mseInFlightItem = null
-    p.mseQuotaBackpressure = false
-    p.lastClockSec = -1
-    p.consumedVideoSec = 0
-    p.consumedAudioSec = 0
+    p.mseNewStart = null; p.mseNewEnd = null; p.mseInFlightItem = null
+    p.mseQuotaBackpressure = false; p.lastClockSec = -1; p.consumedVideoSec = 0; p.consumedAudioSec = 0
     for (const c of p.subCues) { c.closed = true; try { c.bitmap?.close?.() } catch {} }
-    p.subCues.length = 0
-    p.lastSubBmp = null
-    p.lastSubRect = null
-    p.subBackfillPending = false
+    p.subCues.length = 0; p.lastSubBmp = null; p.lastSubRect = null; p.subBackfillPending = false
     $('pSubText').textContent = ''
     subCtx.clearRect(0, 0, subCanvas.width, subCanvas.height)
     if (subCanvas.style) subCanvas.style.visibility = 'hidden'
@@ -15082,138 +14461,71 @@ function openPlayer (entry, at = 0, savedOnly = false) {
   }
 
   function setupMse (startAt) {
-    video.pause()
-    video.playbackRate = 1
+    video.pause(); video.playbackRate = 1
     const vol = Number($('pVol').value) / 100
     video.volume = Math.max(0, Math.min(1, Number.isFinite(vol) ? vol : 1))
     video.muted = p.useMseAudio ? ($('pMuteBtn').dataset.muted === '1') : true
     p.mseQueue.length = 0
     if (p.mseAudioQueue) p.mseAudioQueue.length = 0
-    p.mseKeyframes = []
-    p.sb = null
-    p.audioSb = null
-    p.mseReady = false
-    p.mseSeekAppended = false
-    p.mseAudioSeekAppended = false
-    p.msePaintedSeek = false
-    p.msePaintedAt = 0
-    if (p.msePrimeWaitTimer) { clearTimeout(p.msePrimeWaitTimer); p.msePrimeWaitTimer = 0 }
-    p.mseNewStart = null
-    p.mseNewEnd = null
-    p.mseAudioNewStart = null
-    p.mseAudioNewEnd = null
-    p.mseInFlightItem = null
-    p.mseAudioInFlightItem = null
-    p.mseReusedSb = false
-    p.mseInitSentStream = -1
-    p.staleMseRange = null
-    p.staleMseAudioRange = null
-    p.pendingClearAll = false
-    p.pendingAudioClearAll = false
+    p.mseKeyframes = []; p.sb = null; p.audioSb = null
+    clearMseTracking(p, true)
     p.mseStartAt = startAt
     const MS = window.MediaSource || window.ManagedMediaSource
-    if (!MS || !p.manifest?.mseType) {
+    const mime = p.manifest?.mseType
+    if (!MS || !mime || !MS.isTypeSupported(mime)) {
       p.preOpenedMs = false
       if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch {} p.msUrl = ''; p.ms = null }
       fallbackSw(startAt)
       return
     }
-    const mime = p.manifest.mseType
-    if (!MS.isTypeSupported(mime)) {
-      p.preOpenedMs = false
-      if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch {} p.msUrl = ''; p.ms = null }
-      fallbackSw(startAt)
-      return
+    const bindUpdateEnd = (sb, isAudio) => {
+      sb.addEventListener('updateend', () => {
+        if (player !== p || (isAudio ? p.audioSb : p.sb) !== sb || p.ms?.readyState !== 'open') return
+        if (isAudio) { if (p.pendingAudioClearAll) p.pendingAudioClearAll = false }
+        else if (p.pendingClearAll) p.pendingClearAll = false
+        const doneItem = isAudio ? p.mseAudioInFlightItem : p.mseInFlightItem
+        if (isAudio) p.mseAudioInFlightItem = null
+        else { p.mseInFlightItem = null; if (p.mseQuotaBackpressure && p.mseQueue.length < 8) p.mseQuotaBackpressure = false }
+        const segType = isAudio ? 'mseAudioSeg' : 'mseSeg'
+        if (doneItem && doneItem.type === segType && doneItem.seq === p.seq) {
+          const sKey = isAudio ? 'mseAudioNewStart' : 'mseNewStart', eKey = isAudio ? 'mseAudioNewEnd' : 'mseNewEnd'
+          p[isAudio ? 'mseAudioSeekAppended' : 'mseSeekAppended'] = true
+          if (typeof doneItem.start === 'number' && Number.isFinite(doneItem.start)) p[sKey] = p[sKey] === null ? doneItem.start : Math.min(p[sKey], doneItem.start)
+          if (typeof doneItem.end === 'number' && Number.isFinite(doneItem.end)) p[eKey] = p[eKey] === null ? doneItem.end : Math.max(p[eKey], doneItem.end)
+        }
+        if (!isAudio && doneItem && doneItem.type === 'mseSeg' && !doneItem.merged && doneItem.buf instanceof ArrayBuffer && doneItem.buf.byteLength > 0 && doneItem.buf.byteLength <= 6 * 1024 * 1024) {
+          const recycleBuf = doneItem.buf; doneItem.buf = null
+          try { worker.postMessage({ cmd: 'recycleMse', buf: recycleBuf }, [recycleBuf]) } catch (err) { console.debug('recycleMse failed:', err) }
+        }
+        if (p.rebufferDebounceTimer && mseBufferedAhead(video.currentTime > 0 ? video.currentTime : currentMediaTime()) >= 0.12) {
+          clearTimeout(p.rebufferDebounceTimer); p.rebufferDebounceTimer = 0
+        }
+        finalizeMsePrimeIfReady(); maybeExitRebuffer()
+        if (isAudio) drainMseAudioQueue()
+        else {
+          drainMseQueue()
+          if (p.pendingReturnSnap && !p.sb.updating && p.mseQueue.length === 0) { p.pendingReturnSnap = false; resyncOnReturn() }
+        }
+      })
     }
     const attachSb = (ms) => {
       if (player !== p || p.ms !== ms) return
       try {
         const sb = ms.addSourceBuffer(mime)
-        sb.mode = 'segments'
-        p.sb = sb
-        sb.addEventListener('updateend', () => {
-          if (player !== p || p.sb !== sb || p.ms?.readyState !== 'open') return
-          if (p.pendingClearAll) p.pendingClearAll = false
-          const doneItem = p.mseInFlightItem
-          p.mseInFlightItem = null
-          if (p.mseQuotaBackpressure && p.mseQueue.length < 8) p.mseQuotaBackpressure = false
-          if (doneItem && doneItem.type === 'mseSeg' && doneItem.seq === p.seq) {
-            p.mseSeekAppended = true
-            if (typeof doneItem.start === 'number' && Number.isFinite(doneItem.start)) {
-              p.mseNewStart = p.mseNewStart === null ? doneItem.start : Math.min(p.mseNewStart, doneItem.start)
-            }
-            if (typeof doneItem.end === 'number' && Number.isFinite(doneItem.end)) {
-              p.mseNewEnd = p.mseNewEnd === null ? doneItem.end : Math.max(p.mseNewEnd, doneItem.end)
-            }
-          }
-          if (
-            doneItem &&
-            doneItem.type === 'mseSeg' &&
-            !doneItem.merged &&
-            doneItem.buf instanceof ArrayBuffer &&
-            doneItem.buf.byteLength > 0 &&
-            doneItem.buf.byteLength <= 6 * 1024 * 1024
-          ) {
-            const recycleBuf = doneItem.buf
-            doneItem.buf = null
-            try {
-              worker.postMessage({ cmd: 'recycleMse', buf: recycleBuf }, [recycleBuf])
-            } catch (err) {
-              console.debug('recycleMse failed:', err)
-            }
-          }
-          if (p.rebufferDebounceTimer && mseBufferedAhead(video.currentTime > 0 ? video.currentTime : currentMediaTime()) >= 0.12) {
-            clearTimeout(p.rebufferDebounceTimer)
-            p.rebufferDebounceTimer = 0
-          }
-          finalizeMsePrimeIfReady()
-          maybeExitRebuffer()
-          drainMseQueue()
-          if (p.pendingReturnSnap && !p.sb.updating && p.mseQueue.length === 0) {
-            p.pendingReturnSnap = false
-            resyncOnReturn()
-          }
-        })
+        sb.mode = 'segments'; p.sb = sb
+        bindUpdateEnd(sb, false)
         drainMseQueue()
         if (p.useMseAudio && p.audioStream >= 0) {
           try {
             const asb = ms.addSourceBuffer('audio/mp4; codecs="flac"')
-            asb.mode = 'segments'
-            p.audioSb = asb
-            asb.addEventListener('updateend', () => {
-              if (player !== p || p.audioSb !== asb || p.ms?.readyState !== 'open') return
-              if (p.pendingAudioClearAll) p.pendingAudioClearAll = false
-              const doneItem = p.mseAudioInFlightItem
-              p.mseAudioInFlightItem = null
-              if (doneItem && doneItem.type === 'mseAudioSeg' && doneItem.seq === p.seq) {
-                p.mseAudioSeekAppended = true
-                if (typeof doneItem.start === 'number' && Number.isFinite(doneItem.start)) {
-                  p.mseAudioNewStart = p.mseAudioNewStart === null ? doneItem.start : Math.min(p.mseAudioNewStart, doneItem.start)
-                }
-                if (typeof doneItem.end === 'number' && Number.isFinite(doneItem.end)) {
-                  p.mseAudioNewEnd = p.mseAudioNewEnd === null ? doneItem.end : Math.max(p.mseAudioNewEnd, doneItem.end)
-                }
-              }
-              if (p.rebufferDebounceTimer && mseBufferedAhead(video.currentTime > 0 ? video.currentTime : currentMediaTime()) >= 0.12) {
-                clearTimeout(p.rebufferDebounceTimer)
-                p.rebufferDebounceTimer = 0
-              }
-              finalizeMsePrimeIfReady()
-              maybeExitRebuffer()
-              drainMseAudioQueue()
-            })
+            asb.mode = 'segments'; p.audioSb = asb
+            bindUpdateEnd(asb, true)
             drainMseAudioQueue()
           } catch {
-            p.useMseAudio = false
-            p.audioSb = null
-            video.muted = true
-            ensureFallbackAudio()
-            seekTo(currentMediaTime(), { forceFull: true })
+            p.useMseAudio = false; p.audioSb = null; video.muted = true; ensureFallbackAudio(); seekTo(currentMediaTime(), { forceFull: true })
           }
         }
-      } catch {
-        recoverMse(currentMediaTime())
-      }
+      } catch { recoverMse(currentMediaTime()) }
     }
     if (p.preOpenedMs && p.ms && p.msUrl && (p.ms.readyState === 'open' || p.ms.readyState === 'closed')) {
       p.preOpenedMs = false
@@ -15225,12 +14537,8 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     p.preOpenedMs = false
     if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch {} p.msUrl = '' }
     const ms = new MS()
-    p.ms = ms
-    p.msUrl = URL.createObjectURL(ms)
-    video.style.display = 'block'
-    canvas.style.display = 'none'
-    glCanvas.style.display = 'none'
-    video.src = p.msUrl
+    p.ms = ms; p.msUrl = URL.createObjectURL(ms)
+    video.style.display = 'block'; canvas.style.display = 'none'; glCanvas.style.display = 'none'; video.src = p.msUrl
     ms.addEventListener('sourceopen', () => attachSb(ms), { once: true })
   }
 
@@ -15560,41 +14868,17 @@ function openPlayer (entry, at = 0, savedOnly = false) {
 
   function fallbackSw (atSecs) {
     if (!p.useMse && (canvas.style.display === 'block' || glCanvas.style.display === 'block')) return
-    p.useMse = false
-    p.useMseAudio = false
-    p.sb = null
-    p.audioSb = null
-    p.ms = null
-    p.mseQueue.length = 0
-    if (p.mseAudioQueue) p.mseAudioQueue.length = 0
-    p.mseReady = false
-    p.mseSeekAppended = false
-    p.mseAudioSeekAppended = false
-    p.msePaintedSeek = false
-    p.msePaintedAt = 0
+    p.useMse = false; p.useMseAudio = false
+    teardownMse()
+    p.mseReady = false; p.mseSeekAppended = false; p.mseAudioSeekAppended = false; p.msePaintedSeek = false; p.msePaintedAt = 0
     if (p.msePrimeWaitTimer) { clearTimeout(p.msePrimeWaitTimer); p.msePrimeWaitTimer = 0 }
-    p.mseNewStart = null
-    p.mseNewEnd = null
-    p.mseAudioNewStart = null
-    p.mseAudioNewEnd = null
-    p.mseInFlightItem = null
-    p.mseAudioInFlightItem = null
-    p.mseReusedSb = false
-    p.mseInitSentStream = -1
-    p.staleMseRange = null
-    p.staleMseAudioRange = null
-    video.pause()
-    video.muted = true
-    video.removeAttribute('src')
-    video.load()
-    if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch {} p.msUrl = '' }
-    video.style.display = 'none'
-    stopDoviP5(p)
-    ensureFallbackAudio()
+    p.mseNewStart = null; p.mseNewEnd = null; p.mseAudioNewStart = null; p.mseAudioNewEnd = null
+    p.mseReusedSb = false; p.mseInitSentStream = -1; p.staleMseRange = null; p.staleMseAudioRange = null
+    video.muted = true; video.style.display = 'none'
+    stopDoviP5(p); ensureFallbackAudio()
     p.allowWebCodecs = Boolean(p.manifest?.webCodecs && p.webCodecsSupported)
     p.usingWebCodecs = p.allowWebCodecs
-    syncFrameTimer()
-    updateBadge()
+    syncFrameTimer(); updateBadge()
     p.seq = ++openCounter
     resetMediaOutputs(atSecs)
     p.worker.postMessage({ cmd: 'seek', seq: p.seq, time: atSecs, videoStream: p.videoStream, audioStream: p.audioStream, subStream: p.subStream, useMse: false, useMseAudio: false, allowWebCodecs: p.allowWebCodecs })
@@ -16553,8 +15837,7 @@ function seekTo (targetSecs, opts = {}) {
   showStatus('Seeking…')
   player.drawnFrames = 0
   player.videoCrop = null
-  for (const ctl of player.prefetchInFlight.values()) { try { ctl.abort() } catch {} }
-  player.prefetchInFlight.clear()
+  abortPrefetch(player)
   player.prefetchDone.clear()
   player.lastReadBlock = -1
   player.updateBadge?.()
@@ -16594,17 +15877,11 @@ $('pStage').onclick = () => {
   togglePlay()
 }
 $('pStage').ondblclick = () => $('pFsBtn').click()
-if ($('pAudioUnlockBtn')) {
-  $('pAudioUnlockBtn').onclick = ev => {
-    ev.stopPropagation()
-    ensureAudioRunning(player)
-  }
-  $('pAudioUnlockBtn').ondblclick = ev => ev.stopPropagation()
+for (const id of ['pAudioUnlockBtn', 'pSkipPrompt', 'pUpNext']) {
+  const el = $(id)
+  if (el) { el.onclick = ev => ev.stopPropagation(); el.ondblclick = ev => ev.stopPropagation() }
 }
-if ($('pSkipPrompt')) {
-  $('pSkipPrompt').onclick = ev => ev.stopPropagation()
-  $('pSkipPrompt').ondblclick = ev => ev.stopPropagation()
-}
+if ($('pAudioUnlockBtn')) $('pAudioUnlockBtn').onclick = ev => { ev.stopPropagation(); ensureAudioRunning(player) }
 if ($('pSkipActBtn')) {
   $('pSkipActBtn').onclick = ev => {
     ev.stopPropagation()
@@ -16612,11 +15889,8 @@ if ($('pSkipActBtn')) {
     const prompt = player.activeSkipPrompt
     player.dismissedSkipKeys?.add(prompt.key)
     hideSkipPrompt()
-    if (prompt.kind === 'credits') {
-      playNextQueuedVideo()
-    } else if (Number.isFinite(prompt.targetSec)) {
-      seekTo(prompt.targetSec)
-    }
+    if (prompt.kind === 'credits') playNextQueuedVideo()
+    else if (Number.isFinite(prompt.targetSec)) seekTo(prompt.targetSec)
   }
 }
 if ($('pSkipDismissBtn')) {
@@ -16626,23 +15900,8 @@ if ($('pSkipDismissBtn')) {
     hideSkipPrompt()
   }
 }
-if ($('pUpNext')) {
-  $('pUpNext').onclick = ev => ev.stopPropagation()
-  $('pUpNext').ondblclick = ev => ev.stopPropagation()
-}
-if ($('pUpNextPlayBtn')) {
-  $('pUpNextPlayBtn').onclick = ev => {
-    ev.stopPropagation()
-    cancelVideoAutoAdvance()
-    playNextQueuedVideo()
-  }
-}
-if ($('pUpNextCancelBtn')) {
-  $('pUpNextCancelBtn').onclick = ev => {
-    ev.stopPropagation()
-    cancelVideoAutoAdvance()
-  }
-}
+if ($('pUpNextPlayBtn')) $('pUpNextPlayBtn').onclick = ev => { ev.stopPropagation(); cancelVideoAutoAdvance(); playNextQueuedVideo() }
+if ($('pUpNextCancelBtn')) $('pUpNextCancelBtn').onclick = ev => { ev.stopPropagation(); cancelVideoAutoAdvance() }
 // Repeated ±10 s presses add up into one seek: each seek restarts the demuxer and its range reads.
 let seekTimer = 0
 let seekTarget = null
@@ -16670,45 +15929,15 @@ $('pFsBtn').onclick = () => {
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {})
   else m.requestFullscreen?.().catch(() => {})
 }
-$('pSeek').onpointermove = ev => {
-  const t = pointerSeekTime($('pSeek'), ev)
-  if (t >= 0) prewarmSeek(t, false)
-}
-$('pSeek').onpointerdown = ev => {
-  if (player) player.seeking = true
-  const t = pointerSeekTime($('pSeek'), ev)
-  if (t >= 0) prewarmSeek(t, true)
-}
-$('pSeek').onpointerup = () => {
-  if (player) player.seeking = false
-}
-$('pSeek').onpointercancel = () => {
-  if (player) player.seeking = false
-}
-$('pSeek').onchange = () => {
-  if (!player) return
-  player.seeking = false
-  if (player.duration > 0) seekTo((Number($('pSeek').value) / 1000) * player.duration)
-}
-$('pMiniSeek').onpointermove = ev => {
-  const t = pointerSeekTime($('pMiniSeek'), ev)
-  if (t >= 0) prewarmSeek(t, false)
-}
-$('pMiniSeek').onpointerdown = ev => {
-  if (player) player.seeking = true
-  const t = pointerSeekTime($('pMiniSeek'), ev)
-  if (t >= 0) prewarmSeek(t, true)
-}
-$('pMiniSeek').onpointerup = () => {
-  if (player) player.seeking = false
-}
-$('pMiniSeek').onpointercancel = () => {
-  if (player) player.seeking = false
-}
-$('pMiniSeek').onchange = () => {
-  if (!player) return
-  player.seeking = false
-  if (player.duration > 0) seekTo((Number($('pMiniSeek').value) / 1000) * player.duration)
+$('pSeek').onpointerup = () => { if (player) player.seeking = false }
+$('pSeek').onpointercancel = () => { if (player) player.seeking = false }
+$('pMiniSeek').onpointerup = () => { if (player) player.seeking = false }
+$('pMiniSeek').onpointercancel = () => { if (player) player.seeking = false }
+for (const id of ['pSeek', 'pMiniSeek']) {
+  const s = $(id)
+  s.onpointermove = ev => { const t = pointerSeekTime(s, ev); if (t >= 0) prewarmSeek(t, false) }
+  s.onpointerdown = ev => { if (player) player.seeking = true; const t = pointerSeekTime(s, ev); if (t >= 0) prewarmSeek(t, true) }
+  s.onchange = () => { if (!player) return; player.seeking = false; if (player.duration > 0) seekTo((Number(s.value) / 1000) * player.duration) }
 }
 if ($('pQualSel')) {
   $('pQualSel').onchange = () => {
@@ -16738,21 +15967,11 @@ $('pAudioSel').onchange = () => {
 }
 $('pSubSel').onchange = () => {
   if (!player) return
-  player.subBackfillPending = false
   const prevSub = player.subStream
   player.subStream = Number($('pSubSel').value)
-  for (const c of player.subCues) { c.closed = true; try { c.bitmap?.close?.() } catch {} }
-  player.subCues.length = 0
-  player.lastSubBmp = null
-  player.lastSubRect = null
-  $('pSubText').textContent = ''
+  clearPlayerSubs(player)
   const sc = $('pSubCanvas')
-  if (sc && sc.width > 0 && sc.height > 0) sc.getContext('2d')?.clearRect(0, 0, sc.width, sc.height)
-  if (sc?.style) sc.style.visibility = 'hidden'
-  if (sc) {
-    sc.width = 0
-    sc.height = 0
-  }
+  if (sc) { sc.width = 0; sc.height = 0 }
   const now = player.currentMediaTime ? player.currentMediaTime() : (player.freeBaseMedia || 0)
   if (player.manifest && player.primed && player.worker) {
     player.worker.postMessage({ cmd: 'setSub', seq: player.seq, subStream: player.subStream, time: now })

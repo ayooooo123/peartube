@@ -26,6 +26,7 @@ use peartube::worker::Entry;
 use player::{AudioOutputMode, Event, FrameRateMode, Player, PlayerOptions, State, Track, TrackKind};
 
 use crate::api::VideoChapter;
+use crate::app::{WatchProgress, resume_ms};
 use crate::external_api::ExternalPlayContext;
 use crate::list::{format_bytes, label, origin};
 use crate::playback_continuity::{
@@ -86,6 +87,7 @@ pub struct PlayScreen {
     cast_open: bool,
     minimized: bool,
     pending_seek_ms: Option<u64>,
+    start_from_other_copy: bool,
     audio_mode: AudioOutputMode,
     frame_rate_mode: FrameRateMode,
     prefer_fel_12bit: bool,
@@ -127,6 +129,11 @@ impl PlayScreen {
         self.state.video_size.is_some() && (!self.state.buffering || !self.state.position.is_zero())
     }
 
+
+    /// The start position was saved for another copy, whose length can differ.
+    pub fn set_start_from_other_copy(&mut self, other: bool) {
+        self.start_from_other_copy = other;
+    }
 
     pub fn current_position_ms(&self) -> u64 {
         self.player
@@ -452,6 +459,7 @@ impl PlayScreen {
             cast_open: false,
             minimized: false,
             pending_seek_ms: (start_pos_ms > 0).then_some(start_pos_ms),
+            start_from_other_copy: false,
             audio_mode: AudioOutputMode::Auto,
             frame_rate_mode: FrameRateMode::Seamless,
             prefer_fel_12bit: false,
@@ -491,16 +499,19 @@ impl PlayScreen {
             self.state.tracks.len(),
         );
         self.state = player.state();
-        if ended && !self.ended_emitted {
+        // A seek may have started the film again since the event.
+        if ended && self.state.ended && !self.ended_emitted {
             self.ended_emitted = true;
             if let Some(dur) = self.state.duration {
                 cx.emit(PlayEvent::Progress(self.entry.id.clone(), self.entry.key.clone(), dur.as_millis() as u64, dur.as_millis() as u64));
             }
             return cx.emit(PlayEvent::Ended);
         }
-        if let (Some(ms), Some(_dur)) = (self.pending_seek_ms, self.state.duration) {
+        if let (Some(ms), Some(dur)) = (self.pending_seek_ms, self.state.duration) {
             self.pending_seek_ms = None;
-            player.seek(Duration::from_millis(ms));
+            if let Some(at) = start_seek(ms, self.start_from_other_copy, dur) {
+                player.seek(at);
+            }
         }
         let mut seek_created = false;
         if let (None, Some(duration)) = (&self.seek, self.state.duration) {
@@ -569,6 +580,7 @@ impl PlayScreen {
         );
         self.player = Some(Arc::new(player));
         self.pending_seek_ms = (pos_ms > 0).then_some(pos_ms);
+        self.start_from_other_copy = false;
         self.ended_emitted = false;
         let fast_tick_loop = Arc::clone(&self.fast_tick);
         self._tick = cx.spawn_in(window, async move |this, cx| {
@@ -1949,6 +1961,14 @@ fn pretty_decoder(dec: &str) -> (String, bool) {
     (format!("{} · {dec}", if hw { "HW" } else { "SW" }), hw)
 }
 
+/// The seek that starts the playback at `ms`. A place from another copy counts only if it is one to resume in a file of
+/// this length; else the playback starts at the beginning.
+fn start_seek(ms: u64, other_copy: bool, duration: Duration) -> Option<Duration> {
+    let duration_ms = duration.as_millis() as u64;
+    let place = WatchProgress { position_ms: ms, duration_ms, ..Default::default() };
+    (!other_copy || resume_ms(&place) > 0).then_some(Duration::from_millis(ms))
+}
+
 fn overlay_needed(has_picture: bool, buffering: bool, has_error: bool, controls_shown: bool) -> bool {
     !has_picture || buffering || has_error || controls_shown
 }
@@ -1975,7 +1995,20 @@ fn escape_action(cast_open: bool, info_open: bool, is_fullscreen: bool) -> BackA
 
 #[cfg(test)]
 mod tests {
-    use super::{BackAction, escape_action, overlay_needed};
+    use std::time::Duration;
+
+    use super::{BackAction, escape_action, overlay_needed, start_seek};
+
+    #[test]
+    fn a_resume_does_not_start_in_the_last_part_of_a_shorter_copy() {
+        let start = |minutes: u64, other_copy| {
+            start_seek(6_000_000, other_copy, Duration::from_secs(minutes * 60)).map(|at| at.as_secs())
+        };
+        assert_eq!(start(120, true), Some(6_000));
+        // The place was saved for this very copy.
+        assert_eq!(start(105, false), Some(6_000));
+        assert_eq!((start(90, true), start(105, true)), (None, None));
+    }
 
     #[test]
     fn escape_exits_overlays_then_fullscreen_then_leaves() {

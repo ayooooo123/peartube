@@ -9,7 +9,18 @@ import { Readable } from 'node:stream'
 import { randomBytes } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
+
+const until = async (fn, ms, what) => {
+  const end = Date.now() + ms
+  for (;;) {
+    const got = await fn()
+    if (got) return got
+    if (Date.now() > end) throw new Error(`timed out: ${what}`)
+    await new Promise((resolve) => setTimeout(resolve, 250))
+  }
+}
 
 const PUBLISHER = fileURLToPath(new URL('../scripts/publish-fixture.mjs', import.meta.url))
 const publishFixture = (...args) =>
@@ -86,3 +97,68 @@ test('a fixture node refuses to start without a test swarm', async (t) => {
   )
   await assert.rejects(p, /A fixture node needs a test swarm/)
 })
+
+// The same guard over the wire, with its own control: the announce really reaches the swarm, because a harness node
+// that opts in lists it, and a normal peer on that swarm still lists nothing.
+test(
+  'a normal peer on the same swarm lists nothing once the fixture announce arrives',
+  { timeout: 180_000 },
+  async (t) => {
+    const testnet = await createTestnet(3)
+    const dirs = ['fixture', 'harness', 'normal'].map((name) =>
+      mkdtempSync(join(tmpdir(), `peartube-fixture-wire-${name}-`))
+    )
+    const opened = []
+    const open = async (dir, extra) => {
+      const node = await createNode({
+        storage: dir,
+        bootstrap: testnet.bootstrap,
+        worklet: true,
+        streamServer: false,
+        ...extra
+      })
+      opened.push(node)
+      return node
+    }
+    t.after(async () => {
+      await Promise.all(opened.map((node) => node.close()))
+      await testnet.destroy()
+      for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
+    })
+
+    const fixture = await open(dirs[0], { fixture: true })
+    await fixture.publish({ id: 'imdb:tt9300001', title: 'Pin Test Film', year: 2026 }, blob())
+
+    // Both peers join the fixture node's channel, the way a watch link does.
+    const tracker = fixture.status().tracker
+    const harness = await open(dirs[1], { includeSynthetic: true, tracker })
+    const normal = await open(dirs[2], { tracker })
+
+    const seen = await until(
+      async () => (await harness.search('imdb:tt9300001'))[0],
+      90_000,
+      'the fixture announce reaches the swarm'
+    )
+    assert.equal(seen.id, 'imdb:tt9300001', 'a peer that opts in lists the fixture entry')
+
+    // The two peers follow one channel and differ only in that option. The normal peer is on the swarm, and it has
+    // time to replicate the record the harness just listed, so its empty list is the mark and not a missing sync.
+    await until(
+      async () => (normal.status().peers >= 1 ? true : null),
+      30_000,
+      'the normal peer joins the swarm'
+    )
+    const end = Date.now() + 20_000
+    let checks = 0
+    while (Date.now() < end) {
+      assert.deepEqual(
+        await normal.search('imdb:tt9300001'),
+        [],
+        'a normal peer lists no fixture entry'
+      )
+      checks += 1
+      await new Promise((resolve) => setTimeout(resolve, 500))
+    }
+    assert.ok(checks >= 20, `the normal peer was listed against for 20 s (${checks} checks)`)
+  }
+)

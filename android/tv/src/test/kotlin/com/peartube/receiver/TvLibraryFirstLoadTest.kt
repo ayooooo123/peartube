@@ -8,6 +8,7 @@ import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.test.core.app.ApplicationProvider
 import com.peartube.app.Settings
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -17,7 +18,7 @@ import org.robolectric.annotation.Config
 import java.io.File
 
 // The library tab of a linked TV, rendered through the app's root screen before the engine has answered one library
-// search. No list has arrived, so the screen must not say that the library is empty.
+// search. No list has arrived, so the screen must not say that the library is empty. It says that PearTube starts.
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29], application = Application::class, qualifiers = "w1280dp-h720dp-land-tvdpi")
 class TvLibraryFirstLoadTest {
@@ -38,6 +39,15 @@ class TvLibraryFirstLoadTest {
             rule.waitForIdle()
 
             rule.onNodeWithText("Movies (0)").assertExists()
+            rule.onNodeWithText("No movies in your library yet").assertDoesNotExist()
+            rule.onNodeWithText("Starting").assertExists()
+
+            // The engine answers. Its library list is still on the way.
+            @Suppress("UNCHECKED_CAST")
+            val apiUrl = TvModel::class.java.getDeclaredField("_apiUrl").apply { isAccessible = true }
+                .get(model) as MutableStateFlow<String?>
+            rule.runOnIdle { apiUrl.value = "http://127.0.0.1:1" }
+            rule.onNodeWithText("Starting").assertDoesNotExist()
             rule.onNodeWithText("No movies in your library yet").assertDoesNotExist()
             rule.onNodeWithText("Loading your library…").assertExists()
         } finally {

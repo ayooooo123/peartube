@@ -4005,7 +4005,7 @@ impl PearTube {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if let Some(client) = this.api_client() {
                                     let entry = lib_clone.clone().into_entry(&client);
-                                    this.activate_entry(entry, None, window, cx);
+                                    this.activate_entry(entry, window, cx);
                                 }
                             })),
                     )

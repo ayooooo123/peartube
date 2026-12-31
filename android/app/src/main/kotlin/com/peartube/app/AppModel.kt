@@ -7216,8 +7216,7 @@ class AppModel(private val app: Application) {
 
     /**
      * Older builds kept separate stores under no-backup storage. Once per process (and again after
-     * vault unlock if locked legacy items remained), the node moves owned media out of them and
-     * deletes the ones it finished.
+     * vault unlock or on Clear Cache), the node copies owned media out of them. The folders stay.
      */
     private suspend fun reclaimLegacyStorageNow(): Long {
         val dirs = SafeDirScanner.findLegacyStoreDirs(app.noBackupFilesDir)
@@ -9184,6 +9183,7 @@ class AppModel(private val app: Application) {
                         if (accountKey.isNotBlank()) {
                             pushAccountPut(
                                 accountKey,
+                                // Without followedAt: that may be an old follow, and an unfollow since then would win.
                                 DiscoverAccountKeyLogic.buildAccountPayload(
                                     source = srcName,
                                     id = cId,
@@ -9191,7 +9191,6 @@ class AppModel(private val app: Application) {
                                     url = creator.url,
                                     handle = creator.handle,
                                     channelId = creator.channelId,
-                                    followedAt = creator.followedAt,
                                 ),
                             )
                         }

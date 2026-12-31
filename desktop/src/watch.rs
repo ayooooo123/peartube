@@ -14,7 +14,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use peartube::worker::Entry;
 
-use crate::app::{DetailView, PearTube, Room, WatchKind, watch_progress_for};
+use crate::app::{DetailView, PearTube, Place, Room, WatchKind, watch_progress_for};
 use crate::catalog::{VideoKind, VideoTile, format_time_left, is_saved, plural};
 use crate::external_api::{CatalogBrowseItem, ExternalSearchRequest, PlayTargetMeta, normalize_imdb_code};
 use crate::external_ui::ShelfSurface;
@@ -166,7 +166,7 @@ impl PearTube {
                 let primary = hero_primary_btn("watch-hero-play", Some(Lucide::Play), "Play").on_click(
                     cx.listener(move |this, _, window, cx| {
                         if let Some(e) = first_e.clone() {
-                            this.activate_entry(e, None, window, cx);
+                            this.activate_entry(e, window, cx);
                         } else {
                             this.open_detail(DetailView::Title(tk1.clone()), cx);
                         }
@@ -761,7 +761,6 @@ impl PearTube {
                     .flex_wrap()
                     .children(keep_watching.into_iter().take(4).map(|item| {
                         let e = item.entry.clone();
-                        let pos = item.position_ms;
                         let ratio = item.ratio;
                         let title = if !e.base_title.is_empty() { e.base_title.clone() } else { e.title.clone() };
                         let sub = format!("{} · {}", label(&e), format_time_left(item.remaining_ms));
@@ -774,7 +773,7 @@ impl PearTube {
                             .cursor_pointer()
                             .hover(|s| s.bg(hsla(228. / 360., 0.26, 0.20, 1.0)))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.activate_entry(e.clone(), Some(pos), window, cx);
+                                this.activate_entry(e.clone(), window, cx);
                             }))
                             .p_3()
                             .gap_2()
@@ -1462,7 +1461,7 @@ impl PearTube {
                                 let (items, start_idx) = build_library_series_queue(&tile_for_play, Some(&pe));
                                 this.start_video_queue(items, start_idx, false, tile_for_play.title.clone(), window, cx);
                             } else {
-                                this.activate_entry(pe.clone(), None, window, cx);
+                                this.activate_entry(pe.clone(), window, cx);
                             }
                         })),
                 )
@@ -1496,7 +1495,8 @@ impl PearTube {
                         .icon(Icon::new(Lucide::Tv))
                         .label("Play on a TV")
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            let target = this.pending_cast_for(&cast_e, resume_pos);
+                            let place = this.place_for(&cast_e);
+                            let target = this.pending_cast_for(&cast_e, Place::on_tv(place.as_ref(), &cast_e));
                             this.open_cast_sheet(Some(target), window, cx);
                         })),
                 )
@@ -1704,7 +1704,7 @@ impl PearTube {
                             let (items, start_idx) = build_library_series_queue(t, Some(&play_e));
                             this.start_video_queue(items, start_idx, false, t.title.clone(), window, cx);
                         } else {
-                            this.activate_entry(play_e.clone(), None, window, cx);
+                            this.activate_entry(play_e.clone(), window, cx);
                         }
                     })),
             )
@@ -1743,7 +1743,8 @@ impl PearTube {
                         .small()
                         .label("Play on a TV")
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            let target = this.pending_cast_for(&cast_e, resume_pos);
+                            let place = this.place_for(&cast_e);
+                            let target = this.pending_cast_for(&cast_e, Place::on_tv(place.as_ref(), &cast_e));
                             this.open_cast_sheet(Some(target), window, cx);
                         })),
                 )

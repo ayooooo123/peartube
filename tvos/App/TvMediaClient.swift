@@ -65,6 +65,8 @@ struct TvStreamCandidate: Identifiable, Hashable {
     let sizeText: String
     let cached: Bool
     let streamUrl: String
+    var language: String = ""
+    var availability: String = ""
 }
 
 struct TvRelayPeer: Identifiable, Hashable {
@@ -197,8 +199,7 @@ actor TvMediaClient {
     private let session: URLSession
     private let cinemetaBase = "https://v3-cinemeta.strem.io"
 
-    init() {
-        let config = URLSessionConfiguration.default
+    init(configuration config: URLSessionConfiguration = .default) {
         config.timeoutIntervalForRequest = 14
         config.timeoutIntervalForResource = 25
         config.waitsForConnectivity = false
@@ -219,13 +220,31 @@ actor TvMediaClient {
         query: String = "",
         skip: Int = 0
     ) async -> [TvCatalogItem] {
+        await catalogAnswer(relayUrl: relayUrl, type: type, list: list, genre: genre, query: query, skip: skip) ?? []
+    }
+
+    /// Movies and shows for a search, or nil when neither the relay nor the public catalog answered.
+    func searchCatalog(relayUrl: String?, query: String) async -> [TvCatalogItem]? {
+        async let movies = catalogAnswer(relayUrl: relayUrl, type: "movie", list: "top", genre: "", query: query, skip: 0)
+        async let series = catalogAnswer(relayUrl: relayUrl, type: "series", list: "top", genre: "", query: query, skip: 0)
+        let answers = await [movies, series].compactMap { $0 }
+        return answers.isEmpty ? nil : answers.flatMap { $0 }
+    }
+
+    private func catalogAnswer(
+        relayUrl: String?,
+        type: String,
+        list: String,
+        genre: String,
+        query: String,
+        skip: Int
+    ) async -> [TvCatalogItem]? {
+        var relayItems: [TvCatalogItem]?
         if let relay = cleanBase(relayUrl) {
-            if let relayItems = await fetchRelayCatalog(relay: relay, type: type, list: list, genre: genre, query: query, skip: skip),
-               !relayItems.isEmpty {
-                return relayItems
-            }
+            relayItems = await fetchRelayCatalog(relay: relay, type: type, list: list, genre: genre, query: query, skip: skip)
+            if let relayItems, !relayItems.isEmpty { return relayItems }
         }
-        return await fetchCinemetaCatalog(type: type, list: list, genre: genre, query: query, skip: skip)
+        return await fetchCinemetaCatalog(type: type, list: list, genre: genre, query: query, skip: skip) ?? relayItems
     }
 
     func fetchTitleDetail(relayUrl: String?, imdbId: String, type: String) async -> TvCatalogDetail? {
@@ -330,6 +349,7 @@ actor TvMediaClient {
         }
     }
 
+    /// Sources for a title. Empty without a relay; nil when the relay did not answer.
     func searchSources(
         relayUrl: String?,
         imdbId: String,
@@ -338,7 +358,7 @@ actor TvMediaClient {
         year: Int?,
         season: Int?,
         episode: Int?
-    ) async -> [TvStreamCandidate] {
+    ) async -> [TvStreamCandidate]? {
         guard let relay = cleanBase(relayUrl),
               let url = URL(string: "\(relay)/v1/external/search") else {
             return []
@@ -351,13 +371,12 @@ actor TvMediaClient {
         if let year { payload["year"] = year }
         if let season { payload["season"] = season }
         if let episode { payload["episode"] = episode }
-        guard let json = await postJSONDict(url: url, body: payload, timeout: 20) else { return [] }
+        guard let json = await postJSONDict(url: url, body: payload, timeout: 20) else { return nil }
         let rows = (json["candidates"] as? [[String: Any]]) ?? (json["streams"] as? [[String: Any]]) ?? []
         return rows.enumerated().map { idx, row in
             let cid = (row["id"] as? String) ?? "cand_\(idx)"
             let rawTitle = (row["title"] as? String) ?? (row["name"] as? String) ?? title
             let provider = (row["provider"] as? String) ?? (row["source"] as? String) ?? "External"
-            let quality = (row["quality"] as? String) ?? (row["resolution"] as? String) ?? ""
             let sizeBytes = (row["sizeBytes"] as? NSNumber)?.int64Value ?? (row["size"] as? NSNumber)?.int64Value ?? 0
             let sizeText = sizeBytes > 0
                 ? ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .binary)
@@ -369,10 +388,21 @@ actor TvMediaClient {
                 id: cid,
                 title: rawTitle,
                 provider: provider,
-                quality: quality,
+                quality: TvSourceLogic.quality(
+                    resolution: TvFacts.text(row["resolution"]),
+                    quality: TvFacts.text(row["quality"])
+                ),
                 sizeText: sizeText,
                 cached: cached,
-                streamUrl: streamUrl
+                streamUrl: streamUrl,
+                language: TvSourceLogic.language(inRelease: rawTitle),
+                availability: TvSourceLogic.availability(
+                    kind: TvFacts.text(row["kind"]),
+                    cached: cached,
+                    rejected: (row["rejected"] as? Bool) ?? false,
+                    relays: (row["relays"] as? NSNumber)?.intValue ?? 0,
+                    seeders: (row["seeders"] as? NSNumber)?.intValue ?? 0
+                )
             )
         }
     }
@@ -432,7 +462,7 @@ actor TvMediaClient {
               let rows = (json["items"] as? [[String: Any]]) ?? (json["metas"] as? [[String: Any]]) else {
             return nil
         }
-        return rows.compactMap { parseCatalogItem($0, fallbackType: type, relayUrl: relay) }
+        return rows.compactMap { Self.parseCatalogItem($0, fallbackType: type, relayUrl: relay) }
     }
 
     private func fetchRelaySimilar(
@@ -450,7 +480,7 @@ actor TvMediaClient {
               let rows = json["items"] as? [[String: Any]] else {
             return nil
         }
-        let parsed = rows.compactMap { parseCatalogItem($0, fallbackType: type, relayUrl: relay) }
+        let parsed = rows.compactMap { Self.parseCatalogItem($0, fallbackType: type, relayUrl: relay) }
         return (parsed, (json["provisional"] as? Bool) ?? false)
     }
 
@@ -461,7 +491,7 @@ actor TvMediaClient {
               let json = await getJSONDict(url: url, timeout: 10) else {
             return nil
         }
-        return parseCatalogDetail(json, fallbackImdb: imdbId, fallbackType: type, relayUrl: relay)
+        return Self.parseCatalogDetail(json, fallbackImdb: imdbId, fallbackType: type, relayUrl: relay)
     }
 
     // MARK: Private Cinemeta Direct Fallbacks
@@ -472,7 +502,7 @@ actor TvMediaClient {
         genre: String,
         query: String,
         skip: Int
-    ) async -> [TvCatalogItem] {
+    ) async -> [TvCatalogItem]? {
         let catalogType = type.lowercased() == "series" ? "series" : "movie"
         let catalogList = list.isEmpty ? "top" : list
         var extraParts: [String] = []
@@ -496,9 +526,9 @@ actor TvMediaClient {
         guard let url = URL(string: path),
               let json = await getJSONDict(url: url, timeout: 14),
               let metas = json["metas"] as? [[String: Any]] else {
-            return []
+            return nil
         }
-        return metas.compactMap { parseCatalogItem($0, fallbackType: catalogType, relayUrl: nil) }
+        return metas.compactMap { Self.parseCatalogItem($0, fallbackType: catalogType, relayUrl: nil) }
     }
 
     private func fetchCinemetaDetail(imdbId: String, type: String) async -> TvCatalogDetail? {
@@ -508,12 +538,12 @@ actor TvMediaClient {
               let meta = json["meta"] as? [String: Any] else {
             return nil
         }
-        return parseCatalogDetail(meta, fallbackImdb: imdbId, fallbackType: catalogType, relayUrl: nil)
+        return Self.parseCatalogDetail(meta, fallbackImdb: imdbId, fallbackType: catalogType, relayUrl: nil)
     }
 
     // MARK: Shared JSON Parsing
 
-    private func parseCatalogItem(_ row: [String: Any], fallbackType: String, relayUrl: String?) -> TvCatalogItem? {
+    private static func parseCatalogItem(_ row: [String: Any], fallbackType: String, relayUrl: String?) -> TvCatalogItem? {
         let rawId = (row["imdb_id"] as? String) ?? (row["imdbId"] as? String) ?? (row["id"] as? String) ?? ""
         let imdb = TvArtworkURL.extractImdbId(rawId) ?? rawId.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = ((row["title"] as? String) ?? (row["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -549,15 +579,15 @@ actor TvMediaClient {
         )
     }
 
-    private func parseCatalogDetail(
+    static func parseCatalogDetail(
         _ row: [String: Any],
         fallbackImdb: String,
         fallbackType: String,
         relayUrl: String?
     ) -> TvCatalogDetail? {
         guard let base = parseCatalogItem(row, fallbackType: fallbackType, relayUrl: relayUrl) else { return nil }
-        let director = (row["director"] as? [String]) ?? []
-        let cast = (row["cast"] as? [String]) ?? []
+        let director = TvFacts.list(row["director"])
+        let cast = TvFacts.list(row["cast"])
         let rawVideos = (row["episodes"] as? [[String: Any]]) ?? (row["videos"] as? [[String: Any]]) ?? []
         let episodes: [TvCatalogEpisode] = rawVideos.compactMap { ep in
             guard let season = (ep["season"] as? NSNumber)?.intValue,
@@ -577,7 +607,8 @@ actor TvMediaClient {
                 title: epTitle.isEmpty ? "Episode \(episode)" : epTitle,
                 overview: overview,
                 thumbnail: thumb,
-                released: released
+                released: released,
+                rating: TvFacts.score(ep["rating"])
             )
         }.sorted { lhs, rhs in
             if lhs.season != rhs.season {
@@ -605,11 +636,17 @@ actor TvMediaClient {
             episodes: episodes,
             inLibrary: base.inLibrary,
             savedLocally: base.savedLocally,
-            libraryCopies: base.libraryCopies
+            libraryCopies: base.libraryCopies,
+            writer: TvFacts.list(row["writer"]),
+            awards: TvFacts.text(row["awards"]),
+            country: TvFacts.text(row["country"]),
+            status: TvFacts.text(row["status"]),
+            releaseInfo: TvFacts.text(row["releaseInfo"]),
+            trailers: TvFacts.list(row["trailers"])
         )
     }
 
-    private func parseYear(_ raw: Any?) -> Int? {
+    private static func parseYear(_ raw: Any?) -> Int? {
         if let n = raw as? NSNumber {
             let v = n.intValue
             return (1880...2100).contains(v) ? v : nil
@@ -621,7 +658,7 @@ actor TvMediaClient {
         return nil
     }
 
-    private func parseRating(_ raw: Any?) -> String {
+    private static func parseRating(_ raw: Any?) -> String {
         if let s = raw as? String {
             let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.lowercased() == "n/a" ? "" : trimmed

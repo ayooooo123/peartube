@@ -4,6 +4,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use std::path::Path;
+
+use crate::personal_files;
 use crate::worker::DATA_DIR;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -84,39 +87,33 @@ impl Settings {
     }
 
     pub fn load() -> Settings {
-        std::fs::read(DATA_DIR.join("settings.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Settings>(&bytes).ok())
-            .unwrap_or_default()
+        Self::load_from(&DATA_DIR)
+    }
+
+    fn load_from(dir: &Path) -> Settings {
+        personal_files::load_file(&dir.join("settings.json")).unwrap_or_default()
     }
 
     pub fn save(&self) -> Result<(), String> {
         self.save_for_vault(false)
     }
 
-    /// Saves settings to disk. When `vault_configured` is true, strips all sensitive/synced fields
-    /// (`mnemonic`, `sources`, `meta_sources`, `relay_through`, `bootstrap`) so the encrypted Private
-    /// Account Autobee (`account-store/`) is the single source of truth on disk.
+    /// Saves settings to disk, never with the `mnemonic`. When `vault_configured` is true, leaves out the synced fields
+    /// (`sources`, `meta_sources`, `relay_through`, `bootstrap`) that the encrypted private account was read to hold.
+    /// The rest stays in the file, as it is the only copy.
     pub fn save_for_vault(&self, vault_configured: bool) -> Result<(), String> {
+        self.save_in(&DATA_DIR, vault_configured)
+    }
+
+    fn save_in(&self, dir: &Path, vault_configured: bool) -> Result<(), String> {
         let to_write = if vault_configured {
-            let mut stripped = self.clone();
-            stripped.mnemonic.clear();
-            stripped.sources.clear();
-            stripped.meta_sources.clear();
-            stripped.relay_through.clear();
-            stripped.bootstrap.clear();
-            stripped
+            personal_files::strip_for_vault(self)
         } else {
             let mut clean = self.clone();
             clean.mnemonic.clear();
             clean
         };
-        let file = DATA_DIR.join("settings.json");
-        let tmp = file.with_extension("json.tmp");
-        std::fs::create_dir_all(&*DATA_DIR).map_err(|err| err.to_string())?;
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&to_write).map_err(|err| err.to_string())?)
-            .map_err(|err| err.to_string())?;
-        std::fs::rename(&tmp, &file).map_err(|err| err.to_string())
+        personal_files::save_file(&dir.join("settings.json"), &to_write)
     }
 
     pub fn format_sources(&self) -> String {
@@ -169,6 +166,25 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const V050: &[u8] = include_bytes!("../tests/fixtures/v0.5.0/mac-settings.json");
+
+    #[test]
+    fn a_settings_file_that_fails_to_load_is_kept() {
+        crate::test_files::check_failed_loads("settings.json", V050, |dir| {
+            let _ = Settings::load_from(dir).save_in(dir, false);
+        });
+    }
+
+    #[test]
+    fn follows_of_v050_outlive_a_load_and_a_save() {
+        let dir = crate::test_files::TestDir::with("settings.json", V050);
+        Settings::load_from(&dir.0).save_in(&dir.0, false).expect("save");
+        let saved = Settings::load_from(&dir.0);
+        assert_eq!(saved.tracker, "cd".repeat(32));
+        assert_eq!(saved.sources.len(), 1);
+        assert_eq!(saved.sources[0].alias, "Old follow");
+    }
 
     #[test]
     fn legacy_v050_settings_json_deserializes_with_meta_defaults() {

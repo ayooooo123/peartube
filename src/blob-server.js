@@ -277,6 +277,7 @@ export function createBlobRangeServer(store, opts = {}) {
       if (res.destroyed) return
       const { blob: copyBlob, ...open } = resolved
       if (copyBlob) info = { ...info, key: open.key, blob: copyBlob }
+      if (open.active && opts.onwait) open.onwait = opts.onwait
       core = store.get(open)
       onEarlyClose = () => core.close().catch(noop)
       res.once('close', onEarlyClose)
@@ -418,8 +419,13 @@ export function createBlobRangeServer(store, opts = {}) {
       if (!needPrefetch || done || ended) return
       const curBlock = Math.min(endBlock, startBlock + chunksRead)
       if (dlRange && (dlEnd >= endBlock || dlEnd - curBlock > lowWater)) return
-      const nextEnd = Math.min(endBlock, Math.max(curBlock + 1, curBlock + winBlocks))
-      if (nextEnd <= curBlock) return
+      const room = opts.cacheRoomBytes?.() ?? Infinity
+      const nextEnd = Math.min(endBlock, curBlock + winBlocks, curBlock + Math.floor(room / bs))
+      if (nextEnd <= curBlock) {
+        dlRange?.destroy()
+        dlRange = null
+        return
+      }
       // Mint the overlapping next window before dropping the old one so in-flight Hypercore block requests stay refcounted.
       const prev = dlRange
       dlEnd = nextEnd

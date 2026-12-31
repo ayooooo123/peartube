@@ -2,6 +2,7 @@ package com.peartube.app
 
 import android.app.Application
 import android.os.Looper
+import android.os.SystemClock
 import com.peartube.shared.EngineBridge
 import com.peartube.shared.RecentWatchEntry
 import com.peartube.shared.RecentWatchStoreLogic
@@ -31,6 +32,8 @@ import org.robolectric.annotation.Implements
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.security.Key
 import java.security.KeyStoreSpi
 import java.security.Provider
@@ -45,7 +48,10 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import javax.crypto.spec.SecretKeySpec
+import kotlin.concurrent.thread
 import kotlin.coroutines.Continuation
+
+private const val FOLLOWED_AT = 1_700_000_000_000L
 
 /**
  * What this phone holds is never lost because the account refused a write, a file is damaged, or the key store
@@ -152,6 +158,67 @@ class VaultStateKeptTest {
     fun closeModels() {
         models.toList().forEach(::shutDown)
         Security.removeProvider("FakeAndroidKeyStore")
+    }
+
+    // The time that a follow carries into the account.
+
+    /** A creator that this phone has followed since [FOLLOWED_AT]. */
+    private val creator = JSONObject().put("id", "UC1").put("source", "youtube").put("name", "A")
+        .put("url", "https://a.example").put("followed", true).put("followedAt", FOLLOWED_AT)
+
+    private fun followTime() = Engine.account["discover:youtube:UC1"]?.getJSONObject("value")?.getLong("addedAt")
+
+    /** Runs [block] with the address of an HTTP server that answers every request with [reply]. */
+    private fun replying(reply: JSONObject, block: (url: String) -> Unit) {
+        ServerSocket(0, 5, InetAddress.getByName("127.0.0.1")).use { server ->
+            val body = reply.toString()
+            thread(isDaemon = true) {
+                while (true) {
+                    val socket = runCatching { server.accept() }.getOrNull() ?: break
+                    runCatching {
+                        socket.use {
+                            val input = it.getInputStream().bufferedReader()
+                            var length = 0
+                            while (true) {
+                                val line = input.readLine().orEmpty()
+                                if (line.isEmpty()) break
+                                if (line.startsWith("Content-Length:", true)) length = line.substringAfter(':').trim().toInt()
+                            }
+                            repeat(length) { input.read() }
+                            val head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n" +
+                                "Content-Length: ${body.length}\r\nConnection: close\r\n\r\n"
+                            it.getOutputStream().write((head + body).toByteArray())
+                        }
+                    }
+                }
+            }
+            block("http://127.0.0.1:${server.localPort}")
+        }
+    }
+
+    @Test
+    fun aTapOnFollowSendsTheTimeOfTheTap() {
+        // Like the engine: a creator that it still lists keeps its old follow time.
+        replying(JSONObject().put("creator", creator).put("creators", JSONArray().put(creator))) { url ->
+            val model = unlocked()
+            settle()
+            model.status.value = Status.from(JSONObject().put("apiUrl", url))
+            // Robolectric gives com.peartube.shared, which dates the follow, this clock.
+            val tappedAt = SystemClock.uptimeMillis()
+            model.followDiscoverCreator("https://a.example")
+            until("the follow reaches the account") { followTime() != null }
+            assertTrue("sent the time ${followTime()}, not that of the tap", followTime()!! in tappedAt..SystemClock.uptimeMillis())
+        }
+    }
+
+    @Test
+    fun aFollowThatMovesIntoTheAccountKeepsItsTime() {
+        plainShelvesAndSettings()
+        val model = AppModel(app).also { models += it }
+        model.discoverCreators.value = listOf(DiscoverCreator.from(creator))
+        setLocked(model, false)
+        until("the follow reaches the account") { followTime() != null }
+        assertEquals(FOLLOWED_AT, followTime())
     }
 
     // Moving the plain files into the account.

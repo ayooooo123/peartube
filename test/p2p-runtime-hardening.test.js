@@ -828,7 +828,7 @@ test('blob-server: remembers where the last player stopped for the 500 newest fi
         })
         .once('error', reject)
     })
-  const place = (i) => srv.trimPosition(b4a.toString(keys[i], 'hex'))?.position
+  const place = (i) => srv.trimPosition?.(b4a.toString(keys[i], 'hex'))?.position
 
   for (let i = 0; i < 500; i++) await play(i)
   assert.equal(place(1), 1024, '500 films are remembered')

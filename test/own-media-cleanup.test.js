@@ -193,7 +193,9 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
   }
   const open = async (storage, extra = {}) => {
     await close() // a failed case leaves its node open
-    phone = await createNode({ storage, bootstrap: [], worklet: true, sources, ...extra })
+    phone = await createNode({ storage, bootstrap: [], worklet: true, sources, ...extra }).catch(
+      (err) => assert.fail(`no start: ${err.message}`)
+    )
     phoneDir = storage
     external = createExternalStreaming({ storage, getNode: () => phone, embeddedTorrent: true })
     await external.applyNodeState()
@@ -212,15 +214,16 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
     }
     return storage
   }
+  const clearAll = (node) => node.clearCache(null).catch((err) => assert.fail(err.message))
   const clean = {
-    'Clear cache': (node) => node.clearCache(null),
+    'Clear cache': clearAll,
     'the cap': (node) => {
       node.setCacheMaxBytes(1)
       return node.enforceCacheCeiling()
     }
   }
   async function deletesNothing(storage, run, extra) {
-    const node = await open(storage, extra).catch((err) => assert.fail(`no start: ${err.message}`))
+    const node = await open(storage, extra)
     await Promise.resolve(run(node)).catch((err) => assert.match(err.message, /deleted nothing/))
     const left = await digests(node, everything)
     const torrent = torrentLeft()
@@ -283,7 +286,7 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
       assert.equal(before.savedBytes + before.cachedBytes + before.otherBytes, total)
       assert.equal(before.complete, true)
       assert.equal(before.reason, null)
-      await node.clearCache(null)
+      await clearAll(node)
       const after = await rows()
       await close()
       assert.equal(after.savedBytes, before.savedBytes)
@@ -557,55 +560,56 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
     })
   }
 
-  const later = {
-    'after 30 s': (t) => {
-      const now = Date.now
-      t.mock.method(Date, 'now', () => now() + 31_000)
-    },
-    'after more growth': (t, pieces) => {
-      pieces.bytes += 256 * 1024 * 1024
-    },
-    'after it shrank and grew again': async (t, pieces) => {
-      pieces.bytes = 0
-      await new Promise((r) => setTimeout(r, 1500))
-      pieces.bytes = 300 * 1024 * 1024
-    }
-  }
-  for (const [when, wait] of Object.entries(later)) {
-    await t.test(`a big torrent without a cap reads the disk again only ${when}`, async (t) => {
-      const { node, torrents, pieces } = await openTorrents(copy())
-      let reads = 0
-      let low = false
-      const { statfsSync } = fs
-      t.mock.method(fs, 'statfsSync', (...args) => {
-        reads++
-        return low ? { bavail: 1, bsize: 4096 } : statfsSync(...args)
-      })
-      syncBuiltinESMExports()
-      t.after(() => {
-        t.mock.restoreAll()
-        syncBuiltinESMExports()
-      })
-      node.setCacheMaxBytes(0)
-      openMedia(node)
-      await torrents.resolveMagnet('magnet:')
-      pieces.bytes = 1e9
-      reads = 0
-      await new Promise((r) => setTimeout(r, 5500))
-      // One for the growth, and one when the start of the node opens a film.
-      assert.ok(reads === 1 || reads === 2, `${reads} disk reads in five seconds`)
-      low = true
-      await wait(t, pieces)
-      const film = node.store.get({ key: Buffer.from(cached.streamed, 'hex'), active: false })
-      await film.ready()
-      for (let i = 0; i < 60 && (await film.count(0, film.length)) > 0; i++) {
-        await new Promise((r) => setTimeout(r, 100))
-      }
-      assert.equal(await film.count(0, film.length), 0, 'a disk that fills later starts a pass')
-      await film.close()
-      await close()
+  await t.test('a big torrent without a cap reads the disk again only when it must', async (t) => {
+    const { node, torrents, pieces } = await openTorrents(copy())
+    let reads = 0
+    let low = false
+    const { statfsSync } = fs
+    t.mock.method(fs, 'statfsSync', (...args) => {
+      reads++
+      return low ? { bavail: 1, bsize: 4096 } : statfsSync(...args)
     })
-  }
+    syncBuiltinESMExports()
+    t.after(() => {
+      t.mock.restoreAll()
+      syncBuiltinESMExports()
+    })
+    node.setCacheMaxBytes(0)
+    openMedia(node)
+    await torrents.resolveMagnet('magnet:')
+    pieces.bytes = 1e9
+    reads = 0
+    await new Promise((r) => setTimeout(r, 5500))
+    // One for the growth, and one when the start of the node opens a film.
+    assert.ok(reads === 1 || reads === 2, `${reads} disk reads in five seconds`)
+    const readsAgain = async (when) => {
+      for (let i = 0; i < 60 && reads === 0; i++) await new Promise((r) => setTimeout(r, 100))
+      assert.equal(reads, 1, `disk reads ${when}`)
+    }
+    reads = 0
+    pieces.bytes += 256 * 1024 * 1024
+    await readsAgain('after more growth')
+    pieces.bytes = 0
+    await new Promise((r) => setTimeout(r, 1500))
+    reads = 0
+    pieces.bytes = 300 * 1024 * 1024
+    await readsAgain('after it shrank and grew again')
+    low = true
+    const now = Date.now
+    t.mock.method(Date, 'now', () => now() + 31_000)
+    const film = node.store.get({ key: Buffer.from(cached.streamed, 'hex'), active: false })
+    await film.ready()
+    for (let i = 0; i < 60 && (await film.count(0, film.length)) > 0; i++) {
+      await new Promise((r) => setTimeout(r, 100))
+    }
+    assert.equal(
+      await film.count(0, film.length),
+      0,
+      'a disk that is full 30 s later starts a pass'
+    )
+    await film.close()
+    await close()
+  })
 
   for (const call of ['resolveMagnet', 'readRange']) {
     await t.test(`a cleanup during ${call} leaves the engine open`, async () => {
@@ -732,7 +736,7 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
     const node = await open(storage)
     // The logs count as read, and the finished save is no longer an active one.
     duringCheck(node, () => writeFileSync(join(storage, 'jobs.json'), '[]'))
-    await node.clearCache(null)
+    await clearAll(node)
     const left = await digests(node, saved)
     await close()
     assert.deepEqual(left, whole)
@@ -747,9 +751,9 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
       writeFileSync(join(storage, 'jobs.json'), JSON.stringify([job]))
       released = node.keepCopy(ops.unfinished.blobs, false)
     })
-    await node.clearCache(null)
+    await clearAll(node)
     await released
-    await node.clearCache(null)
+    await clearAll(node)
     const left = await digests(node, saved)
     await close()
     assert.deepEqual(left, { ...whole, unfinished: 0 })
@@ -855,7 +859,7 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
       assert.deepEqual(await digests(node, everything), wholeAll)
       rmSync(path, { recursive: true })
       renameSync(`${path}.away`, path)
-      await node.clearCache(null).catch((err) => assert.fail(err.message))
+      await clearAll(node)
       assert.deepEqual(await digests(node, everything), { ...wholeAll, streamed: 0, gone: 0 })
       assert.deepEqual(
         (await node.pins()).map((p) => p.key),

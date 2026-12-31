@@ -1777,8 +1777,6 @@ object ExternalDiscoveryApi {
 
     fun isFailClosed(): Boolean = failClosedMeta
 
-    fun currentLocalApiBaseUrl(): String? = localApiBaseUrl
-
     private fun resolveCachedImdbArtUrl(raw: String?): String? {
         val clean = raw?.trim().orEmpty()
         if (clean.isEmpty()) return null
@@ -3029,9 +3027,6 @@ object ExternalDiscoveryApi {
     internal fun extractVisitorData(html: String): String {
         return VISITOR_DATA_RE.find(html)?.groupValues?.getOrNull(1)?.trim().orEmpty()
     }
-
-    suspend fun resolveFullSongStream(artist: String, title: String): ResolvedAudioStream? =
-        resolveFullSongStreamOutcome(artist, title).stream
 
     suspend fun resolveFullSongStreamOutcome(
         artist: String,

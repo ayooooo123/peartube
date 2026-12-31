@@ -234,12 +234,6 @@ class EngineBridge(
         }
     }
 
-    fun sendHostEvent(name: String, payload: JSONObject = JSONObject()) {
-        val session = rpc ?: return
-        if (synchronized(lock) { failure != null }) return
-        session.event(PearTubeIpcCommands.HOST_EVENT, EventMsg(name, payload.toString()).encode())
-    }
-
     /** Runs until the engine stops, then fails every pending call. */
     suspend fun read() {
         if (binaryMode) ActiveEngineBridge.set(this)

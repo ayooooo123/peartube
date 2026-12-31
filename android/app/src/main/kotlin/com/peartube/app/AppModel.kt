@@ -186,7 +186,6 @@ internal fun resolveStreamSaveState(
     return StreamSaveState.Unsaved
 }
 
-private val RECENT_SEARCH_HEX_KEY_RE = Regex("^[a-fA-F0-9]{64}$")
 private val ACQUIRE_SEASON_EP_RE = Regex(":s\\d{2}e\\d{2,3}$", RegexOption.IGNORE_CASE)
 private val ACQUIRE_PROTOCOL_ID_RE = Regex("^[a-z0-9]+:[a-z0-9]+(?::s\\d{2}e\\d{2,3})?$")
 private val ACQUIRE_PROTOCOL_BASE_RE = Regex("^[a-z0-9]+:[a-z0-9]+$")
@@ -1376,13 +1375,10 @@ class AppModel(private val app: Application) {
         FollowedChannels.of(s, st, c)
     }.stateIn(scope, SharingStarted.Eagerly, FollowedChannels.of(settings.value, status.value, discoverCreators.value))
     val discoverFeed = MutableStateFlow(DiscoverFeed())
-    val discoverBrowse = MutableStateFlow<DiscoverBrowseResult?>(null)
     val discoverLoading = MutableStateFlow(false)
     val discoverFollowBusy = MutableStateFlow(false)
     val discoverError = MutableStateFlow<String?>(null)
     val discoverSourceFilter = MutableStateFlow("")
-    val discoverCreatorFilter = MutableStateFlow("")
-    val discoverActiveTopic = MutableStateFlow<String?>(null)
     val discoverSubmittingIds = MutableStateFlow<Set<String>>(emptySet())
     /** Saves started on the external video page, keyed by [externalSaveKey] of the watch id. */
     val externalSaves = MutableStateFlow(ExternalSaves())
@@ -1407,9 +1403,6 @@ class AppModel(private val app: Application) {
     val cinemaDiscoverError = MutableStateFlow<String?>(null)
     val featuredCreators = MutableStateFlow<List<CreatorSuggestion>>(emptyList())
     val featuredCreatorsLoading = MutableStateFlow(false)
-    val externalVideos = MutableStateFlow<List<ExternalVideoPick>>(emptyList())
-    val externalVideosTopic = MutableStateFlow("Featured")
-    val externalVideosLoading = MutableStateFlow(false)
 
     // Grayjay-style External Video Watch & Creator Channel (/v1/discover/watch, /v1/discover/channel)
     private val _externalVideoWatch = MutableStateFlow<DiscoverWatchResult?>(null)
@@ -1498,7 +1491,6 @@ class AppModel(private val app: Application) {
     val activeVideo = MutableStateFlow<ActiveVideo?>(null)
     val videoMode = MutableStateFlow(VideoDisplayMode.Closed)
     val isVideoPlaying = MutableStateFlow(false)
-    val videoPlaying: StateFlow<Boolean> get() = isVideoPlaying
     val videoPositionMs = MutableStateFlow(0L)
     val videoDurationMs = MutableStateFlow(0L)
     val videoBuffering = MutableStateFlow(false)
@@ -1525,7 +1517,6 @@ class AppModel(private val app: Application) {
     @Volatile private var soulseekSessionWarm = false
     private var shelfJob: Job? = null
     private var discoverFeedJob: Job? = null
-    private var discoverBrowseJob: Job? = null
     private var creatorsShelvesJob: Job? = null
     private var creatorsShelvesLoadedAtMs: Long = 0L
     private var creatorSuggestJob: Job? = null
@@ -1533,7 +1524,6 @@ class AppModel(private val app: Application) {
     private var ytmSearchSeq: Long = 0L
     private var musicDiscoverJob: Job? = null
     private var cinemaDiscoverJob: Job? = null
-    private var externalVideosJob: Job? = null
     private var externalVideoWatchJob: Job? = null
     private var creatorChannelJob: Job? = null
     private var searchExternalVideosJob: Job? = null
@@ -1722,11 +1712,6 @@ class AppModel(private val app: Application) {
 
     fun toggleLikeYtmSong(song: YtmSongItem, fallbackArtist: String = ""): Boolean {
         val record = SavedSongRecord.fromYtmSong(song, fallbackArtist) ?: return false
-        return toggleLikeSong(record)
-    }
-
-    fun toggleLikeSuggestedSong(song: SuggestedSong): Boolean {
-        val record = SavedSongRecord.fromSuggestedSong(song) ?: return false
         return toggleLikeSong(record)
     }
 
@@ -2100,14 +2085,6 @@ class AppModel(private val app: Application) {
         roomTabs.value = roomTabs.value + (room to tab)
     }
 
-    fun toggleSearchRoom() {
-        if (currentRoom.value == Room.Search) {
-            selectRoom(lastNonSearchRoom)
-        } else {
-            selectRoom(Room.Search, focusSearch = true)
-        }
-    }
-
     private fun scopeForSearchEntry(): SearchScope = when (currentRoom.value) {
         Room.Music -> SearchScope.Music
         Room.Watch -> SearchScope.MoviesTv
@@ -2141,7 +2118,7 @@ class AppModel(private val app: Application) {
                 refreshBecauseYouWatchedShelves(force = false)
             }
             Room.Creators -> {
-                loadDiscoverCreators(autoLoadFeed = discoverActiveTopic.value == null)
+                loadDiscoverCreators(autoLoadFeed = true)
                 loadFeaturedCreatorsIfNeeded()
             }
             Room.Music -> {
@@ -2304,21 +2281,6 @@ class AppModel(private val app: Application) {
         navStack.value = stack + next
     }
 
-    fun replaceTopScreen(next: Screen) {
-        if (next is Screen.Play) {
-            openVideo(next.entry, next.startPositionMs)
-            return
-        }
-        if (next is Screen.MusicPlayerFull) {
-            openMusicPlayer()
-            return
-        }
-        showMusicPlayer.value = false
-        cinemaDetailItem.value = null
-        val stack = navStack.value
-        navStack.value = if (stack.size <= 1) listOf(Screen.Main, next) else stack.dropLast(1) + next
-    }
-
     fun popScreen() {
         previewPlayer.stop()
         if (showMusicPlayer.value) {
@@ -2327,13 +2289,6 @@ class AppModel(private val app: Application) {
         }
         val stack = navStack.value
         navStack.value = if (stack.size > 1) stack.dropLast(1) else listOf(Screen.Main)
-    }
-
-    fun goHome() {
-        previewPlayer.stop()
-        showMusicPlayer.value = false
-        cinemaDetailItem.value = null
-        navStack.value = listOf(Screen.Main)
     }
 
     fun openVideo(
@@ -3355,16 +3310,6 @@ class AppModel(private val app: Application) {
         }
         closeVideo()
         return false
-    }
-
-    fun playSurpriseVideo(
-        videos: List<LibraryTile> = catalog.value.videos,
-        excludeTileKey: String? = null,
-    ): LibraryTile? {
-        val picked = pickSurpriseVideo(videos, watchHistory.value, excludeKey = excludeTileKey) ?: return null
-        val entry = primaryEntryForVideo(picked, watchHistory.value) ?: return null
-        playEntry(entry)
-        return picked
     }
 
     fun streamExternalTrack(
@@ -6131,7 +6076,7 @@ class AppModel(private val app: Application) {
                     refreshHomeCatalogShelves(force = false)
                     refreshBecauseYouWatchedShelves(force = false)
                     enrichMissingRecentWatchGenres()
-                    loadDiscoverCreators(autoLoadFeed = currentRoom.value == Room.Creators && discoverActiveTopic.value == null)
+                    loadDiscoverCreators(autoLoadFeed = currentRoom.value == Room.Creators)
                     if (!vaultStatus.value.locked && !pendingVaultLock) {
                         accountSyncTriggers.trySend(Unit)
                     }
@@ -6801,16 +6746,6 @@ class AppModel(private val app: Application) {
         )
     }
 
-    fun castEntryOrSheet(entry: Entry, startPositionMs: Long = 0L) {
-        val activeId = cast.value.session?.receiverId ?: selectedCastReceiver.value?.id
-        if (activeId != null) {
-            castEntryToReceiver(activeId, entry, startPositionMs)
-        } else {
-            pendingCast.value = pendingCastForEntry(entry, startPositionMs)
-            showTvsDialog.value = true
-        }
-    }
-
     fun openTvsPickerForEntry(entry: Entry, startPositionMs: Long = 0L) {
         val ext = activeExternalPlayback.value
         val inferredTarget = if (entry.sourceKind == "external" && ext?.hasSearchTarget == true) {
@@ -7047,14 +6982,6 @@ class AppModel(private val app: Application) {
         scope.launch {
             runCatching { worker.removeEntry(key) }
                 .onSuccess { music.onEntryRemoved(key); notice.value = "Removed from channel"; refresh() }
-                .onFailure { error.value = it.message }
-        }
-    }
-
-    fun rotateSubscriberPass() {
-        scope.launch {
-            runCatching { worker.rotateEpoch() }
-                .onSuccess { res -> notice.value = "Rotated to epoch ${res.optLong("epoch", 1L)}"; refresh() }
                 .onFailure { error.value = it.message }
         }
     }
@@ -7737,7 +7664,7 @@ class AppModel(private val app: Application) {
                 scope.launch { migrateAndScrubPlaintextPersonalFiles() }
             }
             if (!status.value?.apiUrl.isNullOrBlank()) {
-                loadDiscoverCreators(autoLoadFeed = currentRoom.value == Room.Creators && discoverActiveTopic.value == null)
+                loadDiscoverCreators(autoLoadFeed = currentRoom.value == Room.Creators)
             }
             if (prev.locked) {
                 accountSyncTriggers.trySend(Unit)
@@ -9044,11 +8971,10 @@ class AppModel(private val app: Application) {
         discoverLoading.value = true
         discoverError.value = null
         val source = discoverSourceFilter.value
-        val creatorId = discoverCreatorFilter.value
         discoverFeedJob = scope.launch {
             loopbackApi.getDiscoverFeed(
                 source = source,
-                creatorId = creatorId,
+                creatorId = "",
                 refresh = refresh,
                 limit = 40,
             ).fold(
@@ -9246,23 +9172,7 @@ class AppModel(private val app: Application) {
                         ?: "creator"
                     notice.value = "Followed $label"
                     onFollowed?.invoke()
-                    discoverBrowse.value?.let { current ->
-                        val followedUrls = res.creators.map { it.url.lowercase() }.toSet()
-                        val followedIds = res.creators.map { it.id }.toSet()
-                        val followedKeys = res.creators.map { "${it.source}:${it.name.lowercase()}" }.toSet()
-                        discoverBrowse.value = current.copy(
-                            creators = current.creators.map { c ->
-                                val isNowFollowed = c.id in followedIds ||
-                                    c.url.lowercase() in followedUrls ||
-                                    "${c.source}:${c.name.lowercase()}" in followedKeys ||
-                                    c.url.equals(clean, ignoreCase = true)
-                                if (isNowFollowed) c.copy(followed = true) else c
-                            },
-                        )
-                    }
-                    if (discoverActiveTopic.value == null) {
-                        loadDiscoverFeed(refresh = true)
-                    }
+                    loadDiscoverFeed(refresh = true)
                     syncExternalFollowState(res.creators)
                 },
                 onFailure = { err ->
@@ -9295,22 +9205,6 @@ class AppModel(private val app: Application) {
                         DiscoverAccountKeyLogic.legacyDoublePrefixedKey(existingCreator.source, existingCreator.id)
                             ?.let(::pushAccountDelete)
                     }
-                    if (discoverCreatorFilter.value == clean) {
-                        discoverCreatorFilter.value = ""
-                    }
-                    discoverBrowse.value?.let { current ->
-                        val followedUrls = res.creators.map { it.url.lowercase() }.toSet()
-                        val followedIds = res.creators.map { it.id }.toSet()
-                        val followedKeys = res.creators.map { "${it.source}:${it.name.lowercase()}" }.toSet()
-                        discoverBrowse.value = current.copy(
-                            creators = current.creators.map { c ->
-                                val stillFollowed = c.id in followedIds ||
-                                    c.url.lowercase() in followedUrls ||
-                                    "${c.source}:${c.name.lowercase()}" in followedKeys
-                                c.copy(followed = stillFollowed)
-                            },
-                        )
-                    }
                     if (res.creators.isEmpty()) {
                         discoverFeed.value = DiscoverFeed()
                     } else {
@@ -9319,42 +9213,12 @@ class AppModel(private val app: Application) {
                             creators = res.creators,
                             items = cur.items.filterNot { it.creatorId == clean },
                         )
-                        if (discoverActiveTopic.value == null) {
-                            loadDiscoverFeed(refresh = false)
-                        }
+                        loadDiscoverFeed(refresh = false)
                     }
                     notice.value = if (unfollowedLabel != null) "Unfollowed $unfollowedLabel" else "Unfollowed creator"
                 },
                 onFailure = { err ->
                     discoverError.value = err.message ?: "Could not unfollow creator."
-                },
-            )
-        }
-    }
-
-    fun browseDiscoverTopic(query: String) {
-        val q = query.trim()
-        if (q.isEmpty()) return
-        discoverBrowseJob?.cancel()
-        discoverActiveTopic.value = q
-        discoverLoading.value = true
-        discoverError.value = null
-        loadExternalVideos(q)
-        discoverBrowseJob = scope.launch {
-            val res = loopbackApi.browseDiscover(
-                query = q,
-                sources = listOf("youtube", "soundcloud", "rumble", "odysee", "peertube"),
-                limit = 12,
-            )
-            if (discoverActiveTopic.value != q) return@launch
-            res.fold(
-                onSuccess = { parsed ->
-                    discoverBrowse.value = parsed
-                    discoverLoading.value = false
-                },
-                onFailure = { err ->
-                    discoverLoading.value = false
-                    discoverError.value = err.message ?: "Could not browse \"$q\"."
                 },
             )
         }
@@ -9831,43 +9695,9 @@ class AppModel(private val app: Application) {
         }
     }
 
-    fun clearDiscoverBrowse() {
-        discoverBrowseJob?.cancel()
-        discoverActiveTopic.value = null
-        discoverBrowse.value = null
-        discoverError.value = null
-        discoverLoading.value = false
-        if (externalVideosTopic.value != "Featured") {
-            loadExternalVideos("Featured")
-        }
-        if (discoverCreators.value.isNotEmpty()) {
-            loadDiscoverFeed(refresh = false)
-        }
-    }
-
     fun setDiscoverSourceFilter(source: String) {
         val norm = source.trim().lowercase()
         discoverSourceFilter.value = norm
-        val activeCreator = discoverCreatorFilter.value
-        if (activeCreator.isNotEmpty() && norm.isNotEmpty()) {
-            val match = discoverCreators.value.firstOrNull { it.id == activeCreator }
-            if (match != null && match.source != norm) {
-                discoverCreatorFilter.value = ""
-            }
-        }
-        if (discoverActiveTopic.value == null && discoverCreators.value.isNotEmpty()) {
-            loadDiscoverFeed(refresh = false)
-        }
-    }
-
-    fun setDiscoverCreatorFilter(creatorId: String) {
-        val clean = creatorId.trim()
-        discoverCreatorFilter.value = clean
-        if (discoverActiveTopic.value != null) {
-            discoverBrowseJob?.cancel()
-            discoverActiveTopic.value = null
-            discoverBrowse.value = null
-        }
         if (discoverCreators.value.isNotEmpty()) {
             loadDiscoverFeed(refresh = false)
         }
@@ -9937,30 +9767,6 @@ class AppModel(private val app: Application) {
         }
         if (tab == DiscoverTab.Videos || tab == DiscoverTab.All) {
             loadFeaturedCreatorsIfNeeded()
-        }
-        if (tab == DiscoverTab.Videos && externalVideos.value.isEmpty() && !externalVideosLoading.value) {
-            loadExternalVideos(externalVideosTopic.value)
-        }
-    }
-
-    fun loadExternalVideos(topic: String = externalVideosTopic.value) {
-        val normTopic = topic.trim().ifBlank { "Featured" }
-        externalVideosTopic.value = normTopic
-        externalVideosJob?.cancel()
-        externalVideosLoading.value = true
-        externalVideosJob = scope.launch {
-            try {
-                val picks = ExternalDiscoveryApi.discoverYouTubeVideos(normTopic)
-                if (externalVideosTopic.value == normTopic) {
-                    externalVideos.value = picks
-                }
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-            } finally {
-                if (externalVideosTopic.value == normTopic) {
-                    externalVideosLoading.value = false
-                }
-            }
         }
     }
 
@@ -10190,24 +9996,10 @@ class AppModel(private val app: Application) {
         loadMusicDiscover(mood = musicDiscoverMood.value, query = artist.name)
     }
 
-    fun clearSuggestedArtist() {
-        previewPlayer.stop()
-        selectedSuggestedArtist.value = null
-        loadMusicDiscover(mood = musicDiscoverMood.value, query = "")
-    }
-
     @Volatile
     var playStarted: Boolean = false
 
     fun defaultDeviceName(): String = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android Device"
-
-    fun openAddDeviceSheet() {
-        pairError.value = null
-        showAddDeviceSheet.value = true
-        if (!pairStatus.value.active) {
-            startAddDevice()
-        }
-    }
 
     fun closeAddDeviceSheet() {
         showAddDeviceSheet.value = false
@@ -11060,7 +10852,7 @@ class AppModel(private val app: Application) {
                 anyChanged = true
             }
         }
-        if (anyChanged && currentRoom.value == Room.Creators && discoverActiveTopic.value == null) {
+        if (anyChanged && currentRoom.value == Room.Creators) {
             loadDiscoverFeed(refresh = false)
         }
     }

@@ -85,14 +85,6 @@ class MainActivity : FragmentActivity() {
         handleIncomingIntent(intent, model)
     }
 
-    /** Runs a biometric/PIN prompt callback on the UI thread while this activity is alive. */
-    fun withBiometricActivity(action: (FragmentActivity) -> Unit) {
-        if (isFinishing || isDestroyed) return
-        runOnUiThread {
-            if (!isFinishing && !isDestroyed) action(this)
-        }
-    }
-
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         // Android 12+ (API 31+) uses setAutoEnterEnabled(true) for gesture-driven seamless PiP.

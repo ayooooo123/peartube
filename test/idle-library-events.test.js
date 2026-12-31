@@ -2,7 +2,7 @@
 // of the library still sends one. Runs the production worker against a publisher on a local testnet. The last tests are
 // for `libraryMark`, which tells the worker's 2 s check that a listed row may have changed: each change there leaves
 // every sum and every open core as it was.
-import test from 'node:test'
+import test, { describe } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { Readable } from 'node:stream'
@@ -13,7 +13,6 @@ import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { createLan } from '../src/lan.js'
 import * as helpers from '../worklet/helpers.js'
-import { fastTimer } from './fast-timer.js'
 import { mdnsBus } from './mdns.js'
 import { spawnProductionWorklet } from './worklet-harness.js'
 
@@ -30,7 +29,25 @@ async function until(fn, what, ms = 60_000) {
   }
 }
 
-// Bytes on each connection in every tick of the transfer check, as a real idle peer sends them.
+// Shortens one timer of the product while a test runs: the calls of `name` for exactly `ms` made from `caller` (a
+// function or file name in the stack). Every other timer keeps its time. The result counts the shortened calls.
+function fastTimer(t, name, ms, fast, caller) {
+  const real = globalThis[name]
+  let used = 0
+  const timer = (fn, delay, ...args) => {
+    const hit = delay === ms && new Error().stack.includes(caller)
+    if (hit) used++
+    return real(fn, hit ? fast : delay, ...args)
+  }
+  // Keeps what hangs on the real one, such as its promise form.
+  globalThis[name] = Object.setPrototypeOf(timer, real)
+  t.after(() => {
+    globalThis[name] = real
+  })
+  return () => used
+}
+
+// Bytes on each connection in every measurement of the speeds (500 ms), as a real idle peer sends them.
 function keepTalking(t, node) {
   const timer = setInterval(() => {
     for (const conn of node.swarm.connections) conn.sendKeepAlive()
@@ -60,9 +77,8 @@ async function network(t) {
 async function world(t) {
   const { root, testnet, open, start: publisher } = await network(t)
   const pub = await publisher('pub')
-  // The worker's transfer check runs every 2 s, and an update soon after another waits 1.5 s. The speeds need 500 ms
-  // between two checks.
-  const checks = fastTimer(t, 'setInterval', 2_000, 600, 'worklet/worker.js')
+  // The worker's transfer check runs every 2 s, and an update soon after another waits 1.5 s.
+  const checks = fastTimer(t, 'setInterval', 2_000, 200, 'worklet/worker.js')
   fastTimer(t, 'setTimeout', 1_500, 300, 'worklet/helpers.js')
   const app = await spawnProductionWorklet()
   open.push(app)
@@ -94,13 +110,16 @@ async function world(t) {
       return check(await app.call('search'))
     }, what)
   }
-  // Two checks and the longest wait of an update.
+  // No update for two checks and the longest wait of an update.
   const quiet = async () => {
     const end = Date.now() + 30_000
-    for (let last = -1; last !== count('update');) {
-      assert.ok(Date.now() < end, 'an idle app still got an update every 1.5 s after 30 s')
+    let last = count('update')
+    for (let since = Date.now(); Date.now() - since < 700;) {
+      assert.ok(Date.now() < end, 'an idle app still got updates after 30 s')
+      await sleep(50)
+      if (count('update') === last) continue
       last = count('update')
-      await sleep(1_500)
+      since = Date.now()
     }
   }
   return { publisher, pub, app, count, film, ids, shown, quiet }
@@ -123,7 +142,7 @@ test(
     await quiet()
     const before = { update: count('update'), traffic: count('traffic') }
     const read = await app.call('status')
-    await sleep(4_000)
+    await sleep(1_300)
     const now = await app.call('status')
     assert.equal(count('update') - before.update, 0, 'nothing changed in 6 checks')
     assert.ok(count('traffic') - before.traffic >= 4, 'the speeds stay live')
@@ -186,7 +205,8 @@ test(
     await pub.close()
     await second.close()
     await until(async () => (await show()) === 0, 'the last speed falls to 0')
-    await sleep(1_500)
+    // One more measurement of the speeds.
+    await sleep(700)
     assert.equal(await show(), 0)
   }
 )
@@ -258,169 +278,172 @@ test('a status answer is never older than the events before it', async () => {
   assert.deepEqual((await second).discoveredSources, [])
 })
 
-test(
-  'a relay that answers a global search late sends an update by itself',
-  { timeout: 60_000 },
-  async (t) => {
-    const root = mkdtempSync(join(tmpdir(), 'peartube-late-hit-'))
-    const bus = mdnsBus()
-    const lan = (keyPair) =>
-      createLan({ host: '127.0.0.1', keyPair, adapter: bus(), dialAfter: 500 })
-    const open = []
-    t.after(async () => {
-      for (const node of open.reverse()) await node.close().catch(() => {})
-      rmSync(root, { recursive: true, force: true })
-    })
-    const ask = { query: 'Harbour Light' }
-    let searcher = null
-    let shown = null
-    searcher = await createNode({
-      storage: join(root, 'searcher'),
-      bootstrap: [],
-      lan,
-      onchange: async () => {
-        const rows = (await searcher?.searchGlobal({ ...ask, cached: true })) || []
-        if (rows.length) shown = rows
+// Side by side: each has its own nodes and network, and mostly waits.
+describe('changes that no sum shows', { concurrency: true }, () => {
+  test(
+    'a relay that answers a global search late sends an update by itself',
+    { timeout: 60_000 },
+    async (t) => {
+      const root = mkdtempSync(join(tmpdir(), 'peartube-late-hit-'))
+      const bus = mdnsBus()
+      const lan = (keyPair) =>
+        createLan({ host: '127.0.0.1', keyPair, adapter: bus(), dialAfter: 500 })
+      const open = []
+      t.after(async () => {
+        for (const node of open.reverse()) await node.close().catch(() => {})
+        rmSync(root, { recursive: true, force: true })
+      })
+      const ask = { query: 'Harbour Light' }
+      let searcher = null
+      let shown = null
+      searcher = await createNode({
+        storage: join(root, 'searcher'),
+        bootstrap: [],
+        lan,
+        onchange: async () => {
+          const rows = (await searcher?.searchGlobal({ ...ask, cached: true })) || []
+          if (rows.length) shown = rows
+        }
+      })
+      open.push(searcher)
+      assert.deepEqual(await searcher.searchGlobal(ask), [])
+
+      const relay = await createNode({ storage: join(root, 'relay'), bootstrap: [], lan })
+      open.push(relay)
+      const bytes = Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3]), randomBytes(200_000)])
+      await relay.append(
+        await relay.put({ id: 'imdb:tt0000101', title: 'Harbour Light' }, Readable.from([bytes]))
+      )
+      relay.serveSearch({ isMedia: () => true })
+
+      await until(() => shown, 'the late answer reaches the app with no second ask')
+      assert.equal(shown[0].id, 'imdb:tt0000101')
+    }
+  )
+
+  const mark = (node) => {
+    assert.equal(typeof node.libraryMark, 'function')
+    return node.libraryMark()
+  }
+
+  // The mark once it stays the same for 500 ms.
+  const stillMark = (node) =>
+    until(async () => {
+      const before = mark(node)
+      await sleep(500)
+      return mark(node) === before && before
+    }, 'the network is quiet')
+
+  const publish = (node, id, bytes) => node.publish({ id, title: id }, Readable.from([bytes]))
+  const follow = (node, other) => node.addSource({ key: other.status().channel, kind: 'channel' })
+
+  test(
+    'two kept films of one size that trade places change the mark',
+    { timeout: 120_000 },
+    async (t) => {
+      const { start } = await network(t)
+      const viewer = await start('viewer')
+      const films = []
+      for (const id of ['imdb:tt0000001', 'imdb:tt0000002']) {
+        const publisher = await start(id.slice(5))
+        films.push(await publish(publisher, id, randomBytes(1024)))
+        await follow(viewer, publisher)
       }
+      const local = async () => {
+        const rows = await viewer.search()
+        return films.map((film) => rows.find((row) => row.id === film.id)?.local)
+      }
+      for (const film of films) {
+        const core = await viewer.blobCore(film.blobs)
+        viewer.lookupContent(film.blobs)
+        await until(() => core.length > 0, 'the film is found')
+        await core.download({ start: 0, end: core.length }).done()
+      }
+      await viewer.keepCopy(films[0].blobs, true)
+      await until(async () => (await local())[0], 'the first film shows as saved')
+      const before = await stillMark(viewer)
+      const rows = await local()
+
+      await viewer.keepCopy(films[0].blobs, false)
+      await viewer.keepCopy(films[1].blobs, true)
+
+      assert.notDeepEqual(await local(), rows, 'the rows changed')
+      assert.notEqual(mark(viewer), before)
+    }
+  )
+
+  test('a stream server that starts late changes the mark', async (t) => {
+    const storage = mkdtempSync(join(tmpdir(), 'peartube-library-mark-'))
+    const node = await createNode({ storage, bootstrap: [], streamServer: false })
+    t.after(async () => {
+      await node.close()
+      rmSync(storage, { recursive: true, force: true })
     })
-    open.push(searcher)
-    assert.deepEqual(await searcher.searchGlobal(ask), [])
-
-    const relay = await createNode({ storage: join(root, 'relay'), bootstrap: [], lan })
-    open.push(relay)
-    const bytes = Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3]), randomBytes(200_000)])
-    await relay.append(
-      await relay.put({ id: 'imdb:tt0000101', title: 'Harbour Light' }, Readable.from([bytes]))
-    )
-    relay.serveSearch({ isMedia: () => true })
-
-    await until(() => shown, 'the late answer reaches the app with no second ask')
-    assert.equal(shown[0].id, 'imdb:tt0000101')
-  }
-)
-
-const mark = (node) => {
-  assert.equal(typeof node.libraryMark, 'function')
-  return node.libraryMark()
-}
-
-// The mark once it stays the same for 1 s.
-const stillMark = (node) =>
-  until(async () => {
+    await publish(node, 'imdb:tt0000001', randomBytes(1024))
+    const url = async () => (await node.search())[0].streamUrl
+    const old = await url()
     const before = mark(node)
-    await sleep(1_000)
-    return mark(node) === before && before
-  }, 'the network is quiet')
 
-const publish = (node, id, bytes) => node.publish({ id, title: id }, Readable.from([bytes]))
-const follow = (node, other) => node.addSource({ key: other.status().channel, kind: 'channel' })
+    await node.ensureStreamServer()
 
-test(
-  'two kept films of one size that trade places change the mark',
-  { timeout: 120_000 },
-  async (t) => {
-    const { start } = await network(t)
-    const viewer = await start('viewer')
-    const films = []
-    for (const id of ['imdb:tt0000001', 'imdb:tt0000002']) {
-      const publisher = await start(id.slice(5))
-      films.push(await publish(publisher, id, randomBytes(1024)))
-      await follow(viewer, publisher)
-    }
-    const local = async () => {
-      const rows = await viewer.search()
-      return films.map((film) => rows.find((row) => row.id === film.id)?.local)
-    }
-    for (const film of films) {
-      const core = await viewer.blobCore(film.blobs)
-      viewer.lookupContent(film.blobs)
-      await until(() => core.length > 0, 'the film is found')
-      await core.download({ start: 0, end: core.length }).done()
-    }
-    await viewer.keepCopy(films[0].blobs, true)
-    await until(async () => (await local())[0], 'the first film shows as saved')
-    const before = await stillMark(viewer)
-    const rows = await local()
-
-    await viewer.keepCopy(films[0].blobs, false)
-    await viewer.keepCopy(films[1].blobs, true)
-
-    assert.notDeepEqual(await local(), rows, 'the rows changed')
-    assert.notEqual(mark(viewer), before)
-  }
-)
-
-test('a stream server that starts late changes the mark', async (t) => {
-  const storage = mkdtempSync(join(tmpdir(), 'peartube-library-mark-'))
-  const node = await createNode({ storage, bootstrap: [], streamServer: false })
-  t.after(async () => {
-    await node.close()
-    rmSync(storage, { recursive: true, force: true })
+    assert.notEqual(await url(), old, 'every row has a new address')
+    assert.notEqual(mark(node), before)
   })
-  await publish(node, 'imdb:tt0000001', randomBytes(1024))
-  const url = async () => (await node.search())[0].streamUrl
-  const old = await url()
-  const before = mark(node)
 
-  await node.ensureStreamServer()
+  test(
+    'a read that moves from one other copy to the next changes the mark',
+    { timeout: 180_000 },
+    async (t) => {
+      // A read waits 5 s for a peer of each copy that is gone.
+      const waits = fastTimer(t, 'setTimeout', 5_000, 300, 'waitForPeer')
+      const { start } = await network(t)
+      const bytes = randomBytes(3 * 1024 * 1024 + 11)
+      const viewer = await start('viewer')
+      const copies = []
+      for (const name of ['a', 'b', 'c']) {
+        const node = await start(name)
+        const film = await publish(node, 'imdb:tt0000001', bytes)
+        copies.push({ node, blobs: film.blobs })
+        await follow(viewer, node)
+      }
+      const row = await until(async () => {
+        const [first] = await viewer.search()
+        const entry = first && (await viewer.findEntry(first.key))
+        return entry && viewer.entryHealth(entry).otherCopies === 2 && entry
+      }, 'the three copies are one row')
+      const listed = copies.find((copy) => copy.blobs === row.blobs)
+      // With the last block of the listed copy, the viewer can prove the others equal.
+      const core = await viewer.blobCore(listed.blobs)
+      await until(() => core.length > 0, 'the listed copy is found')
+      await core.get(core.length - 1)
+      const serving = async () => {
+        const found = await viewer.resolveBlob(core.key, { blob: row.blob })
+        return found.key.toString('hex')
+      }
 
-  assert.notEqual(await url(), old, 'every row has a new address')
-  assert.notEqual(mark(node), before)
+      await listed.node.close()
+      const first = await until(async () => {
+        const hex = await serving()
+        return hex !== listed.blobs && hex
+      }, 'another copy serves')
+      const gone = copies.find((copy) => copy.blobs === first)
+      const next = copies.find((copy) => copy !== gone && copy !== listed)
+      const nextCore = await viewer.blobCore(next.blobs)
+      viewer.lookupContent(next.blobs)
+      await until(() => nextCore.peers.length > 0 && nextCore.length > 0, 'the last copy is found')
+      // The proof of equal bytes reads this block. Here already, it does not move the cached total.
+      await nextCore.get(nextCore.length - 1)
+      await gone.node.close()
+      const goneCore = await viewer.blobCore(gone.blobs)
+      await until(() => goneCore.peers.length === 0, 'the serving copy is gone')
+      // Without the open cores: a lookup that ends at the same moment would move the mark too, and hide a missed swap.
+      const totals = (value) => value.split('|')[0]
+      const before = totals(await stillMark(viewer))
+
+      assert.equal(await serving(), next.blobs)
+
+      assert.notEqual(totals(mark(viewer)), before)
+      assert.ok(waits() > 0, 'the waits for a peer were short')
+    }
+  )
 })
-
-test(
-  'a read that moves from one other copy to the next changes the mark',
-  { timeout: 180_000 },
-  async (t) => {
-    // A read waits 5 s for a peer of each copy that is gone.
-    const waits = fastTimer(t, 'setTimeout', 5_000, 300, 'waitForPeer')
-    const { start } = await network(t)
-    const bytes = randomBytes(3 * 1024 * 1024 + 11)
-    const viewer = await start('viewer')
-    const copies = []
-    for (const name of ['a', 'b', 'c']) {
-      const node = await start(name)
-      const film = await publish(node, 'imdb:tt0000001', bytes)
-      copies.push({ node, blobs: film.blobs })
-      await follow(viewer, node)
-    }
-    const row = await until(async () => {
-      const [first] = await viewer.search()
-      const entry = first && (await viewer.findEntry(first.key))
-      return entry && viewer.entryHealth(entry).otherCopies === 2 && entry
-    }, 'the three copies are one row')
-    const listed = copies.find((copy) => copy.blobs === row.blobs)
-    // With the last block of the listed copy, the viewer can prove the others equal.
-    const core = await viewer.blobCore(listed.blobs)
-    await until(() => core.length > 0, 'the listed copy is found')
-    await core.get(core.length - 1)
-    const serving = async () => {
-      const found = await viewer.resolveBlob(core.key, { blob: row.blob })
-      return found.key.toString('hex')
-    }
-
-    await listed.node.close()
-    const first = await until(async () => {
-      const hex = await serving()
-      return hex !== listed.blobs && hex
-    }, 'another copy serves')
-    const gone = copies.find((copy) => copy.blobs === first)
-    const next = copies.find((copy) => copy !== gone && copy !== listed)
-    const nextCore = await viewer.blobCore(next.blobs)
-    viewer.lookupContent(next.blobs)
-    await until(() => nextCore.peers.length > 0 && nextCore.length > 0, 'the last copy is found')
-    // The proof of equal bytes reads this block. Here already, it does not move the cached total.
-    await nextCore.get(nextCore.length - 1)
-    await gone.node.close()
-    const goneCore = await viewer.blobCore(gone.blobs)
-    await until(() => goneCore.peers.length === 0, 'the serving copy is gone')
-    // Without the open cores: a lookup that ends at the same moment would move the mark too, and hide a missed swap.
-    const totals = (value) => value.split('|')[0]
-    const before = totals(await stillMark(viewer))
-
-    assert.equal(await serving(), next.blobs)
-
-    assert.notEqual(totals(mark(viewer)), before)
-    assert.ok(waits() > 0, 'the waits for a peer were short')
-  }
-)

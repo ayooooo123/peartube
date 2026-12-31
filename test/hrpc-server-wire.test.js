@@ -491,7 +491,7 @@ test('a normal end, a closed handle and a cancelled media read carry no error of
 })
 
 // A film in the real media session manager, open as handle 1. `open` is what the engine still holds for its reads.
-async function openFilm(t, { onDevice }) {
+async function openFilm(t, { onDevice, beforeWrite = () => {} }) {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-hrpc-wire-'))
   const store = new Corestore(dir)
   const core = store.get({ name: 'film' })
@@ -511,10 +511,11 @@ async function openFilm(t, { onDevice }) {
     await store.close()
     rmSync(dir, { recursive: true, force: true })
   })
+  const hex = b4a.toString(core.key, 'hex')
   await media.open({
     kind: 'p2p',
     key: 'film',
-    blobs: b4a.toString(core.key, 'hex'),
+    blobs: hex,
     blobSpec: c.encode(blobSpecEncoding, blob),
     purpose: 'play'
   })
@@ -530,11 +531,13 @@ async function openFilm(t, { onDevice }) {
   })
   let reads = 0
   let writes = 0
+  let written = 0
   const readStream = async (req, emit, signal) => {
     reads++
     signals.push(signal)
     const counted = async (chunk) => {
       writes++
+      beforeWrite(++written)
       await emit(chunk)
       writes--
     }
@@ -552,7 +555,7 @@ async function openFilm(t, { onDevice }) {
       streams.reduce((n, s) => n + s.listenerCount('close') + s.listenerCount('drain'), 0) +
       signals.reduce((n, s) => n + getEventListeners(s, 'abort').length, 0)
   })
-  return { media, readStream, open }
+  return { hex, media, readStream, open }
 }
 
 const NOTHING = { reads: 0, writes: 0, streams: 0, listeners: 0 }
@@ -600,9 +603,36 @@ test('a film that is closed while its reader is paused leaves nothing open', asy
   await settle()
 
   assert.deepEqual(open(), NOTHING)
-  assert.deepEqual(answers[1].ends, [[CLOSE]])
+  assert.deepEqual(answers[1].ends, [[CLOSE_ERROR, 'Unknown media handle', '']])
   assert.deepEqual(uncaught, [])
 })
+
+// How the engine itself closes films (src/node/blobs.js): one film at a vault lock or when its cache is cleared, or all
+// of them but the one to keep.
+for (const [how, only, opts] of [
+  ['one film', true, {}],
+  ['all films', false, {}],
+  ['all films but another', false, { exceptHex: 'ab'.repeat(32) }]
+]) {
+  test(`a paused reader never gets a short film with a clean end when the engine closes ${how}`, async (t) => {
+    // The last of the two chunks waits for the reader.
+    const { hex, media, readStream, open } = await openFilm(t, {
+      onDevice: true,
+      beforeWrite: (n) => n === 2 && pause(1)
+    })
+    const { answers, uncaught, read, pause } = mediaReader(t, readStream)
+    read(1, 122_880)
+    await settle()
+    assert.equal(open().writes, 1, 'the last chunk waits for the reader')
+    await media.abortAll(only ? hex : null, opts)
+    await settle()
+
+    assert.equal(answers[1].bytes.length, 61_440)
+    assert.deepEqual(answers[1].ends, [[CLOSE_ERROR, 'Unknown media handle', '']])
+    assert.deepEqual(open(), NOTHING)
+    assert.deepEqual(uncaught, [])
+  })
+}
 
 test('with an hrpc that has no writeStream a failed media read still closes, and the log says so', async (t) => {
   const onMediaRead = HRPC.prototype.onMediaRead

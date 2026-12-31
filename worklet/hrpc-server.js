@@ -143,8 +143,8 @@ export function attachHrpcServer(stream, handlers) {
         },
         ac.signal
       )
-      // The film was closed while its reader is paused: an end would wait behind that write.
-      if (writing) outStream.destroy()
+      // The engine closed the film while its reader is paused, so that chunk is lost: a clean end would hide it.
+      if (writing) failMediaRead(outStream, new Error('Unknown media handle'))
       else if (!outStream.destroyed) outStream.end()
     } catch (err) {
       failMediaRead(outStream, err)

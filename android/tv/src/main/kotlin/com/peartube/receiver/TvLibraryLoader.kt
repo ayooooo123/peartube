@@ -70,14 +70,14 @@ class TvLibraryLoader(
 
     // True from the start of an account change until a link settles it (apply) or a status confirms the node on the
     // account of this TV (recoverWith). No search publishes then: its list can be of an account that is not verified.
-    private var switching = false
+    @Volatile private var switching = false
 
     // True while the link flow of the account change runs. Only a status that started after the flow ended without
     // its list may confirm the saved account.
     private var settling = false
 
     // Changes at each account change; a status that started before the newest change confirms nothing.
-    private var epoch = 0L
+    @Volatile private var epoch = 0L
 
     // The newest list that a search gave while switching; apply() shows it if it is newer than the link list.
     private var withheld: Withheld? = null

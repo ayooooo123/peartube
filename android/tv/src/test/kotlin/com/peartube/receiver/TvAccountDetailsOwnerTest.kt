@@ -4,8 +4,11 @@ import android.app.Application
 import android.content.Context
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
+import com.peartube.app.Entry
 import com.peartube.app.Settings
+import com.peartube.app.SourceSpec
 import com.peartube.app.Status
+import com.peartube.app.VaultStatus
 import com.peartube.shared.EngineTransport
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -36,6 +39,21 @@ private val CHANNEL_B = "b".repeat(64)
 // An engine that has account A or B open. A start opens the account of its settings.
 private class TwoAccountEngine : EngineTransport {
     @Volatile var open = CHANNEL_A
+
+    /** The account whose seed is in the vault; null: the open one. A link changes it before the channel. */
+    @Volatile var vaultOwner: String? = null
+
+    /** What a vault says about its account; an empty text stands for an engine that does not say it. */
+    @Volatile var vaultNamesItsOwner = true
+
+    /** The followed channel in the status; empty: none. */
+    @Volatile var follows = ""
+
+    /** How many of the next status calls fail. */
+    @Volatile var failStatus = 0
+
+    /** Another device asks to join. */
+    @Volatile var joinRequest = false
 
     /** The accounts whose vault is configured. */
     val vaults = CopyOnWriteArrayList<String>()
@@ -91,8 +109,23 @@ private class TwoAccountEngine : EngineTransport {
         ),
     )
 
-    private fun vault() = JSONObject().put("configured", open in vaults).put("locked", locked && open in vaults)
-        .put("channelKey", open)
+    fun pairStatusEvent() = say(JSONObject().put("event", "pair").put("pair", pair()))
+
+    private fun pair() = JSONObject().put("sessionId", "pairing-$open").apply {
+        if (joinRequest) put("pendingRequest", JSONObject().put("requestId", "request").put("sasCode", "123456"))
+    }
+
+    private fun vault() = (vaultOwner ?: open).let { owner ->
+        JSONObject().put("configured", owner in vaults).put("locked", locked && owner in vaults)
+            .put("channelKey", if (vaultNamesItsOwner) owner else "")
+    }
+
+    private fun status() = JSONObject().put("channel", open).put(
+        "sources",
+        JSONArray().put(JSONObject().put("key", open).put("primary", true).put("writable", true)).apply {
+            if (follows.isNotEmpty()) put(JSONObject().put("key", follows).put("kind", "channel"))
+        },
+    )
 
     private fun answer(req: JSONObject) {
         val method = req.getString("method")
@@ -105,8 +138,12 @@ private class TwoAccountEngine : EngineTransport {
         if (method == "vaultUnlock") locked = false
         val reply = JSONObject().put("id", req.getInt("id"))
         if (method == "search" && failSearch) return say(reply.put("error", "the library is not ready"))
+        if (method == "status" && failStatus > 0) {
+            failStatus--
+            return say(reply.put("error", "no status"))
+        }
         val result: Any = when (method) {
-            "start", "status" -> JSONObject().put("channel", open)
+            "start", "status" -> status()
             "identity" -> JSONObject().put("channel", open)
                 .put("writers", JSONArray().put(JSONObject().put("key", "device-$open").put("self", true)))
             "vaultStatus", "vaultLock" -> vault()
@@ -114,7 +151,7 @@ private class TwoAccountEngine : EngineTransport {
             "vaultUnlock" -> JSONObject().put("status", vault())
             "accountSyncStatus" -> JSONObject().put("open", true).put("accountKey", "account-$open")
             "accountState" -> JSONObject().put("sources", JSONArray().put(JSONObject().put("key", "c".repeat(64))))
-            "pairStatus" -> JSONObject().put("sessionId", "pairing-$open")
+            "pairStatus" -> pair()
             "search", "searchGlobal" -> JSONArray()
             else -> JSONObject()
         }
@@ -137,8 +174,9 @@ class TvAccountDetailsOwnerTest {
     private val ctx get() = ApplicationProvider.getApplicationContext<Context>()
     private val castDir by lazy { File(ctx.noBackupFilesDir, "cast").apply { mkdirs() } }
     private val historyFile get() = File(castDir, "watch-history.json")
-    private val engine = TwoAccountEngine()
-    private val model by lazy { TvModel(ctx, workerOn(engine)) }
+    private val chapterFile get() = File(castDir, "chapter-furthest.json")
+    private var engine = TwoAccountEngine()
+    private lateinit var model: TvModel
 
     // A ReceiverWorker made without its constructor, which would start the real engine.
     private fun workerOn(engine: EngineTransport): ReceiverWorker {
@@ -183,14 +221,45 @@ class TvAccountDetailsOwnerTest {
         Settings(tracker = CHANNEL_A, relayThrough = listOf("relay-of-a")).save(castDir)
         TvPersistedAccountChoice.save(castDir, TvPersistedAccountChoice(TvAccountMode.Linked, linkedChannelKey = CHANNEL_A))
         historyFile.writeText("""{"film-of-a":{"position":60000,"duration":6000000,"at":1}}""")
-        model
+        model = TvModel(ctx, workerOn(engine))
         settle()
         engine.update()
         waitFor("the details of A") { model.pairStatus.value.sessionId == "pairing-$CHANNEL_A" }
         assertAllOfA()
     }
 
-    private fun assertAllOfA() {
+    /** A new process of the app, with a new engine that `prepare` sets up before the app speaks to it. */
+    private fun restart(prepare: TwoAccountEngine.() -> Unit) {
+        engine = TwoAccountEngine().apply(prepare)
+        model = TvModel(ctx, workerOn(engine))
+        settle()
+    }
+
+    /** The engine finished a link to B, but the TV did not: after a restart it opens A, with the seed of B in the vault. */
+    private fun restartOnAWithTheVaultOfB() {
+        restart {
+            vaultOwner = CHANNEL_B
+            vaults += CHANNEL_B
+        }
+        engine.update()
+        waitFor("the vault status") { model.vaultStatus.value.configured }
+    }
+
+    private fun assertPlainFilesOfA() {
+        settle()
+        assertTrue("the watch history file of A", historyFile.isFile && "film-of-a" in historyFile.readText())
+        assertEquals("saved relay", listOf("relay-of-a"), Settings.load(castDir).relayThrough)
+    }
+
+    private fun savedSources() = Settings.load(castDir).sources.map { it.key }
+
+    private fun watch(key: String) = model.recordWatchProgress(
+        Entry.from(JSONObject().put("key", key).put("id", key).put("title", "A film").put("streamUrl", "")),
+        positionMs = 70_000,
+        durationMs = 6_000_000,
+    )
+
+    private fun assertAllOfA(vault: Boolean = false) {
         settle()
         assertTrue("the watch history file of A", historyFile.isFile && "film-of-a" in historyFile.readText())
         val saved = Settings.load(castDir)
@@ -200,7 +269,7 @@ class TvAccountDetailsOwnerTest {
         assertFalse("sources of B", saved.sources.any { it.key == "c".repeat(64) })
         assertEquals("identity", CHANNEL_A, model.identity.value?.channel)
         assertEquals("devices", listOf("device-$CHANNEL_A"), model.identity.value?.writers?.map { it.key })
-        assertFalse("vault", model.vaultStatus.value.configured)
+        assertEquals("vault", vault, model.vaultStatus.value.configured)
         assertEquals("sync", "account-$CHANNEL_A", model.accountSyncStatus.value.accountKey)
         // Empty after the user left a link: the TV cancelled its pairing.
         assertTrue("pairing", model.pairStatus.value.sessionId in listOf("", "pairing-$CHANNEL_A"))
@@ -291,7 +360,7 @@ class TvAccountDetailsOwnerTest {
         engine.vaults += CHANNEL_B
         model.lockVault()
         waitFor("the lock") { model.vaultStatus.value.locked }
-        assertAllOfA()
+        assertAllOfA(vault = true)
         assertFalse("channel of B", model.vaultStatus.value.channelKey == CHANNEL_B)
     }
 
@@ -356,9 +425,13 @@ class TvAccountDetailsOwnerTest {
     }
 
     /** As after the start of the app; each status call waits for the test. */
-    @Suppress("UNCHECKED_CAST")
     private fun noStatusYet() {
         engine.hold = "status"
+        forgetStatus()
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun forgetStatus() {
         (TvModel::class.java.getDeclaredField("_status").apply { isAccessible = true }
             .get(model) as MutableStateFlow<Status?>).value = null
     }
@@ -493,5 +566,237 @@ class TvAccountDetailsOwnerTest {
         assertFalse("vaultSetup" in engine.calls)
         assertTrue(!model.vaultError.value.isNullOrBlank())
         assertAllOfA()
+    }
+
+    @Test
+    fun aLockBeforeAnythingIsKnownHidesTheMarksAndAsksForAnUnlock() {
+        chapterFile.writeText("""{"film-of-a":45000}""")
+        restart { hold = "status" }
+        assertEquals("marks at start", setOf("film-of-a"), model.chapterFurthest.value.keys)
+        engine.vaults += CHANNEL_A
+        engine.locked = true
+        engine.vaultEvent()
+        settle()
+        assertTrue("locked", model.vaultStatus.value.locked)
+        assertEquals("marks", emptyMap<String, Long>(), model.chapterFurthest.value)
+        assertTrue("the screen asks for an unlock, not for a new vault", model.vaultStatus.value.configured)
+        assertTrue("the marks file", chapterFile.isFile)
+        assertPlainFilesOfA()
+    }
+
+    @Test
+    fun aLockOfTheOtherAccountLosesNoChapterMarks() {
+        chapterFile.writeText("""{"film-of-a":45000}""")
+        restart { vaults += CHANNEL_B }
+        engine.update()
+        waitFor("the library of A") { model.libraryLoad.value.loaded }
+        linkFails()
+        userLeavesTheFailedLink()
+        engine.locked = true
+        engine.vaultEvent()
+        waitFor("the lock") { model.vaultStatus.value.locked }
+        engine.open = CHANNEL_A
+        engine.update()
+        waitFor("no vault on A") { !model.vaultStatus.value.locked }
+        settle()
+        model.recordChapterFurthest("film-2", 50_000L)
+        model.persistChapterFurthest()
+        settle()
+        assertEquals(setOf("film-of-a", "film-2"), model.chapterFurthest.value.keys)
+        assertTrue("the old mark on disk", "film-of-a" in chapterFile.readText())
+        assertTrue("the new mark on disk", "film-2" in chapterFile.readText())
+    }
+
+    @Test
+    fun theVaultOfTheOtherAccountDeletesNothingAfterARestart() {
+        restartOnAWithTheVaultOfB()
+        assertPlainFilesOfA()
+    }
+
+    @Test
+    fun aVaultEventOfTheOtherAccountDeletesNothingAfterARestart() {
+        restart {
+            vaultOwner = CHANNEL_B
+            vaults += CHANNEL_B
+        }
+        engine.vaultEvent()
+        waitFor("the vault status") { model.vaultStatus.value.configured }
+        assertPlainFilesOfA()
+    }
+
+    @Test
+    fun aSettingsSaveBesideTheVaultOfTheOtherAccountKeepsThePersonalSettings() {
+        restart {
+            vaultOwner = CHANNEL_B
+            vaults += CHANNEL_B
+            hold = "vaultStatus"
+        }
+        // Only the status is known here, so nothing but the settings save can touch the files.
+        model.setVaultStatusForTest(VaultStatus(configured = true, channelKey = CHANNEL_B))
+        engine.sourcesEvent("d".repeat(64))
+        settle()
+        assertEquals(listOf("d".repeat(64)), savedSources())
+        assertPlainFilesOfA()
+    }
+
+    @Test
+    fun progressBesideTheVaultOfTheOtherAccountIsThereAfterAnotherRestart() {
+        restartOnAWithTheVaultOfB()
+        watch("film-2")
+        settle()
+        restart {}
+        assertEquals(setOf("film-of-a", "film-2"), model.watchHistory.value.keys)
+    }
+
+    @Test
+    fun aVaultReadBeforeALinkPermitsNothingAfterIt() {
+        aVaultOnA()
+        waitFor("the history file is gone") { !historyFile.exists() }
+        linkFails()
+        userLeavesTheFailedLink()
+        // Back on A, with the seed of B in the vault, which the TV has not read yet.
+        engine.open = CHANNEL_A
+        engine.vaultOwner = CHANNEL_B
+        engine.hold = "vaultStatus"
+        engine.update()
+        waitFor("the library of A") { model.libraryLoad.value.loaded }
+        waitFor("a call on its way") { engine.heldCount > 0 }
+        engine.sourcesEvent("d".repeat(64))
+        watch("film-2")
+        settle()
+        assertEquals(listOf("d".repeat(64)), savedSources())
+        assertTrue("the progress on disk", historyFile.isFile && "film-2" in historyFile.readText())
+    }
+
+    @Test
+    fun aVaultThatDoesNotNameItsAccountDeletesNothing() {
+        restart {
+            vaults += CHANNEL_A
+            vaultNamesItsOwner = false
+        }
+        engine.update()
+        waitFor("the vault status") { model.vaultStatus.value.configured }
+        assertPlainFilesOfA()
+    }
+
+    private fun anAccountWithoutASavedChannel(sources: List<SourceSpec> = emptyList()) {
+        Settings(tracker = "", relayThrough = listOf("relay-of-a"), sources = sources).save(castDir)
+        TvPersistedAccountChoice.save(castDir, TvPersistedAccountChoice(TvAccountMode.Standalone))
+    }
+
+    @Test
+    fun withoutASavedChannelAVaultWithoutANameDeletesNothing() {
+        anAccountWithoutASavedChannel()
+        restart {
+            vaults += CHANNEL_A
+            vaultNamesItsOwner = false
+        }
+        engine.update()
+        waitFor("the vault status") { model.vaultStatus.value.configured }
+        assertPlainFilesOfA()
+    }
+
+    @Test
+    fun aFollowWhoseStatusFailedIsSavedByTheNextRefresh() {
+        forgetStatus()
+        engine.failStatus = 2
+        engine.follows = "d".repeat(64)
+        // The list to save is the one the engine has at the recovery, not the one of the event.
+        engine.sourcesEvent("e".repeat(64))
+        settle()
+        assertEquals("both status calls failed", 0, engine.failStatus)
+        engine.update()
+        settle()
+        assertEquals(listOf("d".repeat(64)), savedSources())
+    }
+
+    @Test
+    fun aFollowOnTheOtherAccountIsNotSavedOnceTheTvIsBack() {
+        linkFails()
+        userLeavesTheFailedLink()
+        engine.sourcesEvent("c".repeat(64))
+        settle()
+        engine.open = CHANNEL_A
+        engine.follows = "d".repeat(64)
+        engine.update()
+        waitFor("the library of A") { model.libraryLoad.value.loaded }
+        settle()
+        assertEquals(listOf("d".repeat(64)), savedSources())
+    }
+
+    @Test
+    fun aStatusOfAnEngineWithoutANodeRemovesNoFollows() {
+        anAccountWithoutASavedChannel(listOf(SourceSpec("d".repeat(64))))
+        restart {
+            open = ""
+            failStatus = 2
+        }
+        engine.sourcesEvent("e".repeat(64))
+        settle()
+        engine.update()
+        settle()
+        assertEquals(listOf("d".repeat(64)), savedSources())
+    }
+
+    private fun assertNoJoinRequestShows() {
+        settle()
+        assertEquals("request", null, model.pairStatus.value.pendingRequest)
+        assertFalse("the approval screen", model.navState.value.overlay == TvOverlay.PairApprove)
+    }
+
+    @Test
+    fun aJoinRequestWhoseStatusFailedShowsWithoutANewEvent() {
+        forgetStatus()
+        engine.failStatus = 1
+        engine.joinRequest = true
+        engine.pairStatusEvent()
+        settle()
+        assertEquals("request", model.pairStatus.value.pendingRequest?.requestId)
+        assertEquals(TvOverlay.PairApprove, model.navState.value.overlay)
+    }
+
+    @Test
+    fun aJoinRequestThatEndedBeforeTheFirstStatusDoesNotShow() {
+        noStatusYet()
+        engine.joinRequest = true
+        engine.pairStatusEvent()
+        engine.joinRequest = false
+        engine.pairStatusEvent()
+        statusAnswersNewestFirst()
+        assertNoJoinRequestShows()
+    }
+
+    @Test
+    fun aJoinRequestOfTheOtherAccountDoesNotShow() {
+        linkFails()
+        userLeavesTheFailedLink()
+        engine.joinRequest = true
+        engine.pairStatusEvent()
+        assertNoJoinRequestShows()
+    }
+
+    @Test
+    fun anUnlockOfTheOtherAccountDoesNotSayThatTheScreenIsOpen() {
+        aVaultOnA()
+        engine.vaults += CHANNEL_B
+        linkFails()
+        userLeavesTheFailedLink()
+        model.lockVault()
+        waitFor("the lock") { model.notice.value == "Vault locked" }
+        model.unlockPassphraseVault("made-up words")
+        waitFor("the answer") { model.notice.value != "Vault locked" }
+        assertFalse(model.notice.value.orEmpty(), model.notice.value == "Vault unlocked")
+        assertTrue("locked", model.vaultStatus.value.locked)
+    }
+
+    @Test
+    fun anUnlockForALinkEndsWithThatLink() {
+        anUnlockForANewLinkAfterAFailedLinkIsAskedOnce()
+        model.cancelLinkCandidate()
+        settle()
+        engine.calls.clear()
+        model.startLinkCandidate()
+        settle()
+        assertFalse("a link beside a locked screen", "pairStart" in engine.calls)
     }
 }

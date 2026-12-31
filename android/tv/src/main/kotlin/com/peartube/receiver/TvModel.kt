@@ -2493,10 +2493,9 @@ class TvModel(
                     _identity.value = identity
                     _accountSyncStatus.value = syncStatus
                     libraryLinking.onApplied(entries)
-                    linkMark = savedAccountMark()
                 }
                 override fun onVaultStatusUpdated(status: VaultStatus) {
-                    val ours = linkMark != null && savedAccountMark() == linkMark
+                    val ours = savedAccountMark() != null
                     takeVaultStatus(status, ours)
                     if (ours && status.configured) scrubLocalPersonalFiles()
                 }
@@ -3362,9 +3361,6 @@ class TvModel(
 
     /** The account mark with which the vault status of the saved account was read. */
     @Volatile private var vaultMark: Pair<Long, Long>? = null
-
-    /** The account mark before a finished link asks for its vault status. */
-    private var linkMark: Pair<Long, Long>? = null
     private var pairTurn = 0L
 
     // An event came and was not used yet. The refresh that finds the saved account reads the current state instead:

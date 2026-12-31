@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import Autobee from 'autobee'
+import Hyperbee from 'hyperbee2'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { createMirrorHost } from '../src/mirror.js'
@@ -171,6 +172,17 @@ test('a guest that only streams can free its cache after a restart', async (t) =
         await core.append(Buffer.from('x'))
         await core.close()
       }
+    },
+    'the old library beside a remove of its entry in a log': async (node) => {
+      const options = { writable: true, autoUpdate: false }
+      const bee = new Hyperbee(node.store.namespace('channel'), options)
+      await bee.ready()
+      const write = bee.write()
+      const key = `entry/${saved.id}/${saved.blobs}:${saved.blob.blockOffset}`
+      write.tryPut(Buffer.from(key), Buffer.from(JSON.stringify(saved)))
+      await write.flush()
+      await bee.close()
+      await oldLog(node, 'tracker', () => [{ type: 'remove', key: `bee/${saved.blobs}` }])
     },
     'an unknown log': (node) => oldLog(node, 'other'),
     'an old log with epoch 0': (node) => oldLog(node, 'tracker', () => [refused]),

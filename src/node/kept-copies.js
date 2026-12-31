@@ -58,7 +58,7 @@ async function readOldLibrary(store, key, listed) {
       const op = decodeOp(value)
       const named = [OLD_ENTRY.exec(b4a.toString(key))?.[1], op?.type === 'announce' && op.blobs]
       if (!named.some(Boolean)) throw new Error('An old library entry names no file')
-      for (const hex of named) if (hex) listed.set(`bee/${hex}`, hex)
+      for (const hex of named) if (hex) listed.set({}, hex) // no remove of a log can name it
     }
   } finally {
     await bee.close()

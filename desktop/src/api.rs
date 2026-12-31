@@ -1610,14 +1610,7 @@ fn pretty_site_name(raw: &str) -> String {
     }
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
-}
+use crate::playback::fnv1a_64;
 
 #[derive(Clone, Debug)]
 pub struct AcquireRequest {

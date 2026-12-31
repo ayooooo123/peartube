@@ -60,6 +60,95 @@ fn tv_state_label(r: &CastReceiver, active: bool) -> &'static str {
     }
 }
 
+fn format_cast_time(pos_secs: f64, dur_secs: f64) -> String {
+    let pos = clock(Duration::from_secs_f64(pos_secs.max(0.0)));
+    if dur_secs > 0.0 {
+        format!("{pos} / {}", clock(Duration::from_secs_f64(dur_secs)))
+    } else {
+        pos
+    }
+}
+
+fn active_cast_card(
+    eyebrow: String,
+    title: String,
+    time_str: String,
+    stop_id: &'static str,
+    on_stop: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    transport: Div,
+) -> Div {
+    v_flex()
+        .p_4()
+        .gap_3()
+        .rounded(px(14.))
+        .bg(rgb(BG))
+        .border_1()
+        .border_color(rgb(BRAND))
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(div().text_xs().text_color(rgb(ACCENT)).child(eyebrow))
+                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(title))
+                        .child(div().text_xs().text_color(rgb(DIM)).child(time_str)),
+                )
+                .child(Button::new(stop_id).ghost().small().label("Stop").on_click(on_stop)),
+        )
+        .child(transport)
+}
+
+fn cast_remote_bar_shell(
+    progress_ratio: Option<f32>,
+    leading_icon: AnyElement,
+    title_row: AnyElement,
+    subtitle: String,
+    controls: Div,
+) -> Div {
+    v_flex()
+        .occlude()
+        .border_t_1()
+        .border_color(divider())
+        .bg(rgb(CARD))
+        .when_some(progress_ratio, |bar, ratio| {
+            bar.child(
+                div()
+                    .w_full()
+                    .h(px(3.))
+                    .bg(hsla(0., 0., 1., 0.08))
+                    .when(ratio >= 0.0, |track| track.child(div().h_full().w(relative(ratio)).bg(rgb(ACCENT)))),
+            )
+        })
+        .child(
+            column().py_2p5().child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_4()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_3()
+                            .flex_1()
+                            .min_w_0()
+                            .child(leading_icon)
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(title_row)
+                                    .child(div().text_xs().text_color(rgb(DIM)).child(subtitle)),
+                            ),
+                    )
+                    .child(controls),
+            ),
+        )
+}
+
 impl PearTube {
     /// Renders the `TVs` dialog as a modal overlay (works over any screen,
     /// including directly over a playing video).
@@ -361,174 +450,51 @@ impl PearTube {
                                     .when_some(form.error.clone(), |this, err| {
                                         this.child(div().text_sm().text_color(rgb(DANGER)).child(err))
                                     })
-                                    // Active TV remote
                                     .when_some(active_session, |this, sess| {
                                         let st = &sess.state;
-                                        let title = st
-                                            .entry
-                                            .as_ref()
-                                            .map(|e| e.title.clone())
-                                            .unwrap_or_else(|| sess.receiver_name.clone());
-                                        let pos = Duration::from_millis(st.position_ms);
-                                        let time_str = match st.duration_ms {
-                                            Some(d) if d > 0 => {
-                                                format!("{} / {}", clock(pos), clock(Duration::from_millis(d)))
-                                            }
-                                            _ => clock(pos),
-                                        };
-                                        let playing = st.playing;
-                                        this.child(
-                                            v_flex()
-                                                .p_4()
-                                                .gap_3()
-                                                .rounded(px(14.))
-                                                .bg(rgb(BG))
-                                                .border_1()
-                                                .border_color(rgb(BRAND))
-                                                .child(
-                                                    h_flex()
-                                                        .justify_between()
-                                                        .items_center()
-                                                        .child(
-                                                            v_flex()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .gap_0p5()
-                                                                .child(
-                                                                    div()
-                                                                        .text_xs()
-                                                                        .text_color(rgb(ACCENT))
-                                                                        .child(format!("Playing on {}", sess.receiver_name)),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .text_sm()
-                                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                                        .truncate()
-                                                                        .child(title),
-                                                                )
-                                                                .child(div().text_xs().text_color(rgb(DIM)).child(time_str)),
-                                                        )
-                                                        .child(
-                                                            Button::new("tv-modal-stop")
-                                                                .ghost()
-                                                                .small()
-                                                                .label("Stop")
-                                                                .on_click(cx.listener(|this, _, _, cx| this.stop_casting(cx))),
-                                                        ),
-                                                )
-                                                .child(
-                                                    self.render_cast_transport(
-                                                        ("tv-modal-back10", "tv-modal-toggle", "tv-modal-fwd10"),
-                                                        playing,
-                                                        true,
-                                                        cx,
-                                                    )
-                                                    .gap_2(),
-                                                ),
-                                        )
+                                        let title = st.entry.as_ref().map(|e| e.title.clone()).unwrap_or_else(|| sess.receiver_name.clone());
+                                        let time_str = format_cast_time(st.position_ms as f64 / 1000.0, st.duration_ms.unwrap_or(0) as f64 / 1000.0);
+                                        let transport = self.render_cast_transport(("tv-modal-back10", "tv-modal-toggle", "tv-modal-fwd10"), st.playing, true, cx).gap_2();
+                                        this.child(active_cast_card(
+                                            format!("Playing on {}", sess.receiver_name),
+                                            title,
+                                            time_str,
+                                            "tv-modal-stop",
+                                            cx.listener(|this, _, _, cx| this.stop_casting(cx)),
+                                            transport,
+                                        ))
                                     })
-                                    // Active Chromecast remote
                                     .when(cc_status.active, |this| {
-                                        let dev_name = cc_status
-                                            .device
-                                            .as_ref()
-                                            .map(|d| d.name.clone())
-                                            .unwrap_or_else(|| "Chromecast".to_string());
-                                        let cc_title = if !cc_status.title.is_empty() {
-                                            cc_status.title.clone()
-                                        } else {
-                                            dev_name.clone()
-                                        };
-                                        let cc_playing = cc_status.player_state.eq_ignore_ascii_case("PLAYING")
-                                            || cc_status.player_state.eq_ignore_ascii_case("BUFFERING");
+                                        let dev_name = cc_status.device.as_ref().map(|d| d.name.clone()).unwrap_or_else(|| "Chromecast".to_string());
+                                        let cc_title = if !cc_status.title.is_empty() { cc_status.title.clone() } else { dev_name.clone() };
+                                        let cc_playing = cc_status.player_state.eq_ignore_ascii_case("PLAYING") || cc_status.player_state.eq_ignore_ascii_case("BUFFERING");
                                         let cur_s = cc_status.current_time.max(0.0);
-                                        let dur_s = cc_status.duration.max(0.0);
-                                        let time_str = if dur_s > 0.0 {
-                                            format!(
-                                                "{} / {}",
-                                                clock(Duration::from_secs_f64(cur_s)),
-                                                clock(Duration::from_secs_f64(dur_s))
+                                        let time_str = format_cast_time(cur_s, cc_status.duration.max(0.0));
+                                        let transport = h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                Button::new("cc-modal-back10").ghost().small().icon(Icon::new(Lucide::RotateCcw)).tooltip("Back 10 seconds")
+                                                    .on_click(cx.listener(move |this, _, _, cx| this.control_chromecast("seek", Some((cur_s - 10.0).max(0.0)), cx))),
                                             )
-                                        } else {
-                                            clock(Duration::from_secs_f64(cur_s))
-                                        };
-                                        this.child(
-                                            v_flex()
-                                                .p_4()
-                                                .gap_3()
-                                                .rounded(px(14.))
-                                                .bg(rgb(BG))
-                                                .border_1()
-                                                .border_color(rgb(BRAND))
-                                                .child(
-                                                    h_flex()
-                                                        .justify_between()
-                                                        .items_center()
-                                                        .child(
-                                                            v_flex()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .gap_0p5()
-                                                                .child(
-                                                                    div()
-                                                                        .text_xs()
-                                                                        .text_color(rgb(ACCENT))
-                                                                        .child(format!("Chromecast · {dev_name}")),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .text_sm()
-                                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                                        .truncate()
-                                                                        .child(cc_title),
-                                                                )
-                                                                .child(div().text_xs().text_color(rgb(DIM)).child(time_str)),
-                                                        )
-                                                        .child(
-                                                            Button::new("cc-modal-stop")
-                                                                .ghost()
-                                                                .small()
-                                                                .label("Stop")
-                                                                .on_click(cx.listener(|this, _, _, cx| this.stop_chromecast(cx))),
-                                                        ),
-                                                )
-                                                .child(
-                                                    h_flex()
-                                                        .items_center()
-                                                        .gap_2()
-                                                        .child(
-                                                            Button::new("cc-modal-back10")
-                                                                .ghost()
-                                                                .small()
-                                                                .icon(Icon::new(Lucide::RotateCcw))
-                                                                .tooltip("Back 10 seconds")
-                                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                                    this.control_chromecast("seek", Some((cur_s - 10.0).max(0.0)), cx);
-                                                                })),
-                                                        )
-                                                        .child(
-                                                            Button::new("cc-modal-toggle")
-                                                                .primary()
-                                                                .small()
-                                                                .icon(if cc_playing { IconName::Pause } else { IconName::Play })
-                                                                .label(if cc_playing { "Pause" } else { "Play" })
-                                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                                    this.control_chromecast(if cc_playing { "pause" } else { "play" }, None, cx);
-                                                                })),
-                                                        )
-                                                        .child(
-                                                            Button::new("cc-modal-fwd10")
-                                                                .ghost()
-                                                                .small()
-                                                                .icon(IconName::RotateCw)
-                                                                .tooltip("Forward 10 seconds")
-                                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                                    this.control_chromecast("seek", Some(cur_s + 10.0), cx);
-                                                                })),
-                                                        ),
-                                                ),
-                                        )
+                                            .child(
+                                                Button::new("cc-modal-toggle").primary().small()
+                                                    .icon(if cc_playing { IconName::Pause } else { IconName::Play })
+                                                    .label(if cc_playing { "Pause" } else { "Play" })
+                                                    .on_click(cx.listener(move |this, _, _, cx| this.control_chromecast(if cc_playing { "pause" } else { "play" }, None, cx))),
+                                            )
+                                            .child(
+                                                Button::new("cc-modal-fwd10").ghost().small().icon(IconName::RotateCw).tooltip("Forward 10 seconds")
+                                                    .on_click(cx.listener(move |this, _, _, cx| this.control_chromecast("seek", Some(cur_s + 10.0), cx))),
+                                            );
+                                        this.child(active_cast_card(
+                                            format!("Chromecast · {dev_name}"),
+                                            cc_title,
+                                            time_str,
+                                            "cc-modal-stop",
+                                            cx.listener(|this, _, _, cx| this.stop_chromecast(cx)),
+                                            transport,
+                                        ))
                                     })
                                     // Discovered Chromecast / Google Cast TVs
                                     .child(
@@ -642,269 +608,81 @@ impl PearTube {
     pub fn render_cast_remote_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         if self.cast.session.is_none() && self.chromecast_status.active {
             let st = &self.chromecast_status;
-            let dev_name = st
-                .device
-                .as_ref()
-                .map(|d| d.name.clone())
-                .unwrap_or_else(|| "Chromecast".to_string());
-            let title = if !st.title.is_empty() {
-                st.title.clone()
-            } else {
-                dev_name.clone()
-            };
+            let dev_name = st.device.as_ref().map(|d| d.name.clone()).unwrap_or_else(|| "Chromecast".to_string());
+            let title = if !st.title.is_empty() { st.title.clone() } else { dev_name.clone() };
             let cur_s = st.current_time.max(0.0);
             let dur_s = st.duration.max(0.0);
-            let ratio = if dur_s > 0.0 {
-                (cur_s / dur_s).clamp(0.0, 1.0) as f32
-            } else {
-                0.0
-            };
-            let time_str = if dur_s > 0.0 {
-                format!(
-                    "{} / {}",
-                    clock(Duration::from_secs_f64(cur_s)),
-                    clock(Duration::from_secs_f64(dur_s))
-                )
-            } else {
-                clock(Duration::from_secs_f64(cur_s))
-            };
+            let ratio = if dur_s > 0.0 { (cur_s / dur_s).clamp(0.0, 1.0) as f32 } else { -1.0 };
+            let time_str = format_cast_time(cur_s, dur_s);
             let state_label = match st.player_state.to_ascii_uppercase().as_str() {
                 "PLAYING" => "Playing",
                 "PAUSED" => "Paused",
                 "BUFFERING" => "Buffering…",
                 _ => "Connected",
             };
-            let playing = st.player_state.eq_ignore_ascii_case("PLAYING")
-                || st.player_state.eq_ignore_ascii_case("BUFFERING");
+            let playing = st.player_state.eq_ignore_ascii_case("PLAYING") || st.player_state.eq_ignore_ascii_case("BUFFERING");
             let back_pos = (cur_s - 15.0).max(0.0);
-            let fwd_pos = if dur_s > 0.0 {
-                (cur_s + 15.0).min(dur_s)
-            } else {
-                cur_s + 15.0
-            };
-            return Some(
-                v_flex()
-                    .occlude()
-                    .border_t_1()
-                    .border_color(divider())
-                    .bg(rgb(CARD))
-                    .child(
+            let fwd_pos = if dur_s > 0.0 { (cur_s + 15.0).min(dur_s) } else { cur_s + 15.0 };
+            let icon = h_flex()
+                .items_center()
+                .gap_1p5()
+                .child(div().w(px(8.)).h(px(8.)).rounded(px(99.)).bg(if playing { rgb(0x34d399) } else { rgb(ACCENT) }))
+                .child(Icon::new(Lucide::Cast).text_color(rgb(ACCENT)))
+                .into_any_element();
+            let title_row = h_flex()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(title))
+                .when(st.passthrough, |row| {
+                    row.child(
                         div()
-                            .w_full()
-                            .h(px(3.))
-                            .bg(hsla(0., 0., 1., 0.08))
-                            .when(dur_s > 0.0, |bar| {
-                                bar.child(div().h_full().w(relative(ratio)).bg(rgb(ACCENT)))
-                            }),
+                            .px_2().py_0p5().rounded(px(99.)).bg(rgb(0x132620))
+                            .border_1().border_color(rgb(0x1f513f))
+                            .text_xs().text_color(rgb(0xa7f3d0)).child("Direct to TV"),
                     )
-                    .child(
-                        column().py_2p5().child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .gap_4()
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_3()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(
-                                            h_flex()
-                                                .items_center()
-                                                .gap_1p5()
-                                                .child(
-                                                    div()
-                                                        .w(px(8.))
-                                                        .h(px(8.))
-                                                        .rounded(px(99.))
-                                                        .bg(if playing {
-                                                            rgb(0x34d399)
-                                                        } else {
-                                                            rgb(ACCENT)
-                                                        }),
-                                                )
-                                                .child(Icon::new(Lucide::Cast).text_color(rgb(ACCENT))),
-                                        )
-                                        .child(
-                                            v_flex()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .child(
-                                                    h_flex()
-                                                        .items_center()
-                                                        .gap_2()
-                                                        .min_w_0()
-                                                        .child(
-                                                            div()
-                                                                .text_sm()
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .truncate()
-                                                                .child(title),
-                                                        )
-                                                        .when(st.passthrough, |row| {
-                                                            row.child(
-                                                                div()
-                                                                    .px_2()
-                                                                    .py_0p5()
-                                                                    .rounded(px(99.))
-                                                                    .bg(rgb(0x132620))
-                                                                    .border_1()
-                                                                    .border_color(rgb(0x1f513f))
-                                                                    .text_xs()
-                                                                    .text_color(rgb(0xa7f3d0))
-                                                                    .child("Direct to TV"),
-                                                            )
-                                                        }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(rgb(DIM))
-                                                        .child(format!(
-                                                            "Casting to {dev_name} · {state_label} · {time_str}"
-                                                        )),
-                                                ),
-                                        ),
-                                )
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .child(
-                                            Button::new("cc-bar-back")
-                                                .ghost()
-                                                .small()
-                                                .label("-15s")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.control_chromecast("seek", Some(back_pos), cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("cc-bar-toggle")
-                                                .primary()
-                                                .small()
-                                                .icon(if playing { IconName::Pause } else { IconName::Play })
-                                                .tooltip(if playing { "Pause" } else { "Play" })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.control_chromecast(if playing { "pause" } else { "play" }, None, cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("cc-bar-fwd")
-                                                .ghost()
-                                                .small()
-                                                .label("+15s")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.control_chromecast("seek", Some(fwd_pos), cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("cc-bar-sheet")
-                                                .ghost()
-                                                .small()
-                                                .label("TVs")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.open_cast_sheet(None, window, cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("cc-bar-stop")
-                                                .ghost()
-                                                .small()
-                                                .label("Stop")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.stop_chromecast(cx);
-                                                })),
-                                        ),
-                                ),
-                        ),
-                    ),
-            );
+                })
+                .into_any_element();
+            let controls = h_flex()
+                .items_center()
+                .gap_1p5()
+                .child(Button::new("cc-bar-back").ghost().small().label("-15s").on_click(cx.listener(move |this, _, _, cx| this.control_chromecast("seek", Some(back_pos), cx))))
+                .child(
+                    Button::new("cc-bar-toggle").primary().small()
+                        .icon(if playing { IconName::Pause } else { IconName::Play })
+                        .tooltip(if playing { "Pause" } else { "Play" })
+                        .on_click(cx.listener(move |this, _, _, cx| this.control_chromecast(if playing { "pause" } else { "play" }, None, cx))),
+                )
+                .child(Button::new("cc-bar-fwd").ghost().small().label("+15s").on_click(cx.listener(move |this, _, _, cx| this.control_chromecast("seek", Some(fwd_pos), cx))))
+                .child(Button::new("cc-bar-sheet").ghost().small().label("TVs").on_click(cx.listener(|this, _, window, cx| this.open_cast_sheet(None, window, cx))))
+                .child(Button::new("cc-bar-stop").ghost().small().label("Stop").on_click(cx.listener(|this, _, _, cx| this.stop_chromecast(cx))));
+            return Some(cast_remote_bar_shell(
+                Some(ratio),
+                icon,
+                title_row,
+                format!("Casting to {dev_name} · {state_label} · {time_str}"),
+                controls,
+            ));
         }
         let session = self.cast.session.as_ref()?;
         let st = &session.state;
-        let title = st
-            .entry
-            .as_ref()
-            .map(|e| e.title.clone())
-            .unwrap_or_else(|| session.receiver_name.clone());
-        let pos = Duration::from_millis(st.position_ms);
-        let time_str = match st.duration_ms {
-            Some(d) if d > 0 => format!("{} / {}", clock(pos), clock(Duration::from_millis(d))),
-            _ => clock(pos),
-        };
-        let playing = st.playing;
-        let has_entry = st.entry.is_some();
-
-        Some(
-            div()
-                .border_t_1()
-                .border_color(divider())
-                .bg(rgb(CARD))
-                .child(
-                    column().py_2p5().child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .gap_4()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_3()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Icon::new(Lucide::Tv).text_color(rgb(ACCENT)))
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(title))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(rgb(DIM))
-                                                    .child(format!("{} · {time_str}", session.receiver_name)),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .when(has_entry, |this| {
-                                        this.child(
-                                            self.render_cast_transport(
-                                                ("rc-back10", "rc-toggle", "rc-fwd10"),
-                                                playing,
-                                                false,
-                                                cx,
-                                            )
-                                            .gap_1p5(),
-                                        )
-                                    })
-                                    .child(
-                                        Button::new("rc-sheet")
-                                            .ghost()
-                                            .small()
-                                            .label("TVs")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_cast_sheet(None, window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("rc-stop")
-                                            .ghost()
-                                            .small()
-                                            .label("Stop")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.stop_casting(cx);
-                                            })),
-                                    ),
-                            ),
-                    ),
-                ),
-        )
+        let title = st.entry.as_ref().map(|e| e.title.clone()).unwrap_or_else(|| session.receiver_name.clone());
+        let time_str = format_cast_time(st.position_ms as f64 / 1000.0, st.duration_ms.unwrap_or(0) as f64 / 1000.0);
+        let controls = h_flex()
+            .items_center()
+            .gap_1p5()
+            .when(st.entry.is_some(), |this| {
+                this.child(self.render_cast_transport(("rc-back10", "rc-toggle", "rc-fwd10"), st.playing, false, cx).gap_1p5())
+            })
+            .child(Button::new("rc-sheet").ghost().small().label("TVs").on_click(cx.listener(|this, _, window, cx| this.open_cast_sheet(None, window, cx))))
+            .child(Button::new("rc-stop").ghost().small().label("Stop").on_click(cx.listener(|this, _, _, cx| this.stop_casting(cx))));
+        Some(cast_remote_bar_shell(
+            None,
+            Icon::new(Lucide::Tv).text_color(rgb(ACCENT)).into_any_element(),
+            div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(title).into_any_element(),
+            format!("{} · {time_str}", session.receiver_name),
+            controls,
+        ))
     }
 
     fn render_cast_transport(

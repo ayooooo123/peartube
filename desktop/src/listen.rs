@@ -7,6 +7,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -17,7 +18,7 @@ use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::api::{MUSIC_DISCOVER_MOODS, SuggestedAlbum, SuggestedArtist, format_duration};
+use crate::api::{SuggestedAlbum, SuggestedArtist, format_duration};
 use crate::app::{DetailView, LikedSort, ListenTab, PearTube, Room, TrackSortCol};
 use crate::catalog::{AlbumTile, ArtistGroup, TrackRow, fold, is_saved, is_yt, monogram, plural, sleeve_hash};
 use crate::liked_songs::SavedSongRecord;
@@ -783,110 +784,63 @@ impl PearTube {
         discover_artists: &[SuggestedArtist],
         cx: &mut Context<Self>,
     ) -> Div {
+        let artist_card = |id: String, name: String, avatar: AnyElement, on_click: Box<dyn Fn(&mut PearTube, &mut Window, &mut Context<PearTube>)>, cx: &mut Context<Self>| {
+            v_flex()
+                .id(SharedString::from(id))
+                .flex_none()
+                .w(px(118.))
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+                .child(avatar)
+                .child(
+                    div()
+                        .w_full().text_xs().font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(INK)).text_center().truncate().child(name),
+                )
+                .into_any_element()
+        };
+        let circle_avatar = |image: Option<Arc<RenderImage>>, fallback: (u32, u32, String)| -> AnyElement {
+            let base = div().size(px(112.)).rounded(px(999.)).overflow_hidden();
+            match image {
+                Some(im) => base
+                    .bg(rgb(BG)).border_1().border_color(optical_hairline_color())
+                    .child(img(im).size_full().rounded_full().object_fit(ObjectFit::Cover))
+                    .into_any_element(),
+                None => base.child(album_sleeve(fallback.0, fallback.1, &fallback.2, 112.)).into_any_element(),
+            }
+        };
+
         let mut seen = HashSet::new();
         let mut cards: Vec<AnyElement> = Vec::new();
         for (idx, artist) in lib_artists.iter().enumerate() {
-            if !seen.insert(fold(&artist.name)) {
-                continue;
-            }
+            if !seen.insert(fold(&artist.name)) { continue; }
             let ak = artist.key.clone();
-            let first_sleeve = self.artist_sleeves_with_covers(artist).into_iter().next();
             let seed = sleeve_hash(&artist.name);
-            let avatar: AnyElement = match first_sleeve {
-                Some((_, _, _, Some(image))) => div()
-                    .size(px(112.))
-                    .rounded(px(999.))
-                    .overflow_hidden()
-                    .bg(rgb(BG))
-                    .border_1()
-                    .border_color(optical_hairline_color())
-                    .child(img(image).size_full().rounded_full().object_fit(ObjectFit::Cover))
-                    .into_any_element(),
-                Some((hue, s, mono, None)) => div()
-                    .size(px(112.))
-                    .rounded(px(999.))
-                    .overflow_hidden()
-                    .child(album_sleeve(hue, s, &mono, 112.))
-                    .into_any_element(),
-                None => div()
-                    .size(px(112.))
-                    .rounded(px(999.))
-                    .overflow_hidden()
-                    .child(album_sleeve(seed % 360, seed, &monogram(&artist.name), 112.))
-                    .into_any_element(),
+            let (image, fallback) = match self.artist_sleeves_with_covers(artist).into_iter().next() {
+                Some((h, s, m, im)) => (im, (h, s, m)),
+                None => (None, (seed % 360, seed, monogram(&artist.name))),
             };
-            cards.push(
-                v_flex()
-                    .id(SharedString::from(format!("lfy-lart-{idx}")))
-                    .flex_none()
-                    .w(px(118.))
-                    .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_detail(DetailView::Artist(ak.clone()), cx);
-                    }))
-                    .child(avatar)
-                    .child(
-                        div()
-                            .w_full()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(INK))
-                            .text_center()
-                            .truncate()
-                            .child(artist.name.clone()),
-                    )
-                    .into_any_element(),
-            );
+            cards.push(artist_card(
+                format!("lfy-lart-{idx}"),
+                artist.name.clone(),
+                circle_avatar(image, fallback),
+                Box::new(move |this, _, cx| this.open_detail(DetailView::Artist(ak.clone()), cx)),
+                cx,
+            ));
         }
         for (idx, artist) in discover_artists.iter().enumerate() {
-            if !seen.insert(fold(&artist.name)) {
-                continue;
-            }
+            if !seen.insert(fold(&artist.name)) { continue; }
             let name_click = artist.name.clone();
             let seed = sleeve_hash(&artist.name);
-            let avatar: AnyElement = match self.discover_thumbs.get(&artist.art_url).cloned() {
-                Some(image) => div()
-                    .size(px(112.))
-                    .rounded(px(999.))
-                    .overflow_hidden()
-                    .bg(rgb(BG))
-                    .border_1()
-                    .border_color(optical_hairline_color())
-                    .child(img(image).size_full().rounded_full().object_fit(ObjectFit::Cover))
-                    .into_any_element(),
-                None => div()
-                    .size(px(112.))
-                    .rounded(px(999.))
-                    .overflow_hidden()
-                    .child(album_sleeve(seed % 360, seed, &monogram(&artist.name), 112.))
-                    .into_any_element(),
-            };
-            cards.push(
-                v_flex()
-                    .id(SharedString::from(format!("lfy-dart-{idx}")))
-                    .flex_none()
-                    .w(px(118.))
-                    .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.explore_music_artist(name_click.clone(), window, cx);
-                    }))
-                    .child(avatar)
-                    .child(
-                        div()
-                            .w_full()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(INK))
-                            .text_center()
-                            .truncate()
-                            .child(artist.name.clone()),
-                    )
-                    .into_any_element(),
-            );
+            cards.push(artist_card(
+                format!("lfy-dart-{idx}"),
+                artist.name.clone(),
+                circle_avatar(self.discover_thumbs.get(&artist.art_url).cloned(), (seed % 360, seed, monogram(&artist.name))),
+                Box::new(move |this, window, cx| this.explore_music_artist(name_click.clone(), window, cx)),
+                cx,
+            ));
         }
 
         v_flex()
@@ -936,9 +890,6 @@ impl PearTube {
             }
         }
 
-        let has_library_artists = !self.library_seed_artists().is_empty();
-        let active_mood = self.discover_music_mood.as_str();
-        let active_query = self.discover_music_query.as_str();
         let all_for_play = records.clone();
         let cur_id = self
             .music_queue
@@ -991,28 +942,7 @@ impl PearTube {
                     ),
             )
             .when(show_mood_pills && !self.is_p2p_only_metadata(), |col| {
-                col.child(
-                    h_flex()
-                        .id("listen-fy-mood-rail")
-                        .w_full()
-                        .overflow_x_scroll()
-                        .gap_2()
-                        .pb_1()
-                        .when(has_library_artists, |row| {
-                            let is_on = active_query.is_empty() && active_mood == "library";
-                            row.child(self.render_music_mood_pill("lfy-mood-library", "For You", "library", is_on, cx))
-                        })
-                        .children(MUSIC_DISCOVER_MOODS.iter().map(|&(id, label_txt)| {
-                            let is_on = active_query.is_empty() && active_mood == id;
-                            self.render_music_mood_pill(
-                                SharedString::from(format!("lfy-mood-{id}")),
-                                label_txt,
-                                id,
-                                is_on,
-                                cx,
-                            )
-                        })),
-                )
+                col.child(self.render_music_mood_rail("listen-fy-mood-rail", "lfy-mood", cx))
             })
             .child(if records.is_empty() {
                 div()

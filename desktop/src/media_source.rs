@@ -375,7 +375,7 @@ impl Drop for DownloadName {
     }
 }
 
-fn unique_download_path(dir: &Path, filename: &str) -> Result<(DownloadName, File), String> {
+pub fn unique_download_path(dir: &Path, filename: &str) -> Result<(DownloadName, File), String> {
     let clean = filename.trim();
     let name = if clean.is_empty() { "media.mkv" } else { clean };
     let (stem, ext) = match name.rsplit_once('.') {

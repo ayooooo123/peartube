@@ -12,7 +12,109 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::catalog::sleeve_hash;
-use crate::theme::{ACCENT, BG, BRAND_HOVER, CARD_ELEVATED, DIM, PEARL, PEARL_INK, art_edge, over_video_edge};
+use crate::theme::{ACCENT, BG, BRAND_HOVER, CARD_ELEVATED, DIM, PEARL, PEARL_INK, art_edge, cubic_scrim, over_video_edge};
+
+pub struct CinemaHeroStage {
+    pub height: f32,
+    pub min_height_only: bool,
+    pub left_scrim_end_alpha: f32,
+    pub content_max_w: f32,
+    pub logo_h: f32,
+    pub title_px: f32,
+    pub title_lh: f32,
+    pub eyebrow: &'static str,
+    pub title: String,
+    pub backdrop: Option<Arc<RenderImage>>,
+    pub logo: Option<Arc<RenderImage>>,
+    pub back_pill: Option<AnyElement>,
+    pub body_items: Vec<AnyElement>,
+    pub overlay_extra: Option<AnyElement>,
+}
+
+pub fn hero_synopsis_el(text: &str, max_chars: usize, alpha: f32) -> Div {
+    let t = text.trim();
+    let clipped: String = if t.chars().count() > max_chars {
+        format!("{}…", t.chars().take(max_chars.saturating_sub(1)).collect::<String>().trim_end())
+    } else {
+        t.to_string()
+    };
+    div()
+        .text_sm()
+        .line_height(px(21.))
+        .text_color(hsla(0., 0., 1., alpha))
+        .child(clipped)
+}
+
+pub fn cinema_hero_stage(spec: CinemaHeroStage, wrap_content: impl FnOnce(Div) -> Div) -> Div {
+    let left_scrim = linear_gradient(
+        90.,
+        linear_color_stop(hsla(225. / 360., 0.22, 0.04, 0.90 + (spec.left_scrim_end_alpha * 0.14).min(0.02)), 0.0),
+        linear_color_stop(hsla(225. / 360., 0.22, 0.04, spec.left_scrim_end_alpha), 0.70),
+    );
+    let inner = v_flex()
+        .max_w(px(spec.content_max_w))
+        .gap_3()
+        .child(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .child(div().size(px(7.)).rounded(px(99.)).bg(rgb(BRAND_HOVER)))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(hsla(0., 0., 1., 0.72))
+                        .child(spec.eyebrow),
+                ),
+        )
+        .child(if let Some(logo_img) = spec.logo {
+            div()
+                .w(px(340.))
+                .h(px(spec.logo_h))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .child(img(logo_img).size_full().object_fit(ObjectFit::Contain))
+                .into_any_element()
+        } else {
+            div()
+                .text_size(px(spec.title_px))
+                .line_height(px(spec.title_lh))
+                .font_weight(FontWeight::EXTRA_BOLD)
+                .text_color(rgb(PEARL))
+                .child(spec.title)
+                .into_any_element()
+        })
+        .children(spec.body_items);
+
+    let wrapped = wrap_content(inner);
+    let content_layer = if spec.min_height_only {
+        div().relative().w_full().min_h(px(spec.height)).flex().items_end().child(wrapped)
+    } else {
+        div().absolute().inset_0().flex().items_end().child(wrapped)
+    };
+    let stage = div()
+        .relative()
+        .w_full()
+        .overflow_hidden()
+        .bg(rgb(CARD_ELEVATED));
+    let stage = if spec.min_height_only {
+        stage.min_h(px(spec.height))
+    } else {
+        stage.h(px(spec.height))
+    };
+    stage
+        .when_some(spec.backdrop, |s, image| {
+            s.child(div().absolute().inset_0().child(img(image).size_full().object_fit(ObjectFit::Cover)))
+        })
+        .child(div().absolute().inset_0().bg(left_scrim))
+        .child(div().absolute().inset_0().child(cubic_scrim(rgb(BG).into(), 1.0)))
+        .when_some(spec.back_pill, |s, pill| {
+            s.child(div().absolute().top(px(44.)).left(px(48.)).child(pill))
+        })
+        .child(content_layer)
+        .when_some(spec.overlay_extra, |s, extra| s.child(extra))
+}
 
 /// Law 1 Optical Frame outer hairline (`ART_EDGE` at `ART_EDGE_ALPHA`): frames bare
 /// artwork against `#06070A` OLED grounds without card chrome or crushing shadows.

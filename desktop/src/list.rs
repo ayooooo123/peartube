@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::Arc;
+
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -21,20 +23,7 @@ use crate::qr::qr_card;
 use crate::sleeves::{album_sleeve_with_cover, video_art_with_poster};
 use crate::theme::{ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, INK, PEARL, PEARL_INK, divider, float_edge};
 
-pub fn format_bytes(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = 1024 * KB;
-    const GB: u64 = 1024 * MB;
-    if bytes >= GB {
-        format!("{:.1} GB", bytes as f64 / GB as f64)
-    } else if bytes >= MB {
-        format!("{:.1} MB", bytes as f64 / MB as f64)
-    } else if bytes >= KB {
-        format!("{:.0} KB", bytes as f64 / KB as f64)
-    } else {
-        format!("{bytes} B")
-    }
-}
+pub use peartube::playback::format_bytes;
 
 pub fn format_rate(bps: u64) -> String {
     if bps == 0 {
@@ -479,12 +468,11 @@ impl PearTube {
             rgb(DIM)
         };
 
-        let nav_item = |id: &'static str,
+        let rail_btn = |id: &'static str,
                         icon: Lucide,
                         label: &'static str,
                         is_active: bool,
-                        target: Room,
-                        focus_search: bool,
+                        on_click: Box<dyn Fn(&mut PearTube, &mut Window, &mut Context<PearTube>)>,
                         cx: &mut Context<Self>| {
             h_flex()
                 .id(id)
@@ -497,63 +485,39 @@ impl PearTube {
                 .items_center()
                 .justify_center()
                 .rounded(px(11.))
-                .bg(if is_active {
-                    hsla(0., 0., 1., 0.13)
-                } else {
-                    transparent_black()
-                })
+                .bg(if is_active { hsla(0., 0., 1., 0.13) } else { transparent_black() })
                 .cursor_pointer()
-                .hover(|s| {
-                    if is_active {
-                        s
-                    } else {
-                        s.bg(hsla(0., 0., 1., 0.07))
-                    }
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_room(target.clone(), cx);
-                    if focus_search {
-                        this.search.update(cx, |inp, cx| inp.focus(window, cx));
-                    }
-                }))
-                // 3px luminous violet left-edge active indicator bar
+                .hover(|s| if is_active { s } else { s.bg(hsla(0., 0., 1., 0.07)) })
+                .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
                 .when(is_active, |row| {
-                    row.child(
-                        div()
-                            .absolute()
-                            .left(px(0.))
-                            .top(px(11.))
-                            .w(px(3.))
-                            .h(px(22.))
-                            .rounded(px(3.))
-                            .bg(rgb(BRAND_HOVER)),
-                    )
+                    row.child(div().absolute().left(px(0.)).top(px(11.)).w(px(3.)).h(px(22.)).rounded(px(3.)).bg(rgb(BRAND_HOVER)))
                 })
                 .child(
                     div()
-                        .flex_none()
-                        .w(px(22.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            Icon::new(icon)
-                                .with_size(px(19.))
-                                .text_color(if is_active { rgb(PEARL).into() } else { hsla(0., 0., 1., 0.56) }),
-                        ),
+                        .flex_none().w(px(22.)).flex().items_center().justify_center()
+                        .child(Icon::new(icon).with_size(px(19.)).text_color(if is_active { rgb(PEARL).into() } else { hsla(0., 0., 1., 0.56) })),
                 )
                 .when(expanded, |row| {
                     row.child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
+                            .flex_1().min_w_0().truncate().text_sm()
                             .font_weight(if is_active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                             .text_color(if is_active { rgb(PEARL).into() } else { hsla(0., 0., 1., 0.72) })
                             .child(label),
                     )
                 })
+        };
+        let nav_item = |id: &'static str, icon: Lucide, label: &'static str, is_active: bool, target: Room, focus_search: bool, cx: &mut Context<Self>| {
+            rail_btn(
+                id, icon, label, is_active,
+                Box::new(move |this, window, cx| {
+                    this.open_room(target.clone(), cx);
+                    if focus_search {
+                        this.search.update(cx, |inp, cx| inp.focus(window, cx));
+                    }
+                }),
+                cx,
+            )
         };
 
         v_flex()
@@ -638,40 +602,14 @@ impl PearTube {
                                 let primary_key = self
                                     .status
                                     .as_ref()
-                                    .map(|s| {
-                                        if !s.channel.is_empty() {
-                                            s.channel.clone()
-                                        } else {
-                                            s.tracker.clone()
-                                        }
-                                    })
+                                    .map(|s| if !s.channel.is_empty() { s.channel.clone() } else { s.tracker.clone() })
                                     .unwrap_or_default();
-                                h_flex()
-                                    .id("nav-library")
-                                    .relative()
-                                    .w(if expanded { px(208.) } else { px(38.) })
-                                    .h(px(38.))
-                                    .mx_auto()
-                                    .px(if expanded { px(12.) } else { px(0.) })
-                                    .gap_3()
-                                    .items_center()
-                                    .justify_center()
-                                    .when(expanded, |r| r.justify_start())
-                                    .rounded(px(11.))
-                                    .bg(if active_lib {
-                                        hsla(0., 0., 1., 0.13)
-                                    } else {
-                                        transparent_black().into()
-                                    })
-                                    .cursor_pointer()
-                                    .hover(|s| {
-                                        if active_lib {
-                                            s
-                                        } else {
-                                            s.bg(hsla(0., 0., 1., 0.07))
-                                        }
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                rail_btn(
+                                    "nav-library",
+                                    Lucide::Disc3,
+                                    "Library",
+                                    active_lib,
+                                    Box::new(move |this, _, cx| {
                                         this.menu_drawer_open = false;
                                         this.cmdk_open = false;
                                         if !primary_key.is_empty() {
@@ -680,33 +618,9 @@ impl PearTube {
                                             this.listen_discover_mode = false;
                                             this.open_room(Room::Listen(ListenTab::Albums), cx);
                                         }
-                                    }))
-                                    .when(active_lib, |r| {
-                                        r.child(
-                                            div()
-                                                .absolute()
-                                                .left_0()
-                                                .top(px(8.))
-                                                .bottom(px(8.))
-                                                .w(px(3.))
-                                                .rounded(px(2.))
-                                                .bg(rgb(BRAND_HOVER)),
-                                        )
-                                    })
-                                    .child(
-                                        Icon::new(Lucide::Disc3)
-                                            .with_size(px(19.))
-                                            .text_color(if active_lib { rgb(PEARL) } else { rgb(DIM) }),
-                                    )
-                                    .when(expanded, |r| {
-                                        r.child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(if active_lib { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                                                .text_color(if active_lib { rgb(PEARL) } else { rgb(INK) })
-                                                .child("Library"),
-                                        )
-                                    })
+                                    }),
+                                    cx,
+                                )
                             })
                             .child(nav_item(
                                 "nav-watch",
@@ -1689,7 +1603,117 @@ impl PearTube {
                     }),
             )
     }
+}
 
+fn cmdk_section(heading: &'static str, rows: impl IntoIterator<Item = impl IntoElement>) -> Div {
+    v_flex()
+        .gap_1()
+        .child(
+            div()
+                .px_2()
+                .text_size(px(11.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(DIM))
+                .child(heading),
+        )
+        .children(rows)
+}
+
+fn cmdk_thumb_box(
+    w: f32,
+    h: f32,
+    radius: f32,
+    image: Option<Arc<RenderImage>>,
+    fallback: AnyElement,
+) -> Div {
+    let is_round = radius >= 90.0;
+    div()
+        .flex_none()
+        .w(px(w))
+        .h(px(h))
+        .rounded(px(radius))
+        .bg(rgb(CARD_ELEVATED))
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(if let Some(im) = image {
+            let el = img(im).size_full().object_fit(ObjectFit::Cover);
+            if is_round { el.rounded_full().into_any_element() } else { el.into_any_element() }
+        } else {
+            fallback
+        })
+}
+
+fn cmdk_result_row(
+    id: impl Into<SharedString>,
+    thumb: AnyElement,
+    title: String,
+    title_weight: FontWeight,
+    subtitle: Option<String>,
+    trailing: Option<AnyElement>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    h_flex()
+        .id(id.into())
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .px_2p5()
+        .py_2()
+        .rounded(px(12.))
+        .cursor_pointer()
+        .hover(|s| s.bg(hsla(0., 0., 1., 0.08)))
+        .on_click(on_click)
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap_3()
+                .child(thumb)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(title_weight)
+                                .text_color(rgb(PEARL))
+                                .truncate()
+                                .child(title),
+                        )
+                        .when_some(subtitle.filter(|s| !s.is_empty()), |c, sub| {
+                            c.child(div().text_xs().text_color(rgb(DIM)).truncate().child(sub))
+                        }),
+                ),
+        )
+        .when_some(trailing, |row, el| row.child(el))
+}
+
+fn cmdk_quick_action(
+    id: &'static str,
+    icon: Lucide,
+    label: &'static str,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .items_center()
+        .gap_2p5()
+        .px_3()
+        .py_2()
+        .rounded(px(10.))
+        .cursor_pointer()
+        .hover(|s| s.bg(hsla(0., 0., 1., 0.08)))
+        .on_click(on_click)
+        .child(Icon::new(icon).with_size(px(15.)).text_color(rgb(DIM)))
+        .child(div().text_sm().text_color(rgb(INK)).child(label))
+}
+
+impl PearTube {
     fn render_cmdk_island(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let raw = self.search.read(cx).value().to_string();
         let trimmed = raw.trim().to_string();
@@ -1701,13 +1725,7 @@ impl PearTube {
                 || self.search_video_browse_loading);
 
         let matched_videos: Vec<_> = if !searching {
-            self.catalog
-                .movies
-                .iter()
-                .chain(self.catalog.series.iter())
-                .take(4)
-                .cloned()
-                .collect()
+            self.catalog.movies.iter().chain(self.catalog.series.iter()).take(4).cloned().collect()
         } else {
             self.catalog
                 .movies
@@ -1726,33 +1744,18 @@ impl PearTube {
             self.catalog
                 .albums
                 .iter()
-                .filter(|a| {
-                    a.album.to_lowercase().contains(&q_low) || a.artist.to_lowercase().contains(&q_low)
-                })
+                .filter(|a| a.album.to_lowercase().contains(&q_low) || a.artist.to_lowercase().contains(&q_low))
                 .take(3)
                 .cloned()
                 .collect()
         };
 
-        let live_music_songs: Vec<crate::api::SuggestedSong> = if searching {
-            self.discover_music
-                .as_ref()
-                .filter(|m| !m.query.trim().is_empty())
-                .map(|m| m.songs.iter().take(5).cloned().collect())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-
-        let live_music_artists: Vec<crate::api::SuggestedArtist> = if searching {
-            self.discover_music
-                .as_ref()
-                .filter(|m| !m.query.trim().is_empty())
-                .map(|m| m.artists.iter().take(4).cloned().collect())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let active_music = searching
+            .then_some(self.discover_music.as_ref())
+            .flatten()
+            .filter(|m| !m.query.trim().is_empty());
+        let live_music_songs: Vec<_> = active_music.map(|m| m.songs.iter().take(5).cloned().collect()).unwrap_or_default();
+        let live_music_artists: Vec<_> = active_music.map(|m| m.artists.iter().take(4).cloned().collect()).unwrap_or_default();
 
         let matched_cinema: Vec<_> = if !searching {
             self.external_catalog.home_movies.iter().take(4).cloned().collect()
@@ -1775,23 +1778,9 @@ impl PearTube {
                 .collect()
         };
 
-        let live_creators: Vec<_> = if searching {
-            self.search_video_browse
-                .as_ref()
-                .map(|b| b.creators.iter().take(3).cloned().collect())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-
-        let live_videos: Vec<_> = if searching {
-            self.search_video_browse
-                .as_ref()
-                .map(|b| b.items.iter().take(4).cloned().collect())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let active_browse = searching.then_some(self.search_video_browse.as_ref()).flatten();
+        let live_creators: Vec<_> = active_browse.map(|b| b.creators.iter().take(3).cloned().collect()).unwrap_or_default();
+        let live_videos: Vec<_> = active_browse.map(|b| b.items.iter().take(4).cloned().collect()).unwrap_or_default();
 
         let any_results = !live_music_songs.is_empty()
             || !live_music_artists.is_empty()
@@ -1800,7 +1789,6 @@ impl PearTube {
             || !live_videos.is_empty()
             || !matched_videos.is_empty()
             || !matched_albums.is_empty();
-
         let q_for_full = trimmed.clone();
 
         div()
@@ -1832,7 +1820,6 @@ impl PearTube {
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(|_, _, cx| cx.stop_propagation())
-                    // Search Input Header
                     .child(
                         h_flex()
                             .items_center()
@@ -1842,15 +1829,8 @@ impl PearTube {
                             .border_b_1()
                             .border_color(divider())
                             .child(Icon::new(Lucide::Search).with_size(px(18.)).text_color(rgb(BRAND_HOVER)))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&self.search).cleanable(true).appearance(false)),
-                            )
-                            .when(is_loading, |hdr| {
-                                hdr.child(div().text_xs().text_color(rgb(BRAND_HOVER)).child("Searching…"))
-                            })
+                            .child(div().flex_1().min_w_0().child(Input::new(&self.search).cleanable(true).appearance(false)))
+                            .when(is_loading, |hdr| hdr.child(div().text_xs().text_color(rgb(BRAND_HOVER)).child("Searching…")))
                             .child(
                                 div()
                                     .id("cmdk-close-btn")
@@ -1869,7 +1849,6 @@ impl PearTube {
                                     .child(Icon::new(IconName::Close).with_size(px(13.)).text_color(rgb(PEARL))),
                             ),
                     )
-                    // Results List
                     .child(
                         div()
                             .id("cmdk-scroll")
@@ -1880,504 +1859,150 @@ impl PearTube {
                                 v_flex()
                                     .p_3()
                                     .gap_3()
-                                    // Live Music: Songs (instant full-track play!)
                                     .when(!live_music_songs.is_empty(), |col| {
-                                        col.child(
-                                            v_flex()
-                                                .gap_1()
-                                                .child(
-                                                    div()
-                                                        .px_2()
-                                                        .text_size(px(11.))
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(rgb(DIM))
-                                                        .child("MUSIC · SONGS"),
-                                                )
-                                                .children(live_music_songs.into_iter().enumerate().map(|(i, song)| {
-                                                    let s_play = song.clone();
-                                                    let thumb = (!song.art_url.is_empty())
-                                                        .then(|| self.discover_thumbs.get(&song.art_url).cloned())
-                                                        .flatten();
-                                                    let is_busy = self.discover_song_streaming_id.as_deref()
-                                                        == Some(song.id.as_str());
-                                                    let sub = if song.album.is_empty() {
-                                                        song.artist.clone()
-                                                    } else {
-                                                        format!("{} · {}", song.artist, song.album)
-                                                    };
-                                                    h_flex()
-                                                        .id(SharedString::from(format!("cmdk-song-{i}")))
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .gap_3()
-                                                        .px_2p5()
-                                                        .py_2()
-                                                        .rounded(px(12.))
-                                                        .cursor_pointer()
-                                                        .hover(|s| s.bg(hsla(0., 0., 1., 0.08)))
-                                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                                            this.stream_full_discover_song(s_play.clone(), window, cx);
-                                                        }))
-                                                        .child(
-                                                            h_flex()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .items_center()
-                                                                .gap_3()
-                                                                .child(
-                                                                    div()
-                                                                        .flex_none()
-                                                                        .size(px(38.))
-                                                                        .rounded(px(8.))
-                                                                        .bg(rgb(CARD_ELEVATED))
-                                                                        .overflow_hidden()
-                                                                        .flex()
-                                                                        .items_center()
-                                                                        .justify_center()
-                                                                        .child(if let Some(im) = thumb {
-                                                                            img(im).size_full().object_fit(ObjectFit::Cover).into_any_element()
-                                                                        } else {
-                                                                            Icon::new(Lucide::Music).with_size(px(16.)).text_color(rgb(BRAND_HOVER)).into_any_element()
-                                                                        }),
-                                                                )
-                                                                .child(
-                                                                    v_flex()
-                                                                        .flex_1()
-                                                                        .min_w_0()
-                                                                        .gap_0p5()
-                                                                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(PEARL)).truncate().child(song.title))
-                                                                        .child(div().text_xs().text_color(rgb(DIM)).truncate().child(sub)),
-                                                                ),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .px_2()
-                                                                .py_0p5()
-                                                                .rounded(px(99.))
-                                                                .bg(hsla(156. / 360., 0.72, 0.44, 0.16))
-                                                                .text_size(px(11.))
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(rgb(ACCENT))
-                                                                .child(if is_busy { "Loading…" } else { "Play" }),
-                                                        )
-                                                })),
-                                        )
+                                        col.child(cmdk_section("MUSIC · SONGS", live_music_songs.into_iter().enumerate().map(|(i, song)| {
+                                            let s_play = song.clone();
+                                            let thumb = (!song.art_url.is_empty()).then(|| self.discover_thumbs.get(&song.art_url).cloned()).flatten();
+                                            let is_busy = self.discover_song_streaming_id.as_deref() == Some(song.id.as_str());
+                                            let sub = if song.album.is_empty() { song.artist } else { format!("{} · {}", song.artist, song.album) };
+                                            let pill = div()
+                                                .px_2().py_0p5().rounded(px(99.))
+                                                .bg(hsla(156. / 360., 0.72, 0.44, 0.16))
+                                                .text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(ACCENT))
+                                                .child(if is_busy { "Loading…" } else { "Play" })
+                                                .into_any_element();
+                                            cmdk_result_row(
+                                                format!("cmdk-song-{i}"),
+                                                cmdk_thumb_box(38., 38., 8., thumb, Icon::new(Lucide::Music).with_size(px(16.)).text_color(rgb(BRAND_HOVER)).into_any_element()).into_any_element(),
+                                                song.title, FontWeight::SEMIBOLD, Some(sub), Some(pill),
+                                                cx.listener(move |this, _, window, cx| this.stream_full_discover_song(s_play.clone(), window, cx)),
+                                            )
+                                        })))
                                     })
-                                    // Live Music: Artists
                                     .when(!live_music_artists.is_empty(), |col| {
-                                        col.child(
-                                            v_flex()
-                                                .gap_1()
-                                                .child(
-                                                    div()
-                                                        .px_2()
-                                                        .text_size(px(11.))
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(rgb(DIM))
-                                                        .child("ARTISTS"),
-                                                )
-                                                .children(live_music_artists.into_iter().enumerate().map(|(i, art)| {
-                                                    let name = art.name.clone();
-                                                    let thumb = (!art.art_url.is_empty())
-                                                        .then(|| self.discover_thumbs.get(&art.art_url).cloned())
-                                                        .flatten();
-                                                    h_flex()
-                                                        .id(SharedString::from(format!("cmdk-art-{i}")))
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .gap_3()
-                                                        .px_2p5()
-                                                        .py_2()
-                                                        .rounded(px(12.))
-                                                        .cursor_pointer()
-                                                        .hover(|s| s.bg(hsla(0., 0., 1., 0.08)))
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            this.cmdk_open = false;
-                                                            this.open_music_artist_page(name.clone(), cx);
-                                                        }))
-                                                        .child(
-                                                            h_flex()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .items_center()
-                                                                .gap_3()
-                                                                .child(
-                                                                    div()
-                                                                        .flex_none()
-                                                                        .size(px(36.))
-                                                                        .rounded(px(99.))
-                                                                        .bg(rgb(CARD_ELEVATED))
-                                                                        .overflow_hidden()
-                                                                        .flex()
-                                                                        .items_center()
-                                                                        .justify_center()
-                                                                        .child(if let Some(im) = thumb {
-                                                                            img(im).size_full().rounded_full().object_fit(ObjectFit::Cover).into_any_element()
-                                                                        } else {
-                                                                            div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(PEARL)).child(monogram(&art.name)).into_any_element()
-                                                                        }),
-                                                                )
-                                                                .child(
-                                                                    v_flex()
-                                                                        .flex_1()
-                                                                        .min_w_0()
-                                                                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(PEARL)).truncate().child(art.name))
-                                                                        .when(!art.genre.is_empty(), |c| {
-                                                                            c.child(div().text_xs().text_color(rgb(DIM)).truncate().child(art.genre))
-                                                                        }),
-                                                                ),
-                                                        )
-                                                        .child(div().text_xs().text_color(rgb(DIM)).child("Artist"))
-                                                })),
-                                        )
+                                        col.child(cmdk_section("ARTISTS", live_music_artists.into_iter().enumerate().map(|(i, art)| {
+                                            let name = art.name.clone();
+                                            let thumb = (!art.art_url.is_empty()).then(|| self.discover_thumbs.get(&art.art_url).cloned()).flatten();
+                                            let mono = div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(PEARL)).child(monogram(&art.name)).into_any_element();
+                                            cmdk_result_row(
+                                                format!("cmdk-art-{i}"),
+                                                cmdk_thumb_box(36., 36., 99., thumb, mono).into_any_element(),
+                                                art.name, FontWeight::SEMIBOLD, Some(art.genre),
+                                                Some(div().text_xs().text_color(rgb(DIM)).child("Artist").into_any_element()),
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.cmdk_open = false;
+                                                    this.open_music_artist_page(name.clone(), cx);
+                                                }),
+                                            )
+                                        })))
                                     })
-                                    // Movies & TV Shows (Live search or Trending)
                                     .when(!matched_cinema.is_empty(), |col| {
-                                        col.child(
-                                            v_flex()
-                                                .gap_1()
-                                                .child(
-                                                    div()
-                                                        .px_2()
-                                                        .text_size(px(11.))
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(rgb(DIM))
-                                                        .child(if searching { "MOVIES & TV SHOWS" } else { "TRENDING CINEMA" }),
-                                                )
-                                                .children(matched_cinema.into_iter().enumerate().map(|(i, item)| {
-                                                    let imdb = item.imdb_id.clone();
-                                                    let mt = item.media_type.clone();
-                                                    let poster = self
-                                                        .discover_thumbs
-                                                        .get(&format!("poster:{}", item.imdb_id))
-                                                        .cloned();
-                                                    let kind_lbl = if item.media_type == "series" { "Series" } else { "Movie" };
-                                                    let sub = match (item.year, item.rating.trim().is_empty()) {
-                                                        (Some(y), false) => format!("{y} · ★ {}", item.rating.trim()),
-                                                        (Some(y), true) => y.to_string(),
-                                                        (None, false) => format!("★ {}", item.rating.trim()),
-                                                        (None, true) => String::new(),
-                                                    };
-                                                    h_flex()
-                                                        .id(SharedString::from(format!("cmdk-tr-{i}")))
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .gap_3()
-                                                        .px_2p5()
-                                                        .py_2()
-                                                        .rounded(px(12.))
-                                                        .cursor_pointer()
-                                                        .hover(|s| s.bg(hsla(0., 0., 1., 0.08)))
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            this.cmdk_open = false;
-                                                            this.open_catalog_title(imdb.clone(), mt.clone(), cx);
-                                                        }))
-                                                        .child(
-                                                            h_flex()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .items_center()
-                                                                .gap_3()
-                                                                .child(
-                                                                    div()
-                                                                        .flex_none()
-                                                                        .w(px(30.))
-                                                                        .h(px(44.))
-                                                                        .rounded(px(6.))
-                                                                        .bg(rgb(CARD_ELEVATED))
-                                                                        .overflow_hidden()
-                                                                        .flex()
-                                                                        .items_center()
-                                                                        .justify_center()
-                                                                        .child(if let Some(im) = poster {
-                                                                            img(im).size_full().object_fit(ObjectFit::Cover).into_any_element()
-                                                                        } else {
-                                                                            Icon::new(Lucide::Clapperboard).with_size(px(14.)).text_color(rgb(BRAND_HOVER)).into_any_element()
-                                                                        }),
-                                                                )
-                                                                .child(
-                                                                    v_flex()
-                                                                        .flex_1()
-                                                                        .min_w_0()
-                                                                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(PEARL)).truncate().child(item.title))
-                                                                        .when(!sub.is_empty(), |c| {
-                                                                            c.child(div().text_xs().text_color(rgb(DIM)).truncate().child(sub))
-                                                                        }),
-                                                                ),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .px_2()
-                                                                .py_0p5()
-                                                                .rounded(px(6.))
-                                                                .bg(hsla(256. / 360., 0.85, 0.72, 0.16))
-                                                                .text_size(px(11.))
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(rgb(BRAND_HOVER))
-                                                                .child(kind_lbl),
-                                                        )
-                                                })),
-                                        )
+                                        let heading = if searching { "MOVIES & TV SHOWS" } else { "TRENDING CINEMA" };
+                                        col.child(cmdk_section(heading, matched_cinema.into_iter().enumerate().map(|(i, item)| {
+                                            let imdb = item.imdb_id.clone();
+                                            let mt = item.media_type.clone();
+                                            let poster = self.discover_thumbs.get(&format!("poster:{}", item.imdb_id)).cloned();
+                                            let kind_lbl = if item.media_type == "series" { "Series" } else { "Movie" };
+                                            let sub = match (item.year, item.rating.trim().is_empty()) {
+                                                (Some(y), false) => format!("{y} · ★ {}", item.rating.trim()),
+                                                (Some(y), true) => y.to_string(),
+                                                (None, false) => format!("★ {}", item.rating.trim()),
+                                                (None, true) => String::new(),
+                                            };
+                                            let badge = div()
+                                                .px_2().py_0p5().rounded(px(6.))
+                                                .bg(hsla(256. / 360., 0.85, 0.72, 0.16))
+                                                .text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(BRAND_HOVER))
+                                                .child(kind_lbl).into_any_element();
+                                            cmdk_result_row(
+                                                format!("cmdk-tr-{i}"),
+                                                cmdk_thumb_box(30., 44., 6., poster, Icon::new(Lucide::Clapperboard).with_size(px(14.)).text_color(rgb(BRAND_HOVER)).into_any_element()).into_any_element(),
+                                                item.title, FontWeight::SEMIBOLD, Some(sub), Some(badge),
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.cmdk_open = false;
+                                                    this.open_catalog_title(imdb.clone(), mt.clone(), cx);
+                                                }),
+                                            )
+                                        })))
                                     })
-                                    // Creators (YouTube, Rumble, Odysee, PeerTube)
                                     .when(!live_creators.is_empty(), |col| {
-                                        col.child(
-                                            v_flex()
-                                                .gap_1()
-                                                .child(
-                                                    div()
-                                                        .px_2()
-                                                        .text_size(px(11.))
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(rgb(DIM))
-                                                        .child("CHANNELS & CREATORS"),
-                                                )
-                                                .children(live_creators.into_iter().enumerate().map(|(i, cr)| {
-                                                    let cr_open = cr.clone();
-                                                    let thumb = (!cr.avatar.is_empty())
-                                                        .then(|| self.discover_thumbs.get(&cr.avatar).cloned())
-                                                        .flatten();
-                                                    let src_lbl = cr.source.clone();
-                                                    h_flex()
-                                                        .id(SharedString::from(format!("cmdk-cr-{i}")))
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .gap_3()
-                                                        .px_2p5()
-                                                        .py_2()
-                                                        .rounded(px(12.))
-                                                        .cursor_pointer()
-                                                        .hover(|s| s.bg(hsla(0., 0., 1., 0.08)))
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            this.cmdk_open = false;
-                                                            this.open_creator_channel(
-                                                                cr_open.source.clone(),
-                                                                cr_open.url.clone(),
-                                                                cr_open.name.clone(),
-                                                                (!cr_open.id.is_empty()).then(|| cr_open.id.clone()),
-                                                                cx,
-                                                            );
-                                                        }))
-                                                        .child(
-                                                            h_flex()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .items_center()
-                                                                .gap_3()
-                                                                .child(
-                                                                    div()
-                                                                        .flex_none()
-                                                                        .size(px(34.))
-                                                                        .rounded(px(99.))
-                                                                        .bg(rgb(CARD_ELEVATED))
-                                                                        .overflow_hidden()
-                                                                        .flex()
-                                                                        .items_center()
-                                                                        .justify_center()
-                                                                        .child(if let Some(im) = thumb {
-                                                                            img(im).size_full().rounded_full().object_fit(ObjectFit::Cover).into_any_element()
-                                                                        } else {
-                                                                            div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(PEARL)).child(monogram(&cr.name)).into_any_element()
-                                                                        }),
-                                                                )
-                                                                .child(
-                                                                    v_flex()
-                                                                        .flex_1()
-                                                                        .min_w_0()
-                                                                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(PEARL)).truncate().child(cr.name))
-                                                                        .child(div().text_xs().text_color(rgb(DIM)).truncate().child(if cr.handle.is_empty() { src_lbl.clone() } else { format!("{} · {}", cr.handle, src_lbl) })),
-                                                                ),
-                                                        )
-                                                        .child(div().text_xs().text_color(rgb(DIM)).child("Channel"))
-                                                })),
-                                        )
+                                        col.child(cmdk_section("CHANNELS & CREATORS", live_creators.into_iter().enumerate().map(|(i, cr)| {
+                                            let cr_open = cr.clone();
+                                            let thumb = (!cr.avatar.is_empty()).then(|| self.discover_thumbs.get(&cr.avatar).cloned()).flatten();
+                                            let sub = if cr.handle.is_empty() { cr.source.clone() } else { format!("{} · {}", cr.handle, cr.source) };
+                                            let mono = div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(PEARL)).child(monogram(&cr.name)).into_any_element();
+                                            cmdk_result_row(
+                                                format!("cmdk-cr-{i}"),
+                                                cmdk_thumb_box(34., 34., 99., thumb, mono).into_any_element(),
+                                                cr.name, FontWeight::SEMIBOLD, Some(sub),
+                                                Some(div().text_xs().text_color(rgb(DIM)).child("Channel").into_any_element()),
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.cmdk_open = false;
+                                                    this.open_creator_channel(
+                                                        cr_open.source.clone(),
+                                                        cr_open.url.clone(),
+                                                        cr_open.name.clone(),
+                                                        (!cr_open.id.is_empty()).then(|| cr_open.id.clone()),
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                        })))
                                     })
-                                    // Live Videos (YouTube, Rumble, Odysee, PeerTube)
                                     .when(!live_videos.is_empty(), |col| {
-                                        col.child(
-                                            v_flex()
-                                                .gap_1()
-                                                .child(
-                                                    div()
-                                                        .px_2()
-                                                        .text_size(px(11.))
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(rgb(DIM))
-                                                        .child("VIDEOS"),
-                                                )
-                                                .children(live_videos.into_iter().enumerate().map(|(i, item)| {
-                                                    let u = item.url.clone();
-                                                    let src = item.source.clone();
-                                                    let thumb = (!item.thumbnail.is_empty())
-                                                        .then(|| self.discover_thumbs.get(&item.thumbnail).cloned())
-                                                        .flatten();
-                                                    h_flex()
-                                                        .id(SharedString::from(format!("cmdk-extvid-{i}")))
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .gap_3()
-                                                        .px_2p5()
-                                                        .py_2()
-                                                        .rounded(px(12.))
-                                                        .cursor_pointer()
-                                                        .hover(|s| s.bg(hsla(0., 0., 1., 0.08)))
-                                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                                            this.cmdk_open = false;
-                                                            this.open_external_video(u.clone(), Some(src.clone()), false, window, cx);
-                                                        }))
-                                                        .child(
-                                                            h_flex()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .items_center()
-                                                                .gap_3()
-                                                                .child(
-                                                                    div()
-                                                                        .flex_none()
-                                                                        .w(px(54.))
-                                                                        .h(px(32.))
-                                                                        .rounded(px(6.))
-                                                                        .bg(rgb(CARD_ELEVATED))
-                                                                        .overflow_hidden()
-                                                                        .flex()
-                                                                        .items_center()
-                                                                        .justify_center()
-                                                                        .child(if let Some(im) = thumb {
-                                                                            img(im).size_full().object_fit(ObjectFit::Cover).into_any_element()
-                                                                        } else {
-                                                                            Icon::new(Lucide::Play).with_size(px(13.)).text_color(rgb(DIM)).into_any_element()
-                                                                        }),
-                                                                )
-                                                                .child(
-                                                                    v_flex()
-                                                                        .flex_1()
-                                                                        .min_w_0()
-                                                                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(rgb(PEARL)).truncate().child(item.title))
-                                                                        .child(div().text_xs().text_color(rgb(DIM)).truncate().child(format!("{} · {}", item.creator_name, item.source))),
-                                                                ),
-                                                        )
-                                                })),
-                                        )
+                                        col.child(cmdk_section("VIDEOS", live_videos.into_iter().enumerate().map(|(i, item)| {
+                                            let u = item.url.clone();
+                                            let src = item.source.clone();
+                                            let thumb = (!item.thumbnail.is_empty()).then(|| self.discover_thumbs.get(&item.thumbnail).cloned()).flatten();
+                                            cmdk_result_row(
+                                                format!("cmdk-extvid-{i}"),
+                                                cmdk_thumb_box(54., 32., 6., thumb, Icon::new(Lucide::Play).with_size(px(13.)).text_color(rgb(DIM)).into_any_element()).into_any_element(),
+                                                item.title, FontWeight::MEDIUM, Some(format!("{} · {}", item.creator_name, item.source)), None,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.cmdk_open = false;
+                                                    this.open_external_video(u.clone(), Some(src.clone()), false, window, cx);
+                                                }),
+                                            )
+                                        })))
                                     })
-                                    // Library Video Matches
                                     .when(!matched_videos.is_empty(), |col| {
-                                        col.child(
-                                            v_flex()
-                                                .gap_1()
-                                                .child(
-                                                    div()
-                                                        .px_2()
-                                                        .text_size(px(11.))
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(rgb(DIM))
-                                                        .child("IN YOUR LIBRARY"),
-                                                )
-                                                .children(matched_videos.into_iter().enumerate().map(|(i, tile)| {
-                                                    let tk = tile.key.clone();
-                                                    let poster = self.video_poster_image(&tile);
-                                                    h_flex()
-                                                        .id(SharedString::from(format!("cmdk-vid-{i}")))
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .gap_3()
-                                                        .px_2p5()
-                                                        .py_2()
-                                                        .rounded(px(12.))
-                                                        .cursor_pointer()
-                                                        .hover(|s| s.bg(hsla(0., 0., 1., 0.08)))
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            this.cmdk_open = false;
-                                                            this.open_detail(DetailView::Title(tk.clone()), cx);
-                                                        }))
-                                                        .child(
-                                                            h_flex()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .items_center()
-                                                                .gap_3()
-                                                                .child(
-                                                                    div()
-                                                                        .flex_none()
-                                                                        .w(px(30.))
-                                                                        .h(px(44.))
-                                                                        .rounded(px(6.))
-                                                                        .bg(rgb(CARD_ELEVATED))
-                                                                        .overflow_hidden()
-                                                                        .flex()
-                                                                        .items_center()
-                                                                        .justify_center()
-                                                                        .child(if let Some(im) = poster {
-                                                                            img(im).size_full().object_fit(ObjectFit::Cover).into_any_element()
-                                                                        } else {
-                                                                            Icon::new(Lucide::Film).with_size(px(14.)).text_color(rgb(DIM)).into_any_element()
-                                                                        }),
-                                                                )
-                                                                .child(div().flex_1().min_w_0().text_sm().font_weight(FontWeight::MEDIUM).text_color(rgb(PEARL)).truncate().child(tile.title.clone())),
-                                                        )
-                                                        .child(div().text_xs().text_color(rgb(DIM)).child(tile.year.clone().unwrap_or_default()))
-                                                })),
-                                        )
+                                        col.child(cmdk_section("IN YOUR LIBRARY", matched_videos.into_iter().enumerate().map(|(i, tile)| {
+                                            let tk = tile.key.clone();
+                                            let poster = self.video_poster_image(&tile);
+                                            cmdk_result_row(
+                                                format!("cmdk-vid-{i}"),
+                                                cmdk_thumb_box(30., 44., 6., poster, Icon::new(Lucide::Film).with_size(px(14.)).text_color(rgb(DIM)).into_any_element()).into_any_element(),
+                                                tile.title, FontWeight::MEDIUM, None,
+                                                Some(div().text_xs().text_color(rgb(DIM)).child(tile.year.unwrap_or_default()).into_any_element()),
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.cmdk_open = false;
+                                                    this.open_detail(DetailView::Title(tk.clone()), cx);
+                                                }),
+                                            )
+                                        })))
                                     })
-                                    // Library Album Matches
                                     .when(!matched_albums.is_empty(), |col| {
-                                        col.child(
-                                            v_flex()
-                                                .gap_1()
-                                                .child(
-                                                    div()
-                                                        .px_2()
-                                                        .text_size(px(11.))
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(rgb(DIM))
-                                                        .child("LIBRARY ALBUMS"),
-                                                )
-                                                .children(matched_albums.into_iter().enumerate().map(|(i, alb)| {
-                                                    let ak = alb.key.clone();
-                                                    let cov = self.album_cover(&alb.artist, &alb.album);
-                                                    h_flex()
-                                                        .id(SharedString::from(format!("cmdk-alb-{i}")))
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .gap_3()
-                                                        .px_2p5()
-                                                        .py_2()
-                                                        .rounded(px(12.))
-                                                        .cursor_pointer()
-                                                        .hover(|s| s.bg(hsla(0., 0., 1., 0.08)))
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            this.cmdk_open = false;
-                                                            this.open_detail(DetailView::Album(ak.clone()), cx);
-                                                        }))
-                                                        .child(
-                                                            h_flex()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .items_center()
-                                                                .gap_3()
-                                                                .child(album_sleeve_with_cover(alb.hue, alb.seed, &alb.monogram, cov, 36.))
-                                                                .child(
-                                                                    v_flex()
-                                                                        .flex_1()
-                                                                        .min_w_0()
-                                                                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(rgb(PEARL)).truncate().child(if alb.album.is_empty() { alb.title } else { alb.album }))
-                                                                        .child(div().text_xs().text_color(rgb(DIM)).truncate().child(alb.artist)),
-                                                                ),
-                                                        )
-                                                })),
-                                        )
+                                        col.child(cmdk_section("LIBRARY ALBUMS", matched_albums.into_iter().enumerate().map(|(i, alb)| {
+                                            let ak = alb.key.clone();
+                                            let cov = self.album_cover(&alb.artist, &alb.album);
+                                            let title = if alb.album.is_empty() { alb.title } else { alb.album };
+                                            cmdk_result_row(
+                                                format!("cmdk-alb-{i}"),
+                                                album_sleeve_with_cover(alb.hue, alb.seed, &alb.monogram, cov, 36.).into_any_element(),
+                                                title, FontWeight::MEDIUM, Some(alb.artist), None,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.cmdk_open = false;
+                                                    this.open_detail(DetailView::Album(ak.clone()), cx);
+                                                }),
+                                            )
+                                        })))
                                     })
-                                    // Empty state when searching with no matches yet
                                     .when(searching && !any_results && !is_loading, |col| {
                                         col.child(
-                                            div()
-                                                .px_3()
-                                                .py_4()
-                                                .text_sm()
-                                                .text_color(rgb(DIM))
+                                            div().px_3().py_4().text_sm().text_color(rgb(DIM))
                                                 .child(format!("No results yet for “{trimmed}”. Press Enter to refresh across all sources.")),
                                         )
                                     })
-                                    // Optional link to open full Discover Search page
                                     .when(searching, |col| {
                                         let q_go = q_for_full.clone();
                                         col.child(
@@ -2396,85 +2021,35 @@ impl PearTube {
                                                     this.run_search_query(q_go.clone(), false, cx);
                                                 }))
                                                 .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(rgb(PEARL))
+                                                    div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(PEARL))
                                                         .child(format!("Open full results & Soulseek / P2P sources for “{trimmed}”")),
                                                 )
                                                 .child(Icon::new(Lucide::ChevronRight).with_size(px(14.)).text_color(rgb(DIM))),
                                         )
                                     })
-                                    // Quick Commands when query is empty
                                     .when(!searching, |col| {
-                                        col.child(
-                                            v_flex()
-                                                .gap_1()
-                                                .child(
-                                                    div()
-                                                        .px_2()
-                                                        .text_size(px(11.))
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(rgb(DIM))
-                                                        .child("QUICK ACTIONS"),
-                                                )
-                                                .child(
-                                                    h_flex()
-                                                        .id("cmdk-act-add")
-                                                        .items_center()
-                                                        .gap_2p5()
-                                                        .px_3()
-                                                        .py_2()
-                                                        .rounded(px(10.))
-                                                        .cursor_pointer()
-                                                        .hover(|s| s.bg(hsla(0., 0., 1., 0.08)))
-                                                        .on_click(cx.listener(|this, _, window, cx| {
-                                                            this.cmdk_open = false;
-                                                            this.open_add_modal(window, cx);
-                                                        }))
-                                                        .child(Icon::new(Lucide::Plus).with_size(px(15.)).text_color(rgb(DIM)))
-                                                        .child(div().text_sm().text_color(rgb(INK)).child("Add from a Link…")),
-                                                )
-                                                .child(
-                                                    h_flex()
-                                                        .id("cmdk-act-cast")
-                                                        .items_center()
-                                                        .gap_2p5()
-                                                        .px_3()
-                                                        .py_2()
-                                                        .rounded(px(10.))
-                                                        .cursor_pointer()
-                                                        .hover(|s| s.bg(hsla(0., 0., 1., 0.08)))
-                                                        .on_click(cx.listener(|this, _, window, cx| {
-                                                            this.cmdk_open = false;
-                                                            this.open_cast_sheet(None, window, cx);
-                                                        }))
-                                                        .child(Icon::new(Lucide::Tv).with_size(px(15.)).text_color(rgb(DIM)))
-                                                        .child(div().text_sm().text_color(rgb(INK)).child("Cast to a TV…")),
-                                                )
-                                                .child(
-                                                    h_flex()
-                                                        .id("cmdk-act-settings")
-                                                        .items_center()
-                                                        .gap_2p5()
-                                                        .px_3()
-                                                        .py_2()
-                                                        .rounded(px(10.))
-                                                        .cursor_pointer()
-                                                        .hover(|s| s.bg(hsla(0., 0., 1., 0.08)))
-                                                        .on_click(cx.listener(|this, _, window, cx| {
-                                                            this.cmdk_open = false;
-                                                            this.open_settings(window, cx);
-                                                        }))
-                                                        .child(Icon::new(Lucide::Settings).with_size(px(15.)).text_color(rgb(DIM)))
-                                                        .child(div().text_sm().text_color(rgb(INK)).child("Open Settings & Vault")),
-                                                ),
-                                        )
+                                        col.child(cmdk_section("QUICK ACTIONS", [
+                                            cmdk_quick_action("cmdk-act-add", Lucide::Plus, "Add from a Link…", cx.listener(|this, _, window, cx| {
+                                                this.cmdk_open = false;
+                                                this.open_add_modal(window, cx);
+                                            })),
+                                            cmdk_quick_action("cmdk-act-cast", Lucide::Tv, "Cast to a TV…", cx.listener(|this, _, window, cx| {
+                                                this.cmdk_open = false;
+                                                this.open_cast_sheet(None, window, cx);
+                                            })),
+                                            cmdk_quick_action("cmdk-act-settings", Lucide::Settings, "Open Settings & Vault", cx.listener(|this, _, window, cx| {
+                                                this.cmdk_open = false;
+                                                this.open_settings(window, cx);
+                                            })),
+                                        ]))
                                     }),
                             ),
                     ),
             )
     }
+}
+
+impl PearTube {
 
     /// `Add to library` dialog (Rule 11 & Rule 18) with auto-identification (`ubit`) and live `Adding` jobs list.
     pub fn render_add_modal(&self, form: &AddModalForm, cx: &mut Context<Self>) -> impl IntoElement {

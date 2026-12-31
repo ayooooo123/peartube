@@ -2,7 +2,7 @@
 //! grounds, warm pearl highlights, luminous violet accent, and refined 12px radii.
 
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, ColorSpace, Div, Hsla, IntoElement, ParentElement, Styled, div, hsla, linear_color_stop, linear_gradient, px, relative, rgb};
+use gpui_kit::{App, ColorSpace, Div, FontWeight, Hsla, ImageFormat, IntoElement, ParentElement, SharedString, Styled, div, hsla, linear_color_stop, linear_gradient, px, relative, rgb};
 
 include!("tokens_gen.rs");
 
@@ -58,6 +58,18 @@ pub fn status_led(color: u32) -> impl IntoElement {
     div().size(px(6.)).rounded(px(99.)).bg(rgb(color))
 }
 
+pub fn badge_pill(text: impl Into<SharedString>, color: u32, bg: Hsla) -> Div {
+    div()
+        .px_2()
+        .py_0p5()
+        .rounded(px(6.))
+        .bg(bg)
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(color))
+        .child(text.into())
+}
+
 /// 4-band piecewise-cubic top-to-bottom scrim matching the Andreas Larsen curve
 /// within GPUI's 2-stop `linear_gradient` limit (180° = top to bottom).
 #[allow(dead_code)]
@@ -83,6 +95,22 @@ pub fn cubic_scrim(base: Hsla, max_alpha: f32) -> impl IntoElement {
                 .color_space(ColorSpace::Srgb),
             )
         }))
+}
+
+pub fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {
+    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some(ImageFormat::Png);
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff {
+        return Some(ImageFormat::Jpeg);
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(ImageFormat::Webp);
+    }
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        return Some(ImageFormat::Gif);
+    }
+    None
 }
 
 pub fn apply(cx: &mut App) {

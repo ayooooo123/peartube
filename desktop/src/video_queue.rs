@@ -391,6 +391,96 @@ pub fn build_catalog_series_queue(
     (items, start_idx)
 }
 
+pub fn find_local_series_tile(
+    series: &[VideoTile],
+    entry: &Entry,
+    imdb_id: Option<&str>,
+) -> Option<VideoTile> {
+    series
+        .iter()
+        .find(|t| {
+            t.items.iter().any(|i| i.entry.key == entry.key || i.entry.id == entry.id)
+                || imdb_id.is_some_and(|tt| t.imdb.as_deref().is_some_and(|ti| ti.eq_ignore_ascii_case(tt)))
+                || (!entry.series_key.is_empty() && t.items.iter().any(|i| i.entry.series_key == entry.series_key))
+        })
+        .cloned()
+}
+
+pub fn prepare_queue_start(items: &mut [VideoQueueItem], start_idx: usize, shuffle: bool) -> usize {
+    if shuffle {
+        fisher_yates_shuffle(items, random_seed());
+        0
+    } else {
+        start_idx.min(items.len().saturating_sub(1))
+    }
+}
+
+pub fn enqueue_queue_item(
+    queue: &mut Vec<VideoQueueItem>,
+    index: &mut Option<usize>,
+    shuffle: &mut bool,
+    label: &mut String,
+    active_entry: Option<Entry>,
+    item: VideoQueueItem,
+    play_next: bool,
+) -> (String, usize) {
+    if queue.is_empty()
+        && let Some(cur) = active_entry
+    {
+        queue.push(VideoQueueItem::from_entry(cur));
+        *index = Some(0);
+        *shuffle = false;
+        if label.is_empty() {
+            *label = "Up Next".to_string();
+        }
+    }
+    let added_label = item.display_label();
+    match *index {
+        Some(cur) if play_next => {
+            let pos = (cur + 1).min(queue.len());
+            queue.insert(pos, item);
+        }
+        None if play_next => queue.insert(0, item),
+        _ => queue.push(item),
+    }
+    if label.is_empty() {
+        *label = "Up Next".to_string();
+    }
+    let upcoming = VideoQueueSnapshot::build(queue, *index, *shuffle, label).upcoming_count();
+    (added_label, upcoming)
+}
+
+pub fn remove_queue_item(queue: &mut Vec<VideoQueueItem>, index: &mut Option<usize>, idx: usize) -> bool {
+    if idx >= queue.len() || *index == Some(idx) {
+        return false;
+    }
+    queue.remove(idx);
+    if let Some(cur) = *index
+        && idx < cur
+    {
+        *index = Some(cur - 1);
+    }
+    true
+}
+
+pub fn shuffle_upcoming_items(queue: &mut [VideoQueueItem], index: Option<usize>, shuffle: &mut bool) -> bool {
+    let start = index.map_or(0, |cur| cur + 1);
+    if start + 1 >= queue.len() {
+        return false;
+    }
+    fisher_yates_shuffle(&mut queue[start..], random_seed());
+    *shuffle = true;
+    true
+}
+
+pub fn clear_upcoming_items(queue: &mut Vec<VideoQueueItem>, index: Option<usize>, shuffle: &mut bool) {
+    match index {
+        Some(cur) => queue.truncate(cur + 1),
+        None => queue.clear(),
+    }
+    *shuffle = false;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

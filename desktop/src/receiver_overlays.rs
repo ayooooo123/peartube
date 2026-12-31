@@ -15,17 +15,21 @@ use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use peartube::external_api::{
-    DEBRID_PROVIDERS, DebridProviderView, ExternalSearchResult, INDEXER_TYPES, IndexerView,
-    MAX_RESOLUTIONS, USENET_BRIDGE_TYPES, UsenetServerView, debrid_label, indexer_label,
+    DEBRID_PROVIDERS, ExternalSearchResult, INDEXER_TYPES,
+    MAX_RESOLUTIONS, USENET_BRIDGE_TYPES, debrid_label, indexer_label,
+};
+pub use peartube::external_api::{
+    serialize_debrid_item as serialize_debrid, serialize_indexer_item as serialize_indexer,
+    serialize_usenet_server,
 };
 use peartube::video_queue::{VideoQueueItem, build_library_series_queue};
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::TvReceiverApp;
 use crate::qr::qr_card;
 use crate::receiver_screens::{badge_pill, tv_album_sleeve};
 use crate::receiver_state::{
-    KEEP_SECRET, SourcesOverlayAction, TvFocusZone, TvOverlay, TvSourcesPickerState, TvTrackItem,
+    SourcesOverlayAction, TvFocusZone, TvOverlay, TvSourcesPickerState, TvTrackItem,
     build_home_relay_test_config, build_sources_overlay_actions, can_save_candidate, format_bytes, shown_identity,
 };
 use crate::theme::{
@@ -40,47 +44,6 @@ fn dpad_wrap(focused: bool, child: impl IntoElement) -> Div {
         .border_2()
         .border_color(if focused { rgb(RING) } else { transparent_black().into() })
         .child(child)
-}
-
-pub fn serialize_debrid(d: &DebridProviderView) -> Value {
-    json!({
-        "id": d.id,
-        "type": d.provider_type,
-        "name": d.name,
-        "enabled": d.enabled,
-        "priority": d.priority,
-        "apiKey": KEEP_SECRET,
-        "baseUrl": d.base_url,
-        "autoClearQueue": d.auto_clear_queue,
-    })
-}
-
-pub fn serialize_indexer(ix: &IndexerView) -> Value {
-    json!({
-        "id": ix.id,
-        "type": ix.indexer_type,
-        "preset": ix.preset,
-        "name": ix.name,
-        "enabled": ix.enabled,
-        "priority": ix.priority,
-        "url": ix.url,
-        "apiKey": KEEP_SECRET,
-        "categories": ix.categories,
-    })
-}
-
-pub fn serialize_usenet_server(s: &UsenetServerView) -> Value {
-    json!({
-        "id": s.id,
-        "name": s.name,
-        "enabled": s.enabled,
-        "host": s.host,
-        "port": s.port,
-        "tls": s.tls,
-        "username": s.username,
-        "password": KEEP_SECRET,
-        "connections": s.connections,
-    })
 }
 
 fn modal_shell(
@@ -140,6 +103,39 @@ fn modal_shell(
                         .gap_3()
                         .child(body),
                 ),
+        )
+}
+
+fn tv_provider_row(
+    title: String,
+    meta: Option<String>,
+    test_id: String,
+    rm_id: String,
+    busy: bool,
+    on_test: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_rm: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    let left: AnyElement = match meta {
+        Some(m) => v_flex()
+            .flex_1()
+            .min_w_0()
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
+            .child(div().text_xs().text_color(rgb(DIM)).truncate().child(m))
+            .into_any_element(),
+        None => div().text_xs().child(title).into_any_element(),
+    };
+    h_flex()
+        .justify_between()
+        .items_center()
+        .p_3()
+        .rounded(px(10.))
+        .bg(rgb(BG))
+        .child(left)
+        .child(
+            h_flex()
+                .gap_2()
+                .child(Button::new(SharedString::from(test_id)).ghost().small().disabled(busy).label("Test").on_click(on_test))
+                .child(Button::new(SharedString::from(rm_id)).ghost().small().disabled(busy).label("Remove").on_click(on_rm)),
         )
 }
 
@@ -207,29 +203,13 @@ impl TvReceiverApp {
             v_flex()
                 .gap_3()
                 .children(list.into_iter().enumerate().map(|(i, d)| {
-                    let id_t = d.id.clone();
-                    let id_r = d.id.clone();
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .p_3()
-                        .rounded(px(10.))
-                        .bg(rgb(BG))
-                        .child(
-                            v_flex()
-                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(d.name))
-                                .child(div().text_xs().text_color(rgb(DIM)).child(format!("{} · {}", debrid_label(&d.provider_type), if d.has_api_key { d.api_key_preview } else { "no key".into() }))),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(Button::new(SharedString::from(format!("tv-deb-t-{i}"))).ghost().small().disabled(busy).label("Test").on_click(cx.listener(move |this, _, _, cx| {
-                                    this.test_external_provider("debrid", Some(id_t.clone()), None, cx);
-                                })))
-                                .child(Button::new(SharedString::from(format!("tv-deb-r-{i}"))).ghost().small().disabled(busy).label("Remove").on_click(cx.listener(move |this, _, window, cx| {
-                                    this.remove_debrid_provider(id_r.clone(), window, cx);
-                                }))),
-                        )
+                    let (id_t, id_r) = (d.id.clone(), d.id);
+                    let meta = format!("{} · {}", debrid_label(&d.provider_type), if d.has_api_key { d.api_key_preview } else { "no key".into() });
+                    tv_provider_row(
+                        d.name, Some(meta), format!("tv-deb-t-{i}"), format!("tv-deb-r-{i}"), busy,
+                        cx.listener(move |this, _, _, cx| this.test_external_provider("debrid", Some(id_t.clone()), None, cx)),
+                        cx.listener(move |this, _, window, cx| this.remove_debrid_provider(id_r.clone(), window, cx)),
+                    )
                 }))
                 .child(
                     h_flex().gap_1p5().flex_wrap().children(DEBRID_PROVIDERS.iter().map(|(id, lbl)| {
@@ -267,31 +247,13 @@ impl TvReceiverApp {
             v_flex()
                 .gap_3()
                 .children(list.into_iter().enumerate().map(|(i, ix)| {
-                    let id_t = ix.id.clone();
-                    let id_r = ix.id.clone();
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .p_3()
-                        .rounded(px(10.))
-                        .bg(rgb(BG))
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(ix.name))
-                                .child(div().text_xs().text_color(rgb(DIM)).truncate().child(format!("{} · {}", indexer_label(&ix.indexer_type), ix.url))),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(Button::new(SharedString::from(format!("tv-ix-t-{i}"))).ghost().small().disabled(busy).label("Test").on_click(cx.listener(move |this, _, _, cx| {
-                                    this.test_external_provider("indexer", Some(id_t.clone()), None, cx);
-                                })))
-                                .child(Button::new(SharedString::from(format!("tv-ix-r-{i}"))).ghost().small().disabled(busy).label("Remove").on_click(cx.listener(move |this, _, window, cx| {
-                                    this.remove_indexer(id_r.clone(), window, cx);
-                                }))),
-                        )
+                    let (id_t, id_r) = (ix.id.clone(), ix.id);
+                    let meta = format!("{} · {}", indexer_label(&ix.indexer_type), ix.url);
+                    tv_provider_row(
+                        ix.name, Some(meta), format!("tv-ix-t-{i}"), format!("tv-ix-r-{i}"), busy,
+                        cx.listener(move |this, _, _, cx| this.test_external_provider("indexer", Some(id_t.clone()), None, cx)),
+                        cx.listener(move |this, _, window, cx| this.remove_indexer(id_r.clone(), window, cx)),
+                    )
                 }))
                 .child(
                     h_flex().gap_1p5().flex_wrap().children(INDEXER_TYPES.iter().map(|(id, lbl)| {
@@ -329,25 +291,13 @@ impl TvReceiverApp {
             v_flex()
                 .gap_3()
                 .children(servers.into_iter().enumerate().map(|(i, s)| {
-                    let id_t = s.id.clone();
-                    let id_r = s.id.clone();
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .p_3()
-                        .rounded(px(10.))
-                        .bg(rgb(BG))
-                        .child(div().text_xs().child(format!("{}:{} ({})", s.host, s.port, if s.tls { "TLS" } else { "Plain" })))
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(Button::new(SharedString::from(format!("tv-nntp-t-{i}"))).ghost().small().disabled(busy).label("Test").on_click(cx.listener(move |this, _, _, cx| {
-                                    this.test_external_provider("usenet", Some(id_t.clone()), None, cx);
-                                })))
-                                .child(Button::new(SharedString::from(format!("tv-nntp-r-{i}"))).ghost().small().disabled(busy).label("Remove").on_click(cx.listener(move |this, _, window, cx| {
-                                    this.remove_usenet_server(id_r.clone(), window, cx);
-                                }))),
-                        )
+                    let (id_t, id_r) = (s.id.clone(), s.id);
+                    let title = format!("{}:{} ({})", s.host, s.port, if s.tls { "TLS" } else { "Plain" });
+                    tv_provider_row(
+                        title, None, format!("tv-nntp-t-{i}"), format!("tv-nntp-r-{i}"), busy,
+                        cx.listener(move |this, _, _, cx| this.test_external_provider("usenet", Some(id_t.clone()), None, cx)),
+                        cx.listener(move |this, _, window, cx| this.remove_usenet_server(id_r.clone(), window, cx)),
+                    )
                 }))
                 .child(
                     h_flex()

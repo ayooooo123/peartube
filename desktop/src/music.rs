@@ -7,10 +7,11 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use futures_channel::mpsc::{UnboundedReceiver, unbounded};
-use peartube::personal_files::{load_file, save_file};
+use peartube::personal_files::{load_file, normalize_ts_ms, save_file};
+use peartube::playback::now_epoch_ms;
 use peartube::soundfont;
 use peartube::worker::{AccountMusicStatePlan, DATA_DIR, Entry};
 use player::{AppleBackend, AudioOutputMode, Event, Player, PlayerOptions, State};
@@ -240,21 +241,6 @@ pub struct MusicQueue {
     tapped: bool,
 }
 
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-fn normalize_ts_ms(ts: u64) -> u64 {
-    if (1_000_000_000..100_000_000_000).contains(&ts) {
-        ts.saturating_mul(1000)
-    } else {
-        ts
-    }
-}
-
 fn remap_remote_order(
     remote_order: &[usize],
     remote_index: usize,
@@ -293,10 +279,7 @@ fn remap_remote_order(
 }
 
 fn default_seed() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x9e37_79b9_7f4a_7c15)
+    peartube::video_queue::random_seed()
 }
 
 /// Failed tracks that shuffle skips in a row before it stops on the error, as Android's MAX_SHUFFLE_SKIPS.

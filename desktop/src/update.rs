@@ -99,6 +99,38 @@ pub fn bundle_of(exe: &Path) -> Option<&Path> {
     exe.ancestors().find(|p| p.extension().is_some_and(|ext| ext == "app"))
 }
 
+pub fn app_data_dir(app_dir_name: &str) -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("PEARTUBE_STORAGE")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir));
+    }
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join("Library/Application Support").join(app_dir_name))
+}
+
+pub fn hold_single_instance(app_dir_name: &str) -> Option<fs::File> {
+    let dir = app_data_dir(app_dir_name)?;
+    fs::create_dir_all(&dir).ok()?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("instance.lock"))
+        .ok()?;
+    match file.try_lock() {
+        Ok(()) => Some(file),
+        Err(_) => {
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(bundle) = bundle_of(&exe)
+            {
+                let _ = std::process::Command::new("open").arg("-a").arg(bundle).status();
+            }
+            None
+        }
+    }
+}
+
 /// Whether this user can swap `app` for a bundle staged in `data_dir` with one rename: the
 /// bundle and its folder are writable, and on the same volume as the data.
 fn replaceable(app: &Path, data_dir: &Path) -> bool {

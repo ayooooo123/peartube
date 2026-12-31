@@ -26,13 +26,11 @@ use crate::external_ui::ShelfSurface;
 use crate::liked_songs::SavedSongRecord;
 use crate::list::{column, label};
 use crate::sleeves::{
-    album_sleeve_with_cover, hero_primary_btn, hero_progress_bar, hero_secondary_btn,
-    pearl_progress_wire, video_art_with_poster,
+    CinemaHeroStage, album_sleeve_with_cover, cinema_hero_stage, hero_primary_btn,
+    hero_progress_bar, hero_secondary_btn, hero_synopsis_el, pearl_progress_wire,
+    video_art_with_poster,
 };
-use crate::theme::{
-    ACCENT, BG, BRAND, BRAND_HOVER, CARD_ELEVATED, DIM, INK, PEARL, PEARL_INK,
-    cubic_scrim,
-};
+use crate::theme::{ACCENT, BG, BRAND, BRAND_HOVER, CARD_ELEVATED, DIM, INK, PEARL, PEARL_INK, cubic_scrim};
 
 fn hero_spec_pill(text: String, text_col: u32, bg: Hsla) -> Div {
     div()
@@ -406,20 +404,16 @@ impl PearTube {
                     ),
             );
 
-        let quick_albums: Vec<AlbumTile> = cat.albums.iter().take(2).cloned().collect();
-        let audio_thread = if let Some(cur) = self.music_queue.current().cloned() {
-            let playing = self.music_is_playing();
-            let paused_for_video = self.music_queue.paused_for_video;
-            let is_liked = self.is_track_liked(&cur);
-            let cur_like = cur.clone();
-            let eyebrow = if paused_for_video {
-                "AUDIO THREAD · PAUSED FOR VIDEO"
-            } else if playing {
-                "AUDIO THREAD · NOW PLAYING"
-            } else {
-                "AUDIO THREAD · READY"
-            };
-            let cover = self.album_cover(&cur.artist, &cur.album);
+        let render_audio_thread_card = |eyebrow: &'static str,
+                                        eyebrow_accent: bool,
+                                        header_extra: Option<AnyElement>,
+                                        sleeve: Div,
+                                        title: String,
+                                        subtitle: String,
+                                        detail: Option<String>,
+                                        actions: Div,
+                                        more_albums: &[AlbumTile],
+                                        cx: &mut Context<Self>| {
             v_flex()
                 .flex_basis(relative(0.40))
                 .flex_grow(1.0)
@@ -440,189 +434,99 @@ impl PearTube {
                                     div()
                                         .text_size(px(11.))
                                         .font_weight(FontWeight::BOLD)
-                                        .text_color(if paused_for_video {
-                                            rgb(BRAND_HOVER)
-                                        } else {
-                                            rgb(DIM)
-                                        })
+                                        .text_color(if eyebrow_accent { rgb(BRAND_HOVER) } else { rgb(DIM) })
                                         .child(eyebrow),
                                 )
-                                .child(
-                                    div()
-                                        .id("nt-audio-like")
-                                        .size(px(30.))
-                                        .rounded(px(99.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(hsla(0., 0., 1., 0.10)))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_like_track(&cur_like, cx);
-                                        }))
-                                        .child(
-                                            Icon::new(Lucide::Heart)
-                                                .with_size(px(15.))
-                                                .text_color(if is_liked { rgb(BRAND_HOVER) } else { rgb(DIM) }),
-                                        ),
-                                ),
+                                .when_some(header_extra, |r, el| r.child(el)),
                         )
                         .child(
                             h_flex()
                                 .items_center()
                                 .gap_3p5()
-                                .child(album_sleeve_with_cover(
-                                    cur.hue,
-                                    cur.seed,
-                                    &cur.monogram,
-                                    cover,
-                                    82.,
-                                ))
+                                .child(sleeve)
                                 .child(
                                     v_flex()
                                         .flex_1()
                                         .min_w_0()
                                         .gap_1()
-                                        .child(
-                                            div()
-                                                .text_base()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(rgb(PEARL))
-                                                .truncate()
-                                                .child(cur.title),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(rgb(DIM))
-                                                .truncate()
-                                                .child(cur.artist),
-                                        )
-                                        .when(!cur.album.is_empty(), |col| {
-                                            col.child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(hsla(0., 0., 1., 0.50))
-                                                    .truncate()
-                                                    .child(cur.album),
-                                            )
+                                        .child(div().text_base().font_weight(FontWeight::BOLD).text_color(rgb(PEARL)).truncate().child(title))
+                                        .child(div().text_xs().text_color(rgb(DIM)).truncate().child(subtitle))
+                                        .when_some(detail.filter(|s| !s.is_empty()), |col, d| {
+                                            col.child(div().text_xs().text_color(hsla(0., 0., 1., 0.50)).truncate().child(d))
                                         }),
                                 ),
                         )
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    hero_primary_btn(
-                                        "nt-audio-toggle",
-                                        Some(if playing { Lucide::Pause } else { Lucide::Play }),
-                                        if playing { "Pause" } else { "Resume" },
-                                    )
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_music_play(window, cx);
-                                    })),
-                                )
-                                .child(
-                                    hero_secondary_btn("nt-audio-open", None, "Queue").on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            this.open_detail(DetailView::Playing, cx);
-                                        }),
-                                    ),
-                                ),
-                        ),
+                        .child(actions),
                 )
-                .when(!quick_albums.is_empty(), |panel| {
-                    panel.child(self.render_night_table_quick_albums(&quick_albums, cx))
+                .when(!more_albums.is_empty(), |panel| {
+                    panel.child(self.render_night_table_quick_albums(more_albums, cx))
                 })
+        };
+
+        let quick_albums: Vec<AlbumTile> = cat.albums.iter().take(2).cloned().collect();
+        let audio_thread = if let Some(cur) = self.music_queue.current().cloned() {
+            let playing = self.music_is_playing();
+            let paused_for_video = self.music_queue.paused_for_video;
+            let is_liked = self.is_track_liked(&cur);
+            let cur_like = cur.clone();
+            let eyebrow = if paused_for_video {
+                "AUDIO THREAD · PAUSED FOR VIDEO"
+            } else if playing {
+                "AUDIO THREAD · NOW PLAYING"
+            } else {
+                "AUDIO THREAD · READY"
+            };
+            let cover = self.album_cover(&cur.artist, &cur.album);
+            let like_btn = div()
+                .id("nt-audio-like")
+                .size(px(30.)).rounded(px(99.)).flex().items_center().justify_center()
+                .cursor_pointer().hover(|s| s.bg(hsla(0., 0., 1., 0.10)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_like_track(&cur_like, cx);
+                }))
+                .child(Icon::new(Lucide::Heart).with_size(px(15.)).text_color(if is_liked { rgb(BRAND_HOVER) } else { rgb(DIM) }))
+                .into_any_element();
+            let actions = h_flex()
+                .gap_2()
+                .child(
+                    hero_primary_btn(
+                        "nt-audio-toggle",
+                        Some(if playing { Lucide::Pause } else { Lucide::Play }),
+                        if playing { "Pause" } else { "Resume" },
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_music_play(window, cx))),
+                )
+                .child(
+                    hero_secondary_btn("nt-audio-open", None, "Queue")
+                        .on_click(cx.listener(|this, _, _, cx| this.open_detail(DetailView::Playing, cx))),
+                );
+            render_audio_thread_card(
+                eyebrow, paused_for_video, Some(like_btn),
+                album_sleeve_with_cover(cur.hue, cur.seed, &cur.monogram, cover, 82.),
+                cur.title, cur.artist, Some(cur.album), actions, &quick_albums, cx,
+            )
         } else if let Some(first_alb) = cat.albums.first().cloned() {
             let ak_play = first_alb.key.clone();
             let ak_open = first_alb.key.clone();
             let cover = self.album_cover(&first_alb.artist, &first_alb.album);
             let more_albums: Vec<AlbumTile> = cat.albums.iter().skip(1).take(2).cloned().collect();
-            v_flex()
-                .flex_basis(relative(0.40))
-                .flex_grow(1.0)
-                .min_w(px(320.))
-                .h(px(336.))
-                .p_5()
-                .justify_between()
-                .rounded(px(20.))
-                .bg(rgb(CARD_ELEVATED))
+            let title = if first_alb.album.is_empty() { first_alb.title } else { first_alb.album };
+            let actions = h_flex()
+                .gap_2()
                 .child(
-                    v_flex()
-                        .gap_3()
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(DIM))
-                                .child("AUDIO THREAD · QUICK LAUNCH"),
-                        )
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_3p5()
-                                .child(album_sleeve_with_cover(
-                                    first_alb.hue,
-                                    first_alb.seed,
-                                    &first_alb.monogram,
-                                    cover,
-                                    82.,
-                                ))
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_base()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(rgb(PEARL))
-                                                .truncate()
-                                                .child(if first_alb.album.is_empty() {
-                                                    first_alb.title
-                                                } else {
-                                                    first_alb.album
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(rgb(DIM))
-                                                .truncate()
-                                                .child(first_alb.artist),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(hsla(0., 0., 1., 0.50))
-                                                .child(plural(first_alb.items.len(), "track", "tracks")),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    hero_primary_btn("nt-alb-play", Some(Lucide::Play), "Play").on_click(
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.play_album_key(&ak_play, 0, Some(false), window, cx);
-                                        }),
-                                    ),
-                                )
-                                .child(
-                                    hero_secondary_btn("nt-alb-open", None, "Open").on_click(
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.open_detail(DetailView::Album(ak_open.clone()), cx);
-                                        }),
-                                    ),
-                                ),
-                        ),
+                    hero_primary_btn("nt-alb-play", Some(Lucide::Play), "Play")
+                        .on_click(cx.listener(move |this, _, window, cx| this.play_album_key(&ak_play, 0, Some(false), window, cx))),
                 )
-                .when(!more_albums.is_empty(), |panel| {
-                    panel.child(self.render_night_table_quick_albums(&more_albums, cx))
-                })
+                .child(
+                    hero_secondary_btn("nt-alb-open", None, "Open")
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_detail(DetailView::Album(ak_open.clone()), cx))),
+                );
+            render_audio_thread_card(
+                "AUDIO THREAD · QUICK LAUNCH", false, None,
+                album_sleeve_with_cover(first_alb.hue, first_alb.seed, &first_alb.monogram, cover, 82.),
+                title, first_alb.artist, Some(plural(first_alb.items.len(), "track", "tracks")),
+                actions, &more_albums, cx,
+            )
         } else {
             v_flex()
         };
@@ -1419,141 +1323,75 @@ impl PearTube {
                 }
             };
 
-        let left_scrim = linear_gradient(
-            90.,
-            linear_color_stop(hsla(225. / 360., 0.22, 0.04, 0.90), 0.0),
-            linear_color_stop(hsla(225. / 360., 0.22, 0.04, 0.08), 0.70),
+        let mut body_items: Vec<AnyElement> = Vec::new();
+        if !pills.is_empty() {
+            body_items.push(h_flex().items_center().gap_2().flex_wrap().children(pills).into_any_element());
+        }
+        if let Some(text) = synopsis {
+            body_items.push(hero_synopsis_el(&text, 175, 0.76).into_any_element());
+        }
+        if let Some(ratio) = progress_ratio {
+            body_items.push(hero_progress_bar(ratio).into_any_element());
+        }
+        body_items.push(
+            h_flex()
+                .gap_3()
+                .pt_2()
+                .child(primary_btn)
+                .when_some(secondary_btn, |row, btn| row.child(btn))
+                .into_any_element(),
         );
-
-        div()
-            .relative()
-            .w_full()
-            .h(px(540.))
-            .overflow_hidden()
-            .bg(rgb(CARD_ELEVATED))
-            .when_some(backdrop, |stage, image| {
-                stage.child(
+        let dots = (slide_imdbs.len() > 1).then(|| {
+            h_flex()
+                .absolute()
+                .right(px(44.))
+                .bottom(px(44.))
+                .items_center()
+                .gap_2()
+                .children(slide_imdbs.iter().enumerate().map(|(idx, imdb_opt)| {
+                    let is_active = idx == active_idx;
+                    let imdb_for_fetch = imdb_opt.clone();
                     div()
-                        .absolute()
-                        .inset_0()
-                        .child(img(image).size_full().object_fit(ObjectFit::Cover)),
-                )
-            })
-            // Dual-axis cinema scrim: left-to-right readability + 4-band cubic bottom melt into BG
-            .child(div().absolute().inset_0().bg(left_scrim))
-            .child(div().absolute().inset_0().child(cubic_scrim(rgb(BG).into(), 1.0)))
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_end()
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .max_w(px(1560.))
-                            .mx_auto()
-                            .pl(px(84.))
-                            .pr(px(40.))
-                            .pb(px(42.))
-                            .child(
-                                v_flex()
-                                    .max_w(px(580.))
-                                    .gap_3()
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(div().size(px(7.)).rounded(px(99.)).bg(rgb(BRAND_HOVER)))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(hsla(0., 0., 1., 0.72))
-                                                    .child(eyebrow),
-                                            ),
-                                    )
-                                    .child(if let Some(logo_img) = logo {
-                                        div()
-                                            .w(px(340.))
-                                            .h(px(82.))
-                                            .overflow_hidden()
-                                            .flex()
-                                            .items_center()
-                                            .child(img(logo_img).size_full().object_fit(ObjectFit::Contain))
-                                            .into_any_element()
-                                    } else {
-                                        div()
-                                            .text_size(px(46.))
-                                            .line_height(px(50.))
-                                            .font_weight(FontWeight::EXTRA_BOLD)
-                                            .text_color(rgb(PEARL))
-                                            .child(title)
-                                            .into_any_element()
-                                    })
-                                    .when(!pills.is_empty(), |col| {
-                                        col.child(h_flex().items_center().gap_2().flex_wrap().children(pills))
-                                    })
-                                    .when_some(synopsis, |col, text| {
-                                        let clipped: String = if text.chars().count() > 175 {
-                                            format!("{}…", text.chars().take(174).collect::<String>().trim_end())
-                                        } else {
-                                            text
-                                        };
-                                        col.child(
-                                            div()
-                                                .text_sm()
-                                                .line_height(px(21.))
-                                                .text_color(hsla(0., 0., 1., 0.76))
-                                                .child(clipped),
-                                        )
-                                    })
-                                    .when_some(progress_ratio, |col, ratio| col.child(hero_progress_bar(ratio)))
-                                    .child(
-                                        h_flex()
-                                            .gap_3()
-                                            .pt_2()
-                                            .child(primary_btn)
-                                            .when_some(secondary_btn, |row, btn| row.child(btn)),
-                                    ),
-                            ),
-                    ),
-            )
-            // Interactive Bottom-Right Hero Carousel Dots (`peartube-cinema-lab.html:464-472`)
-            .when(slide_imdbs.len() > 1, |stage| {
-                stage.child(
-                    h_flex()
-                        .absolute()
-                        .right(px(44.))
-                        .bottom(px(44.))
-                        .items_center()
-                        .gap_2()
-                        .children(slide_imdbs.iter().enumerate().map(|(idx, imdb_opt)| {
-                            let is_active = idx == active_idx;
-                            let imdb_for_fetch = imdb_opt.clone();
-                            div()
-                                .id(SharedString::from(format!("hero-dot-{idx}")))
-                                .h(px(8.))
-                                .w(if is_active { px(26.) } else { px(8.) })
-                                .rounded(px(99.))
-                                .bg(if is_active {
-                                    rgb(PEARL).into()
-                                } else {
-                                    hsla(0., 0., 1., 0.28)
-                                })
-                                .cursor_pointer()
-                                .hover(|s| if is_active { s } else { s.bg(hsla(0., 0., 1., 0.56)) })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.home_hero_index = idx;
-                                    this.recompute_all_surface_dedups();
-                                    if let Some(tt) = imdb_for_fetch.as_deref() {
-                                        this.prefetch_hero_art(tt.to_string(), None, cx);
-                                    }
-                                    cx.notify();
-                                }))
-                        })),
-                )
-            })
+                        .id(SharedString::from(format!("hero-dot-{idx}")))
+                        .h(px(8.))
+                        .w(if is_active { px(26.) } else { px(8.) })
+                        .rounded(px(99.))
+                        .bg(if is_active { rgb(PEARL).into() } else { hsla(0., 0., 1., 0.28) })
+                        .cursor_pointer()
+                        .hover(|s| if is_active { s } else { s.bg(hsla(0., 0., 1., 0.56)) })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.home_hero_index = idx;
+                            this.recompute_all_surface_dedups();
+                            if let Some(tt) = imdb_for_fetch.as_deref() {
+                                this.prefetch_hero_art(tt.to_string(), None, cx);
+                            }
+                            cx.notify();
+                        }))
+                }))
+                .into_any_element()
+        });
+
+        cinema_hero_stage(
+            CinemaHeroStage {
+                height: 540.,
+                min_height_only: false,
+                left_scrim_end_alpha: 0.08,
+                content_max_w: 580.,
+                logo_h: 82.,
+                title_px: 46.,
+                title_lh: 50.,
+                eyebrow,
+                title,
+                backdrop,
+                logo,
+                back_pill: None,
+                body_items,
+                overlay_extra: dots,
+            },
+            |inner| {
+                v_flex().w_full().max_w(px(1560.)).mx_auto().pl(px(84.)).pr(px(40.)).pb(px(42.)).child(inner)
+            },
+        )
     }
 
     /// Wave 2 #4 — The Porch (`From People You Follow`): uniform-baseline gallery giving

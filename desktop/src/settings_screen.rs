@@ -914,74 +914,18 @@ impl PearTube {
         .detach();
     }
 
-    pub fn add_meta_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(client) = self.api_client() else {
-            if let Screen::Settings(form) = &mut self.screen {
-                form.meta_error = Some("Local engine is still starting — wait a moment and try again.".into());
-                cx.notify();
-            }
-            return;
-        };
-        let (raw, seed_full) = {
-            let Screen::Settings(form) = &mut self.screen else {
-                return;
-            };
-            let raw = form.meta_input.read(cx).value().trim().to_string();
-            if raw.is_empty() {
-                form.meta_error = Some("Enter a peartube://meta/… link or 64-hex key.".into());
-                form.meta_notice = None;
-                cx.notify();
-                return;
-            }
-            form.meta_busy = true;
-            form.meta_error = None;
-            form.meta_notice = None;
-            (raw, form.seed_full_metadata)
-        };
-        cx.notify();
-
-        cx.spawn_in(window, async move |this, cx| {
-            let res = run_blocking(move || client.add_meta_source(&raw, "", seed_full)).await;
-            let outcome = match res {
-                Ok(inner) => inner,
-                Err(err) => Err(err),
-            };
-            let _ = this.update_in(cx, |this, window, cx| {
-                if let Screen::Settings(form) = &mut this.screen {
-                    form.meta_busy = false;
-                    match outcome {
-                        Ok(state) => {
-                            form.meta_sources = state.sources.clone();
-                            form.seed_full_metadata = state.seed_full_metadata;
-                            if !this.settings.private_routing {
-                                form.p2p_only_metadata = state.p2p_only_metadata;
-                            }
-                            form.meta_input
-                                .update(cx, |inp, cx| inp.set_value("", window, cx));
-                            form.meta_error = None;
-                            form.meta_notice = Some("Metadata source added.".into());
-                            let prev_meta = this.settings.meta_sources.clone();
-                            this.settings.meta_sources = saved_meta_uris(&state.sources);
-                            this.settings.seed_full_metadata = state.seed_full_metadata;
-                            if let Err(err) = this.settings.save_for_vault(this.vault.configured) {
-                                form.meta_error = Some(err.into());
-                            }
-                            this.push_meta_sources_to_account(&prev_meta, &this.settings.meta_sources, cx);
-                            this.clear_failed_thumbs_and_prefetch(cx);
-                        }
-                        Err(err) => {
-                            form.meta_error = Some(err.into());
-                            form.meta_notice = None;
-                        }
-                    }
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub fn remove_meta_source(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn run_meta_mutation<F>(
+        &mut self,
+        op: F,
+        notice: &'static str,
+        clear_input: bool,
+        push_account: bool,
+        prefetch_after: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) where
+        F: FnOnce(crate::api::ApiClient) -> Result<crate::api::MetaSourcesState, String> + Send + 'static,
+    {
         let Some(client) = self.api_client() else {
             if let Screen::Settings(form) = &mut self.screen {
                 form.meta_error = Some("Local engine is still starting — wait a moment and try again.".into());
@@ -997,25 +941,35 @@ impl PearTube {
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
-            let res = run_blocking(move || client.remove_meta_source(&key)).await;
-            let outcome = match res {
-                Ok(inner) => inner,
-                Err(err) => Err(err),
-            };
-            let _ = this.update_in(cx, |this, _window, cx| {
+            let outcome = run_blocking(move || op(client)).await.and_then(|r| r);
+            let _ = this.update_in(cx, |this, window, cx| {
                 if let Screen::Settings(form) = &mut this.screen {
                     form.meta_busy = false;
                     match outcome {
                         Ok(state) => {
                             form.meta_sources = state.sources.clone();
+                            form.seed_full_metadata = state.seed_full_metadata;
+                            if !this.settings.private_routing {
+                                form.p2p_only_metadata = state.p2p_only_metadata;
+                                this.settings.p2p_only_metadata = state.p2p_only_metadata;
+                            }
+                            if clear_input {
+                                form.meta_input.update(cx, |inp, cx| inp.set_value("", window, cx));
+                            }
                             form.meta_error = None;
-                            form.meta_notice = Some("Metadata source removed.".into());
+                            form.meta_notice = Some(notice.into());
                             let prev_meta = this.settings.meta_sources.clone();
                             this.settings.meta_sources = saved_meta_uris(&state.sources);
+                            this.settings.seed_full_metadata = state.seed_full_metadata;
                             if let Err(err) = this.settings.save_for_vault(this.vault.configured) {
                                 form.meta_error = Some(err.into());
                             }
-                            this.push_meta_sources_to_account(&prev_meta, &this.settings.meta_sources, cx);
+                            if push_account {
+                                this.push_meta_sources_to_account(&prev_meta, &this.settings.meta_sources, cx);
+                            }
+                            if prefetch_after {
+                                this.clear_failed_thumbs_and_prefetch(cx);
+                            }
                         }
                         Err(err) => {
                             form.meta_error = Some(err.into());
@@ -1027,6 +981,41 @@ impl PearTube {
             });
         })
         .detach();
+    }
+
+    pub fn add_meta_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (raw, seed_full) = {
+            let Screen::Settings(form) = &mut self.screen else { return };
+            let raw = form.meta_input.read(cx).value().trim().to_string();
+            if raw.is_empty() {
+                form.meta_error = Some("Enter a peartube://meta/… link or 64-hex key.".into());
+                form.meta_notice = None;
+                cx.notify();
+                return;
+            }
+            (raw, form.seed_full_metadata)
+        };
+        self.run_meta_mutation(
+            move |c| c.add_meta_source(&raw, "", seed_full),
+            "Metadata source added.",
+            true,
+            true,
+            true,
+            window,
+            cx,
+        );
+    }
+
+    pub fn remove_meta_source(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_meta_mutation(
+            move |c| c.remove_meta_source(&key),
+            "Metadata source removed.",
+            false,
+            true,
+            false,
+            window,
+            cx,
+        );
     }
 
     pub fn update_meta_toggles(
@@ -1055,50 +1044,17 @@ impl PearTube {
             self.clear_failed_thumbs_and_prefetch(cx);
         }
         cx.notify();
-
-        let Some(client) = self.api_client() else {
-            return;
-        };
-        if let Screen::Settings(form) = &mut self.screen {
-            form.meta_busy = true;
+        if self.api_client().is_some() {
+            self.run_meta_mutation(
+                move |c| c.set_meta_toggles(p2p_only, seed_full),
+                "Metadata settings saved.",
+                false,
+                false,
+                false,
+                window,
+                cx,
+            );
         }
-        cx.spawn_in(window, async move |this, cx| {
-            let res = run_blocking(move || client.set_meta_toggles(p2p_only, seed_full)).await;
-            let outcome = match res {
-                Ok(inner) => inner,
-                Err(err) => Err(err),
-            };
-            let _ = this.update_in(cx, |this, _window, cx| {
-                if let Screen::Settings(form) = &mut this.screen {
-                    form.meta_busy = false;
-                    match outcome {
-                        Ok(state) => {
-                            form.meta_sources = state.sources.clone();
-                            form.seed_full_metadata = state.seed_full_metadata;
-                            if !this.settings.private_routing {
-                                form.p2p_only_metadata = state.p2p_only_metadata;
-                            }
-                            this.settings.meta_sources = saved_meta_uris(&state.sources);
-                            this.settings.seed_full_metadata = state.seed_full_metadata;
-                            if !this.settings.private_routing {
-                                this.settings.p2p_only_metadata = state.p2p_only_metadata;
-                            }
-                            if let Err(err) = this.settings.save_for_vault(this.vault.configured) {
-                                form.meta_error = Some(err.into());
-                            } else {
-                                form.meta_notice = Some("Metadata settings saved.".into());
-                            }
-                        }
-                        Err(err) => {
-                            form.meta_error = Some(err.into());
-                            form.meta_notice = None;
-                        }
-                    }
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
     }
 
     fn render_relay_advanced_card(&self, form: &SettingsForm, cx: &mut Context<Self>) -> Div {

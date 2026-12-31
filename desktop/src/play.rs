@@ -1016,10 +1016,11 @@ impl PlayScreen {
                     .child(spec_row("Source", storage_spec)),
             )
             .child({
-                let cur_am = self.audio_mode;
-                let cur_fr = self.frame_rate_mode;
-                let cur_fel = self.prefer_fel_12bit;
-                let am_chips: Vec<_> = [
+                let chip = |id: SharedString, lbl: &str, active: bool| {
+                    let b = Button::new(id).small().label(lbl.to_string());
+                    if active { b.primary() } else { b.ghost() }
+                };
+                let am_chips = [
                     (AudioOutputMode::Auto, "Auto"),
                     (AudioOutputMode::BitPerfectPcm, "Bit-Perfect"),
                     (AudioOutputMode::Passthrough, "Passthrough"),
@@ -1027,41 +1028,37 @@ impl PlayScreen {
                 ]
                 .into_iter()
                 .map(|(m, lbl)| {
-                    let btn = Button::new(SharedString::from(format!("am-{lbl}"))).small().label(lbl);
-                    let btn = if cur_am == m { btn.primary() } else { btn.ghost() };
-                    btn.on_click(cx.listener(move |this, _, window, cx| {
-                        if this.audio_mode != m {
-                            this.audio_mode = m;
-                            this.reopen_with_quality(window, cx);
-                        }
-                    }))
-                })
-                .collect();
-                let fr_chips: Vec<_> = [
+                    chip(SharedString::from(format!("am-{lbl}")), lbl, self.audio_mode == m).on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            if this.audio_mode != m {
+                                this.audio_mode = m;
+                                this.reopen_with_quality(window, cx);
+                            }
+                        }),
+                    )
+                });
+                let fr_chips = [
                     (FrameRateMode::Seamless, "VRR"),
                     (FrameRateMode::Exact, "Exact 24p"),
                     (FrameRateMode::Off, "Off"),
                 ]
                 .into_iter()
                 .map(|(m, lbl)| {
-                    let btn = Button::new(SharedString::from(format!("fr-{lbl}"))).small().label(lbl);
-                    let btn = if cur_fr == m { btn.primary() } else { btn.ghost() };
-                    btn.on_click(cx.listener(move |this, _, window, cx| {
-                        if this.frame_rate_mode != m {
-                            this.frame_rate_mode = m;
-                            this.reopen_with_quality(window, cx);
-                        }
-                    }))
-                })
-                .collect();
-                let fel_btn = {
-                    let b = Button::new("fel-12bit").small().label("DV P7 FEL 12-bit");
-                    let b = if cur_fel { b.primary() } else { b.ghost() };
-                    b.on_click(cx.listener(|this, _, window, cx| {
+                    chip(SharedString::from(format!("fr-{lbl}")), lbl, self.frame_rate_mode == m).on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            if this.frame_rate_mode != m {
+                                this.frame_rate_mode = m;
+                                this.reopen_with_quality(window, cx);
+                            }
+                        }),
+                    )
+                });
+                let fel_btn = chip("fel-12bit".into(), "DV P7 FEL 12-bit", self.prefer_fel_12bit).on_click(
+                    cx.listener(|this, _, window, cx| {
                         this.prefer_fel_12bit = !this.prefer_fel_12bit;
                         this.reopen_with_quality(window, cx);
-                    }))
-                };
+                    }),
+                );
                 v_flex()
                     .gap_1p5()
                     .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(DIM)).child("LOSSLESS AUDIO & CADENCE"))

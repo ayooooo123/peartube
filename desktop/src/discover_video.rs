@@ -1921,6 +1921,136 @@ impl PearTube {
             .child(inner)
     }
 
+    pub(crate) fn render_discover_item_thumb(
+        &self,
+        item: &DiscoverItem,
+        width: f32,
+        height: f32,
+        bg: u32,
+        fallback_kind: Option<&str>,
+        show_res_and_live: bool,
+    ) -> Div {
+        let dur_text = (!(show_res_and_live && item.is_live))
+            .then(|| item.duration.filter(|&d| d > 0).map(format_duration))
+            .flatten();
+        let res_badge = show_res_and_live.then(|| format_resolution_badge(item.height)).flatten();
+        let thumb_el: AnyElement = match self.discover_thumbs.get(&item.thumbnail).cloned() {
+            Some(image) => img(image).size_full().object_fit(ObjectFit::Cover).into_any_element(),
+            None => video_art(&item.title, fallback_kind, width, height).into_any_element(),
+        };
+        div()
+            .relative()
+            .w_full()
+            .h(px(height))
+            .bg(rgb(bg))
+            .overflow_hidden()
+            .child(thumb_el)
+            .child(
+                div()
+                    .absolute().top_2().left_2().px_2().py_0p5().rounded(px(6.))
+                    .bg(hsla(0., 0., 0., 0.72))
+                    .text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK))
+                    .child(item.source_label()),
+            )
+            .when_some(res_badge, |box_el, res| {
+                box_el.child(
+                    div()
+                        .absolute().top_2().right_2().px_1p5().py_0p5().rounded(px(6.))
+                        .bg(hsla(0., 0., 0., 0.72))
+                        .text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(PEARL))
+                        .child(res),
+                )
+            })
+            .when(show_res_and_live && item.is_live, |box_el| {
+                box_el.child(
+                    div()
+                        .absolute().bottom_2().right_2().px_2().py_0p5().rounded(px(6.))
+                        .bg(rgb(DANGER))
+                        .text_xs().font_weight(FontWeight::BOLD).text_color(rgb(PEARL_INK))
+                        .child("LIVE"),
+                )
+            })
+            .when_some(dur_text, |box_el, dur| {
+                box_el.child(
+                    div()
+                        .absolute().bottom_2().right_2().px_2().py_0p5().rounded(px(6.))
+                        .bg(hsla(0., 0., 0., 0.76))
+                        .text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(INK))
+                        .child(dur),
+                )
+            })
+    }
+
+    pub(crate) fn render_discover_save_button(
+        &self,
+        id: impl Into<SharedString>,
+        item: &DiscoverItem,
+        available_icon: Option<Lucide>,
+        available_label: &'static str,
+        adding_label: &'static str,
+        stop_prop: bool,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let id = id.into();
+        match self.discover_item_status(item) {
+            DiscoverItemStatus::InLibrary => Button::new(id)
+                .ghost().small().disabled(true)
+                .icon(Icon::new(Lucide::Check).text_color(rgb(ACCENT)))
+                .label("In library"),
+            DiscoverItemStatus::Adding => Button::new(id)
+                .ghost().small().disabled(true).label(adding_label),
+            DiscoverItemStatus::Available => {
+                let save_item = item.clone();
+                let btn = Button::new(id).ghost().small().label(available_label);
+                let btn = if let Some(ic) = available_icon { btn.icon(Icon::new(ic)) } else { btn };
+                btn.on_click(cx.listener(move |this, _, _, cx| {
+                    if stop_prop {
+                        cx.stop_propagation();
+                    }
+                    this.add_discover_item_to_library(save_item.clone(), None, cx);
+                }))
+            }
+        }
+    }
+
+    pub(crate) fn render_discover_creator_link(
+        &self,
+        id: impl Into<SharedString>,
+        item: &DiscoverItem,
+        medium_weight: bool,
+        stop_prop: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let ch_source = item.source.clone();
+        let ch_url = if !item.creator_url.trim().is_empty() {
+            item.creator_url.clone()
+        } else if item.source.eq_ignore_ascii_case("youtube") {
+            item.url.clone()
+        } else {
+            String::new()
+        };
+        let ch_id = (!item.creator_id.trim().is_empty()).then(|| item.creator_id.clone());
+        let ch_name = item.creator_name.clone();
+        let can_open = !ch_url.trim().is_empty() || ch_id.is_some();
+        div()
+            .id(id.into())
+            .text_xs()
+            .when(medium_weight, |d| d.font_weight(FontWeight::MEDIUM))
+            .text_color(rgb(DIM))
+            .truncate()
+            .when(can_open, |el| {
+                el.cursor_pointer()
+                    .hover(|s| s.text_color(rgb(BRAND)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if stop_prop {
+                            cx.stop_propagation();
+                        }
+                        this.open_creator_channel(ch_source.clone(), ch_url.clone(), ch_name.clone(), ch_id.clone(), cx);
+                    }))
+            })
+            .child(item.creator_name.clone())
+    }
+
     fn render_ext_video_card(
         &self,
         id_prefix: &'static str,
@@ -1935,25 +2065,6 @@ impl PearTube {
         let open_src = Some(item.source.clone());
         let watch_url = item.url.clone();
         let watch_src = Some(item.source.clone());
-        let save_item = item.clone();
-        let status = self.discover_item_status(item);
-        let dur_text = if item.is_live {
-            None
-        } else {
-            item.duration.filter(|&d| d > 0).map(format_duration)
-        };
-        let res_badge = format_resolution_badge(item.height);
-        let ch_source = item.source.clone();
-        let ch_url = if !item.creator_url.trim().is_empty() {
-            item.creator_url.clone()
-        } else if item.source.eq_ignore_ascii_case("youtube") {
-            item.url.clone()
-        } else {
-            String::new()
-        };
-        let ch_id = (!item.creator_id.trim().is_empty()).then(|| item.creator_id.clone());
-        let ch_name = item.creator_name.clone();
-        let can_open_creator = !ch_url.trim().is_empty() || ch_id.is_some();
 
         let mut meta_parts: Vec<String> = Vec::new();
         if item.is_live {
@@ -1971,9 +2082,7 @@ impl PearTube {
             meta_parts.push(item.published_text.trim().to_string());
         } else {
             let rel = format_relative_published_ms(item.published_at);
-            if !rel.is_empty() {
-                meta_parts.push(rel);
-            }
+            if !rel.is_empty() { meta_parts.push(rel); }
         }
         let meta_line = meta_parts.join(" · ");
 
@@ -1985,14 +2094,6 @@ impl PearTube {
             eng_parts.push(format!("{} comments", format_compact_count(comments)));
         }
         let eng_line = eng_parts.join(" · ");
-
-        let thumb_el: AnyElement = match self.discover_thumbs.get(&item.thumbnail).cloned() {
-            Some(image) => img(image)
-                .size_full()
-                .object_fit(ObjectFit::Cover)
-                .into_any_element(),
-            None => video_art(&item.title, Some(item.source_label()), card_w, thumb_h).into_any_element(),
-        };
         let key_tag = format!("{id_prefix}-{idx}-{}", item.id);
 
         v_flex()
@@ -2008,130 +2109,16 @@ impl PearTube {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_external_video(open_url.clone(), open_src.clone(), false, window, cx);
             }))
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .h(px(thumb_h))
-                    .bg(rgb(CARD))
-                    .overflow_hidden()
-                    .child(thumb_el)
-                    .child(
-                        div()
-                            .absolute()
-                            .top_2()
-                            .left_2()
-                            .px_2()
-                            .py_0p5()
-                            .rounded(px(6.))
-                            .bg(hsla(0., 0., 0., 0.72))
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(INK))
-                            .child(item.source_label()),
-                    )
-                    .when_some(res_badge, |box_el, res| {
-                        box_el.child(
-                            div()
-                                .absolute()
-                                .top_2()
-                                .right_2()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded(px(6.))
-                                .bg(hsla(0., 0., 0., 0.72))
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(PEARL))
-                                .child(res),
-                        )
-                    })
-                    .when(item.is_live, |box_el| {
-                        box_el.child(
-                            div()
-                                .absolute()
-                                .bottom_2()
-                                .right_2()
-                                .px_2()
-                                .py_0p5()
-                                .rounded(px(6.))
-                                .bg(rgb(DANGER))
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(PEARL_INK))
-                                .child("LIVE"),
-                        )
-                    })
-                    .when_some(dur_text, |box_el, dur| {
-                        box_el.child(
-                            div()
-                                .absolute()
-                                .bottom_2()
-                                .right_2()
-                                .px_2()
-                                .py_0p5()
-                                .rounded(px(6.))
-                                .bg(hsla(0., 0., 0., 0.76))
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(INK))
-                                .child(dur),
-                        )
-                    }),
-            )
+            .child(self.render_discover_item_thumb(item, card_w, thumb_h, CARD, Some(item.source_label()), true))
             .child(
                 v_flex()
                     .p_3()
                     .gap_1p5()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(INK))
-                            .line_clamp(2)
-                            .child(item.title.clone()),
-                    )
-                    .when(!meta_line.is_empty(), |col| {
-                        col.child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(PEARL))
-                                .truncate()
-                                .child(meta_line),
-                        )
-                    })
-                    .when(!eng_line.is_empty(), |col| {
-                        col.child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(DIM))
-                                .truncate()
-                                .child(eng_line),
-                        )
-                    })
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK)).line_clamp(2).child(item.title.clone()))
+                    .when(!meta_line.is_empty(), |col| col.child(div().text_xs().text_color(rgb(PEARL)).truncate().child(meta_line)))
+                    .when(!eng_line.is_empty(), |col| col.child(div().text_xs().text_color(rgb(DIM)).truncate().child(eng_line)))
                     .when(!item.creator_name.trim().is_empty(), |col| {
-                        col.child(
-                            div()
-                                .id(SharedString::from(format!("{key_tag}-creator")))
-                                .text_xs()
-                                .text_color(rgb(DIM))
-                                .truncate()
-                                .when(can_open_creator, |el| {
-                                    el.cursor_pointer()
-                                        .hover(|s| s.text_color(rgb(BRAND)))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.open_creator_channel(
-                                                ch_source.clone(),
-                                                ch_url.clone(),
-                                                ch_name.clone(),
-                                                ch_id.clone(),
-                                                cx,
-                                            );
-                                        }))
-                                })
-                                .child(item.creator_name.clone()),
-                        )
+                        col.child(self.render_discover_creator_link(format!("{key_tag}-creator"), item, false, true, cx))
                     })
                     .when(show_actions, |col| {
                         col.child(
@@ -2141,49 +2128,15 @@ impl PearTube {
                                 .pt_1()
                                 .child(
                                     Button::new(SharedString::from(format!("{key_tag}-watch")))
-                                        .primary()
-                                        .small()
-                                        .icon(Icon::new(Lucide::Play))
-                                        .label("Watch")
+                                        .primary().small().icon(Icon::new(Lucide::Play)).label("Watch")
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             cx.stop_propagation();
-                                            this.open_external_video(
-                                                watch_url.clone(),
-                                                watch_src.clone(),
-                                                true,
-                                                window,
-                                                cx,
-                                            );
+                                            this.open_external_video(watch_url.clone(), watch_src.clone(), true, window, cx);
                                         })),
                                 )
-                                .child(match status {
-                                    DiscoverItemStatus::InLibrary => {
-                                        Button::new(SharedString::from(format!("{key_tag}-save")))
-                                            .ghost()
-                                            .small()
-                                            .disabled(true)
-                                            .icon(Icon::new(Lucide::Check).text_color(rgb(ACCENT)))
-                                            .label("In library")
-                                    }
-                                    DiscoverItemStatus::Adding => {
-                                        Button::new(SharedString::from(format!("{key_tag}-save")))
-                                            .ghost()
-                                            .small()
-                                            .disabled(true)
-                                            .label("Adding…")
-                                    }
-                                    DiscoverItemStatus::Available => {
-                                        Button::new(SharedString::from(format!("{key_tag}-save")))
-                                            .ghost()
-                                            .small()
-                                            .icon(Icon::new(Lucide::Download))
-                                            .label("Save")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.add_discover_item_to_library(save_item.clone(), None, cx);
-                                            }))
-                                    }
-                                }),
+                                .child(self.render_discover_save_button(
+                                    format!("{key_tag}-save"), item, Some(Lucide::Download), "Save", "Adding…", true, cx,
+                                )),
                         )
                     }),
             )

@@ -14,15 +14,13 @@ use serde_json::{Value, json};
 use crate::api::run_blocking;
 use crate::app::{PearTube, Screen};
 use crate::external_api::{
-    DEBRID_PROVIDERS, DebridProviderView, ExternalCapabilities, ExternalConfig, INDEXER_TYPES,
-    IndexerView, MAX_RESOLUTIONS, USENET_BRIDGE_TYPES, UsenetServerView, debrid_label,
-    indexer_label,
+    DEBRID_PROVIDERS, ExternalCapabilities, ExternalConfig, INDEXER_TYPES,
+    KEEP_SECRET, MAX_RESOLUTIONS, USENET_BRIDGE_TYPES, debrid_label,
+    indexer_label, serialize_debrid_item, serialize_indexer_item, serialize_usenet_server,
 };
 use crate::list::format_bytes;
 use crate::settings_screen::{SettingsForm, card_section, inline_error};
 use crate::theme::{ACCENT, BG, BRAND_HOVER, DIM, WARN, divider};
-
-const KEEP_SECRET: &str = "__KEEP__";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ClearField {
@@ -216,45 +214,36 @@ impl ExternalSettingsState {
     }
 }
 
-fn serialize_debrid_item(d: &DebridProviderView) -> Value {
-    json!({
-        "id": d.id,
-        "type": d.provider_type,
-        "name": d.name,
-        "enabled": d.enabled,
-        "priority": d.priority,
-        "apiKey": KEEP_SECRET,
-        "baseUrl": d.base_url,
-        "autoClearQueue": d.auto_clear_queue,
-    })
-}
-
-fn serialize_indexer_item(ix: &IndexerView) -> Value {
-    json!({
-        "id": ix.id,
-        "type": ix.indexer_type,
-        "preset": ix.preset,
-        "name": ix.name,
-        "enabled": ix.enabled,
-        "priority": ix.priority,
-        "url": ix.url,
-        "apiKey": KEEP_SECRET,
-        "categories": ix.categories,
-    })
-}
-
-fn serialize_usenet_server(s: &UsenetServerView) -> Value {
-    json!({
-        "id": s.id,
-        "name": s.name,
-        "enabled": s.enabled,
-        "host": s.host,
-        "port": s.port,
-        "tls": s.tls,
-        "username": s.username,
-        "password": KEEP_SECRET,
-        "connections": s.connections,
-    })
+fn provider_item_row(
+    title: String,
+    meta: String,
+    test_id: String,
+    remove_id: String,
+    busy: bool,
+    on_test: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_remove: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    h_flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px_3()
+        .py_2()
+        .rounded(px(10.))
+        .bg(rgb(BG))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(div().text_xs().font_weight(FontWeight::MEDIUM).truncate().child(title))
+                .child(div().text_xs().text_color(rgb(DIM)).truncate().child(meta)),
+        )
+        .child(
+            h_flex()
+                .gap_1()
+                .child(Button::new(SharedString::from(test_id)).ghost().small().disabled(busy).label("Test").on_click(on_test))
+                .child(Button::new(SharedString::from(remove_id)).ghost().small().disabled(busy).label("Remove").on_click(on_remove)),
+        )
 }
 
 fn subheading(title: &'static str) -> Div {
@@ -851,47 +840,17 @@ impl PearTube {
                 let meta = format!(
                     "{} · {}",
                     debrid_label(&d.provider_type),
-                    if d.has_api_key { d.api_key_preview.clone() } else { "no key".into() }
+                    if d.has_api_key { d.api_key_preview } else { "no key".into() }
                 );
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(10.))
-                    .bg(rgb(BG))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().text_xs().font_weight(FontWeight::MEDIUM).truncate().child(d.name))
-                            .child(div().text_xs().text_color(rgb(DIM)).truncate().child(meta)),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                Button::new(SharedString::from(format!("ext-debrid-test-{i}")))
-                                    .ghost()
-                                    .small()
-                                    .disabled(busy)
-                                    .label("Test")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.test_external_target("debrid", Some(id_test.clone()), None, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("ext-debrid-rm-{i}")))
-                                    .ghost()
-                                    .small()
-                                    .disabled(busy)
-                                    .label("Remove")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.remove_debrid_provider(id_rm.clone(), window, cx);
-                                    })),
-                            ),
-                    )
+                provider_item_row(
+                    d.name,
+                    meta,
+                    format!("ext-debrid-test-{i}"),
+                    format!("ext-debrid-rm-{i}"),
+                    busy,
+                    cx.listener(move |this, _, _, cx| this.test_external_target("debrid", Some(id_test.clone()), None, cx)),
+                    cx.listener(move |this, _, window, cx| this.remove_debrid_provider(id_rm.clone(), window, cx)),
+                )
             }))
             .child(
                 h_flex().gap_1p5().flex_wrap().children(DEBRID_PROVIDERS.iter().map(|&(id, lbl)| {
@@ -943,45 +902,15 @@ impl PearTube {
                 } else {
                     format!("{} · {}", indexer_label(&ix.indexer_type), ix.url)
                 };
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(10.))
-                    .bg(rgb(BG))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().text_xs().font_weight(FontWeight::MEDIUM).truncate().child(ix.name))
-                            .child(div().text_xs().text_color(rgb(DIM)).truncate().child(meta)),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                Button::new(SharedString::from(format!("ext-ix-test-{i}")))
-                                    .ghost()
-                                    .small()
-                                    .disabled(busy)
-                                    .label("Test")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.test_external_target("indexer", Some(id_test.clone()), None, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("ext-ix-rm-{i}")))
-                                    .ghost()
-                                    .small()
-                                    .disabled(busy)
-                                    .label("Remove")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.remove_indexer(id_rm.clone(), window, cx);
-                                    })),
-                            ),
-                    )
+                provider_item_row(
+                    ix.name,
+                    meta,
+                    format!("ext-ix-test-{i}"),
+                    format!("ext-ix-rm-{i}"),
+                    busy,
+                    cx.listener(move |this, _, _, cx| this.test_external_target("indexer", Some(id_test.clone()), None, cx)),
+                    cx.listener(move |this, _, window, cx| this.remove_indexer(id_rm.clone(), window, cx)),
+                )
             }))
             .child(
                 h_flex().gap_1p5().flex_wrap().children(INDEXER_TYPES.iter().map(|&(id, lbl)| {
@@ -1034,45 +963,15 @@ impl PearTube {
                     if s.tls { "TLS" } else { "Plain" },
                     if s.has_password { "auth set" } else { "no pass" }
                 );
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(10.))
-                    .bg(rgb(BG))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().text_xs().font_weight(FontWeight::MEDIUM).truncate().child(s.name))
-                            .child(div().text_xs().text_color(rgb(DIM)).truncate().child(meta)),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                Button::new(SharedString::from(format!("ext-nntp-test-{i}")))
-                                    .ghost()
-                                    .small()
-                                    .disabled(busy)
-                                    .label("Test")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.test_external_target("usenet", Some(id_test.clone()), None, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("ext-nntp-rm-{i}")))
-                                    .ghost()
-                                    .small()
-                                    .disabled(busy)
-                                    .label("Remove")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.remove_usenet_server(id_rm.clone(), window, cx);
-                                    })),
-                            ),
-                    )
+                provider_item_row(
+                    s.name,
+                    meta,
+                    format!("ext-nntp-test-{i}"),
+                    format!("ext-nntp-rm-{i}"),
+                    busy,
+                    cx.listener(move |this, _, _, cx| this.test_external_target("usenet", Some(id_test.clone()), None, cx)),
+                    cx.listener(move |this, _, window, cx| this.remove_usenet_server(id_rm.clone(), window, cx)),
+                )
             }))
             .child(
                 h_flex()

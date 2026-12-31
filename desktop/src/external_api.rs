@@ -1272,6 +1272,49 @@ impl ApiClient {
     }
 }
 
+pub const KEEP_SECRET: &str = "__KEEP__";
+
+pub fn serialize_debrid_item(d: &DebridProviderView) -> Value {
+    json!({
+        "id": d.id,
+        "type": d.provider_type,
+        "name": d.name,
+        "enabled": d.enabled,
+        "priority": d.priority,
+        "apiKey": KEEP_SECRET,
+        "baseUrl": d.base_url,
+        "autoClearQueue": d.auto_clear_queue,
+    })
+}
+
+pub fn serialize_indexer_item(ix: &IndexerView) -> Value {
+    json!({
+        "id": ix.id,
+        "type": ix.indexer_type,
+        "preset": ix.preset,
+        "name": ix.name,
+        "enabled": ix.enabled,
+        "priority": ix.priority,
+        "url": ix.url,
+        "apiKey": KEEP_SECRET,
+        "categories": ix.categories,
+    })
+}
+
+pub fn serialize_usenet_server(s: &UsenetServerView) -> Value {
+    json!({
+        "id": s.id,
+        "name": s.name,
+        "enabled": s.enabled,
+        "host": s.host,
+        "port": s.port,
+        "tls": s.tls,
+        "username": s.username,
+        "password": KEEP_SECRET,
+        "connections": s.connections,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

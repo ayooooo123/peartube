@@ -31,6 +31,7 @@ use crate::theme::{
     ACCENT, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, GLASS_BG, INK,
     PEARL, RING, WARN, art_edge, divider,
 };
+pub use crate::theme::badge_pill;
 
 pub const DISCOVER_LISTS: &[(&str, &str)] = &[
     ("top", "Top"),
@@ -47,18 +48,6 @@ pub fn focus_ring(focused: bool) -> Hsla {
     } else {
         transparent_black()
     }
-}
-
-pub fn badge_pill(text: impl Into<SharedString>, color: u32, bg: Hsla) -> Div {
-    div()
-        .px_2()
-        .py_0p5()
-        .rounded(px(6.))
-        .bg(bg)
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(color))
-        .child(text.into())
 }
 
 pub fn tv_poster_art(title: &str, badge: Option<&str>, poster: Option<Arc<RenderImage>>, w: f32, h: f32) -> Div {

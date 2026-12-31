@@ -6,23 +6,16 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::api::SuggestedSong;
 use crate::catalog::{Catalog, TrackRow, fold, is_saved, is_yt, monogram, sleeve_hash};
 use crate::personal_files::{load_file, save_file};
+use crate::playback::now_epoch_ms;
 use crate::worker::DATA_DIR;
 
 const MAX_RECENT_SONGS: usize = 36;
-
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
 
 fn starts_with_feat_keyword(s: &str) -> bool {
     let trimmed = s.trim_start();

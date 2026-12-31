@@ -18,7 +18,6 @@ mod video;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -50,7 +49,8 @@ use peartube::settings::{Settings, SourceSpec};
 use peartube::soundfont;
 use peartube::video_queue::{
     VideoQueueItem, VideoQueueSnapshot, VideoQueueSource, build_catalog_series_queue,
-    build_library_series_queue, extract_imdb_id, fisher_yates_shuffle, random_seed,
+    build_library_series_queue, clear_upcoming_items, enqueue_queue_item, extract_imdb_id,
+    find_local_series_tile, prepare_queue_start, remove_queue_item, shuffle_upcoming_items,
 };
 use peartube::worker::{
     AccountState, AccountSyncStatus, CastEntryMeta, DATA_DIR, Entry, Event as WorkerEvent, GlobalHit,
@@ -1386,20 +1386,7 @@ impl TvReceiverApp {
         if let Some((season, episode)) = ep_pos {
             let imdb_id = extract_imdb_id(&entry.id)
                 .or_else(|| ext_ctx.as_ref().and_then(|e| extract_imdb_id(&e.media_id)));
-            let local_tile = self
-                .catalog
-                .series
-                .iter()
-                .find(|t| {
-                    t.items.iter().any(|i| i.entry.key == entry.key || i.entry.id == entry.id)
-                        || imdb_id
-                            .as_deref()
-                            .is_some_and(|tt| t.imdb.as_deref().is_some_and(|ti| ti.eq_ignore_ascii_case(tt)))
-                        || (!entry.series_key.is_empty()
-                            && t.items.iter().any(|i| i.entry.series_key == entry.series_key))
-                })
-                .cloned();
-            if let Some(tile) = local_tile {
+            if let Some(tile) = find_local_series_tile(&self.catalog.series, &entry, imdb_id.as_deref()) {
                 let (items, start_idx) = build_library_series_queue(&tile, Some(&entry));
                 self.video_queue = items;
                 self.video_queue_index = Some(start_idx);
@@ -1434,12 +1421,7 @@ impl TvReceiverApp {
         if items.is_empty() || !self.may_start_film(cx) {
             return;
         }
-        let idx = if shuffle {
-            fisher_yates_shuffle(&mut items, random_seed());
-            0
-        } else {
-            start_idx.min(items.len() - 1)
-        };
+        let idx = prepare_queue_start(&mut items, start_idx, shuffle);
         self.video_queue = items;
         self.video_queue_index = Some(idx);
         self.video_queue_shuffle = shuffle;
@@ -1456,35 +1438,20 @@ impl TvReceiverApp {
         if !self.may_start_film(cx) {
             return;
         }
-        if self.video_queue.is_empty()
-            && self.playback_origin == PlaybackOrigin::LocalOrExternal
-            && let Some(cur) = self.active_entry.clone()
-        {
-            self.video_queue.push(VideoQueueItem::from_entry(cur));
-            self.video_queue_index = Some(0);
-            self.video_queue_shuffle = false;
-            if self.video_queue_label.is_empty() {
-                self.video_queue_label = "Up Next".into();
-            }
-        }
-        let label = item.display_label();
-        match self.video_queue_index {
-            Some(cur) if play_next => {
-                let pos = (cur + 1).min(self.video_queue.len());
-                self.video_queue.insert(pos, item);
-            }
-            None if play_next => self.video_queue.insert(0, item),
-            _ => self.video_queue.push(item),
-        }
-        if self.video_queue_label.is_empty() {
-            self.video_queue_label = "Up Next".into();
-        }
-        let upcoming = self.video_queue_snapshot().upcoming_count();
+        let active_entry = (self.video_queue.is_empty() && self.playback_origin == PlaybackOrigin::LocalOrExternal)
+            .then(|| self.active_entry.clone())
+            .flatten();
+        let (label, upcoming) = enqueue_queue_item(
+            &mut self.video_queue,
+            &mut self.video_queue_index,
+            &mut self.video_queue_shuffle,
+            &mut self.video_queue_label,
+            active_entry,
+            item,
+            play_next,
+        );
         self.set_notice(
-            format!(
-                "{} \"{label}\" ({upcoming} in queue).",
-                if play_next { "Playing next:" } else { "Queued" }
-            ),
+            format!("{} \"{label}\" ({upcoming} in queue).", if play_next { "Playing next:" } else { "Queued" }),
             cx,
         );
         self.prewarm_next_queued_video(cx);
@@ -1535,36 +1502,23 @@ impl TvReceiverApp {
     }
 
     pub(crate) fn remove_from_video_queue(&mut self, idx: usize, cx: &mut Context<Self>) {
-        if idx >= self.video_queue.len() || self.video_queue_index == Some(idx) {
+        if !remove_queue_item(&mut self.video_queue, &mut self.video_queue_index, idx) {
             return;
-        }
-        self.video_queue.remove(idx);
-        if let Some(cur) = self.video_queue_index
-            && idx < cur
-        {
-            self.video_queue_index = Some(cur - 1);
         }
         self.prewarm_next_queued_video(cx);
         cx.notify();
     }
 
     pub(crate) fn shuffle_upcoming_video_queue(&mut self, cx: &mut Context<Self>) {
-        let start = self.video_queue_index.map_or(0, |cur| cur + 1);
-        if start + 1 >= self.video_queue.len() {
+        if !shuffle_upcoming_items(&mut self.video_queue, self.video_queue_index, &mut self.video_queue_shuffle) {
             return;
         }
-        fisher_yates_shuffle(&mut self.video_queue[start..], random_seed());
-        self.video_queue_shuffle = true;
         self.prewarm_next_queued_video(cx);
         cx.notify();
     }
 
     pub(crate) fn clear_upcoming_video_queue(&mut self, cx: &mut Context<Self>) {
-        match self.video_queue_index {
-            Some(cur) => self.video_queue.truncate(cur + 1),
-            None => self.video_queue.clear(),
-        }
-        self.video_queue_shuffle = false;
+        clear_upcoming_items(&mut self.video_queue, self.video_queue_index, &mut self.video_queue_shuffle);
         cx.notify();
     }
 
@@ -3803,45 +3757,9 @@ impl Render for TvReceiverApp {
     }
 }
 
-fn app_data_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("PEARTUBE_STORAGE")
-        && !dir.is_empty()
-    {
-        return Some(PathBuf::from(dir));
-    }
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join("Library/Application Support/PearTubeReceiver"))
-}
-
-fn bundle_of(exe: &Path) -> Option<&Path> {
-    exe.ancestors().find(|p| p.extension().is_some_and(|ext| ext == "app"))
-}
-
-fn hold_single_instance() -> Option<std::fs::File> {
-    let dir = app_data_dir()?;
-    let _ = std::fs::create_dir_all(&dir);
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join("instance.lock"))
-        .ok()?;
-    match file.try_lock() {
-        Ok(()) => Some(file),
-        Err(_) => {
-            if let Ok(exe) = std::env::current_exe()
-                && let Some(bundle) = bundle_of(&exe)
-            {
-                let _ = std::process::Command::new("open").arg("-a").arg(bundle).status();
-            }
-            None
-        }
-    }
-}
-
 fn main() {
     set_app_dir_name("PearTubeReceiver");
-    let _instance_lock = match hold_single_instance() {
+    let _instance_lock = match peartube::update::hold_single_instance("PearTubeReceiver") {
         Some(lock) => lock,
         None => return,
     };

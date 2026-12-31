@@ -6,15 +6,21 @@ import Autobee from 'autobee'
 import Corestore from 'corestore'
 import CoreStorage from 'hypercore-storage'
 import b4a from 'b4a'
-import { existsSync, statfsSync } from 'node:fs'
+import { statfsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { makeApply, makeIsTrusted } from '../apply.js'
 import { HEX64, decodeOp, isSystemViewKey } from '../protocol.js'
+import { publishState, untilMayPublish } from './admission.js'
 import { LOCAL_DB_CF } from './local-db.js'
 import {
+  OLD_READ_LIMITS,
   WORKLET_READ_STORAGE_OPTS,
   dirBytes,
+  discoverCandidateChannels,
   entryFingerprint,
+  hasStore,
+  isUnreadable,
+  noteFailure,
   readLegacyIdentity,
   readMarker,
   readPrimaryAnnounceHistory,
@@ -22,7 +28,8 @@ import {
   readStoreStamp,
   saveMarkerOrHistory,
   sortTitles,
-  streamCoreRange
+  streamCoreRange,
+  within
 } from './migrate-helpers.js'
 import { readsStorageFormat } from './storage-format.js'
 import { logger } from '#logger'
@@ -30,61 +37,12 @@ import { logger } from '#logger'
 // Space a copy leaves free: the store still needs room for its log and its compaction.
 const COPY_FREE_MARGIN = 512 * 1024 * 1024
 
-// `own`: this device made the channel. An older build also kept the channel of another person under `tracker`.
-async function discoverCandidateChannels(store, foundedKeys, primaryKey) {
-  const found = []
-  const seen = new Set()
-  const add = (nsName, keyHex, own = true) => {
-    if (!HEX64.test(keyHex) || keyHex === primaryKey || seen.has(keyHex)) return
-    seen.add(keyHex)
-    found.push({ nsName, keyHex, own })
-  }
-
-  for (const foundedHex of foundedKeys) {
-    if (!HEX64.test(foundedHex) || foundedHex === primaryKey || seen.has(foundedHex)) continue
-    for (const nsName of ['tracker', `channel:${foundedHex}`]) {
-      const ns = store.namespace(nsName)
-      const core = ns.get({ key: b4a.from(foundedHex, 'hex'), active: false })
-      try {
-        await core.ready()
-        if (core.length > 0) add(nsName, foundedHex)
-      } finally {
-        await core.close().catch(() => {})
-        await ns.close().catch(() => {})
-      }
-      if (seen.has(foundedHex)) break
-    }
-  }
-
-  const legacyNs = store.namespace('tracker')
-  const probe = legacyNs.get({ name: 'local', active: false })
-  try {
-    await probe.ready()
-    const ref = await probe.getUserData('referrer')
-    if (ref) add('tracker', b4a.toString(ref, 'hex'), b4a.equals(ref, probe.key))
-    else if (probe.length > 0) add('tracker', b4a.toString(probe.key, 'hex'))
-  } finally {
-    await probe.close().catch(() => {})
-    await legacyNs.close().catch(() => {})
-  }
-
-  const guestNs = store.namespace('channel:guest')
-  const guestProbe = guestNs.get({ name: 'local', active: false })
-  try {
-    await guestProbe.ready()
-    if (guestProbe.length > 0) add('channel:guest', b4a.toString(guestProbe.key, 'hex'))
-  } finally {
-    await guestProbe.close().catch(() => {})
-    await guestNs.close().catch(() => {})
-  }
-
-  return found
-}
-
-async function viewAnnounces(bee) {
+async function viewAnnounces(bee, { step, entry } = {}) {
   const ops = []
-  await bee.update()
-  for await (const node of bee.view.createReadStream()) {
+  await within(bee.update(), step)
+  const nodes = bee.view.createReadStream()[Symbol.asyncIterator]()
+  for (let next; !(next = await within(nodes.next(), entry)).done;) {
+    const node = next.value
     const k = b4a.toString(node.key)
     if (isSystemViewKey(k) || k.startsWith('source/')) continue
     const op = decodeOp(node.value)
@@ -93,7 +51,7 @@ async function viewAnnounces(bee) {
   return ops
 }
 
-async function readChannelAnnounces(store, nsName, keyHex) {
+async function readChannelAnnounces(store, nsName, keyHex, limits = {}) {
   const ns = store.namespace(nsName)
   const bee = new Autobee(ns, b4a.from(keyHex, 'hex'), {
     apply: makeApply(() => keyHex),
@@ -101,10 +59,11 @@ async function readChannelAnnounces(store, nsName, keyHex) {
     isTrusted: makeIsTrusted(() => keyHex)
   })
   try {
-    await bee.ready()
-    return await viewAnnounces(bee)
+    await within(bee.ready(), limits.step)
+    return await viewAnnounces(bee, limits)
   } finally {
-    await bee.close().catch(() => {})
+    // The close waits for an open that waits for a block. Only the close of the store ends that one.
+    await within(bee.close(), limits.entry).catch(() => {})
     await ns.close().catch(() => {})
   }
 }
@@ -156,8 +115,13 @@ async function migrateSameStore(ctx, existing, migratedChannels) {
         continue
       }
       try {
-        const adopted = await ctx.blobs.adoptOwned(op)
-        if (!adopted) {
+        const state = await publishState(ctx)
+        const open = state === 'open'
+        // Only a title that this device can adopt waits for the admission.
+        if (!open && (await ctx.blobs.canAdopt(op))) {
+          return { zeroCopy, skipped, hadFailure, errors, stop: state }
+        }
+        if (!open || !(await ctx.blobs.adoptOwned(op))) {
           channelComplete = false
           skipped++
           continue
@@ -232,10 +196,13 @@ async function copyEntryFromLegacyStore(ctx, oldStore, op) {
 
 // Copies the user's own titles out of an old store folder. A folder whose own format this engine cannot read (a newer
 // engine's, or an unreadable marker) is left as found, like another account's folder: never scanned or marked.
-async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, force) {
+// `stop`: why the run already stopped. The folder is then only read.
+async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, { force, stop }) {
   const report = { copied: 0, skipped: 0, complete: false, errors: [] }
   if (!readsStorageFormat(legacyDir)) return report
   const marker = readMarker(legacyDir, ctx.channel.primaryKey)
+  // What a stopped copy keeps: `force` forgets it only for a copy that goes on.
+  const before = { ...marker, titles: [...marker.titles] }
   if (force) {
     marker.finished = false
     marker.result = null
@@ -246,7 +213,7 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
   if (marker.finished) return { ...report, complete: true }
 
   const csDir = join(legacyDir, 'corestore')
-  if (!existsSync(csDir)) return report
+  if (!hasStore(csDir)) return report
 
   // Opening a store writes in it, so a full disk stops here.
   if (freeDiskBytes(ctx.opts.storage) < COPY_FREE_MARGIN) {
@@ -254,25 +221,37 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
     return report
   }
 
-  const v2Log = marker.legacyV2 ? await readPrimaryAnnounceHistory(ctx) : null
+  // A marker write that failed before this start left the same history beside the active store.
+  const history = readReclaimHistory(ctx.opts.storage, ctx.channel.primaryKey)
+
+  // A version 3 marker with `checkLog` waits for a complete log. A real version 2 marker does not: its new titles are
+  // then listed as unknown.
+  const waits = marker.legacyV2 && marker.version !== 2
+  let v2Log = null
+  try {
+    if (marker.legacyV2) v2Log = await readPrimaryAnnounceHistory(ctx)
+  } catch (err) {
+    if (!waits) throw err
+  }
+  if (waits && !v2Log?.complete) {
+    report.errors.push('the channel log is not complete, so an old folder waits for a later start')
+    return report
+  }
 
   const { founded, formerFounded, errors } = readLegacyIdentity(legacyDir)
   report.errors.push(...errors)
-  const oldStore = new Corestore(
-    new CoreStorage(
-      csDir,
-      ctx.opts.worklet
-        ? { ...WORKLET_READ_STORAGE_OPTS, columnFamilies: [LOCAL_DB_CF] }
-        : { columnFamilies: [LOCAL_DB_CF] }
-    )
+  const oldStorage = new CoreStorage(
+    csDir,
+    ctx.opts.worklet
+      ? { ...WORKLET_READ_STORAGE_OPTS, columnFamilies: [LOCAL_DB_CF] }
+      : { columnFamilies: [LOCAL_DB_CF] }
   )
+  const oldStore = new Corestore(oldStorage)
   // Clear prior result/store before any mid-copy checkpoint write so an interrupted rescan stays unfinished.
   marker.result = null
   marker.store = null
   const { titles } = marker
-  // A marker write that failed before this start left the same history beside the active store. Take it in: its
-  // titles were in the library, so one that the user deleted is not copied back.
-  const history = readReclaimHistory(ctx.opts.storage, ctx.channel.primaryKey)
+  // The titles of the history were in the library, so one that the user deleted is not copied back.
   for (const fp of history.titles) titles.add(fp)
   const channels = new Set() // the channels of this device, whose follow can go
   const unclean = new Set() // channels with a title that stays only in the old folder
@@ -304,17 +283,34 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
       if (own) channels.add(keyHex)
       let ops
       try {
-        ops = await readChannelAnnounces(oldStore, nsName, keyHex)
+        ops = await readChannelAnnounces(oldStore, nsName, keyHex, OLD_READ_LIMITS)
       } catch (err) {
-        report.errors.push(
-          `legacy channel ${keyHex.slice(0, 12)} read failed: ${err?.message || err}`
-        )
+        noteFailure(report, `legacy channel ${keyHex.slice(0, 12)} read failed`, err)
         continue
       }
       await sortTitles(oldStore, keyHex, ops, existing, work)
     }
     report.skipped = work.skipped
+    let state = stop
+    if (!state && plan.some(({ fp }) => !titles.has(fp))) state = await publishState(ctx)
+    if (state && state !== 'open') {
+      // The user can delete a title before the admission, and a later run must know that the library had it. The
+      // marker still asks for the channel log, and the folder stays unfinished.
+      const saved = new Set([...before.titles, ...history.titles])
+      const seen = [...titles].filter((fp) => !unknown.has(fp))
+      const known = new Set([...saved, ...seen])
+      if (!before.finished && known.size > saved.size) {
+        const kept = { ...marker, legacyV2: before.legacyV2, titles: known }
+        // A refused write leaves the old marker, so only what this scan saw goes beside the active store. A `force`
+        // that goes on after the admission reads that list, and would skip the titles that it must forget.
+        const err = saveMarkerOrHistory(kept, ctx.opts.storage, { titles: seen })
+        if (err) noteFailure(report, `legacy dir ${legacyDir}`, err)
+      }
+      return { ...report, stop: state }
+    }
 
+    // The whole folder was read with the channel log. Until then each marker save asks for the log again.
+    if (!ctx.life.closing && report.errors.length === 0) marker.legacyV2 = false
     // Saved before the first copy, so a title that the user deletes during the copy is known. It runs also when
     // every title is in the library already: that is the same knowledge, and a refused write must keep it.
     if (work.unsaved) {
@@ -369,11 +365,14 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
       }
     }
   } catch (err) {
-    report.errors.push(`legacy dir ${legacyDir}: ${err?.message || err}`)
+    noteFailure(report, `legacy dir ${legacyDir}`, err)
   } finally {
-    await oldStore.close().catch((err) => {
-      logger.debug('legacy corestore close failed:', err?.message || err)
-    })
+    // A Corestore that failed to open leaves its storage open, and a second run would then find the folder locked.
+    for (const part of [oldStore, oldStorage]) {
+      await part.close().catch((err) => {
+        logger.debug('legacy corestore close failed:', err?.message || err)
+      })
+    }
   }
   if (finish && !ctx.life.closing) {
     // Take the store stamp only after oldStore.close() finishes: opening/closing a store writes inside corestore/.
@@ -387,7 +386,7 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
     marker.store = stamp?.hash || null
     const err = saveMarkerOrHistory(marker, ctx.opts.storage, { titles: [...titles] })
     if (err) {
-      report.errors.push(`legacy dir ${legacyDir}: ${err?.message || err}`)
+      noteFailure(report, `legacy dir ${legacyDir}`, err)
     } else {
       report.complete = finish.unmigrated === 0 && marker.store !== null
       for (const keyHex of channels) if (!unclean.has(keyHex)) migratedChannels.add(keyHex)
@@ -412,11 +411,12 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
 async function importFollowsOnce(ctx, dir, importDiscoverFollows) {
   if (!readsStorageFormat(dir) || !isActiveAccountDir(ctx, dir)) return
   if (typeof importDiscoverFollows !== 'function') return
-  const marker = readMarker(dir, ctx.channel.primaryKey)
-  if (marker.follows) return
-  const history = readReclaimHistory(ctx.opts.storage, ctx.channel.primaryKey)
-  if (history.follows.has(dir)) return
   try {
+    const marker = readMarker(dir, ctx.channel.primaryKey)
+    if (marker.follows) return
+    const history = readReclaimHistory(ctx.opts.storage, ctx.channel.primaryKey)
+    // After a close the host's Discover list can be another account's. No await may come between this and the import.
+    if (ctx.life.closing || history.follows.has(dir)) return
     marker.follows = (await importDiscoverFollows(dir)) === true
     if (!marker.follows) return
     const err = saveMarkerOrHistory(marker, ctx.opts.storage, { follows: [dir] })
@@ -465,11 +465,10 @@ function isActiveAccountDir(ctx, dir) {
 export function createMigrator(ctx) {
   let inflight = null
 
-  async function migrateLocalLibrary({
-    legacyDirs = [],
-    cleanupGhosts = true,
-    force = false
-  } = {}) {
+  // A copy stores the bytes of a title first and publishes them after that. A device that may not publish yet would
+  // wait there, and each start would store the title again. So the run stops before the first title that it would
+  // copy, only reads the folders that are left, and answers with the reason in `stop` (see publishState).
+  async function run({ legacyDirs = [], cleanupGhosts = true, force = false } = {}) {
     if (inflight) return inflight
     inflight = (async () => {
       if (ctx.life.closing)
@@ -485,6 +484,7 @@ export function createMigrator(ctx) {
       let copied = 0
       let skipped = same.skipped
       let hadFailure = same.hadFailure
+      let { stop = null } = same
       const errors = [...same.errors]
       const dirs = []
 
@@ -495,7 +495,18 @@ export function createMigrator(ctx) {
         const absDir = resolve(String(rawDir))
         if (seenDirs.has(absDir)) continue
         seenDirs.add(absDir)
-        const res = await migrateLegacyDir(ctx, absDir, existing, migratedChannels, force)
+        const how = { force, stop }
+        const res = await migrateLegacyDir(ctx, absDir, existing, migratedChannels, how).catch(
+          (err) => {
+            // A marker or history that cannot be read now leaves this folder for the next start. After a stop, an
+            // error of this folder must not hide the reason of the stop.
+            const unread = isUnreadable(err)
+            if (!stop && !unread) throw err
+            const errors = [`legacy dir ${absDir}: ${err?.message || err}`]
+            return { copied: 0, skipped: 0, complete: false, errors, unread }
+          }
+        )
+        stop ||= res.stop
         copied += res.copied
         skipped += res.skipped
         if (res.errors.length > 0) {
@@ -503,11 +514,11 @@ export function createMigrator(ctx) {
           errors.push(...res.errors)
           for (const reason of res.errors) logger.warn('old folder copy not finished:', reason)
         }
-        dirs.push({ dir: absDir, complete: res.complete })
+        dirs.push({ dir: absDir, complete: res.complete, ...(res.unread && { unread: true }) })
       }
 
       const cleanedSources =
-        cleanupGhosts && !hadFailure && !ctx.life.closing
+        cleanupGhosts && !hadFailure && !stop && !ctx.life.closing
           ? await cleanupGhostSources(ctx, migratedChannels)
           : []
       const migrated = same.zeroCopy + copied
@@ -520,7 +531,8 @@ export function createMigrator(ctx) {
         failed: errors.length,
         errors,
         cleanedSources,
-        dirs
+        dirs,
+        ...(stop ? { stop } : {})
       }
     })().finally(() => {
       inflight = null
@@ -528,14 +540,28 @@ export function createMigrator(ctx) {
     return inflight
   }
 
+  // Waits for the admission outside the shared run, which a reclaim joins and must not wait for.
+  async function migrateLocalLibrary(opts) {
+    let res = await run(opts)
+    while (res.stop) {
+      await untilMayPublish(ctx, res.stop)
+      res = await run(opts)
+    }
+    return res
+  }
+
   // Older installs left whole store folders behind. Copies the user's titles and follows out of each. No folder is
   // ever deleted: it can hold user data that no engine copies. `kept` and `keptBytes` tell what stays on disk.
+  // It never waits for the admission: it imports the follows, and a later start copies the titles.
   async function reclaimLegacyStorage({ legacyDirs = [], importDiscoverFollows = null } = {}) {
-    const res = await migrateLocalLibrary({ legacyDirs, cleanupGhosts: true })
+    const res = await run({ legacyDirs, cleanupGhosts: true })
+    if (res.stop) {
+      logger.warn('old titles not copied: this device may not publish in its channel now')
+    }
     const dirs = res.dirs || []
     let keptBytes = 0
-    for (const { dir } of dirs) {
-      await importFollowsOnce(ctx, dir, importDiscoverFollows)
+    for (const { dir, unread } of dirs) {
+      if (!unread) await importFollowsOnce(ctx, dir, importDiscoverFollows)
       keptBytes += dirBytes(dir)
     }
     return { migrated: res.migrated, removed: 0, freedBytes: 0, kept: dirs.length, keptBytes }

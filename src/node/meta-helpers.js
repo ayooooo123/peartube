@@ -23,10 +23,10 @@ export const pad5 = (n) => String(n).padStart(5, '0')
 export const isRemovableKey = (k) =>
   k.startsWith('card/') || k.startsWith('detail/') || k.startsWith('art/') || k.startsWith('shard/')
 
-export function withTimeout(promise, ms) {
+export function withTimeout(promise, ms, message = 'Metadata read timed out') {
   let timer = null
   const limit = new Promise((_resolve, reject) => {
-    timer = setTimeout(() => reject(new Error('Metadata read timed out')), ms)
+    timer = setTimeout(() => reject(new Error(message)), ms)
     timer.unref?.()
   })
   return Promise.race([promise, limit]).finally(() => clearTimeout(timer))

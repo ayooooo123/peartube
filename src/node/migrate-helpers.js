@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { lstatSync, readdirSync } from 'node:fs'
+import { lstatSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { decodeOplog } from 'autobee/lib/encoding.js'
 import b4a from 'b4a'
@@ -9,6 +9,7 @@ import { normalizeMnemonic, validateMnemonic } from '../mnemonic.js'
 import { seedHexFromMnemonic } from './identity.js'
 import { HEX64, decodeOp, str } from '../protocol.js'
 import { clearStateFileBlock, readJsonState, writeJsonState } from '../state-file.js'
+import { withTimeout } from './meta-helpers.js'
 import { logger } from '#logger'
 
 const VAULT_VERSION = 1
@@ -151,13 +152,54 @@ export function readStoreStamp(dir) {
   return { hash: hashStoreEntries(entries), maxMtimeMs }
 }
 
+export const isUnreadable = (err) => err?.code === 'STATE_FILE_UNREADABLE'
+
+// Adds an error to the report of an old folder. After a file that could not be read, the run may not import the
+// follows of the folder either.
+export function noteFailure(report, what, err) {
+  report.errors.push(`${what}: ${err?.message || err}`)
+  if (isUnreadable(err)) report.unread = true
+}
+
+// The store of an old folder has no peers, so a block that it lacks never comes: each step of a read there must end.
+// `entry` is for each entry, so a long list has the time that it needs.
+export const OLD_READ_LIMITS = { step: 5 * 60_000, entry: 60_000 }
+export const within = (read, ms) => (ms ? withTimeout(read, ms, 'the read took too long') : read)
+
+// False only when the old folder has no store. A check that failed is no answer, like a record that cannot be read.
+export function hasStore(csDir) {
+  try {
+    statSync(csDir)
+    return true
+  } catch (err) {
+    if (err?.code === 'ENOENT') return false
+    throw Object.assign(err, { code: 'STATE_FILE_UNREADABLE' })
+  }
+}
+
+// A marker or a history. Null when the file is not there or is damaged. Throws when the read failed: such a file can
+// name titles that the user deleted, so it must not count as empty, and its write block stays until a good read.
+function readRecord(path) {
+  try {
+    return readJsonState(path, { quarantine: false })
+  } catch (err) {
+    if (isUnreadable(err)) throw err
+    logger.warn('damaged old folder record ignored:', err?.message || err)
+    clearStateFileBlock(path)
+    return null
+  }
+}
+
 // What the copy of an old folder into the channel `to` has done, saved in that folder. `finished` is true only when
 // the folder needs no scan on this start: v3 with `unmigrated === 0` and a matching post-close corestore stamp.
 // Every v3 marker keeps `titles` so a rescan never copies back a title the user deleted.
 // `follows` records whether the folder's Discover follows were imported.
+// `legacyV2`: a version 2 marker named no titles, so the channel log must be read before a copy. A version 3 marker
+// that is saved before the whole folder was read keeps that as `checkLog`.
 export function readMarker(dir, to) {
   const marker = {
     path: join(dir, `.migrated-to-${to.slice(0, 16)}`),
+    version: 0,
     to,
     result: null,
     store: null,
@@ -166,17 +208,13 @@ export function readMarker(dir, to) {
     finished: false,
     legacyV2: false
   }
-  let saved = null
-  try {
-    saved = readJsonState(marker.path, { quarantine: false })
-  } catch (err) {
-    logger.warn('migration marker read failed; rescanning:', err?.message || err)
-    clearStateFileBlock(marker.path)
-  }
+  const saved = readRecord(marker.path)
   if (saved?.to !== to) return marker
   const { version, copied = 0, locked = 0, unmigrated, missing = [] } = saved
   const current = version === MIGRATION_MARKER_VERSION
+  marker.version = version
   if (current) {
+    marker.legacyV2 = saved.checkLog === true
     if (Array.isArray(saved.titles)) {
       for (const fp of saved.titles) if (typeof fp === 'string') marker.titles.add(fp)
     }
@@ -188,7 +226,12 @@ export function readMarker(dir, to) {
         unmigrated,
         missing: Array.isArray(missing) ? missing : []
       }
-      if (unmigrated === 0 && typeof saved.store === 'string' && saved.store.length > 0) {
+      if (
+        !marker.legacyV2 &&
+        unmigrated === 0 &&
+        typeof saved.store === 'string' &&
+        saved.store.length > 0
+      ) {
         const stamp = readStoreStamp(dir)
         if (stamp && stamp.hash === saved.store) {
           marker.store = saved.store
@@ -203,7 +246,7 @@ export function readMarker(dir, to) {
   return marker
 }
 
-export function saveMarker({ path, to, result, store, titles, follows }) {
+export function saveMarker({ path, to, result, store, titles, follows, legacyV2 }) {
   writeJsonState(
     path,
     {
@@ -213,7 +256,8 @@ export function saveMarker({ path, to, result, store, titles, follows }) {
       ...result,
       ...(result && result.unmigrated === 0 && store ? { store } : {}),
       titles: [...titles],
-      ...(follows ? { follows } : {})
+      ...(follows ? { follows } : {}),
+      ...(legacyV2 ? { checkLog: true } : {})
     },
     { mode: 0o600 }
   )
@@ -225,17 +269,8 @@ export function saveMarker({ path, to, result, store, titles, follows }) {
 const RECLAIM_HISTORY_FILE = '.reclaim-history.json'
 
 export function readReclaimHistory(storageDir, to) {
-  const empty = { titles: new Set(), follows: new Set() }
-  const path = join(storageDir, RECLAIM_HISTORY_FILE)
-  let saved = null
-  try {
-    saved = readJsonState(path, { quarantine: false })
-  } catch (err) {
-    logger.warn('reclaim history read failed; ignoring it:', err?.message || err)
-    clearStateFileBlock(path)
-    return empty
-  }
-  if (saved?.version !== 1 || saved?.to !== to) return empty
+  const saved = readRecord(join(storageDir, RECLAIM_HISTORY_FILE))
+  if (saved?.version !== 1 || saved?.to !== to) return { titles: new Set(), follows: new Set() }
   const strings = (list) =>
     new Set(Array.isArray(list) ? list.filter((v) => typeof v === 'string') : [])
   return { titles: strings(saved.titles), follows: strings(saved.follows) }
@@ -243,15 +278,16 @@ export function readReclaimHistory(storageDir, to) {
 
 // Writes the old folder's marker. When that folder refuses the write, keeps the same history beside the active store
 // instead, so a later start still knows which titles were in the library, and whose follows were imported.
+// Returns why the marker was not saved, or that the history cannot be read: it is then left as it is.
 export function saveMarkerOrHistory(marker, storageDir, keep) {
   try {
     saveMarker(marker)
     return null
   } catch (err) {
-    const history = readReclaimHistory(storageDir, marker.to)
-    for (const fp of keep.titles || []) history.titles.add(fp)
-    for (const dir of keep.follows || []) history.follows.add(dir)
     try {
+      const history = readReclaimHistory(storageDir, marker.to)
+      for (const fp of keep.titles || []) history.titles.add(fp)
+      for (const dir of keep.follows || []) history.follows.add(dir)
       writeJsonState(
         join(storageDir, RECLAIM_HISTORY_FILE),
         {
@@ -265,6 +301,7 @@ export function saveMarkerOrHistory(marker, storageDir, keep) {
       )
     } catch (err2) {
       logger.warn('reclaim history not saved:', err2?.message || err2)
+      if (isUnreadable(err2)) return err2
     }
     return err
   }
@@ -397,6 +434,57 @@ export function streamCoreRange(core, blob, isClosing) {
       }, cb)
     }
   })
+}
+
+// `own`: this device made the channel. An older build also kept the channel of another person under `tracker`.
+export async function discoverCandidateChannels(store, foundedKeys, primaryKey) {
+  const found = []
+  const seen = new Set()
+  const add = (nsName, keyHex, own = true) => {
+    if (!HEX64.test(keyHex) || keyHex === primaryKey || seen.has(keyHex)) return
+    seen.add(keyHex)
+    found.push({ nsName, keyHex, own })
+  }
+
+  for (const foundedHex of foundedKeys) {
+    if (!HEX64.test(foundedHex) || foundedHex === primaryKey || seen.has(foundedHex)) continue
+    for (const nsName of ['tracker', `channel:${foundedHex}`]) {
+      const ns = store.namespace(nsName)
+      const core = ns.get({ key: b4a.from(foundedHex, 'hex'), active: false })
+      try {
+        await core.ready()
+        if (core.length > 0) add(nsName, foundedHex)
+      } finally {
+        await core.close().catch(() => {})
+        await ns.close().catch(() => {})
+      }
+      if (seen.has(foundedHex)) break
+    }
+  }
+
+  const legacyNs = store.namespace('tracker')
+  const probe = legacyNs.get({ name: 'local', active: false })
+  try {
+    await probe.ready()
+    const ref = await probe.getUserData('referrer')
+    if (ref) add('tracker', b4a.toString(ref, 'hex'), b4a.equals(ref, probe.key))
+    else if (probe.length > 0) add('tracker', b4a.toString(probe.key, 'hex'))
+  } finally {
+    await probe.close().catch(() => {})
+    await legacyNs.close().catch(() => {})
+  }
+
+  const guestNs = store.namespace('channel:guest')
+  const guestProbe = guestNs.get({ name: 'local', active: false })
+  try {
+    await guestProbe.ready()
+    if (guestProbe.length > 0) add('channel:guest', b4a.toString(guestProbe.key, 'hex'))
+  } finally {
+    await guestProbe.close().catch(() => {})
+    await guestNs.close().catch(() => {})
+  }
+
+  return found
 }
 
 // Bytes of regular files under `dir`, never following links.

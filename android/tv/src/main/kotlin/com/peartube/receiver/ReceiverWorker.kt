@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.Environment
 import android.os.PowerManager
 import android.os.StatFs
+import android.util.Log
 import com.peartube.app.AccountState
 import com.peartube.app.AccountSyncStatus
 import com.peartube.app.CastStatus
@@ -835,38 +836,28 @@ class ReceiverWorker(
                     Intent(appContext, ReceiverActivity::class.java)
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
                 )
-            }
+            }.onFailure { err -> Log.w("PearTubeTV", "wakeActivityForCast failed: ${err.message}") }
         }
     }
 
-    /** Lists mounted external `peer-seed` directories without creating new ones (for legacy identity probing). */
-    fun listExternalPeerStorageDirs(): List<File> {
-        val candidates = buildList {
-            runCatching { appContext.getExternalFilesDirs(null) }.getOrNull()?.filterNotNull()?.let(::addAll)
-            runCatching { appContext.externalMediaDirs }.getOrNull()?.filterNotNull()?.let(::addAll)
-        }
-        return buildList {
-            for (base in candidates) {
-                val state = runCatching { Environment.getExternalStorageState(base) }.getOrDefault("")
-                if (state != Environment.MEDIA_MOUNTED) continue
-                val dir = File(base, "peer-seed")
-                if (dir.isDirectory) add(dir)
-            }
-        }
+    private fun mountedExternalBases(): List<File> = buildList {
+        runCatching { appContext.getExternalFilesDirs(null) }.getOrNull()?.filterNotNull()?.let(::addAll)
+        @Suppress("DEPRECATION")
+        runCatching { appContext.externalMediaDirs }.getOrNull()?.filterNotNull()?.let(::addAll)
+    }.filter { base ->
+        runCatching { Environment.getExternalStorageState(base) }.getOrDefault("") == Environment.MEDIA_MOUNTED
     }
+
+    /** Lists mounted external `peer-seed` directories without creating new ones (for legacy identity probing). */
+    fun listExternalPeerStorageDirs(): List<File> =
+        mountedExternalBases().map { File(it, "peer-seed") }.filter { it.isDirectory }
 
     /** Picks the mounted external SSD / expanded volume with the most free space for P2P seed storage. */
     fun pickPeerStorageDir(): File {
         val internal = File(appContext.noBackupFilesDir, "cast").apply { mkdirs() }
         var bestDir = internal
         var bestAvail = runCatching { StatFs(internal.path).availableBytes }.getOrDefault(0L)
-        val candidates = buildList {
-            runCatching { appContext.getExternalFilesDirs(null) }.getOrNull()?.filterNotNull()?.let(::addAll)
-            runCatching { appContext.externalMediaDirs }.getOrNull()?.filterNotNull()?.let(::addAll)
-        }
-        for (base in candidates) {
-            val state = runCatching { Environment.getExternalStorageState(base) }.getOrDefault("")
-            if (state != Environment.MEDIA_MOUNTED) continue
+        for (base in mountedExternalBases()) {
             val dir = File(base, "peer-seed")
             if (!runCatching { dir.mkdirs(); dir.isDirectory && dir.canWrite() }.getOrDefault(false)) continue
             val avail = runCatching { StatFs(dir.path).availableBytes }.getOrDefault(0L)
@@ -888,17 +879,7 @@ class ReceiverWorker(
         guest: Boolean = false,
         storageDirOverride: String? = null,
         skipAutoMigrate: Boolean = false,
-    ): TvReceiverInfo = session.ensureStarted(
-        name = name,
-        openAuth = openAuth,
-        settings = settings,
-        vaultKey = vaultKey,
-        masterSeed = masterSeed,
-        forceRefreshStorage = forceRefreshStorage,
-        guest = guest,
-        storageDirOverride = storageDirOverride,
-        skipAutoMigrate = skipAutoMigrate,
-    )
+    ): TvReceiverInfo = session.ensureStarted(name, openAuth, settings, vaultKey, masterSeed, forceRefreshStorage, guest, storageDirOverride, skipAutoMigrate)
 
     suspend fun startNodeAndReceiver(
         settings: Settings,
@@ -911,18 +892,7 @@ class ReceiverWorker(
         keepCurrentStorage: Boolean = false,
         skipAutoMigrate: Boolean = false,
         shouldProceed: () -> Boolean = { true },
-    ): Pair<Status, TvReceiverInfo> = session.startNodeAndReceiver(
-        settings = settings,
-        name = name,
-        openAuth = openAuth,
-        masterSeed = masterSeed,
-        vaultKey = vaultKey,
-        guest = guest,
-        storageDirOverride = storageDirOverride,
-        keepCurrentStorage = keepCurrentStorage,
-        skipAutoMigrate = skipAutoMigrate,
-        shouldProceed = shouldProceed,
-    )
+    ): Pair<Status, TvReceiverInfo> = session.startNodeAndReceiver(settings, name, openAuth, masterSeed, vaultKey, guest, storageDirOverride, keepCurrentStorage, skipAutoMigrate, shouldProceed)
 
     suspend fun start(
         settings: Settings,
@@ -933,93 +903,40 @@ class ReceiverWorker(
         storageDirOverride: String? = null,
         keepCurrentStorage: Boolean = false,
         skipAutoMigrate: Boolean = false,
-    ): Status = session.start(
-        settings = settings,
-        masterSeed = masterSeed,
-        vaultKey = vaultKey,
-        useReceiverKey = useReceiverKey,
-        guest = guest,
-        storageDirOverride = storageDirOverride,
-        keepCurrentStorage = keepCurrentStorage,
-        skipAutoMigrate = skipAutoMigrate,
-    )
+    ): Status = session.start(settings, masterSeed, vaultKey, useReceiverKey, guest, storageDirOverride, keepCurrentStorage, skipAutoMigrate)
 
-    suspend fun normalizeSettings(raw: JSONObject, requireChannel: Boolean = false): Settings =
-        session.normalizeSettings(raw, requireChannel)
-
+    suspend fun normalizeSettings(raw: JSONObject, requireChannel: Boolean = false): Settings = session.normalizeSettings(raw, requireChannel)
     suspend fun status(): Status = session.status()
-
     suspend fun search(id: String? = null): List<Entry> = session.search(id)
-
-    suspend fun searchGlobal(query: String, id: String = "", cached: Boolean = false): List<GlobalHit> =
-        session.searchGlobal(query, id, cached)
-
+    suspend fun searchGlobal(query: String, id: String = "", cached: Boolean = false): List<GlobalHit> = session.searchGlobal(query, id, cached)
     suspend fun openUri(uri: String): OpenUriResult = session.openUri(uri)
-
     suspend fun focusSource(key: String) = session.focusSource(key)
-
     suspend fun identity(revealMnemonic: Boolean = false): IdentityInfo = session.identity(revealMnemonic)
-
     suspend fun ensureVault(): JSONObject = session.ensureVault()
-
     suspend fun migrateLocalLibrary(): JSONObject = session.migrateLocalLibrary()
-
-    suspend fun pairStart(
-        deviceName: String = "",
-        ttlMs: Long? = null,
-        mode: String = "inviter",
-    ): PairStatus = session.pairStart(deviceName = deviceName, ttlMs = ttlMs, mode = mode)
-
+    suspend fun pairStart(deviceName: String = "", ttlMs: Long? = null, mode: String = "inviter"): PairStatus = session.pairStart(deviceName, ttlMs, mode)
     suspend fun pairCancel(reason: String = "cancelled"): PairStatus = session.pairCancel(reason)
-
     suspend fun pairStatus(): PairStatus = session.pairStatus()
-
     suspend fun pairApprove(requestId: String): JSONObject = session.pairApprove(requestId)
-
-    suspend fun pairDeny(requestId: String, reason: String = "denied"): JSONObject =
-        session.pairDeny(requestId, reason)
-
-    suspend fun claimDevice(masterSeed: String = "", mnemonic: String = "", alias: String = ""): ClaimDeviceResult =
-        session.claimDevice(masterSeed, mnemonic, alias)
-
-    suspend fun generateRecoveryPhrase(wordCount: Int = 12): RecoveryPhraseDraft =
-        session.generateRecoveryPhrase(wordCount)
-
-    suspend fun renameWriter(writer: String, name: String) =
-        session.renameWriter(writer, name)
-
-    suspend fun revokeWriter(writer: String, purgeEntries: Boolean = false) =
-        session.revokeWriter(writer, purgeEntries)
-
+    suspend fun pairDeny(requestId: String, reason: String = "denied"): JSONObject = session.pairDeny(requestId, reason)
+    suspend fun claimDevice(masterSeed: String = "", mnemonic: String = "", alias: String = ""): ClaimDeviceResult = session.claimDevice(masterSeed, mnemonic, alias)
+    suspend fun generateRecoveryPhrase(wordCount: Int = 12): RecoveryPhraseDraft = session.generateRecoveryPhrase(wordCount)
+    suspend fun renameWriter(writer: String, name: String) = session.renameWriter(writer, name)
+    suspend fun revokeWriter(writer: String, purgeEntries: Boolean = false) = session.revokeWriter(writer, purgeEntries)
     suspend fun vaultStatus(): VaultStatus = session.vaultStatus()
-
-    suspend fun vaultSetup(params: JSONObject = JSONObject()): VaultSetupResult =
-        session.vaultSetup(params)
-
+    suspend fun vaultSetup(params: JSONObject = JSONObject()): VaultSetupResult = session.vaultSetup(params)
     suspend fun vaultUnlock(params: JSONObject): VaultUnlockResult = session.vaultUnlock(params)
-
     suspend fun vaultLock(): VaultStatus = session.vaultLock()
-
     suspend fun accountSyncStatus(): AccountSyncStatus = session.accountSyncStatus()
-
     suspend fun accountState(): AccountState = session.accountState()
-
     suspend fun accountPut(key: String, value: JSONObject): JSONObject = session.accountPut(key, value)
-
     suspend fun accountDelete(key: String): JSONObject = session.accountDelete(key)
-
     suspend fun removeEntry(key: String) = session.removeEntry(key)
-
     suspend fun clearCache(key: String? = null): Pair<Long, Long> = session.clearCache(key)
-
     suspend fun setCacheMax(bytes: Long): Long = session.setCacheMax(bytes)
-
     suspend fun setPlayerActive(active: Boolean) = session.setPlayerActive(active)
-
     suspend fun warm(key: String) = session.warm(key)
-
     suspend fun castStatus(): CastStatus = session.castStatus()
-
     suspend fun receiverStart(
         peerStorage: String? = null,
         name: String = "PearTube TV",
@@ -1029,9 +946,7 @@ class ReceiverWorker(
         masterSeed: String? = null,
         guest: Boolean = false,
     ): TvReceiverInfo = session.receiverStart(peerStorage, name, openAuth, settings, vaultKey, masterSeed, guest)
-
     suspend fun receiverReportState(state: JSONObject) = session.receiverReportState(state)
-
     suspend fun reportState(state: JSONObject) = session.reportState(state)
 
     internal val available: StateFlow<Boolean> get() = session.available

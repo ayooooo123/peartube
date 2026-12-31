@@ -554,6 +554,23 @@ test('follows sealed before a second setup still open after a lock, an unlock an
   assert.deepEqual(names(openFollows(restarted)), ['Creator One'])
 })
 
+// The JS engine keeps the last text that a regular expression matched, for as long as nothing else matches.
+test('a lock leaves neither the seed nor the vault key as the last matched text', (t) => {
+  const { identity } = openPlain(t)
+  const lastMatchAfterLock = () => {
+    identity.lockVault()
+    const last = RegExp.$_
+    return { seed: last === SEED, key: last === KEY }
+  }
+  const held = {}
+  identity.setupVault({ rawKeyHex: KEY })
+  held.setup = lastMatchAfterLock()
+  identity.unlockVault({ rawKeyHex: KEY })
+  held.unlock = lastMatchAfterLock()
+  const none = { seed: false, key: false }
+  assert.deepEqual(held, { setup: none, unlock: none })
+})
+
 test('a first setup answers each app as before', (t) => {
   const prf = { credentialId: 'Y3JlZC0x', saltHex: 'aa'.repeat(32), prfOutputHex: 'bb'.repeat(32) }
   const callers = {

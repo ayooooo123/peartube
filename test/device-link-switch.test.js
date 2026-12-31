@@ -111,7 +111,11 @@ const STARTS = {
   guest: () => null,
   plain: () => {},
   vaulted: (identity) => identity.setupVault({ ...SETUP }),
-  half: (identity) => withFs(noRename('identity.json')(), () => identity.setupVault({ ...SETUP }))
+  half: (identity) => {
+    const setup = () => identity.setupVault({ ...SETUP })
+    const failure = errorOf(() => withFs(noRename('identity.json')(), setup))
+    assert.equal(failure, null, 'setup succeeds once vault.enc is in place')
+  }
 }
 
 function open(t, start) {
@@ -148,7 +152,7 @@ function assertAccount(s, seed, what = '') {
 for (const start of Object.keys(STARTS)) {
   test(`${start}: an open link changes no file, and neither does its rollback`, (t) => {
     const s = openSwitch(t, start)
-    assert.equal(s.identity.idVault.channelKey, channelOf(NEW_SEED), 'the check sees the new one')
+    assert.equal(s.identity.idVault?.channelKey, channelOf(NEW_SEED), 'the check sees the new one')
     assert.deepEqual(files(s.dir), s.before)
     s.tx.rollback()
     assert.deepEqual(files(s.dir), s.before)
@@ -158,6 +162,7 @@ for (const start of Object.keys(STARTS)) {
   test(`${start}: a link that passed its check is saved, and leaves no readable old seed`, (t) => {
     const s = openSwitch(t, start)
     s.tx.commit()
+    assert.ok('identity.json' in files(s.dir), 'the link is saved')
     assert.equal(saved(s.dir).masterSeed, s.vaulted ? '' : NEW_SEED)
     assert.equal(s.identity.vaultStatus().seedOnDisk, false)
     assertAccount(s, NEW_SEED)

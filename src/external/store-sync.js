@@ -26,6 +26,32 @@ export function resolveClearedFlag(
   return explicitUpdate ? true : Boolean(curCleared)
 }
 
+// Settings that stay empty until a person fills them in. `clearedFields` in the config names those that a
+// person emptied again, so a synced record from a device that never had a value clears nothing.
+const FILLED_FIELDS = [
+  'tmdbApiKey',
+  'usenet.servers',
+  'usenet.bridge.url',
+  'usenet.bridge.apiKey',
+  'torrent.engineUrl',
+  'homeRelay.url',
+  'homeRelay.apiToken',
+  'ranking.preferredTerms',
+  'ranking.excludedTerms'
+]
+
+function isEmptyField(cfg, field) {
+  return field.split('.').reduce((node, key) => node[key], cfg).length === 0
+}
+
+export function listClearedFields(next, cur, marked) {
+  return FILLED_FIELDS.filter(
+    (field) =>
+      isEmptyField(next, field) &&
+      (!isEmptyField(cur, field) || (Array.isArray(marked) && marked.includes(field)))
+  )
+}
+
 export function inspectConfigFile(path, parseConfig) {
   let raw
   try {
@@ -118,6 +144,30 @@ function reconcileSyncedList(localList, localCleared, incomingList, { remoteClea
   return { list: [], cleared: Boolean(localCleared) }
 }
 
+function keepFilledFields(next, state, remoteCleared) {
+  const keep = (field) =>
+    isEmptyField(next, field) && !isEmptyField(state, field) && !remoteCleared.includes(field)
+  if (keep('tmdbApiKey')) next.tmdbApiKey = state.tmdbApiKey
+  if (keep('usenet.servers')) next.usenet.servers = state.usenet.servers
+  if (keep('torrent.engineUrl')) next.torrent.engineUrl = state.torrent.engineUrl
+  if (keep('ranking.preferredTerms')) next.ranking.preferredTerms = state.ranking.preferredTerms
+  if (keep('ranking.excludedTerms')) next.ranking.excludedTerms = state.ranking.excludedTerms
+  // The on switch belongs to its address, and a secret is only kept for the address it was entered for.
+  const { bridge } = state.usenet
+  if (keep('usenet.bridge.url')) {
+    next.usenet.bridge = { ...bridge, apiKey: next.usenet.bridge.apiKey }
+  }
+  if (keep('usenet.bridge.apiKey') && next.usenet.bridge.url === bridge.url) {
+    next.usenet.bridge.apiKey = bridge.apiKey
+  }
+  if (keep('homeRelay.url')) {
+    next.homeRelay = { ...state.homeRelay, apiToken: next.homeRelay.apiToken }
+  }
+  if (keep('homeRelay.apiToken') && next.homeRelay.url === state.homeRelay.url) {
+    next.homeRelay.apiToken = state.homeRelay.apiToken
+  }
+}
+
 export function reconcileSyncImport(state, remote, parseConfig) {
   if (!remote || typeof remote !== 'object' || Array.isArray(remote)) return null
   const rawRemoteAt = Number(remote.updatedAt)
@@ -126,7 +176,17 @@ export function reconcileSyncImport(state, remote, parseConfig) {
   if (remoteAt > 0 && localAt > 0 && remoteAt <= localAt) return null
   let next
   try {
-    next = parseConfig(remote)
+    // A setting that the record does not have keeps its value here. Lists and secrets start empty, so that
+    // the rules below decide about them.
+    next = parseConfig(remote, {
+      ...state,
+      debrid: [],
+      debridCleared: false,
+      indexers: [],
+      indexersCleared: false,
+      usenet: { servers: [], bridge: { ...state.usenet.bridge, apiKey: '' } },
+      homeRelay: { ...state.homeRelay, apiToken: '' }
+    })
   } catch (err) {
     void err
     return null
@@ -144,6 +204,9 @@ export function reconcileSyncImport(state, remote, parseConfig) {
   next.debridCleared = debrid.cleared
   next.indexers = indexers.list
   next.indexersCleared = indexers.cleared
+  const remoteCleared = canClear && Array.isArray(remote.clearedFields) ? remote.clearedFields : []
+  keepFilledFields(next, state, remoteCleared)
+  next.clearedFields = listClearedFields(next, next, [...state.clearedFields, ...remoteCleared])
   next.updatedAt = remoteAt > 0 ? remoteAt : localAt
   if (JSON.stringify(next) === JSON.stringify(state)) return null
   return next

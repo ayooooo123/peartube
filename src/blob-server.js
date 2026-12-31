@@ -13,6 +13,7 @@ import { BLOB_BLOCK_SIZE, isUniform512 } from './protocol.js'
 import { requestPlays } from './stream-trim.js'
 
 const noop = () => {}
+const IDLE_LOOK_MS = 30_000
 
 function parseRange(raw) {
   if (!raw || !raw.startsWith('bytes=')) return null
@@ -116,18 +117,18 @@ export function createBlobRangeServer(store, opts = {}) {
     },
     // Where each live reader of a film is now, for the trim behind it. A probe plays nothing. A request counts from
     // its arrival: opening the film waits for a trim that runs, which must not clear what the request asks for.
+    // One that does not play (a hover, a look at the end) counts until it had no data for a while: it may wait for good.
     readPositions(hex) {
+      const idle = (rec) => rec.plays === false && Date.now() - rec.dataAt > IDLE_LOOK_MS
       return [...activeStreams, ...opening]
-        .filter((rec) => rec.hex === hex && rec.position !== undefined)
+        .filter((rec) => rec.hex === hex && rec.position !== undefined && !idle(rec))
         .map((rec) => rec.position)
     },
     // Where a trim may start: the earliest player or, between two requests of one player, where the last one stopped.
     // A request without data yet may wait for good: it can only hold the trim back. Without a player: null.
     trimPosition(hex) {
       const last = stoppedAt.get(hex)
-      const live = [...activeStreams].some(
-        (rec) => rec.hex === hex && rec.plays && (rec.fed || !last)
-      )
+      const live = [...activeStreams].some((rec) => rec.hex === hex && rec.plays && rec.fed)
       if (!live && !last) return null
       const stopped = live ? Infinity : last.position
       return { position: Math.min(stopped, ...server.readPositions(hex)), live }
@@ -486,6 +487,7 @@ export function createBlobRangeServer(store, opts = {}) {
       position: info.probe ? undefined : start,
       turn: info.request.turn,
       fed: false,
+      dataAt: Date.now(),
       abort: () => cleanup(true)
     }
     activeStreams.add(streamRec)
@@ -512,6 +514,7 @@ export function createBlobRangeServer(store, opts = {}) {
       served += chunk.byteLength
       streamRec.turn = ++turns
       streamRec.fed = true
+      streamRec.dataAt = Date.now()
       // The ceiling keeps a window around `position` and trims behind it when one film alone exceeds the budget.
       if (!info.probe) streamRec.position = start + served
       if (streamRec.plays) progress.set(hex, Math.max(progress.get(hex) || 0, streamRec.position))

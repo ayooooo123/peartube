@@ -228,10 +228,13 @@ async function withoutRoom(run) {
 }
 
 // Sends a request that waits for data. Returns how its player closes.
-async function openWithoutData({ node, film }, range) {
+async function openWithoutData({ node, film }, range, marks = {}) {
   const open = node.blobServer.activeStreams
-  const headers = { range: `bytes=${range}` }
-  const req = http.get(node.streamUrl(film), { headers, agent: false })
+  const headers = { range: `bytes=${range}`, ...marks }
+  const req = http.get(node.streamUrl(film), { headers, agent: false }, (res) => {
+    res.on('error', () => {})
+    res.once('data', () => res.pause())
+  })
   req.on('error', () => {})
   while (node.blobServer.activeStreams === open) await sleep(10)
   await sleep(200)
@@ -242,9 +245,9 @@ async function openWithoutData({ node, film }, range) {
   }
 }
 
-async function dropBlock({ node, film }) {
+async function dropBlock({ node, film }, block = 300) {
   const core = await node.blobCore(film.blobs)
-  await core.clear(300, 301)
+  await core.clear(block, block + 1)
   core.emit('append') // the engine counts the blocks again
   await sleep(200)
   return core
@@ -374,6 +377,13 @@ const httpPlays = {
       await openWithoutData(tv, `${300 * BLOB_BLOCK_SIZE}-`)
       return { needed: 100, missing: 1, trimmed: true }
     },
+  'a request that waits for its first data gives nothing back before anything was played': async (
+    tv
+  ) => {
+    await dropBlock(tv)
+    await openWithoutData(tv, `${300 * BLOB_BLOCK_SIZE}-`)
+    return { needed: 0, missing: 1, trimmed: false }
+  },
   'a seek forward that is refused makes room for its next try': async (tv) => {
     const close = await tv.read(0, 100)
     await close()
@@ -442,6 +452,50 @@ for (const [what, run] of Object.entries(httpPlays)) {
       'what is behind the player goes'
     )
     await after?.()
+  })
+}
+
+// The viewer is at block 320. Another request waits for block 20, which nobody has. The trim keeps 16 blocks behind a
+// place and the first 8 of the film, so a place at 20 leaves it nothing.
+for (const [what, marks, frees] of [
+  [
+    'a hover that waits for good holds the trim for 30 s only',
+    { 'x-peartube-probe': 'index' },
+    true
+  ],
+  ['a player that waits for good holds the trim', {}, false]
+]) {
+  test(`over HTTP on a full disk, ${what}`, { timeout: 180_000 }, async (t) => {
+    const { node, refs, disk, connect } = await openTv(t, { film: 512 }, { streamServer: true })
+    const { film } = refs
+    await readHttp(node, film, 320, 1)
+    const core = await dropBlock({ node, film }, 20)
+    await openWithoutData({ node, film }, `${20 * BLOB_BLOCK_SIZE}-`, marks)
+    const now = Date.now
+    let skew = 0
+    t.mock.method(Date, 'now', () => now() + skew)
+    disk.free = 900 * MiB
+    const trim = async () => {
+      await node.enforceCacheCeiling({ keepHex: film.blobs })
+      assert.equal(await held(node, film, 320), 192, 'what the viewer still needs')
+      return held(node, film)
+    }
+    assert.equal(await trim(), 511, 'it holds the trim')
+    skew = 25_000
+    assert.equal(await trim(), 511, 'it still holds the trim')
+    skew = 31_000
+    const left = await trim()
+    if (!frees) return assert.equal(left, 511, 'a player holds the trim for good')
+    assert.ok(left < 511, 'the watched part makes room')
+    disk.free = Infinity
+    const cut = connect()
+    await core.download({ start: 0, end: 320 }).done()
+    cut()
+    await sleep(500) // the hover gets its data
+    assert.equal(node.blobServer.activeStreams, 2, 'the hover is still open')
+    disk.free = 900 * MiB
+    await trim()
+    assert.equal(await held(node, film, 20), 492, 'with new data it holds the trim again')
   })
 }
 
@@ -675,6 +729,7 @@ test('a click after the hover moves the place', { timeout: 60_000 }, async (t) =
 // click inside them playback stops at the cap until something else makes room.
 for (const [where, at] of [
   ['before the last part makes room', 400],
+  ['that ends where the last part begins makes room', 472],
   ['that reaches into the last part makes room', 476],
   ['in the last part makes no room', 484]
 ]) {
@@ -706,6 +761,7 @@ for (const [where, at] of [
     const watched = (await held(node, film)) - (await held(node, film, 256))
     if (at < 480) {
       assert.ok(watched < 256, 'the part that was watched makes room')
+      if (at === 400) assert.ok((await held(node, film, at + 8)) > 0, 'the film goes on by itself')
       // The next request of a player: the one in this test takes no block as whole and asks for the first one again.
       const next = `${(at + 8) * BLOB_BLOCK_SIZE}-${(at + 12) * BLOB_BLOCK_SIZE - 1}`
       assert.equal(await ask(node, film, next), 4 * BLOB_BLOCK_SIZE, 'the film goes on')

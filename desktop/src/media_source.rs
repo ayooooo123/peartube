@@ -312,15 +312,18 @@ pub struct DownloadName {
 
 impl DownloadName {
     /// Takes the first of `names` that no running download has and whose `.part` file is new. The disk decides that:
-    /// a Mac takes two spellings of é as one file. The lock also covers the disk checks inside `names`.
+    /// a Mac takes two spellings of é as one file. A finished name never ends in `.part`, so it is never a `.part` file.
     pub fn reserve(
         dir: &Path,
         names: impl Iterator<Item = String>,
     ) -> Result<(Self, File), String> {
         let mut in_use = DOWNLOADS_IN_USE.lock();
-        for name in names {
+        for mut name in names {
+            if name.to_lowercase().ends_with(".part") {
+                name.push_str(".mkv");
+            }
             let (path, part) = (dir.join(&name), dir.join(format!("{name}.part")));
-            if in_use.contains(&Self::key(&path)) {
+            if in_use.contains(&Self::key(&path)) || path.exists() {
                 continue;
             }
             match File::create_new(&part) {
@@ -343,9 +346,16 @@ impl DownloadName {
     /// Gives the whole file its final name, under the lock, so that `reserve` sees either the `.part` file or this one.
     pub fn finish(mut self) -> io::Result<PathBuf> {
         let _in_use = DOWNLOADS_IN_USE.lock();
-        std::fs::rename(&self.part, &self.path)?;
+        let name = self.path.file_name().unwrap_or_default().to_string_lossy();
+        let (stem, ext) = name.split_at(name.rfind('.').unwrap_or(name.len()));
+        let (mut path, mut n) = (self.path.clone(), 2);
+        while path.exists() {
+            path.set_file_name(format!("{stem} ({n}){ext}"));
+            n += 1;
+        }
+        std::fs::rename(&self.part, &path)?;
         self.finished = true;
-        Ok(self.path.clone())
+        Ok(path)
     }
 
     fn key(path: &Path) -> String {
@@ -377,7 +387,7 @@ fn unique_download_path(dir: &Path, filename: &str) -> Result<(DownloadName, Fil
         None => format!("{stem} ({n})"),
     });
     let names = std::iter::once(name.to_owned()).chain(numbered);
-    DownloadName::reserve(dir, names.filter(|name| !dir.join(name).exists()))
+    DownloadName::reserve(dir, names)
 }
 
 /// Streams a P2P entry directly over HRPC `mediaOpen` + `mediaRead` into `~/Downloads/`.
@@ -539,6 +549,63 @@ mod tests {
             assert_eq!(first, Ok(dir.0.join("film.mkv")));
             assert_eq!(second, Some(Ok(dir.0.join(second_file))));
         }
+    }
+
+    #[test]
+    fn a_finished_name_is_never_a_part_file() {
+        let dir = crate::test_files::TestDir::new();
+        let (web, mut file) = unique_download_path(&dir.0, "film.mkv.part").unwrap();
+        file.write_all(b"abcdefgh").unwrap();
+        let peer = save_as(&dir.0, "film.mkv", b"ijklmnop", || {
+            web.finish().unwrap();
+        });
+        assert_eq!(
+            files_in(&dir.0),
+            vec![
+                ("film.mkv".to_owned(), b"ijklmnop".to_vec()),
+                ("film.mkv.part.mkv".to_owned(), b"abcdefgh".to_vec()),
+            ]
+        );
+        assert_eq!(peer, Ok(dir.0.join("film.mkv")));
+    }
+
+    #[test]
+    fn a_changed_name_is_reserved_like_any_other() {
+        let dir = crate::test_files::TestDir::new();
+        let names = ["a.part.part", ".part", "b.PART", "b.PART.mkv", "b.PART"];
+        let taken = names.map(|name| unique_download_path(&dir.0, name).unwrap());
+        let taken = taken.each_ref().map(|(name, _)| {
+            let name = name.path.file_name().unwrap();
+            name.to_string_lossy().into_owned()
+        });
+        assert_eq!(
+            taken,
+            [
+                "a.part.part.mkv",
+                ".part.mkv",
+                "b.PART.mkv",
+                "b.PART (2).mkv",
+                "b (2).PART.mkv"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_file_that_appears_during_a_download_stays_whole() {
+        let dir = crate::test_files::TestDir::new();
+        let saved = save_as(&dir.0, "film.mkv", b"abcdefgh", || {
+            std::fs::write(dir.0.join("film.mkv"), b"theirs").unwrap();
+            std::fs::write(dir.0.join("film (2).mkv"), b"theirs").unwrap();
+        });
+        assert_eq!(
+            files_in(&dir.0),
+            vec![
+                ("film (2).mkv".to_owned(), b"theirs".to_vec()),
+                ("film (3).mkv".to_owned(), b"abcdefgh".to_vec()),
+                ("film.mkv".to_owned(), b"theirs".to_vec()),
+            ]
+        );
+        assert_eq!(saved, Ok(dir.0.join("film (3).mkv")));
     }
 
     /// A Mac disk takes the two spellings of é as one file. On a disk that takes them as two, as most Linux disks do,

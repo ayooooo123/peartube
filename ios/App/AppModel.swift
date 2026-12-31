@@ -6338,6 +6338,8 @@ final class DownloadNames: @unchecked Sendable {
     /// Takes `name`, or "name (2)" and so on while another download has it. Only `name` itself may replace an older file.
     func reserve(_ name: String, in folder: URL) -> String {
         lock.withLock {
+            // A finished name never ends in .part, so it is never another download's .part file.
+            let name = name.lowercased().hasSuffix(".part") ? name + ".mkv" : name
             let base = name as NSString
             let ext = base.pathExtension.isEmpty ? "" : ".\(base.pathExtension)"
             var (free, number) = (name, 1)

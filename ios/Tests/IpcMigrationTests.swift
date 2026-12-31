@@ -172,6 +172,8 @@ final class IpcMigrationTests: XCTestCase {
         XCTAssertEqual(names.reserve("Film.mkv", in: folder), "Film (2).mkv")
         names.release("film.mkv")
         XCTAssertEqual(names.reserve("film.mkv", in: folder), "film.mkv")
+        XCTAssertEqual(names.reserve(".film.mkv.PART", in: folder), ".film.mkv.PART.mkv")
+        XCTAssertEqual(names.reserve(".film.mkv.PART.mkv", in: folder), ".film.mkv.PART (2).mkv")
     }
 
     func testDownloadNeedsAKnownSize() throws {

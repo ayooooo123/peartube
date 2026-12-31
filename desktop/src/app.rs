@@ -10545,7 +10545,6 @@ fn unique_download_path(dir: &Path, stem: &str, ext: &str) -> Result<(DownloadNa
     let last = format!("{base}-{}{suffix}", std::process::id());
     let names = std::iter::once(format!("{base}{suffix}"))
         .chain((2..1000).map(|n| format!("{base} ({n}){suffix}")))
-        .filter(|name| !dir.join(name).exists())
         .chain(std::iter::once(last));
     DownloadName::reserve(dir, names)
 }

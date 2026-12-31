@@ -35,178 +35,13 @@ const ART_MAGIC_1 = 0x41
 const ART_HEADER_BYTES = 8
 const MAX_CACHE_ART_BYTES = 256 * 1024
 
-export function createArtDiskCache(dir, initialMaxBytes) {
-  let maxBytes = Math.max(1024, Number(initialMaxBytes) || 1024)
-  const index = new Map() // hashHex -> size (insertion order = LRU, oldest first)
-  let totalBytes = 0
-  let tmpSeq = 0
-  const fileFor = (h) => join(dir, `${h}.art`)
-
-  function evict() {
-    while (totalBytes > maxBytes && index.size > 0) {
-      const oldest = index.keys().next().value
-      const sz = index.get(oldest) || 0
-      index.delete(oldest)
-      totalBytes = Math.max(0, totalBytes - sz)
-      try {
-        unlinkSync(fileFor(oldest))
-      } catch (err) {
-        void err
-      }
-    }
-  }
-
-  try {
-    const entries = []
-    for (const name of readdirSync(dir)) {
-      if (name.includes('.tmp.')) {
-        try {
-          unlinkSync(join(dir, name))
-        } catch (err) {
-          void err
-        }
-        continue
-      }
-      if (!name.endsWith('.art')) continue
-      const h = name.slice(0, -4).toLowerCase()
-      if (!HEX64.test(h)) continue
-      try {
-        const st = statSync(join(dir, name))
-        if (st.isFile()) entries.push({ h, size: st.size, mtimeMs: st.mtimeMs })
-      } catch (err) {
-        void err
-      }
-    }
-    entries.sort((a, b) => a.mtimeMs - b.mtimeMs)
-    for (const e of entries) {
-      index.set(e.h, e.size)
-      totalBytes += e.size
-    }
-    evict()
-  } catch (err) {
-    void err
-  }
-
-  function remove(hashHex) {
-    const sz = index.get(hashHex) || 0
-    index.delete(hashHex)
-    totalBytes = Math.max(0, totalBytes - sz)
-    try {
-      unlinkSync(fileFor(hashHex))
-    } catch (err) {
-      void err
-    }
-  }
-
-  function get(hashHex) {
-    let raw
-    try {
-      raw = readFileSync(fileFor(hashHex))
-    } catch (err) {
-      void err
-      return null
-    }
-    if (
-      raw.byteLength <= ART_HEADER_BYTES ||
-      raw.byteLength > ART_HEADER_BYTES + MAX_ART_BYTES ||
-      raw[0] !== ART_MAGIC_0 ||
-      raw[1] !== ART_MAGIC_1
-    ) {
-      remove(hashHex)
-      return null
-    }
-    const mime = ART_MIMES[raw[2]]
-    const width = (raw[4] << 8) | raw[5]
-    const height = (raw[6] << 8) | raw[7]
-    const bytes = b4a.from(raw.subarray(ART_HEADER_BYTES))
-    if (!mime || artHashHex(bytes) !== hashHex) {
-      remove(hashHex)
-      return null
-    }
-    const sz = raw.byteLength
-    if (index.has(hashHex)) {
-      totalBytes = Math.max(0, totalBytes - index.get(hashHex))
-      index.delete(hashHex)
-    }
-    index.set(hashHex, sz)
-    totalBytes += sz
-    return { bytes, mime, width, height, hash: hashHex, cached: true }
-  }
-
-  function put(hashHex, bytes, { mimeCode, width = 0, height = 0 }) {
-    const totalLen = ART_HEADER_BYTES + bytes.byteLength
-    if (totalLen > maxBytes) return
-    const hdr = b4a.alloc(ART_HEADER_BYTES)
-    hdr[0] = ART_MAGIC_0
-    hdr[1] = ART_MAGIC_1
-    hdr[2] = mimeCode
-    hdr[4] = (width >> 8) & 0xff
-    hdr[5] = width & 0xff
-    hdr[6] = (height >> 8) & 0xff
-    hdr[7] = height & 0xff
-    const payload = b4a.concat([hdr, bytes])
-    const tmpPath = join(dir, `${hashHex}.tmp.${process.pid}.${++tmpSeq}`)
-    try {
-      mkdirSync(dir, { recursive: true })
-      writeFileSync(tmpPath, payload, { mode: 0o600 })
-      renameSync(tmpPath, fileFor(hashHex))
-      if (index.has(hashHex)) {
-        totalBytes = Math.max(0, totalBytes - index.get(hashHex))
-        index.delete(hashHex)
-      }
-      index.set(hashHex, payload.byteLength)
-      totalBytes += payload.byteLength
-      evict()
-    } catch (err) {
-      void err
-      try {
-        unlinkSync(tmpPath)
-      } catch (e) {
-        void e
-      }
-    }
-  }
-
-  function setMaxBytes(nextMaxBytes) {
-    const clean = Math.max(1024, Number(nextMaxBytes) || 1024)
-    maxBytes = clean
-    evict()
-    return maxBytes
-  }
-
-  function clear() {
-    let freed = 0
-    for (const h of [...index.keys()]) {
-      const sz = index.get(h) || 0
-      index.delete(h)
-      try {
-        unlinkSync(fileFor(h))
-        freed += sz
-      } catch (err) {
-        if (err?.code !== 'ENOENT') {
-          logger.debug('meta-cache clear unlink failed:', err?.code || err?.message || err)
-        }
-      }
-    }
-    totalBytes = 0
-    return freed
-  }
-
-  return { get, put, remove, clear, setMaxBytes, getMaxBytes: () => maxBytes }
-}
-
-function createRecordDiskCache(
-  dir,
-  ext,
-  { maxEntries: initialMaxEntries, maxBytes: initialMaxBytes = 0, encode, decode }
-) {
-  let maxEntries = Math.max(1, Math.floor(Number(initialMaxEntries) || 1))
+function createLruFileStore(dir, ext, { maxEntries = 0, maxBytes: initialMaxBytes = 0, ensureDirOnInit = false }) {
+  let limitEntries = maxEntries > 0 ? Math.max(1, Math.floor(Number(maxEntries) || 1)) : 0
   let maxBytes =
     Number(initialMaxBytes) > 0 ? Math.max(512, Math.floor(Number(initialMaxBytes))) : 0
   const index = new Map() // hashHex -> byteSize (insertion order = LRU, oldest first)
   let totalBytes = 0
   let tmpSeq = 0
-  const keyHash = (cid) => artHashHex(b4a.from(cid))
   const fileFor = (h) => join(dir, `${h}${ext}`)
 
   function dropHash(h) {
@@ -221,7 +56,10 @@ function createRecordDiskCache(
   }
 
   function evict() {
-    while (index.size > maxEntries || (maxBytes > 0 && totalBytes > maxBytes && index.size > 0)) {
+    while (
+      (limitEntries > 0 && index.size > limitEntries) ||
+      (maxBytes > 0 && totalBytes > maxBytes && index.size > 0)
+    ) {
       const oldest = index.keys().next().value
       if (!oldest) break
       dropHash(oldest)
@@ -229,7 +67,7 @@ function createRecordDiskCache(
   }
 
   try {
-    mkdirSync(dir, { recursive: true })
+    if (ensureDirOnInit) mkdirSync(dir, { recursive: true })
     const entries = []
     for (const name of readdirSync(dir)) {
       if (name.includes('.tmp.')) {
@@ -260,52 +98,31 @@ function createRecordDiskCache(
     void err
   }
 
-  function get(cid) {
-    const h = keyHash(cid)
-    let raw
-    try {
-      raw = readFileSync(fileFor(h))
-    } catch (err) {
-      void err
-      return null
+  function touch(h, sz) {
+    if (index.has(h)) {
+      totalBytes = Math.max(0, totalBytes - index.get(h))
+      index.delete(h)
     }
+    index.set(h, sz)
+    totalBytes += sz
+  }
+
+  function read(h) {
     try {
-      const rec = decode(raw)
-      if (!rec || rec.id !== cid) {
-        dropHash(h)
-        return null
-      }
-      const sz = raw.byteLength
-      if (index.has(h)) {
-        totalBytes = Math.max(0, totalBytes - index.get(h))
-        index.delete(h)
-      }
-      index.set(h, sz)
-      totalBytes += sz
-      return rec
+      return readFileSync(fileFor(h))
     } catch (err) {
       void err
-      dropHash(h)
       return null
     }
   }
 
-  function put(record) {
-    const encoded = encode(record)
-    const decoded = decode(encoded)
-    if (maxBytes > 0 && encoded.byteLength > maxBytes) return decoded
-    const h = keyHash(decoded.id)
+  function write(h, payload) {
     const tmpPath = join(dir, `${h}.tmp.${process.pid}.${++tmpSeq}`)
     try {
       mkdirSync(dir, { recursive: true })
-      writeFileSync(tmpPath, encoded, { mode: 0o600 })
+      writeFileSync(tmpPath, payload, { mode: 0o600 })
       renameSync(tmpPath, fileFor(h))
-      if (index.has(h)) {
-        totalBytes = Math.max(0, totalBytes - index.get(h))
-        index.delete(h)
-      }
-      index.set(h, encoded.byteLength)
-      totalBytes += encoded.byteLength
+      touch(h, payload.byteLength)
       evict()
     } catch (err) {
       void err
@@ -315,23 +132,6 @@ function createRecordDiskCache(
         void e
       }
     }
-    return decoded
-  }
-
-  function remove(cid) {
-    dropHash(keyHash(cid))
-  }
-
-  function setMaxEntries(nextMax) {
-    maxEntries = Math.max(1, Math.floor(Number(nextMax) || 1))
-    evict()
-    return maxEntries
-  }
-
-  function setMaxBytes(nextMaxBytes) {
-    maxBytes = Number(nextMaxBytes) > 0 ? Math.max(512, Math.floor(Number(nextMaxBytes))) : 0
-    evict()
-    return maxBytes
   }
 
   function clear() {
@@ -353,15 +153,133 @@ function createRecordDiskCache(
   }
 
   return {
-    get,
-    put,
-    remove,
+    read,
+    write,
+    touch,
+    remove: dropHash,
     clear,
-    setMaxEntries,
-    getMaxEntries: () => maxEntries,
-    setMaxBytes,
+    setMaxEntries(nextMax) {
+      limitEntries = Math.max(1, Math.floor(Number(nextMax) || 1))
+      evict()
+      return limitEntries
+    },
+    getMaxEntries: () => limitEntries,
+    setMaxBytes(nextMaxBytes, minBytes = 512) {
+      maxBytes =
+        minBytes === 512 && !(Number(nextMaxBytes) > 0)
+          ? 0
+          : Math.max(minBytes, Math.floor(Number(nextMaxBytes) || minBytes))
+      evict()
+      return maxBytes
+    },
     getMaxBytes: () => maxBytes,
     getTotalBytes: () => totalBytes
+  }
+}
+
+export function createArtDiskCache(dir, initialMaxBytes) {
+  const store = createLruFileStore(dir, '.art', {
+    maxBytes: Math.max(1024, Number(initialMaxBytes) || 1024)
+  })
+
+  function get(hashHex) {
+    const raw = store.read(hashHex)
+    if (!raw) return null
+    if (
+      raw.byteLength <= ART_HEADER_BYTES ||
+      raw.byteLength > ART_HEADER_BYTES + MAX_ART_BYTES ||
+      raw[0] !== ART_MAGIC_0 ||
+      raw[1] !== ART_MAGIC_1
+    ) {
+      store.remove(hashHex)
+      return null
+    }
+    const mime = ART_MIMES[raw[2]]
+    const width = (raw[4] << 8) | raw[5]
+    const height = (raw[6] << 8) | raw[7]
+    const bytes = b4a.from(raw.subarray(ART_HEADER_BYTES))
+    if (!mime || artHashHex(bytes) !== hashHex) {
+      store.remove(hashHex)
+      return null
+    }
+    store.touch(hashHex, raw.byteLength)
+    return { bytes, mime, width, height, hash: hashHex, cached: true }
+  }
+
+  function put(hashHex, bytes, { mimeCode, width = 0, height = 0 }) {
+    const totalLen = ART_HEADER_BYTES + bytes.byteLength
+    if (totalLen > store.getMaxBytes()) return
+    const hdr = b4a.alloc(ART_HEADER_BYTES)
+    hdr[0] = ART_MAGIC_0
+    hdr[1] = ART_MAGIC_1
+    hdr[2] = mimeCode
+    hdr[4] = (width >> 8) & 0xff
+    hdr[5] = width & 0xff
+    hdr[6] = (height >> 8) & 0xff
+    hdr[7] = height & 0xff
+    store.write(hashHex, b4a.concat([hdr, bytes]))
+  }
+
+  return {
+    get,
+    put,
+    remove: store.remove,
+    clear: store.clear,
+    setMaxBytes: (n) => store.setMaxBytes(Math.max(1024, Number(n) || 1024), 1024),
+    getMaxBytes: store.getMaxBytes
+  }
+}
+
+function createRecordDiskCache(
+  dir,
+  ext,
+  { maxEntries: initialMaxEntries, maxBytes: initialMaxBytes = 0, encode, decode }
+) {
+  const store = createLruFileStore(dir, ext, {
+    maxEntries: initialMaxEntries,
+    maxBytes: initialMaxBytes,
+    ensureDirOnInit: true
+  })
+  const keyHash = (cid) => artHashHex(b4a.from(cid))
+
+  function get(cid) {
+    const h = keyHash(cid)
+    const raw = store.read(h)
+    if (!raw) return null
+    try {
+      const rec = decode(raw)
+      if (!rec || rec.id !== cid) {
+        store.remove(h)
+        return null
+      }
+      store.touch(h, raw.byteLength)
+      return rec
+    } catch (err) {
+      void err
+      store.remove(h)
+      return null
+    }
+  }
+
+  function put(record) {
+    const encoded = encode(record)
+    const decoded = decode(encoded)
+    const maxBytes = store.getMaxBytes()
+    if (maxBytes > 0 && encoded.byteLength > maxBytes) return decoded
+    store.write(keyHash(decoded.id), encoded)
+    return decoded
+  }
+
+  return {
+    get,
+    put,
+    remove: (cid) => store.remove(keyHash(cid)),
+    clear: store.clear,
+    setMaxEntries: store.setMaxEntries,
+    getMaxEntries: store.getMaxEntries,
+    setMaxBytes: (n) => store.setMaxBytes(n, 512),
+    getMaxBytes: store.getMaxBytes,
+    getTotalBytes: store.getTotalBytes
   }
 }
 

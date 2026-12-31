@@ -9,31 +9,9 @@ import hypercoreCrypto from 'hypercore-crypto'
 import ByteStream from 'hypercore-byte-stream'
 import b4a from 'b4a'
 import { BLOB_BLOCK_SIZE, isUniform512 } from './protocol.js'
+import { blobSpecEncoding as blobId } from './media-session.js'
 
 const noop = () => {}
-
-const blobId = {
-  preencode(state, b) {
-    c.uint.preencode(state, b.blockOffset)
-    c.uint.preencode(state, b.blockLength)
-    c.uint.preencode(state, b.byteOffset)
-    c.uint.preencode(state, b.byteLength)
-  },
-  encode(state, b) {
-    c.uint.encode(state, b.blockOffset)
-    c.uint.encode(state, b.blockLength)
-    c.uint.encode(state, b.byteOffset)
-    c.uint.encode(state, b.byteLength)
-  },
-  decode(state) {
-    return {
-      blockOffset: c.uint.decode(state),
-      blockLength: c.uint.decode(state),
-      byteOffset: c.uint.decode(state),
-      byteLength: c.uint.decode(state)
-    }
-  }
-}
 
 function parseRange(raw) {
   if (!raw || !raw.startsWith('bytes=')) return null

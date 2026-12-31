@@ -457,7 +457,7 @@ fun VideoSessionHost(
         seekedAt = SystemClock.uptimeMillis()
         NativePlayer.seek(h, ms)
         // The film can end again before the next sample. An older player still says ended here.
-        if (handledEnded && !PlayerState.parse(NativePlayer.state(h)).ended) onFilmPlays()
+        if (handledEnded && !readPlayer(h).ended) onFilmPlays()
     }
 
     // Bridge lockscreen / notification / headset / OS PiP RemoteAction controls into NativePlayer.
@@ -734,7 +734,7 @@ fun VideoSessionHost(
         }
         upNextPrompt = null
         // A seek since the last sample plays the film again.
-        if (handle != 0L && !PlayerState.parse(NativePlayer.state(handle)).ended) {
+        if (handle != 0L && !readPlayer(handle).ended) {
             onFilmPlays()
             return@LaunchedEffect
         }
@@ -900,7 +900,7 @@ fun VideoSessionHost(
         show()
         if (handle == 0L) return
         if (state.playing) NativePlayer.pause(handle) else NativePlayer.play(handle)
-        state = PlayerState.parse(NativePlayer.state(handle))
+        state = readPlayer(handle)
     }
     fun seekTo(ms: Long) {
         show()

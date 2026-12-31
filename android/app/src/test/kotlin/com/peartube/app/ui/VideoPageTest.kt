@@ -414,6 +414,20 @@ class VideoPageTest {
         assertEquals("Stop must keep the last position that played", 5_000L, model.watchHistory.value[video.entry.key]?.positionMs)
     }
 
+    @Test fun playOnARefusedFilmDoesNotSaveItsEnd() {
+        refuseTheVideo(silent = true)
+        model.videoMode.value = VideoDisplayMode.Mini
+        settle(600)
+        // Close comes before the app reads the player again.
+        rule.mainClock.autoAdvance = false
+        stepToTheNextRead()
+        icon("Play video").performSemanticsAction(SemanticsActions.OnClick)
+        icon("Close video").performSemanticsAction(SemanticsActions.OnClick)
+        rule.mainClock.autoAdvance = true
+        settle(600)
+        assertEquals("Play must keep the last position that played", 5_000L, model.watchHistory.value[video.entry.key]?.positionMs)
+    }
+
     @Test fun aRefusedFilmWithSoundGoesOnAtItsEnd() {
         refuseTheVideo(silent = false)
         assertEquals("The end of the sound must go on to the next film", 1, model.videoQueue.value.currentIndex)

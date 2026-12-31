@@ -370,8 +370,14 @@ class TvPlayerRouteTest {
     }
 
     /** The player refuses the video of a film from the library, and the film ends. No second source is tried. */
-    private fun refuseTheVideo(silent: Boolean) {
+    private fun refuseTheVideo(silent: Boolean, neverPlayed: Boolean = false) {
         play()
+        if (neverPlayed) {
+            recovery().value = TvPlaybackRecoveryState(active = true)
+            ShadowPlayer.silent = silent
+            ShadowPlayer.error = "unsupported video"
+            ShadowPlayer.positionMs = 0L
+        }
         ReflectionHelpers.getField<MutableStateFlow<TvActivePlayback?>>(app.model, "_activePlayback").value = TvActivePlayback(
             kind = TvPlaybackKind.Local,
             title = "A walk along the coast",
@@ -402,6 +408,32 @@ class TvPlayerRouteTest {
         rule.onNode(hasText("Close") and hasClickAction()).performSemanticsAction(SemanticsActions.OnClick)
         settle()
         assertEquals("Close must keep the last position that played", 935_000L, app.model.watchHistory.value["coast"]?.positionMs)
+    }
+
+    @Test
+    fun aRefusedFilmThatNeverPlayedKeepsItsPlaceInTheHistory() {
+        ReflectionHelpers.getField<MutableStateFlow<List<TvRecentWatchItem>>>(app.model, "_recentlyWatched").value = listOf(
+            TvRecentWatchItem(id = "lib:coast", kind = "library", title = "A walk along the coast", positionMs = 500_000L),
+        )
+        refuseTheVideo(silent = true, neverPlayed = true)
+        recovery().value = TvPlaybackRecoveryState(exhausted = true)
+        settle()
+        rule.onNode(hasText("Close") and hasClickAction()).performSemanticsAction(SemanticsActions.OnClick)
+        settle()
+        val place = app.model.recentlyWatched.value.single { it.id == "lib:coast" }.positionMs
+        assertEquals("Close must leave the earlier place alone", 500_000L, place)
+    }
+
+    @Test
+    fun aSeekFromAPhoneDoesNotMoveARefusedFilm() {
+        refuseTheVideo(silent = true)
+        var reported = 0L
+        // One step on the main thread: the phone can ask before the app reads the player again.
+        rule.runOnUiThread {
+            app.model.remoteVideoController!!.seekTo(3_599_900L)
+            reported = ReflectionHelpers.getField<TvRemoteVideoSnapshot>(app.model, "remoteVideoSnapshot").positionMs
+        }
+        assertEquals("The TV must report the last position that played", 935_000L, reported)
     }
 
     @Test

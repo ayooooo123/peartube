@@ -843,7 +843,7 @@ private fun TvAppRoot(
         promptReadiness = TvStateLogic.onUserSeek(promptReadiness, latestHolder.snap ?: state)
         NativePlayer.seek(h, ms)
         // The film can end again before the next sample. An older player still says ended here.
-        if (endHandled && runCatching { PlayerState.parse(NativePlayer.state(h)) }.getOrNull()?.ended == false) onFilmPlaysAgain()
+        if (endHandled && runCatching { readPlayer(h) }.getOrNull()?.ended == false) onFilmPlaysAgain()
     }
 
     fun issueUserSeek(targetMs: Long, targetHandle: Long = handle) {
@@ -903,7 +903,8 @@ private fun TvAppRoot(
     fun closeStream(clearModelPlayback: Boolean = true, reportCastIdle: Boolean = true) {
         val h = handle
         val closingPlay = loadedPlayback
-        val lastSnap = latestHolder.snap?.takeUnless { it.lostVideo && it.positionMs == 0L }
+        val neverPlayed = latestHolder.snap?.let { it.lostVideo && it.positionMs == 0L } == true
+        val lastSnap = latestHolder.snap?.takeUnless { neverPlayed }
         clearQuickSeekUi()
         latestHolder.snap = null
         latestHolder.reportedTracksSig = ""
@@ -919,7 +920,7 @@ private fun TvAppRoot(
         }
         // Watched marks raised since the last timed save reach disk on close.
         model.persistChapterFurthest()
-        if (closingPlay != null) {
+        if (closingPlay != null && !neverPlayed) {
             model.recordRecentPlaybackProgress(
                 playback = closingPlay,
                 positionMs = lastSnap?.positionMs ?: 0L,
@@ -994,7 +995,7 @@ private fun TvAppRoot(
                 val clamped = state.durationMs?.takeIf { it > 0L }?.let { positionMs.coerceIn(0L, it) }
                     ?: positionMs.coerceAtLeast(0L)
                 seekForViewer(h, clamped)
-                val next = state.copy(positionMs = clamped)
+                val next = state.copy(positionMs = clamped).orStoppedAt(state.positionMs)
                 state = next
                 loadedPlayback?.let { model.updateRemoteVideoSnapshot(it, next) }
                 syncStateSoon()
@@ -1005,7 +1006,7 @@ private fun TvAppRoot(
                 val raw = (state.positionMs + deltaMs).coerceAtLeast(0L)
                 val clamped = state.durationMs?.takeIf { it > 0L }?.let { raw.coerceAtMost(it) } ?: raw
                 seekForViewer(h, clamped)
-                val next = state.copy(positionMs = clamped)
+                val next = state.copy(positionMs = clamped).orStoppedAt(state.positionMs)
                 state = next
                 loadedPlayback?.let { model.updateRemoteVideoSnapshot(it, next) }
                 syncStateSoon()
@@ -1183,7 +1184,7 @@ private fun TvAppRoot(
                 upNextCountdown = null
                 commitQuickSeekNow() // A rewind that still waits for more presses counts too.
                 // A seek since the last sample plays the film again.
-                val end = runCatching { PlayerState.parse(NativePlayer.state(handle)) }.getOrNull()
+                val end = runCatching { readPlayer(handle) }.getOrNull()
                 if (end?.ended == false) {
                     onFilmPlaysAgain()
                     return@LaunchedEffect
@@ -1496,7 +1497,7 @@ private fun TvAppRoot(
                             // Nothing may wait between the handle check and the read: Stop closes the player.
                             while (handle == h && endHandled) {
                                 if (!stallTracker.canSamplePlayback(worker.isActive) { worker.awaitActive() }) continue
-                                val end = runCatching { PlayerState.parse(NativePlayer.state(h)) }.getOrNull()
+                                val end = runCatching { readPlayer(h) }.getOrNull()
                                 if (end?.ended == false) onFilmPlaysAgain() else delay(250)
                             }
                             continue

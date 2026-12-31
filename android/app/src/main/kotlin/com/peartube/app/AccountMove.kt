@@ -22,7 +22,7 @@ fun shelfAccountKey(peer: String) = "shelf:$peer"
  * Writes [items] (account key to value) to the account, except those it already holds and those that would replace a
  * value of another device that may be newer. Returns the keys that a read after the writes found there: only their
  * local copies may go. [records] reads the account's records by key. [accountKey] names the open account: when it
- * changes during the move, the reads belong to two accounts and nothing counts as moved.
+ * changes during the move, the move stops before the next write and nothing counts as moved.
  */
 suspend fun moveToAccount(
     items: Map<String, JSONObject>,
@@ -32,6 +32,7 @@ suspend fun moveToAccount(
 ): Set<String> {
     if (items.isEmpty()) return emptySet()
     val account = runCatching { accountKey() }.getOrNull()
+    if (account.isNullOrBlank()) return emptySet()
     val before = runCatching { records() }.getOrNull() ?: return emptySet()
     val held = HashSet<String>()
     val accepted = HashSet<String>()
@@ -40,11 +41,12 @@ suspend fun moveToAccount(
         when {
             old?.covers(value) == true -> held += key
             old?.mayBeNewerThan(value) == true -> {}
+            runCatching { accountKey() }.getOrNull() != account -> return emptySet()
             else -> runCatching { put(key, value) }.onSuccess { if (!it.optBoolean("queued")) accepted += key }
         }
     }
     val after = runCatching { records() }.getOrNull() ?: return emptySet()
-    if (account.isNullOrBlank() || runCatching { accountKey() }.getOrNull() != account) return emptySet()
+    if (runCatching { accountKey() }.getOrNull() != account) return emptySet()
     return items.keys.filterTo(HashSet()) { key ->
         val now = after.optJSONObject(key) ?: return@filterTo false
         val old = before.optJSONObject(key)
@@ -105,12 +107,12 @@ class LinkAnswer(dir: File) {
      */
     val openLink get() = saved?.optJSONObject("link")?.takeIf { it.optString("account").isNotEmpty() }
 
-    /** [account] is the account that is open before the link. */
-    fun save(yes: Boolean, follows: List<SourceSpec>, items: List<String>, account: String) {
+    /** [before] and [account] are the settings file and the open account of before the link. */
+    fun save(yes: Boolean, before: Settings, items: List<String>, account: String) {
         val held = if (yes) JSONArray() else saved?.optJSONArray("held") ?: JSONArray()
         if (!yes) items.forEach { held.put(it.hashCode()) }
-        val declined = JSONArray(if (yes) emptyList<JSONObject>() else follows.map { it.toJson() })
-        val link = JSONObject().put("account", account).put("follows", declined).put("before", saved)
+        val declined = JSONArray(if (yes) emptyList<JSONObject>() else before.sources.map { it.toJson() })
+        val link = JSONObject().put("account", account).put("tracker", before.tracker).put("follows", declined).put("before", saved)
         write(JSONObject().put("answer", if (yes) "yes" else "no").put("held", held).put("link", link))
     }
 
@@ -125,8 +127,11 @@ class LinkAnswer(dir: File) {
 
     fun undoLink() = write(openLink?.optJSONObject("before"))
 
+    /** Reads the file back: [AtomicFile] only logs a rename that failed. */
     private fun write(next: JSONObject?) {
-        if (next == null) file.delete() else file.writeText(next.toString())
+        val text = next?.toString()
+        if (text == null) file.delete() else file.writeText(text)
+        check(runCatching { file.readText() }.getOrNull() == text) { "Could not save your answer on this phone." }
         saved = next
     }
 }

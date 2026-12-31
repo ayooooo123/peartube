@@ -119,8 +119,7 @@ export async function createChannel(ctx) {
     apply: primaryApply,
     update: (view, changes) => {
       mirrorLanding(changes, b4a.toString(channel.key, 'hex'))
-      syncWriterCores().catch(() => {})
-      refreshLocalIndexer().catch(() => {})
+      Promise.allSettled([syncWriterCores(), refreshLocalIndexer(), ctx.unshared?.sync()])
       ctx.update()
     },
     optimistic: true,

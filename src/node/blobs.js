@@ -25,6 +25,7 @@ import { validateJobList } from '../acquire-jobs.js'
 import { createKeptCopies, KEPT_UNKNOWN, listedByThisDevice } from './kept-copies.js'
 import { collectKnownSystemDiscs } from './storage-breakdown.js'
 import { isStreamableAnnounce } from './catalog.js'
+import { createUnshared } from './unshared.js'
 import {
   BLOB_BLOCK_SIZE,
   HEX64,
@@ -63,6 +64,7 @@ export function rangesKnown(core, found) {
 }
 
 export async function createBlobs(ctx) {
+  ctx.unshared = await createUnshared(ctx)
   const { storage, worklet: isWorklet } = ctx.opts
 
   // Legacy shared slots stay readable & migratable in place; every new video gets its own 512 KiB-piece Hypercore closed at rest.
@@ -1698,6 +1700,8 @@ export async function createBlobs(ctx) {
   }
 
   async function gcUnreferencedSlotBlob(entry) {
+    // Peers lose the file first, also when its bytes must stay.
+    await ctx.unshared.sync()
     if (!entry?.blobs || !entry?.blob) return
     let clearedRange = null
     await withHexGate(entry.blobs, async () => {
@@ -1742,6 +1746,7 @@ export async function createBlobs(ctx) {
           return true
         })
         if (!purged) return
+        await ctx.unshared.forget(entry.blobs)
         const beaconDisc = await ctx.storage.coreStorage
           .getAlias({
             name: `hiverelay-beacon-${entry.blobs.slice(0, 16)}`,

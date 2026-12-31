@@ -3886,18 +3886,18 @@ function collectUniqueSimilar (st, rawItems) {
   }
   return added
 }
-async function loadMoreSimilarPage (st) {
+function catalogBrowseUrl (spec, skip) {
+  return '/v1/catalog/browse?type=' + encodeURIComponent(spec.type) + '&list=' + encodeURIComponent(spec.list) +
+    (spec.genre ? '&genre=' + encodeURIComponent(spec.genre) : '') + (skip != null ? '&skip=' + skip : '')
+}
+function loadMoreSimilarPage (st) {
+  return _loadMoreSimilarPage(st)
+}
+async function _loadMoreSimilarPage (st) {
   if (!st || st.loading || st.done || tab !== 'similar' || st.seq !== similarSeq) return
-  if (S.status && S.status.privateRouting) {
-    st.done = true
-    updateSimilarHeader(st)
-    paintSimilarStatus(st)
-    return
-  }
-  st.loading = true
-  st.error = ''
-  updateSimilarHeader(st)
-  paintSimilarStatus(st)
+  if (S.status && S.status.privateRouting) { st.done = true; updateSimilarHeader(st); paintSimilarStatus(st); return }
+  st.loading = true; st.error = ''
+  updateSimilarHeader(st); paintSimilarStatus(st)
   if (!st.items.length) addSimilarSkeletons(12)
   let added = []
   try {
@@ -3913,117 +3913,68 @@ async function loadMoreSimilarPage (st) {
     while (!added.length && st.primaryDone && st.seedQueue.length > 0 && hops < 3) {
       const nextSeed = st.seedQueue.shift()
       if (!nextSeed || st.expandedSeeds.has(nextSeed)) continue
-      st.expandedSeeds.add(nextSeed)
-      hops++
+      st.expandedSeeds.add(nextSeed); hops++
       const r = await api('/v1/catalog/similar/' + encodeURIComponent(nextSeed) + '?type=' + encodeURIComponent(st.mediaType) + '&limit=40&skip=0').catch(() => null)
       if (st.seq !== similarSeq || tab !== 'similar') return
-      const got = (r && Array.isArray(r.items)) ? r.items : []
-      added = collectUniqueSimilar(st, got)
+      added = collectUniqueSimilar(st, (r && Array.isArray(r.items)) ? r.items : [])
     }
     while (!added.length && st.primaryDone && !st.seedQueue.length && st.browseIdx < st.browseSpecs.length) {
-      const spec = st.browseSpecs[st.browseIdx]
-      const url = '/v1/catalog/browse?type=' + encodeURIComponent(spec.type) + '&list=' + encodeURIComponent(spec.list) + (spec.genre ? '&genre=' + encodeURIComponent(spec.genre) : '') + '&skip=' + st.browseSkip
-      const r = await api(url).catch(() => null)
+      const r = await api(catalogBrowseUrl(st.browseSpecs[st.browseIdx], st.browseSkip)).catch(() => null)
       if (st.seq !== similarSeq || tab !== 'similar') return
       const got = (r && Array.isArray(r.items)) ? r.items : []
-      if (!got.length) {
-        st.browseIdx++
-        st.browseSkip = 0
-      } else {
+      if (!got.length) { st.browseIdx++; st.browseSkip = 0 }
+      else {
         st.browseSkip += got.length
         added = collectUniqueSimilar(st, got)
-        if (!added.length && st.browseSkip > 200) {
-          st.browseIdx++
-          st.browseSkip = 0
-        }
+        if (!added.length && st.browseSkip > 200) { st.browseIdx++; st.browseSkip = 0 }
       }
     }
-    if (!added.length && st.primaryDone && !st.seedQueue.length && st.browseIdx >= st.browseSpecs.length) {
-      st.done = true
-    }
+    if (!added.length && st.primaryDone && !st.seedQueue.length && st.browseIdx >= st.browseSpecs.length) st.done = true
   } catch (err) {
     if (st.seq !== similarSeq || tab !== 'similar') return
     st.error = (err && err.message) ? err.message : 'Could not load more similar titles.'
   } finally {
     if (st.seq === similarSeq) {
-      clearSimilarSkeletons()
-      st.loading = false
+      clearSimilarSkeletons(); st.loading = false
       if (added.length) appendSimilarCards(st, added)
-      updateSimilarHeader(st)
-      paintSimilarStatus(st)
+      updateSimilarHeader(st); paintSimilarStatus(st)
       const sent = $('similarSentinel')
-      if (!st.done && !st.error && tab === 'similar' && sent && st.items.length < 240) {
-        const rect = sent.getBoundingClientRect()
-        if (rect.top <= window.innerHeight + 480) {
-          requestAnimationFrame(() => loadMoreSimilarPage(st))
-        }
+      if (!st.done && !st.error && tab === 'similar' && sent && st.items.length < 240 && sent.getBoundingClientRect().top <= window.innerHeight + 480) {
+        requestAnimationFrame(() => loadMoreSimilarPage(st))
       }
     }
   }
 }
 function showSimilarPage (arg) {
   stopSimilarPage()
-  const seq = ++similarSeq
-  const parsed = parseSimilarArg(arg)
+  const seq = ++similarSeq, parsed = parseSimilarArg(arg)
   const seeded = similarPageSeeds.get(parsed.key) || null
   const libTile = parsed.seedImdb ? findLibraryTileByImdb(parsed.seedImdb) : null
-  const target = (seeded && seeded.target) || {
-    imdbId: parsed.seedImdb,
-    title: parsed.seedTitle || (libTile && libTile.title) || '',
-    type: parsed.mt,
-    year: (libTile && libTile.year) || null,
-    genres: []
-  }
+  const target = (seeded && seeded.target) || { imdbId: parsed.seedImdb, title: parsed.seedTitle || (libTile && libTile.title) || '', type: parsed.mt, year: (libTile && libTile.year) || null, genres: [] }
+  const seedImdb = parsed.seedImdb || normCatalogId(target)
   const st = {
-    seq,
-    key: parsed.key,
-    mediaType: parsed.mt,
-    seedImdb: parsed.seedImdb || normCatalogId(target),
-    seedTitle: target.title || '',
+    seq, key: parsed.key, mediaType: parsed.mt, seedImdb, seedTitle: target.title || '',
     genres: Array.isArray(target.genres) ? target.genres.slice() : [],
-    seen: new Set(),
-    items: [],
-    primarySkip: 0,
-    primaryDone: !(parsed.seedImdb || normCatalogId(target)),
-    seedQueue: [],
-    expandedSeeds: new Set(),
-    browseSpecs: similarQuerySpecs(parsed.mt, target.genres),
-    browseIdx: 0,
-    browseSkip: 0,
-    loading: false,
-    done: false,
-    error: ''
-  }
-  if (st.seedImdb) {
-    st.seen.add(st.seedImdb)
-    st.expandedSeeds.add(st.seedImdb)
+    seen: new Set(seedImdb ? [seedImdb] : []), items: [], primarySkip: 0, primaryDone: !seedImdb,
+    seedQueue: [], expandedSeeds: new Set(seedImdb ? [seedImdb] : []),
+    browseSpecs: similarQuerySpecs(parsed.mt, target.genres), browseIdx: 0, browseSkip: 0,
+    loading: false, done: false, error: ''
   }
   similarState = st
-  const grid = $('similarGrid')
-  if (grid) grid.replaceChildren()
+  $('similarGrid')?.replaceChildren()
   const initial = (seeded && Array.isArray(seeded.initialItems)) ? seeded.initialItems : []
-  if (initial.length) {
-    const added = collectUniqueSimilar(st, initial)
-    st.primarySkip = initial.length
-    appendSimilarCards(st, added)
-  }
-  updateSimilarHeader(st)
-  paintSimilarStatus(st)
+  if (initial.length) { st.primarySkip = initial.length; appendSimilarCards(st, collectUniqueSimilar(st, initial)) }
+  updateSimilarHeader(st); paintSimilarStatus(st)
   const sent = $('similarSentinel')
   if (sent && typeof IntersectionObserver !== 'undefined') {
-    similarObserver = new IntersectionObserver(entries => {
-      if (entries.some(e => e.isIntersecting)) loadMoreSimilarPage(st)
-    }, { rootMargin: '480px 0px' })
+    similarObserver = new IntersectionObserver(entries => { if (entries.some(e => e.isIntersecting)) loadMoreSimilarPage(st) }, { rootMargin: '480px 0px' })
     similarObserver.observe(sent)
   }
   if (st.seedImdb && (!st.seedTitle || !st.genres.length)) {
     api('/v1/catalog/title/' + encodeURIComponent(st.seedImdb) + '?optional=1&type=' + encodeURIComponent(st.mediaType)).then(det => {
       if (!det || st.seq !== similarSeq || tab !== 'similar') return
       if (!st.seedTitle && det.title) st.seedTitle = det.title
-      if (Array.isArray(det.genres) && det.genres.length) {
-        st.genres = det.genres.slice()
-        st.browseSpecs = similarQuerySpecs(st.mediaType, st.genres)
-      }
+      if (Array.isArray(det.genres) && det.genres.length) { st.genres = det.genres.slice(); st.browseSpecs = similarQuerySpecs(st.mediaType, st.genres) }
       updateSimilarHeader(st)
     }).catch(() => {})
   }
@@ -4049,119 +4000,74 @@ function findLibraryTileByImdb (imdb) {
   const clean = imdb.toLowerCase().replace(/^imdb:/, '')
   return libraryTiles().find(t => t.imdb && t.imdb.toLowerCase() === clean) || null
 }
-function stageFactsLine (item, libTile) {
-  const parts = []
-  if (item.year) parts.push(String(item.year))
-  if (item.runtime) parts.push(String(item.runtime))
-  if (item.rating) parts.push('★ ' + String(item.rating))
-  if (Array.isArray(item.genres) && item.genres.length) parts.push(item.genres.slice(0, 2).join(' · '))
-  if (libTile) parts.push(libTile.saved ? 'Saved here' : 'In your library')
-  return parts.join(' · ')
+function stageFactsLine (item, libTile, maxGenres = 2) {
+  return [
+    item.year ? String(item.year) : '',
+    item.runtime ? String(item.runtime) : '',
+    item.rating ? ('★ ' + String(item.rating)) : '',
+    Array.isArray(item.genres) && item.genres.length ? item.genres.slice(0, maxGenres).join(' · ') : '',
+    libTile ? (libTile.saved ? 'Saved here' : 'In your library') : ''
+  ].filter(Boolean).join(' · ')
 }
 function paintCinemaStage (box, item, libTile, albumsCount) {
   if (!box || !item) return
-  const imdb = normCatalogId(item)
-  const title = item.title || (libTile && libTile.title) || 'PearTube'
-  const bg = imdb
-    ? h('img', { class: 'cinema-stage-bg', src: '/v1/backdrop/' + encodeURIComponent(imdb) + '?optional=1', alt: '', onerror: ev => { ev.currentTarget.style.display = 'none' } })
-    : null
+  const imdb = normCatalogId(item), title = item.title || (libTile && libTile.title) || 'PearTube'
+  const bg = imdb ? h('img', { class: 'cinema-stage-bg', src: '/v1/backdrop/' + encodeURIComponent(imdb) + '?optional=1', alt: '', onerror: ev => { ev.currentTarget.style.display = 'none' } }) : null
   const logoEl = imdb
-    ? h('img', {
-      class: 'cinema-stage-logo',
-      // Art is optional: optional=1 answers a missing logo with 204, not a 404 that the console reports.
-      src: '/v1/logo/' + encodeURIComponent(imdb) + '?optional=1',
-      alt: title,
-      onerror: ev => { ev.currentTarget.replaceWith(h('h2', { class: 'cinema-stage-title' }, title)) }
-    })
+    ? h('img', { class: 'cinema-stage-logo', src: '/v1/logo/' + encodeURIComponent(imdb) + '?optional=1', alt: title, onerror: ev => { ev.currentTarget.replaceWith(h('h2', { class: 'cinema-stage-title' }, title)) } })
     : h('h2', { class: 'cinema-stage-title' }, title)
-  const facts = stageFactsLine(item, libTile)
-  const desc = item.description || item.overview || ''
-  const acts = []
-  if (libTile) {
-    acts.push(h('button', { class: 'btn primary', onclick: () => play(nextUp(libTile).i.e) }, heroIcon('play'), 'Play'))
-    acts.push(h('a', { class: 'btn', href: '#title/' + encodeURIComponent(libTile.key) }, 'Details'))
-  } else {
-    acts.push(h('button', {
-      class: 'btn primary',
-      onclick: ev => item.type === 'series' ? startCatalogSeriesQueue(item, false, ev.currentTarget) : playExternalTitle(item, ev.currentTarget)
-    }, heroIcon('play'), 'Play'))
-    acts.push(h('button', { class: 'btn', onclick: ev => openCatalogTitleSheet(item, ev.currentTarget) }, 'Details'))
-  }
+  const facts = stageFactsLine(item, libTile), desc = item.description || item.overview || ''
+  const acts = libTile
+    ? [h('button', { class: 'btn primary', onclick: () => play(nextUp(libTile).i.e) }, heroIcon('play'), 'Play'), h('a', { class: 'btn', href: '#title/' + encodeURIComponent(libTile.key) }, 'Details')]
+    : [h('button', { class: 'btn primary', onclick: ev => item.type === 'series' ? startCatalogSeriesQueue(item, false, ev.currentTarget) : playExternalTitle(item, ev.currentTarget) }, heroIcon('play'), 'Play'),
+       h('button', { class: 'btn', onclick: ev => openCatalogTitleSheet(item, ev.currentTarget) }, 'Details')]
   if (albumsCount > 0) acts.push(h('a', { class: 'btn', href: '#listen' }, 'Listen (' + albumsCount + ')'))
-  box.hidden = false
-  box.className = 'cinema-stage'
-  // replaceChildren prints a null argument as the text "null"; a title with no IMDb id has no backdrop.
+  box.hidden = false; box.className = 'cinema-stage'
   box.replaceChildren(...(bg ? [bg] : []),
-    h('div', { class: 'cinema-stage-body' },
-      logoEl,
-      facts ? h('div', { class: 'cinema-stage-facts' }, facts) : null,
-      desc ? h('p', { class: 'cinema-stage-desc' }, desc) : null,
-      h('div', { class: 'cinema-stage-acts' }, ...acts)))
+    h('div', { class: 'cinema-stage-body' }, logoEl, facts ? h('div', { class: 'cinema-stage-facts' }, facts) : null, desc ? h('p', { class: 'cinema-stage-desc' }, desc) : null, h('div', { class: 'cinema-stage-acts' }, ...acts)))
 }
 function renderHomeHero (albums, videos) {
   const box = $('homeHero')
-  if (curatedStageItem) {
-    paintCinemaStage(box, curatedStageItem, findLibraryTileByImdb(normCatalogId(curatedStageItem)), albums.length)
-    return
-  }
-  const resuming = resumeTiles(videos)
-  const first = resuming[0] || null
+  if (curatedStageItem) return paintCinemaStage(box, curatedStageItem, findLibraryTileByImdb(normCatalogId(curatedStageItem)), albums.length)
+  const first = resumeTiles(videos)[0] || null
   const featured = first ? first.t : (videos.find(t => t.imdb && t.saved === t.items.length) || videos.find(t => t.imdb) || videos[0] || null)
   if (featured) {
-    const mockItem = {
-      imdbId: featured.imdb || '',
-      title: featured.title,
-      year: featured.year || null,
-      type: featured.kind === 'show' ? 'series' : 'movie',
-      description: first ? (timeLeft(first.w.dur - first.w.at) + ' · Continue watching') : ''
-    }
-    paintCinemaStage(box, mockItem, featured, albums.length)
-    return
+    return paintCinemaStage(box, { imdbId: featured.imdb || '', title: featured.title, year: featured.year || null, type: featured.kind === 'show' ? 'series' : 'movie', description: first ? (timeLeft(first.w.dur - first.w.at) + ' · Continue watching') : '' }, featured, albums.length)
   }
   if (!albums.length) { box.hidden = true; box.replaceChildren(); return }
-  box.hidden = false
-  box.className = 'home-pair single'
+  box.hidden = false; box.className = 'home-pair single'
   const allTracks = albumTracksList(albums).map(p => p.i.e).filter(canQueue)
   box.replaceChildren(h('div', { class: 'home-hero music', style: '--h:258' },
-    h('span', { class: 'eyebrow' }, 'Listen'),
-    h('h2', { class: 'hero-title' }, plural(albums.length, 'album', 'albums')),
+    h('span', { class: 'eyebrow' }, 'Listen'), h('h2', { class: 'hero-title' }, plural(albums.length, 'album', 'albums')),
     h('div', { class: 'hero-acts' },
       h('button', { class: 'btn primary', disabled: !allTracks.length, onclick: () => startQueue(allTracks, allTracks[0], 'Library') }, heroIcon('play'), 'Play all'),
       h('button', { class: 'btn', disabled: !allTracks.length, onclick: () => startShuffled(allTracks, 'Library') }, heroIcon('shuffle'), 'Shuffle'))))
 }
 async function openCatalogTitleSheet (item, opener) {
-  const dlg = $('catTitleDlg')
-  const body = $('catTitleBody')
+  const dlg = $('catTitleDlg'), body = $('catTitleBody')
   if (!dlg || !body) return
-  const seq = ++catSheetSeq
-  const imdb = normCatalogId(item)
-  const libTile = findLibraryTileByImdb(imdb)
+  const seq = ++catSheetSeq, imdb = normCatalogId(item), libTile = findLibraryTileByImdb(imdb)
   let currentSimilar = []
   const paint = det => {
-    const d = det || item
-    const title = d.title || item.title || imdb
+    const d = det || item, title = d.title || item.title || imdb
     const bg = imdb ? h('img', { class: 'bg', src: '/v1/backdrop/' + encodeURIComponent(imdb), alt: '', onerror: ev => { ev.currentTarget.style.display = 'none' } }) : null
-    const facts = [d.year ? String(d.year) : '', d.runtime ? String(d.runtime) : '', d.rating ? ('★ ' + String(d.rating)) : '', Array.isArray(d.genres) && d.genres.length ? d.genres.slice(0, 3).join(' · ') : ''].filter(Boolean).join(' · ')
-    const acts = []
-    if (libTile) {
-      acts.push(h('button', { class: 'btn primary', onclick: () => { closeOverlay('ui'); play(nextUp(libTile).i.e) } }, heroIcon('play'), 'Play from Library'))
-      acts.push(h('a', { class: 'btn', href: '#title/' + encodeURIComponent(libTile.key), onclick: () => closeOverlay('ui') }, 'Open in Library'))
-    } else if (item.type === 'series') {
-      acts.push(h('button', { class: 'btn primary', onclick: ev => startCatalogSeriesQueue(d, false, ev.currentTarget) }, heroIcon('play'), 'Play Series'))
-      acts.push(h('button', { class: 'btn', onclick: ev => openExternalSources({ ...d, season: 1, episode: 1, id: d.id + ':s01e01' }, ev.currentTarget) }, 'Sources S1E1'))
-    } else {
-      acts.push(h('button', { class: 'btn primary', onclick: ev => playExternalTitle(d, ev.currentTarget) }, heroIcon('play'), 'Play'))
-      acts.push(h('button', { class: 'btn', onclick: ev => openExternalSources(d, ev.currentTarget) }, 'Sources'))
-      acts.push(h('button', { class: 'btn quiet', onclick: () => enqueueVideo({ kind: 'external', item: d, title, sub: d.year ? String(d.year) : 'Movie', id: d.id }) }, 'Queue'))
-    }
+    const facts = stageFactsLine(d, null, 3)
+    const acts = libTile
+      ? [h('button', { class: 'btn primary', onclick: () => { closeOverlay('ui'); play(nextUp(libTile).i.e) } }, heroIcon('play'), 'Play from Library'),
+         h('a', { class: 'btn', href: '#title/' + encodeURIComponent(libTile.key), onclick: () => closeOverlay('ui') }, 'Open in Library')]
+      : item.type === 'series'
+        ? [h('button', { class: 'btn primary', onclick: ev => startCatalogSeriesQueue(d, false, ev.currentTarget) }, heroIcon('play'), 'Play Series'),
+           h('button', { class: 'btn', onclick: ev => openExternalSources({ ...d, season: 1, episode: 1, id: d.id + ':s01e01' }, ev.currentTarget) }, 'Sources S1E1')]
+        : [h('button', { class: 'btn primary', onclick: ev => playExternalTitle(d, ev.currentTarget) }, heroIcon('play'), 'Play'),
+           h('button', { class: 'btn', onclick: ev => openExternalSources(d, ev.currentTarget) }, 'Sources'),
+           h('button', { class: 'btn quiet', onclick: () => enqueueVideo({ kind: 'external', item: d, title, sub: d.year ? String(d.year) : 'Movie', id: d.id }) }, 'Queue')]
     const castLine = Array.isArray(d.cast) && d.cast.length ? d.cast.slice(0, 6).join(', ') : ''
-    const similarEl = renderSimilarSection(currentSimilar, d.type || item.type, 'h4', { ...d, imdbId: imdb || normCatalogId(d), title })
     body.replaceChildren(
       h('div', { class: 'cat-hero' }, bg, h('h3', { id: 'catTitleHead', tabindex: '-1' }, title), facts ? h('div', { class: 'cat-meta' }, facts) : null),
       d.description ? h('p', { class: 'cat-desc' }, d.description) : null,
       castLine ? h('p', { class: 'cat-cast' }, h('strong', null, 'Cast: '), castLine) : null,
       h('div', { class: 'row' }, ...acts),
-      similarEl)
+      renderSimilarSection(currentSimilar, d.type || item.type, 'h4', { ...d, imdbId: imdb || normCatalogId(d), title }))
   }
   paint(item)
   if (!dlg.open) openOverlay(dlg, { opener })
@@ -4170,98 +4076,55 @@ async function openCatalogTitleSheet (item, opener) {
   if (imdb) {
     try {
       const det = await api('/v1/catalog/title/' + encodeURIComponent(imdb) + '?optional=1&type=' + encodeURIComponent(item.type || 'movie'))
-      if (det && dlg.open && seq === catSheetSeq) {
-        resolved = { ...item, ...det }
-        paint(resolved)
-      }
-    } catch (err) {
-      console.warn('catalog title detail failed', err)
-    }
+      if (det && dlg.open && seq === catSheetSeq) { resolved = { ...item, ...det }; paint(resolved) }
+    } catch (err) { console.warn('catalog title detail failed', err) }
   }
   if (dlg.open && seq === catSheetSeq) {
     const sim = await loadSimilarTitles(resolved).catch(() => [])
-    if (dlg.open && seq === catSheetSeq && sim.length) {
-      currentSimilar = sim
-      paint(resolved)
-    }
+    if (dlg.open && seq === catSheetSeq && sim.length) { currentSimilar = sim; paint(resolved) }
   }
 }
 function catalogPosterCard (item, onHover) {
-  const imdb = normCatalogId(item)
-  const posterSrc = item.poster || (imdb ? '/v1/poster/' + encodeURIComponent(imdb) : '')
+  const imdb = normCatalogId(item), posterSrc = item.poster || (imdb ? '/v1/poster/' + encodeURIComponent(imdb) : '')
   const art = posterSrc
     ? h('img', { src: posterSrc, alt: item.title || '', loading: 'lazy', decoding: 'async', fetchpriority: 'low', onerror: ev => { ev.currentTarget.replaceWith(generatedPoster(item.title || '', '', item.type === 'series' ? 'show' : 'movie')) } })
     : generatedPoster(item.title || '', '', item.type === 'series' ? 'show' : 'movie')
   const sub = [item.year ? String(item.year) : '', item.rating ? ('★ ' + item.rating) : ''].filter(Boolean).join(' · ')
-  return h('button', {
-    class: 'cinema-card',
-    onmouseenter: onHover ? () => onHover(item) : null,
-    onfocus: onHover ? () => onHover(item) : null,
-    onclick: ev => openCatalogTitleSheet(item, ev.currentTarget)
-  },
-    h('span', { class: 'cinema-card-art' }, art),
-    h('span', { class: 'cinema-card-title' }, item.title || imdb),
-    sub ? h('span', { class: 'cinema-card-sub' }, sub) : null)
+  return h('button', { class: 'cinema-card', onmouseenter: onHover ? () => onHover(item) : null, onfocus: onHover ? () => onHover(item) : null, onclick: ev => openCatalogTitleSheet(item, ev.currentTarget) },
+    h('span', { class: 'cinema-card-art' }, art), h('span', { class: 'cinema-card-title' }, item.title || imdb), sub ? h('span', { class: 'cinema-card-sub' }, sub) : null)
 }
 async function openShelfBrowseDialog (spec, opener) {
-  const dlg = $('shelfDlg')
-  const titleEl = $('shelfDlgTitle')
-  const body = $('shelfDlgBody')
+  const dlg = $('shelfDlg'), titleEl = $('shelfDlgTitle'), body = $('shelfDlgBody')
   if (!dlg || !titleEl || !body) return
   titleEl.textContent = spec.title
   const entry = curatedCache.get(spec.id) || { items: [], skip: 0, done: false }
-  const paintGrid = () => {
-    const moreBtn = !entry.done
-      ? h('div', { class: 'more' }, h('button', { class: 'btn', onclick: ev => loadNext(ev.currentTarget) }, 'Load more'))
-      : null
-    body.replaceChildren(
-      h('div', { class: 'shelf-grid' }, ...entry.items.map(it => catalogPosterCard(it, null))),
-      moreBtn)
-  }
+  const paintGrid = () => body.replaceChildren(
+    h('div', { class: 'shelf-grid' }, ...entry.items.map(it => catalogPosterCard(it, null))),
+    !entry.done ? h('div', { class: 'more' }, h('button', { class: 'btn', onclick: ev => loadNext(ev.currentTarget) }, 'Load more')) : null)
   const loadNext = async btn => {
     const run = async () => {
-      const q = '/v1/catalog/browse?type=' + encodeURIComponent(spec.type) + '&list=' + encodeURIComponent(spec.list) + (spec.genre ? '&genre=' + encodeURIComponent(spec.genre) : '') + '&skip=' + entry.skip
-      const r = await api(q)
+      const r = await api(catalogBrowseUrl(spec, entry.skip))
       const got = (r && Array.isArray(r.items)) ? r.items : []
-      const shuffledGot = shuffleForSession(got, spec.id + ':skip:' + entry.skip)
       const seen = new Set(entry.items.map(normCatalogId))
-      for (const it of shuffledGot) {
-        const id = normCatalogId(it)
-        if (id && !seen.has(id)) { seen.add(id); entry.items.push(it) }
-      }
-      entry.skip += got.length
-      if (!got.length) entry.done = true
-      curatedCache.set(spec.id, entry)
-      paintGrid()
+      for (const it of shuffleForSession(got, spec.id + ':skip:' + entry.skip)) { const id = normCatalogId(it); if (id && !seen.has(id)) { seen.add(id); entry.items.push(it) } }
+      entry.skip += got.length; if (!got.length) entry.done = true
+      curatedCache.set(spec.id, entry); paintGrid()
     }
-    if (btn) return act(btn, run)
-    return run().catch(() => {})
+    return btn ? act(btn, run) : run().catch(() => {})
   }
-  paintGrid()
-  openOverlay(dlg, { opener })
+  paintGrid(); openOverlay(dlg, { opener })
   if (!entry.items.length) loadNext()
 }
 function fetchCuratedShelf (spec, onDone) {
   const cur = curatedCache.get(spec.id)
   if (cur && (cur.items.length || cur.loading || cur.done)) return
   const state = cur || { items: [], skip: 0, done: false, loading: false }
-  state.loading = true
-  curatedCache.set(spec.id, state)
-  const url = '/v1/catalog/browse?type=' + encodeURIComponent(spec.type) + '&list=' + encodeURIComponent(spec.list) + (spec.genre ? '&genre=' + encodeURIComponent(spec.genre) : '')
-  api(url).then(r => {
+  state.loading = true; curatedCache.set(spec.id, state)
+  api(catalogBrowseUrl(spec)).then(r => {
     const got = (r && Array.isArray(r.items)) ? r.items : []
-    state.items = shuffleForSession(got, spec.id + ':p0')
-    state.skip = got.length
-    state.loading = false
-    if (!got.length) state.done = true
-    curatedCache.set(spec.id, state)
-    onDone()
-  }, () => {
-    state.loading = false
-    state.done = true
-    curatedCache.set(spec.id, state)
-    onDone()
-  })
+    state.items = shuffleForSession(got, spec.id + ':p0'); state.skip = got.length; state.loading = false; if (!got.length) state.done = true
+    curatedCache.set(spec.id, state); onDone()
+  }, () => { state.loading = false; state.done = true; curatedCache.set(spec.id, state); onDone() })
 }
 function renderCuratedShelvesInto (container, filterType, updateStage) {
   if (!container) return
@@ -5035,17 +4898,10 @@ function playRelayEntry (entry) {
 }
 function renderGlobal (rows) {
   say('globalMsg', rows.length ? '' : 'No relay has it yet. Answers can take a few seconds.')
-  $('globalResults').replaceChildren(...rows.map(row => h('div', { class: 'item' },
-    h('div', { class: 'info' },
-      h('div', { class: 'name' }, row.title || row.id),
-      h('div', { class: 'meta' }, [size(row.size), plural(row.relays, 'relay', 'relays')].filter(Boolean).join(' · '))),
-    h('div', { class: 'acts' },
-      h('button', { class: 'btn primary', onclick: e => act(e.currentTarget, async () => {
-        const r = await api('/v1/open', { body: { uri: row.magnetUrl } })
-        refresh()
-        playRelayEntry(r.entry)
-      }, 'globalMsg') }, 'Play'),
-      copyBtn('Copy link', row.magnetUrl)))))
+  $('globalResults').replaceChildren(...rows.map(row => infoItem(row.title || row.id, [size(row.size), plural(row.relays, 'relay', 'relays')].filter(Boolean).join(' · '), [
+    h('button', { class: 'btn primary', onclick: e => act(e.currentTarget, async () => { const r = await api('/v1/open', { body: { uri: row.magnetUrl } }); refresh(); playRelayEntry(r.entry) }, 'globalMsg') }, 'Play'),
+    copyBtn('Copy link', row.magnetUrl)
+  ])))
 }
 function searchRelays (words) {
   clearTimeout(globalTimer)
@@ -5119,20 +4975,20 @@ function slskFormat (g) {
 }
 const LOSSLESS_FORMATS = new Set(['FLAC', 'WAV', 'ALAC', 'AIFF'])
 
-// The button that starts a mirror then follows it ("Queued at 12", "34%", "Saved") across redraws, so the row that
-// was pressed answers at once; a failed or cancelled mirror gives the button back.
+async function startProviderMirror (startedMap, key, btn, endpoint, body, msgId, toastMsg) {
+  if (startedMap.has(key)) return
+  btn.textContent = 'Starting'
+  const res = await act(btn, () => api(endpoint, { body }), msgId)
+  if (!res || !res.job) { btn.textContent = btn.dataset.label; return }
+  startedMap.set(key, { id: res.job.jobId, at: Date.now() })
+  if (!S.jobs.some(j => j.jobId === res.job.jobId)) S.jobs.unshift(res.job)
+  renderMirrors(); pollMirrors()
+  if (toastMsg) toast(toastMsg)
+}
 function slskMirrorBtn (g, pick, label, msgId, name) {
-  const b = h('button', { class: 'btn primary', 'data-src-key': 's:' + g.key, 'data-label': label, 'aria-label': name || null, onclick: async () => {
+  const b = h('button', { class: 'btn primary', 'data-src-key': 's:' + g.key, 'data-label': label, 'aria-label': name || null, onclick: () => {
     const files = pick()
-    if (!files.length || slskStarted.has(g.key)) return
-    // The first mirror of a session signs in first, which can take seconds; the press is answered at once.
-    b.textContent = 'Starting'
-    const r = await act(b, () => api('/v1/providers/soulseek/mirror', { body: { username: g.username, title: g.title, files: files.map(f => ({ filename: f.filename, size: f.size })) } }), msgId)
-    if (!r || !r.job) { b.textContent = b.dataset.label; return }
-    slskStarted.set(g.key, { id: r.job.jobId, at: Date.now() })
-    if (!S.jobs.some(j => j.jobId === r.job.jobId)) S.jobs.unshift(r.job)
-    renderMirrors()
-    pollMirrors()
+    if (files.length) startProviderMirror(slskStarted, g.key, b, '/v1/providers/soulseek/mirror', { username: g.username, title: g.title, files: files.map(f => ({ filename: f.filename, size: f.size })) }, msgId)
   } }, label)
   srcSyncButton(b)
   if (b.disabled && !b.title) b.title = 'Nothing selected in this folder.'
@@ -5546,43 +5402,42 @@ function renderYtNote () {
   box.replaceChildren(...[h('span', null, text), btn].filter(Boolean))
 }
 
-// ---- YouTube rows: the whole row selects the video as a track; Save track saves it alone. The label is the
-// promise of what a save gives, so it is fixed, not read from the row. No row links out to YouTube. The tags sit at
-// the start of the first meta line, never in the clamped title, so a phone shows them too.
-const ytPicked = new Map() // videoId -> { row, query }, in the order picked: that order numbers the tracks
-// A video the title calls a full album, or any long one: either saves as one track.
+const ytPicked = new Map()
 const ytAlbumVideo = r => /\\bfull\\s+album\\b/i.test(r.title)
 const ytFull = r => r.length >= 1200 || ytAlbumVideo(r)
+function mediaSourceRow ({ attrKey, id, r, checkbox, metaKids, subLine, acts }) {
+  const inner = [
+    checkbox || null,
+    ytThumbBox(r),
+    h('span', { class: 'info' },
+      h('span', { class: 'name' }, r.title),
+      h('span', { class: 'meta wrap' }, ...metaKids),
+      subLine ? h('span', { class: 'meta wrap' }, subLine) : null)
+  ]
+  return h('div', { class: 'item src-row yt-item', [attrKey]: id },
+    h(checkbox ? 'label' : 'div', { class: 'yt-pick-row' }, ...inner),
+    h('div', { class: 'acts' }, ...acts))
+}
 function ytRow (r) {
-  const n = [...ytPicked.keys()].indexOf(r.videoId) + 1
-  const full = ytFull(r)
+  const n = [...ytPicked.keys()].indexOf(r.videoId) + 1, full = ytFull(r)
   const watchUrl = r.url || (r.videoId ? 'https://www.youtube.com/watch?v=' + encodeURIComponent(r.videoId) : '')
   const watch = watchUrl ? h('button', { class: 'btn primary', 'aria-label': 'Watch “' + r.title + '”', onclick: () => openDiscoverWatch(watchUrl, { title: r.title, duration: r.length || 0, creatorName: r.channel || '', source: 'youtube' }) }, 'Watch') : null
   const save = h('button', { class: 'btn', 'data-src-key': 'y:' + r.videoId, 'data-label': full ? 'Save as one track' : 'Save track', 'aria-label': 'Save “' + r.title + '” as a track', onclick: ev => openYtSave([r], ev.currentTarget) }, full ? 'Save as one track' : 'Save track')
   srcSyncButton(save)
-  return h('div', { class: 'item src-row yt-item', 'data-vid': r.videoId },
-    h('label', { class: 'yt-pick-row' },
-      h('input', { type: 'checkbox', checked: n > 0, 'aria-label': 'Select “' + r.title + '”', onchange: ev => ytPick(r, ev.target.checked) }),
-      ytThumbBox(r),
-      h('span', { class: 'info' },
-        h('span', { class: 'name' }, r.title),
-        h('span', { class: 'meta wrap' }, n ? [h('span', { class: 'tag' }, 'Track ' + n), ' '] : null, full ? [h('span', { class: 'tag' }, ytAlbumVideo(r) ? 'Full album video' : 'Long video'), ' '] : null,
-          h('span', { class: 'tag src-tag' }, 'YouTube'), ' ' + YT_CODEC + ' · lossy'),
-        // The duration is on the picture already; this line is only for the channel, when the relay knows it.
-        r.channel ? h('span', { class: 'meta wrap' }, r.channel) : null)),
-    h('div', { class: 'acts' }, watch, save))
+  return mediaSourceRow({
+    attrKey: 'data-vid', id: r.videoId, r, subLine: r.channel, acts: [watch, save],
+    checkbox: h('input', { type: 'checkbox', checked: n > 0, 'aria-label': 'Select “' + r.title + '”', onchange: ev => ytPick(r, ev.target.checked) }),
+    metaKids: [n ? [h('span', { class: 'tag' }, 'Track ' + n), ' '] : null, full ? [h('span', { class: 'tag' }, ytAlbumVideo(r) ? 'Full album video' : 'Long video'), ' '] : null, h('span', { class: 'tag src-tag' }, 'YouTube'), ' ' + YT_CODEC + ' · lossy']
+  })
 }
 function ytPick (r, on) {
   if (on) ytPicked.set(r.videoId, { row: r, query: srcRun ? srcRun.query : '' })
   else ytPicked.delete(r.videoId)
   say('srcMsg', plural(ytPicked.size, 'video', 'videos') + ' selected.')
-  renderYtRows(r.videoId)
-  renderYtPick()
+  renderYtRows(r.videoId); renderYtPick()
 }
-// Redraws the YouTube rows in place (track numbers follow the picks) and keeps focus on the same checkbox.
 function renderYtRows (focusVid) {
-  const list = $('ytResults')
-  const g = srcRun && srcRun.groups.get('youtube')
+  const list = $('ytResults'), g = srcRun && srcRun.groups.get('youtube')
   if (!list || !g) return
   ytThumbsLetGo(list)
   list.replaceChildren(...g.results.map(ytRow))
@@ -5598,45 +5453,22 @@ function renderYtPick () {
   $('ytPickSave').textContent = n === 1 ? 'Save track' : 'Save ' + n + ' as album'
 }
 $('ytPickSave').onclick = ev => openYtSave([...ytPicked.values()].map(p => p.row), ev.currentTarget)
-$('ytPickClear').onclick = () => {
-  ytPicked.clear()
-  say('srcMsg', '0 videos selected.')
-  renderYtRows()
-  renderYtPick()
-  $('srcInput').focus()
-}
+$('ytPickClear').onclick = () => { ytPicked.clear(); say('srcMsg', '0 videos selected.'); renderYtRows(); renderYtPick(); $('srcInput').focus() }
 
-// ---- SoundCloud and Rumble rows: SoundCloud saves single tracks or selected albums via /v1/providers/soundcloud/mirror;
-// Rumble saves videos (or audio-only tracks) via /v1/providers/rumble/mirror. Both track live job progress.
-const scPicked = new Map() // trackId -> { row, query }
-async function scSaveTrack (r, btn) {
-  if (scStarted.has(r.trackId)) return
-  btn.textContent = 'Starting'
-  const artist = r.artist || r.channel || 'SoundCloud'
-  const res = await act(btn, () => api('/v1/providers/soundcloud/mirror', { body: { trackId: r.trackId, url: r.url, title: r.title, artist, album: r.title } }), 'srcMsg')
-  if (!res || !res.job) { btn.textContent = btn.dataset.label; return }
-  scStarted.set(r.trackId, { id: res.job.jobId, at: Date.now() })
-  if (!S.jobs.some(j => j.jobId === res.job.jobId)) S.jobs.unshift(res.job)
-  renderMirrors()
-  pollMirrors()
-  toast('Saving “' + r.title + '” from SoundCloud')
-}
+const scPicked = new Map()
+const scSaveTrack = (r, btn) => startProviderMirror(scStarted, r.trackId, btn, '/v1/providers/soundcloud/mirror',
+  { trackId: r.trackId, url: r.url, title: r.title, artist: r.artist || r.channel || 'SoundCloud', album: r.title }, 'srcMsg', 'Saving “' + r.title + '” from SoundCloud')
 function scRow (r) {
   const n = [...scPicked.keys()].indexOf(r.trackId) + 1
   const playBtn = r.url ? h('button', { class: 'btn primary', 'aria-label': 'Play “' + r.title + '”', onclick: () => openDiscoverWatch(r.url, { title: r.title, duration: r.length || 0, creatorName: r.artist || r.channel || '', source: 'soundcloud', audioOnly: true }) }, 'Play') : null
   const saveTrack = h('button', { class: 'btn', 'data-src-key': 'c:' + r.trackId, 'data-label': 'Save track', 'aria-label': 'Save track “' + r.title + '” from SoundCloud', onclick: ev => scSaveTrack(r, ev.currentTarget) }, 'Save track')
   const saveAlbum = h('button', { class: 'btn', 'aria-label': 'Save “' + r.title + '” as album', onclick: ev => openYtSave([r], ev.currentTarget, 'soundcloud') }, 'Save album')
   srcSyncButton(saveTrack)
-  return h('div', { class: 'item src-row yt-item', 'data-scid': r.trackId },
-    h('label', { class: 'yt-pick-row' },
-      h('input', { type: 'checkbox', checked: n > 0, 'aria-label': 'Select “' + r.title + '”', onchange: ev => scPick(r, ev.target.checked) }),
-      ytThumbBox(r),
-      h('span', { class: 'info' },
-        h('span', { class: 'name' }, r.title),
-        h('span', { class: 'meta wrap' }, n ? [h('span', { class: 'tag' }, 'Track ' + n), ' '] : null,
-          h('span', { class: 'tag src-tag' }, 'SoundCloud'), ' 128 kbps · lossy'),
-        r.artist || r.channel ? h('span', { class: 'meta wrap' }, r.artist || r.channel) : null)),
-    h('div', { class: 'acts' }, playBtn, saveAlbum, saveTrack))
+  return mediaSourceRow({
+    attrKey: 'data-scid', id: r.trackId, r, subLine: r.artist || r.channel, acts: [playBtn, saveAlbum, saveTrack],
+    checkbox: h('input', { type: 'checkbox', checked: n > 0, 'aria-label': 'Select “' + r.title + '”', onchange: ev => scPick(r, ev.target.checked) }),
+    metaKids: [n ? [h('span', { class: 'tag' }, 'Track ' + n), ' '] : null, h('span', { class: 'tag src-tag' }, 'SoundCloud'), ' 128 kbps · lossy']
+  })
 }
 function scPick (r, on) {
   if (on) scPicked.set(r.trackId, { row: r, query: srcRun ? srcRun.query : '' })
@@ -5652,45 +5484,26 @@ function scPickBar () {
     h('button', { class: 'btn quiet', onclick: () => { scPicked.clear(); renderScRows() } }, 'Clear'))
 }
 function renderScRows (focusId) {
-  const list = $('scResults')
-  const g = srcRun && srcRun.groups.get('soundcloud')
+  const list = $('scResults'), g = srcRun && srcRun.groups.get('soundcloud')
   if (!list || !g) return
   ytThumbsLetGo(list)
   list.replaceChildren(...g.results.map(scRow))
-  const oldBar = $('scPick')
-  if (oldBar) oldBar.replaceWith(scPickBar())
+  $('scPick')?.replaceWith(scPickBar())
   const box = focusId && list.querySelector('[data-scid="' + focusId + '"] input')
   if (box) box.focus()
 }
-async function rmbSave (r, audio, btn) {
-  const key = (audio ? 'a:' : 'v:') + r.rumbleId
-  if (rmbStarted.has(key)) return
-  btn.textContent = 'Starting'
-  const body = audio
-    ? { title: r.title, url: r.url, rumbleId: r.rumbleId, audio: true, artist: r.channel || 'Rumble', album: r.title }
-    : { title: r.title, url: r.url, rumbleId: r.rumbleId, audio: false }
-  const res = await act(btn, () => api('/v1/providers/rumble/mirror', { body }), 'srcMsg')
-  if (!res || !res.job) { btn.textContent = btn.dataset.label; return }
-  rmbStarted.set(key, { id: res.job.jobId, at: Date.now() })
-  if (!S.jobs.some(j => j.jobId === res.job.jobId)) S.jobs.unshift(res.job)
-  renderMirrors()
-  pollMirrors()
-  toast('Saving “' + r.title + '” from Rumble')
-}
+const rmbSave = (r, audio, btn) => startProviderMirror(rmbStarted, (audio ? 'a:' : 'v:') + r.rumbleId, btn, '/v1/providers/rumble/mirror',
+  audio ? { title: r.title, url: r.url, rumbleId: r.rumbleId, audio: true, artist: r.channel || 'Rumble', album: r.title } : { title: r.title, url: r.url, rumbleId: r.rumbleId, audio: false },
+  'srcMsg', 'Saving “' + r.title + '” from Rumble')
 function rmbRow (r) {
   const watch = r.url ? h('button', { class: 'btn primary', 'aria-label': 'Watch “' + r.title + '”', onclick: () => openDiscoverWatch(r.url, { title: r.title, duration: r.length || 0, creatorName: r.channel || '', source: 'rumble' }) }, 'Watch') : null
   const saveVideo = h('button', { class: 'btn', 'data-src-key': 'r:v:' + r.rumbleId, 'data-label': 'Save video', 'aria-label': 'Save video “' + r.title + '” from Rumble', onclick: ev => rmbSave(r, false, ev.currentTarget) }, 'Save video')
   const saveTrack = h('button', { class: 'btn', 'data-src-key': 'r:a:' + r.rumbleId, 'data-label': 'Save track', 'aria-label': 'Save audio of “' + r.title + '” from Rumble', onclick: ev => rmbSave(r, true, ev.currentTarget) }, 'Save track')
-  srcSyncButton(saveVideo)
-  srcSyncButton(saveTrack)
-  return h('div', { class: 'item src-row yt-item', 'data-rmbid': r.rumbleId },
-    h('div', { class: 'yt-pick-row' },
-      ytThumbBox(r),
-      h('span', { class: 'info' },
-        h('span', { class: 'name' }, r.title),
-        h('span', { class: 'meta wrap' }, h('span', { class: 'tag src-tag' }, 'Rumble'), ' Video'),
-        r.channel ? h('span', { class: 'meta wrap' }, r.channel) : null)),
-    h('div', { class: 'acts' }, watch, saveTrack, saveVideo))
+  srcSyncButton(saveVideo); srcSyncButton(saveTrack)
+  return mediaSourceRow({
+    attrKey: 'data-rmbid', id: r.rumbleId, r, subLine: r.channel, acts: [watch, saveTrack, saveVideo],
+    metaKids: [h('span', { class: 'tag src-tag' }, 'Rumble'), ' Video']
+  })
 }
 
 // ---- Thumbnails: fetched from the relay with the token (never from the source's image host), lazily, four at a time,
@@ -6698,220 +6511,91 @@ async function openDiscoverWatch (url, meta = {}, startAt = 0, qualityId = '', o
 }
 
 function discCardEl (item) {
-  const libEntry = discLibraryEntry(item)
-  const inLib = Boolean(libEntry) || Boolean(item.inLibrary)
-  const activeJob = discActiveJob(item)
-  const isAdding = Boolean(activeJob) || discState.pendingAcquire.has(item.acquireId)
-  const onWatch = () => {
-    if (libEntry && playable(libEntry)) { play(libEntry); return }
-    openDiscoverWatch(item.url, item)
-  }
+  const libEntry = discLibraryEntry(item), inLib = Boolean(libEntry) || Boolean(item.inLibrary)
+  const isAdding = Boolean(discActiveJob(item)) || discState.pendingAcquire.has(item.acquireId)
+  const onWatch = () => { if (libEntry && playable(libEntry)) play(libEntry); else openDiscoverWatch(item.url, item) }
   const thumb = h('div', {
-    class: 'disc-thumb',
-    role: 'button',
-    tabindex: '0',
-    'aria-label': (item.audioOnly ? 'Play ' : 'Watch ') + item.title,
-    onclick: onWatch,
-    onkeydown: ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); onWatch() } }
-  },
-    h('span', { class: 'yt-ph' }),
-    h('span', { class: 'disc-badge-src' }, discSourceName(item.source)),
+    class: 'disc-thumb', role: 'button', tabindex: '0', 'aria-label': (item.audioOnly ? 'Play ' : 'Watch ') + item.title,
+    onclick: onWatch, onkeydown: ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); onWatch() } }
+  }, h('span', { class: 'yt-ph' }), h('span', { class: 'disc-badge-src' }, discSourceName(item.source)),
     item.duration > 0 ? h('span', { class: 'disc-badge-dur' }, duration(item.duration)) : null)
   discAttachThumb(thumb, item.thumbnail)
-
-  const metaParts = [item.creatorName]
-  if (item.publishedAt > 0) metaParts.push(sinceWords(item.publishedAt))
-
-  let watchBtn = null
-  let mainBtn
-  if (inLib) {
-    mainBtn = h('button', {
-      class: 'btn in-lib',
-      type: 'button',
-      'data-fk': 'disc-act-' + item.id,
-      title: 'Play from your library',
-      onclick: onWatch
-    }, 'In library')
-  } else {
-    watchBtn = h('button', {
-      class: 'btn primary',
-      type: 'button',
-      'data-fk': 'disc-watch-' + item.id,
-      onclick: onWatch
-    }, item.audioOnly ? 'Play' : 'Watch')
-    if (isAdding) {
-      mainBtn = h('button', { class: 'btn', type: 'button', disabled: true, 'data-fk': 'disc-act-' + item.id }, 'Adding…')
-    } else {
-      mainBtn = h('button', {
-        class: 'btn',
-        type: 'button',
-        'data-fk': 'disc-act-' + item.id,
-        onclick: e => acquireDiscoverItem(item, false, e.currentTarget)
-      }, 'Add to PearTube')
-    }
-  }
-
-  let audioBtn = null
-  if (!item.audioOnly && !inLib && !isAdding) {
-    audioBtn = h('button', {
-      class: 'btn quiet',
-      type: 'button',
-      'data-fk': 'disc-aud-' + item.id,
-      title: 'Save audio only to Listen',
-      onclick: e => acquireDiscoverItem(item, true, e.currentTarget)
-    }, 'Audio')
-  }
-
-  return h('article', { class: 'disc-card' },
-    thumb,
+  const acts = inLib
+    ? [h('button', { class: 'btn in-lib', type: 'button', 'data-fk': 'disc-act-' + item.id, title: 'Play from your library', onclick: onWatch }, 'In library')]
+    : [
+        h('button', { class: 'btn primary', type: 'button', 'data-fk': 'disc-watch-' + item.id, onclick: onWatch }, item.audioOnly ? 'Play' : 'Watch'),
+        isAdding
+          ? h('button', { class: 'btn', type: 'button', disabled: true, 'data-fk': 'disc-act-' + item.id }, 'Adding…')
+          : h('button', { class: 'btn', type: 'button', 'data-fk': 'disc-act-' + item.id, onclick: e => acquireDiscoverItem(item, false, e.currentTarget) }, 'Add to PearTube'),
+        !item.audioOnly && !isAdding ? h('button', { class: 'btn quiet', type: 'button', 'data-fk': 'disc-aud-' + item.id, title: 'Save audio only to Listen', onclick: e => acquireDiscoverItem(item, true, e.currentTarget) }, 'Audio') : null
+      ]
+  return h('article', { class: 'disc-card' }, thumb,
     h('div', { class: 'disc-body' },
       h('div', { class: 'disc-title', title: item.title, onclick: onWatch }, item.title),
-      h('div', { class: 'disc-meta' }, metaParts.filter(Boolean).join(' · '))),
-    h('div', { class: 'disc-acts' }, watchBtn, mainBtn, audioBtn))
+      h('div', { class: 'disc-meta' }, [item.creatorName, item.publishedAt > 0 ? sinceWords(item.publishedAt) : ''].filter(Boolean).join(' · '))),
+    h('div', { class: 'disc-acts' }, ...acts))
 }
 
-function discItemState (it) {
-  if (discEntryInLibrary(it)) return 'lib'
-  if (discActiveJob(it) || discState.pendingAcquire.has(it.acquireId)) return 'add'
-  return 'new'
+const discItemState = it => discEntryInLibrary(it) ? 'lib' : (discActiveJob(it) || discState.pendingAcquire.has(it.acquireId)) ? 'add' : 'new'
+const discBackToFeed = (forceRefresh = false, creator = undefined) => {
+  discState.mode = 'feed'; discState.browseQuery = ''
+  if (creator !== undefined) discState.filterCreator = creator
+  loadDiscoverFeed(forceRefresh)
 }
 
-let discoverV2Shown = ''
-let discWaitShown = ''
+let discoverV2Shown = '', discWaitShown = ''
 function renderDiscoverV2 (force) {
-  const isBrowse = discState.mode === 'browse'
-  // The follow list, and the marks of it in topic results, stay off the page until the first word on the vault.
-  const known = vaultKnown()
-  const marked = c => Boolean(known && c.followed)
+  const isBrowse = discState.mode === 'browse', known = vaultKnown(), marked = c => Boolean(known && c.followed)
   const creators = known ? discState.creators : []
   const rawItems = isBrowse ? discState.browseItems : discState.feedItems
-  const visibleItems = rawItems.filter(item => {
-    if (discState.filterSource && item.source !== discState.filterSource) return false
-    if (!isBrowse && discState.filterCreator && item.creatorId !== discState.filterCreator) return false
-    return true
-  })
+  const visibleItems = rawItems.filter(item => (!discState.filterSource || item.source === discState.filterSource) && (isBrowse || !discState.filterCreator || item.creatorId === discState.filterCreator))
   const errors = isBrowse ? discState.browseErrors : known ? discState.feedErrors : []
-  const itemStates = visibleItems.map(it => it.id + ':' + discItemState(it))
-  const sig = JSON.stringify([
-    known, Boolean(vaultError), needsToken,
-    discState.loaded, discState.loadingCreators, discState.unavailable,
-    discState.mode, discState.browseQuery, discState.browseLoading, discState.feedLoading,
-    discState.filterSource, discState.filterCreator,
-    creators.map(c => c.id + ':' + c.name),
-    discState.browseCreators.map(c => c.id + ':' + (c.followed ? '1' : '0')),
-    errors.map(discErrorText),
-    itemStates
-  ])
+  const sig = JSON.stringify([known, Boolean(vaultError), needsToken, discState.loaded, discState.loadingCreators, discState.unavailable,
+    discState.mode, discState.browseQuery, discState.browseLoading, discState.feedLoading, discState.filterSource, discState.filterCreator,
+    creators.map(c => c.id + ':' + c.name), discState.browseCreators.map(c => c.id + ':' + (c.followed ? '1' : '0')),
+    errors.map(discErrorText), visibleItems.map(it => it.id + ':' + discItemState(it))])
   if (!force && sig === discoverV2Shown) return
   discoverV2Shown = sig
 
-  $('discFollowInput').disabled = discState.unavailable
-  $('discFollowBtn').disabled = discState.unavailable
+  $('discFollowInput').disabled = $('discFollowBtn').disabled = discState.unavailable
   if ($('discFollowToggle')) $('discFollowToggle').disabled = discState.unavailable
-
   redrawKeepingFocus($('discTopics'), [
     h('span', { class: 'disc-topics-label' }, 'Topics'),
-    ...DISC_TOPICS.map(topic => h('button', {
-      class: 'chip',
-      type: 'button',
-      'data-fk': 'disc-topic-' + topic,
-      'aria-pressed': String(isBrowse && discState.browseQuery === topic),
-      disabled: discState.unavailable,
-      onclick: () => browseDiscoverTopic(topic)
-    }, topic))
+    ...DISC_TOPICS.map(topic => h('button', { class: 'chip', type: 'button', 'data-fk': 'disc-topic-' + topic, 'aria-pressed': String(isBrowse && discState.browseQuery === topic), disabled: discState.unavailable, onclick: () => browseDiscoverTopic(topic) }, topic))
   ])
 
   const creatorRow = $('discCreators')
   discThumbsLetGo(creatorRow)
-  const creatorEls = []
-  if (creators.length) {
-    creatorEls.push(h('button', {
-      class: 'chip',
-      type: 'button',
-      'data-fk': 'disc-creator-all',
-      'aria-pressed': String(!isBrowse && !discState.filterCreator),
-      onclick: () => {
-        discState.mode = 'feed'
-        discState.browseQuery = ''
-        discState.filterCreator = ''
-        loadDiscoverFeed(false)
-      }
-    }, 'All creators'))
-    for (const c of creators) {
+  const creatorEls = creators.length ? [
+    h('button', { class: 'chip', type: 'button', 'data-fk': 'disc-creator-all', 'aria-pressed': String(!isBrowse && !discState.filterCreator), onclick: () => discBackToFeed(false, '') }, 'All creators'),
+    ...creators.map(c => {
       const active = !isBrowse && discState.filterCreator === c.id
-      const selectBtn = h('button', {
-        class: 'disc-creator-btn',
-        type: 'button',
-        'data-fk': 'disc-creator-' + c.id,
-        'aria-pressed': String(active),
-        onclick: () => {
-          discState.mode = 'feed'
-          discState.browseQuery = ''
-          discState.filterCreator = active ? '' : c.id
-          loadDiscoverFeed(false)
-        }
-      },
-        discAvatarEl(c.name, c.avatar),
-        h('span', { class: 'disc-creator-name' }, c.name),
-        h('span', { class: 'disc-creator-src' }, discSourceName(c.source)))
-      const unfollowBtn = h('button', {
-        class: 'disc-creator-x',
-        type: 'button',
-        'data-fk': 'disc-unfollow-' + c.id,
-        'aria-label': 'Unfollow ' + c.name,
-        title: 'Unfollow ' + c.name,
-        onclick: e => { e.stopPropagation(); unfollowDiscoverCreator(c, e.currentTarget) }
-      }, '×')
-      creatorEls.push(h('span', { class: 'disc-creator', 'data-active': String(active) }, selectBtn, unfollowBtn))
-    }
-    creatorEls.push(h('button', {
-      class: 'btn quiet',
-      type: 'button',
-      id: 'discRefresh',
-      'data-fk': 'disc-refresh',
-      disabled: discState.feedLoading,
-      onclick: () => {
-        discState.mode = 'feed'
-        discState.browseQuery = ''
-        loadDiscoverFeed(true)
-      }
-    }, discState.feedLoading ? 'Refreshing…' : 'Refresh'))
-  }
+      return h('span', { class: 'disc-creator', 'data-active': String(active) },
+        h('button', { class: 'disc-creator-btn', type: 'button', 'data-fk': 'disc-creator-' + c.id, 'aria-pressed': String(active), onclick: () => discBackToFeed(false, active ? '' : c.id) },
+          discAvatarEl(c.name, c.avatar), h('span', { class: 'disc-creator-name' }, c.name), h('span', { class: 'disc-creator-src' }, discSourceName(c.source))),
+        h('button', { class: 'disc-creator-x', type: 'button', 'data-fk': 'disc-unfollow-' + c.id, 'aria-label': 'Unfollow ' + c.name, title: 'Unfollow ' + c.name, onclick: e => { e.stopPropagation(); unfollowDiscoverCreator(c, e.currentTarget) } }, '×'))
+    }),
+    h('button', { class: 'btn quiet', type: 'button', id: 'discRefresh', 'data-fk': 'disc-refresh', disabled: discState.feedLoading, onclick: () => discBackToFeed(true) }, discState.feedLoading ? 'Refreshing…' : 'Refresh')
+  ] : []
   creatorRow.hidden = !creatorEls.length
   redrawKeepingFocus(creatorRow, creatorEls)
 
   const srcRow = $('discSources')
-  const showFilterSources = !discState.unavailable && (creators.length > 0 || isBrowse)
-  const showSources = !discState.unavailable
-  srcRow.hidden = !showSources
-  if (showSources) {
-    const srcButtons = showFilterSources ? DISC_SOURCES.map(([val, label]) => h('button', {
-      class: 'chip',
-      type: 'button',
-      'data-fk': 'disc-src-' + (val || 'all'),
-      'aria-pressed': String(discState.filterSource === val),
-      onclick: () => {
-        discState.filterSource = val
-        if (discState.mode === 'feed') loadDiscoverFeed(false)
-        else renderDiscoverV2(true)
-      }
+  srcRow.hidden = discState.unavailable
+  if (!discState.unavailable) {
+    const srcButtons = (creators.length > 0 || isBrowse) ? DISC_SOURCES.map(([val, label]) => h('button', {
+      class: 'chip', type: 'button', 'data-fk': 'disc-src-' + (val || 'all'), 'aria-pressed': String(discState.filterSource === val),
+      onclick: () => { discState.filterSource = val; if (discState.mode === 'feed') loadDiscoverFeed(false); else renderDiscoverV2(true) }
     }, label)) : []
-    srcButtons.push(h('button', {
-      class: 'chip',
-      type: 'button',
-      'data-fk': 'disc-src-soulseek',
-      onclick: () => {
-        if (sourceState('soulseek')?.state === 'off') setSourceOff('soulseek', false)
-        goPlace('#search', () => { renderSourcesStatus(); $('srcInput').focus() })
-      }
-    }, 'Search Soulseek'))
+    srcButtons.push(h('button', { class: 'chip', type: 'button', 'data-fk': 'disc-src-soulseek', onclick: () => {
+      if (sourceState('soulseek')?.state === 'off') setSourceOff('soulseek', false)
+      goPlace('#search', () => { renderSourcesStatus(); $('srcInput').focus() })
+    } }, 'Search Soulseek'))
     redrawKeepingFocus(srcRow, srcButtons)
   }
 
-  const browseBar = $('discBrowseBar')
-  browseBar.hidden = !isBrowse
+  $('discBrowseBar').hidden = !isBrowse
   $('discBrowseTitle').textContent = isBrowse ? 'Topic: ' + discState.browseQuery : ''
-
   const bcBox = $('discBrowseCreators')
   discThumbsLetGo(bcBox)
   const bCreators = isBrowse ? discState.browseCreators.filter(c => !discState.filterSource || c.source === discState.filterSource) : []
@@ -6919,24 +6603,14 @@ function renderDiscoverV2 (force) {
   if (bCreators.length) {
     redrawKeepingFocus(bcBox, bCreators.map(c => h('div', { class: 'disc-bcreator' },
       discAvatarEl(c.name, c.avatar),
-      h('div', { class: 'info' },
-        h('div', { class: 'name', title: c.name }, c.name),
-        h('div', { class: 'meta' }, discSourceName(c.source))),
-      h('button', {
-        class: marked(c) ? 'btn quiet' : 'btn',
-        type: 'button',
-        disabled: !known || marked(c),
-        'data-fk': 'disc-bfollow-' + c.id,
-        onclick: e => followDiscoverCreator({ source: c.source, url: c.url, name: c.name, channelId: c.channelId, handle: c.handle }, e.currentTarget)
-      }, marked(c) ? 'Following' : 'Follow'))))
-  } else {
-    bcBox.replaceChildren()
-  }
+      h('div', { class: 'info' }, h('div', { class: 'name', title: c.name }, c.name), h('div', { class: 'meta' }, discSourceName(c.source))),
+      h('button', { class: marked(c) ? 'btn quiet' : 'btn', type: 'button', disabled: !known || marked(c), 'data-fk': 'disc-bfollow-' + c.id,
+        onclick: e => followDiscoverCreator({ source: c.source, url: c.url, name: c.name, channelId: c.channelId, handle: c.handle }, e.currentTarget) }, marked(c) ? 'Following' : 'Follow'))))
+  } else bcBox.replaceChildren()
 
-  const errBox = $('discErrors')
   const errLines = errors.map(discErrorText).filter(Boolean)
-  errBox.hidden = !errLines.length
-  errBox.textContent = errLines.length ? 'Some sources could not be reached: ' + errLines.join(' · ') : ''
+  $('discErrors').hidden = !errLines.length
+  $('discErrors').textContent = errLines.length ? 'Some sources could not be reached: ' + errLines.join(' · ') : ''
 
   const gridWrap = $('discFeedGrid')
   const loading = isBrowse ? discState.browseLoading : known ? discState.feedLoading || discState.loadingCreators : !vaultError && !needsToken
@@ -6944,32 +6618,16 @@ function renderDiscoverV2 (force) {
   if (wait && wait === discWaitShown) return
   discWaitShown = wait
   discThumbsLetGo(gridWrap)
-  if (discState.unavailable) {
-    gridWrap.replaceChildren(h('p', { class: 'disc-empty' }, 'Creator discovery is not available on this peer.'))
-    return
-  }
-  if (wait) {
-    gridWrap.replaceChildren(h('div', { class: 'slsk-wait' }, h('span', { class: 'slsk-spin', 'aria-hidden': 'true' }), wait))
-    return
-  }
-  if (!isBrowse && !known) {
-    gridWrap.replaceChildren(h('p', { class: 'disc-empty' }, discUnknown()))
-    return
-  }
+  const emptyP = text => gridWrap.replaceChildren(h('p', { class: 'disc-empty' }, text))
+  if (discState.unavailable) return emptyP('Creator discovery is not available on this peer.')
+  if (wait) return gridWrap.replaceChildren(h('div', { class: 'slsk-wait' }, h('span', { class: 'slsk-spin', 'aria-hidden': 'true' }), wait))
+  if (!isBrowse && !known) return emptyP(discUnknown())
   if (!isBrowse && vaultLocked()) {
-    gridWrap.replaceChildren(h('p', { class: 'disc-empty' }, DISC_LOCKED), h('div', { class: 'row', style: 'margin-top:12px' },
+    return gridWrap.replaceChildren(h('p', { class: 'disc-empty' }, DISC_LOCKED), h('div', { class: 'row', style: 'margin-top:12px' },
       h('button', { class: 'btn', type: 'button', onclick: () => goPlace('#channels', () => $('vaultCard').scrollIntoView({ block: 'center' })) }, 'Open Channels')))
-    return
   }
-  if (!isBrowse && !creators.length) {
-    gridWrap.replaceChildren(h('p', { class: 'disc-empty' }, 'Pick a topic above or use Follow creator.'))
-    return
-  }
-  if (!visibleItems.length) {
-    const emptyText = isBrowse ? 'No results matched this filter.' : 'No creator drops found for this filter.'
-    gridWrap.replaceChildren(h('p', { class: 'disc-empty' }, emptyText))
-    return
-  }
+  if (!isBrowse && !creators.length) return emptyP('Pick a topic above or use Follow creator.')
+  if (!visibleItems.length) return emptyP(isBrowse ? 'No results matched this filter.' : 'No creator drops found for this filter.')
   redrawKeepingFocus(gridWrap, [h('div', { class: 'disc-grid' }, ...visibleItems.map(discCardEl))])
 }
 

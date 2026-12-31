@@ -6,8 +6,7 @@
 //     `<staging>/<Artist> - <Album> (<Year>) [SoundCloud]/NN - Title.<ext>`, pinned to an `sc:` release, then scans
 //   - Serves result thumbnails through the relay so the owner's browser never contacts SoundCloud's image host
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdirSync, mkdtempSync, statSync } from 'node:fs'
-import { extname, join } from 'node:path'
+import { join } from 'node:path'
 import b4a from 'b4a'
 import { MAX_TITLE, MEDIA_FILE } from '../protocol.js'
 import { albumKey } from '../tags.js'
@@ -24,15 +23,7 @@ export {
   SOUNDCLOUD_SEARCH_CAP,
   normalizeSoundcloudResults
 } from './soundcloud-search.js'
-import {
-  createSaveJobs,
-  downloadProgress,
-  failSave,
-  finishSave,
-  placeFiles,
-  removeScratch,
-  skippedNote
-} from './save-jobs.js'
+import { createSaveJobs, removeScratch, runSaveJob } from './save-jobs.js'
 import { safeSegment } from './staging.js'
 
 export const NAME = 'soundcloud'
@@ -261,106 +252,27 @@ export function createSoundcloudPlugin({
     }
     saveJobs.add(job)
 
-    const run = async () => {
-      let workDir = null
-      try {
-        if (job.controller.aborted || closed) throw new Error('Cancelled')
-        mkdirSync(workRoot, { recursive: true })
-        workDir = mkdtempSync(join(workRoot, 'job-'))
-        const got = []
-        let doneBytes = 0
-        for (const [i, t] of tracks.entries()) {
-          if (job.controller.aborted || closed) throw new Error('Cancelled')
-          Object.assign(job, {
-            status: 'transferring',
-            phase: 'downloading',
-            file: fileOf(t, '.mp3'),
-            fileIndex: i + 1,
-            speed: 0,
-            progressAt: Date.now()
-          })
-          onchange?.()
-          const outDir = join(workDir, String(i + 1))
-          mkdirSync(outDir)
-          try {
-            const dl = await downloadPage(t.url, outDir, {
-              audio: true,
-              controller: job.controller,
-              onProgress: downloadProgress(job, doneBytes, onchange)
-            })
-            const ext = extname(dl.path).toLowerCase()
-            if (!MEDIA_FILE.test(`x${ext}`))
-              throw new Error(
-                `SoundCloud sent a file this relay does not import (${ext || 'no extension'})`
-              )
-            const size = statSync(dl.path).size
-            if (!size) throw new Error('SoundCloud sent an empty file')
-            got.push({ item: t, path: dl.path, ext })
-            doneBytes += size
-            job.bytes = doneBytes
-          } catch (err) {
-            if (job.controller.aborted || closed) throw new Error('Cancelled')
-            const reason = String(err?.message || err).slice(0, 200)
-            job.skipped.push({ track: t.track, title: t.title, error: reason })
-          }
-        }
-        if (!got.length) {
-          const first = job.skipped[0]
-          throw Object.assign(
-            new Error(
-              tracks.length === 1
-                ? `SoundCloud did not send “${first.title}”: ${first.error}`
-                : `SoundCloud sent none of the ${tracks.length} tracks. First reason: ${first.error}`
-            ),
-            { status: 502 }
-          )
-        }
-        if (job.skipped.length) job.note = skippedNote(job, tracks.length, 'tracks')
-        const finalDir = join(stagingRoot, folderName)
-        const placed = new Set()
-        const place = () => {
-          const pin = { release, title: albumTitle, artist }
-          const files = got.map((g) => ({
-            path: g.path,
-            name: fileOf(g.item, g.ext),
-            sidecar: null
-          }))
-          placeFiles({ finalDir, folderName, pin, files, placed })
-          job.phase = 'importing'
-          onchange?.()
-        }
-        Object.assign(job, {
-          status: 'announcing',
-          phase: 'waiting',
-          speed: 0,
-          progressAt: Date.now()
-        })
-        onchange?.()
-        let scan = { scanned: 0, ingested: 0, items: [] }
-        if (placeAndScan)
-          scan = await placeAndScan(place, ctx, {
-            cancelled: () => closed || job.controller.aborted
-          })
-        else place()
-        const count = tracks.length
-        return finishSave({
-          job,
-          scan,
-          placed,
-          folderName,
-          got,
-          fileOf,
-          doneBytes,
-          count,
-          noun: 'tracks',
-          onchange
-        })
-      } catch (err) {
-        throw failSave(job, err, job.controller.aborted || closed, onchange)
-      } finally {
-        if (workDir) removeScratch(workDir, NAME)
-      }
-    }
+    const run = () =>
+      runSaveJob({
+        job,
+        items: tracks,
+        source: NAME,
+        label: 'SoundCloud',
+        workRoot,
+        stagingRoot,
+        folderName,
+        fileOf,
+        defaultExt: '.mp3',
+        mediaFileRe: MEDIA_FILE,
+        download: (t, outDir, onProgress) =>
+          downloadPage(t.url, outDir, { audio: true, controller: job.controller, onProgress }),
+        pin: { release, title: albumTitle, artist },
+        noun: 'tracks',
+        ctx,
+        placeAndScan,
+        isClosed: () => closed,
+        onchange
+      })
 
     const result = chain.then(run)
     chain = result.catch(() => {})

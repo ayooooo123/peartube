@@ -1,7 +1,16 @@
 // The save jobs of the YouTube, SoundCloud, and Rumble providers: the job list, the progress of one download, the
 // move of the saved files into the import folder, and the result of their import.
-import { copyFileSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync
+} from 'node:fs'
+import { basename, extname, join } from 'node:path'
 import { logger } from '#logger'
 import { ALBUM_PIN, freePaths, noteMirrored, pinnedRelease } from './staging.js'
 
@@ -287,4 +296,135 @@ export function failSave(job, err, cancelled, onchange) {
   job.speed = 0
   onchange?.()
   return Object.assign(new Error(job.error || 'Cancelled'), { status: err?.status || 502 })
+}
+
+// Runs one download -> stage -> placeAndScan -> finishSave pipeline shared by the
+// YouTube, SoundCloud, and Rumble providers.
+export async function runSaveJob({
+  job,
+  items,
+  source,
+  label,
+  workRoot,
+  stagingRoot,
+  folderName,
+  fileOf,
+  defaultExt,
+  mediaFileRe,
+  download,
+  pin = null,
+  sidecarOf = null,
+  noun = 'tracks',
+  saved = noun,
+  ctx,
+  placeAndScan,
+  isClosed,
+  onchange,
+  shouldSkipItem = null,
+  onDownloadOk = null,
+  onDownloadError = null,
+  allFailedError = null
+}) {
+  let workDir = null
+  try {
+    if (job.controller.aborted || isClosed()) throw new Error('Cancelled')
+    mkdirSync(workRoot, { recursive: true })
+    workDir = mkdtempSync(join(workRoot, 'job-'))
+    const got = []
+    let doneBytes = 0
+    for (const [i, item] of items.entries()) {
+      if (job.controller.aborted || isClosed()) throw new Error('Cancelled')
+      const skipReason = shouldSkipItem?.(item)
+      if (skipReason) {
+        job.skipped.push({ track: item.track, title: item.title, error: skipReason })
+        continue
+      }
+      Object.assign(job, {
+        status: 'transferring',
+        phase: 'downloading',
+        file: fileOf(item, defaultExt),
+        fileIndex: i + 1,
+        speed: 0,
+        progressAt: Date.now()
+      })
+      onchange?.()
+      const outDir = join(workDir, String(i + 1))
+      mkdirSync(outDir)
+      try {
+        const dl = await download(item, outDir, downloadProgress(job, doneBytes, onchange))
+        const ext = extname(dl.path).toLowerCase()
+        if (!mediaFileRe.test(`x${ext}`))
+          throw new Error(
+            `${label} sent a file this relay does not import (${ext || 'no extension'})`
+          )
+        const size = statSync(dl.path).size
+        if (!size) throw new Error(`${label} sent an empty file`)
+        got.push({ item, path: dl.path, ext })
+        doneBytes += size
+        job.bytes = doneBytes
+        onDownloadOk?.()
+      } catch (err) {
+        if (job.controller.aborted || isClosed()) throw new Error('Cancelled')
+        const rawReason = String(err?.message || err).slice(0, 200)
+        const reason = onDownloadError ? onDownloadError(rawReason) : rawReason
+        job.skipped.push({ track: item.track, title: item.title, error: reason })
+      }
+    }
+    if (!got.length) {
+      const first = job.skipped[0]
+      const custom = allFailedError?.(first)
+      if (custom) throw custom
+      throw Object.assign(
+        new Error(
+          items.length === 1
+            ? `${label} did not send “${first.title}”: ${first.error}`
+            : `${label} sent none of the ${items.length} ${noun}. First reason: ${first.error}`
+        ),
+        { status: 502 }
+      )
+    }
+    if (job.skipped.length) job.note = skippedNote(job, items.length, noun)
+    const finalDir = join(stagingRoot, folderName)
+    const placed = new Set()
+    const place = () => {
+      const files = got.map((g) => ({
+        path: g.path,
+        name: fileOf(g.item, g.ext),
+        sidecar: sidecarOf ? sidecarOf(g.item) : null
+      }))
+      placeFiles({ finalDir, folderName, pin, files, placed })
+      job.phase = 'importing'
+      onchange?.()
+    }
+    Object.assign(job, {
+      status: 'announcing',
+      phase: 'waiting',
+      speed: 0,
+      progressAt: Date.now()
+    })
+    onchange?.()
+    let scan = { scanned: 0, ingested: 0, items: [] }
+    if (placeAndScan)
+      scan = await placeAndScan(place, ctx, {
+        cancelled: () => isClosed() || job.controller.aborted
+      })
+    else place()
+    return finishSave({
+      job,
+      scan,
+      placed,
+      folderName,
+      got,
+      fileOf,
+      doneBytes,
+      count: items.length,
+      noun,
+      saved,
+      onchange
+    })
+  } catch (err) {
+    throw failSave(job, err, job.controller.aborted || isClosed(), onchange)
+  } finally {
+    if (workDir) removeScratch(workDir, source)
+  }
 }

@@ -4,22 +4,13 @@
 //   - Saves chosen videos via `ubit` (`downloadPage`) into `<staging>/<Title> [Rumble]/`, or with `audio: true` into
 //     `<staging>/<Artist> - <Album> [Rumble]/NN - Title.<ext>` pinned to an `rmb:` release, then triggers a scan
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdirSync, mkdtempSync, statSync } from 'node:fs'
-import { extname, join } from 'node:path'
+import { join } from 'node:path'
 import b4a from 'b4a'
 import { MAX_TITLE, MEDIA_FILE } from '../protocol.js'
 import { albumKey } from '../tags.js'
 import { RUMBLE_SEARCH_CAP, parseRumbleSearchHtml } from './rumble-search.js'
 export { RUMBLE_SEARCH_CAP, parseRumbleDuration, parseRumbleSearchHtml } from './rumble-search.js'
-import {
-  createSaveJobs,
-  downloadProgress,
-  failSave,
-  finishSave,
-  placeFiles,
-  removeScratch,
-  skippedNote
-} from './save-jobs.js'
+import { createSaveJobs, removeScratch, runSaveJob } from './save-jobs.js'
 import { safeSegment } from './staging.js'
 
 export const NAME = 'rumble'
@@ -272,113 +263,35 @@ export function createRumblePlugin({
     }
     saveJobs.add(job)
 
-    const run = async () => {
-      let workDir = null
-      try {
-        if (job.controller.aborted || closed) throw new Error('Cancelled')
-        mkdirSync(workRoot, { recursive: true })
-        workDir = mkdtempSync(join(workRoot, 'job-'))
-        const got = []
-        let doneBytes = 0
-        for (const [i, item] of items.entries()) {
-          if (job.controller.aborted || closed) throw new Error('Cancelled')
-          Object.assign(job, {
-            status: 'transferring',
-            phase: 'downloading',
-            file: fileOf(item, defaultExt),
-            fileIndex: i + 1,
-            speed: 0,
-            progressAt: Date.now()
-          })
-          onchange?.()
-          const outDir = join(workDir, String(i + 1))
-          mkdirSync(outDir)
-          try {
-            const dl = await downloadPage(item.url, outDir, {
-              audio,
-              controller: job.controller,
-              onProgress: downloadProgress(job, doneBytes, onchange)
-            })
-            const ext = extname(dl.path).toLowerCase()
-            if (!MEDIA_FILE.test(`x${ext}`))
-              throw new Error(
-                `Rumble sent a file this relay does not import (${ext || 'no extension'})`
-              )
-            const size = statSync(dl.path).size
-            if (!size) throw new Error('Rumble sent an empty file')
-            got.push({ item, path: dl.path, ext })
-            doneBytes += size
-            job.bytes = doneBytes
-          } catch (err) {
-            if (job.controller.aborted || closed) throw new Error('Cancelled')
-            const reason = String(err?.message || err).slice(0, 200)
-            job.skipped.push({ track: item.track, title: item.title, error: reason })
-          }
-        }
-        if (!got.length) {
-          const first = job.skipped[0]
-          throw Object.assign(
-            new Error(
-              items.length === 1
-                ? `Rumble did not send “${first.title}”: ${first.error}`
-                : `Rumble sent none of the ${items.length} items. First reason: ${first.error}`
-            ),
-            { status: 502 }
-          )
-        }
-        if (job.skipped.length) job.note = skippedNote(job, items.length, 'items')
-        const finalDir = join(stagingRoot, folderName)
-        const placed = new Set()
-        const place = () => {
-          // Audio is an album, pinned to its release. A video is one file, with its id in a `<file>.json` sidecar.
-          const pin = audio ? { release: entryId, title, artist } : null
-          const sidecarOf = (item) =>
-            JSON.stringify({
-              id: item.rumbleId ? `rmb:${item.rumbleId}` : entryId,
-              title: item.title
-            }) + '\n'
-          const files = got.map((g) => ({
-            path: g.path,
-            name: fileOf(g.item, g.ext),
-            sidecar: audio ? null : sidecarOf(g.item)
-          }))
-          placeFiles({ finalDir, folderName, pin, files, placed })
-          job.phase = 'importing'
-          onchange?.()
-        }
-        Object.assign(job, {
-          status: 'announcing',
-          phase: 'waiting',
-          speed: 0,
-          progressAt: Date.now()
-        })
-        onchange?.()
-        let scan = { scanned: 0, ingested: 0, items: [] }
-        if (placeAndScan)
-          scan = await placeAndScan(place, ctx, {
-            cancelled: () => closed || job.controller.aborted
-          })
-        else place()
-        const count = items.length
-        return finishSave({
-          job,
-          scan,
-          placed,
-          folderName,
-          got,
-          fileOf,
-          doneBytes,
-          count,
-          noun: 'items',
-          saved: 'media',
-          onchange
-        })
-      } catch (err) {
-        throw failSave(job, err, job.controller.aborted || closed, onchange)
-      } finally {
-        if (workDir) removeScratch(workDir, NAME)
-      }
-    }
+    const run = () =>
+      runSaveJob({
+        job,
+        items,
+        source: NAME,
+        label: 'Rumble',
+        workRoot,
+        stagingRoot,
+        folderName,
+        fileOf,
+        defaultExt,
+        mediaFileRe: MEDIA_FILE,
+        download: (item, outDir, onProgress) =>
+          downloadPage(item.url, outDir, { audio, controller: job.controller, onProgress }),
+        pin: audio ? { release: entryId, title, artist } : null,
+        sidecarOf: audio
+          ? null
+          : (item) =>
+              JSON.stringify({
+                id: item.rumbleId ? `rmb:${item.rumbleId}` : entryId,
+                title: item.title
+              }) + '\n',
+        noun: 'items',
+        saved: 'media',
+        ctx,
+        placeAndScan,
+        isClosed: () => closed,
+        onchange
+      })
 
     const result = chain.then(run)
     chain = result.catch(() => {})

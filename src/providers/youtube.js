@@ -8,19 +8,10 @@
 // `info` and `download` are the relay's `ubitInfo` and `downloadPage` (src/identify.js), passed in: a host without
 // them (the apps' worklet cannot run ubit) reports `unavailable`.
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdirSync, mkdtempSync, statSync } from 'node:fs'
-import { extname, join } from 'node:path'
+import { join } from 'node:path'
 import { MAX_TITLE, MEDIA_FILE } from '../protocol.js'
 import { albumKey } from '../tags.js'
-import {
-  createSaveJobs,
-  downloadProgress,
-  failSave,
-  finishSave,
-  placeFiles,
-  removeScratch,
-  skippedNote
-} from './save-jobs.js'
+import { createSaveJobs, removeScratch, runSaveJob } from './save-jobs.js'
 import { safeSegment } from './staging.js'
 
 // One page of results is all `ubit` returns.
@@ -229,131 +220,52 @@ export function createYoutubePlugin({
     }
     saveJobs.add(job)
 
-    const run = async () => {
-      let workDir = null
-      try {
-        if (job.controller.aborted || closed) throw new Error('Cancelled')
-        mkdirSync(workRoot, { recursive: true })
-        workDir = mkdtempSync(join(workRoot, 'job-'))
-        // Tracks wait in the work folder until the last one is in: a cancelled save leaves nothing to import.
-        const got = []
-        let doneBytes = 0
-        let refused = null
-        for (const [i, t] of tracks.entries()) {
-          if (job.controller.aborted || closed) throw new Error('Cancelled')
-          if (refused) {
-            // Every other track would be refused the same way; asking again only deepens the block.
-            job.skipped.push({ track: t.track, title: t.title, error: refused })
-            continue
+    let refused = null
+    const run = () =>
+      runSaveJob({
+        job,
+        items: tracks,
+        source: 'youtube',
+        label: 'YouTube',
+        workRoot,
+        stagingRoot,
+        folderName,
+        fileOf,
+        defaultExt: '.m4a',
+        mediaFileRe: MEDIA_FILE,
+        download: (t, outDir, onProgress) =>
+          downloadPage(`https://www.youtube.com/watch?v=${t.videoId}`, outDir, {
+            audio: true,
+            controller: job.controller,
+            onProgress
+          }),
+        pin: { release, title: albumTitle, artist },
+        noun: 'tracks',
+        ctx,
+        placeAndScan,
+        isClosed: () => closed,
+        onchange,
+        shouldSkipItem: () => refused,
+        onDownloadOk: () => {
+          savesBlocked = false
+        },
+        onDownloadError: (reason) => {
+          if (BOT_CHECK.test(reason)) {
+            savesBlocked = true
+            refused = 'YouTube is refusing downloads from this network'
           }
-          Object.assign(job, {
-            status: 'transferring',
-            phase: 'downloading',
-            file: fileOf(t, '.m4a'),
-            fileIndex: i + 1,
-            speed: 0,
-            progressAt: Date.now()
-          })
-          onchange?.()
-          const outDir = join(workDir, String(i + 1))
-          mkdirSync(outDir)
-          try {
-            const dl = await downloadPage(`https://www.youtube.com/watch?v=${t.videoId}`, outDir, {
-              audio: true,
-              controller: job.controller,
-              onProgress: downloadProgress(job, doneBytes, onchange)
-            })
-            const ext = extname(dl.path).toLowerCase()
-            if (!MEDIA_FILE.test(`x${ext}`))
-              throw new Error(
-                `YouTube sent a file this relay does not import (${ext || 'no extension'})`
-              )
-            const size = statSync(dl.path).size
-            if (!size) throw new Error('YouTube sent an empty file')
-            got.push({ item: t, path: dl.path, ext })
-            doneBytes += size
-            job.bytes = doneBytes
-            savesBlocked = false
-          } catch (err) {
-            if (job.controller.aborted || closed) throw new Error('Cancelled')
-            const reason = String(err?.message || err).slice(0, 200)
-            if (BOT_CHECK.test(reason)) {
-              savesBlocked = true
-              refused = 'YouTube is refusing downloads from this network'
-            }
-            // One video YouTube will not hand over (removed, age-gated, blocked here) does not lose the album.
-            job.skipped.push({ track: t.track, title: t.title, error: refused || reason })
-          }
-        }
-        if (!got.length) {
-          const first = job.skipped[0]
-          throw refused
+          return refused || reason
+        },
+        allFailedError: () =>
+          refused
             ? Object.assign(
                 new Error(
                   "YouTube is refusing downloads from this relay's network (its bot check). Search still works; saving needs another network."
                 ),
                 { status: 503 }
               )
-            : Object.assign(
-                new Error(
-                  tracks.length === 1
-                    ? `YouTube did not send “${first.title}”: ${first.error}`
-                    : `YouTube sent none of the ${tracks.length} tracks. First reason: ${first.error}`
-                ),
-                { status: 502 }
-              )
-        }
-        if (job.skipped.length) job.note = skippedNote(job, tracks.length, 'tracks')
-        const finalDir = join(stagingRoot, folderName)
-        const placed = new Set()
-        // Runs only once no other import holds the folder (`placeAndScan`), in one step with this album's own
-        // import: until then nothing is in the import folder, so a save that is cancelled or gives up while it waits
-        // leaves nothing for a later scan to add.
-        const place = () => {
-          // Only a folder this album's own pin already names, or an empty one, is taken.
-          const pin = { release, title: albumTitle, artist }
-          const files = got.map((g) => ({
-            path: g.path,
-            name: fileOf(g.item, g.ext),
-            sidecar: null
-          }))
-          placeFiles({ finalDir, folderName, pin, files, placed })
-          job.phase = 'importing'
-          onchange?.()
-        }
-        // 'waiting' (for another import to finish; Cancel still works) then 'importing' (this album's own files).
-        Object.assign(job, {
-          status: 'announcing',
-          phase: 'waiting',
-          speed: 0,
-          progressAt: Date.now()
-        })
-        onchange?.()
-        let scan = { scanned: 0, ingested: 0, items: [] }
-        if (placeAndScan)
-          scan = await placeAndScan(place, ctx, {
-            cancelled: () => closed || job.controller.aborted
-          })
-        else place()
-        const count = tracks.length
-        return finishSave({
-          job,
-          scan,
-          placed,
-          folderName,
-          got,
-          fileOf,
-          doneBytes,
-          count,
-          noun: 'tracks',
-          onchange
-        })
-      } catch (err) {
-        throw failSave(job, err, job.controller.aborted || closed, onchange)
-      } finally {
-        if (workDir) removeScratch(workDir, 'youtube')
-      }
-    }
+            : null
+      })
 
     const result = chain.then(run)
     chain = result.catch(() => {})

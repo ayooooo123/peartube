@@ -14,7 +14,8 @@ use std::time::Duration;
 
 use futures_util::future::select;
 use gpui_kit::SharedString;
-pub use peartube::external_api::KEEP_SECRET;
+#[cfg(test)]
+use peartube::external_api::KEEP_SECRET;
 use peartube::external_api::{
     CatalogTitleDetail, ExternalCandidate, ExternalSaveRequest, ExternalSearchResult,
     PlayTargetMeta,

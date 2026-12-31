@@ -134,6 +134,46 @@ impl ApiClient {
         self.request("DELETE", path, None, DEFAULT_TIMEOUT)
     }
 
+    pub(crate) fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str, label: &str) -> Result<T, String> {
+        self.get_json_with_timeout(path, DEFAULT_TIMEOUT, label)
+    }
+
+    pub(crate) fn get_json_with_timeout<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        timeout: Duration,
+        label: &str,
+    ) -> Result<T, String> {
+        let val = self.get_with_timeout(path, timeout)?;
+        serde_json::from_value(val).map_err(|e| format!("Parse {label}: {e}"))
+    }
+
+    pub(crate) fn post_json<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &Value,
+        timeout: Duration,
+        label: &str,
+    ) -> Result<T, String> {
+        let val = self.post(path, body, timeout)?;
+        serde_json::from_value(val).map_err(|e| format!("Parse {label}: {e}"))
+    }
+
+    pub(crate) fn put_json<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &Value,
+        label: &str,
+    ) -> Result<T, String> {
+        let val = self.put(path, body)?;
+        serde_json::from_value(val).map_err(|e| format!("Parse {label}: {e}"))
+    }
+
+    pub(crate) fn delete_json<T: serde::de::DeserializeOwned>(&self, path: &str, label: &str) -> Result<T, String> {
+        let val = self.delete(path)?;
+        serde_json::from_value(val).map_err(|e| format!("Parse {label}: {e}"))
+    }
+
     fn parse_authority(&self) -> Result<&str, String> {
         let rest = self
             .base_url
@@ -203,7 +243,7 @@ impl ApiClient {
                 .write_all(&body_bytes)
                 .map_err(|e| format!("Write request body: {e}"))?;
         }
-        let _ = stream.flush();
+        stream.flush().map_err(|e| format!("Flush request: {e}"))?;
 
         let mut raw = Vec::with_capacity(4096);
         let mut buf = [0u8; 8192];
@@ -391,8 +431,7 @@ impl ApiClient {
     }
 
     pub fn meta_sources(&self) -> Result<MetaSourcesState, String> {
-        let val = self.get("/v1/meta/sources")?;
-        serde_json::from_value(val).map_err(|e| format!("Parse meta sources: {e}"))
+        self.get_json("/v1/meta/sources", "meta sources")
     }
 
     pub fn add_meta_source(&self, uri_or_key: &str, alias: &str, seed_full: bool) -> Result<MetaSourcesState, String> {
@@ -410,8 +449,7 @@ impl ApiClient {
             map.insert("alias".into(), Value::String(alias.trim().to_string()));
         }
         map.insert("seedFull".into(), Value::Bool(seed_full));
-        let val = self.post("/v1/meta/sources", &Value::Object(map), DEFAULT_TIMEOUT)?;
-        serde_json::from_value(val).map_err(|e| format!("Parse add meta source reply: {e}"))
+        self.post_json("/v1/meta/sources", &Value::Object(map), DEFAULT_TIMEOUT, "add meta source reply")
     }
 
     pub fn remove_meta_source(&self, key: &str) -> Result<MetaSourcesState, String> {
@@ -438,8 +476,7 @@ impl ApiClient {
         if map.is_empty() {
             return self.meta_sources();
         }
-        let val = self.post("/v1/meta/sources", &Value::Object(map), DEFAULT_TIMEOUT)?;
-        serde_json::from_value(val).map_err(|e| format!("Parse meta toggles reply: {e}"))
+        self.post_json("/v1/meta/sources", &Value::Object(map), DEFAULT_TIMEOUT, "meta toggles reply")
     }
 
     // ---- High-level typed endpoints ----
@@ -642,26 +679,22 @@ impl ApiClient {
     pub fn follow_discover_creator(&self, req: &DiscoverFollowRequest) -> Result<DiscoverFollowResponse, String> {
         let mut map = serde_json::Map::new();
         map.insert("url".into(), Value::String(req.url.trim().to_string()));
-        if let Some(source) = req.source.as_deref().filter(|s| !s.trim().is_empty()) {
-            map.insert("source".into(), Value::String(source.trim().to_string()));
+        for (k, v) in [
+            ("source", req.source.as_deref()),
+            ("name", req.name.as_deref()),
+            ("channelId", req.channel_id.as_deref()),
+            ("handle", req.handle.as_deref()),
+        ] {
+            if let Some(s) = v.map(str::trim).filter(|s| !s.is_empty()) {
+                map.insert(k.into(), Value::String(s.to_string()));
+            }
         }
-        if let Some(name) = req.name.as_deref().filter(|s| !s.trim().is_empty()) {
-            map.insert("name".into(), Value::String(name.trim().to_string()));
-        }
-        if let Some(channel_id) = req.channel_id.as_deref().filter(|s| !s.trim().is_empty()) {
-            map.insert("channelId".into(), Value::String(channel_id.trim().to_string()));
-        }
-        if let Some(handle) = req.handle.as_deref().filter(|s| !s.trim().is_empty()) {
-            map.insert("handle".into(), Value::String(handle.trim().to_string()));
-        }
-        let val = self.post("/v1/discover/creators", &Value::Object(map), LONG_TIMEOUT)?;
-        serde_json::from_value(val).map_err(|e| format!("Parse follow creator reply: {e}"))
+        self.post_json("/v1/discover/creators", &Value::Object(map), LONG_TIMEOUT, "follow creator reply")
     }
 
     pub fn unfollow_discover_creator(&self, creator_id: &str) -> Result<DiscoverUnfollowResponse, String> {
         let encoded = percent_encode_component(creator_id);
-        let val = self.delete(&format!("/v1/discover/creators/{encoded}"))?;
-        serde_json::from_value(val).map_err(|e| format!("Parse unfollow creator reply: {e}"))
+        self.delete_json(&format!("/v1/discover/creators/{encoded}"), "unfollow creator reply")
     }
 
     pub fn get_discover_feed(
@@ -682,9 +715,7 @@ impl ApiClient {
             params.push("refresh=1".to_string());
         }
         params.push(format!("limit={}", limit.clamp(1, 100)));
-        let path = format!("/v1/discover/feed?{}", params.join("&"));
-        let val = self.request("GET", &path, None, LONG_TIMEOUT)?;
-        serde_json::from_value(val).map_err(|e| format!("Parse discover feed: {e}"))
+        self.get_json_with_timeout(&format!("/v1/discover/feed?{}", params.join("&")), LONG_TIMEOUT, "discover feed")
     }
 
     pub fn browse_discover(
@@ -698,35 +729,28 @@ impl ApiClient {
             "sources": sources,
             "limit": limit.clamp(1, 20),
         });
-        let val = self.post("/v1/discover/browse", &payload, LONG_TIMEOUT)?;
-        serde_json::from_value(val).map_err(|e| format!("Parse discover browse reply: {e}"))
+        self.post_json("/v1/discover/browse", &payload, LONG_TIMEOUT, "discover browse reply")
     }
 
     pub fn base_url(&self) -> &str {
         &self.base_url
     }
 
-    pub fn chromecast_discover(&self) -> Result<Vec<ChromecastDevice>, String> {
-        let val = self.post("/v1/chromecast/discover", &json!({}), LONG_TIMEOUT)?;
-        let list = val
-            .get("devices")
-            .cloned()
-            .unwrap_or_else(|| Value::Array(Vec::new()));
+    fn parse_chromecast_devices(val: Value) -> Result<Vec<ChromecastDevice>, String> {
+        let list = val.get("devices").cloned().unwrap_or_else(|| Value::Array(Vec::new()));
         serde_json::from_value(list).map_err(|e| format!("Parse chromecast devices: {e}"))
+    }
+
+    pub fn chromecast_discover(&self) -> Result<Vec<ChromecastDevice>, String> {
+        Self::parse_chromecast_devices(self.post("/v1/chromecast/discover", &json!({}), LONG_TIMEOUT)?)
     }
 
     pub fn chromecast_devices(&self) -> Result<Vec<ChromecastDevice>, String> {
-        let val = self.get("/v1/chromecast/devices")?;
-        let list = val
-            .get("devices")
-            .cloned()
-            .unwrap_or_else(|| Value::Array(Vec::new()));
-        serde_json::from_value(list).map_err(|e| format!("Parse chromecast devices: {e}"))
+        Self::parse_chromecast_devices(self.get("/v1/chromecast/devices")?)
     }
 
     pub fn chromecast_status(&self) -> Result<ChromecastStatus, String> {
-        let val = self.get("/v1/chromecast/status")?;
-        serde_json::from_value(val).map_err(|e| format!("Parse chromecast status: {e}"))
+        self.get_json("/v1/chromecast/status", "chromecast status")
     }
 
     pub fn chromecast_play(&self, payload: &Value) -> Result<ChromecastStatus, String> {
@@ -737,6 +761,7 @@ impl ApiClient {
             LONG_TIMEOUT,
             "application/json",
         )?;
+        // ast-grep-ignore: rs-state-file-outside-loader -- HTTP JSON response body (not a persisted state file)
         let val: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
         if resp.status == 422 {
             let base = val
@@ -815,8 +840,7 @@ impl ApiClient {
             "quality": quality.unwrap_or("").trim(),
             "audioOnly": audio_only,
         });
-        let val = self.post("/v1/discover/watch", &payload, LONG_TIMEOUT)?;
-        serde_json::from_value(val).map_err(|e| format!("Parse discover watch reply: {e}"))
+        self.post_json("/v1/discover/watch", &payload, LONG_TIMEOUT, "discover watch reply")
     }
 
     pub fn get_discover_channel_page(
@@ -838,8 +862,7 @@ impl ApiClient {
         if let Some(c) = cursor.map(str::trim).filter(|s| !s.is_empty()) {
             payload["cursor"] = json!(c);
         }
-        let val = self.post("/v1/discover/channel", &payload, LONG_TIMEOUT)?;
-        serde_json::from_value(val).map_err(|e| format!("Parse discover channel reply: {e}"))
+        self.post_json("/v1/discover/channel", &payload, LONG_TIMEOUT, "discover channel reply")
     }
 }
 
@@ -2460,6 +2483,16 @@ pub struct DiscoverFollowRequest {
 }
 
 impl DiscoverFollowRequest {
+    fn from_profile(url: &str, source: &str, name: &str, channel_id: &str, handle: &str) -> Self {
+        DiscoverFollowRequest {
+            url: url.to_string(),
+            source: Some(source.to_string()),
+            name: Some(name.to_string()),
+            channel_id: (!channel_id.is_empty()).then(|| channel_id.to_string()),
+            handle: (!handle.is_empty()).then(|| handle.to_string()),
+        }
+    }
+
     pub fn from_url(url: impl Into<String>) -> Self {
         DiscoverFollowRequest {
             url: url.into(),
@@ -2468,49 +2501,19 @@ impl DiscoverFollowRequest {
     }
 
     pub fn from_item(item: &DiscoverItem) -> Self {
-        DiscoverFollowRequest {
-            url: item.creator_url.clone(),
-            source: Some(item.source.clone()),
-            name: Some(item.creator_name.clone()),
-            channel_id: None,
-            handle: None,
-        }
+        Self::from_profile(&item.creator_url, &item.source, &item.creator_name, "", "")
     }
 
-    pub fn from_creator(creator: &DiscoverCreator) -> Self {
-        let channel_id = (!creator.channel_id.is_empty()).then(|| creator.channel_id.clone());
-        let handle = (!creator.handle.is_empty()).then(|| creator.handle.clone());
-        DiscoverFollowRequest {
-            url: creator.url.clone(),
-            source: Some(creator.source.clone()),
-            name: Some(creator.name.clone()),
-            channel_id,
-            handle,
-        }
+    pub fn from_creator(c: &DiscoverCreator) -> Self {
+        Self::from_profile(&c.url, &c.source, &c.name, &c.channel_id, &c.handle)
     }
 
-    pub fn from_watch_creator(creator: &DiscoverWatchCreator) -> Self {
-        let channel_id = (!creator.channel_id.is_empty()).then(|| creator.channel_id.clone());
-        let handle = (!creator.handle.is_empty()).then(|| creator.handle.clone());
-        DiscoverFollowRequest {
-            url: creator.url.clone(),
-            source: Some(creator.source.clone()),
-            name: Some(creator.name.clone()),
-            channel_id,
-            handle,
-        }
+    pub fn from_watch_creator(c: &DiscoverWatchCreator) -> Self {
+        Self::from_profile(&c.url, &c.source, &c.name, &c.channel_id, &c.handle)
     }
 
-    pub fn from_channel_profile(creator: &DiscoverChannelProfile) -> Self {
-        let channel_id = (!creator.channel_id.is_empty()).then(|| creator.channel_id.clone());
-        let handle = (!creator.handle.is_empty()).then(|| creator.handle.clone());
-        DiscoverFollowRequest {
-            url: creator.url.clone(),
-            source: Some(creator.source.clone()),
-            name: Some(creator.name.clone()),
-            channel_id,
-            handle,
-        }
+    pub fn from_channel_profile(c: &DiscoverChannelProfile) -> Self {
+        Self::from_profile(&c.url, &c.source, &c.name, &c.channel_id, &c.handle)
     }
 }
 
@@ -2785,15 +2788,7 @@ pub struct DiscoverChannelResult {
 }
 
 pub fn encode_query_component(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for b in raw.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
+    percent_encode_component(raw)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -3598,6 +3593,48 @@ pub fn pick_best_itunes_album_art(val: &Value, artist: &str, album: &str) -> Opt
     pick_best_itunes_album_art_with_year(val, artist, album, None)
 }
 
+fn score_album_art_match(
+    title: &str,
+    art: &str,
+    target_album: &str,
+    target_artist: &str,
+    wants_inst: bool,
+) -> (i32, String) {
+    let f_title = fold_art_text(title);
+    let f_art = fold_art_text(art);
+    let mut score = 0i32;
+    if !target_album.is_empty() {
+        if f_title == target_album {
+            score += 80;
+        } else if f_title.contains(target_album) || target_album.contains(&f_title) {
+            score += 45;
+        } else {
+            score -= 60;
+        }
+    }
+    if !target_artist.is_empty() {
+        if f_art == target_artist {
+            score += 60;
+        } else if f_art.contains(target_artist) || target_artist.contains(&f_art) {
+            score += 35;
+        } else if f_art == "various artists" && !target_album.is_empty() && f_title == target_album {
+            score += 20;
+        } else {
+            score -= 60;
+        }
+    }
+    if !wants_inst
+        && (f_title.contains("instrumental")
+            || f_title.contains("karaoke")
+            || f_title.contains("tribute")
+            || f_title.contains("in the style of")
+            || f_art.contains("karaoke"))
+    {
+        score -= 70;
+    }
+    (score, f_title)
+}
+
 pub fn pick_best_itunes_album_art_with_year(
     val: &Value,
     artist: &str,
@@ -3628,29 +3665,7 @@ pub fn pick_best_itunes_album_art_with_year(
         if upsized.is_empty() || !is_allowed_image_url(&upsized) {
             continue;
         }
-        let f_col = fold_art_text(col);
-        let f_art = fold_art_text(art);
-        let mut score = 0i32;
-        if !target_album.is_empty() {
-            if f_col == target_album {
-                score += 80;
-            } else if f_col.contains(&target_album) || target_album.contains(&f_col) {
-                score += 45;
-            } else {
-                score -= 60;
-            }
-        }
-        if !target_artist.is_empty() {
-            if f_art == target_artist {
-                score += 60;
-            } else if f_art.contains(&target_artist) || target_artist.contains(&f_art) {
-                score += 35;
-            } else if f_art == "various artists" && !target_album.is_empty() && f_col == target_album {
-                score += 20;
-            } else {
-                score -= 60;
-            }
-        }
+        let (mut score, f_col) = score_album_art_match(col, art, &target_album, &target_artist, wants_inst);
         score += year_score_adjustment(
             target_year,
             parse_four_digit_year(item.get("releaseDate").and_then(Value::as_str)),
@@ -3668,12 +3683,7 @@ pub fn pick_best_itunes_album_art_with_year(
         if !wants_remix && (f_col.contains("remix") || f_col.contains("b sides") || f_col.contains("drumless")) {
             score -= 30;
         }
-        if !wants_inst
-            && (f_col.contains("instrumental")
-                || f_col.contains("karaoke")
-                || f_col.contains("tribute")
-                || f_col.contains("cover"))
-        {
+        if !wants_inst && f_col.contains("cover") {
             score -= 70;
         }
         if score > best_score && score >= 50 {
@@ -3784,38 +3794,7 @@ pub fn pick_best_deezer_album_art(val: &Value, artist: &str, album: &str) -> Opt
         if cover.is_empty() || !is_allowed_image_url(&cover) {
             continue;
         }
-        let f_title = fold_art_text(title);
-        let f_art = fold_art_text(art);
-        let mut score = 0i32;
-        if !target_album.is_empty() {
-            if f_title == target_album {
-                score += 80;
-            } else if f_title.contains(&target_album) || target_album.contains(&f_title) {
-                score += 45;
-            } else {
-                score -= 60;
-            }
-        }
-        if !target_artist.is_empty() {
-            if f_art == target_artist {
-                score += 60;
-            } else if f_art.contains(&target_artist) || target_artist.contains(&f_art) {
-                score += 35;
-            } else if f_art == "various artists" && !target_album.is_empty() && f_title == target_album {
-                score += 20;
-            } else {
-                score -= 60;
-            }
-        }
-        if !wants_inst
-            && (f_title.contains("karaoke")
-                || f_title.contains("instrumental")
-                || f_title.contains("tribute")
-                || f_title.contains("in the style of")
-                || f_art.contains("karaoke"))
-        {
-            score -= 80;
-        }
+        let (score, _) = score_album_art_match(title, art, &target_album, &target_artist, wants_inst);
         if score > best_score && score >= 50 {
             best_score = score;
             best_url = Some(cover);
@@ -4013,97 +3992,80 @@ pub fn resolve_album_art_with_ids(
     }
 
     if term.len() >= 2 {
+        let fetch_json = |url: &str, max_bytes: usize| -> Option<Value> {
+            let bytes = curl_get(url, 6, &["Accept: application/json"], max_bytes).ok()?;
+            // ast-grep-ignore: rs-state-file-outside-loader -- External catalog HTTP JSON response
+            serde_json::from_slice(&bytes).ok()
+        };
         let encoded = percent_encode_component(&term);
-        let album_url = format!(
-            "https://itunes.apple.com/search?term={encoded}&media=music&entity=album&limit=8"
-        );
-        if let Ok(bytes) = curl_get(&album_url, 6, &["Accept: application/json"], 2 * 1024 * 1024)
-            && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
-            && let Some(art_url) = pick_best_itunes_album_art_with_year(&val, &clean_artist, clean_album, year)
-        {
-            out.cover_urls.push(art_url);
-            return out;
+        let itunes_probes = [
+            (format!("https://itunes.apple.com/search?term={encoded}&media=music&entity=album&limit=8"), true),
+            (format!("https://itunes.apple.com/search?term={encoded}&media=music&entity=song&limit=6"), false),
+        ];
+        for (url, is_album) in &itunes_probes {
+            if let Some(val) = fetch_json(url, 2 * 1024 * 1024)
+                && let Some(art_url) = if *is_album {
+                    pick_best_itunes_album_art_with_year(&val, &clean_artist, clean_album, year)
+                } else {
+                    pick_best_itunes_song_art(&val, &clean_artist, clean_album)
+                }
+            {
+                out.cover_urls.push(art_url);
+                return out;
+            }
         }
-        let song_url = format!(
-            "https://itunes.apple.com/search?term={encoded}&media=music&entity=song&limit=6"
-        );
-        if let Ok(bytes) = curl_get(&song_url, 6, &["Accept: application/json"], 2 * 1024 * 1024)
-            && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
-            && let Some(art_url) = pick_best_itunes_song_art(&val, &clean_artist, clean_album)
-        {
-            out.cover_urls.push(art_url);
-            return out;
+        for (url, is_album) in [
+            (format!("https://api.deezer.com/search/album?q={encoded}&limit=6"), true),
+            (format!("https://api.deezer.com/search/track?q={encoded}&limit=6"), false),
+        ] {
+            if let Some(val) = fetch_json(&url, 2 * 1024 * 1024)
+                && let Some(art_url) = if is_album {
+                    pick_best_deezer_album_art(&val, &clean_artist, clean_album)
+                } else {
+                    pick_best_deezer_track_art(&val, &clean_artist, clean_album)
+                }
+            {
+                out.cover_urls.push(art_url);
+                return out;
+            }
         }
-        // Deezer public catalog catches studio albums & singles iTunes omits (e.g. Mezmerize, B.Y.O.B.).
-        let dz_album_url = format!("https://api.deezer.com/search/album?q={encoded}&limit=6");
-        if let Ok(bytes) = curl_get(&dz_album_url, 6, &["Accept: application/json"], 2 * 1024 * 1024)
-            && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
-            && let Some(art_url) = pick_best_deezer_album_art(&val, &clean_artist, clean_album)
-        {
-            out.cover_urls.push(art_url);
-            return out;
-        }
-        let dz_track_url = format!("https://api.deezer.com/search/track?q={encoded}&limit=6");
-        if let Ok(bytes) = curl_get(&dz_track_url, 6, &["Accept: application/json"], 2 * 1024 * 1024)
-            && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
-            && let Some(art_url) = pick_best_deezer_track_art(&val, &clean_artist, clean_album)
-        {
-            out.cover_urls.push(art_url);
-            return out;
-        }
-        // Compilation / soundtrack fallback: search by album title alone and accept either
-        // a track matching both artist + album or an exact-title "Various Artists" album.
         if !clean_artist.is_empty() && clean_album.len() >= 4 {
             let alb_encoded = percent_encode_component(clean_album);
-            let comp_song_url = format!(
-                "https://itunes.apple.com/search?term={alb_encoded}&media=music&entity=song&limit=8"
-            );
-            if let Ok(bytes) = curl_get(&comp_song_url, 6, &["Accept: application/json"], 2 * 1024 * 1024)
-                && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
-                && let Some(art_url) = pick_best_itunes_song_art(&val, &clean_artist, clean_album)
-            {
-                out.cover_urls.push(art_url);
-                return out;
-            }
-            let comp_alb_url = format!(
-                "https://itunes.apple.com/search?term={alb_encoded}&media=music&entity=album&limit=6"
-            );
-            if let Ok(bytes) = curl_get(&comp_alb_url, 6, &["Accept: application/json"], 2 * 1024 * 1024)
-                && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
-                && let Some(art_url) = pick_best_itunes_album_art_with_year(&val, &clean_artist, clean_album, year)
-            {
-                out.cover_urls.push(art_url);
-                return out;
+            for (url, is_album) in [
+                (format!("https://itunes.apple.com/search?term={alb_encoded}&media=music&entity=song&limit=8"), false),
+                (format!("https://itunes.apple.com/search?term={alb_encoded}&media=music&entity=album&limit=6"), true),
+            ] {
+                if let Some(val) = fetch_json(&url, 2 * 1024 * 1024)
+                    && let Some(art_url) = if is_album {
+                        pick_best_itunes_album_art_with_year(&val, &clean_artist, clean_album, year)
+                    } else {
+                        pick_best_itunes_song_art(&val, &clean_artist, clean_album)
+                    }
+                {
+                    out.cover_urls.push(art_url);
+                    return out;
+                }
             }
         }
-        // MusicBrainz release-group -> Cover Art Archive fallback for indie/underground/archive releases.
         if out.cover_urls.is_empty() && !clean_album.is_empty() {
             let mb_query = if clean_artist.is_empty() {
                 format!("releasegroup:\"{clean_album}\"")
             } else {
                 format!("releasegroup:\"{clean_album}\" AND artist:\"{clean_artist}\"")
             };
-            let mb_enc = percent_encode_component(&mb_query);
             let mb_url = format!(
-                "https://musicbrainz.org/ws/2/release-group/?query={mb_enc}&fmt=json&limit=5"
+                "https://musicbrainz.org/ws/2/release-group/?query={}&fmt=json&limit=5",
+                percent_encode_component(&mb_query)
             );
-            if let Ok(bytes) = curl_get(
-                &mb_url,
-                6,
-                &["Accept: application/json"],
-                1024 * 1024,
-            ) && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+            if let Some(val) = fetch_json(&mb_url, 1024 * 1024)
                 && let Some(rgs) = val.get("release-groups").and_then(Value::as_array)
             {
                 let target_alb = fold_art_text(clean_album);
                 let target_art = fold_art_text(&clean_artist);
                 for rg in rgs {
                     let score = rg.get("score").and_then(Value::as_u64).unwrap_or(0);
-                    if score < 70 {
-                        continue;
-                    }
                     let rg_id = rg.get("id").and_then(Value::as_str).unwrap_or("").trim();
-                    if rg_id.len() != 36 {
+                    if score < 70 || rg_id.len() != 36 {
                         continue;
                     }
                     let rg_title = fold_art_text(rg.get("title").and_then(Value::as_str).unwrap_or(""));
@@ -4228,6 +4190,7 @@ pub fn fetch_spelling_correction(raw_query: &str) -> Option<String> {
         "https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&q={encoded}"
     );
     let bytes = curl_get(&url, 1, &["Accept: application/json"], 64 * 1024).ok()?;
+    // ast-grep-ignore: rs-state-file-outside-loader -- External HTTP JSON autocomplete response
     let val: Value = serde_json::from_slice(&bytes).ok()?;
     let suggestions = val.get(1)?.as_array()?;
     for cand in suggestions.iter().take(4).filter_map(Value::as_str) {
@@ -4353,6 +4316,14 @@ fn art_disk_cache_path(dir: &std::path::Path, key: &str, max_px: u32, preserve_a
     dir.join(format!("{h1:016x}{h2:016x}_{max_px}_{tag}.img"))
 }
 
+fn remove_cache_file(path: &Path) {
+    if let Err(err) = std::fs::remove_file(path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("peartube: art cache cleanup failed: {err}");
+    }
+}
+
 /// Reads compact already-downscaled artwork bytes from the SSD cache (`0 B` RAM cost).
 pub fn art_disk_cache_read(key: &str, max_px: u32, preserve_alpha: bool) -> Option<Vec<u8>> {
     if key.is_empty() {
@@ -4362,7 +4333,7 @@ pub fn art_disk_cache_read(key: &str, max_px: u32, preserve_alpha: bool) -> Opti
     let path = art_disk_cache_path(&dir, key, max_px, preserve_alpha);
     let bytes = std::fs::read(&path).ok()?;
     if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
-        let _ = std::fs::remove_file(&path);
+        remove_cache_file(&path);
         return None;
     }
     Some(bytes)
@@ -4386,10 +4357,10 @@ pub fn art_disk_cache_write(key: &str, max_px: u32, preserve_alpha: bool, bytes:
     let tmp = dir.join(format!(".tmp-{}-{seq}", std::process::id()));
     if std::fs::write(&tmp, bytes).is_ok() {
         if std::fs::rename(&tmp, &path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
+            remove_cache_file(&tmp);
         }
     } else {
-        let _ = std::fs::remove_file(&tmp);
+        remove_cache_file(&tmp);
     }
     if seq > 0 && seq.is_multiple_of(64) {
         prune_art_disk_cache(&dir, 1500, 1200);
@@ -4421,7 +4392,7 @@ fn prune_art_disk_cache(dir: &std::path::Path, max_files: usize, target_files: u
     entries.sort_by_key(|(mtime, _)| *mtime);
     let drop_count = entries.len().saturating_sub(target_files);
     for (_, path) in entries.into_iter().take(drop_count) {
-        let _ = std::fs::remove_file(path);
+        remove_cache_file(&path);
     }
 }
 
@@ -4753,7 +4724,9 @@ mod art_cache_tests {
     #[test]
     fn art_disk_cache_roundtrips_and_prunes() {
         let dir = std::env::temp_dir().join(format!("peartube-art-cache-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).expect("clean prior temp dir");
+        }
         std::fs::create_dir_all(&dir).expect("create temp dir");
 
         let p1 = art_disk_cache_path(&dir, "poster:tt0133093", 240, false);
@@ -4773,7 +4746,7 @@ mod art_cache_tests {
             .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("img"))
             .count();
         assert_eq!(remaining, 3);
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).expect("remove temp dir");
     }
 }
 
@@ -6628,7 +6601,7 @@ mod tests {
                 );
                 stream.write_all(resp_head.as_bytes()).expect("write head");
                 stream.write_all(&resp_body).expect("write body");
-                let _ = stream.flush();
+                stream.flush().expect("flush");
                 let _ = stream.shutdown(std::net::Shutdown::Write);
             }
             seen
@@ -7008,8 +6981,8 @@ mod tests {
                     b"HTTP/1.1 302 Found\r\nLocation: https://images.metahub.space/poster/small/tt9999999/img\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                         .to_vec()
                 };
-                let _ = stream.write_all(&resp);
-                let _ = stream.flush();
+                stream.write_all(&resp).expect("write redirect response");
+                stream.flush().expect("flush redirect response");
             }
         });
 

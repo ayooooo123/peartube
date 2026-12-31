@@ -18,10 +18,6 @@ use peartube::external_api::{
     DEBRID_PROVIDERS, ExternalSearchResult, INDEXER_TYPES,
     MAX_RESOLUTIONS, USENET_BRIDGE_TYPES, debrid_label, indexer_label,
 };
-pub use peartube::external_api::{
-    serialize_debrid_item as serialize_debrid, serialize_indexer_item as serialize_indexer,
-    serialize_usenet_server,
-};
 use peartube::video_queue::{VideoQueueItem, build_library_series_queue};
 use serde_json::json;
 

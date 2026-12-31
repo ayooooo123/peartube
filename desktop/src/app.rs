@@ -1292,14 +1292,13 @@ impl PearTube {
     }
 
     pub(crate) fn claim_thumb_pending(&mut self, key: &str, check_failed: bool) -> bool {
-        if self.discover_thumbs.contains_key(key)
-            || self.discover_thumbs_pending.contains(key)
-            || (check_failed && self.is_thumb_recently_failed(key))
-        {
-            return false;
-        }
-        self.discover_thumbs_pending.insert(key.to_string());
-        true
+        claim_thumb_pending_fields(
+            &self.discover_thumbs,
+            &mut self.discover_thumbs_pending,
+            &self.discover_thumbs_failed,
+            key,
+            check_failed,
+        )
     }
 
     pub(crate) fn spawn_thumb_prefetch<T, F>(
@@ -1996,11 +1995,19 @@ impl PearTube {
         cx.notify();
     }
 
-    pub fn open_add_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn clear_transient_overlays(&mut self, clear_sources_picker: bool) {
         self.hood_open = false;
         self.menu_drawer_open = false;
         self.cmdk_open = false;
         self.cast_modal = None;
+        self.add_modal = None;
+        if clear_sources_picker {
+            self.sources_picker = None;
+        }
+    }
+
+    pub fn open_add_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_transient_overlays(false);
         let form = AddModalForm::new(window, cx);
         window.focus(&form.input.read(cx).focus_handle(cx), cx);
         self.add_modal = Some(form);
@@ -2009,10 +2016,7 @@ impl PearTube {
     }
 
     pub fn open_add_modal_with_url(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.hood_open = false;
-        self.menu_drawer_open = false;
-        self.cmdk_open = false;
-        self.cast_modal = None;
+        self.clear_transient_overlays(false);
         let clean = extract_shared_url(&url).unwrap_or_else(|| url.trim().to_string());
         let form = AddModalForm::new(window, cx);
         form.input.update(cx, |inp, cx| inp.set_value(clean.clone(), window, cx));
@@ -3040,6 +3044,30 @@ impl PearTube {
         }
     }
 
+    fn close_music_audio(&mut self, reset_scrub: bool) {
+        self.music_audio.close();
+        self.music_state = PlayerState::default();
+        self.music_seek = None;
+        self.music_tick = None;
+        if reset_scrub {
+            self.music_dragging = None;
+            self.scrub_drag_active = false;
+            self.scrub_fine_jog = false;
+            self.scrub_undo_pos_ms = None;
+            self.scrub_undo_task = None;
+        }
+    }
+
+    fn commit_music_seek(&mut self, pos_ms: u64, stamp: bool, cx: &mut Context<Self>) {
+        self.music_audio.seek(Duration::from_millis(pos_ms));
+        self.music_queue.saved_position_ms = pos_ms;
+        if stamp {
+            self.music_queue.stamp_updated_at();
+        }
+        self.music_queue.save();
+        self.push_music_state_to_account(true, cx);
+    }
+
     fn on_music_seek(
         &mut self,
         _: &Entity<SliderState>,
@@ -3051,12 +3079,8 @@ impl PearTube {
             SliderEvent::Change(at) => self.music_dragging = Some(at.start()),
             SliderEvent::Release(at) => {
                 self.music_dragging = None;
-                let secs = at.start().max(0.0);
-                self.music_audio.seek(Duration::from_secs_f32(secs));
-                self.music_queue.saved_position_ms = (secs * 1000.0) as u64;
-                self.music_queue.stamp_updated_at();
-                self.music_queue.save();
-                self.push_music_state_to_account(true, cx);
+                let pos_ms = (at.start().max(0.0) * 1000.0) as u64;
+                self.commit_music_seek(pos_ms, true, cx);
             }
         }
         cx.notify();
@@ -3242,14 +3266,9 @@ impl PearTube {
         self.scrub_drag_active = false;
         self.scrub_fine_jog = false;
         if let Some(secs) = self.music_dragging.take() {
-            let clean = secs.max(0.0);
-            let new_ms = (clean * 1000.0) as u64;
+            let new_ms = (secs.max(0.0) * 1000.0) as u64;
             let prev_ms = self.scrub_pre_drag_pos_ms;
-            self.music_audio.seek(Duration::from_secs_f32(clean));
-            self.music_queue.saved_position_ms = new_ms;
-            self.music_queue.stamp_updated_at();
-            self.music_queue.save();
-            self.push_music_state_to_account(true, cx);
+            self.commit_music_seek(new_ms, true, cx);
 
             if new_ms.abs_diff(prev_ms) >= 15_000 {
                 self.scrub_undo_pos_ms = Some(prev_ms);
@@ -3266,21 +3285,15 @@ impl PearTube {
         cx.notify();
     }
 
-    /// Snaps playback back to the pre-scrub timestamp in 1 click.
     pub fn undo_music_scrub(&mut self, cx: &mut Context<Self>) {
         let Some(prev_ms) = self.scrub_undo_pos_ms.take() else {
             return;
         };
         self.scrub_undo_task = None;
-        self.music_audio.seek(Duration::from_millis(prev_ms));
-        self.music_queue.saved_position_ms = prev_ms;
-        self.music_queue.stamp_updated_at();
-        self.music_queue.save();
-        self.push_music_state_to_account(true, cx);
+        self.commit_music_seek(prev_ms, true, cx);
         cx.notify();
     }
 
-    /// Fine scroll-wheel jog on the Signal-Weave Scrubber (`Shift` = 1s steps, normal = 5s).
     pub fn jog_music_scrub(&mut self, delta_steps: f32, shift_held: bool, cx: &mut Context<Self>) {
         let dur_secs = (self.music_duration_ms() as f32 / 1000.0).max(0.0);
         if dur_secs <= 0.0 {
@@ -3288,12 +3301,8 @@ impl PearTube {
         }
         let step_secs = if shift_held { 1.0 } else { 5.0 };
         let cur_secs = self.music_position_ms() as f32 / 1000.0;
-        let next = (cur_secs + delta_steps * step_secs).clamp(0.0, dur_secs);
-        self.music_audio.seek(Duration::from_secs_f32(next));
-        self.music_queue.saved_position_ms = (next * 1000.0) as u64;
-        self.music_queue.stamp_updated_at();
-        self.music_queue.save();
-        self.push_music_state_to_account(true, cx);
+        let next_ms = ((cur_secs + delta_steps * step_secs).clamp(0.0, dur_secs) * 1000.0) as u64;
+        self.commit_music_seek(next_ms, true, cx);
         cx.notify();
     }
 
@@ -3526,10 +3535,7 @@ impl PearTube {
         match self.music_queue.previous(pos) {
             PreviousAction::Restart => {
                 if self.music_audio.is_open() && self.music_state.error.is_none() {
-                    self.music_audio.seek(Duration::ZERO);
-                    self.music_queue.saved_position_ms = 0;
-                    self.music_queue.save();
-                    self.push_music_state_to_account(true, cx);
+                    self.commit_music_seek(0, false, cx);
                     cx.notify();
                 } else {
                     self.open_current_music_track(0, window, cx);
@@ -3577,15 +3583,7 @@ impl PearTube {
     }
 
     pub fn music_stop(&mut self, cx: &mut Context<Self>) {
-        self.music_audio.close();
-        self.music_state = PlayerState::default();
-        self.music_seek = None;
-        self.music_dragging = None;
-        self.scrub_drag_active = false;
-        self.scrub_fine_jog = false;
-        self.scrub_undo_pos_ms = None;
-        self.scrub_undo_task = None;
-        self.music_tick = None;
+        self.close_music_audio(true);
         self.music_queue.stop();
         self.music_queue.save();
         self.push_music_state_to_account(true, cx);
@@ -5232,18 +5230,22 @@ impl PearTube {
         for (idx, tile) in ordered.into_iter().enumerate() {
             let Some(imdb) = tile.imdb.as_deref() else { continue };
             if !seen.insert(imdb.to_string()) { continue; }
-            let p_key = format!("poster:{imdb}");
-            let b_key = format!("backdrop:{imdb}");
-            let need_poster = !self.discover_thumbs.contains_key(&p_key)
-                && !self.discover_thumbs_pending.contains(&p_key)
-                && !self.discover_thumbs_failed.get(&p_key).is_some_and(|at| at.elapsed() < Duration::from_secs(10));
+            let need_poster = claim_thumb_pending_fields(
+                &self.discover_thumbs,
+                &mut self.discover_thumbs_pending,
+                &self.discover_thumbs_failed,
+                &format!("poster:{imdb}"),
+                true,
+            );
             let need_bg = idx < 1
-                && !self.discover_thumbs.contains_key(&b_key)
-                && !self.discover_thumbs_pending.contains(&b_key)
-                && !self.discover_thumbs_failed.get(&b_key).is_some_and(|at| at.elapsed() < Duration::from_secs(10));
+                && claim_thumb_pending_fields(
+                    &self.discover_thumbs,
+                    &mut self.discover_thumbs_pending,
+                    &self.discover_thumbs_failed,
+                    &format!("backdrop:{imdb}"),
+                    true,
+                );
             if !need_poster && !need_bg { continue; }
-            if need_poster { self.discover_thumbs_pending.insert(p_key); }
-            if need_bg { self.discover_thumbs_pending.insert(b_key); }
             let kind = match tile.kind {
                 crate::catalog::VideoKind::Series => Some("series".to_string()),
                 crate::catalog::VideoKind::Movie => Some("movie".to_string()),
@@ -5425,13 +5427,16 @@ impl PearTube {
             let alb = &self.catalog.albums[idx];
             let Some(cache_key) = album_cover_key(&alb.artist, &alb.album) else { continue };
             if !seen.insert(cache_key.clone())
-                || self.discover_thumbs.contains_key(&cache_key)
-                || self.discover_thumbs_pending.contains(&cache_key)
-                || self.discover_thumbs_failed.get(&cache_key).is_some_and(|at| at.elapsed() < Duration::from_secs(10))
+                || !claim_thumb_pending_fields(
+                    &self.discover_thumbs,
+                    &mut self.discover_thumbs_pending,
+                    &self.discover_thumbs_failed,
+                    &cache_key,
+                    true,
+                )
             {
                 continue;
             }
-            self.discover_thumbs_pending.insert(cache_key.clone());
             let primary = primary_artist(&alb.artist);
             let primary_key = (!primary.is_empty() && !primary.eq_ignore_ascii_case(alb.artist.trim()))
                 .then(|| album_cover_key(&primary, &alb.album))
@@ -5594,16 +5599,33 @@ impl PearTube {
         );
     }
 
-    pub fn clear_cache(&mut self, key: Option<String>, cx: &mut Context<Self>) {
+    fn spawn_worker_op<F, Fut>(&self, always_refresh: bool, notice: Option<&'static str>, op: F, cx: &mut Context<Self>)
+    where
+        F: FnOnce(&'static peartube::worker::Worker) -> Fut + 'static,
+        Fut: std::future::Future<Output = Result<(), String>> + 'static,
+    {
         cx.spawn(async move |this, cx| {
-            if let Ok(w) = worker() {
-                if let Err(err) = w.clear_cache(key.as_deref()).await {
-                    let _ = this.update(cx, |this, cx| this.fail(err, cx));
+            let Ok(w) = worker() else { return };
+            match op(w).await {
+                Ok(()) => {
+                    if let Some(msg) = notice {
+                        let _ = this.update(cx, |this, cx| this.show_notice(msg.into(), cx));
+                    }
+                    refresh(&this, cx).await;
                 }
-                refresh(&this, cx).await;
+                Err(err) => {
+                    let _ = this.update(cx, |this, cx| this.fail(err, cx));
+                    if always_refresh {
+                        refresh(&this, cx).await;
+                    }
+                }
             }
         })
         .detach();
+    }
+
+    pub fn clear_cache(&mut self, key: Option<String>, cx: &mut Context<Self>) {
+        self.spawn_worker_op(true, None, move |w| async move { w.clear_cache(key.as_deref()).await }, cx);
     }
 
     pub fn set_cache_limit(&mut self, gb: u32, cx: &mut Context<Self>) {
@@ -5627,52 +5649,23 @@ impl PearTube {
     }
 
     pub fn remove_channel_entry(&mut self, key: String, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            if let Ok(w) = worker() {
-                if let Err(err) = w.remove_entry(&key).await {
-                    let _ = this.update(cx, |this, cx| this.fail(err, cx));
-                } else {
-                    refresh(&this, cx).await;
-                }
-            }
-        })
-        .detach();
+        self.spawn_worker_op(false, None, move |w| async move { w.remove_entry(&key).await }, cx);
     }
 
     pub fn rotate_subscriber_pass(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            if let Ok(w) = worker() {
-                match w.rotate_epoch().await {
-                    Ok(_) => refresh(&this, cx).await,
-                    Err(err) => {
-                        let _ = this.update(cx, |this, cx| this.fail(err, cx));
-                    }
-                }
-            }
-        })
-        .detach();
+        self.spawn_worker_op(false, None, |w| async move { w.rotate_epoch().await.map(drop) }, cx);
     }
 
     pub fn revoke_linked_writer(&mut self, writer_key: String, cx: &mut Context<Self>) {
         if self.rename_writer_target.as_deref() == Some(writer_key.as_str()) {
             self.rename_writer_target = None;
         }
-        cx.spawn(async move |this, cx| {
-            if let Ok(w) = worker() {
-                match w.revoke_writer(&writer_key, false).await {
-                    Ok(()) => {
-                        let _ = this.update(cx, |this, cx| {
-                            this.show_notice("Removed. If someone else has this device, they may still get back in.".into(), cx)
-                        });
-                        refresh(&this, cx).await;
-                    }
-                    Err(err) => {
-                        let _ = this.update(cx, |this, cx| this.fail(err, cx));
-                    }
-                }
-            }
-        })
-        .detach();
+        self.spawn_worker_op(
+            false,
+            Some("Removed. If someone else has this device, they may still get back in."),
+            move |w| async move { w.revoke_writer(&writer_key, false).await },
+            cx,
+        );
     }
 
     pub fn start_rename_writer(
@@ -5711,17 +5704,7 @@ impl PearTube {
     }
 
     pub fn rename_linked_writer(&mut self, writer_key: String, name: String, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            if let Ok(w) = worker() {
-                match w.rename_writer(&writer_key, &name).await {
-                    Ok(()) => refresh(&this, cx).await,
-                    Err(err) => {
-                        let _ = this.update(cx, |this, cx| this.fail(err, cx));
-                    }
-                }
-            }
-        })
-        .detach();
+        self.spawn_worker_op(false, None, move |w| async move { w.rename_writer(&writer_key, &name).await }, cx);
     }
 
     fn set_vault(&mut self, vault: VaultStatus) {
@@ -5841,84 +5824,16 @@ impl PearTube {
                     if res.is_ok() {
                         // Migrate existing personal state into the encrypted Private Account Autobee.
                         // `sync_from_account` reads it back before it touches the plain files.
-                        let now_ms = now_epoch_ms();
-                        for src in &snapshot_sources {
-                            let k = src.key.to_ascii_lowercase();
-                            if k.len() == 64 {
-                                let _ = w
-                                    .account_put(
-                                        &format!("source:{k}"),
-                                        json!({
-                                            "key": k,
-                                            "kind": "channel",
-                                            "alias": src.alias,
-                                            "addedAt": now_ms,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for raw_meta in &snapshot_meta {
-                            if let Some(k) = normalize_meta_key(raw_meta) {
-                                let _ = w
-                                    .account_put(
-                                        &format!("meta:{k}"),
-                                        json!({
-                                            "key": k,
-                                            "uri": format!("peartube://meta/{k}"),
-                                            "addedAt": now_ms,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for prog in snapshot_watch.values() {
-                            if !prog.entry_key.is_empty() && prog.duration_ms > 0 {
-                                let _ = w
-                                    .account_put(
-                                        &format!("watch:{}", prog.entry_key),
-                                        json!({
-                                            "key": prog.entry_key,
-                                            "id": prog.id,
-                                            "positionMs": prog.position_ms,
-                                            "durationMs": prog.duration_ms,
-                                            "updatedAt": normalize_ts_ms(prog.updated_at),
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for sh in &snapshot_shelves {
-                            if !sh.peer.is_empty() {
-                                let _ = w
-                                    .account_put(
-                                        &format!("shelf:{}", sh.peer),
-                                        json!({
-                                            "peer": sh.peer,
-                                            "label": sh.peer,
-                                            "visitedAt": sh.visited_at,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for c in &snapshot_creators {
-                            if !c.source.is_empty() && !c.id.is_empty() {
-                                let _ = w
-                                    .account_put(
-                                        &format!("discover:{}:{}", c.source, c.id),
-                                        json!({
-                                            "source": c.source,
-                                            "id": c.id,
-                                            "name": c.name,
-                                            "url": c.url,
-                                            "handle": c.handle,
-                                            "addedAt": now_ms,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
+                        push_account_snapshot(
+                            w,
+                            &snapshot_sources,
+                            None,
+                            &snapshot_meta,
+                            &snapshot_watch,
+                            &snapshot_shelves,
+                            &snapshot_creators,
+                        )
+                        .await;
                         let _ = w
                             .account_put(
                                 "prefs:network",
@@ -6100,12 +6015,7 @@ impl PearTube {
     }
 
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.hood_open = false;
-        self.menu_drawer_open = false;
-        self.cmdk_open = false;
-        self.cast_modal = None;
-        self.add_modal = None;
-        self.sources_picker = None;
+        self.clear_transient_overlays(true);
         self.screen = Screen::Settings(Box::new(SettingsForm::new(&self.settings, window, cx)));
         self.load_soulseek_settings(window, cx);
         self.load_meta_sources(window, cx);
@@ -6738,84 +6648,17 @@ impl PearTube {
                         let _ = w.migrate_local_library().await;
                     }
                     if merge_local_data {
-                        let now_ms = now_epoch_ms();
-                        for src in &old_sources {
-                            let k = src.key.to_ascii_lowercase();
-                            if !k.is_empty() && k != st.channel.to_ascii_lowercase() {
-                                let _ = w
-                                    .account_put(
-                                        &format!("source:{k}"),
-                                        json!({
-                                            "key": k,
-                                            "kind": "channel",
-                                            "alias": src.alias,
-                                            "addedAt": now_ms,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for raw_meta in &old_meta {
-                            if let Some(k) = normalize_meta_key(raw_meta) {
-                                let _ = w
-                                    .account_put(
-                                        &format!("meta:{k}"),
-                                        json!({
-                                            "key": k,
-                                            "uri": format!("peartube://meta/{k}"),
-                                            "addedAt": now_ms,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for prog in old_watch.values() {
-                            if !prog.entry_key.is_empty() && prog.duration_ms > 0 {
-                                let _ = w
-                                    .account_put(
-                                        &format!("watch:{}", prog.entry_key),
-                                        json!({
-                                            "key": prog.entry_key,
-                                            "id": prog.id,
-                                            "positionMs": prog.position_ms,
-                                            "durationMs": prog.duration_ms,
-                                            "updatedAt": normalize_ts_ms(prog.updated_at),
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for c in &old_creators {
-                            if !c.source.is_empty() && !c.id.is_empty() {
-                                let _ = w
-                                    .account_put(
-                                        &format!("discover:{}:{}", c.source, c.id),
-                                        json!({
-                                            "source": c.source,
-                                            "id": c.id,
-                                            "name": c.name,
-                                            "url": c.url,
-                                            "handle": c.handle,
-                                            "addedAt": now_ms,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for sh in &old_shelves {
-                            if !sh.peer.is_empty() {
-                                let _ = w
-                                    .account_put(
-                                        &format!("shelf:{}", sh.peer),
-                                        json!({
-                                            "peer": sh.peer,
-                                            "label": sh.peer,
-                                            "visitedAt": sh.visited_at,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
+                        let own_ch = st.channel.to_ascii_lowercase();
+                        push_account_snapshot(
+                            w,
+                            &old_sources,
+                            Some(&own_ch),
+                            &old_meta,
+                            &old_watch,
+                            &old_shelves,
+                            &old_creators,
+                        )
+                        .await;
                         if let Some(slsk) = old_slsk
                             && !slsk.user.is_empty()
                         {
@@ -7343,10 +7186,7 @@ impl PearTube {
         };
         if self.music_queue.apply_remote_music_state(&remote, &self.entries) {
             if self.music_audio.is_open() {
-                self.music_audio.close();
-                self.music_state = PlayerState::default();
-                self.music_seek = None;
-                self.music_tick = None;
+                self.close_music_audio(false);
             }
             self.music_queue.save();
         }
@@ -7675,10 +7515,7 @@ impl PearTube {
     }
 
     pub fn open_cast_sheet(&mut self, pending_entry: Option<CastPlayTarget>, window: &mut Window, cx: &mut Context<Self>) {
-        self.hood_open = false;
-        self.menu_drawer_open = false;
-        self.cmdk_open = false;
-        self.add_modal = None;
+        self.clear_transient_overlays(false);
         self.cast_modal = Some(CastSheetForm::new(pending_entry, window, cx));
         let _ = self.status_poll_wake.unbounded_send(());
         if let Screen::Play(play) = &self.screen {
@@ -8032,14 +7869,19 @@ impl PearTube {
         self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
     }
 
-    pub fn sync_video_queue_to_player(&self, cx: &mut Context<Self>) {
-        let snap = self.video_queue_snapshot();
+    fn active_play_entity(&self, cx: &App) -> Option<Entity<PlayScreen>> {
         if let Screen::Play(play) = &self.screen {
-            play.update(cx, |p, cx| p.set_queue_snapshot(snap, cx));
+            Some(play.clone())
         } else if let Some(mini) = &self.minimized_video {
-            mini.update(cx, |p, cx| p.set_queue_snapshot(snap, cx));
-        } else if let Some(pip) = &self.floating_pip {
-            let play = pip.view.read(cx).play_entity();
+            Some(mini.clone())
+        } else {
+            self.floating_pip.as_ref().map(|p| p.view.read(cx).play_entity())
+        }
+    }
+
+    pub fn sync_video_queue_to_player(&self, cx: &mut Context<Self>) {
+        if let Some(play) = self.active_play_entity(cx) {
+            let snap = self.video_queue_snapshot();
             play.update(cx, |p, cx| p.set_queue_snapshot(snap, cx));
         }
     }
@@ -8252,18 +8094,11 @@ impl PearTube {
     }
 
     pub fn enqueue_video(&mut self, item: VideoQueueItem, play_next: bool, cx: &mut Context<Self>) {
-        let active_entry = if self.video_queue.is_empty() {
-            match &self.screen {
-                Screen::Play(play) => Some(play.read(cx).entry().clone()),
-                _ => self
-                    .minimized_video
-                    .as_ref()
-                    .map(|m| m.read(cx).entry().clone())
-                    .or_else(|| self.floating_pip.as_ref().map(|p| p.view.read(cx).entry(cx))),
-            }
-        } else {
-            None
-        };
+        let active_entry = self
+            .video_queue
+            .is_empty()
+            .then(|| self.active_play_entity(cx).map(|p| p.read(cx).entry().clone()))
+            .flatten();
         let (added_label, upcoming) = enqueue_queue_item(
             &mut self.video_queue,
             &mut self.video_queue_index,
@@ -8330,15 +8165,7 @@ impl PearTube {
     }
 
     fn save_active_video_progress(&mut self, cx: &mut Context<Self>) {
-        let snap = match &self.screen {
-            Screen::Play(play) => Some(play.read(cx).progress_snapshot()),
-            _ => self
-                .minimized_video
-                .as_ref()
-                .map(|m| m.read(cx).progress_snapshot())
-                .or_else(|| self.floating_pip.as_ref().map(|p| p.view.read(cx).progress_snapshot(cx))),
-        };
-        if let Some((id, key, pos, dur)) = snap
+        if let Some((id, key, pos, dur)) = self.active_play_entity(cx).map(|p| p.read(cx).progress_snapshot())
             && dur > 0
         {
             self.record_watch_progress(id, key, pos, dur, true, cx);
@@ -8573,10 +8400,14 @@ impl PearTube {
         }
     }
 
-    pub fn refresh_cast(&mut self, cx: &mut Context<Self>) {
+    fn spawn_cast_update<F, Fut>(&self, op: F, cx: &mut Context<Self>)
+    where
+        F: FnOnce(&'static peartube::worker::Worker) -> Fut + 'static,
+        Fut: std::future::Future<Output = Result<CastStatus, String>> + 'static,
+    {
         cx.spawn(async move |this, cx| {
             let Ok(w) = worker() else { return };
-            if let Ok(st) = w.cast_status().await {
+            if let Ok(st) = op(w).await {
                 let _ = this.update(cx, |this, cx| {
                     this.cast = st;
                     cx.notify();
@@ -8584,6 +8415,10 @@ impl PearTube {
             }
         })
         .detach();
+    }
+
+    pub fn refresh_cast(&mut self, cx: &mut Context<Self>) {
+        self.spawn_cast_update(|w| async move { w.cast_status().await }, cx);
     }
 
     pub fn cast_to_receiver(&mut self, receiver_id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -8627,42 +8462,15 @@ impl PearTube {
     }
 
     pub fn remove_cast_receiver(&mut self, id: String, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            let Ok(w) = worker() else { return };
-            if let Ok(st) = w.cast_remove(&id).await {
-                let _ = this.update(cx, |this, cx| {
-                    this.cast = st;
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+        self.spawn_cast_update(move |w| async move { w.cast_remove(&id).await }, cx);
     }
 
     pub fn send_cast_control(&mut self, params: serde_json::Value, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            let Ok(w) = worker() else { return };
-            if let Ok(st) = w.cast_control(params).await {
-                let _ = this.update(cx, |this, cx| {
-                    this.cast = st;
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+        self.spawn_cast_update(move |w| async move { w.cast_control(params).await }, cx);
     }
 
     pub fn stop_casting(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            let Ok(w) = worker() else { return };
-            if let Ok(st) = w.cast_stop(true).await {
-                let _ = this.update(cx, |this, cx| {
-                    this.cast = st;
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+        self.spawn_cast_update(|w| async move { w.cast_stop(true).await }, cx);
     }
 
     /// Starts fullscreen video playback.
@@ -8694,12 +8502,7 @@ impl PearTube {
             self.player_events = None;
             self.player_observer = None;
         }
-        self.hood_open = false;
-        self.menu_drawer_open = false;
-        self.cmdk_open = false;
-        self.cast_modal = None;
-        self.add_modal = None;
-        self.sources_picker = None;
+        self.clear_transient_overlays(true);
         self.last_room_was_watch = true;
 
         if self.music_queue.has_list() && (self.music_is_playing() || self.music_audio.is_open()) {
@@ -8961,12 +8764,7 @@ impl PearTube {
         cx: &mut Context<Self>,
     ) {
         self.close_minimized_video(window, cx);
-        self.hood_open = false;
-        self.menu_drawer_open = false;
-        self.cmdk_open = false;
-        self.cast_modal = None;
-        self.add_modal = None;
-        self.sources_picker = None;
+        self.clear_transient_overlays(true);
         play.update(cx, |p, cx| p.set_minimized(false, cx));
         let sub = cx.subscribe_in(&play, window, |this, _, event: &PlayEvent, window, cx| {
             this.handle_play_event(event, window, cx);
@@ -9443,6 +9241,103 @@ impl Drop for PearTube {
 
 use peartube::playback::now_epoch_ms;
 
+fn claim_thumb_pending_fields(
+    thumbs: &HashMap<String, Arc<RenderImage>>,
+    pending: &mut HashSet<String>,
+    failed: &HashMap<String, Instant>,
+    key: &str,
+    check_failed: bool,
+) -> bool {
+    if thumbs.contains_key(key)
+        || pending.contains(key)
+        || (check_failed && failed.get(key).is_some_and(|at| at.elapsed() < Duration::from_secs(10)))
+    {
+        return false;
+    }
+    pending.insert(key.to_string());
+    true
+}
+
+async fn push_account_snapshot(
+    w: &peartube::worker::Worker,
+    sources: &[SourceSpec],
+    skip_channel: Option<&str>,
+    meta_sources: &[String],
+    watch_history: &HashMap<String, WatchProgress>,
+    shelves: &[VisitedShelf],
+    creators: &[DiscoverCreator],
+) {
+    let now_ms = now_epoch_ms();
+    for src in sources {
+        let k = src.key.to_ascii_lowercase();
+        let valid = match skip_channel {
+            Some(own) => !k.is_empty() && k != own,
+            None => k.len() == 64,
+        };
+        if valid {
+            let _ = w
+                .account_put(
+                    &format!("source:{k}"),
+                    json!({ "key": k, "kind": "channel", "alias": src.alias, "addedAt": now_ms }),
+                )
+                .await;
+        }
+    }
+    for raw_meta in meta_sources {
+        if let Some(k) = normalize_meta_key(raw_meta) {
+            let _ = w
+                .account_put(
+                    &format!("meta:{k}"),
+                    json!({ "key": k, "uri": format!("peartube://meta/{k}"), "addedAt": now_ms }),
+                )
+                .await;
+        }
+    }
+    for prog in watch_history.values() {
+        if !prog.entry_key.is_empty() && prog.duration_ms > 0 {
+            let _ = w
+                .account_put(
+                    &format!("watch:{}", prog.entry_key),
+                    json!({
+                        "key": prog.entry_key,
+                        "id": prog.id,
+                        "positionMs": prog.position_ms,
+                        "durationMs": prog.duration_ms,
+                        "updatedAt": normalize_ts_ms(prog.updated_at),
+                    }),
+                )
+                .await;
+        }
+    }
+    for sh in shelves {
+        if !sh.peer.is_empty() {
+            let _ = w
+                .account_put(
+                    &format!("shelf:{}", sh.peer),
+                    json!({ "peer": sh.peer, "label": sh.peer, "visitedAt": sh.visited_at }),
+                )
+                .await;
+        }
+    }
+    for c in creators {
+        if !c.source.is_empty() && !c.id.is_empty() {
+            let _ = w
+                .account_put(
+                    &format!("discover:{}:{}", c.source, c.id),
+                    json!({
+                        "source": c.source,
+                        "id": c.id,
+                        "name": c.name,
+                        "url": c.url,
+                        "handle": c.handle,
+                        "addedAt": now_ms,
+                    }),
+                )
+                .await;
+        }
+    }
+}
+
 fn local_device_name() -> String {
     if let Ok(out) = std::process::Command::new("scutil")
         .args(["--get", "ComputerName"])
@@ -9835,10 +9730,7 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
                         && this.music_queue.apply_pending_remote_music_state(&this.entries)
                     {
                         if this.music_audio.is_open() {
-                            this.music_audio.close();
-                            this.music_state = PlayerState::default();
-                            this.music_seek = None;
-                            this.music_tick = None;
+                            this.close_music_audio(false);
                         }
                         if !this.vault.configured {
                             this.music_queue.save();
@@ -10303,72 +10195,16 @@ impl Render for PearTube {
             }))
             .when_some(global_pair_banner, |this, banner| this.child(banner))
             .when_some(self.error.clone(), |this, error| {
-                this.child(
-                    div().bg(rgb(BG)).px_4().pt(px(36.)).child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .px_4()
-                            .py_2()
-                            .rounded(px(12.))
-                            .bg(rgb(0x2d1216))
-                            .border_1()
-                            .border_color(rgb(0x6b1d26))
-                            .text_color(rgb(0xfca5a5))
-                            .text_sm()
-                            .child(div().flex_1().child(error))
-                            .child(
-                                Button::new("dismiss-error")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Close)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.clear_error(cx);
-                                    })),
-                            ),
-                    ),
-                )
+                this.child(top_banner(
+                    0x2d1216, 0x6b1d26, 0xfca5a5, error, None, "dismiss-error",
+                    cx.listener(|this, _, _, cx| this.clear_error(cx)),
+                ))
             })
             .when_some(self.notice.clone(), |this, notice| {
-                let saved = notice.saved_path.clone();
-                this.child(
-                    div().bg(rgb(BG)).px_4().pt(px(36.)).child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .px_4()
-                            .py_2()
-                            .rounded(px(12.))
-                            .bg(rgb(0x132620))
-                            .border_1()
-                            .border_color(rgb(0x1f513f))
-                            .text_color(rgb(0xa7f3d0))
-                            .text_sm()
-                            .child(div().flex_1().child(notice.message))
-                            .when_some(saved, |row, path| {
-                                row.child(
-                                    Button::new("reveal-download")
-                                        .ghost()
-                                        .small()
-                                        .label("Show in Finder")
-                                        .on_click(move |_, _, _| {
-                                            let _ = std::process::Command::new("open").arg("-R").arg(&path).spawn();
-                                        }),
-                                )
-                            })
-                            .child(
-                                Button::new("dismiss-notice")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Close)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.clear_notice(cx);
-                                    })),
-                            ),
-                    ),
-                )
+                this.child(top_banner(
+                    0x132620, 0x1f513f, 0xa7f3d0, notice.message, notice.saved_path, "dismiss-notice",
+                    cx.listener(|this, _, _, cx| this.clear_notice(cx)),
+                ))
             })
             .child(
                 div()
@@ -10450,6 +10286,44 @@ impl Render for PearTube {
             .when_some(remote_bar, |this, bar| this.child(bar))
             .into_any_element()
     }
+}
+
+fn top_banner(
+    bg_hex: u32,
+    border_hex: u32,
+    text_hex: u32,
+    message: SharedString,
+    reveal_path: Option<PathBuf>,
+    dismiss_id: &'static str,
+    on_dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    div().bg(rgb(BG)).px_4().pt(px(36.)).child(
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_4()
+            .py_2()
+            .rounded(px(12.))
+            .bg(rgb(bg_hex))
+            .border_1()
+            .border_color(rgb(border_hex))
+            .text_color(rgb(text_hex))
+            .text_sm()
+            .child(div().flex_1().child(message))
+            .when_some(reveal_path, |row, path| {
+                row.child(
+                    Button::new("reveal-download")
+                        .ghost()
+                        .small()
+                        .label("Show in Finder")
+                        .on_click(move |_, _, _| {
+                            let _ = std::process::Command::new("open").arg("-R").arg(&path).spawn();
+                        }),
+                )
+            })
+            .child(Button::new(dismiss_id).ghost().small().icon(IconName::Close).on_click(on_dismiss)),
+    )
 }
 
 #[cfg(test)]

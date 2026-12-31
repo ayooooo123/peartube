@@ -11,6 +11,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
+#[cfg(not(feature = "engine-rust"))]
 use std::time::Duration;
 
 use bare_rpc::{BoxFuture, CancelSignal, Options as RpcOptions, OutgoingStream, RemoteError, Rpc};
@@ -919,7 +920,10 @@ fn format_bare_worker_error(err: &std::io::Error) -> String {
 #[cfg(not(feature = "engine-rust"))]
 fn log_worker_error(detail: &str) {
     let dir = DATA_DIR.as_path();
-    let _ = std::fs::create_dir_all(dir);
+    if let Err(err) = std::fs::create_dir_all(dir) {
+        eprintln!("peartube: create data dir failed: {err}");
+        return;
+    }
     let path = dir.join("worker-error.log");
     let truncate = std::fs::metadata(&path).map(|m| m.len() > 64 * 1024).unwrap_or(false);
     if let Ok(mut file) = std::fs::OpenOptions::new()
@@ -1623,6 +1627,7 @@ async fn wait_cancelled(flag: &AtomicBool, notify: &tokio::sync::Notify) {
 
 impl Shared {
     fn dispatch_worker_event(&self, name: &str, payload_json: &str) {
+        // ast-grep-ignore: rs-state-file-outside-loader -- HRPC event payload JSON (not a persisted state file)
         let msg = serde_json::from_str::<Value>(payload_json).unwrap_or_else(|_| json!({}));
         match name {
             "update" => self.broadcast(Event::Update),
@@ -1881,7 +1886,9 @@ mod tests {
     fn an_account_folder_that_cannot_be_read_is_not_an_empty_one() {
         use std::os::unix::fs::{PermissionsExt, symlink};
         let root = std::env::temp_dir().join(format!("peartube-account-storage-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        if root.exists() {
+            std::fs::remove_dir_all(&root).expect("clean temp dir");
+        }
         let folder = |name: &str, file: Option<&str>| {
             let dir = root.join(name);
             std::fs::create_dir_all(&dir).expect("create a folder");

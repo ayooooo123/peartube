@@ -14,9 +14,10 @@ use serde_json::{Value, json};
 use crate::api::run_blocking;
 use crate::app::{PearTube, Screen};
 use crate::external_api::{
-    DEBRID_PROVIDERS, ExternalCapabilities, ExternalConfig, INDEXER_TYPES,
-    KEEP_SECRET, MAX_RESOLUTIONS, USENET_BRIDGE_TYPES, debrid_label,
-    indexer_label, serialize_debrid_item, serialize_indexer_item, serialize_usenet_server,
+    DEBRID_PROVIDERS, ExternalCapabilities, ExternalConfig, INDEXER_TYPES, MAX_RESOLUTIONS,
+    USENET_BRIDGE_TYPES, debrid_label, format_test_reply, indexer_label, patch_add_debrid,
+    patch_add_indexer, patch_add_usenet_server, patch_home_relay, patch_ranking,
+    patch_remove_debrid, patch_remove_indexer, patch_remove_usenet_server, patch_usenet_bridge,
 };
 use crate::list::format_bytes;
 use crate::settings_screen::{SettingsForm, card_section, inline_error};
@@ -502,26 +503,14 @@ impl PearTube {
                 if let Screen::Settings(form) = &mut this.screen {
                     form.external.busy = false;
                     match outcome {
-                        Ok(reply) if reply.ok => {
-                            let msg = if reply.detail.is_empty() {
-                                "Connection succeeded.".to_string()
-                            } else {
-                                format!("Test passed: {}", reply.detail)
-                            };
-                            form.external.notice = Some(msg.into());
-                            form.external.error = None;
-                        }
-                        Ok(reply) => {
-                            let msg = if reply.detail.is_empty() {
-                                "Connection test failed.".to_string()
-                            } else {
-                                reply.detail
-                            };
-                            form.external.error = Some(msg.into());
-                        }
-                        Err(err) => {
-                            form.external.error = Some(err.into());
-                        }
+                        Ok(reply) => match format_test_reply(&reply) {
+                            Ok(msg) => {
+                                form.external.notice = Some(msg.into());
+                                form.external.error = None;
+                            }
+                            Err(msg) => form.external.error = Some(msg.into()),
+                        },
+                        Err(err) => form.external.error = Some(err.into()),
                     }
                     cx.notify();
                 }
@@ -540,37 +529,16 @@ impl PearTube {
                 cx.notify();
                 return;
             }
-            let ptype = ext.debrid_type.clone();
             let name = ext.debrid_name.read(cx).value().trim().to_string();
             let base_url = ext.debrid_base_url.read(cx).value().trim().to_string();
-            let mut list: Vec<Value> = ext
-                .config
-                .as_ref()
-                .map(|c| c.debrid.iter().map(serialize_debrid_item).collect())
-                .unwrap_or_default();
-            list.push(json!({
-                "type": ptype,
-                "name": if name.is_empty() { debrid_label(&ptype).to_string() } else { name },
-                "enabled": true,
-                "apiKey": key,
-                "baseUrl": base_url,
-            }));
-            json!({ "debrid": list })
+            patch_add_debrid(ext.config.as_ref(), &ext.debrid_type, &name, &key, &base_url)
         };
         self.apply_external_patch(patch, "Debrid provider added.", ClearField::Debrid, window, cx);
     }
 
     fn remove_debrid_provider(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let patch = {
-            let Screen::Settings(form) = &self.screen else { return };
-            let list: Vec<Value> = form
-                .external
-                .config
-                .as_ref()
-                .map(|c| c.debrid.iter().filter(|d| d.id != id).map(serialize_debrid_item).collect())
-                .unwrap_or_default();
-            json!({ "debrid": list })
-        };
+        let Screen::Settings(form) = &self.screen else { return };
+        let patch = patch_remove_debrid(form.external.config.as_ref(), &id);
         self.apply_external_patch(patch, "Debrid provider removed.", ClearField::None, window, cx);
     }
 
@@ -578,43 +546,22 @@ impl PearTube {
         let patch = {
             let Screen::Settings(form) = &mut self.screen else { return };
             let ext = &mut form.external;
-            let itype = ext.indexer_type.clone();
             let url = ext.indexer_url.read(cx).value().trim().to_string();
-            if url.is_empty() && itype != "nyaa" {
+            if url.is_empty() && ext.indexer_type != "nyaa" {
                 ext.error = Some("Enter the indexer URL (e.g. https://…).".into());
                 cx.notify();
                 return;
             }
             let name = ext.indexer_name.read(cx).value().trim().to_string();
             let key = ext.indexer_key.read(cx).value().trim().to_string();
-            let mut list: Vec<Value> = ext
-                .config
-                .as_ref()
-                .map(|c| c.indexers.iter().map(serialize_indexer_item).collect())
-                .unwrap_or_default();
-            list.push(json!({
-                "type": itype,
-                "name": if name.is_empty() { indexer_label(&itype).to_string() } else { name },
-                "enabled": true,
-                "url": url,
-                "apiKey": key,
-            }));
-            json!({ "indexers": list })
+            patch_add_indexer(ext.config.as_ref(), &ext.indexer_type, &name, &url, &key)
         };
         self.apply_external_patch(patch, "Indexer added.", ClearField::Indexer, window, cx);
     }
 
     fn remove_indexer(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let patch = {
-            let Screen::Settings(form) = &self.screen else { return };
-            let list: Vec<Value> = form
-                .external
-                .config
-                .as_ref()
-                .map(|c| c.indexers.iter().filter(|i| i.id != id).map(serialize_indexer_item).collect())
-                .unwrap_or_default();
-            json!({ "indexers": list })
-        };
+        let Screen::Settings(form) = &self.screen else { return };
+        let patch = patch_remove_indexer(form.external.config.as_ref(), &id);
         self.apply_external_patch(patch, "Indexer removed.", ClearField::None, window, cx);
     }
 
@@ -632,58 +579,23 @@ impl PearTube {
             let port = ext.usenet_port.read(cx).value().trim().parse::<u16>().unwrap_or(default_port);
             let username = ext.usenet_user.read(cx).value().trim().to_string();
             let password = ext.usenet_pass.read(cx).value().to_string();
-            let mut servers: Vec<Value> = ext
-                .config
-                .as_ref()
-                .map(|c| c.usenet.servers.iter().map(serialize_usenet_server).collect())
-                .unwrap_or_default();
-            servers.push(json!({
-                "name": host,
-                "enabled": true,
-                "host": host,
-                "port": port,
-                "tls": ext.usenet_tls,
-                "username": username,
-                "password": password,
-                "connections": 4,
-            }));
-            json!({ "usenet": { "servers": servers } })
+            patch_add_usenet_server(ext.config.as_ref(), &host, port, ext.usenet_tls, &username, &password)
         };
         self.apply_external_patch(patch, "Usenet NNTP server added.", ClearField::UsenetServer, window, cx);
     }
 
     fn remove_usenet_server(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let patch = {
-            let Screen::Settings(form) = &self.screen else { return };
-            let servers: Vec<Value> = form
-                .external
-                .config
-                .as_ref()
-                .map(|c| c.usenet.servers.iter().filter(|s| s.id != id).map(serialize_usenet_server).collect())
-                .unwrap_or_default();
-            json!({ "usenet": { "servers": servers } })
-        };
+        let Screen::Settings(form) = &self.screen else { return };
+        let patch = patch_remove_usenet_server(form.external.config.as_ref(), &id);
         self.apply_external_patch(patch, "Usenet server removed.", ClearField::None, window, cx);
     }
 
     fn save_usenet_bridge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let patch = {
-            let Screen::Settings(form) = &self.screen else { return };
-            let ext = &form.external;
-            let url = ext.bridge_url.read(cx).value().trim().to_string();
-            let raw_key = ext.bridge_key.read(cx).value().trim().to_string();
-            let key = if raw_key.is_empty() { KEEP_SECRET.to_string() } else { raw_key };
-            json!({
-                "usenet": {
-                    "bridge": {
-                        "enabled": ext.bridge_enabled,
-                        "type": ext.bridge_type,
-                        "url": url,
-                        "apiKey": key,
-                    }
-                }
-            })
-        };
+        let Screen::Settings(form) = &self.screen else { return };
+        let ext = &form.external;
+        let url = ext.bridge_url.read(cx).value().trim().to_string();
+        let raw_key = ext.bridge_key.read(cx).value().trim().to_string();
+        let patch = patch_usenet_bridge(ext.bridge_enabled, &ext.bridge_type, &url, &raw_key);
         self.apply_external_patch(patch, "Usenet bridge saved.", ClearField::UsenetBridgeKey, window, cx);
     }
 
@@ -751,37 +663,18 @@ impl PearTube {
     }
 
     fn save_home_relay_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let patch = {
-            let Screen::Settings(form) = &self.screen else { return };
-            let ext = &form.external;
-            let url = ext.home_relay_url.read(cx).value().trim().to_string();
-            let raw_tok = ext.home_relay_token.read(cx).value().trim().to_string();
-            let tok = if raw_tok.is_empty() { KEEP_SECRET.to_string() } else { raw_tok };
-            json!({
-                "homeRelay": {
-                    "enabled": ext.home_relay_enabled,
-                    "url": url,
-                    "apiToken": tok,
-                }
-            })
-        };
+        let Screen::Settings(form) = &self.screen else { return };
+        let ext = &form.external;
+        let url = ext.home_relay_url.read(cx).value().trim().to_string();
+        let raw_tok = ext.home_relay_token.read(cx).value().trim().to_string();
+        let patch = patch_home_relay(ext.home_relay_enabled, &url, &raw_tok);
         self.apply_external_patch(patch, "Home Relay settings saved.", ClearField::HomeRelayToken, window, cx);
     }
 
     fn save_external_ranking(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let patch = {
-            let Screen::Settings(form) = &self.screen else { return };
-            let ext = &form.external;
-            json!({
-                "allowExternalOverClearnet": ext.allow_clearnet,
-                "ranking": {
-                    "maxResolution": ext.max_resolution,
-                    "preferCached": ext.prefer_cached,
-                    "preferHdr": ext.prefer_hdr,
-                    "excludeCam": ext.exclude_cam,
-                }
-            })
-        };
+        let Screen::Settings(form) = &self.screen else { return };
+        let ext = &form.external;
+        let patch = patch_ranking(ext.allow_clearnet, &ext.max_resolution, ext.prefer_cached, ext.prefer_hdr, ext.exclude_cam);
         self.apply_external_patch(patch, "Ranking & privacy preferences saved.", ClearField::None, window, cx);
     }
 

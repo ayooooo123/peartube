@@ -125,101 +125,74 @@ impl PearTube {
                                 .children(followed_sources.into_iter().enumerate().map(|(i, src)| {
                                     let name = self.channel_display_name(&src.key);
                                     let sk = src.key.clone();
-                                    let count = self
-                                        .entries
-                                        .iter()
-                                        .filter(|e| e.source.eq_ignore_ascii_case(&src.key))
-                                        .count();
-                                    let seed = sleeve_hash(&src.key);
-                                    let hue = (seed % 360) as f32 / 360.0;
-                                    h_flex()
-                                        .id(SharedString::from(format!("net-ch-{i}")))
-                                        .w(px(260.))
-                                        .items_center()
-                                        .gap_3()
-                                        .p_3p5()
-                                        .rounded(px(16.))
-                                        .bg(rgb(CARD_ELEVATED))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(hsla(228. / 360., 0.26, 0.20, 1.0)))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.open_channel_library(sk.clone(), cx);
-                                        }))
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .size(px(40.))
-                                                .rounded(px(99.))
-                                                .bg(hsla(hue, 0.56, 0.34, 1.0))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_sm()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(rgb(PEARL))
-                                                .child(monogram(&name)),
-                                        )
-                                        .child(
-                                            v_flex()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .gap_0p5()
-                                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(PEARL)).truncate().child(name))
-                                                .child(div().text_xs().text_color(rgb(DIM)).child(format!("Explore library · {}", self.titles_or_loading(plural(count, "item", "items"))))),
-                                        )
+                                    let count = self.entries.iter().filter(|e| e.source.eq_ignore_ascii_case(&src.key)).count();
+                                    let sub = format!("Explore library · {}", self.titles_or_loading(plural(count, "item", "items")));
+                                    network_channel_card(
+                                        format!("net-ch-{i}"), &src.key, name, sub, DIM, false,
+                                        cx.listener(move |this, _, _, cx| this.open_channel_library(sk.clone(), cx)),
+                                    )
                                 }))
                                 .children(discovered_sources.into_iter().enumerate().map(|(i, disc)| {
-                                    let title = if disc.title.trim().is_empty() {
-                                        self.channel_display_name(&disc.key)
-                                    } else {
-                                        disc.title.clone()
-                                    };
+                                    let title = if disc.title.trim().is_empty() { self.channel_display_name(&disc.key) } else { disc.title.clone() };
                                     let dk = disc.key.clone();
-                                    let seed = sleeve_hash(&disc.key);
-                                    let hue = (seed % 360) as f32 / 360.0;
-                                    h_flex()
-                                        .id(SharedString::from(format!("net-disc-ch-{i}")))
-                                        .w(px(260.))
-                                        .items_center()
-                                        .gap_3()
-                                        .p_3p5()
-                                        .rounded(px(16.))
-                                        .bg(rgb(CARD_ELEVATED))
-                                        .border_1()
-                                        .border_color(hsla(156. / 360., 0.65, 0.45, 0.40))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(hsla(228. / 360., 0.26, 0.20, 1.0)))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                    network_channel_card(
+                                        format!("net-disc-ch-{i}"), &disc.key, title, "Nearby LAN · Follow & explore".into(), ACCENT, true,
+                                        cx.listener(move |this, _, _, cx| {
                                             this.open_uri_or_key(dk.clone(), cx);
                                             this.open_channel_library(dk.clone(), cx);
-                                        }))
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .size(px(40.))
-                                                .rounded(px(99.))
-                                                .bg(hsla(hue, 0.56, 0.34, 1.0))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_sm()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(rgb(PEARL))
-                                                .child(monogram(&title)),
-                                        )
-                                        .child(
-                                            v_flex()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .gap_0p5()
-                                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(PEARL)).truncate().child(title))
-                                                .child(div().text_xs().text_color(rgb(ACCENT)).child("Nearby LAN · Follow & explore")),
-                                        )
+                                        }),
+                                    )
                                 })),
                         ),
                 )
             })
     }
+}
+
+fn network_channel_card(
+    id: String,
+    key: &str,
+    name: String,
+    subtitle: String,
+    sub_color: u32,
+    lan_border: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let hue = (sleeve_hash(key) % 360) as f32 / 360.0;
+    h_flex()
+        .id(SharedString::from(id))
+        .w(px(260.))
+        .items_center()
+        .gap_3()
+        .p_3p5()
+        .rounded(px(16.))
+        .bg(rgb(CARD_ELEVATED))
+        .when(lan_border, |el| el.border_1().border_color(hsla(156. / 360., 0.65, 0.45, 0.40)))
+        .cursor_pointer()
+        .hover(|s| s.bg(hsla(228. / 360., 0.26, 0.20, 1.0)))
+        .on_click(on_click)
+        .child(
+            div()
+                .flex_none()
+                .size(px(40.))
+                .rounded(px(99.))
+                .bg(hsla(hue, 0.56, 0.34, 1.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(PEARL))
+                .child(monogram(&name)),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_0p5()
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(PEARL)).truncate().child(name))
+                .child(div().text_xs().text_color(rgb(sub_color)).child(subtitle)),
+        )
 }
 
 fn render_scene_card(tab: NetworkTab, st: &Status, phase: f32) -> Div {
@@ -317,28 +290,23 @@ fn render_metrics_column(st: &Status, down_hist: Vec<u64>, up_hist: Vec<u64>) ->
         .child(render_routes_card(st))
 }
 
+fn render_rate_col(label: &'static str, bps: u64, hist: Vec<u64>, color: u32) -> Div {
+    v_flex()
+        .flex_1()
+        .gap_1()
+        .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(DIM)).child(label))
+        .child(div().text_xl().font_weight(FontWeight::EXTRA_BOLD).text_color(rgb(color)).child(format_rate(bps)))
+        .child(render_sparkline(hist, color))
+}
+
 fn render_rates_card(st: &Status, down_hist: Vec<u64>, up_hist: Vec<u64>) -> Div {
     h_flex()
         .p_4()
         .gap_4()
         .rounded(px(18.))
         .bg(rgb(CARD_ELEVATED))
-        .child(
-            v_flex()
-                .flex_1()
-                .gap_1()
-                .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(DIM)).child("RECEIVING"))
-                .child(div().text_xl().font_weight(FontWeight::EXTRA_BOLD).text_color(rgb(BRAND_HOVER)).child(format_rate(st.down_bps)))
-                .child(render_sparkline(down_hist, BRAND_HOVER)),
-        )
-        .child(
-            v_flex()
-                .flex_1()
-                .gap_1()
-                .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(DIM)).child("SHARING"))
-                .child(div().text_xl().font_weight(FontWeight::EXTRA_BOLD).text_color(rgb(ACCENT)).child(format_rate(st.up_bps)))
-                .child(render_sparkline(up_hist, ACCENT)),
-        )
+        .child(render_rate_col("RECEIVING", st.down_bps, down_hist, BRAND_HOVER))
+        .child(render_rate_col("SHARING", st.up_bps, up_hist, ACCENT))
 }
 
 fn render_reciprocity_card(st: &Status) -> Div {

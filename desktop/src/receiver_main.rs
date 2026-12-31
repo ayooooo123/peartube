@@ -37,7 +37,9 @@ use peartube::api::{ApiClient, fetch_art_bytes, imdb_poster_url, run_blocking};
 use peartube::catalog::{Catalog, build_catalog};
 use peartube::external_api::{
     CatalogBrowseItem, ExternalConfig, ExternalPlayContext, ExternalSearchRequest, PlayTargetMeta,
-    debrid_label, indexer_label,
+    format_test_reply, patch_add_debrid, patch_add_indexer, patch_add_usenet_server,
+    patch_home_relay, patch_ranking, patch_remove_debrid, patch_remove_indexer,
+    patch_remove_usenet_server, patch_usenet_bridge,
 };
 use peartube::playback::{CODECS, FULLSCREEN_COOLDOWN, SKIP, clock, track_label};
 use peartube::playback_continuity::{
@@ -60,10 +62,9 @@ use peartube::worker::{
 use player::{AudioOutputMode, Event, FrameRateMode, Player, PlayerOptions, State, Track, TrackKind};
 use serde_json::{Value, json};
 
-use crate::receiver_overlays::{serialize_debrid, serialize_indexer, serialize_usenet_server};
 use crate::receiver_screens::{DISCOVER_LISTS, HomeCardItem};
 use crate::receiver_state::{
-    ACCOUNT_CONTENT_LEN, AccountSwitch, DpadDir, DpadNavState, EscapeAction, FilmSaves, KEEP_SECRET, LibraryFilter,
+    ACCOUNT_CONTENT_LEN, AccountSwitch, DpadDir, DpadNavState, EscapeAction, FilmSaves, LibraryFilter,
     PROVIDERS_CONTENT_LEN, PlaybackOrigin, SearchContentSlot, SourcesOverlayAction, StartMode, TvFocusZone, Unsaved,
     TvLink, TvMusicPlayer, TvOverlay, TvSourcesPickerState, TvTab, TvTitleDetailState, TvTrackItem,
     TvWatchProgress, add_account_history, build_home_relay_test_config, build_save_request,
@@ -1604,17 +1605,21 @@ impl TvReceiverApp {
         cx.notify();
     }
 
-    pub(crate) fn start_music_queue(&mut self, queue: Vec<TvTrackItem>, idx: usize, cx: &mut Context<Self>) {
-        if let Some(mut events) = self.music.open_queue(queue, idx) {
-            self.overlay = None;
-            cx.spawn(async move |this, cx| {
-                while let Some(ev) = events.next().await {
-                    if matches!(ev, Event::Ended) {
-                        let _ = this.update(cx, |this, cx| this.music_ended(cx));
-                    }
+    fn spawn_music_events(&self, mut events: futures_channel::mpsc::UnboundedReceiver<Event>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            while let Some(ev) = events.next().await {
+                if matches!(ev, Event::Ended) {
+                    let _ = this.update(cx, |this, cx| this.music_ended(cx));
                 }
-            })
-            .detach();
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn start_music_queue(&mut self, queue: Vec<TvTrackItem>, idx: usize, cx: &mut Context<Self>) {
+        if let Some(events) = self.music.open_queue(queue, idx) {
+            self.overlay = None;
+            self.spawn_music_events(events, cx);
             cx.notify();
         }
     }
@@ -1628,15 +1633,8 @@ impl TvReceiverApp {
     }
 
     pub(crate) fn music_step(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if let Some(mut events) = self.music.advance(delta) {
-            cx.spawn(async move |this, cx| {
-                while let Some(ev) = events.next().await {
-                    if matches!(ev, Event::Ended) {
-                        let _ = this.update(cx, |this, cx| this.music_ended(cx));
-                    }
-                }
-            })
-            .detach();
+        if let Some(events) = self.music.advance(delta) {
+            self.spawn_music_events(events, cx);
         }
         cx.notify();
     }
@@ -1964,14 +1962,10 @@ impl TvReceiverApp {
             let _ = this.update(cx, |this, cx| {
                 this.ext_busy = false;
                 match outcome {
-                    Ok(reply) if reply.ok => {
-                        let txt = if reply.detail.is_empty() { "Connection succeeded.".into() } else { format!("Test passed: {}", reply.detail) };
-                        this.ext_notice = Some(txt.into());
-                    }
-                    Ok(reply) => {
-                        let txt = if reply.detail.is_empty() { "Connection test failed.".into() } else { reply.detail };
-                        this.ext_error = Some(txt.into());
-                    }
+                    Ok(reply) => match format_test_reply(&reply) {
+                        Ok(txt) => this.ext_notice = Some(txt.into()),
+                        Err(txt) => this.ext_error = Some(txt.into()),
+                    },
                     Err(e) => this.ext_error = Some(e.into()),
                 }
                 cx.notify();
@@ -1989,23 +1983,16 @@ impl TvReceiverApp {
         }
         let name = self.debrid_name.read(cx).value().trim().to_string();
         let base_url = self.debrid_base_url.read(cx).value().trim().to_string();
-        let mut list: Vec<Value> = self.ext_config.as_ref().map(|c| c.debrid.iter().map(serialize_debrid).collect()).unwrap_or_default();
-        list.push(json!({
-            "type": self.debrid_type,
-            "name": if name.is_empty() { debrid_label(&self.debrid_type).to_string() } else { name },
-            "enabled": true,
-            "apiKey": key,
-            "baseUrl": base_url,
-        }));
-        self.debrid_name.update(cx, |i, cx| i.set_value("", window, cx));
-        self.debrid_key.update(cx, |i, cx| i.set_value("", window, cx));
-        self.debrid_base_url.update(cx, |i, cx| i.set_value("", window, cx));
-        self.apply_external_patch(json!({ "debrid": list }), "Debrid provider added.", window, cx);
+        let patch = patch_add_debrid(self.ext_config.as_ref(), &self.debrid_type, &name, &key, &base_url);
+        for inp in [&self.debrid_name, &self.debrid_key, &self.debrid_base_url] {
+            inp.update(cx, |i, cx| i.set_value("", window, cx));
+        }
+        self.apply_external_patch(patch, "Debrid provider added.", window, cx);
     }
 
     pub(crate) fn remove_debrid_provider(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let list: Vec<Value> = self.ext_config.as_ref().map(|c| c.debrid.iter().filter(|d| d.id != id).map(serialize_debrid).collect()).unwrap_or_default();
-        self.apply_external_patch(json!({ "debrid": list }), "Debrid provider removed.", window, cx);
+        let patch = patch_remove_debrid(self.ext_config.as_ref(), &id);
+        self.apply_external_patch(patch, "Debrid provider removed.", window, cx);
     }
 
     pub(crate) fn add_indexer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2017,23 +2004,16 @@ impl TvReceiverApp {
         }
         let name = self.indexer_name.read(cx).value().trim().to_string();
         let key = self.indexer_key.read(cx).value().trim().to_string();
-        let mut list: Vec<Value> = self.ext_config.as_ref().map(|c| c.indexers.iter().map(serialize_indexer).collect()).unwrap_or_default();
-        list.push(json!({
-            "type": self.indexer_type,
-            "name": if name.is_empty() { indexer_label(&self.indexer_type).to_string() } else { name },
-            "enabled": true,
-            "url": url,
-            "apiKey": key,
-        }));
-        self.indexer_name.update(cx, |i, cx| i.set_value("", window, cx));
-        self.indexer_url.update(cx, |i, cx| i.set_value("", window, cx));
-        self.indexer_key.update(cx, |i, cx| i.set_value("", window, cx));
-        self.apply_external_patch(json!({ "indexers": list }), "Indexer added.", window, cx);
+        let patch = patch_add_indexer(self.ext_config.as_ref(), &self.indexer_type, &name, &url, &key);
+        for inp in [&self.indexer_name, &self.indexer_url, &self.indexer_key] {
+            inp.update(cx, |i, cx| i.set_value("", window, cx));
+        }
+        self.apply_external_patch(patch, "Indexer added.", window, cx);
     }
 
     pub(crate) fn remove_indexer(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let list: Vec<Value> = self.ext_config.as_ref().map(|c| c.indexers.iter().filter(|i| i.id != id).map(serialize_indexer).collect()).unwrap_or_default();
-        self.apply_external_patch(json!({ "indexers": list }), "Indexer removed.", window, cx);
+        let patch = patch_remove_indexer(self.ext_config.as_ref(), &id);
+        self.apply_external_patch(patch, "Indexer removed.", window, cx);
     }
 
     pub(crate) fn add_usenet_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2047,25 +2027,24 @@ impl TvReceiverApp {
         let port = self.usenet_port.read(cx).value().trim().parse::<u16>().unwrap_or(def_port);
         let user = self.usenet_user.read(cx).value().trim().to_string();
         let pass = self.usenet_pass.read(cx).value().to_string();
-        let mut servers: Vec<Value> = self.ext_config.as_ref().map(|c| c.usenet.servers.iter().map(serialize_usenet_server).collect()).unwrap_or_default();
-        servers.push(json!({ "name": host, "enabled": true, "host": host, "port": port, "tls": self.usenet_tls, "username": user, "password": pass, "connections": 4 }));
-        self.usenet_host.update(cx, |i, cx| i.set_value("", window, cx));
-        self.usenet_user.update(cx, |i, cx| i.set_value("", window, cx));
-        self.usenet_pass.update(cx, |i, cx| i.set_value("", window, cx));
-        self.apply_external_patch(json!({ "usenet": { "servers": servers } }), "Usenet NNTP server added.", window, cx);
+        let patch = patch_add_usenet_server(self.ext_config.as_ref(), &host, port, self.usenet_tls, &user, &pass);
+        for inp in [&self.usenet_host, &self.usenet_user, &self.usenet_pass] {
+            inp.update(cx, |i, cx| i.set_value("", window, cx));
+        }
+        self.apply_external_patch(patch, "Usenet NNTP server added.", window, cx);
     }
 
     pub(crate) fn remove_usenet_server(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let servers: Vec<Value> = self.ext_config.as_ref().map(|c| c.usenet.servers.iter().filter(|s| s.id != id).map(serialize_usenet_server).collect()).unwrap_or_default();
-        self.apply_external_patch(json!({ "usenet": { "servers": servers } }), "Usenet server removed.", window, cx);
+        let patch = patch_remove_usenet_server(self.ext_config.as_ref(), &id);
+        self.apply_external_patch(patch, "Usenet server removed.", window, cx);
     }
 
     pub(crate) fn save_usenet_bridge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let url = self.bridge_url.read(cx).value().trim().to_string();
         let raw_key = self.bridge_key.read(cx).value().trim().to_string();
-        let key = if raw_key.is_empty() { KEEP_SECRET.to_string() } else { raw_key };
+        let patch = patch_usenet_bridge(self.bridge_enabled, &self.bridge_type, &url, &raw_key);
         self.bridge_key.update(cx, |i, cx| i.set_value("", window, cx));
-        self.apply_external_patch(json!({ "usenet": { "bridge": { "enabled": self.bridge_enabled, "type": self.bridge_type, "url": url, "apiKey": key } } }), "Usenet bridge saved.", window, cx);
+        self.apply_external_patch(patch, "Usenet bridge saved.", window, cx);
     }
 
     pub(crate) fn save_torrent_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2076,21 +2055,14 @@ impl TvReceiverApp {
     pub(crate) fn save_home_relay_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let url = self.home_relay_url.read(cx).value().trim().to_string();
         let raw_tok = self.home_relay_token.read(cx).value().trim().to_string();
-        let tok = if raw_tok.is_empty() { KEEP_SECRET.to_string() } else { raw_tok };
+        let patch = patch_home_relay(self.home_relay_enabled, &url, &raw_tok);
         self.home_relay_token.update(cx, |i, cx| i.set_value("", window, cx));
-        self.apply_external_patch(json!({ "homeRelay": { "enabled": self.home_relay_enabled, "url": url, "apiToken": tok } }), "Home Relay settings saved.", window, cx);
+        self.apply_external_patch(patch, "Home Relay settings saved.", window, cx);
     }
 
     pub(crate) fn save_ranking_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.apply_external_patch(
-            json!({
-                "allowExternalOverClearnet": self.allow_clearnet,
-                "ranking": { "maxResolution": self.max_resolution, "preferCached": self.prefer_cached, "preferHdr": self.prefer_hdr, "excludeCam": self.exclude_cam }
-            }),
-            "Ranking & privacy saved.",
-            window,
-            cx,
-        );
+        let patch = patch_ranking(self.allow_clearnet, &self.max_resolution, self.prefer_cached, self.prefer_hdr, self.exclude_cam);
+        self.apply_external_patch(patch, "Ranking & privacy saved.", window, cx);
     }
 
     // ---- Account Pairing, Vault & Sync Handlers ----
@@ -3382,6 +3354,15 @@ impl TvReceiverApp {
             })
     }
 
+    fn toggle_player_play_pause(&mut self, cx: &mut Context<Self>) {
+        self.hud_until = Instant::now() + SHOW_HUD;
+        if let Some(p) = &self.player {
+            if p.state().playing { p.pause() } else { p.play() }
+            self.report_now(cx);
+        }
+        cx.notify();
+    }
+
     fn render_player_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let playing = self.state.playing;
         let has_save_error = self.external_ctx.as_ref().is_some_and(|e| e.save_error.is_some());
@@ -3406,14 +3387,7 @@ impl TvReceiverApp {
             .size_full()
             .when(!modal_open, |el| {
                 el.key_context(PLAYER_CONTEXT)
-                    .on_action(cx.listener(|this, _: &TogglePlay, _, cx| {
-                        this.hud_until = Instant::now() + SHOW_HUD;
-                        if let Some(p) = &this.player {
-                            if p.state().playing { p.pause() } else { p.play() }
-                            this.report_now(cx);
-                        }
-                        cx.notify();
-                    }))
+                    .on_action(cx.listener(|this, _: &TogglePlay, _, cx| this.toggle_player_play_pause(cx)))
                     .on_action(cx.listener(|this, _: &ActivateSkipPrompt, window, cx| {
                         let Some(prompt) = this.active_skip_prompt() else {
                             return;
@@ -3468,12 +3442,7 @@ impl TvReceiverApp {
                                 cx.background_executor().timer(wait).await;
                                 let _ = this.update(cx, |this, cx| {
                                     this.pending_click = None;
-                                    this.hud_until = Instant::now() + SHOW_HUD;
-                                    if let Some(p) = &this.player {
-                                        if p.state().playing { p.pause() } else { p.play() }
-                                        this.report_now(cx);
-                                    }
-                                    cx.notify();
+                                    this.toggle_player_play_pause(cx);
                                 });
                             }));
                         }
@@ -3546,14 +3515,7 @@ impl TvReceiverApp {
                                 h_flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(Button::new("tv-play").primary().small().label(if self.state.playing { "Pause" } else { "Play" }).on_click(cx.listener(|this, _, _, cx| {
-                                        this.hud_until = Instant::now() + SHOW_HUD;
-                                        if let Some(p) = &this.player {
-                                            if p.state().playing { p.pause() } else { p.play() }
-                                            this.report_now(cx);
-                                        }
-                                        cx.notify();
-                                    })))
+                                    .child(Button::new("tv-play").primary().small().label(if self.state.playing { "Pause" } else { "Play" }).on_click(cx.listener(|this, _, _, cx| this.toggle_player_play_pause(cx))))
                                     .child(Button::new("tv-back-10").ghost().small().label("-10s").on_click(cx.listener(|this, _, _, cx| {
                                         this.hud_until = Instant::now() + SHOW_HUD;
                                         if let Some(p) = &this.player { this.seek_to(p.state().position.saturating_sub(SKIP), cx); }
@@ -3650,47 +3612,41 @@ impl TvReceiverApp {
                     ),
             )
             .when_some(self.error.clone(), |col, err| {
-                col.child(
-                    h_flex()
-                        .px_3p5()
-                        .py_2()
-                        .rounded(px(10.))
-                        .bg(hsla(0., 0.65, 0.25, 0.88))
-                        .border_1()
-                        .border_color(rgb(DANGER))
-                        .justify_between()
-                        .items_center()
-                        .gap_3()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(DANGER)).child(err))
-                        .child(Button::new("tv-hud-err-dismiss").ghost().small().label("Dismiss").on_click(cx.listener(|this, _, _, cx| {
-                            this.clear_error(cx);
-                        }))),
-                )
+                col.child(hud_error_banner("tv-hud-err-dismiss", err, cx.listener(|this, _, _, cx| this.clear_error(cx))))
             })
             .when_some(save_err, |col, err| {
-                col.child(
-                    h_flex()
-                        .px_3p5()
-                        .py_2()
-                        .rounded(px(10.))
-                        .bg(hsla(0., 0.65, 0.25, 0.88))
-                        .border_1()
-                        .border_color(rgb(DANGER))
-                        .justify_between()
-                        .items_center()
-                        .gap_3()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(DANGER)).child(format!("Save failed: {err}")))
-                        .child(Button::new("tv-hud-save-err-dismiss").ghost().small().label("Dismiss").on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(ext) = &mut this.external_ctx {
-                                ext.save_error = None;
-                            }
-                            cx.notify();
-                        }))),
-                )
+                col.child(hud_error_banner(
+                    "tv-hud-save-err-dismiss",
+                    SharedString::from(format!("Save failed: {err}")),
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(ext) = &mut this.external_ctx {
+                            ext.save_error = None;
+                        }
+                        cx.notify();
+                    }),
+                ))
             })
     }
+}
+
+fn hud_error_banner(
+    id: &'static str,
+    text: SharedString,
+    on_dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    h_flex()
+        .px_3p5()
+        .py_2()
+        .rounded(px(10.))
+        .bg(hsla(0., 0.65, 0.25, 0.88))
+        .border_1()
+        .border_color(rgb(DANGER))
+        .justify_between()
+        .items_center()
+        .gap_3()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(DANGER)).child(text))
+        .child(Button::new(id).ghost().small().label("Dismiss").on_click(on_dismiss))
 }
 
 impl Render for TvReceiverApp {

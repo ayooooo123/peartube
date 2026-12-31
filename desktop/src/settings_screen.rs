@@ -171,6 +171,31 @@ pub(crate) fn inline_error(error: SharedString) -> Div {
     div().text_sm().text_color(rgb(DANGER)).child(error)
 }
 
+fn labeled_field(label: &'static str, control: impl IntoElement) -> Div {
+    v_flex()
+        .gap_1()
+        .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(DIM)).child(label))
+        .child(control)
+}
+
+fn settings_checkbox(
+    id: &'static str,
+    checked: bool,
+    label: &'static str,
+    setter: fn(&mut SettingsForm, bool),
+    cx: &mut Context<PearTube>,
+) -> Checkbox {
+    Checkbox::new(id)
+        .checked(checked)
+        .label(label)
+        .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+            if let Screen::Settings(f) = &mut this.screen {
+                setter(f, *checked);
+                cx.notify();
+            }
+        }))
+}
+
 impl PearTube {
     pub fn render_settings(&self, form: &SettingsForm, cx: &mut Context<Self>) -> impl IntoElement {
         let bank = &self.bank;
@@ -218,18 +243,8 @@ impl PearTube {
                             },
                             v_flex()
                                 .gap_3()
-                                .child(
-                                    v_flex()
-                                        .gap_1()
-                                        .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(DIM)).child("Primary Channel Key (optional)"))
-                                        .child(Input::new(&form.tracker).cleanable(true)),
-                                )
-                                .child(
-                                    v_flex()
-                                        .gap_1()
-                                        .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(DIM)).child("Followed Channels"))
-                                        .child(Textarea::new(&form.sources)),
-                                ),
+                                .child(labeled_field("Primary Channel Key (optional)", Input::new(&form.tracker).cleanable(true)))
+                                .child(labeled_field("Followed Channels", Textarea::new(&form.sources))),
                         ))
                         .when(!first_run || self.vault.configured, |this| {
                             let vault = &self.vault;
@@ -415,39 +430,12 @@ impl PearTube {
                                     .when_some(form.slsk_notice.clone(), |t, msg| {
                                         t.child(div().text_xs().text_color(rgb(ACCENT)).child(msg))
                                     })
-                                    .child(
-                                        v_flex()
-                                            .gap_1()
-                                            .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(DIM)).child("Username"))
-                                            .child(Input::new(&form.slsk_user).cleanable(true)),
-                                    )
-                                    .child(
-                                        v_flex()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(rgb(DIM))
-                                                    .child(if form.slsk_password_set {
-                                                        "Password (saved — leave blank to keep)"
-                                                    } else {
-                                                        "Password"
-                                                    }),
-                                            )
-                                            .child(Input::new(&form.slsk_password).cleanable(true)),
-                                    )
-                                    .child(
-                                        Checkbox::new("soulseek-share")
-                                            .checked(form.slsk_share)
-                                            .label("Share public music")
-                                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                                if let Screen::Settings(f) = &mut this.screen {
-                                                    f.slsk_share = *checked;
-                                                    cx.notify();
-                                                }
-                                            })),
-                                    )
+                                    .child(labeled_field("Username", Input::new(&form.slsk_user).cleanable(true)))
+                                    .child(labeled_field(
+                                        if form.slsk_password_set { "Password (saved — leave blank to keep)" } else { "Password" },
+                                        Input::new(&form.slsk_password).cleanable(true),
+                                    ))
+                                    .child(settings_checkbox("soulseek-share", form.slsk_share, "Share public music", |f, v| f.slsk_share = v, cx))
                                     .child(
                                         h_flex().child(
                                             Button::new("save-soulseek-settings")
@@ -523,40 +511,10 @@ impl PearTube {
                                             .gap_4()
                                             .rounded(px(16.))
                                             .bg(rgb(CARD_ELEVATED))
-                                            .child(
-                                                Checkbox::new("lan")
-                                                    .checked(form.lan)
-                                                    .label("Local Wi-Fi Turbo (mDNS discovery)")
-                                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                                        if let Screen::Settings(form) = &mut this.screen {
-                                                            form.lan = *checked;
-                                                            cx.notify();
-                                                        }
-                                                    })),
-                                            )
-                                            .child(
-                                                Checkbox::new("private-routing")
-                                                    .checked(form.private_routing)
-                                                    .label("2-Hop Private Guard Circuits")
-                                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                                        if let Screen::Settings(form) = &mut this.screen {
-                                                            form.private_routing = *checked;
-                                                            cx.notify();
-                                                        }
-                                                    })),
-                                            )
-                                            .child(
-                                                v_flex()
-                                                    .gap_1()
-                                                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(DIM)).child("Blind Relays (optional)"))
-                                                    .child(Textarea::new(&form.relays)),
-                                            )
-                                            .child(
-                                                v_flex()
-                                                    .gap_1()
-                                                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(rgb(DIM)).child("Custom DHT Bootstrap (optional)"))
-                                                    .child(Textarea::new(&form.bootstrap)),
-                                            ),
+                                            .child(settings_checkbox("lan", form.lan, "Local Wi-Fi Turbo (mDNS discovery)", |f, v| f.lan = v, cx))
+                                            .child(settings_checkbox("private-routing", form.private_routing, "2-Hop Private Guard Circuits", |f, v| f.private_routing = v, cx))
+                                            .child(labeled_field("Blind Relays (optional)", Textarea::new(&form.relays)))
+                                            .child(labeled_field("Custom DHT Bootstrap (optional)", Textarea::new(&form.bootstrap))),
                                     )
                                 }),
                         )
@@ -1094,61 +1052,11 @@ impl PearTube {
                                 .text_color(rgb(DIM))
                                 .child("Every PearTube device runs the same core node and can act as a full relay. Turn on only what you want this Mac to serve."),
                         )
-                        .child(
-                            Checkbox::new("relay-global-search")
-                                .checked(form.relay_global_search)
-                                .label("Answer global searches from other relays")
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    if let Screen::Settings(f) = &mut this.screen {
-                                        f.relay_global_search = *checked;
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                        .child(
-                            Checkbox::new("relay-directory")
-                                .checked(form.relay_directory)
-                                .label("List followed channels in public directory")
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    if let Screen::Settings(f) = &mut this.screen {
-                                        f.relay_directory = *checked;
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                        .child(
-                            Checkbox::new("relay-replicate")
-                                .checked(form.relay_replicate)
-                                .label("Mirror & replicate followed channels in background")
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    if let Screen::Settings(f) = &mut this.screen {
-                                        f.relay_replicate = *checked;
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                        .child(
-                            Checkbox::new("relay-auto-mirror-meta")
-                                .checked(form.relay_auto_mirror_meta)
-                                .label("Auto-mirror library metadata to P2P channel")
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    if let Screen::Settings(f) = &mut this.screen {
-                                        f.relay_auto_mirror_meta = *checked;
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                        .child(
-                            Checkbox::new("relay-rechunk")
-                                .checked(form.relay_rechunk)
-                                .label("Auto-rechunk legacy blobs into 512 KiB cores")
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    if let Screen::Settings(f) = &mut this.screen {
-                                        f.relay_rechunk = *checked;
-                                        cx.notify();
-                                    }
-                                })),
-                        )
+                        .child(settings_checkbox("relay-global-search", form.relay_global_search, "Answer global searches from other relays", |f, v| f.relay_global_search = v, cx))
+                        .child(settings_checkbox("relay-directory", form.relay_directory, "List followed channels in public directory", |f, v| f.relay_directory = v, cx))
+                        .child(settings_checkbox("relay-replicate", form.relay_replicate, "Mirror & replicate followed channels in background", |f, v| f.relay_replicate = v, cx))
+                        .child(settings_checkbox("relay-auto-mirror-meta", form.relay_auto_mirror_meta, "Auto-mirror library metadata to P2P channel", |f, v| f.relay_auto_mirror_meta = v, cx))
+                        .child(settings_checkbox("relay-rechunk", form.relay_rechunk, "Auto-rechunk legacy blobs into 512 KiB cores", |f, v| f.relay_rechunk = v, cx))
                         .when_some(form.relay_notice.clone(), |el, msg| {
                             el.child(div().text_xs().text_color(rgb(ACCENT)).child(msg))
                         })

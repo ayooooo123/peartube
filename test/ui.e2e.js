@@ -40,6 +40,12 @@ import { createServer } from 'node:http'
 import { createServer as createNetServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import {
+  connectCdpClient,
+  stopBrowserProc,
+  waitForDevToolsPort,
+  waitForPageTarget
+} from './helpers/cdp.mjs'
 import { createInterface } from 'node:readline'
 import { isDeepStrictEqual } from 'node:util'
 
@@ -401,7 +407,6 @@ async function stopRelay(relay, stub, dirs) {
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
 }
 
-// Minimal CDP client for one Brave tab.
 async function launchBrowser() {
   const exe = process.env.PUPPETEER_EXECUTABLE_PATH
   assert.ok(
@@ -409,13 +414,6 @@ async function launchBrowser() {
     'PUPPETEER_EXECUTABLE_PATH must point at a Chromium-family browser'
   )
   const dir = mkdtempSync(join(tmpdir(), 'peartube-ui-browser-'))
-  // `--use-mock-keychain` + `--password-store=basic` + `--disable-sync` keep macOS from ever prompting
-  // SecurityAgent for Brave's storage/sync/wallet keys on throwaway profiles during unattended runs.
-  // `--disable-gpu` alone leaves WebGL to the platform: Chromium on a Linux machine with no GPU falls back to
-  // software GL and writes a deprecation warning into the page's console, and on macOS the page gets no WebGL.
-  // `--enable-unsafe-swiftshader` asks for software GL by name, so the player takes one path on every machine.
-  // `--no-sandbox` and `--disable-dev-shm-usage`: the CI's Chromium starts under the runner's user without a
-  // usable sandbox and with a small `/dev/shm`; with either missing it exits before it writes `DevToolsActivePort`.
   const proc = spawn(
     exe,
     [
@@ -437,149 +435,78 @@ async function launchBrowser() {
     ],
     { stdio: 'ignore' }
   )
-  const portFile = join(dir, 'DevToolsActivePort')
-  const connect = async () => {
-    for (let i = 0; i < 200 && !existsSync(portFile); i++) await sleep(100)
-    const port = readFileSync(portFile, 'utf8').split('\n')[0]
-    // The port file can be there before the first tab is: on a busy machine the list came back with no page in it.
-    let target = null
-    for (let i = 0; i < 100 && !target; i++) {
-      target = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find(
-        (t) => t.type === 'page'
-      )
-      if (!target) await sleep(100)
-    }
-    assert.ok(target, 'the browser opened no tab within 10 s')
-    const socket = new WebSocket(target.webSocketDebuggerUrl)
-    await new Promise((resolve, reject) => {
-      socket.onopen = resolve
-      socket.onerror = reject
-    })
-    return { port, target, ws: socket }
-  }
-  // A browser that cannot be driven is ended here: nothing else holds it, and it would outlive the run.
-  const { port, target, ws } = await connect().catch(async (err) => {
-    proc.kill('SIGKILL')
-    await sleep(300)
-    rmSync(dir, { recursive: true, force: true })
-    throw err
-  })
-  let seq = 0
-  const pending = new Map()
-  const issues = []
-  // Every URL the page asks for, so the run can prove it never contacts YouTube or its image host.
   const requests = []
-  // Each request's life, by CDP request id, so a slow page load can name the request it waited on.
   const net = new Map()
   let replies = null
-  ws.onmessage = (ev) => {
-    const m = JSON.parse(ev.data)
-    if (m.id && pending.has(m.id)) {
-      const { resolve, reject } = pending.get(m.id)
-      pending.delete(m.id)
-      m.error ? reject(new Error(m.error.message)) : resolve(m.result)
-      return
-    }
-    if (m.method === 'Fetch.requestPaused') {
-      const id = m.params.requestId
-      const body = replies?.get(m.params.request.url)
-      const done =
-        body == null
-          ? send('Fetch.continueRequest', { requestId: id })
-          : send('Fetch.fulfillRequest', {
-              requestId: id,
-              responseCode: 200,
-              responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
-              body
+  const connect = async () => {
+    const port = await waitForDevToolsPort(dir)
+    const target = await waitForPageTarget(port)
+    assert.ok(target, 'the browser opened no tab within 10 s')
+    const cdp = await connectCdpClient(target.webSocketDebuggerUrl, {
+      onEvent(m, { send, issues }) {
+        if (m.method === 'Fetch.requestPaused') {
+          const id = m.params.requestId
+          const body = replies?.get(m.params.request.url)
+          const done =
+            body == null
+              ? send('Fetch.continueRequest', { requestId: id })
+              : send('Fetch.fulfillRequest', {
+                  requestId: id,
+                  responseCode: 200,
+                  responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
+                  body
+                })
+          done.catch((err) => issues.push('test HTTP reply: ' + err.message))
+          return true
+        }
+        if (m.method === 'Network.requestWillBeSent') {
+          requests.push(m.params.request.url)
+          net.set(m.params.requestId, {
+            url: m.params.request.url,
+            method: m.params.request.method,
+            start: Date.now(),
+            ts: m.params.timestamp,
+            end: null,
+            status: null
+          })
+        } else if (m.method === 'Network.responseReceived' && net.has(m.params.requestId)) {
+          const r = net.get(m.params.requestId)
+          const t = m.params.response.timing
+          r.status = m.params.response.status
+          r.headersAt = Date.now()
+          if (t)
+            Object.assign(r, {
+              queuedMs: Math.round((t.requestTime - r.ts) * 1000 + Math.max(0, t.sendStart)),
+              serverMs: Math.round(t.receiveHeadersEnd - t.sendEnd)
             })
-      done.catch((err) => issues.push('test HTTP reply: ' + err.message))
-      return
-    }
-    if (
-      m.method === 'Runtime.consoleAPICalled' &&
-      (m.params.type === 'error' || m.params.type === 'warning')
-    )
-      issues.push(
-        m.params.type + ': ' + m.params.args.map((a) => a.value ?? a.description).join(' ')
-      )
-    if (m.method === 'Runtime.exceptionThrown')
-      issues.push(
-        'exception: ' +
-          (m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text)
-      )
-    // A GPU driver's own hint is not the page: SwiftShader in the CI writes "GPU stall due to ReadPixels" there.
-    if (
-      m.method === 'Log.entryAdded' &&
-      (m.params.entry.level === 'error' || m.params.entry.level === 'warning') &&
-      !/^\[\.WebGL-[^\]]*\]GL Driver Message/.test(m.params.entry.text)
-    )
-      issues.push(
-        m.params.entry.level + ': ' + m.params.entry.text + ' ' + (m.params.entry.url || '')
-      )
-    if (m.method === 'Network.requestWillBeSent') {
-      requests.push(m.params.request.url)
-      // A redirect reuses the id: the hop that follows starts its own life.
-      net.set(m.params.requestId, {
-        url: m.params.request.url,
-        method: m.params.request.method,
-        start: Date.now(),
-        ts: m.params.timestamp,
-        end: null,
-        status: null
-      })
-    }
-    if (m.method === 'Network.responseReceived' && net.has(m.params.requestId)) {
-      const r = net.get(m.params.requestId)
-      const t = m.params.response.timing
-      r.status = m.params.response.status
-      r.headersAt = Date.now()
-      // How long it waited for a connection before it was sent, and how long the relay took to answer once sent.
-      if (t)
-        Object.assign(r, {
-          queuedMs: Math.round((t.requestTime - r.ts) * 1000 + Math.max(0, t.sendStart)),
-          serverMs: Math.round(t.receiveHeadersEnd - t.sendEnd)
-        })
-    }
-    if (
-      (m.method === 'Network.loadingFinished' || m.method === 'Network.loadingFailed') &&
-      net.has(m.params.requestId)
-    ) {
-      const r = net.get(m.params.requestId)
-      r.end = Date.now()
-      if (m.method === 'Network.loadingFailed')
-        r.failed = m.params.canceled ? 'cancelled' : m.params.errorText
-    }
-  }
-  const send = (method, params = {}) =>
-    new Promise((resolve, reject) => {
-      const id = ++seq
-      pending.set(id, { resolve, reject })
-      ws.send(JSON.stringify({ id, method, params }))
+        } else if (
+          (m.method === 'Network.loadingFinished' || m.method === 'Network.loadingFailed') &&
+          net.has(m.params.requestId)
+        ) {
+          const r = net.get(m.params.requestId)
+          r.end = Date.now()
+          if (m.method === 'Network.loadingFailed')
+            r.failed = m.params.canceled ? 'cancelled' : m.params.errorText
+        }
+        return false
+      }
     })
+    return { port, target, ...cdp }
+  }
+  const { port, target, ws, send, evaluate, issues } = await connect().catch(async (err) => {
+    await stopBrowserProc(proc, dir)
+    throw err
+  })
   await send('Runtime.enable')
   await send('Log.enable')
   await send('Page.enable')
   await send('Network.enable', { maxTotalBufferSize: 1_000_000, maxResourceBufferSize: 100_000 })
-  const evaluate = async (expression) => {
-    const r = await send('Runtime.evaluate', {
-      expression,
-      awaitPromise: true,
-      returnByValue: true
-    })
-    if (r.exceptionDetails)
-      throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text)
-    return r.result.value
-  }
-  // Hides the page by bringing a blank tab to the front, as switching tabs or covering the window does.
   let blank = null
   const devtools = (path, method = 'GET') =>
     fetch(`http://127.0.0.1:${port}${path}`, { method }).then((r) => r.text())
   return {
     issues,
     requests,
-    // Every request alive during [from, to]: path, method, ms, status or "pending at load end", when its headers came
-    // (a body that ends long after them is the relay slow to send it), slowest first. A page left behind ends its
-    // event stream without CDP saying so, so an unfinished request older than 30 s is left out.
     during(from, to) {
       return [...net.values()]
         .filter((r) => r.start <= to && (r.end == null ? r.start >= from - 30_000 : r.end >= from))
@@ -605,7 +532,6 @@ async function launchBrowser() {
     async show() {
       await devtools('/json/activate/' + target.id)
     },
-    // Answer only these exact test URLs. All other requests still go to the relay, and the page runs unchanged.
     async withJson(routes, fn) {
       replies = new Map(
         Object.entries(routes).map(([url, data]) => [
@@ -628,10 +554,10 @@ async function launchBrowser() {
     async close() {
       try {
         ws.close()
-      } catch {}
-      proc.kill('SIGKILL')
-      await sleep(300)
-      rmSync(dir, { recursive: true, force: true })
+      } catch (err) {
+        void err
+      }
+      await stopBrowserProc(proc, dir)
     }
   }
 }

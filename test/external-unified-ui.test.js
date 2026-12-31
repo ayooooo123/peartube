@@ -1,6 +1,5 @@
 // Contract & headless CDP browser checks for unified Web Relay UI in src/ui.js.
 import assert from 'node:assert/strict'
-import { createServer as createHttpServer } from 'node:http'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -10,6 +9,7 @@ import { waitFor } from './e2e_unified/lib/assertions.mjs'
 import { launchBrowser } from './e2e_unified/lib/cdp-browser.mjs'
 import { buildSyntheticMkv, createLocalSwarm } from './e2e_unified/lib/local-torrent-swarm.mjs'
 import { startRelay, startTestnet } from './e2e_unified/lib/relay-harness.mjs'
+import { listenHttp } from './helpers/common.mjs'
 
 const BROWSER_CANDIDATES = [
   process.env.PUPPETEER_EXECUTABLE_PATH || '',
@@ -29,20 +29,6 @@ const TINY_PNG = Buffer.from(
 
 function hasBrowserBinary() {
   return BROWSER_CANDIDATES.some((p) => existsSync(p))
-}
-
-function listenHttp(handler) {
-  return new Promise((resolve, reject) => {
-    const srv = createHttpServer(handler)
-    srv.once('error', reject)
-    srv.listen(0, '127.0.0.1', () => {
-      const { port } = srv.address()
-      resolve({
-        url: `http://127.0.0.1:${port}`,
-        close: () => new Promise((r) => srv.close(() => r()))
-      })
-    })
-  })
 }
 
 async function createUiMockEcosystem(swarm, mediaSize) {

@@ -2,7 +2,7 @@
 // wired through src/external/{store,torrent,embedded-torrent,proxy,manager}.js, acquire.js, and peer-api.js.
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { createServer as createHttpServer, request as httpRequest } from 'node:http'
+import { request as httpRequest } from 'node:http'
 import { mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -16,34 +16,13 @@ import {
   buildSyntheticMp4,
   createLocalSwarm
 } from './e2e_unified/lib/local-torrent-swarm.mjs'
+import { apiJson as fetchJson, listenHttp, waitFor as pollFor } from './helpers/common.mjs'
 
 function sha256 (buf) {
   return createHash('sha256').update(buf).digest('hex')
 }
 
-function listenHttp (handler) {
-  return new Promise((resolve, reject) => {
-    const srv = createHttpServer(handler)
-    srv.once('error', reject)
-    srv.listen(0, '127.0.0.1', () => {
-      const { port } = srv.address()
-      resolve({ url: `http://127.0.0.1:${port}`, close: () => new Promise(r => srv.close(() => r())) })
-    })
-  })
-}
-
-async function apiJson (baseUrl, path, { method = 'GET', body = null } = {}) {
-  const res = await fetch(`${baseUrl}${path}`, {
-    method,
-    headers: body ? { 'content-type': 'application/json' } : {},
-    body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(25_000)
-  })
-  const text = await res.text()
-  let data = null
-  try { data = JSON.parse(text) } catch (err) { void err }
-  return { status: res.status, data, text }
-}
+const apiJson = (baseUrl, path, opts = {}) => fetchJson(baseUrl, path, { ...opts, timeoutMs: 25_000 })
 
 async function fetchStream (baseUrl, streamPath, init = {}) {
   const res = await fetch(`${baseUrl}${streamPath}`, {
@@ -55,15 +34,7 @@ async function fetchStream (baseUrl, streamPath, init = {}) {
   return { status: res.status, headers: res.headers, buf }
 }
 
-async function waitFor (fn, { timeoutMs = 20_000, intervalMs = 80, label = 'condition' } = {}) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    const v = await fn()
-    if (v) return v
-    await new Promise(r => setTimeout(r, intervalMs))
-  }
-  throw new Error(`Timed out waiting for ${label}`)
-}
+const waitFor = (fn, opts = {}) => pollFor(fn, { timeoutMs: 20_000, ...opts })
 
 function createIndexerAndDebridMock () {
   let torrents = []

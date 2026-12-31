@@ -21,6 +21,12 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createApi } from '../src/http.js'
+import {
+  connectCdpClient,
+  stopBrowserProc,
+  waitForDevToolsPort,
+  waitForPageTarget
+} from './helpers/cdp.mjs'
 
 const root = new URL('..', import.meta.url).pathname
 const outDir = join(root, 'desktop/target/e2e')
@@ -109,41 +115,11 @@ function buildFixtures (dir) {
 }
 
 async function connectTarget (port, targetId) {
-  const list = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()
-  const target = targetId ? list.find(t => t.id === targetId) : list.find(t => t.type === 'page')
-  const ws = new WebSocket(target.webSocketDebuggerUrl)
-  await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject })
-  let seq = 0
-  const pending = new Map()
-  const issues = []
-  ws.onmessage = ev => {
-    const m = JSON.parse(ev.data)
-    if (m.id && pending.has(m.id)) {
-      const { resolve, reject } = pending.get(m.id)
-      pending.delete(m.id)
-      m.error ? reject(new Error(m.error.message)) : resolve(m.result)
-      return
-    }
-    if (m.method === 'Runtime.consoleAPICalled' && (m.params.type === 'error' || m.params.type === 'warning')) {
-      issues.push(m.params.type + ': ' + m.params.args.map(a => a.value ?? a.description).join(' '))
-    }
-    if (m.method === 'Runtime.exceptionThrown') {
-      issues.push('exception: ' + (m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text))
-    }
-  }
-  const send = (method, params = {}) => new Promise((resolve, reject) => {
-    const id = ++seq
-    pending.set(id, { resolve, reject })
-    ws.send(JSON.stringify({ id, method, params }))
-  })
-  await send('Runtime.enable')
-  await send('Page.enable')
-  const evaluate = async expression => {
-    const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true })
-    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text)
-    return r.result.value
-  }
-  return { id: target.id, ws, send, evaluate, issues }
+  const target = await waitForPageTarget(port, targetId, 1, 0)
+  const cdp = await connectCdpClient(target.webSocketDebuggerUrl, { logLevels: [] })
+  await cdp.send('Runtime.enable')
+  await cdp.send('Page.enable')
+  return { id: target.id, ...cdp }
 }
 
 async function launchBrowser (exe) {
@@ -162,9 +138,7 @@ async function launchBrowser (exe) {
     '--disable-features=BraveWallet,BraveRewards,BraveNews',
     'about:blank'
   ], { stdio: 'ignore' })
-  const portFile = join(dir, 'DevToolsActivePort')
-  for (let i = 0; i < 200 && !existsSync(portFile); i++) await sleep(100)
-  const port = readFileSync(portFile, 'utf8').split('\n')[0]
+  const port = await waitForDevToolsPort(dir)
   const main = await connectTarget(port, null)
   const devtools = (path, method = 'GET') => fetch(`http://127.0.0.1:${port}${path}`, { method }).then(r => r.text())
   let heavyTab = null
@@ -197,11 +171,9 @@ async function launchBrowser (exe) {
       await devtools('/json/activate/' + main.id)
     },
     async close () {
-      try { main.ws.close() } catch {}
-      try { heavyTab?.ws.close() } catch {}
-      proc.kill('SIGKILL')
-      await sleep(300)
-      rmSync(dir, { recursive: true, force: true })
+      try { main.ws.close() } catch (err) { void err }
+      try { heavyTab?.ws.close() } catch (err) { void err }
+      await stopBrowserProc(proc, dir)
     }
   }
 }

@@ -1,59 +1,14 @@
-// Which searches a relay that connects late is asked: the user's (foreground) search first, then a running prewarm,
-// never an older, ended or cached search, and never the same search twice.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { EventEmitter } from 'node:events'
-import { Duplex } from 'streamx'
-import SecretStream from '@hyperswarm/secret-stream'
 import { createGlobalSearch } from '../src/search.js'
 import { formatWatchUri } from '../src/protocol.js'
 import { serveChannel } from '../src/control-channel.js'
 import { SEARCH } from '../spec/protocols.js'
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-
-function fakeSwarm() {
-  const swarm = new EventEmitter()
-  swarm.join = () => ({ destroy: async () => {} })
-  return swarm
-}
-
-async function noisePair() {
-  let rawB
-  const rawA = new Duplex({
-    write(data, cb) {
-      rawB.push(data)
-      cb(null)
-    },
-    final(cb) {
-      rawB.push(null)
-      cb(null)
-    }
-  })
-  rawB = new Duplex({
-    write(data, cb) {
-      rawA.push(data)
-      cb(null)
-    },
-    final(cb) {
-      rawA.push(null)
-      cb(null)
-    }
-  })
-  const client = new SecretStream(true, rawA)
-  const server = new SecretStream(false, rawB)
-  await Promise.all([
-    new Promise((resolve, reject) => {
-      client.once('open', resolve)
-      client.once('error', reject)
-    }),
-    new Promise((resolve, reject) => {
-      server.once('open', resolve)
-      server.once('error', reject)
-    })
-  ])
-  return [client, server]
-}
+import {
+  createFakeSwarm as fakeSwarm,
+  createNoisePair as noisePair,
+  sleep
+} from './helpers/common.mjs'
 
 const HARBOUR = formatWatchUri({
   id: 'harbour-light',

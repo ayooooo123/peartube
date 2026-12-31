@@ -9,7 +9,6 @@
 //   - Encrypted Account Sync (`external:config` round-trip)
 //   - Private Routing fail-closed guard (403 unless allowExternalOverClearnet is enabled)
 import assert from 'node:assert/strict'
-import { createServer as createHttpServer } from 'node:http'
 import { createServer as createTcpServer } from 'node:net'
 import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -18,6 +17,7 @@ import test from 'node:test'
 import b4a from 'b4a'
 import { createNode } from '../src/index.js'
 import { openPeerApi } from '../src/peer-api.js'
+import { apiJson, listenHttp, waitFor } from './helpers/common.mjs'
 
 const RESULT_FILE = join(process.cwd(), 'desktop/target/e2e/external-streaming-result.json')
 const HASH_CACHED = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
@@ -39,45 +39,12 @@ function encodeYenc (buf, name = 'clip.mkv') {
   return `=ybegin line=128 size=${buf.length} name=${name}\r\n=ypart begin=1 end=${buf.length}\r\n${body}\r\n=yend size=${buf.length}\r\n`
 }
 
-function listenHttp (handler) {
-  return new Promise((resolve, reject) => {
-    const srv = createHttpServer(handler)
-    srv.once('error', reject)
-    srv.listen(0, '127.0.0.1', () => {
-      const { port } = srv.address()
-      resolve({ srv, url: `http://127.0.0.1:${port}`, close: () => new Promise(r => srv.close(() => r())) })
-    })
-  })
-}
-
 function readReqBody (req) {
   return new Promise(resolve => {
     const chunks = []
     req.on('data', c => chunks.push(c))
     req.on('end', () => resolve(b4a.toString(b4a.concat(chunks), 'utf8')))
   })
-}
-
-async function apiJson (baseUrl, path, { method = 'GET', body = null } = {}) {
-  const res = await fetch(`${baseUrl}${path}`, {
-    method,
-    headers: body ? { 'content-type': 'application/json' } : {},
-    body: body ? JSON.stringify(body) : undefined
-  })
-  const text = await res.text()
-  let data = null
-  try { data = JSON.parse(text) } catch (err) { void err }
-  return { status: res.status, data, text }
-}
-
-async function waitFor (fn, { timeoutMs = 15_000, intervalMs = 100, label = 'condition' } = {}) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    const v = await fn()
-    if (v) return v
-    await new Promise(r => setTimeout(r, intervalMs))
-  }
-  throw new Error(`Timed out waiting for ${label}`)
 }
 
 test('embedded MediaStorm external streaming, play cascade, NNTP, directed save, and privacy guard', async () => {

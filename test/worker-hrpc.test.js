@@ -8,10 +8,10 @@ import b4a from 'b4a'
 import c from 'compact-encoding'
 import Corestore from 'corestore'
 import Hyperblobs from 'hyperblobs'
-import { Duplex } from 'streamx'
 import { createNode } from '../src/index.js'
 import * as peerApiMod from '../src/peer-api.js'
 import { BLOB_BLOCK_SIZE } from '../src/protocol.js'
+import { createPipePair } from './helpers/common.mjs'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 
@@ -19,32 +19,6 @@ async function loadModule(relPath) {
   const full = join(ROOT, relPath)
   assert.ok(existsSync(full), `expected ${relPath} to exist`)
   return import(pathToFileURL(full).href)
-}
-
-function createPipePair() {
-  let a = null
-  let b = null
-  a = new Duplex({
-    write(chunk, cb) {
-      b.push(chunk)
-      cb(null)
-    },
-    final(cb) {
-      b.push(null)
-      cb(null)
-    }
-  })
-  b = new Duplex({
-    write(chunk, cb) {
-      a.push(chunk)
-      cb(null)
-    },
-    final(cb) {
-      a.push(null)
-      cb(null)
-    }
-  })
-  return [a, b]
 }
 
 test('isBinaryRpcHeader distinguishes bare-rpc framing from NDJSON text', async () => {

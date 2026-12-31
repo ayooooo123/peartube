@@ -1,17 +1,11 @@
-// Global search over LAN discovery and wait/update behavior:
-// 1. A searcher with no followed channels and no public DHT finds and reads a film from a relay on the same LAN.
-// 2. A cold search that returns empty still emits onUpdate when a LAN relay connects and answers later.
-// 3. A relay whose search call fails does not count as answered and does not cut the collect window short.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { EventEmitter } from 'node:events'
 import { createHash, randomBytes } from 'node:crypto'
 import { Readable } from 'node:stream'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import b4a from 'b4a'
-import { Duplex } from 'streamx'
 import SecretStream from '@hyperswarm/secret-stream'
 import { createNode } from '../src/index.js'
 import { createLan } from '../src/lan.js'
@@ -20,40 +14,12 @@ import { formatWatchUri } from '../src/protocol.js'
 import { serveChannel } from '../src/control-channel.js'
 import { SEARCH } from '../spec/protocols.js'
 import { mdnsBus } from './mdns.js'
+import { createFakeSwarm, createNoisePair as noisePair } from './helpers/common.mjs'
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'peartube-search-lan-'))
 const sha = buf => createHash('sha256').update(buf).digest('hex')
 const mkv = size => { const b = randomBytes(size); b.set([0x1a, 0x45, 0xdf, 0xa3], 0); return b }
-
-function fakeSwarm () {
-  const swarm = new EventEmitter()
-  swarm.joins = []
-  swarm.join = (topic, opts) => {
-    const rec = { topic, opts, destroyed: false, destroy: async () => { rec.destroyed = true } }
-    swarm.joins.push(rec)
-    return rec
-  }
-  return swarm
-}
-
-async function noisePair () {
-  let rawB
-  const rawA = new Duplex({
-    write (data, cb) { rawB.push(data); cb(null) },
-    final (cb) { rawB.push(null); cb(null) }
-  })
-  rawB = new Duplex({
-    write (data, cb) { rawA.push(data); cb(null) },
-    final (cb) { rawA.push(null); cb(null) }
-  })
-  const client = new SecretStream(true, rawA)
-  const server = new SecretStream(false, rawB)
-  await Promise.all([
-    new Promise((resolve, reject) => { client.once('open', resolve); client.once('error', reject) }),
-    new Promise((resolve, reject) => { server.once('open', resolve); server.once('error', reject) })
-  ])
-  return [client, server]
-}
+const fakeSwarm = () => createFakeSwarm({ recordJoins: true })
 
 test('global search finds and plays a film over LAN alone with no followed channels and no DHT', { timeout: 60_000 }, async t => {
   const bus = mdnsBus()

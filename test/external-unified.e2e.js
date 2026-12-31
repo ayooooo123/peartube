@@ -1,6 +1,5 @@
 // Unified /v1/external/* cascade & capabilities tests (JS relay + embedded BitTorrent + P2P magnet index).
 import assert from 'node:assert/strict'
-import { createServer as createHttpServer } from 'node:http'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -13,44 +12,9 @@ import {
   createLocalSwarm
 } from './e2e_unified/lib/local-torrent-swarm.mjs'
 import { startTestnet } from './e2e_unified/lib/relay-harness.mjs'
+import { apiJson as fetchJson, listenHttp, waitFor } from './helpers/common.mjs'
 
-function listenHttp (handler) {
-  return new Promise((resolve, reject) => {
-    const srv = createHttpServer(handler)
-    srv.once('error', reject)
-    srv.listen(0, '127.0.0.1', () => {
-      const { port } = srv.address()
-      resolve({ url: `http://127.0.0.1:${port}`, close: () => new Promise(r => srv.close(() => r())) })
-    })
-  })
-}
-
-async function apiJson (baseUrl, path, { method = 'GET', body = null } = {}) {
-  const res = await fetch(`${baseUrl}${path}`, {
-    method,
-    headers: body ? { 'content-type': 'application/json' } : {},
-    body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(20_000)
-  })
-  const text = await res.text()
-  let data = null
-  try {
-    data = JSON.parse(text)
-  } catch (err) {
-    void err
-  }
-  return { status: res.status, data, text }
-}
-
-async function waitFor (fn, { timeoutMs = 15_000, intervalMs = 80, label = 'condition' } = {}) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    const v = await fn()
-    if (v) return v
-    await new Promise(r => setTimeout(r, intervalMs))
-  }
-  throw new Error(`Timed out waiting for ${label}`)
-}
+const apiJson = (baseUrl, path, opts = {}) => fetchJson(baseUrl, path, { ...opts, timeoutMs: 20_000 })
 
 function createUnifiedMockServer (torrentFixture, mediaBytes) {
   let baseUrl = ''

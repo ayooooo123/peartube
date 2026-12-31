@@ -10,6 +10,12 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import {
+  connectCdpClient,
+  stopBrowserProc,
+  waitForDevToolsPort,
+  waitForPageTarget
+} from './helpers/cdp.mjs'
 import { Readable } from 'node:stream'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
@@ -89,16 +95,6 @@ function startArtStub() {
   )
 }
 
-async function waitForTab(port) {
-  for (let i = 0; i < 100; i++) {
-    const list = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()
-    const target = list.find((t) => t.type === 'page')
-    if (target) return target
-    await sleep(100)
-  }
-  return null
-}
-
 async function launchBrowser() {
   const exe = process.env.PUPPETEER_EXECUTABLE_PATH
   assert.ok(
@@ -128,74 +124,23 @@ async function launchBrowser() {
     ],
     { stdio: 'ignore', detached: true }
   )
-  // detached makes Chrome lead its own process group. Kill the whole group: helper processes that outlive the
-  // main process keep writing to the profile, and rmSync then fails with ENOTEMPTY (seen on CI, also after retries).
-  const stop = async () => {
-    const exited =
-      proc.exitCode === null &&
-      proc.signalCode === null &&
-      new Promise((resolve) => proc.once('exit', resolve))
-    try {
-      process.kill(-proc.pid, 'SIGKILL')
-    } catch (err) {
-      if (err.code !== 'ESRCH') throw err // ESRCH: the group has already gone.
-    }
-    if (exited) await exited
-    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
-  }
+  const stop = () => stopBrowserProc(proc, dir, { detached: true })
   const portFile = join(dir, 'DevToolsActivePort')
-  let ws = null
+  let cdp = null
   try {
-    for (let i = 0; i < 200 && !existsSync(portFile); i++) await sleep(100)
+    const port = await waitForDevToolsPort(dir)
     assert.ok(existsSync(portFile), 'browser did not write DevToolsActivePort')
-    const port = readFileSync(portFile, 'utf8').split('\n')[0]
-    const target = await waitForTab(port)
+    const target = await waitForPageTarget(port)
     assert.ok(target, 'browser opened no tab within 10 s')
-    ws = new WebSocket(target.webSocketDebuggerUrl)
-    await new Promise((resolve, reject) => {
-      ws.onopen = resolve
-      ws.onerror = reject
+    cdp = await connectCdpClient(target.webSocketDebuggerUrl, {
+      consoleLevels: ['error'],
+      logLevels: ['error']
     })
   } catch (err) {
     await stop()
     throw err
   }
-
-  let seq = 0
-  const pending = new Map()
-  const issues = []
-  ws.onmessage = (ev) => {
-    const m = JSON.parse(ev.data)
-    if (m.id && pending.has(m.id)) {
-      const { resolve, reject } = pending.get(m.id)
-      pending.delete(m.id)
-      if (m.error) reject(new Error(m.error.message))
-      else resolve(m.result)
-      return
-    }
-    if (m.method === 'Runtime.consoleAPICalled' && m.params.type === 'error') {
-      issues.push('console.error: ' + m.params.args.map((a) => a.value ?? a.description).join(' '))
-    }
-    if (m.method === 'Runtime.exceptionThrown') {
-      issues.push(
-        'exception: ' +
-          (m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text)
-      )
-    }
-    if (
-      m.method === 'Log.entryAdded' &&
-      m.params.entry.level === 'error' &&
-      !/^\[\.WebGL-[^\]]*\]GL Driver Message/.test(m.params.entry.text)
-    ) {
-      issues.push('log.error: ' + m.params.entry.text + ' ' + (m.params.entry.url || ''))
-    }
-  }
-  const send = (method, params = {}) =>
-    new Promise((resolve, reject) => {
-      const id = ++seq
-      pending.set(id, { resolve, reject })
-      ws.send(JSON.stringify({ id, method, params }))
-    })
+  const { ws, send, evaluate, issues } = cdp
   await send('Runtime.enable')
   await send('Log.enable')
   await send('Page.enable')
@@ -205,17 +150,6 @@ async function launchBrowser() {
     deviceScaleFactor: 1,
     mobile: false
   })
-
-  const evaluate = async (expression) => {
-    const r = await send('Runtime.evaluate', {
-      expression,
-      awaitPromise: true,
-      returnByValue: true
-    })
-    if (r.exceptionDetails)
-      throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text)
-    return r.result.value
-  }
   const waitFor = async (expression, what, ms = 12_000) => {
     const until = Date.now() + ms
     let lastErr = null

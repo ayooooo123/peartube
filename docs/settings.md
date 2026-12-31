@@ -57,7 +57,7 @@ saved in the UI or through the API overrides it until you put the env value back
 | `PEARTUBE_META_SOURCES` | none | Comma-separated keys of the metadata channels to follow |
 | `PEARTUBE_P2P_ONLY_METADATA` | off | `1`: turns off IntroDB lookups and the metadata auto-mirror, and relies on metadata from peers. `/v1/identify` still asks Cinemeta |
 | `PEARTUBE_SEED_FULL_METADATA` | off | `1`: seed the full catalog of every followed metadata channel |
-| `PEARTUBE_AUTO_MIRROR_METADATA` | off | `1`: mirror the metadata of this relay's library into its own metadata channel. Has no effect with private routing or P2P-only metadata |
+| `PEARTUBE_AUTO_MIRROR_METADATA` | off | `1`: mirror the metadata of this relay's library into its own metadata channel. Has no effect with private routing or P2P-only metadata. The channel's key is in `meta-channel.json` in the storage folder; removing the channel in the web page keeps the key, and following it again or turning this setting on again continues the same channel. For a new channel, which followers of the old one do not see, stop the relay, move that file away and start it |
 | `PEARTUBE_RECHUNK` | off | `1`: at every start, move videos from the old shared storage into their own files |
 | `PEARTUBE_HIVERELAY` | off | Env only. `1`: same as `PEARTUBE_HIVERELAY_DISCOVER=1`, but the web UI cannot turn it off |
 | `PEARTUBE_HTTPS_PORT` | `8443` | Env only. HTTPS port, used when a certificate and key exist; `0` turns HTTPS off. See [HTTPS on the LAN](relay-install.md#https-on-the-lan) |

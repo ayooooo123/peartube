@@ -5,7 +5,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,7 +24,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -44,7 +42,6 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -52,8 +49,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -66,7 +61,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -78,13 +72,11 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.layout
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
@@ -107,7 +99,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import com.peartube.app.AppModel
 import com.peartube.app.CatalogBrowseItem
 import com.peartube.app.CatalogEpisode
@@ -140,22 +131,17 @@ import com.peartube.app.VideoResumeInfo
 import com.peartube.app.WatchFilter
 import com.peartube.app.WatchProgress
 import com.peartube.app.findStartedVideos
-import com.peartube.app.formatDurationWords
 import com.peartube.app.formatTimeLeft
 import com.peartube.app.getCatalogTitle
 import com.peartube.app.imdbBackdropUrl
-import com.peartube.app.imdbHeroBackdropUrl
 import com.peartube.app.imdbLogoUrl
 import com.peartube.app.imdbPosterUrl
 import com.peartube.app.resolveCinemaHeroImageCandidates
-import com.peartube.app.indexLetter
 import com.peartube.app.downloadingLabel
 import com.peartube.app.isDownloading
 import com.peartube.app.isSaved
 import com.peartube.app.isStreamableLibraryEntry
-import com.peartube.app.nextEpisodeForSeries
 import com.peartube.app.normalizeDiscoverUrlKey
-import com.peartube.app.pickSurpriseVideo
 import com.peartube.app.plural
 import com.peartube.app.effectiveLoopbackApiUrl
 import com.peartube.app.primaryEntryForVideo
@@ -172,7 +158,6 @@ import com.peartube.shared.formatBytes
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
-import java.util.Calendar
 import java.util.Locale
 
 /** A library title's kind in one word, as Watch writes it: Film · Show · Video. */

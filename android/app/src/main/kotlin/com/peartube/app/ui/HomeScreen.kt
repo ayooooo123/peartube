@@ -31,7 +31,6 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -81,8 +80,6 @@ import com.peartube.app.MusicState
 import com.peartube.app.PeekTarget
 import com.peartube.app.Room
 import com.peartube.app.SavedSongRecord
-import com.peartube.app.Settings
-import com.peartube.app.Status
 import com.peartube.app.SuggestedAlbum
 import com.peartube.app.ThumbHash
 import com.peartube.app.TrackMenuTarget

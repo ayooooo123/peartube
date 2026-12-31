@@ -982,7 +982,7 @@ private fun ScreeningRoomEpisodeCard(
         value = if (thumbUrl != null) ExternalImageCache.load(thumbUrl) else null
     }
     val stillShape = RoundedCornerShape(10.dp)
-    val airDate = remember(ep.released) { formatShowAirDate(ep.released) }
+    val airDate = remember(ep.released) { formatEpisodeAirDate(ep.released) }
     val metaLine = remember(airDate, showRuntime) {
         listOf(showRuntime, airDate).filter { it.isNotBlank() }.joinToString(" · ")
     }
@@ -1142,27 +1142,4 @@ private fun ScreeningRoomEpisodeCard(
             }
         }
     }
-}
-
-private fun formatShowAirDate(raw: String): String {
-    val clean = raw.trim().take(10)
-    if (clean.length != 10 || clean[4] != '-' || clean[7] != '-') return raw.trim().take(12)
-    val year = clean.substring(0, 4)
-    val month = when (clean.substring(5, 7)) {
-        "01" -> "Jan"
-        "02" -> "Feb"
-        "03" -> "Mar"
-        "04" -> "Apr"
-        "05" -> "May"
-        "06" -> "Jun"
-        "07" -> "Jul"
-        "08" -> "Aug"
-        "09" -> "Sep"
-        "10" -> "Oct"
-        "11" -> "Nov"
-        "12" -> "Dec"
-        else -> return clean
-    }
-    val day = clean.substring(8, 10).trimStart('0').ifEmpty { "1" }
-    return "$month $day, $year"
 }

@@ -416,7 +416,7 @@ internal fun ExternalArtwork(
     }
 }
 
-private fun formatEpisodeAirDate(raw: String): String {
+internal fun formatEpisodeAirDate(raw: String): String {
     val clean = raw.trim().take(10)
     if (clean.length != 10 || clean[4] != '-' || clean[7] != '-') return raw.trim().take(12)
     val year = clean.substring(0, 4)

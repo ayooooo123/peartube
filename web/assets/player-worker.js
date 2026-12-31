@@ -86,7 +86,6 @@ const STARTUP_CHUNK_FLUSH = 16 * 1024
 const WORKER_LOOKAHEAD_BLOCKS = 4
 let prewarmCache = null
 let seekPrewarm = null
-const hiddenPrefetchInFlight = new Map()
 const workerInFlight = new Map()
 const blockRetryCount = new Map()
 let prefetchAnchorBlock = 0
@@ -1353,12 +1352,6 @@ function estimateMkvFirstBlockEnd (parts, clusterOff, totalLen) {
     cur = eSz.next + eSz.val
   }
   return -1
-}
-
-function abortHiddenPrefetch () {
-  for (const ctl of hiddenPrefetchInFlight.values()) { try { ctl.abort() } catch {} }
-  hiddenPrefetchInFlight.clear()
-  wasm?.pt_cache_hidden_clear?.()
 }
 
 function abortContinuousStream () {
@@ -2838,42 +2831,9 @@ function pumpWorkerPrefetch (anchorBlock) {
   }
 }
 
-// Legacy hidden-tab prefetch fallback (used only when WASM lacks pt_cache_block_state).
 function pumpHiddenPrefetch () {
   if (!pageHidden || closed || eof || !streamingMode || !streamUrl || streamLen <= 0) return
-  if (wasm?.pt_cache_block_state) {
-    pumpWorkerPrefetch(prefetchAnchorBlock)
-    return
-  }
-  if (!wasm?.pt_cache_next_hidden_block) return
-  while (hiddenPrefetchInFlight.size < 4) {
-    const idx = wasm.pt_cache_next_hidden_block(BigInt(streamLen)) | 0
-    if (idx < 0) break
-    const start = idx * STREAM_BLOCK
-    const end = Math.min(streamLen - 1, start + STREAM_BLOCK - 1)
-    const ctl = new AbortController()
-    hiddenPrefetchInFlight.set(idx, ctl)
-    const killTimer = setTimeout(() => { try { ctl.abort() } catch {} }, 6000)
-    const seq = activeSeq
-    fetch(streamUrl, { headers: { Range: 'bytes=' + start + '-' + end }, signal: ctl.signal })
-      .then(r => (r.ok || r.status === 206) ? r.arrayBuffer() : null)
-      .then(ab => {
-        clearTimeout(killTimer)
-        hiddenPrefetchInFlight.delete(idx)
-        wasm?.pt_cache_hidden_done?.(idx >>> 0)
-        if (!ab || closed || seq !== activeSeq) return
-        storeBlockInRust(idx, new Uint8Array(ab))
-        if (pageHidden) pumpHiddenPrefetch()
-      })
-      .catch(() => {
-        clearTimeout(killTimer)
-        hiddenPrefetchInFlight.delete(idx)
-        wasm?.pt_cache_hidden_done?.(idx >>> 0)
-        if (!closed && seq === activeSeq && pageHidden) {
-          setTimeout(() => { if (!closed && seq === activeSeq && pageHidden) pumpHiddenPrefetch() }, 400)
-        }
-      })
-  }
+  if (wasm?.pt_cache_block_state) pumpWorkerPrefetch(prefetchAnchorBlock)
 }
 const dec = new TextDecoder()
 const enc = new TextEncoder()
@@ -4753,7 +4713,6 @@ async function handleCmd (msg) {
     abortCueSearch()
     abortSubBackfill()
     abortSeekPrewarm(true)
-    abortHiddenPrefetch()
     abortWorkerPrefetch()
     closeWebCodecs()
     freeVideoPool.length = 0
@@ -4878,7 +4837,6 @@ async function handleCmd (msg) {
     abortEarlyStart()
     abortCueSearch()
     abortSubBackfill()
-    abortHiddenPrefetch()
     closeWebCodecs()
     const target = Math.max(0, Number(msg.time) || 0)
     if (!useMse && hasVideo && Boolean(msg.allowWebCodecs) && !wcConfig && (wcSetupPromise || wcSetupHint)) {
@@ -5017,7 +4975,6 @@ async function handleCmd (msg) {
     abortSubBackfill()
     abortSeekPrewarm(true)
     abortDeferredTail()
-    abortHiddenPrefetch()
     abortWorkerPrefetch()
     closed = true
     eof = true
@@ -5285,7 +5242,6 @@ self.onmessage = ev => {
     }
     abortCueSearch()
     abortSubBackfill()
-    abortHiddenPrefetch()
     abortWorkerPrefetch()
   }
   // Fast lock-free buffer & GPU surface recycling bypasses the async command queue

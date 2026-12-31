@@ -29,19 +29,35 @@ function openPage({ took = 100, vault = null } = {}) {
   const timers = new Map()
   const calls = []
   // slowList: the library comes in this many parts, 10 s apart. stopAfter: it goes silent after that many.
-  const net = { hang: false, fail: false, took, holdVault: false, slowList: 0, stopAfter: Infinity }
+  // hold: requests of these paths wait for release(). answers: what a path says instead of the usual.
+  const net = { hang: false, fail: false, took, slowList: 0, stopAfter: Infinity }
+  net.hold = new Set()
+  net.answers = {}
+  const held = []
   const at = (ms, run) => {
     timers.set(++id, { at: now + Math.max(0, Number(ms) || 0), run })
     return id
   }
-  const fetch = (path, { signal } = {}) =>
-    new Promise((resolve, reject) => {
+  const fetch = async (path, { signal } = {}) => {
+    const answer = net.answers[path]
+    if (net.hold.has(path)) {
+      calls.push({ path, at: now })
+      await new Promise((resolve, reject) => {
+        held.push({ path, resolve })
+        signal?.addEventListener('abort', () => reject(new Error('aborted')))
+      })
+      return new Response(JSON.stringify(answer || {}), { status: answer?.error || 200 })
+    }
+    return new Promise((resolve, reject) => {
       calls.push({ path, at: now })
       signal?.addEventListener('abort', () => reject(new Error('aborted')))
-      if (net.hang || (net.holdVault && path === '/v1/vault/status')) return
+      if (net.hang) return
       if (net.fail) return at(net.took, () => reject(new TypeError('Failed to fetch')))
-      const data =
-        path === '/v1/entries'
+      if (answer?.error)
+        return at(net.took, () => resolve(new Response('{}', { status: answer.error })))
+      const data = answer
+        ? answer
+        : path === '/v1/entries'
           ? { results: [{ id: 'a' }] }
           : path === '/v1/jobs'
             ? { jobs: [] }
@@ -67,6 +83,11 @@ function openPage({ took = 100, vault = null } = {}) {
       })
       at(net.took, () => resolve(new Response(body, { status: 200 })))
     })
+  }
+  const release = (path) => {
+    for (let i = held.length - 1; i >= 0; i--)
+      if (held[i].path === path) held.splice(i, 1)[0].resolve()
+  }
   const S = {
     status: {},
     entries: [],
@@ -82,6 +103,7 @@ function openPage({ took = 100, vault = null } = {}) {
     'let pressing = false, refreshQueued = false, needsToken = false, extCfg = null, extCfgLoaded = false',
     "let token = '', emptyAsked = false",
     "const tab = 'home', videoQueue = [], discState = {}",
+    'let eventsOpened = false',
     "let comeBack = null; const document = { visibilityState: 'visible', addEventListener: (_, run) => { comeBack = run } }",
     'let blocked = false',
     'const playerBlocking = () => blocked, plugin = () => ({}), srcActive = () => false, noop = () => {}',
@@ -95,6 +117,7 @@ function openPage({ took = 100, vault = null } = {}) {
     fn('readJson'),
     line('let refreshing = null'),
     line('let refreshTimer = 0'),
+    line('let refreshCount = 0'),
     line('const READ_SILENCE_MS'),
     line('const soon = ') || fn('soon'),
     fn('refresh'),
@@ -112,12 +135,13 @@ function openPage({ took = 100, vault = null } = {}) {
     fn('readVault'),
     fn('setVault'),
     fn('vaultCheck'),
+    line('events.onopen = '),
     // What an event, a return to the front and the 4 s tick do.
     script.slice(
       script.indexOf('\nevents.onmessage = '),
       script.indexOf('\nsetInterval(() => { if (tvsOpen()')
     ),
-    'return { refresh, comeBack, block: (on) => { blocked = on }, event: () => events.onmessage({ data: \'{"event":"update"}\' }) }'
+    'return { refresh, comeBack, connect: () => events.onopen?.(), block: (on) => { blocked = on }, event: () => events.onmessage({ data: \'{"event":"update"}\' }) }'
   ].join('\n')
   const setInterval = (run, ms) => {
     const again = () => {
@@ -152,7 +176,7 @@ function openPage({ took = 100, vault = null } = {}) {
   }
   const reads = (path = '/v1/entries') => calls.filter((c) => c.path === path).map((c) => c.at)
   const moveClock = (ms) => (moved += ms)
-  return { ...own, S, net, pass, reads, moveClock, now: () => now }
+  return { ...own, S, net, pass, reads, release, moveClock, now: () => now }
 }
 
 test('the first event after a quiet time refreshes the page 250 ms later', async () => {
@@ -283,12 +307,14 @@ test('a refresh that fails or hangs does not block the next one for good', async
   await failed.pass(5000)
   assert.equal(failed.S.offline, false)
 
-  for (const what of ['hang', 'holdVault']) {
+  for (const what of ['every read', 'the vault read']) {
     const p = openPage({ vault: { configured: true, locked: false } })
-    p.net[what] = true
+    if (what === 'every read') p.net.hang = true
+    else p.net.hold.add('/v1/vault/status')
     p.refresh()
     await p.pass(10_000)
-    p.net[what] = false
+    p.net.hang = false
+    p.net.hold.clear()
     p.S.entries = []
     p.event()
     await p.pass(150_000)
@@ -325,6 +351,136 @@ test('a library that goes silent half way ends after 2 minutes: the rows stay an
   await p.pass(5000)
   assert.equal(p.S.offline, false)
   assert.deepEqual(p.S.entries, [{ id: 'a' }])
+})
+
+const LOCKED = { configured: true, locked: true }
+
+test('a vault set up and locked elsewhere is seen without any event', async () => {
+  const p = openPage({ vault: { configured: false, locked: false } })
+  await p.pass(1000)
+  p.net.answers['/v1/vault/status'] = LOCKED
+  await p.pass(8000)
+  assert.equal(p.S.vault.locked, true)
+})
+
+test('a lock elsewhere is seen without any event while a job runs and the library read is stuck', async () => {
+  const p = openPage({ vault: { configured: true, locked: false } })
+  p.S.jobs = [{ status: 'running' }]
+  p.net.hold.add('/v1/entries')
+  p.refresh()
+  await p.pass(3000)
+  p.net.answers['/v1/vault/status'] = LOCKED
+  await p.pass(8000)
+  assert.equal(p.S.vault.locked, true)
+})
+
+test('an idle status answer from before a full read does not undo it', async () => {
+  const p = openPage()
+  p.net.answers['/v1/status'] = { from: 'old' }
+  p.net.hold.add('/v1/status')
+  await p.pass(4500)
+  assert.equal(p.reads('/v1/status').length, 1, 'the idle read is out')
+  p.net.hold.clear()
+  p.net.answers['/v1/status'] = { from: 'new' }
+  p.refresh()
+  await p.pass(1000)
+  p.release('/v1/status')
+  await p.pass(100)
+  assert.equal(p.S.status.from, 'new')
+})
+
+test('the early status of a first load that failed does not undo a later read', async () => {
+  const p = openPage()
+  p.S.loaded = false
+  p.net.answers['/v1/status'] = { from: 'old' }
+  p.net.hold.add('/v1/status')
+  p.net.answers['/v1/entries'] = { error: 503 }
+  p.refresh()
+  await p.pass(1000)
+  p.net.hold.clear()
+  p.net.answers = { '/v1/status': { from: 'new' } }
+  p.refresh()
+  await p.pass(1000)
+  p.release('/v1/status')
+  await p.pass(100)
+  assert.equal(p.S.status.from, 'new')
+})
+
+test('the header has the status of the first load before the library is here', async () => {
+  const p = openPage()
+  p.S.loaded = false
+  p.net.answers['/v1/status'] = { peers: 3 }
+  p.net.hold.add('/v1/entries')
+  p.refresh()
+  await p.pass(1000)
+  assert.equal(p.S.status.peers, 3)
+})
+
+test('a slow idle status read is not asked a second time beside it', async () => {
+  const p = openPage()
+  p.net.hold.add('/v1/status')
+  await p.pass(30_000)
+  assert.equal(p.reads('/v1/status').length, 1)
+})
+
+test('a button ends after its own pass, also while a job runs on a slow relay', async () => {
+  const p = openPage({ took: 9000 })
+  p.S.jobs = [{ status: 'running' }]
+  p.net.answers['/v1/jobs'] = { jobs: p.S.jobs }
+  const t = p.now()
+  let ended = 0
+  p.refresh().then(() => (ended = p.now()))
+  await p.pass(40_000)
+  assert.equal(ended - t, 9000)
+})
+
+test('an idle page reads everything once a minute, for news that came through no event', async () => {
+  const p = openPage()
+  p.refresh()
+  await p.pass(1000)
+  await p.pass(184_000)
+  const [first, ...later] = p.reads()
+  assert.equal(later.length, 3)
+  for (const [i, at] of later.entries())
+    assert.ok(Math.abs(at - first - 60_000 * (i + 1)) <= 1000, `${at - first} ms`)
+})
+
+test('a stream that connects again asks for what it missed; the first connection asks nothing', async () => {
+  const p = openPage()
+  p.connect()
+  await p.pass(1000)
+  assert.deepEqual(p.reads(), [])
+  p.connect()
+  await p.pass(1000)
+  assert.equal(p.reads().length, 1)
+})
+
+test('a job that copies keeps the whole state fresh', async () => {
+  const p = openPage()
+  p.S.jobs = [{ status: 'copying' }]
+  await p.pass(5000)
+  assert.equal(p.reads().length, 1)
+})
+
+test('behind the full-screen player the tick asks only for the vault', async () => {
+  const p = openPage({ vault: { configured: true, locked: false } })
+  p.block(true)
+  await p.pass(9000)
+  assert.equal(p.reads('/v1/status').length, 0)
+  assert.equal(p.reads('/v1/vault/status').length, 2)
+})
+
+test('opening settings shows a pairing that is already under way', async () => {
+  const S = { vault: {} }
+  const load = new Function(
+    'S',
+    'api',
+    'let settingsLoaded, needsToken = false, tab = ""; const render = () => {}, loadExternalConfig = render, readVault = render\n' +
+      fn('loadSettings') +
+      '\nreturn loadSettings'
+  )(S, async (path) => ({ path }))
+  await load()
+  assert.equal(S.pair?.path, '/v1/pair/status')
 })
 
 test('behind the full-screen player, events do not make the page ask again and again', async () => {

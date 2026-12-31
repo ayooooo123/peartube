@@ -86,14 +86,14 @@ function harness({ jobs = [], loaded = true, hold = '' } = {}) {
       ? 'let refreshing = null, refreshAgain = false'
       : '',
     'let refreshTimer = 0, refreshBegan = -Infinity, eventOwed = false',
+    'let refreshCount = 0, idleTicks = 0, statusAsked = false',
     'const READ_SILENCE_MS = 120000',
-    "const vaultKnown = () => Boolean(S.vault), readVault = () => api('/v1/vault/status').catch(noop)",
+    "const vaultCheck = noop, readVault = () => api('/v1/vault/status').catch(noop)",
     block('soon'),
     block('refresh'),
     block('refreshNow'),
     block('noteRelayFailure'),
     block('paintOfflineBar'),
-    block('pollStatus'),
     block('refreshTick'),
     "return { refresh, paintBoot, tick: typeof refreshTick === 'function' ? refreshTick : null }"
   ].join('\n')
@@ -168,6 +168,7 @@ test('the idle tick reads only /v1/status; a running job keeps the whole state f
 
   const busy = harness({ jobs: [{ status: 'running' }] })
   busy.tick()
+  await new Promise((resolve) => setTimeout(resolve, 300))
   await busy.flush()
   assert.ok(busy.calls.includes('/v1/entries'), 'a running job re-reads the library each tick')
 })

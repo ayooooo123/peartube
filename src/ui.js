@@ -2561,6 +2561,8 @@ const playerBlocking = () => Boolean(player && !$('playerModal').classList.conta
 // parallel: /v1/entries is the whole library, and overlapping copies of it starve the first paint on a slow link.
 let refreshing = null, refreshAgain = false
 let refreshTimer = 0, refreshBegan = -Infinity, eventOwed = false
+// Every full read has a number: a status answer from before a newer one began is dropped.
+let refreshCount = 0, idleTicks = 0, statusAsked = false
 // A read that gets no new byte for this long fails, so that it cannot hold up every later refresh.
 const READ_SILENCE_MS = 120000
 // A relay event asks for a refresh: 250 ms later, and at least 4 s after the last one began. A busy relay sends many
@@ -2572,7 +2574,7 @@ function soon () {
 }
 function refresh () {
   if (refreshing) { refreshAgain = true; return refreshing }
-  refreshing = (async () => {
+  return refreshing = (async () => {
     try {
       do { refreshAgain = false; await refreshNow() } while (refreshAgain)
     } finally {
@@ -2580,11 +2582,12 @@ function refresh () {
       if (eventOwed) { eventOwed = false; soon() }
     }
   })()
-  return refreshing
 }
 async function refreshNow () {
   if (pressing || playerBlocking()) { refreshQueued = true; return }
   // This read answers every event so far.
+  const count = ++refreshCount
+  idleTicks = 0
   refreshBegan = Date.now()
   if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = 0 }
   eventOwed = false
@@ -2595,7 +2598,7 @@ async function refreshNow () {
     const status = read('/v1/status')
     // Before the first library lands, the header shows the relay's real peers instead of "0 peers".
     const first = !S.loaded
-    if (first) status.then(st => { S.status = st; recordNetSample(st) }, () => {})
+    if (first) status.then(st => { if (count === refreshCount) { S.status = st; recordNetSample(st) } }, () => {})
     const [st, src, ent, jb, pl, set, ident, , pr, ext] = await Promise.all([
       status, read('/v1/sources'), read('/v1/entries'), read('/v1/jobs'),
       read('/v1/plugins').catch(() => ({ plugins: [] })),
@@ -2716,10 +2719,9 @@ function askEmptyAgain (news) {
   if (emptyAsked || news === vaultNews || !S.vault || !S.vault.configured || S.vault.locked) return false
   return (emptyAsked = true)
 }
-// Looks for a lock on its own when a full refresh() waits or did not run: at a relay event, behind the player, and
-// when a hidden tab comes back.
+// Looks for a lock on its own, whatever refresh() does and whatever the last answer was: at a relay event, at every
+// tick of a visible page, and when a hidden tab comes back.
 function vaultCheck () {
-  if (!S.vault || !S.vault.configured) return
   vaultNews++
   if (vaultRead || vaultPause) vaultOwed = true
   else readVault()
@@ -12082,30 +12084,26 @@ events.onmessage = ev => {
   }
 }
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { vaultCheck(); soon() } })
-// Idle, the page reads only /v1/status (peers and traffic for the header and Sharing) and, with a vault, its state:
-// /v1/events says when the library, sources, jobs or settings change, but a missed lock must not leave names on screen.
-// While work runs, the whole state is read every tick.
-async function pollStatus () {
-  if (!S.loaded || refreshing) return
-  let answered = false
-  try {
-    S.status = await api('/v1/status', { silence: READ_SILENCE_MS })
-    answered = true
-    recordNetSample(S.status)
-  } catch (err) {
-    noteRelayFailure(err)
-  }
-  // Answering again after a failure: only a full read clears it, and what changed meanwhile came through no event.
-  if (answered && (S.offline || S.relayError)) return refresh()
-  if (!pressing && !playerBlocking()) render()
-}
-function refreshTick () {
+// Idle, the page reads only /v1/status (peers and traffic for the header and Sharing) and the vault's state. /v1/events
+// says when anything else changes; a full read once a minute finds what came through no event.
+async function refreshTick () {
   const busy = S.jobs.some(j => j.status === 'running' || j.status === 'queued' || j.status === 'copying' || j.status === 'transferring' || j.status === 'announcing') || plugin('p2p-replicate').replicating || plugin('blob-rechunk').running
-  if (playerBlocking()) vaultCheck()
-  if (busy) return refresh()
-  if (document.visibilityState !== 'visible') return
-  if (!playerBlocking() && S.settings && (S.vault ? S.vault.configured : !vaultKnown())) readVault()
-  return pollStatus()
+  const visible = document.visibilityState === 'visible'
+  if (visible) vaultCheck()
+  if (busy) return soon()
+  if (!visible || refreshing) return
+  if (++idleTicks >= 15) return soon()
+  if (!S.loaded || statusAsked || playerBlocking()) return
+  const count = refreshCount
+  statusAsked = true
+  const [st, err] = await api('/v1/status', { silence: READ_SILENCE_MS }).then(st => [st], err => [null, err])
+  statusAsked = false
+  if (count !== refreshCount) return
+  if (err) noteRelayFailure(err)
+  // Answering again after a failure: only a full read clears it, and what changed meanwhile came through no event.
+  else if (S.offline || S.relayError) return refresh()
+  else recordNetSample(S.status = st)
+  if (!pressing && !playerBlocking()) render()
 }
 setInterval(refreshTick, 4000)
 setInterval(() => { if (tvsOpen()) loadCast() }, 2000)

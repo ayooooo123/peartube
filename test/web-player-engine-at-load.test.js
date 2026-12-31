@@ -1,57 +1,29 @@
-// The web player picks its engine (lite or full codec pack) once, at open, before the first frame. A mid-stream MSE
-// failure recovers on the same engine and never downloads the full pack.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import vm from 'node:vm'
 import { page } from '../src/ui.js'
+import { createWorkerSandbox, makeMockEngine } from './helpers/web-player.mjs'
 
-const WORKER_SRC = readFileSync(new URL('../web/assets/player-worker.js', import.meta.url), 'utf8')
 const WASM_URL = 'http://127.0.0.1/web/peartube_web.wasm'
 const NEEDS_FULL = -7
 
 function makeExports(tier, manifest, configure, openRc = 0) {
-  const mem = new WebAssembly.Memory({ initial: 4 })
-  let nextPtr = 4096
-  let json = new Uint8Array(0)
-  const setJson = (obj) => {
-    json = new TextEncoder().encode(JSON.stringify(obj))
-    new Uint8Array(mem.buffer, 512, json.length).set(json)
-  }
-  return {
-    memory: mem,
-    pt_alloc: (size) => {
-      const at = nextPtr
-      nextPtr += Math.max(64, size)
-      return at
+  return makeMockEngine({
+    tier,
+    abi: {
+      tier,
+      mode: { software: 0, webcodecs: 1, mse: 2 },
+      step: { needsFull: NEEDS_FULL, eof: 1 },
+      limits: { maxCacheBlocks: 48, prefetchInFlight: 6, prefetchLookahead: 24 }
     },
-    pt_free: () => {},
-    pt_abi_json: () =>
-      setJson({
-        tier,
-        mode: { software: 0, webcodecs: 1, mse: 2 },
-        step: { needsFull: NEEDS_FULL, eof: 1 },
-        limits: { maxCacheBlocks: 48, prefetchInFlight: 6, prefetchLookahead: 24 }
-      }),
-    pt_json_ptr: () => 512,
-    pt_json_len: () => json.length,
-    pt_cache_clear_all: () => {},
-    pt_cache_put_head: () => {},
-    pt_cache_put_block: () => -1,
-    pt_cache_set_partial: () => {},
-    pt_cache_reset_stream: () => {},
-    pt_cache_take_read_req: () => 0,
-    pt_open: () => {
-      setJson(openRc < 0 ? { error: 'needs full' } : { ...manifest, tier })
+    onOpen: (writeJson) => {
+      writeJson(openRc < 0 ? { error: 'needs full' } : { ...manifest, tier })
       return openRc
     },
-    pt_configure: configure,
-    pt_step: () => 1,
-    pt_close: () => {}
-  }
+    onConfigure: (_writeJson, ...args) => configure(...args),
+    extraExports: { pt_step: () => 1 }
+  })
 }
 
-// Boots the real player-worker.js with a lite and a full mock engine; the lite one opens `manifest`.
 function bootWorker({
   manifest,
   liteConfigure = () => 0,
@@ -61,45 +33,22 @@ function bootWorker({
   fullConfigure = null,
   videoDecoder = null
 }) {
-  const posted = []
   const wasmFetches = []
   const fullConfigures = []
   const lite = makeExports('lite', manifest, liteConfigure, liteOpenRc)
-  // A mid-stream upgrade on main would configure the full engine next; by default it throws so the run ends
-  // without timers.
   const full = makeExports('full', fullManifest, (...args) => {
     fullConfigures.push(args)
     if (!fullConfigure) throw new Error('full engine configured mid-stream')
     return fullConfigure(...args)
   })
-  const selfObj = {
-    performance: { timeOrigin: 0, now: () => Date.now() },
-    postMessage: (msg) => posted.push(msg && typeof msg === 'object' ? { ...msg } : msg),
-    onmessage: null
-  }
-  if (mediaSourceSupports) selfObj.MediaSource = { isTypeSupported: mediaSourceSupports }
-  if (videoDecoder) selfObj.VideoDecoder = videoDecoder
-  const ctx = vm.createContext({
-    self: selfObj,
-    performance: selfObj.performance,
-    TextDecoder,
-    TextEncoder,
-    AbortController,
-    AbortSignal,
-    setTimeout,
-    clearTimeout,
-    setInterval,
-    clearInterval,
-    Uint8Array,
-    ArrayBuffer,
-    BigInt,
-    Map,
-    Promise,
-    Math,
-    Number,
-    JSON,
-    Error,
-    fetch: async (url) => {
+  const selfExtras = {}
+  if (mediaSourceSupports) selfExtras.MediaSource = { isTypeSupported: mediaSourceSupports }
+  if (videoDecoder) selfExtras.VideoDecoder = videoDecoder
+  const { selfObj, posted } = createWorkerSandbox({
+    perfNow: () => Date.now(),
+    clonePosted: true,
+    selfExtras,
+    fetchImpl: async (url) => {
       if (String(url).endsWith('.wasm')) {
         wasmFetches.push(String(url))
         return {
@@ -114,22 +63,10 @@ function bootWorker({
         arrayBuffer: async () => new ArrayBuffer(16)
       }
     },
-    WebAssembly: {
-      instantiateStreaming: null,
-      instantiate: async (bytes) => ({
-        instance: { exports: bytes.byteLength === 1 ? lite : full }
-      })
-    },
-    XMLHttpRequest: function MockXhr() {
-      this.open = () => {}
-      this.setRequestHeader = () => {}
-      this.send = () => {
-        this.status = 404
-        this.response = new ArrayBuffer(0)
-      }
-    }
+    instantiateImpl: async (bytes) => ({
+      instance: { exports: bytes.byteLength === 1 ? lite : full }
+    })
   })
-  vm.runInContext(WORKER_SRC, ctx)
   const send = async (data) => {
     selfObj.onmessage({ data })
     await new Promise((resolve) => setTimeout(resolve, 30))

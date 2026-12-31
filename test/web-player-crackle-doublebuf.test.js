@@ -1,13 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
-
-const WORKER_SRC = readFileSync(new URL('../web/assets/player-worker.js', import.meta.url), 'utf8')
-const UI_SRC = readFileSync(new URL('../src/ui.js', import.meta.url), 'utf8')
-const STREAM_BLOCK = 2 * 1024 * 1024
-
-const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms))
+import {
+  UI_SRC,
+  STREAM_BLOCK,
+  tick,
+  createWorkerSandbox,
+  makeMockStreamCacheWasm as makeMockWasm
+} from './helpers/web-player.mjs'
 
 function extractFn(src, name) {
   const start = src.indexOf(`function ${name} (`)
@@ -39,93 +39,12 @@ function makeGainTracker() {
   }
 }
 
-function createWorkerEnv({ fetchImpl }) {
-  const posted = []
-  const selfObj = {
+const createWorkerEnv = ({ fetchImpl }) =>
+  createWorkerSandbox({
+    fetchImpl,
     location: { origin: 'http://127.0.0.1:8174' },
-    postMessage: (msg) => posted.push(msg),
-    onmessage: null
-  }
-  const ctx = vm.createContext({
-    self: selfObj,
-    fetch: fetchImpl,
-    WebAssembly: { instantiate: async () => ({ instance: { exports: {} } }) },
-    URL,
-    AbortController,
-    performance,
-    setTimeout,
-    clearTimeout,
-    setInterval,
-    clearInterval,
-    TextDecoder,
-    TextEncoder,
-    Uint8Array,
-    Int32Array,
-    Uint32Array,
-    Float32Array,
-    Float64Array,
-    ArrayBuffer,
-    DataView,
-    BigInt,
-    Map,
-    Set,
-    Promise,
-    Math,
-    Number,
-    JSON,
-    Error,
-    console
+    webAssembly: { instantiate: async () => ({ instance: { exports: {} } }) }
   })
-  vm.runInContext(WORKER_SRC, ctx)
-  return { selfObj, ctx, posted, evalInWorker: (code) => vm.runInContext(code, ctx) }
-}
-
-function makeMockWasm() {
-  const memory = new WebAssembly.Memory({ initial: 128 })
-  const blocks = new Map()
-  let heap = 65536
-  const abiBytes = new TextEncoder().encode(
-    JSON.stringify({ version: 1, limits: {}, step: { eof: 0, yield: 5, yieldBlock: 99 } })
-  )
-  const abiPtr = 4096
-  new Uint8Array(memory.buffer, abiPtr, abiBytes.byteLength).set(abiBytes)
-  const exp = {
-    memory,
-    pt_abi_json: () => 0,
-    pt_json_ptr: () => abiPtr,
-    pt_json_len: () => abiBytes.byteLength,
-    pt_step: () => 5,
-    pt_close: () => {},
-    pt_alloc: (n) => {
-      const p = heap
-      heap += (n + 15) & ~15
-      return p
-    },
-    pt_free: () => {},
-    pt_cache_clear_all: () => blocks.clear(),
-    pt_cache_reset_stream: () => {},
-    pt_cache_set_stream_len: () => {},
-    pt_cache_set_inflight: () => {},
-    pt_cache_clear_inflight: () => {},
-    pt_cache_block_state: (idx) => blocks.get(idx) || 0,
-    pt_cache_append_partial: () => {},
-    pt_cache_alloc_chunk: (idx, writeOff, len) => {
-      const prev = (blocks.get(idx) || 0) & 0x7fffffff
-      blocks.set(idx, Math.max(prev, writeOff))
-      return exp.pt_alloc(len || 64)
-    },
-    pt_cache_commit_chunk: (idx, newValid, complete) => {
-      blocks.set(idx, (newValid & 0x7fffffff) | (complete ? 0x80000000 : 0))
-      return -1
-    },
-    pt_cache_alloc_block: (_idx, len) => exp.pt_alloc(len),
-    pt_cache_commit_block: (idx, len) => {
-      blocks.set(idx, (len & 0x7fffffff) | 0x80000000)
-      return -1
-    }
-  }
-  return { exp, blocks }
-}
 
 test('armAudioUnderrunGuard preserves active fade-in ramps, uses 10ms mid-duck window, and leaves steady-state nowCtx untouched', () => {
   const fnSrc = extractFn(UI_SRC, 'armAudioUnderrunGuard')

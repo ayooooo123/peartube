@@ -6,8 +6,8 @@
 //   and src/ui.js 48-block prefetchDone pruning + cacheEvict handling
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
+import { createWorkerSandbox, makeMockEngine } from './helpers/web-player.mjs'
 import { page } from '../src/ui.js'
 
 function getMainScript () {
@@ -26,97 +26,38 @@ function sliceBetween (src, startMarker, endMarker) {
 }
 
 function loadWorkerSandbox ({ putBlockReturn = -1, xhrFactory } = {}) {
-  const workerSrc = readFileSync(new URL('../web/assets/player-worker.js', import.meta.url), 'utf8')
-  const posted = []
   let capturedImports = null
-  const mem = new WebAssembly.Memory({ initial: 4 })
-  const abiJson = JSON.stringify({
-    mode: { software: 0, webcodecs: 1, mse: 2 },
-    limits: { maxCacheBlocks: 48, prefetchInFlight: 6, prefetchLookahead: 24 }
-  })
-  let nextPtr = 4096
-  let lastJsonBytes = new Uint8Array(0)
-  const exports = {
-    memory: mem,
-    pt_alloc: size => {
-      const p = nextPtr
-      nextPtr += Math.max(64, size)
-      return p
+  const exports = makeMockEngine({
+    abi: {
+      mode: { software: 0, webcodecs: 1, mse: 2 },
+      limits: { maxCacheBlocks: 48, prefetchInFlight: 6, prefetchLookahead: 24 }
     },
-    pt_free: () => {},
-    pt_abi_json: () => {
-      lastJsonBytes = new TextEncoder().encode(abiJson)
-      new Uint8Array(mem.buffer, 512, lastJsonBytes.length).set(lastJsonBytes)
-    },
-    pt_json_ptr: () => 512,
-    pt_json_len: () => lastJsonBytes.length,
-    pt_cache_clear_all: () => {},
-    pt_cache_put_head: () => {},
-    pt_cache_put_block: (_idx, _ptr, _len) => (typeof putBlockReturn === 'function' ? putBlockReturn(_idx) : putBlockReturn),
-    pt_cache_set_partial: () => {},
-    pt_cache_reset_stream: () => {},
-    pt_cache_take_read_req: () => 0,
-    pt_open: () => {
-      lastJsonBytes = new TextEncoder().encode(JSON.stringify({ duration: 10, tracks: [] }))
-      new Uint8Array(mem.buffer, 512, lastJsonBytes.length).set(lastJsonBytes)
+    onOpen: (writeJson) => {
+      writeJson({ duration: 10, tracks: [] })
       return 0
     },
-    pt_configure: () => 0,
-    pt_close: () => {}
-  }
-
-  const selfObj = {
-    performance: { timeOrigin: 0, now: () => Date.now() },
-    postMessage: msg => posted.push(msg && typeof msg === 'object' ? { ...msg } : msg),
-    onmessage: null
-  }
-  const ctx = vm.createContext({
-    self: selfObj,
-    performance: selfObj.performance,
-    TextDecoder,
-    TextEncoder,
-    AbortController,
-    AbortSignal,
-    setTimeout,
-    clearTimeout,
-    setInterval,
-    clearInterval,
-    Uint8Array,
-    ArrayBuffer,
-    BigInt,
-    Map,
-    Promise,
-    Math,
-    Number,
-    JSON,
-    Error,
-    fetch: async () => ({
+    extraExports: {
+      pt_step_slot_ptr: undefined,
+      pt_cache_alloc_block: undefined,
+      pt_cache_commit_block: undefined,
+      pt_cache_put_block: (_idx, _ptr, _len) => (typeof putBlockReturn === 'function' ? putBlockReturn(_idx) : putBlockReturn)
+    }
+  })
+  const { selfObj, posted, evalInWorker } = createWorkerSandbox({
+    perfNow: () => Date.now(),
+    clonePosted: true,
+    xhrFactory,
+    fetchImpl: async () => ({
       status: 206,
       headers: { get: name => (name === 'Content-Range' ? 'bytes 0-15/8388608' : null) },
       arrayBuffer: async () => new ArrayBuffer(16)
     }),
-    WebAssembly: {
-      instantiateStreaming: null,
-      instantiate: async (_bytes, imports) => {
-        capturedImports = imports
-        return { instance: { exports } }
-      }
-    },
-    XMLHttpRequest: xhrFactory || function MockXhr () {
-      this.open = () => {}
-      this.setRequestHeader = () => {}
-      this.send = () => { this.status = 404; this.response = new ArrayBuffer(0) }
+    instantiateImpl: async (_bytes, imports) => {
+      capturedImports = imports
+      return { instance: { exports } }
     }
   })
-  vm.runInContext(workerSrc, ctx)
-  return {
-    selfObj,
-    posted,
-    getImports: () => capturedImports,
-    exports,
-    mem,
-    evalInWorker: code => vm.runInContext(code, ctx)
-  }
+  return { selfObj, posted, getImports: () => capturedImports, exports, mem: exports.memory, evalInWorker }
 }
 
 test('Bug 11: rendered page has zero duplicate ids and wires #tvsDlg to tvPairMsg', () => {

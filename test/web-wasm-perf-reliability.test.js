@@ -6,51 +6,16 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { performance } from 'node:perf_hooks'
-import vm from 'node:vm'
 import zlib from 'node:zlib'
 import b4a from 'b4a'
 import { createApi } from '../src/http.js'
 import { page } from '../src/ui.js'
-import { encodeId, encodeUint, encodeVintSize } from '../src/virtual-webm.js'
-
-const el = (id, payload) => b4a.concat([encodeId(id), encodeVintSize(payload.byteLength), payload])
-const str = (s) => b4a.from(s, 'utf8')
-function f64(v) {
-  const b = b4a.alloc(8)
-  new DataView(b.buffer, b.byteOffset, 8).setFloat64(0, v)
-  return b
-}
-
-function tinyVp8Mkv() {
-  const ebml = el(
-    0x1a45dfa3,
-    b4a.concat([el(0x4286, encodeUint(1)), el(0x4282, str('matroska')), el(0x4287, encodeUint(4))])
-  )
-  const info = el(
-    0x1549a966,
-    b4a.concat([el(0x2ad7b1, encodeUint(1_000_000)), el(0x4489, f64(2000))])
-  )
-  const video = el(0xe0, b4a.concat([el(0xb0, encodeUint(16)), el(0xba, encodeUint(16))]))
-  const track = el(
-    0xae,
-    b4a.concat([
-      el(0xd7, encodeUint(1)),
-      el(0x73c5, encodeUint(1)),
-      el(0x83, encodeUint(1)),
-      el(0x86, str('V_VP8')),
-      video
-    ])
-  )
-  // Minimal VP8 keyframe header (16x16)
-  const frame = b4a.from([0x9d, 0x01, 0x2a, 0x10, 0x00, 0x10, 0x00])
-  const block = el(
-    0xa3,
-    b4a.concat([b4a.from([0x81, 0x00, 0x00, 0x80]), b4a.from([0x10, 0x02, 0x00]), frame])
-  )
-  const cluster = el(0x1f43b675, b4a.concat([el(0xe7, encodeUint(0)), block]))
-  const segment = el(0x18538067, b4a.concat([info, el(0x1654ae6b, track), cluster]))
-  return b4a.concat([ebml, segment])
-}
+import {
+  createWorkerSandbox,
+  makeMockEngine,
+  tinyVp8Mkv,
+  tick as waitTick
+} from './helpers/web-player.mjs'
 
 async function instantiateEngine(fileName, streamBytes = new Uint8Array(0)) {
   const assetUrl = new URL('../web/assets/' + fileName, import.meta.url)
@@ -333,129 +298,15 @@ test('fallible pt_alloc returns 0 on OOM without trapping and StreamCache partia
   }
 })
 
-function makeMockEngine({ tier, onOpen, onConfigure, onStepFast } = {}) {
-  const mem = new WebAssembly.Memory({ initial: 4 })
-  const abiJson = JSON.stringify({
-    tier,
-    step: {
-      needsFull: -2,
-      eof: 0,
-      mseInit: 1,
-      mseSegment: 2,
-      videoRgba: 3,
-      audioPlanarF32: 4,
-      subText: 5,
-      subBitmap: 6,
-      videoYuv420: 7,
-      videoPacket: 8,
-      yield: 9,
-      yieldBlock: 10
-    },
-    mode: { software: 0, mse: 1, webcodecs: 2 },
-    limits: { maxCacheBlocks: 48, prefetchInFlight: 6, prefetchLookahead: 24 }
+const createWorkerHarness = ({ fetchImpl, instantiateImpl }) =>
+  createWorkerSandbox({
+    fetchImpl,
+    instantiateImpl,
+    perfNow: () => performance.now(),
+    clonePosted: true
   })
-  let nextPtr = 4096
-  let lastJson = new Uint8Array(0)
-  const writeJson = (obj) => {
-    lastJson = new TextEncoder().encode(typeof obj === 'string' ? obj : JSON.stringify(obj))
-    new Uint8Array(mem.buffer, 512, lastJson.length).set(lastJson)
-  }
-  const exports = {
-    memory: mem,
-    pt_alloc: (size) => {
-      const p = nextPtr
-      nextPtr += Math.max(64, size)
-      return p
-    },
-    pt_free: () => {},
-    pt_abi_json: () => {
-      writeJson(abiJson)
-    },
-    pt_step_slot_ptr: () => 256,
-    pt_json_ptr: () => 512,
-    pt_json_len: () => lastJson.length,
-    pt_cache_clear_all: () => {},
-    pt_cache_put_head: () => {},
-    pt_cache_alloc_block: (_idx, size) => exports.pt_alloc(size),
-    pt_cache_commit_block: () => -1,
-    pt_cache_put_block: () => -1,
-    pt_cache_set_partial: () => {},
-    pt_cache_reset_stream: () => {},
-    pt_cache_take_read_req: () => 0,
-    pt_ctrl_apply_clock: () => {},
-    pt_ctrl_media_time: () => 0,
-    pt_ctrl_buffered_ahead: () => 0,
-    pt_open: () =>
-      onOpen
-        ? onOpen(writeJson)
-        : (writeJson({
-            tier,
-            needsFull: false,
-            duration: 10,
-            tracks: [],
-            defaultVideo: 0,
-            defaultAudio: -1
-          }),
-          0),
-    pt_configure: (...args) => (onConfigure ? onConfigure(writeJson, ...args) : 0),
-    pt_step_fast: (...args) => (onStepFast ? onStepFast(writeJson, ...args) : 0),
-    pt_step: () => 0,
-    pt_close: () => {}
-  }
-  return exports
-}
 
-function createWorkerHarness({ fetchImpl, instantiateImpl }) {
-  const workerSrc = readFileSync(new URL('../web/assets/player-worker.js', import.meta.url), 'utf8')
-  const posted = []
-  const selfObj = {
-    performance: { timeOrigin: 0, now: () => performance.now() },
-    postMessage: (msg) => posted.push(msg && typeof msg === 'object' ? { ...msg } : msg),
-    onmessage: null
-  }
-  const ctx = vm.createContext({
-    self: selfObj,
-    performance: selfObj.performance,
-    TextDecoder,
-    TextEncoder,
-    AbortController,
-    AbortSignal,
-    setTimeout,
-    clearTimeout,
-    setInterval,
-    clearInterval,
-    Uint8Array,
-    Float64Array,
-    Int32Array,
-    Uint32Array,
-    ArrayBuffer,
-    BigInt,
-    Map,
-    Promise,
-    Math,
-    Number,
-    JSON,
-    Error,
-    fetch: fetchImpl,
-    WebAssembly: {
-      RuntimeError: WebAssembly.RuntimeError,
-      instantiateStreaming: null,
-      instantiate: instantiateImpl
-    },
-    XMLHttpRequest: function MockXhr() {
-      this.open = () => {}
-      this.setRequestHeader = () => {}
-      this.send = () => {
-        this.status = 404
-        this.response = new ArrayBuffer(0)
-      }
-    }
-  })
-  vm.runInContext(workerSrc, ctx)
-  return { selfObj, posted }
-}
-
-const tick = (ms = 25) => new Promise((resolve) => setTimeout(resolve, ms))
+const tick = (ms = 25) => waitTick(ms)
 
 test('player-worker: automatic lite->full upgrade without re-fetching stream head, retry after HTTP 503, and trap self-healing', async () => {
   // 1) Lite returns needsFull on open -> upgrades to full without fetching stream URL a second time

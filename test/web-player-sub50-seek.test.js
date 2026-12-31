@@ -1,12 +1,10 @@
 // Regression invariants for sub-50 ms, zero-glitch 4K seeks across player-worker.js and src/ui.js.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import vm from 'node:vm'
 import { readFileSync } from 'node:fs'
+import vm from 'node:vm'
+import { WORKER_SRC, STREAM_BLOCK, createWorkerSandbox } from './helpers/web-player.mjs'
 import { page } from '../src/ui.js'
-
-const WORKER_SRC = readFileSync(new URL('../web/assets/player-worker.js', import.meta.url), 'utf8')
-const STREAM_BLOCK = 2 * 1024 * 1024
 
 function getMainScript() {
   const scripts = [...page.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map((m) => m[1])
@@ -40,7 +38,6 @@ function makeBuffered(ranges) {
 function loadWorkerSandbox({ fetchImpl, xhrFactory } = {}) {
   const mem = new WebAssembly.Memory({ initial: 64 })
   let allocPtr = 4096
-  const posted = []
   const partialCalls = []
   const appendCalls = []
   const blockInflight = new Map()
@@ -109,33 +106,9 @@ function loadWorkerSandbox({ fetchImpl, xhrFactory } = {}) {
     }
   }
 
-  const selfObj = {
-    performance: { timeOrigin: 0, now: () => 1000 },
-    postMessage: (m) => posted.push(m),
-    onmessage: null
-  }
-
-  const sandbox = {
-    self: selfObj,
-    performance: selfObj.performance,
-    TextDecoder,
-    TextEncoder,
-    Uint8Array,
-    Int32Array,
-    Uint32Array,
-    Float64Array,
-    ArrayBuffer,
-    BigInt,
-    Map,
-    Set,
-    Promise,
-    Math,
-    Number,
-    Boolean,
-    String,
-    Error,
-    AbortController,
-    fetch:
+  const { ctx: sandbox, selfObj, posted, evalInWorker } = createWorkerSandbox({
+    perfNow: () => 1000,
+    fetchImpl:
       fetchImpl ||
       (() =>
         Promise.resolve({
@@ -144,26 +117,26 @@ function loadWorkerSandbox({ fetchImpl, xhrFactory } = {}) {
           headers: { get: () => '' },
           arrayBuffer: async () => new ArrayBuffer(0)
         })),
-    XMLHttpRequest: xhrFactory || function () {},
-    WebAssembly: {
+    xhrFactory: xhrFactory || function () {},
+    webAssembly: {
       instantiate: async (_bytes, imp) => {
         importsObj = imp
         return { instance: { exports: wasmExports } }
       },
       RuntimeError: class extends Error {}
     },
-    setTimeout: (fn, ms) => {
-      const id = timers.length + 1
-      timers.push({ id, fn, ms, cleared: false })
-      return id
-    },
-    clearTimeout: (id) => {
-      const t = timers.find((x) => x.id === id)
-      if (t) t.cleared = true
+    ctxExtras: {
+      setTimeout: (fn, ms) => {
+        const id = timers.length + 1
+        timers.push({ id, fn, ms, cleared: false })
+        return id
+      },
+      clearTimeout: (id) => {
+        const t = timers.find((x) => x.id === id)
+        if (t) t.cleared = true
+      }
     }
-  }
-  vm.createContext(sandbox)
-  vm.runInContext(WORKER_SRC, sandbox)
+  })
   vm.runInContext(
     'activateWasm(__wasm); wasmFull = __wasm; closed = false; configured = true; streamingMode = true; streamUrl = "http://127.0.0.1/video.mkv"; streamLen = 100 * 1024 * 1024; activeSeq = 1;',
     Object.assign(sandbox, { __wasm: wasmExports })
@@ -185,7 +158,7 @@ function loadWorkerSandbox({ fetchImpl, xhrFactory } = {}) {
       hintRelPos = rel
     },
     getImports: () => importsObj,
-    evalInWorker: (code) => vm.runInContext(code, sandbox)
+    evalInWorker
   }
 }
 

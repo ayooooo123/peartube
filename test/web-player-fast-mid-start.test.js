@@ -1,50 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import vm from 'node:vm'
+import { createWorkerSandbox as makeSandbox } from './helpers/web-player.mjs'
 
-const WORKER_SRC = readFileSync(new URL('../web/assets/player-worker.js', import.meta.url), 'utf8')
-
-function createWorkerSandbox (overrides = {}) {
-  const selfObj = {
-    performance: { timeOrigin: 0, now: () => 1000 },
-    postMessage: () => {},
-    onmessage: null
-  }
-  const ctx = vm.createContext({
-    self: selfObj,
-    performance: selfObj.performance,
-    TextDecoder,
-    TextEncoder,
-    AbortController,
-    AbortSignal,
-    setTimeout,
-    clearTimeout,
-    setInterval,
-    clearInterval,
-    Uint8Array,
-    Uint8ClampedArray,
-    Uint32Array,
-    Int32Array,
-    Float64Array,
-    ArrayBuffer,
-    DataView,
-    BigInt,
-    Map,
-    Set,
-    Promise,
-    Math,
-    Number,
-    JSON,
-    Error,
-    fetch: async () => ({ ok: false, status: 404 }),
-    WebAssembly,
-    XMLHttpRequest: function MockXhr () {},
-    ...overrides
-  })
-  vm.runInContext(WORKER_SRC, ctx)
-  return (code) => vm.runInContext(code, ctx)
-}
+const createWorkerSandbox = (overrides = {}) =>
+  makeSandbox({ perfNow: () => 1000, ctxExtras: overrides }).evalInWorker
 
 function mp4Box (type, body) {
   const hdr = Buffer.alloc(8)

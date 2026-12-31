@@ -4,11 +4,9 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
-import b4a from 'b4a'
-import { encodeId, encodeUint, encodeVintSize } from '../src/virtual-webm.js'
+import { WORKER_SRC, tinyVp8Mkv } from './helpers/web-player.mjs'
 
 const SHIM_SRC = readFileSync(new URL('../web/demo/local-worker.js', import.meta.url), 'utf8')
-const WORKER_SRC = readFileSync(new URL('../web/assets/player-worker.js', import.meta.url), 'utf8')
 const LITE_WASM = readFileSync(new URL('../web/assets/peartube_web_lite.wasm', import.meta.url))
 
 function makeSlowBlob(bytes, onPull) {
@@ -363,44 +361,6 @@ test('local-worker sync XHR fences fileGen between open() and send(), handles 20
   assert.equal(nativeXhrCalls.length, 1)
   assert.equal(nativeXhrCalls[0].headers.Range, 'bytes=0-100')
 })
-
-function tinyVp8Mkv() {
-  const el = (id, payload) =>
-    b4a.concat([encodeId(id), encodeVintSize(payload.byteLength), payload])
-  const str = (s) => b4a.from(s, 'utf8')
-  const f64 = (v) => {
-    const b = b4a.alloc(8)
-    new DataView(b.buffer, b.byteOffset, 8).setFloat64(0, v)
-    return b
-  }
-  const ebml = el(
-    0x1a45dfa3,
-    b4a.concat([el(0x4286, encodeUint(1)), el(0x4282, str('matroska')), el(0x4287, encodeUint(4))])
-  )
-  const info = el(
-    0x1549a966,
-    b4a.concat([el(0x2ad7b1, encodeUint(1_000_000)), el(0x4489, f64(2000))])
-  )
-  const video = el(0xe0, b4a.concat([el(0xb0, encodeUint(16)), el(0xba, encodeUint(16))]))
-  const track = el(
-    0xae,
-    b4a.concat([
-      el(0xd7, encodeUint(1)),
-      el(0x73c5, encodeUint(1)),
-      el(0x83, encodeUint(1)),
-      el(0x86, str('V_VP8')),
-      video
-    ])
-  )
-  const frame = b4a.from([0x9d, 0x01, 0x2a, 0x10, 0x00, 0x10, 0x00])
-  const block = el(
-    0xa3,
-    b4a.concat([b4a.from([0x81, 0x00, 0x00, 0x80]), b4a.from([0x10, 0x02, 0x00]), frame])
-  )
-  const cluster = el(0x1f43b675, b4a.concat([el(0xe7, encodeUint(0)), block]))
-  const segment = el(0x18538067, b4a.concat([info, el(0x1654ae6b, track), cluster]))
-  return b4a.concat([ebml, segment])
-}
 
 test('local-worker shim + real player-worker.js opens a local MKV File in peartube_web_lite.wasm', async () => {
   const mkv = tinyVp8Mkv()

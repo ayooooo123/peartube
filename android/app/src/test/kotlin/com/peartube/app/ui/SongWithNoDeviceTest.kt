@@ -163,6 +163,7 @@ class SongWithNoDeviceTest {
             return when (method) {
                 "status", "start" -> JSONObject()
                 "identity" -> JSONObject().put("channel", account ?: throw WorkerException("no account in this test"))
+                "openUri" -> JSONObject().put("action", "watch").put("entry", foundById.single())
                 "search" -> if (!holdLists) JSONArray(if (params.isNull("id")) library else library + foundById) else {
                     heldLists += continuation
                     COROUTINE_SUSPENDED
@@ -174,7 +175,7 @@ class SongWithNoDeviceTest {
         companion object {
             @Volatile var library: List<JSONObject> = emptyList()
 
-            /** Files that only a search for their id finds: the full list does not hold them. */
+            /** Files that only a search for their id or a watch link finds: the full list does not hold them. */
             @Volatile var foundById: List<JSONObject> = emptyList()
             val calls = CopyOnWriteArrayList<String>()
             @Volatile var account: String? = null
@@ -445,6 +446,19 @@ class SongWithNoDeviceTest {
         await("the player asks for the file under its other key") { opened.last() == "copy-2" }
         await("the song fails", seconds = 40, speed = 5) { model.musicState.value.error != null }
         assertEquals("the reason names no device", "Could not read this song in time", model.musicState.value.error)
+    }
+
+    @Test fun aSongFromALinkWhoseLookupHasNoTimePlaysAgain() {
+        holders += "A-2"
+        start(notLookedUp(1))
+        Engine.foundById = listOf(nobodyHasItUntimed(2).put("source", "elsewhere"))
+        model.openUriOrKey("peartube://watch/song-2")
+        await("the song from the link plays") { playing("A-2") }
+        while (model.musicState.value.repeat != RepeatMode.All) model.music.cycleRepeat()
+        model.music.next()
+        val said = listOf(model.notice.value, model.musicState.value.error)
+        assertFalse("Next does not say that nobody has the song", noneLeft in said)
+        await("the song plays again") { opened == listOf("A-2", "A-2") && playing("A-2") }
     }
 
     @Test fun aSongThatNobodyHasKeepsItsPlaceInTheLibrary() {

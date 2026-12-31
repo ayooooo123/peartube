@@ -6667,7 +6667,7 @@ class AppModel(private val app: Application) {
                     // The worklet only parsed the link: no node is running, so start one, whatever was followed before.
                     if (status.value == null) starts.trySend(next)
                 }
-                res.entry?.let { entry ->
+                res.entry?.let { noDevice.shown(listOf(it)).single() }?.let { entry ->
                     val isAudioTrack = !entry.id.startsWith("imdb:") && (
                         entry.season != null ||
                             entry.music != null ||

@@ -25,12 +25,23 @@ import {
   streamCoreRange
 } from './migrate-helpers.js'
 import { readsStorageFormat } from './storage-format.js'
+import { closeQuiet, logQuiet } from './runtime-guards.js'
 import { logger } from '#logger'
 
-// Space a copy leaves free: the store still needs room for its log and its compaction.
 const COPY_FREE_MARGIN = 512 * 1024 * 1024
 
-// `own`: this device made the channel. An older build also kept the channel of another person under `tracker`.
+async function withNamespaceCore(store, nsName, coreOpts, fn) {
+  const ns = store.namespace(nsName)
+  const core = ns.get(coreOpts)
+  try {
+    await core.ready()
+    return await fn(core)
+  } finally {
+    await closeQuiet(core, 'migrate probe core close failed:')
+    await closeQuiet(ns, 'migrate probe namespace close failed:')
+  }
+}
+
 async function discoverCandidateChannels(store, foundedKeys, primaryKey) {
   const found = []
   const seen = new Set()
@@ -43,40 +54,27 @@ async function discoverCandidateChannels(store, foundedKeys, primaryKey) {
   for (const foundedHex of foundedKeys) {
     if (!HEX64.test(foundedHex) || foundedHex === primaryKey || seen.has(foundedHex)) continue
     for (const nsName of ['tracker', `channel:${foundedHex}`]) {
-      const ns = store.namespace(nsName)
-      const core = ns.get({ key: b4a.from(foundedHex, 'hex'), active: false })
-      try {
-        await core.ready()
-        if (core.length > 0) add(nsName, foundedHex)
-      } finally {
-        await core.close().catch(() => {})
-        await ns.close().catch(() => {})
-      }
+      await withNamespaceCore(
+        store,
+        nsName,
+        { key: b4a.from(foundedHex, 'hex'), active: false },
+        (core) => {
+          if (core.length > 0) add(nsName, foundedHex)
+        }
+      )
       if (seen.has(foundedHex)) break
     }
   }
 
-  const legacyNs = store.namespace('tracker')
-  const probe = legacyNs.get({ name: 'local', active: false })
-  try {
-    await probe.ready()
+  await withNamespaceCore(store, 'tracker', { name: 'local', active: false }, async (probe) => {
     const ref = await probe.getUserData('referrer')
     if (ref) add('tracker', b4a.toString(ref, 'hex'), b4a.equals(ref, probe.key))
     else if (probe.length > 0) add('tracker', b4a.toString(probe.key, 'hex'))
-  } finally {
-    await probe.close().catch(() => {})
-    await legacyNs.close().catch(() => {})
-  }
+  })
 
-  const guestNs = store.namespace('channel:guest')
-  const guestProbe = guestNs.get({ name: 'local', active: false })
-  try {
-    await guestProbe.ready()
-    if (guestProbe.length > 0) add('channel:guest', b4a.toString(guestProbe.key, 'hex'))
-  } finally {
-    await guestProbe.close().catch(() => {})
-    await guestNs.close().catch(() => {})
-  }
+  await withNamespaceCore(store, 'channel:guest', { name: 'local', active: false }, (probe) => {
+    if (probe.length > 0) add('channel:guest', b4a.toString(probe.key, 'hex'))
+  })
 
   return found
 }
@@ -104,8 +102,8 @@ async function readChannelAnnounces(store, nsName, keyHex) {
     await bee.ready()
     return await viewAnnounces(bee)
   } finally {
-    await bee.close().catch(() => {})
-    await ns.close().catch(() => {})
+    await closeQuiet(bee, 'migrate channel bee close failed:')
+    await closeQuiet(ns, 'migrate channel namespace close failed:')
   }
 }
 
@@ -220,13 +218,13 @@ async function copyEntryFromLegacyStore(ctx, oldStore, op) {
       await bad
         .ready()
         .then(() => bad.purge())
-        .catch(() => bad.close().catch(() => {}))
+        .catch(() => closeQuiet(bad, 'migrate bad blob close failed:'))
       return null
     }
     await ctx.channel.append(newOp)
     return newOp
   } finally {
-    await core.close().catch(() => {})
+    await closeQuiet(core, 'migrate legacy core close failed:')
   }
 }
 
@@ -430,7 +428,7 @@ async function cleanupGhostSources(ctx, migratedChannels) {
   const cleaned = []
   let accountRaw = null
   if (!ctx.identity.isVaultLocked() && ctx.identity.idVault) {
-    const st = await ctx.account.state().catch(() => null)
+    const st = await ctx.account.state().catch(logQuiet('migrate account.state failed:', null))
     accountRaw = st?.raw || null
   }
   const followed = new Set(ctx.sources.listSources().map((s) => s.key))
@@ -438,11 +436,11 @@ async function cleanupGhostSources(ctx, migratedChannels) {
     if (!HEX64.test(oldKey) || oldKey === ctx.channel.primaryKey) continue
     let removed = false
     if (followed.has(oldKey)) {
-      await ctx.sources.removeSource(oldKey).catch(() => {})
+      await ctx.sources.removeSource(oldKey).catch(logQuiet('migrate removeSource failed:'))
       removed = true
     }
     if (accountRaw && Object.prototype.hasOwnProperty.call(accountRaw, `source:${oldKey}`)) {
-      await ctx.account.del(`source:${oldKey}`).catch(() => {})
+      await ctx.account.del(`source:${oldKey}`).catch(logQuiet('migrate account.del failed:'))
       removed = true
     }
     if (removed) cleaned.push(oldKey)

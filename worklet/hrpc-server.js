@@ -105,6 +105,19 @@ function failMediaRead(outStream, err) {
   outStream.destroy(err)
 }
 
+function withStreamAbort(outStream, fn) {
+  const ac = createAbortController()
+  const abort = () => ac.abort()
+  outStream.once('close', abort)
+  outStream.once('error', abort)
+  return Promise.resolve()
+    .then(() => fn(ac))
+    .finally(() => {
+      outStream.removeListener('close', abort)
+      outStream.removeListener('error', abort)
+    })
+}
+
 export function attachHrpcServer(stream, handlers) {
   const { workerMethods, getPeerCommands, getMediaSessions, onHostEvent } = handlers
 
@@ -118,40 +131,33 @@ export function attachHrpcServer(stream, handlers) {
 
   hrpc.onMediaRead(async (outStream) => {
     const req = outStream.data
-    // The reader gets the error. Without a listener it would also be uncaught, which the app gets as `fatal`.
     outStream.on('error', () => {})
     const media = getMediaSessions()
     if (!media) {
       failMediaRead(outStream, new Error('Media sessions not started'))
       return
     }
-    const ac = createAbortController()
-    const abort = () => ac.abort()
-    outStream.once('close', abort)
-    outStream.once('error', abort)
     // A reader that cancels without an error closes only the bare-rpc stream: `hrpc` does not pass that on.
     outStream.writeStream?.once('close', () => outStream.destroy())
     let writing = false
-    try {
-      await media.readStream(
-        req,
-        async (chunk) => {
-          writing = true
-          const ok = await writeStreamChunk(outStream, chunk)
-          writing = false
-          if (!ok) ac.abort()
-        },
-        ac.signal
-      )
-      // The engine closed the film while its reader is paused, so that chunk is lost: a clean end would hide it.
-      if (writing) failMediaRead(outStream, new Error('Unknown media handle'))
-      else if (!outStream.destroyed) outStream.end()
-    } catch (err) {
-      failMediaRead(outStream, err)
-    } finally {
-      outStream.removeListener('close', abort)
-      outStream.removeListener('error', abort)
-    }
+    await withStreamAbort(outStream, async (ac) => {
+      try {
+        await media.readStream(
+          req,
+          async (chunk) => {
+            writing = true
+            const ok = await writeStreamChunk(outStream, chunk)
+            writing = false
+            if (!ok) ac.abort()
+          },
+          ac.signal
+        )
+        if (writing) failMediaRead(outStream, new Error('Unknown media handle'))
+        else if (!outStream.destroyed) outStream.end()
+      } catch (err) {
+        failMediaRead(outStream, err)
+      }
+    })
   })
 
   hrpc.onMediaClose(async (req) => {
@@ -191,29 +197,24 @@ export function attachHrpcServer(stream, handlers) {
     }
     const method = req?.method || ''
     const params = req?.paramsJson ? JSON.parse(req.paramsJson) : {}
-    const ac = createAbortController()
-    const abort = () => ac.abort()
-    outStream.once('close', abort)
-    outStream.once('error', abort)
-    try {
-      await peer.dispatchStream(
-        method,
-        params,
-        async (item) => {
-          const encoded = b4a.from(JSON.stringify(item, wellFormed))
-          const ok = await writeStreamChunk(outStream, encoded)
-          if (!ok) ac.abort()
-        },
-        ac.signal
-      )
-      if (!outStream.destroyed) outStream.end()
-    } catch (err) {
-      if (!ac.signal.aborted) logger.event('warn', 'rpc', 'stream failed', { method, error: err })
-      if (!outStream.destroyed) outStream.destroy(err)
-    } finally {
-      outStream.removeListener('close', abort)
-      outStream.removeListener('error', abort)
-    }
+    await withStreamAbort(outStream, async (ac) => {
+      try {
+        await peer.dispatchStream(
+          method,
+          params,
+          async (item) => {
+            const encoded = b4a.from(JSON.stringify(item, wellFormed))
+            const ok = await writeStreamChunk(outStream, encoded)
+            if (!ok) ac.abort()
+          },
+          ac.signal
+        )
+        if (!outStream.destroyed) outStream.end()
+      } catch (err) {
+        if (!ac.signal.aborted) logger.event('warn', 'rpc', 'stream failed', { method, error: err })
+        if (!outStream.destroyed) outStream.destroy(err)
+      }
+    })
   })
 
   hrpc.onHostEvent((msg) => {
@@ -222,7 +223,7 @@ export function attachHrpcServer(stream, handlers) {
       try {
         payload = JSON.parse(msg.payloadJson)
       } catch (err) {
-        void err
+        logger.debug('hrpc onHostEvent payloadJson parse failed:', err?.message || err)
       }
     }
     onHostEvent?.({ event: msg?.name || '', ...payload })
@@ -235,7 +236,7 @@ export function attachHrpcServer(stream, handlers) {
         payloadJson: JSON.stringify(payload, wellFormed)
       })
     } catch (err) {
-      void err
+      logger.debug('hrpc sendEvent failed:', err?.message || err)
     }
   }
 
@@ -274,7 +275,7 @@ export function createProtocolBridge(channel, handlers) {
     try {
       msg = JSON.parse(line)
     } catch (err) {
-      void err
+      logger.debug('hrpc NDJSON parse failed:', err?.message || err)
       emitMessage({ event: 'fatal', error: 'Malformed message from app' })
       return
     }

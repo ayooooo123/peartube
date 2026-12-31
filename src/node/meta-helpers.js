@@ -18,6 +18,8 @@ import {
 } from '../meta-wire.js'
 import { fold, matches, rankTitle, words } from '../search-rank.js'
 import { applied } from './channel.js'
+import { closeQuiet, logQuiet } from './runtime-guards.js'
+import { logger } from '#logger'
 
 export const pad5 = (n) => String(n).padStart(5, '0')
 export const isRemovableKey = (k) =>
@@ -63,7 +65,7 @@ function tryDecodeShardOwner(rec) {
     const dec = decodeShardEntry(rec.value)
     return { writer: dec.writer, coreKey: dec.coreKey }
   } catch (err) {
-    void err
+    logger.debug('meta shard owner decode failed:', err?.message || err)
     return null
   }
 }
@@ -89,7 +91,7 @@ export function makeMetaApply(getChHex, hooks = null) {
         try {
           role = JSON.parse(b4a.toString(rec.value))?.role || ''
         } catch (err) {
-          void err
+          logger.debug('meta role JSON decode failed:', err?.message || err)
         }
       }
       roles.set(writer, role)
@@ -207,46 +209,45 @@ export function mirrorMetaLanding(ctx, src, changes, globalSeedFull) {
     if (prev?.hex === hex) continue
     const core = src.scopedNs.get({ key: b4a.from(hex, 'hex') })
     src.landedCores.set(name, { hex, core })
-    if (prev)
-      prev.core.close().catch((err) => {
-        void err
-      })
+    if (prev) closeQuiet(prev.core, 'meta landing prev core close failed:')
     core
       .ready()
       .then(() => core.download({ start: 0, end: -1 }))
-      .catch((err) => {
-        void err
-      })
+      .catch(logQuiet('meta landing download failed:'))
+  }
+}
+
+async function forEachMetaCoreRef(ctx, src, timeout, onCore) {
+  const opts = timeout ? { timeout } : undefined
+  try {
+    for await (const n of src.bee.view.createReadStream({
+      gte: b4a.from('shard/'),
+      lt: b4a.from('shard/\xff'),
+      ...opts
+    })) {
+      if (ctx.life.closing || src.closed) return
+      onCore(decodeShardEntry(n.value).coreKey)
+    }
+    const snapNode = await src.bee.view
+      .get(b4a.from('meta/searchSnapshot'), opts)
+      .catch(logQuiet('meta snapshot ref get failed:', null))
+    if (snapNode && !ctx.life.closing && !src.closed) {
+      onCore(decodeSearchSnapshot(snapNode.value).coreKey)
+    }
+  } catch (err) {
+    logger.debug('meta core ref scan failed:', err?.message || err)
   }
 }
 
 export async function registerKnownMetaCores(ctx, src) {
   if (ctx.life.closing || src.closed || !src.bee?.view?.head()?.length) return
   const scopeId = `meta:${src.key}`
-  try {
-    for await (const n of src.bee.view.createReadStream({
-      gte: b4a.from('shard/'),
-      lt: b4a.from('shard/\xff'),
-      timeout: 500
-    })) {
-      if (ctx.life.closing || src.closed) return
-      ctx.replication.registerKey(decodeShardEntry(n.value).coreKey, scopeId)
-    }
-    const snapNode = await src.bee.view
-      .get(b4a.from('meta/searchSnapshot'), { timeout: 500 })
-      .catch(() => null)
-    if (snapNode && !ctx.life.closing && !src.closed) {
-      ctx.replication.registerKey(decodeSearchSnapshot(snapNode.value).coreKey, scopeId)
-    }
-  } catch (err) {
-    void err
-  }
+  await forEachMetaCoreRef(ctx, src, 500, (coreKey) => ctx.replication.registerKey(coreKey, scopeId))
 }
 
 export async function seedMetaSource(ctx, src, globalSeedFull) {
   if (ctx.life.closing || src.closed || !(src.seedFull || globalSeedFull)) return
-  const seedCore = (coreKey) => {
-    if (ctx.life.closing || src.closed) return
+  await forEachMetaCoreRef(ctx, src, 0, (coreKey) => {
     ctx.replication.registerKey(coreKey, `meta:${src.key}`)
     if (src.seedCores.has(coreKey)) return
     const c = src.scopedNs.get({ key: b4a.from(coreKey, 'hex') })
@@ -255,24 +256,8 @@ export async function seedMetaSource(ctx, src, globalSeedFull) {
       .then(() => {
         if (!src.closed) return c.download({ start: 0, end: -1 })
       })
-      .catch((err) => {
-        void err
-      })
-  }
-  try {
-    for await (const n of src.bee.view.createReadStream({
-      gte: b4a.from('shard/'),
-      lt: b4a.from('shard/\xff')
-    })) {
-      if (ctx.life.closing || src.closed) return
-      seedCore(decodeShardEntry(n.value).coreKey)
-    }
-    const snapNode = await src.bee.view.get(b4a.from('meta/searchSnapshot'))
-    if (snapNode && !ctx.life.closing && !src.closed)
-      seedCore(decodeSearchSnapshot(snapNode.value).coreKey)
-  } catch (err) {
-    void err
-  }
+      .catch(logQuiet('meta seed core download failed:'))
+  })
 }
 
 // The index buckets (`idx/<kind>/<prefix>`) that can hold a title answering `query`. The mirror files a title under
@@ -328,15 +313,10 @@ export async function buildAndPublishSnapshot(
     await appendMeta(src, { type: 'setSnapshot', snapshot })
     const prevSnap = src.snapCache
     src.snapCache = { coreKey, bee: snapBee }
-    if (prevSnap && prevSnap.bee !== snapBee)
-      prevSnap.bee.close().catch((err) => {
-        void err
-      })
+    if (prevSnap && prevSnap.bee !== snapBee) closeQuiet(prevSnap.bee, 'meta prev snap close failed:')
     return snapshot
   } catch (err) {
-    await snapBee.close().catch((e) => {
-      void e
-    })
+    await closeQuiet(snapBee, 'meta snap close on error failed:')
     throw err
   }
 }
@@ -345,7 +325,7 @@ export async function openSnapshotBee(ctx, src, timeoutMs) {
   await applied(src.bee)
   const node = await src.bee.view
     .get(b4a.from('meta/searchSnapshot'), { timeout: timeoutMs })
-    .catch(() => null)
+    .catch(logQuiet('meta openSnapshotBee get failed:', null))
   if (!node) return null
   const snap = decodeSearchSnapshot(node.value)
   ctx.replication.registerKey(snap.coreKey, `meta:${src.key}`)
@@ -360,17 +340,12 @@ export async function openSnapshotBee(ctx, src, timeoutMs) {
         })
         await bee.ready()
         if (src.closed || ctx.life.closing) {
-          await bee.close().catch((err) => {
-            void err
-          })
+          await closeQuiet(bee, 'meta closed snap bee close failed:')
           return null
         }
         const prev = src.snapCache
         src.snapCache = { coreKey: snap.coreKey, bee }
-        if (prev && prev.bee !== bee)
-          prev.bee.close().catch((err) => {
-            void err
-          })
+        if (prev && prev.bee !== bee) closeQuiet(prev.bee, 'meta replaced snap bee close failed:')
         return bee
       })()
       src.snapOpening = { coreKey: snap.coreKey, promise }
@@ -383,9 +358,9 @@ export async function openSnapshotBee(ctx, src, timeoutMs) {
   const bee = src.snapCache?.bee
   if (!bee) return null
   if (bee.core.length === 0) {
-    await withTimeout(bee.core.update({ wait: true }), timeoutMs).catch((err) => {
-      void err
-    })
+    await withTimeout(bee.core.update({ wait: true }), timeoutMs).catch(
+      logQuiet('meta snap core update timed out:')
+    )
     bee.update()
   }
   return bee.core.length > 0 ? bee : null
@@ -403,7 +378,7 @@ export async function querySnapshotList(ctx, sources, { kind, slug, timeoutMs })
     if (!snapBee) continue
     const node = await snapBee
       .get(b4a.from(`list/${k}/${s}`), { timeout: timeoutMs })
-      .catch(() => null)
+      .catch(logQuiet('meta snapshot list get failed:', null))
     if (!node) continue
     const list = decodeList(node.value)
     const cards = []
@@ -413,7 +388,7 @@ export async function querySnapshotList(ctx, sources, { kind, slug, timeoutMs })
         chunk.map(async (id) => {
           const n = await src.bee.view
             .get(b4a.from(`card/${id}`), { timeout: timeoutMs })
-            .catch(() => null)
+            .catch(logQuiet('meta list card get failed:', null))
           return n ? { ...decodeCard(n.value), source: src.key } : null
         })
       )
@@ -424,7 +399,6 @@ export async function querySnapshotList(ctx, sources, { kind, slug, timeoutMs })
   return null
 }
 
-// One source's bucket hits for `prefixes` × `kinds` that answer query words `ws`, each with its kind and source.
 async function searchSourceBuckets(ctx, src, { kinds, prefixes, ws, timeoutMs }) {
   const snapBee = await openSnapshotBee(ctx, src, timeoutMs)
   if (!snapBee) return []
@@ -435,7 +409,7 @@ async function searchSourceBuckets(ctx, src, { kinds, prefixes, ws, timeoutMs })
         snapBee
           .get(b4a.from(`idx/${curKind}/${pfx}`), { timeout: timeoutMs })
           .then((node) => (node ? { kind: curKind, bucket: decodeIndexBucket(node.value) } : null))
-          .catch(() => null)
+          .catch(logQuiet('meta bucket get failed:', null))
       )
     }
   }
@@ -450,9 +424,6 @@ async function searchSourceBuckets(ctx, src, { kinds, prefixes, ws, timeoutMs })
   return out
 }
 
-// Sources are read at once, each for at most `timeoutMs`. Once one has answered with hits, the rest get `graceMs`
-// more, so a slow or unreachable source never holds back the titles a fast one already has. Hits rank by
-// rankTitle() (exact title first; the title's year counts) before the limit cuts, then by the mirror's score.
 export async function querySnapshotSearch(
   ctx,
   sources,
@@ -476,7 +447,7 @@ export async function querySnapshotSearch(
     if (!left) return done()
     for (const src of sources.values()) {
       withTimeout(searchSourceBuckets(ctx, src, { kinds, prefixes, ws, timeoutMs }), timeoutMs)
-        .catch(() => [])
+        .catch(logQuiet('meta snapshot search failed:', []))
         .then((hits) => {
           for (const hit of hits) {
             if (byId.has(hit.id)) continue

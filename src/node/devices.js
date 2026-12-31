@@ -1,12 +1,33 @@
 import b4a from 'b4a'
 import { HEX64, cleanText } from '../protocol.js'
+import { logQuiet } from './runtime-guards.js'
+import { logger } from '#logger'
+
+const hasUnlockedAccount = (ctx) =>
+  Boolean(ctx.account && !ctx.identity.isVaultLocked() && ctx.identity.idVault)
+
+async function resolveAccountWriterKey(ctx, wHex, includeSelf = false) {
+  if (!hasUnlockedAccount(ctx)) return ''
+  const existing = await ctx.account
+    .get(`device:${wHex}`)
+    .catch(logQuiet('devices account.get failed:', null))
+  let accKey = existing?.value?.accountWriterKey || ''
+  if (!accKey && includeSelf && wHex === b4a.toString(ctx.channel.channel.local.key, 'hex')) {
+    accKey = ctx.account.localWriterKey?.() || ''
+  }
+  if (!accKey && wHex === ctx.channel.primaryKey) {
+    accKey = ctx.identity.idVault?.accountKey || ''
+  }
+  return accKey
+}
 
 async function readAccountDevices(ctx) {
-  if (!ctx.account || ctx.identity.isVaultLocked() || !ctx.identity.idVault) return {}
+  if (!hasUnlockedAccount(ctx)) return {}
   try {
     const st = await ctx.account.state()
     return st?.devices && typeof st.devices === 'object' ? st.devices : {}
-  } catch {
+  } catch (err) {
+    logger.debug('devices account.state failed:', err?.message || err)
     return {}
   }
 }
@@ -20,12 +41,14 @@ export async function overlayDeviceNames(ctx, writers) {
 }
 
 export async function recordSelfDeviceLink(ctx, preferredName = '') {
-  if (!ctx.account || ctx.identity.isVaultLocked() || !ctx.identity.idVault) return
+  if (!hasUnlockedAccount(ctx)) return
   try {
     const selfChannel = b4a.toString(ctx.channel.channel.local.key, 'hex')
     const selfAccount = ctx.account.localWriterKey?.() || ''
     if (!HEX64.test(selfChannel) || !HEX64.test(selfAccount)) return
-    const existing = await ctx.account.get(`device:${selfChannel}`).catch(() => null)
+    const existing = await ctx.account
+      .get(`device:${selfChannel}`)
+      .catch(logQuiet('devices self link get failed:', null))
     const curVal = existing?.value || null
     const cleanPref = cleanText(preferredName)
     const nextName = curVal?.name || cleanPref
@@ -37,7 +60,7 @@ export async function recordSelfDeviceLink(ctx, preferredName = '') {
       updatedAt: Date.now()
     })
   } catch (err) {
-    void err
+    logger.debug('devices recordSelfDeviceLink failed:', err?.message || err)
   }
 }
 
@@ -56,15 +79,7 @@ export async function renameDevice(ctx, writerKey, name) {
     ctx.account && (ctx.identity.idVault || ctx.identity.isVaultConfigured())
   )
   if (canUseAccount) {
-    let accKey = ''
-    if (!ctx.identity.isVaultLocked() && ctx.identity.idVault) {
-      const existing = await ctx.account.get(`device:${wHex}`).catch(() => null)
-      accKey = existing?.value?.accountWriterKey || ''
-      const selfChannel = b4a.toString(ctx.channel.channel.local.key, 'hex')
-      if (!accKey && wHex === selfChannel) accKey = ctx.account.localWriterKey?.() || ''
-      if (!accKey && wHex === ctx.channel.primaryKey)
-        accKey = ctx.identity.idVault?.accountKey || ''
-    }
+    const accKey = await resolveAccountWriterKey(ctx, wHex, true)
     await ctx.account.put(`device:${wHex}`, {
       key: wHex,
       name: clean,
@@ -82,21 +97,15 @@ export async function renameDevice(ctx, writerKey, name) {
   return { renamed: true, writer: wHex, alias: clean }
 }
 
-// renameDevice reads a writer's role (or the account's record of the device) and writes it again:
-// beside a revokeDevice of the same writer, that write could land after the revoke and bring the
-// writer back, and beside a grantWriter that changes the role, it could grant the old role back.
-// The order starts each call once the one requested before it ended.
 function createWriterOrder() {
   let turn = Promise.resolve()
   return (fn) => {
     const next = turn.then(fn)
-    turn = next.catch(() => {})
+    turn = next.catch(logQuiet('devices writer order queue failed:'))
     return next
   }
 }
 
-// The node's writer changes, each in the writer order (`inWriterOrder`, which the pairing's grant
-// takes too).
 export function createWriterChanges(ctx) {
   const inWriterOrder = createWriterOrder()
   return {
@@ -112,20 +121,13 @@ export async function revokeDevice(ctx, writerKey, opts = {}) {
     .trim()
     .toLowerCase()
   if (!HEX64.test(wHex)) throw new Error('Writer key must be 64 hex characters')
-  let accWriterKey = ''
-  if (ctx.account && !ctx.identity.isVaultLocked() && ctx.identity.idVault) {
-    const existing = await ctx.account.get(`device:${wHex}`).catch(() => null)
-    accWriterKey = existing?.value?.accountWriterKey || ''
-    if (!accWriterKey && wHex === ctx.channel.primaryKey) {
-      accWriterKey = ctx.identity.idVault?.accountKey || ''
-    }
-  }
+  const accWriterKey = await resolveAccountWriterKey(ctx, wHex, false)
   const res = await ctx.channel.revokeWriter(wHex, opts)
-  if (ctx.account && !ctx.identity.isVaultLocked() && ctx.identity.idVault) {
+  if (hasUnlockedAccount(ctx)) {
     if (HEX64.test(accWriterKey)) {
-      await ctx.account.revokeWriter(accWriterKey).catch(() => {})
+      await ctx.account.revokeWriter(accWriterKey).catch(logQuiet('devices account revoke failed:'))
     }
-    await ctx.account.del(`device:${wHex}`).catch(() => {})
+    await ctx.account.del(`device:${wHex}`).catch(logQuiet('devices account del failed:'))
   }
   ctx.update()
   return res

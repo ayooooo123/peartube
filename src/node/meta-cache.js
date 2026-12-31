@@ -44,15 +44,21 @@ function createLruFileStore(dir, ext, { maxEntries = 0, maxBytes: initialMaxByte
   let tmpSeq = 0
   const fileFor = (h) => join(dir, `${h}${ext}`)
 
+  function unlinkQuiet(path, label) {
+    try {
+      unlinkSync(path)
+      return true
+    } catch (err) {
+      if (err?.code !== 'ENOENT') logger.debug(label, err?.code || err?.message || err)
+      return false
+    }
+  }
+
   function dropHash(h) {
     const sz = index.get(h) || 0
     index.delete(h)
     totalBytes = Math.max(0, totalBytes - sz)
-    try {
-      unlinkSync(fileFor(h))
-    } catch (err) {
-      void err
-    }
+    unlinkQuiet(fileFor(h), 'meta-cache dropHash unlink failed:')
   }
 
   function evict() {
@@ -71,11 +77,7 @@ function createLruFileStore(dir, ext, { maxEntries = 0, maxBytes: initialMaxByte
     const entries = []
     for (const name of readdirSync(dir)) {
       if (name.includes('.tmp.')) {
-        try {
-          unlinkSync(join(dir, name))
-        } catch (err) {
-          void err
-        }
+        unlinkQuiet(join(dir, name), 'meta-cache tmp cleanup failed:')
         continue
       }
       if (!name.endsWith(ext)) continue
@@ -85,7 +87,7 @@ function createLruFileStore(dir, ext, { maxEntries = 0, maxBytes: initialMaxByte
         const st = statSync(join(dir, name))
         if (st.isFile()) entries.push({ h, size: st.size, mtimeMs: st.mtimeMs })
       } catch (err) {
-        void err
+        logger.debug('meta-cache init stat failed:', err?.message || err)
       }
     }
     entries.sort((a, b) => a.mtimeMs - b.mtimeMs)
@@ -95,7 +97,7 @@ function createLruFileStore(dir, ext, { maxEntries = 0, maxBytes: initialMaxByte
     }
     evict()
   } catch (err) {
-    void err
+    if (err?.code !== 'ENOENT') logger.debug('meta-cache init scan failed:', err?.message || err)
   }
 
   function touch(h, sz) {
@@ -111,7 +113,7 @@ function createLruFileStore(dir, ext, { maxEntries = 0, maxBytes: initialMaxByte
     try {
       return readFileSync(fileFor(h))
     } catch (err) {
-      void err
+      if (err?.code !== 'ENOENT') logger.debug('meta-cache read failed:', err?.message || err)
       return null
     }
   }
@@ -125,12 +127,8 @@ function createLruFileStore(dir, ext, { maxEntries = 0, maxBytes: initialMaxByte
       touch(h, payload.byteLength)
       evict()
     } catch (err) {
-      void err
-      try {
-        unlinkSync(tmpPath)
-      } catch (e) {
-        void e
-      }
+      logger.debug('meta-cache write failed:', err?.message || err)
+      unlinkQuiet(tmpPath, 'meta-cache tmp unlink failed:')
     }
   }
 
@@ -139,14 +137,7 @@ function createLruFileStore(dir, ext, { maxEntries = 0, maxBytes: initialMaxByte
     for (const h of [...index.keys()]) {
       const sz = index.get(h) || 0
       index.delete(h)
-      try {
-        unlinkSync(fileFor(h))
-        freed += sz
-      } catch (err) {
-        if (err?.code !== 'ENOENT') {
-          logger.debug('meta-cache clear unlink failed:', err?.code || err?.message || err)
-        }
-      }
+      if (unlinkQuiet(fileFor(h), 'meta-cache clear unlink failed:')) freed += sz
     }
     totalBytes = 0
     return freed
@@ -255,7 +246,7 @@ function createRecordDiskCache(
       store.touch(h, raw.byteLength)
       return rec
     } catch (err) {
-      void err
+      logger.debug('meta-cache record decode failed, evicting:', err?.message || err)
       store.remove(h)
       return null
     }

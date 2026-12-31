@@ -90,6 +90,15 @@ export function rememberLegacyDirs(target, peerStorage, extraDirs = []) {
   return target
 }
 
+async function recoverLegacyIntoPeerApi(peerApi, dirs) {
+  try {
+    return Boolean(await peerApi.state?.external?.recoverFromLegacyStorage?.(dirs))
+  } catch (err) {
+    console.error('Failed to recover legacy external providers:', err?.message || err)
+    return false
+  }
+}
+
 export async function recoverExternalLegacyDirs({
   peerApi,
   castStorage,
@@ -105,12 +114,7 @@ export async function recoverExternalLegacyDirs({
     castPeerStorage,
     ...extraLegacyDirs
   ])
-  try {
-    return Boolean(await peerApi.state?.external?.recoverFromLegacyStorage?.(dirs))
-  } catch (err) {
-    console.error('Failed to recover legacy external providers:', err?.message || err)
-    return false
-  }
+  return recoverLegacyIntoPeerApi(peerApi, dirs)
 }
 
 export async function openOrRecoverPeerApi({
@@ -137,11 +141,7 @@ export async function openOrRecoverPeerApi({
     [storage, castPeerStorage, ...extraLegacyDirs]
   )
   if (peerApi) {
-    try {
-      await peerApi.state?.external?.recoverFromLegacyStorage?.(legacyExternalStorageDirs)
-    } catch (err) {
-      console.error('Failed to recover legacy external providers:', err?.message || err)
-    }
+    await recoverLegacyIntoPeerApi(peerApi, legacyExternalStorageDirs)
     return peerApi
   }
   return openPeerApi({
@@ -163,7 +163,7 @@ export function createQueue() {
   let turn = Promise.resolve()
   const run = (fn) => {
     const next = turn.then(fn)
-    turn = next.catch(() => {})
+    turn = next.catch((err) => logger.debug('worklet queue item failed:', err?.message || err))
     return next
   }
   run.idle = () => turn

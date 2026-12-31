@@ -2,6 +2,7 @@ import c from 'compact-encoding'
 import b4a from 'b4a'
 import { ART_MIMES, ART_MIME_CODES, MAX_ART_BYTES, artHashHex } from './meta-wire.js'
 import { sniffArtHeader } from './meta-image.js'
+import { logger } from '#logger'
 
 export const META_QUERY_PROTOCOL = 'peartube/meta-query/v1'
 export const META_QUERY_VER = 1
@@ -17,18 +18,21 @@ export const STATUS_BAD = 3
 const MAX_REQ_BYTES = 512
 const EMPTY_BUF = b4a.alloc(0)
 
-export function encodeMetaReq(reqId, kind, key) {
+function encodeTuple(fields) {
   const s = c.state()
-  c.uint8.preencode(s, META_QUERY_VER)
-  c.uint32.preencode(s, reqId)
-  c.uint8.preencode(s, kind)
-  c.utf8.preencode(s, key)
+  for (const [enc, val] of fields) enc.preencode(s, val)
   s.buffer = b4a.alloc(s.end)
-  c.uint8.encode(s, META_QUERY_VER)
-  c.uint32.encode(s, reqId)
-  c.uint8.encode(s, kind)
-  c.utf8.encode(s, key)
+  for (const [enc, val] of fields) enc.encode(s, val)
   return s.buffer
+}
+
+export function encodeMetaReq(reqId, kind, key) {
+  return encodeTuple([
+    [c.uint8, META_QUERY_VER],
+    [c.uint32, reqId],
+    [c.uint8, kind],
+    [c.utf8, key]
+  ])
 }
 
 export function decodeMetaReq(buf) {
@@ -42,7 +46,7 @@ export function decodeMetaReq(buf) {
     const key = c.utf8.decode(s)
     return s.start === s.end ? { ver, reqId, kind, key } : null
   } catch (err) {
-    void err
+    logger.debug('meta-peer decodeMetaReq failed:', err?.message || err)
     return null
   }
 }
@@ -56,23 +60,15 @@ export function encodeMetaRes({
   payload = EMPTY_BUF
 }) {
   const data = b4a.isBuffer(payload) ? payload : EMPTY_BUF
-  const s = c.state()
-  c.uint8.preencode(s, META_QUERY_VER)
-  c.uint32.preencode(s, reqId)
-  c.uint8.preencode(s, status)
-  c.uint8.preencode(s, mime)
-  c.uint16.preencode(s, width)
-  c.uint16.preencode(s, height)
-  c.buffer.preencode(s, data)
-  s.buffer = b4a.alloc(s.end)
-  c.uint8.encode(s, META_QUERY_VER)
-  c.uint32.encode(s, reqId)
-  c.uint8.encode(s, status)
-  c.uint8.encode(s, mime)
-  c.uint16.encode(s, width)
-  c.uint16.encode(s, height)
-  c.buffer.encode(s, data)
-  return s.buffer
+  return encodeTuple([
+    [c.uint8, META_QUERY_VER],
+    [c.uint32, reqId],
+    [c.uint8, status],
+    [c.uint8, mime],
+    [c.uint16, width],
+    [c.uint16, height],
+    [c.buffer, data]
+  ])
 }
 
 export function decodeMetaRes(buf) {
@@ -89,7 +85,7 @@ export function decodeMetaRes(buf) {
     const payload = c.buffer.decode(s)
     return s.start === s.end ? { ver, reqId, status, mime, width, height, payload } : null
   } catch (err) {
-    void err
+    logger.debug('meta-peer decodeMetaRes failed:', err?.message || err)
     return null
   }
 }
@@ -99,7 +95,7 @@ export function peekReqId(buf) {
   try {
     return c.uint32.decode({ start: 1, end: 5, buffer: buf })
   } catch (err) {
-    void err
+    logger.debug('meta-peer peekReqId failed:', err?.message || err)
     return null
   }
 }
@@ -140,7 +136,7 @@ export function verifyPeerArtPayload(res, expectedHash) {
   try {
     actual = artHashHex(res.payload)
   } catch (err) {
-    void err
+    logger.debug('meta-peer artHashHex failed:', err?.message || err)
   }
   if (actual !== expectedHash) return null
   const sniffed = sniffArtHeader(res.payload)

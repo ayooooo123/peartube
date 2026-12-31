@@ -7,15 +7,12 @@ import { boundAdmission } from './admission.js'
 import { createChannelWriters } from './channel-writers.js'
 import { channelAppendSkip } from './dry-run.js'
 import { settleChannelFounder } from './founder.js'
+import { broadcastWakeupUpdate, closeQuiet, logQuiet, reconcileWriterCores } from './runtime-guards.js'
 import { logger } from '#logger'
 
-// Reads take a tracker's view as far as Autobee has applied it, waiting at most a second for more. A fresh
-// joiner of a large tracker takes minutes to catch up (V8 on a Mac: about two; a phone's QuickJS: far longer),
-// and starting, listing and playback must not wait that out: the list fills in as it applies, and Autobee's
-// update events redraw it. Writes and garbage collection still wait for the whole update.
 export function applied(bee) {
   const update = bee.update()
-  update.catch(() => {})
+  update.catch(logQuiet('channel applied update failed:'))
   let timer
   const wait = new Promise((resolve) => {
     timer = setTimeout(resolve, 1000)
@@ -94,7 +91,12 @@ export async function createChannel(ctx) {
   const scopedChNs = ctx.replication.scopeStore(chNs, initScope)
   const wakeup = ctx.replication.wakeupFor(initScope)
 
+  const VIEW_READ_TIMEOUT_MS = 5_000
+  const isViewUnavailable = (err) =>
+    err?.code === 'REQUEST_TIMEOUT' || err?.code === 'BLOCK_NOT_AVAILABLE'
   const writerCores = new Map()
+  let primaryKey = ''
+  let primaryScope = ''
   let channel = null
   let writerSync = Promise.resolve()
   const primaryApply = makeApply(() => b4a.toString(channel.key, 'hex'))
@@ -109,7 +111,9 @@ export async function createChannel(ctx) {
   let localIndexer = false
   async function refreshLocalIndexer() {
     if (ctx.life.closing || !channel?.local?.key || !channel.system) return
-    const info = await channel.system.get(channel.local.key).catch(() => null)
+    const info = await channel.system
+      .get(channel.local.key)
+      .catch(logQuiet('channel refreshLocalIndexer failed:', null))
     localIndexer = Boolean(
       info && !info.isRemoved && Math.max(info.weight || 0, info.maxWeight || 0) >= 2
     )
@@ -119,8 +123,8 @@ export async function createChannel(ctx) {
     apply: primaryApply,
     update: (view, changes) => {
       mirrorLanding(changes, b4a.toString(channel.key, 'hex'))
-      syncWriterCores().catch(() => {})
-      refreshLocalIndexer().catch(() => {})
+      syncWriterCores().catch(logQuiet('channel update syncWriterCores failed:'))
+      refreshLocalIndexer().catch(logQuiet('channel update refreshLocalIndexer failed:'))
       ctx.update()
     },
     optimistic: true,
@@ -139,15 +143,15 @@ export async function createChannel(ctx) {
   await refreshLocalIndexer()
   channel.on('writable', () => {
     logger.event('info', 'channel', 'writable')
-    refreshLocalIndexer().catch(() => {})
+    refreshLocalIndexer().catch(logQuiet('channel writable refreshLocalIndexer failed:'))
   })
   channel.on('unwritable', () => {
     logger.event('warn', 'channel', 'unwritable')
     localIndexer = false
   })
 
-  const primaryKey = b4a.toString(channel.key, 'hex')
-  const primaryScope = `channel:${primaryKey}`
+  primaryKey = b4a.toString(channel.key, 'hex')
+  primaryScope = `channel:${primaryKey}`
   if (initScope !== primaryScope) ctx.replication.renameScope(initScope, primaryScope)
   ctx.replication.registerTopic(channel.discoveryKey, primaryScope)
   let channelHasEntries = false
@@ -162,45 +166,25 @@ export async function createChannel(ctx) {
     !isGuest &&
     (explicitTracker || Boolean(targetKey) || initialSources.length === 0 || hasLocalOps)
 
-  const VIEW_READ_TIMEOUT_MS = 5_000
-  const isViewUnavailable = (err) =>
-    err?.code === 'REQUEST_TIMEOUT' || err?.code === 'BLOCK_NOT_AVAILABLE'
-
-  // Reconciles secondary writer cores straight from the authoritative `writer/*` view prefix so `apply` stays pure.
   function syncWriterCores() {
     const run = async () => {
-      if (ctx.life.closing || !channel) return
-      const wanted = new Set()
+      if (!primaryKey) return
       try {
-        for await (const n of channel.view.createReadStream({
-          gte: b4a.from('writer/'),
-          lt: b4a.from('writer/\xff'),
-          timeout: VIEW_READ_TIMEOUT_MS
-        })) {
-          const wHex = b4a.toString(n.key).slice(7)
-          if (HEX64.test(wHex) && wHex !== primaryKey) wanted.add(wHex)
-        }
+        await reconcileWriterCores({
+          bee: channel,
+          store: ctx.storage.store,
+          writerCores,
+          selfKey: primaryKey,
+          onOpen: (c) => ctx.replication.registerCore(c, primaryScope),
+          timeoutMs: VIEW_READ_TIMEOUT_MS,
+          isClosing: () => ctx.life.closing
+        })
       } catch (err) {
-        if (isViewUnavailable(err)) return
-        throw err
-      }
-      if (ctx.life.closing) return
-      for (const [hex, c] of [...writerCores]) {
-        if (!wanted.has(hex)) {
-          writerCores.delete(hex)
-          await c.close().catch(() => {})
-        }
-      }
-      for (const hex of wanted) {
-        if (writerCores.has(hex) || ctx.life.closing) continue
-        const c = ctx.storage.store.get({ key: b4a.from(hex, 'hex'), active: false })
-        ctx.replication.registerCore(c, primaryScope)
-        writerCores.set(hex, c)
-        await c.ready().catch(() => {})
+        if (!isViewUnavailable(err)) throw err
       }
     }
     const next = writerSync.then(run, run)
-    writerSync = next.catch(() => {})
+    writerSync = next.catch(logQuiet('channel syncWriterCores queue failed:'))
     return next
   }
 
@@ -282,20 +266,8 @@ export async function createChannel(ctx) {
     // could land with `dirty` still false and nothing would rescan — the owner waited out the whole
     // 120 s window in test/network.test.js and never saw the entry. The pool exists for thousands of
     // *followed* channels; this one is one channel, and correctness wins.
-    if (force) {
-      for (const session of ctx.replication.getWakeupSessions(primaryScope, channel.key, {
-        discoveryKey: channel.discoveryKey
-      })) {
-        try {
-          session.broadcastLookup()
-          // ast-grep-ignore: js-no-empty-catch -- wakeup broadcast is best-effort
-        } catch {}
-      }
-      await Promise.race([
-        channel.update().catch(() => {}),
-        new Promise((r) => setTimeout(r, 2_000))
-      ])
-    } else await applied(channel)
+    if (force) await broadcastWakeupUpdate(ctx, { scope: primaryScope, bee: channel })
+    else await applied(channel)
     let scan
     try {
       scan = await ctx.sources.scanChannelView(channel.view, primaryKey)
@@ -394,7 +366,9 @@ export async function createChannel(ctx) {
     const hasPrefix =
       key.startsWith(`channel:${primaryKey}/`) || key.startsWith(`tracker:${primaryKey}/`)
     const cleanKey = hasPrefix ? key.slice(primaryKey.length + 9) : key
-    const prev = await ctx.catalog.findEntry(cleanKey).catch(() => null)
+    const prev = await ctx.catalog
+      .findEntry(cleanKey)
+      .catch(logQuiet('channel remove findEntry failed:', null))
     await append({ type: 'remove', key: cleanKey })
     await ctx.blobs.gcUnreferencedSlotBlob(prev).catch((err) => {
       logger.warn('channel remove blob gc failed:', err?.message || err)
@@ -496,13 +470,15 @@ export async function createChannel(ctx) {
       for (const peer of session.peers) {
         try {
           session.announce(peer, hint)
-          // ast-grep-ignore: js-no-empty-catch -- wakeup announce is best-effort
-        } catch {}
+        } catch (err) {
+          logger.debug('channel wakeup announce failed:', err?.message || err)
+        }
       }
       try {
         session.broadcastLookup()
-        // ast-grep-ignore: js-no-empty-catch -- wakeup broadcast is best-effort
-      } catch {}
+      } catch (err) {
+        logger.debug('channel wakeup broadcastLookup failed:', err?.message || err)
+      }
     }
     ctx.update()
   }
@@ -518,7 +494,7 @@ export async function createChannel(ctx) {
 
   async function close() {
     unsubUnlock?.()
-    for (const wc of writerCores.values()) await wc.close().catch(() => {})
+    for (const wc of writerCores.values()) await closeQuiet(wc, 'channel writer core close failed:')
     writerCores.clear()
     await closeLandings()
     await channel.close()

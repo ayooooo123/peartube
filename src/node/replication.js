@@ -15,6 +15,7 @@ import {
   toHex
 } from './replication-scopes.js'
 import { createCoreHolds } from './core-holds.js'
+import { closeQuiet, logQuiet } from './runtime-guards.js'
 
 // Single-Corestore scoped replication: keeps ONE RocksDB Corestore while tracking which Hypercores and
 // ProtomuxWakeup topics belong to each scope (`channel:<hex>`, `watch:<hex>`, `meta:<hex>`, `search`).
@@ -69,8 +70,10 @@ export function createReplication(ctx) {
     registerDiscoveryKey(dk, scopeId)
   }
 
+  const isDead = (state) => !state || state.closed || state.conn.destroyed
+
   function attachCoreToConn(state, core) {
-    if (state.closed || state.conn.destroyed || core.closed || core.closing || !core.opened) return
+    if (isDead(state) || core.closed || core.closing || !core.opened) return
     core.replicate(state.stream)
   }
 
@@ -144,7 +147,7 @@ export function createReplication(ctx) {
     } else {
       core.ready().then(
         () => trackReadyCore(core, scopeId),
-        () => {}
+        logQuiet('replication registerCore ready failed:')
       )
     }
     return core
@@ -157,17 +160,17 @@ export function createReplication(ctx) {
   }
 
   function installWakeupRouter(state) {
-    if (state.closed || state.conn.destroyed) return
+    if (isDead(state)) return
     state.muxer.pair({ protocol: 'wakeup' }, (id) => onIncomingWakeup(state, id))
   }
 
   function attachWakeupScope(state, scopeId) {
-    if (state.closed || state.conn.destroyed || state.wakeupScopes.has(scopeId)) return
+    if (isDead(state) || state.wakeupScopes.has(scopeId)) return
     const wakeup = scopeWakeups.get(scopeId)
     if (!wakeup) return
     state.wakeupScopes.add(scopeId)
     const wire = () => {
-      if (state.closed || state.conn.destroyed) return
+      if (isDead(state)) return
       wakeup.addStream(state.stream)
       installWakeupRouter(state)
     }
@@ -313,16 +316,11 @@ export function createReplication(ctx) {
     const discHex = toHex(discoveryKey)
     if (holds.isHeld(discHex)) return
     const core = store.get({ discoveryKey, active: false, weak: true })
-    const opened = await holds.openUnheld(discHex, core.ready()).catch(() => false)
-    if (
-      !opened ||
-      ctx.life.closing ||
-      state.closed ||
-      state.conn.destroyed ||
-      store.closing ||
-      store.closed
-    ) {
-      await core.close().catch(() => {})
+    const opened = await holds
+      .openUnheld(discHex, core.ready())
+      .catch(logQuiet('replication openWeakCore ready failed:', false))
+    if (!opened || ctx.life.closing || isDead(state) || store.closing || store.closed) {
+      await closeQuiet(core, 'replication openWeakCore close failed:')
       return
     }
     attachCoreToConn(state, core)
@@ -341,7 +339,11 @@ export function createReplication(ctx) {
     for (const secStore of state.secondaryStores) {
       if (ctx.life.closing || state.closed || state.conn.destroyed) return
       if (secStore.closing || secStore.closed) continue
-      if (await secStore.storage?.hasCore?.(discoveryKey).catch(() => false)) {
+      if (
+        await secStore.storage
+          ?.hasCore?.(discoveryKey)
+          .catch(logQuiet('replication secondary hasCore failed:', false))
+      ) {
         await openWeakCore(secStore, state, discoveryKey)
       }
     }
@@ -380,18 +382,18 @@ export function createReplication(ctx) {
       strict: false,
       closed: false
     }
-    state.stream = Hypercore.createProtocolStream(conn, {
-      ondiscoverykey: (dk) => {
-        onDiscoveryKey(state, dk).catch(() => {})
-      }
-    })
+    const bindDiscovery = (label) =>
+      Hypercore.createProtocolStream(conn, {
+        ondiscoverykey: (dk) => {
+          onDiscoveryKey(state, dk).catch(logQuiet(label))
+        }
+      })
+    state.stream = bindDiscovery('replication onDiscoveryKey failed:')
     state.muxer = Hypercore.getProtocolMuxer(state.stream)
     conns.set(conn, state)
 
     const initial = scopesFromTopics(peerInfo?.topics)
-    if (initial.size > 0 && [...initial].every(isStrictScope)) {
-      state.strict = true
-    }
+    if (initial.size > 0 && [...initial].every(isStrictScope)) state.strict = true
     installWakeupRouter(state)
     for (const scopeId of initial) grantScope(state, scopeId)
 
@@ -400,23 +402,20 @@ export function createReplication(ctx) {
       conns.delete(conn)
       state.secondaryStores.clear()
       state.secondaryWakeups.clear()
-      for (const c of state.weakCores) c.close().catch(() => {})
+      for (const c of state.weakCores) closeQuiet(c, 'replication conn-close weakCore failed:')
       state.weakCores.clear()
     })
     return state.stream
   }
 
-  // Attaches an isolated secondary Corestore (e.g. authenticated Account Sync) onto an existing
-  // peer connection without letting `secondaryStore.replicate(conn)` or `secondaryWakeup.addStream`
-  // clobber the main Corestore's `hypercore/alpha` discoveryKey or `wakeup` Protomux routers.
   function attachSecondaryStore(conn, secondaryStore, secondaryWakeup = null) {
     const state = conns.get(conn)
-    if (!state || state.closed || conn.destroyed || !secondaryStore) return null
+    if (isDead(state) || !secondaryStore) return null
     state.secondaryStores.add(secondaryStore)
     const stream = secondaryStore.replicate(conn)
     Hypercore.createProtocolStream(conn, {
       ondiscoverykey: (dk) => {
-        onDiscoveryKey(state, dk).catch(() => {})
+        onDiscoveryKey(state, dk).catch(logQuiet('replication secondary onDiscoveryKey failed:'))
       }
     })
     if (secondaryWakeup) {
@@ -494,7 +493,7 @@ export function createReplication(ctx) {
       sess.ready().then(
         () => {
           if (ctx.life.closing || sess.closed || coreScopes.has(discHex)) {
-            sess.close().catch(() => {})
+            closeQuiet(sess, 'replication adHoc core close failed:')
             return
           }
           for (const state of conns.values()) {
@@ -503,7 +502,7 @@ export function createReplication(ctx) {
           }
         },
         () => {
-          sess.close().catch(() => {})
+          closeQuiet(sess, 'replication adHoc core ready-fail close failed:')
         }
       )
     })
@@ -512,13 +511,13 @@ export function createReplication(ctx) {
 
   function destroy() {
     ctx.storage.store.unwatch(onStoreWatch)
-    for (const c of adHocCores.values()) c.close().catch(() => {})
+    for (const c of adHocCores.values()) closeQuiet(c, 'replication destroy adHoc core failed:')
     adHocCores.clear()
     for (const w of scopeWakeups.values()) w.destroy()
     scopeWakeups.clear()
     for (const state of conns.values()) {
       state.closed = true
-      for (const c of state.weakCores) c.close().catch(() => {})
+      for (const c of state.weakCores) closeQuiet(c, 'replication destroy weakCore failed:')
       state.weakCores.clear()
     }
     conns.clear()

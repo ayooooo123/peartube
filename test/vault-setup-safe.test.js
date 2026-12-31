@@ -495,6 +495,16 @@ test('a setup with the same key replaces the slot of the same id, as adding a sl
   assert.equal(seedAfterRestart(dir, PASS), null)
 })
 
+test('an added slot without a wrapped key removes no slot', (t) => {
+  const { dir, identity } = openPlain(t)
+  identity.setupVault({ slot: { ...PASS, id: 'tv', kind: 'passphrase' } })
+  const before = identity.vaultStatus().slots
+  const added = identity.addVaultSlot({ id: 'tv', kind: 'keychain' })
+  assert.equal(seedAfterRestart(dir, PASS), SEED, 'the passphrase opens the vault after a restart')
+  assert.deepEqual(identity.vaultStatus().slots, before)
+  assert.deepEqual(added, before[0], 'the answer is the slot that is there')
+})
+
 test('setup keeps a vault.enc that it cannot read', (t) => {
   for (const text of ['', '{ "v": 1, "nonce": "cut off he', '{"v":2,"nonce":"","ct":""}']) {
     const { dir, identity } = openPlain(t)

@@ -144,8 +144,10 @@ class VaultKeyKeptTest {
                 notStarted = false
                 locked = false
                 val reply = JSONObject().put("status", status()).put("pending", JSONArray()).put("channel", "c".repeat(64))
-                late.forEach { it.resume(reply) }
+                // The app can send the next held call while this one gets its answer.
+                val held = late.toList()
                 late.clear()
+                held.forEach { it.resume(reply) }
             }
 
             fun status(): JSONObject {
@@ -562,8 +564,11 @@ class VaultKeyKeptTest {
         wipe()
         Engine.reset()
         phoneWithOldVault(locked = true)
-        Engine.notStarted = method == "start"
         val model = start()
+        // The app starts the engine by itself, without a key. The test must not hold that start.
+        until("the app starts the engine") { "start" in Engine.calls }
+        Engine.calls.clear()
+        Engine.notStarted = method == "start"
         model.inForeground = true
         model.vaultStatus.value = VaultStatus(configured = true, locked = true)
         Engine.holds = method
@@ -599,13 +604,16 @@ class VaultKeyKeptTest {
     }
 
     @Test
-    fun anUnlockThatEndsAfterTheScreenWentOffLeavesTheVaultLocked() {
-        listOf("vaultUnlock", "start").forEach { method ->
-            val model = unlockThatWaitsFor(method)
-            lockAndWait(model, ::screenGoesOff)
-            Engine.openLate()
-            assertStaysLocked("late $method", model)
-        }
+    fun anUnlockThatEndsAfterTheScreenWentOffLeavesTheVaultLocked() = assertLockWinsOver("vaultUnlock")
+
+    @Test
+    fun aStartWithTheKeyThatEndsAfterTheScreenWentOffLeavesTheVaultLocked() = assertLockWinsOver("start")
+
+    private fun assertLockWinsOver(method: String) {
+        val model = unlockThatWaitsFor(method)
+        lockAndWait(model, ::screenGoesOff)
+        Engine.openLate()
+        assertStaysLocked("late $method", model)
     }
 
     @Test
@@ -626,6 +634,19 @@ class VaultKeyKeptTest {
             Engine.openLate()
             assertStaysLocked(why, model)
         }
+    }
+
+    @Test
+    fun anUnlockThatEndsInTheBackgroundLocksAfterTenMinutes() {
+        val model = unlockThatWaitsFor("vaultUnlock")
+        model.inForeground = false
+        model.onBackground()
+        Engine.openLate()
+        until("the unlock ends") { !model.vaultBusy.value }
+        assertFalse("control: nothing locked it yet", model.vaultStatus.value.locked)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(DEFAULT_VAULT_AUTO_LOCK_GRACE_MS + 1_000))
+        assertTrue("the vault stays open in the background", model.vaultStatus.value.locked)
+        shutDown(model)
     }
 
     @Test

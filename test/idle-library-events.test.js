@@ -11,6 +11,7 @@ import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { createLan } from '../src/lan.js'
 import * as helpers from '../worklet/helpers.js'
+import { fastTimer } from './fast-timer.js'
 import { mdnsBus } from './mdns.js'
 import { spawnProductionWorklet } from './worklet-harness.js'
 
@@ -27,11 +28,11 @@ async function until(fn, what, ms = 30_000) {
   }
 }
 
-// Bytes on each connection every 500 ms, as a real idle peer sends them.
+// Bytes on each connection in every tick of the transfer check, as a real idle peer sends them.
 function keepTalking(t, node) {
   const timer = setInterval(() => {
     for (const conn of node.swarm.connections) conn.sendKeepAlive()
-  }, 500)
+  }, 200)
   t.after(() => clearInterval(timer))
   return () => clearInterval(timer)
 }
@@ -52,8 +53,13 @@ async function world(t) {
     return node
   }
   const pub = await publisher('pub')
+  // The worker's transfer check runs every 2 s, and an update soon after another waits 1.5 s. The speeds need 500 ms
+  // between two checks.
+  const checks = fastTimer(t, 'setInterval', 2_000, 600, 'worklet/worker.js')
+  fastTimer(t, 'setTimeout', 1_500, 300, 'worklet/helpers.js')
   const app = await spawnProductionWorklet()
   open.push(app)
+  assert.equal(checks(), 1, 'the transfer check runs at test speed')
   await app.call('start', {
     trackersDir: join(root, 'trackers'),
     defaultFolder: 'channels-v2',
@@ -81,12 +87,13 @@ async function world(t) {
       return check(await app.call('search'))
     }, what)
   }
+  // Two checks and the longest wait of an update.
   const quiet = async () => {
     const end = Date.now() + 30_000
     for (let last = -1; last !== count('update');) {
-      assert.ok(Date.now() < end, 'an idle app still got an update every 5 s after 30 s')
+      assert.ok(Date.now() < end, 'an idle app still got an update every 1.5 s after 30 s')
       last = count('update')
-      await sleep(5_000)
+      await sleep(1_500)
     }
   }
   return { publisher, pub, app, count, film, ids, shown, quiet }
@@ -109,9 +116,9 @@ test(
     await quiet()
     const before = { update: count('update'), traffic: count('traffic') }
     const read = await app.call('status')
-    await sleep(12_000)
+    await sleep(4_000)
     const now = await app.call('status')
-    assert.equal(count('update') - before.update, 0, 'nothing changed in 12 s')
+    assert.equal(count('update') - before.update, 0, 'nothing changed in 6 checks')
     assert.ok(count('traffic') - before.traffic >= 4, 'the speeds stay live')
     const { traffic } = app.events.findLast((e) => e.event === 'traffic')
     assert.ok(rate(traffic || {}) > 0, 'the event carries the speeds')
@@ -172,7 +179,7 @@ test(
     await pub.close()
     await second.close()
     await until(async () => (await show()) === 0, 'the last speed falls to 0')
-    await sleep(5_000)
+    await sleep(1_500)
     assert.equal(await show(), 0)
   }
 )

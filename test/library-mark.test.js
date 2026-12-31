@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
+import { fastTimer } from './fast-timer.js'
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -27,11 +28,11 @@ const mark = (node) => {
   return node.libraryMark()
 }
 
-// The mark once it stays the same for 3 s.
+// The mark once it stays the same for 1 s.
 const stillMark = (node) =>
   until(async () => {
     const before = mark(node)
-    await sleep(3_000)
+    await sleep(1_000)
     return mark(node) === before && before
   }, 'the network is quiet')
 
@@ -72,6 +73,7 @@ test(
     }
     for (const film of films) {
       const core = await viewer.blobCore(film.blobs)
+      viewer.lookupContent(film.blobs)
       await until(() => core.length > 0, 'the film is found')
       await core.download({ start: 0, end: core.length }).done()
     }
@@ -110,6 +112,8 @@ test(
   'a read that moves from one other copy to the next changes the mark',
   { timeout: 180_000 },
   async (t) => {
+    // A read waits 5 s for a peer of each copy that is gone.
+    const waits = fastTimer(t, 'setTimeout', 5_000, 300, 'waitForPeer')
     const open = await network(t)
     const bytes = randomBytes(3 * 1024 * 1024 + 11)
     const viewer = await open('viewer')
@@ -151,11 +155,12 @@ test(
     const goneCore = await viewer.blobCore(gone.blobs)
     await until(() => goneCore.peers.length === 0, 'the serving copy is gone')
     // Without the open cores: a lookup that ends at the same moment would move the mark too, and hide a missed swap.
-    const totals = async () => (await stillMark(viewer)).split('|')[0]
-    const before = await totals()
+    const totals = (value) => value.split('|')[0]
+    const before = totals(await stillMark(viewer))
 
     assert.equal(await serving(), next.blobs)
 
-    assert.notEqual(await totals(), before)
+    assert.notEqual(totals(mark(viewer)), before)
+    assert.ok(waits() > 0, 'the waits for a peer were short')
   }
 )

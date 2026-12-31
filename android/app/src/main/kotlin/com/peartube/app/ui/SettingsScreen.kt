@@ -434,6 +434,8 @@ fun SettingsScreen(model: AppModel) {
                                     val vaultSub = when {
                                         !vault.configured -> "KEYS NOT PROTECTED BY HARDWARE LOCK"
                                         vault.locked -> "SECRET KEYS WIPED · BACKGROUND PLAY CONTINUES"
+                                        model.vaultKeychain.lacksVaultKey() ->
+                                            "The key of this vault is not on this phone. Keep your 12 words safe."
                                         else -> "ANDROID KEYSTORE · HARDWARE-BACKED"
                                     }
                                     Column(
@@ -491,7 +493,7 @@ fun SettingsScreen(model: AppModel) {
                                         vaultError?.let { Text(it, color = Danger, fontSize = 12.5.sp) }
                                         val activity = context.findFragmentActivity() ?: MainActivity.currentActivity()
                                         when {
-                                            !vault.configured || (!vault.locked && !model.vaultKeychain.hasStoredKey()) -> {
+                                            !vault.configured -> {
                                                 HeroPrimaryButton(
                                                     text = if (vaultBusy) "Protecting…" else "Protect with Biometrics / PIN",
                                                     icon = LockIcon,
@@ -510,7 +512,8 @@ fun SettingsScreen(model: AppModel) {
                                                     modifier = Modifier.fillMaxWidth(),
                                                 )
                                             }
-                                            else -> {
+                                            // Without its key on this phone the vault could not be unlocked here again.
+                                            model.vaultKeychain.hasStoredKey() -> {
                                                 QuietActionButton(
                                                     text = if (vaultBusy) "Locking…" else "Lock Vault Now",
                                                     icon = LockIcon,

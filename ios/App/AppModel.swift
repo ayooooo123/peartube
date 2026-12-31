@@ -405,7 +405,9 @@ final class AppModel: ObservableObject {
     private var backgroundTimeExpired = false
     private static let vaultAutoLockGraceSeconds: TimeInterval = 600
     private var backgroundedAt: Date?
-    private var pendingVaultLock = false
+    private var pendingVaultLock = false { didSet { if pendingVaultLock { vaultLocks += 1 } } }
+    /// Counts the locks that the app started by itself. An unlock compares it before and after.
+    private var vaultLocks = 0
     private var vaultGraceTask: Task<Void, Never>?
     private final class ObserverBag {
         var tokens: [NSObjectProtocol] = []
@@ -533,9 +535,7 @@ final class AppModel: ObservableObject {
     init() {
         do {
             let args = ProcessInfo.processInfo.arguments
-            let suffixIndex = args.firstIndex(of: "-peartube-storage")
-            let suffix = suffixIndex.flatMap { args.indices.contains($0 + 1) ? args[$0 + 1] : nil }
-            let storage = try AppStorage(suffix: suffix); self.storage = storage
+            let storage = try AppStorage(suffix: VaultKeychain.testStorage); self.storage = storage
             settings = storage.load("settings.json", fallback: Settings())
             let savedOnboarding = UserDefaults.standard.bool(forKey: Self.onboardingDefaultsKey)
             let isAutomatedLaunch = args.contains("-peartube-e2e")
@@ -4575,7 +4575,7 @@ final class AppModel: ObservableObject {
         vaultError = nil
         defer { vaultBusy = false }
         do {
-            guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
+            guard let worker, let storage else { throw AppFailure("The embedded worker is unavailable.") }
             if !running { await start() }
             guard running else { throw AppFailure("The P2P worker has not started.") }
             var vmkData = try VaultKeychain.generateVmkHexData()
@@ -4583,32 +4583,38 @@ final class AppModel: ObservableObject {
             guard let vmkHex = String(data: vmkData, encoding: .utf8), vmkHex.count == 64 else {
                 throw AppFailure("Could not encode generated vault key.")
             }
-            try VaultKeychain.saveKey(vmkData)
-            do {
-                let res = try await worker.vaultSetup([
-                    "vmkHex": vmkHex,
-                    "slotKind": "keychain",
-                    "slotLabel": "\(UIDevice.current.name) (\(VaultKeychain.biometryLabel))"
-                ])
-                vault = VaultStatus(res.object("status"))
-                furthestSealKey = SealedFurthest.key(vmkHex: vmkHex)
-                sealPlaintextFurthestIfNeeded()
-            } catch {
-                VaultKeychain.deleteKey()
-                throw error
-            }
+            let res = try await VaultEnrollment.run(
+                configured: { (try? await worker.vaultStatus())?["configured"] as? Bool },
+                vaultFileExists: { VaultEnrollment.mayHoldVault(in: storage.root) },
+                saveKey: { try VaultKeychain.saveKey(vmkData) },
+                setup: {
+                    try await worker.vaultSetup([
+                        "vmkHex": vmkHex,
+                        "slotKind": "keychain",
+                        "slotLabel": "\(UIDevice.current.name) (\(VaultKeychain.biometryLabel))"
+                    ])
+                },
+                deleteKey: VaultKeychain.deleteKey
+            )
+            vault = VaultStatus(res.object("status"))
+            furthestSealKey = SealedFurthest.key(vmkHex: vmkHex)
+            sealPlaintextFurthestIfNeeded()
             settings.mnemonic = ""
             vaultMigrationCompleted = false
             await migrateLocalStateToAccountStoreIfNeeded()
             notice = "Vault encrypted and protected with \(VaultKeychain.biometryLabel)"
             await refresh()
         } catch {
+            await refreshVaultStatus()
             vaultError = error.localizedDescription
         }
     }
 
-    func unlockVaultWithBiometrics() async {
+    func unlockVaultWithBiometrics(
+        loadKey: @MainActor (String) async throws -> Data = { try await VaultKeychain.loadKey(prompt: $0) }
+    ) async {
         guard !vaultBusy else { return }
+        let locks = vaultLocks
         vaultBusy = true
         vaultError = nil
         defer { vaultBusy = false }
@@ -4616,8 +4622,10 @@ final class AppModel: ObservableObject {
             guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
             if !running { await start() }
             guard running else { throw AppFailure("The P2P worker has not started.") }
-            var vmkData = try await VaultKeychain.loadKey(prompt: "Unlock your PearTube recovery vault")
+            var vmkData = try await loadKey("Unlock your PearTube recovery vault")
             defer { VaultKeychain.zeroize(&vmkData) }
+            // The phone locked while the Keychain asked: the engine never gets the key.
+            guard vaultLocks == locks else { return }
             guard let rawHex = String(data: vmkData, encoding: .utf8) else {
                 throw AppFailure("Stored vault key could not be decoded.")
             }
@@ -4626,6 +4634,8 @@ final class AppModel: ObservableObject {
                 throw AppFailure("Stored vault key has an invalid length.")
             }
             let res = try await worker.vaultUnlock(["vmkHex": vmkHex])
+            // A lock that came meanwhile wins, also when the engine got it before the key.
+            guard vaultLocks == locks else { return handleDeviceLockOrTermination() }
             pendingVaultLock = false
             vault = VaultStatus(res.object("status"))
             furthestSealKey = SealedFurthest.key(vmkHex: vmkHex)

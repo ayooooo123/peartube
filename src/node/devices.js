@@ -114,6 +114,8 @@ export async function revokeDevice(ctx, writerKey, opts = {}) {
   if (!HEX64.test(wHex)) throw new Error('Writer key must be 64 hex characters')
   let accWriterKey = ''
   if (ctx.account && !ctx.identity.isVaultLocked() && ctx.identity.idVault) {
+    // Below, a refused account write is not reported.
+    ctx.identity.assertNoLink()
     const existing = await ctx.account.get(`device:${wHex}`).catch(() => null)
     accWriterKey = existing?.value?.accountWriterKey || ''
     if (!accWriterKey && wHex === ctx.channel.primaryKey) {

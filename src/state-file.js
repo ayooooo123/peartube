@@ -474,8 +474,10 @@ function cleanupTempFile(tmpPath) {
  * Durably writes a JSON state file via sibling temp file, fsync, atomic rename, and parent dir fsync.
  * Refuses to write when a prior load failed for this path (`STATE_FILE_BLOCKED`) or when an
  * existing file at the destination path is unreadable (`STATE_FILE_UNREADABLE`).
+ * With `check`, the temp file must first read back as written and pass it. The error says in `replaced` if the new
+ * file is in place all the same.
  */
-export function writeJsonState(filePath, value, { mode = null, spaces = 2 } = {}) {
+export function writeJsonState(filePath, value, { mode = null, spaces = 2, check = null } = {}) {
   const key = stateKey(filePath)
   if (blockedPaths.has(key)) {
     throw new StateFileError(
@@ -513,6 +515,7 @@ export function writeJsonState(filePath, value, { mode = null, spaces = 2 } = {}
   tmpCounter += 1
   const tmpPath = `${filePath}.tmp.${process.pid}.${tmpCounter}`
   let fd = -1
+  let replaced = false
   try {
     fd = openSync(tmpPath, 'wx', mode === null ? 0o666 : mode)
     writeAllSync(fd, payload)
@@ -522,7 +525,11 @@ export function writeJsonState(filePath, value, { mode = null, spaces = 2 } = {}
     if (mode !== null) {
       chmodSync(tmpPath, mode)
     }
+    if (check && !(readFileSync(tmpPath, 'utf8') === payload && check(JSON.parse(payload)))) {
+      throw new Error('The new file does not read back as written')
+    }
     renameSync(tmpPath, filePath)
+    replaced = true
     syncParentDir(dir)
     blockedPaths.delete(key)
     explicitlyCleared.delete(key)
@@ -531,10 +538,11 @@ export function writeJsonState(filePath, value, { mode = null, spaces = 2 } = {}
       closeSync(fd)
     }
     cleanupTempFile(tmpPath)
-    throw new StateFileError(
+    const failure = new StateFileError(
       'STATE_FILE_WRITE_FAILED',
       `Failed to write state file ${filePath}: ${err?.message || String(err)}`,
       { filePath, cause: err }
     )
+    throw Object.assign(failure, { replaced })
   }
 }

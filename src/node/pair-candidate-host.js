@@ -2,7 +2,7 @@
 // Guards locked vault before QR generation, pins TV Noise public key (pk) with 256-bit candidateSecret,
 // caps valid offers at 1 per session with a 30s unrevealed timeout, runs commit-reveal (`offer` with
 // H(nonceO) -> `ack` with fresh nonceC -> `reveal` with nonceO -> 4-digit SAS), enforces strict wire
-// field byte caps, verifies delivered `channelKey`, switches seed with atomic rollback, and emits UI events.
+// field byte caps, verifies delivered `channelKey`, saves the new seed only after its check, and emits UI events.
 import b4a from 'b4a'
 import { randomBytes } from 'node:crypto'
 import { PAIR_CANDIDATE } from '../../spec/protocols.js'
@@ -31,6 +31,7 @@ import {
   zeroizeBuf,
   zeroizeKeys
 } from './pair-transport.js'
+import { logger } from '#logger'
 
 const ZERO_32 = b4a.alloc(32)
 const MAX_BAD_MACS = 5
@@ -95,6 +96,11 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
     const cur = active
     if (!cur || (target && cur !== target)) return
     active = null
+    if (cur.tx) {
+      // Not saved: the old account is back at once, and its account sync as soon as the lifecycle queue gets there.
+      cur.tx.rollback()
+      ctx.account?.open().catch((err) => logger.warn('[pair] account sync:', err?.message || err))
+    }
     clearTimeout(cur.timer)
     unpairAll()
     const cleanReason = capUtf8Bytes(reason, PAIR_CANDIDATE_MAX_ERROR_BYTES)
@@ -295,22 +301,20 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
 
     cur.delivering = true
     clearTimeout(cur.timer)
-    let tx = null
     try {
-      tx = ctx.identity.beginSeedSwitch()
-      ctx.identity.switchMasterSeed(parsed.masterSeedHex)
+      cur.tx = ctx.identity.beginSeedSwitch(parsed.masterSeedHex)
     } catch (err) {
-      const rolledBack = Boolean(tx)
-      tx?.rollback()
       const reason =
         err?.code === 'vault_locked' || /locked/i.test(err?.message || '')
           ? 'vault_locked'
           : 'switch_failed'
-      failActive(reason, 'switch', { target: cur, rolledBack })
-      return { linked: false, reason, rolledBack }
+      failActive(reason, 'switch', { target: cur })
+      return { linked: false, reason, rolledBack: false }
     }
 
     const emitStage = (stage) => {
+      // A cancel or a newer code ended this link, also from a listener. `commit` then refuses too.
+      if (active !== cur) throw new Error('replaced')
       cur.state = stage
       emitEvent({
         type: stage,
@@ -328,7 +332,13 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
       if (ctx.identity.isVaultLocked()) throw lockedVaultError()
       emitStage('refreshing')
 
-      tx.commit()
+      try {
+        cur.tx.commit()
+      } catch (err) {
+        if (!err.replaced) throw err
+        // The new account is in its first file, so this device is linked. The next save finishes it.
+        logger.warn('[pair] could not finish saving the linked account:', err.message)
+      }
       const reopenNeeded = Boolean(
         ctx.channel?.isGuest || ctx.channel?.primaryKey !== parsed.expectedChannelKey
       )
@@ -344,7 +354,6 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
       endActive('', { target: cur, closePeer: false, emitFailed: false })
       return { linked: true, reason: '', rolledBack: false }
     } catch (err) {
-      tx.rollback()
       const reason = capUtf8Bytes(
         err?.code || err?.message || 'verification_failed',
         PAIR_CANDIDATE_MAX_ERROR_BYTES
@@ -438,6 +447,7 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
       validOffers: 0,
       badMacs: 0,
       delivering: false,
+      tx: null,
       timer,
       peer: null
     }

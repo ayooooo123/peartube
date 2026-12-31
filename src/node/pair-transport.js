@@ -198,10 +198,11 @@ export async function verifySwitchedIdentity(ctx, { cur, info, verifyCandidateLi
     throw Object.assign(new Error('channel_mismatch'), { code: 'channel_mismatch' })
   }
   if (ctx.account?.open) {
-    await ctx.account.open({ join: true })
-    const accSt = await ctx.account.status?.()
-    if (accSt?.accountKey && accSt.accountKey !== info.derivedAccountKey) {
-      throw Object.assign(new Error('account_mismatch'), { code: 'account_mismatch' })
+    const accountKey = await ctx.account.open({ join: true })
+    if (accountKey !== info.derivedAccountKey) {
+      // No key: the app was suspended or closed before the account opened.
+      const code = accountKey ? 'account_mismatch' : 'account_unavailable'
+      throw Object.assign(new Error(code), { code })
     }
   }
   if (ctx.identity.isVaultLocked()) throw lockedVaultError()

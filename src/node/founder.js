@@ -21,6 +21,42 @@ export async function storeSignsGenesis(ns, keyHex) {
   }
 }
 
+// Names the account that a device link opened, on the local core of its namespace: another device founded it.
+const LINKED = 'peartube/linked'
+
+async function withLocalCore(ns, run) {
+  const core = ns.get({ name: 'local', active: false })
+  try {
+    await core.ready()
+    return await run(core)
+  } finally {
+    await core.close()
+  }
+}
+
+// What the local core of `ns` tells before a base opens on it: its key, whether it has blocks, and the keys (hex or
+// '') of the base that it joined and of the account that a device link opened.
+export const readLocalCore = (ns) =>
+  withLocalCore(ns, async (core) => {
+    const keyIn = async (name) => {
+      const key = await core.getUserData(name)
+      return key ? b4a.toString(key, 'hex') : ''
+    }
+    return {
+      localHex: b4a.toString(core.key, 'hex'),
+      hasLocal: core.length > 0,
+      refHex: await keyIn('referrer'),
+      linkedHex: await keyIn(LINKED)
+    }
+  })
+
+// Resolves once the mark is on disk, so that no saved link can be without it.
+export const markLinked = (ns, keyHex) =>
+  withLocalCore(ns, async (core) => {
+    await core.setUserData(LINKED, b4a.from(keyHex, 'hex'))
+    await ns.storage.db.flushWAL()
+  })
+
 // Once the channel is open: record it as founded and write its init when this store signs its genesis core.
 // `founding`: opened as its founder, not by key. The active identity's genesis writer founds it, also over an
 // earlier seed's channel (first launch); an older channel whose genesis key is still in the store must not take

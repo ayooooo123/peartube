@@ -69,9 +69,8 @@ internal class ActivityVaultPromptHost(
  * - id `v1`: Keystore entry `peartube.vault.vmk.v1`, file `vault-key.bin` (all phones before ids existed).
  * - any other id: Keystore entry `peartube.vault.vmk.<id>`, file `vault-key-<id>.bin`.
  *
- * `vault-key-active` names the key to try first; without that file it is `v1`. Any other stored key stays a
- * candidate for unlock until [keepOnly], which runs only after a key has opened the vault. So an app that dies
- * at any point leaves the key of the vault on the phone.
+ * `vault-key-active` names the key to try first; without that file it is `v1`. Every other stored key stays a
+ * candidate for unlock: a vault in the folder of an older app can need it. Only a new key that no vault uses goes.
  */
 class VaultKeychain(private val context: Context) {
     private val activeFile: File
@@ -86,17 +85,22 @@ class VaultKeychain(private val context: Context) {
         activeFile.takeIf { it.isFile }?.readText()?.trim()?.takeIf { it.isNotEmpty() } ?: FIRST_KEY_ID
 
     /** The keys that can open the vault of this phone, the active one first. */
-    internal fun storedKeyIds(): List<String> = runCatching {
+    internal fun storedKeyIds(): List<String> = runCatching { readStoredKeyIds() }.getOrDefault(emptyList())
+
+    /** True on proof that no key on this phone opens its vault. A key store that does not answer is no proof. */
+    internal fun lacksVaultKey(): Boolean = runCatching { readStoredKeyIds().isEmpty() }.getOrDefault(false)
+
+    private fun readStoredKeyIds(): List<String> {
         val others = context.noBackupFilesDir.listFiles().orEmpty()
             .sortedByDescending { it.lastModified() }
             .mapNotNull { KEY_FILE_NAME.matchEntire(it.name)?.groupValues?.get(1) }
-        val keyStore = loadKeyStore()
+        val keyStore by lazy { loadKeyStore() }
         val stored = (listOf(activeKeyId(), FIRST_KEY_ID) + others).distinct().filter { id ->
             keyFile(id).let { it.isFile && it.length() >= MIN_BLOB_BYTES } && keyStore.containsAlias(keyAlias(id))
         }
         // Android can invalidate one key; it must not hide the others. A single key keeps its own error message.
-        if (stored.size > 1) stored.filter(::isValid).ifEmpty { stored } else stored
-    }.getOrDefault(emptyList())
+        return if (stored.size > 1) stored.filter(::isValid).ifEmpty { stored } else stored
+    }
 
     private fun isValid(id: String): Boolean = runCatching {
         val iv = keyFile(id).readBytes().copyOf(GCM_IV_BYTES)
@@ -321,15 +325,9 @@ class VaultKeychain(private val context: Context) {
         attempt.start()
     }
 
-    /** The engine has saved the vault under key [id]: try it first from now on. Every other key stays. */
-    internal fun activate(id: String) = writeAtomic0600(activeFile, id.toByteArray())
-
-    /** Key [id] has just opened the vault, so no other stored key can: remove the others. */
-    internal fun keepOnly(id: String) {
-        if (activeKeyId() != id) activate(id)
-        val files = context.noBackupFilesDir.list().orEmpty().mapNotNull { KEY_FILE_NAME.matchEntire(it)?.groupValues?.get(1) }
-        val aliases = loadKeyStore().aliases().toList().filter { it.startsWith(ALIAS_PREFIX) }.map { it.removePrefix(ALIAS_PREFIX) }
-        (files + aliases + FIRST_KEY_ID).distinct().filter { it != id }.forEach(::deleteKey)
+    /** The vault was saved under key [id], or has just opened with it: try it first from now on. Every other key stays. */
+    internal fun activate(id: String) {
+        if (activeKeyId() != id) writeAtomic0600(activeFile, id.toByteArray())
     }
 
     /** Removes a new key that no vault uses. */

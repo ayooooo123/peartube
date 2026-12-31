@@ -958,7 +958,7 @@ test(
       assert.equal(res1.reason, 'vault_locked')
       assert.equal(res1.rolledBack, false)
 
-      // Post-switch mid-flow lock (inside verifyLink AFTER switchMasterSeed wrote vault.enc)
+      // Post-switch mid-flow lock (inside verifyLink, with the new account open in memory only)
       tv.unlockVault({ passphrase: 'tv-vault-passphrase' })
       const started2 = tv.pairStart({
         mode: 'candidate',

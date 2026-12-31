@@ -28,10 +28,65 @@ enum VaultKeychainError: LocalizedError {
     }
 }
 
+/// Makes the vault of this device around a new Keychain key.
+enum VaultEnrollment {
+    private struct Refused: LocalizedError {
+        let errorDescription: String?
+    }
+
+    /// Whether the app's folder `root` holds a vault, also one that an older build left in `trackers/<folder>`: the
+    /// Keychain has one key for all of them. A folder that cannot be read counts as one with a vault.
+    static func mayHoldVault(in root: URL) -> Bool {
+        func isAbsent(_ url: URL) -> Bool {
+            var info = stat()
+            return lstat(url.path, &info) != 0 && (errno == ENOENT || errno == ENOTDIR)
+        }
+        let trackers = root.appendingPathComponent("trackers")
+        var folders = [root.appendingPathComponent("node")]
+        if !isAbsent(trackers) {
+            guard let stores = try? FileManager.default.contentsOfDirectory(at: trackers, includingPropertiesForKeys: nil) else { return true }
+            folders += stores
+        }
+        return !folders.allSatisfy { isAbsent($0.appendingPathComponent("vault.enc")) }
+    }
+
+    /// `configured` is the engine's answer, nil when it gives none. `saveKey` replaces the key stored before, so it
+    /// needs proof that there is no vault. A stored key alone is no sign of one: it outlives a deleted app.
+    /// A failed setup can have saved the vault, and then the new key is the one that opens it.
+    @MainActor
+    static func run<T>(
+        configured: () async -> Bool?,
+        vaultFileExists: () -> Bool,
+        saveKey: () throws -> Void,
+        setup: () async throws -> T,
+        deleteKey: () -> Void
+    ) async throws -> T {
+        guard let found = await configured() else {
+            throw Refused(errorDescription: "PearTube could not check the vault on this device. Nothing was changed. Try again.")
+        }
+        if found || vaultFileExists() {
+            throw Refused(errorDescription: "This device already has a vault. Nothing was changed.")
+        }
+        try saveKey()
+        do {
+            return try await setup()
+        } catch {
+            if await configured() == false, !vaultFileExists() { deleteKey() }
+            throw error
+        }
+    }
+}
+
 /// Hardware-backed iOS Keychain storage for the 32-byte Vault Master Key (stored as 64-byte UTF-8 hex).
 /// Protected by `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` and `.biometryCurrentSet | .devicePasscode`.
 enum VaultKeychain {
-    static let service = "com.peartube.vault.vmk.v1"
+    /// The `-peartube-storage` name of a test launch. Its files lie in their own folder, and its key in its own item.
+    static let testStorage = ProcessInfo.processInfo.arguments.drop { $0 != "-peartube-storage" }.dropFirst().first
+    static let service = service(storage: testStorage)
+
+    static func service(storage: String?) -> String {
+        "com.peartube.vault.vmk.v1" + (storage.map { ".e2e-\($0)" } ?? "")
+    }
     private static let account = "vmk"
 
     /// Human-readable label for the device's available authentication method.

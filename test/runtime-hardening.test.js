@@ -9,13 +9,16 @@ import { createNode } from '../src/index.js'
 import { createSecureSecret } from '../src/secure-buffer.js'
 import { createVaultManager } from '../src/vault.js'
 
-const tmp = prefix => mkdtempSync(join(tmpdir(), prefix))
+const tmp = (prefix) => mkdtempSync(join(tmpdir(), prefix))
 
 test('secure-buffer and vault hold unlocked VMK in guarded memory and free on lock', () => {
   const secret = createSecureSecret(b4a.alloc(32, 0x5a))
   assert.equal(secret.guarded, true, 'mprotect-native addon guards secret memory')
   assert.equal(secret.byteLength, 32)
-  assert.equal(secret.read(buf => buf[0]), 0x5a)
+  assert.equal(
+    secret.read((buf) => buf[0]),
+    0x5a
+  )
   secret.free()
   assert.equal(secret.freed, true)
 
@@ -23,7 +26,8 @@ test('secure-buffer and vault hold unlocked VMK in guarded memory and free on lo
   const vault = createVaultManager(dir)
   const { vmkHex } = vault.setup({
     payload: { masterSeed: '11'.repeat(32) },
-    metadata: { channelKey: '22'.repeat(32) }
+    metadata: { channelKey: '22'.repeat(32) },
+    vmkHex: 'c1'.repeat(32)
   })
   assert.equal(vault.isVmkGuarded(), true, 'unlocked VMK uses guarded memory')
   assert.equal(vault.exportVmkHex(), vmkHex)
@@ -39,7 +43,7 @@ test('secure-buffer and vault hold unlocked VMK in guarded memory and free on lo
   vault.lock()
 })
 
-test('node exposes rocksdb-usage storageUsage, standard Holepunch telemetry, and coalesced Suspendify lifecycle', async t => {
+test('node exposes rocksdb-usage storageUsage, standard Holepunch telemetry, and coalesced Suspendify lifecycle', async (t) => {
   const testnet = await createTestnet(2)
   const node = await createNode({ storage: tmp('pt-hardening-'), bootstrap: testnet.bootstrap })
   t.after(async () => {
@@ -55,8 +59,14 @@ test('node exposes rocksdb-usage storageUsage, standard Holepunch telemetry, and
   assert.ok(usage.diskBytes >= 0)
 
   const stats = node.telemetry()
-  assert.ok(stats.core && typeof stats.core.totalCores === 'number', 'hypercore-stats snapshot present')
-  assert.ok(stats.swarm && typeof stats.swarm.connections === 'number', 'hyperswarm-stats snapshot present')
+  assert.ok(
+    stats.core && typeof stats.core.totalCores === 'number',
+    'hypercore-stats snapshot present'
+  )
+  assert.ok(
+    stats.swarm && typeof stats.swarm.connections === 'number',
+    'hyperswarm-stats snapshot present'
+  )
   assert.ok(stats.dht && typeof stats.dht.nodes === 'number', 'hyperdht-stats snapshot present')
 
   // Rapid interleaved suspend/resume calls coalesce cleanly without wedging RocksDB or the DHT.

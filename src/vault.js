@@ -3,8 +3,8 @@
 import b4a from 'b4a'
 import sodium from 'sodium-native'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import {
   DEFAULT_PBKDF2_ITERATIONS,
   HEX48,
@@ -15,6 +15,7 @@ import {
 import { HEX64, HEX144, cleanText } from './protocol.js'
 import { VAULT_PAYLOAD_FIELDS, unknownFields } from './node/storage-format.js'
 import { createSecureSecret } from './secure-buffer.js'
+import { writeJsonState } from './state-file.js'
 import { createVaultPendingQueue } from './vault-pending.js'
 
 export const VAULT_VERSION = 1
@@ -183,6 +184,16 @@ function buildSlotRecord(vmkBuf, opts) {
   return { id, kind, label, createdAt, kdf: 'raw', ...(wrappedVmk ? { wrappedVmk } : {}) }
 }
 
+// Puts `record` in `slots`, and says which slot is there for it. A slot without a wrapped key only names the holder
+// of the vault key: it takes no other slot's place, and a retry does not name it twice.
+function placeSlot(slots, record) {
+  if (record.wrappedVmk) {
+    return { slots: [...slots.filter((s) => s.id !== record.id), record], slot: record }
+  }
+  const kept = slots.find((s) => s.id === record.id || (s.kind === record.kind && !s.wrappedVmk))
+  return kept ? { slots, slot: kept } : { slots: [...slots, record], slot: record }
+}
+
 function unwrapFromSlot(slot, creds) {
   if (!slot) return null
   if (slot.kdf === 'pbkdf2-sha256') {
@@ -225,11 +236,33 @@ function unwrapFromSlot(slot, creds) {
   return null
 }
 
-function writeAtomic0600(filePath, text) {
-  mkdirSync(dirname(filePath), { recursive: true })
-  const tmp = `${filePath}.tmp`
-  writeFileSync(tmp, text, { mode: 0o600 })
-  renameSync(tmp, filePath)
+// The unlock slot that the options of a vault setup ask for.
+export function resolveSetupSlot(opts) {
+  if (opts.slot) return opts.slot
+  if (opts.passphrase) {
+    return {
+      kind: 'passphrase',
+      label: opts.slotLabel || 'Passphrase',
+      passphrase: opts.passphrase,
+      saltHex: opts.saltHex,
+      iterations: opts.iterations
+    }
+  }
+  if (opts.credentialId) {
+    return {
+      kind: 'passkey',
+      label: opts.slotLabel || 'Passkey',
+      credentialId: opts.credentialId,
+      rpId: opts.rpId || '',
+      saltHex: opts.saltHex,
+      prfOutputHex: opts.prfOutputHex
+    }
+  }
+  return {
+    kind: opts.slotKind || 'keychain',
+    label: opts.slotLabel || 'Device Keychain',
+    rawKeyHex: opts.rawKeyHex || ''
+  }
 }
 
 export function createVaultManager(storage) {
@@ -266,8 +299,16 @@ export function createVaultManager(storage) {
   }
   loadEnvelope()
 
+  // The old file can hold the only copy of the seed, so a new one must open before it takes its place.
   function saveEnvelope(next) {
-    writeAtomic0600(vaultFile, JSON.stringify(next, null, 2) + '\n')
+    const check = ({ nonce, ct }) =>
+      Boolean(vmk.read((keyBuf) => decryptVaultPayload(nonce, ct, keyBuf)))
+    try {
+      writeJsonState(vaultFile, next, { mode: 0o600, check })
+    } catch (err) {
+      if (err.replaced) envelope = next
+      throw err
+    }
     envelope = next
   }
 
@@ -305,7 +346,13 @@ export function createVaultManager(storage) {
     vmk = createSecureSecret(buf)
   }
 
+  // Makes the vault. One that is there keeps its key, which other sealed files and unlock slots need: a setup with the
+  // same key (a retry) saves the payload and adds a new slot, any other setup throws. Once the new vault.enc is in place
+  // setup has succeeded: `flushError` then says that a power cut can still undo it.
   function setup({ payload, metadata: meta = {}, vmkHex = '', slot = null }) {
+    if (!envelope && existsSync(vaultFile)) {
+      throw new Error('The saved vault.enc cannot be read, so it was not replaced')
+    }
     const cleanVmk = String(vmkHex || '')
       .trim()
       .toLowerCase()
@@ -313,10 +360,20 @@ export function createVaultManager(storage) {
     if (!cleanVmk) keyBuf = randomBytes(32)
     else if (HEX64.test(cleanVmk)) keyBuf = b4a.from(cleanVmk, 'hex')
     if (!keyBuf) throw new Error('Vault master key must be 64 hex characters')
+    const before = envelope
     try {
+      if (before && !vmk?.read((current) => sodium.sodium_memcmp(current, keyBuf))) {
+        throw new Error('This device already has a vault, so nothing was changed')
+      }
       const { nonce, ct } = encryptVaultPayload({ ...payload, ...payloadExtras }, keyBuf)
-      const slots = slot ? [buildSlotRecord(keyBuf, slot)] : []
+      const record = slot && buildSlotRecord(keyBuf, slot)
+      if (!cleanVmk && !record?.wrappedVmk) {
+        throw new Error('A vault needs a key or an unlock slot that can open it')
+      }
+      let slots = before?.slots || []
+      if (record) slots = placeSlot(slots, record).slots
       const next = {
+        ...before,
         v: VAULT_VERSION,
         alg: 'xsalsa20-poly1305',
         channelKey: String(meta.channelKey || ''),
@@ -327,9 +384,18 @@ export function createVaultManager(storage) {
         ct,
         slots
       }
-      saveEnvelope(next)
-      setVmk(keyBuf)
-      return { vmkHex: b4a.toString(keyBuf, 'hex'), status: status() }
+      if (!before) setVmk(keyBuf)
+      let flushError = null
+      try {
+        saveEnvelope(next)
+      } catch (err) {
+        if (!err.replaced) {
+          if (!before) lock()
+          throw err
+        }
+        flushError = err
+      }
+      return { vmkHex: b4a.toString(keyBuf, 'hex'), status: status(), flushError }
     } finally {
       sodium.sodium_memzero(keyBuf)
     }
@@ -393,9 +459,9 @@ export function createVaultManager(storage) {
   function addSlot(slotOpts) {
     if (!envelope || !vmk) throw new Error('Vault is locked')
     const record = vmk.read((keyBuf) => buildSlotRecord(keyBuf, slotOpts))
-    const slots = [...(envelope.slots || []).filter((s) => s.id !== record.id), record]
+    const { slots, slot } = placeSlot(envelope.slots || [], record)
     saveEnvelope({ ...envelope, slots })
-    return publicSlotView(record)
+    return publicSlotView(slot)
   }
 
   function removeSlot(slotId, { force = false } = {}) {

@@ -2751,6 +2751,8 @@ class TvModel(
     private var musicPollJob: Job? = null
     @Volatile private var sessionVaultKey: String? = null
     @Volatile private var sessionVaultPassphrase: String? = null
+    /** Counts the locks that the person asked for. The key of a setup or unlock from before one is not kept. */
+    private var vaultLocks = 0
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile private var remoteVideoSnapshot: TvRemoteVideoSnapshot? = null
     @Volatile var remoteVideoController: TvRemoteVideoController? = null
@@ -7653,6 +7655,7 @@ class TvModel(
         if (_vaultBusy.value) return
         _vaultBusy.value = true
         _vaultError.value = null
+        val locks = vaultLocks
         scope.launch {
             try {
                 val res = worker.vaultSetup(
@@ -7660,8 +7663,10 @@ class TvModel(
                         .put("passphrase", clean)
                         .put("slotLabel", defaultTvName()),
                 )
-                sessionVaultKey = res.vmkHex.takeIf { it.isNotBlank() }
-                sessionVaultPassphrase = clean
+                if (vaultLocks == locks) {
+                    sessionVaultKey = res.vmkHex.takeIf { it.isNotBlank() }
+                    sessionVaultPassphrase = clean
+                }
                 _vaultStatus.value = res.status
                 scrubLocalPersonalFiles()
                 saveSettingsToDisk(_settings.value, vaultConfigured = true)
@@ -7682,10 +7687,11 @@ class TvModel(
         if (passphrase.isBlank() || _vaultBusy.value) return
         _vaultBusy.value = true
         _vaultError.value = null
+        val locks = vaultLocks
         scope.launch {
             try {
                 val unlocked = worker.vaultUnlock(JSONObject().put("passphrase", passphrase))
-                sessionVaultPassphrase = passphrase
+                if (vaultLocks == locks) sessionVaultPassphrase = passphrase
                 _vaultStatus.value = unlocked.status
                 if (_navState.value.overlay == TvOverlay.VaultUnlock) {
                     _navState.value = TvStateLogic.dismissOverlay(_navState.value)
@@ -7710,6 +7716,7 @@ class TvModel(
     }
 
     fun lockVault() {
+        vaultLocks++
         sessionVaultKey = null
         sessionVaultPassphrase = null
         scope.launch {

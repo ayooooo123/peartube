@@ -174,6 +174,48 @@ final class WorkerRestartTests: XCTestCase {
         XCTAssertEqual(model.status["resumes"] as? Int, 1)
     }
 
+    // MARK: Vault
+
+    /// The phone locks while the Keychain asks for a face or finger, or while the engine opens the vault.
+    func testALockThatComesDuringAnUnlockWins() async throws {
+        try hooks.use(script: FakeWorker.withVault)
+        let model = try await runningModel()
+        guard let worker = Mirror(reflecting: model).descendant("worker") as? Worker else { return XCTFail("No worker") }
+        let key = Data(String(repeating: "a", count: 64).utf8)
+
+        await model.unlockVaultWithBiometrics { _ in key }
+        try await waitForEngine(worker, locked: false, unlocks: 1, "control: no lock came")
+        XCTAssertFalse(model.vault.locked, "control: no lock came")
+
+        await model.unlockVaultWithBiometrics { _ in
+            self.lockPhone()
+            try await self.waitForEngine(worker, locked: true, unlocks: 1, "control: the engine locks")
+            return key
+        }
+        try await waitForEngine(worker, locked: true, unlocks: 1, "the late key reached the engine")
+        XCTAssertTrue(model.vault.locked, "the app shows an open vault")
+
+        let unlock = Task { await model.unlockVaultWithBiometrics { _ in key } }
+        try await waitForEngine(worker, locked: false, unlocks: 2, "control: the engine has the key")
+        lockPhone()
+        await unlock.value
+        try await waitForEngine(worker, locked: true, unlocks: 2, "the engine is open on a locked phone")
+        XCTAssertTrue(model.vault.locked, "the late answer shows an open vault")
+    }
+
+    private func lockPhone() {
+        NotificationCenter.default.post(name: UIApplication.protectedDataWillBecomeUnavailableNotification, object: nil)
+    }
+
+    private func waitForEngine(_ worker: Worker, locked: Bool, unlocks: Int, _ why: String) async throws {
+        for _ in 0 ..< 100 {
+            let status = try await worker.vaultStatus()
+            if status["locked"] as? Bool == locked, status["unlocks"] as? Int == unlocks { return }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTFail(why)
+    }
+
     // MARK: Pending calls
 
     func testPendingCallFailsWhenTheTransportClosesInsideAFrame() async throws {
@@ -328,6 +370,20 @@ enum FakeWorker {
     /// Each start asks for a sync plan. Here only a second question to the same worker gets one with work in it,
     /// and that work ends the worker.
     static let dyingInAccountSync = healthy.replacingOccurrences(of: "const busyPlan = 0", with: "const busyPlan = 2")
+
+    /// A worker with a locked vault that any key opens. It counts the unlocks, and answers each one after 1 s.
+    static let withVault = healthy.replacingOccurrences(of: "const results = {", with: """
+    let locked = true
+    let unlocks = 0
+    const vault = () => ({ configured: true, locked, unlocks })
+    const results = {
+      vaultStatus: vault,
+      vaultLock: () => { locked = true; return vault() },
+      vaultUnlock: () => { locked = false; unlocks++; return { status: vault(), pending: [] } },
+    """).replacingOccurrences(of: "if (method !== 'external.play') return answer()", with: """
+    if (method === 'vaultUnlock') return setTimeout(answer, 1000)
+      if (method !== 'external.play') return answer()
+    """)
 
     /// A worker with these library rows. It answers a play request with the library row of that id if the id is in
     /// `reachable`, and with an error otherwise: the first request after 300 ms, each later one after 1 s.

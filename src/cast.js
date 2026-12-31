@@ -84,17 +84,20 @@ const LOAD_IDLE_MS = 120_000
 export { openStorageFolder as openReceiverStorage }
 
 const probedPeerDirs = new Map()
+const httpErr = (msg, status) => Object.assign(new Error(msg), { status })
+const logQuiet = (label) => (err) => logger.debug(label, err?.message || err)
+const stopHandle = (handle, label) =>
+  handle ? Promise.resolve(handle.stop?.()).catch(logQuiet(label)) : Promise.resolve()
 
 function isFolder(path) {
   try {
     return statSync(path).isDirectory()
-  } catch {
+  } catch (err) {
+    logger.debug('cast isFolder stat failed:', err?.message || err)
     return false
   }
 }
 
-// Probes an external SSD/USB path with a real RocksDB Corestore lock+append before trusting it with P2P blocks.
-// A folder a newer engine wrote is refused before the probe writes in it; a path that is not a folder falls back.
 export async function resolvePeerStorage(candidate, fallback) {
   if (!candidate || candidate === fallback) return fallback
   if (isFolder(candidate)) assertStorageFormat(candidate)
@@ -110,10 +113,11 @@ export async function resolvePeerStorage(candidate, fallback) {
     await c.ready()
     await c.append(b4a.from('ok'))
     ok = true
-  } catch {
+  } catch (err) {
+    logger.debug('cast storage probe failed:', err?.message || err)
     ok = false
   } finally {
-    if (probe) await probe.close().catch(() => {})
+    if (probe) await probe.close().catch(logQuiet('cast probe close failed:'))
     try {
       rmSync(probeDir, { recursive: true, force: true })
     } catch (err) {
@@ -217,7 +221,8 @@ function attachSocketTracker(srv) {
       sockets.clear()
       try {
         srv.close(() => resolve())
-      } catch {
+      } catch (err) {
+        logger.debug('cast http server close failed:', err?.message || err)
         resolve()
       }
     })
@@ -451,7 +456,7 @@ function serveWindowedStream(media, req, res, onReader, trackRead) {
       reader.holding = true
       rs.pause()
       holdIfThin(media, reader)
-        .catch(() => {})
+        .catch(logQuiet('cast holdIfThin failed:'))
         .finally(() => {
           reader.holding = false
           resume()
@@ -606,7 +611,7 @@ export async function createReceiver({
       const playheadByte = Math.min(leadByte, ...readers.map((r) => r.pos))
       node
         .evictBehind?.(media.coreKeyHex, blob, { playheadByte, ...plan })
-        .catch(() => {})
+        .catch(logQuiet('cast evictBehind failed:'))
         .finally(() => {
           evicting = false
         })
@@ -633,7 +638,7 @@ export async function createReceiver({
         media.rateAt = now
         media.rateServed = media.servedBytes
         if (media.readers.size > 0 || media === activeMedia) {
-          await steerReadAhead(media).catch(() => {})
+          await steerReadAhead(media).catch(logQuiet('cast steerReadAhead failed:'))
         } else if (media.window) {
           media.window.range.destroy()
           media.window = null
@@ -763,18 +768,13 @@ export async function createReceiver({
     activeMedia = null
   }
 
-  // A load that a newer load, a stop or close overtook while it waited goes no further: it must not install its film
-  // or start the player after them.
   function checkLoad(load) {
-    if (load !== loads || closing) {
-      throw Object.assign(new Error('A newer load or stop replaced this one'), { status: 409 })
-    }
+    if (load !== loads || closing) throw httpErr('A newer load or stop replaced this one', 409)
   }
 
   async function prepareMediaLoad(cmd) {
     const load = ++loads
     endLoad()
-    // Bounded as it travels (src/cast-control.js): this entry goes into every later state push.
     const entry = boundedEntry(
       cmd.entry
         ? {
@@ -792,17 +792,15 @@ export async function createReceiver({
       let parsed
       try {
         parsed = new URL(magnet)
-      } catch {
-        throw Object.assign(new Error('Invalid HTTP stream URL for cast'), { status: 400 })
+      } catch (err) {
+        logger.debug('cast invalid HTTP stream URL:', err?.message || err)
+        throw httpErr('Invalid HTTP stream URL for cast', 400)
       }
       if (!parsed.hostname || isLoopbackHost(parsed.hostname)) {
-        throw Object.assign(new Error('Cast HTTP stream URL must use a reachable network host'), {
-          status: 400
-        })
+        throw httpErr('Cast HTTP stream URL must use a reachable network host', 400)
       }
       return { load, entry, mode: 'http', streamUrl: magnet }
     }
-    // The film comes over the swarm this node is on, public or private as the node is set: a cast never switches it.
     const watch = magnet.startsWith('peartube://watch/') ? parseUri(magnet) : null
     if (watch?.action !== 'watch')
       throw new Error('A cast load needs a peartube://watch link or HTTP stream URL')
@@ -816,7 +814,7 @@ export async function createReceiver({
     ) {
       await node
         .clearCache?.(null, { keepBlobsHex: freeNow < LOW_DISK_STREAM_BYTES ? null : blobs })
-        .catch(() => {})
+        .catch(logQuiet('cast clearCache failed:'))
       checkLoad(load)
     }
     lastLoadedBlobs = blobs
@@ -864,9 +862,12 @@ export async function createReceiver({
     }
   }
 
+  const dispatchCommand = (fullCmd) =>
+    onCommand ? onCommand(fullCmd, { updateState, getState: () => state }) : undefined
+
   async function applyCommand(cmd) {
     const action = String(cmd?.action || '')
-    if (!action) throw Object.assign(new Error('action is required'), { status: 400 })
+    if (!action) throw httpErr('action is required', 400)
     if (action === 'status') return state
 
     if (action === 'load') {
@@ -879,7 +880,6 @@ export async function createReceiver({
       )
       checkLoad(prepared.load)
       const stNode = node.status()
-      const p2pPeers = stNode.peers + stNode.lanPeers
       updateState({
         status: 'loading',
         mode: prepared.mode,
@@ -889,7 +889,7 @@ export async function createReceiver({
         playing: true,
         buffering: true,
         ended: false,
-        p2pPeers,
+        p2pPeers: stNode.peers + stNode.lanPeers,
         cachedBytes,
         seeding: cachedBytes > 0,
         tracks: [],
@@ -899,7 +899,7 @@ export async function createReceiver({
       })
       loadSeq = ++commandSeq
       loadSeenAt = Date.now()
-      const fullCmd = {
+      await dispatchCommand({
         seq: loadSeq,
         action: 'load',
         entry: prepared.entry,
@@ -907,37 +907,33 @@ export async function createReceiver({
         streamUrl: prepared.streamUrl,
         mediaKey: prepared.mediaKey,
         startPositionMs
-      }
-      if (onCommand) await onCommand(fullCmd, { updateState, getState: () => state })
+      })
       return state
     }
 
     if (action === 'stop') {
-      // Keep seededBlobs downloading & seeding in Corestore so this TV remains a normal swarm peer!
+      // Keep seededBlobs downloading & seeding in Corestore so this TV remains a normal swarm peer.
       loads++
       endLoad()
-      const fullCmd = { seq: ++commandSeq, action: 'stop' }
-      if (onCommand) await onCommand(fullCmd, { updateState, getState: () => state })
+      await dispatchCommand({ seq: ++commandSeq, action: 'stop' })
       return updateState(idleCastState())
     }
 
     const nextPatch = {}
     if (action === 'play') {
-      nextPatch.playing = true
-      nextPatch.status = 'playing'
-      nextPatch.ended = false
+      Object.assign(nextPatch, { playing: true, status: 'playing', ended: false })
     } else if (action === 'pause') {
-      nextPatch.playing = false
-      nextPatch.status = 'paused'
+      Object.assign(nextPatch, { playing: false, status: 'paused' })
     } else if (action === 'togglePlay') {
-      nextPatch.playing = !state.playing
-      nextPatch.status = nextPatch.playing ? 'playing' : 'paused'
+      const playing = !state.playing
+      Object.assign(nextPatch, { playing, status: playing ? 'playing' : 'paused' })
     } else if (action === 'seek') {
-      nextPatch.positionMs = Math.max(0, Number(cmd.positionMs) || 0)
-      nextPatch.ended = false
+      Object.assign(nextPatch, { positionMs: Math.max(0, Number(cmd.positionMs) || 0), ended: false })
     } else if (action === 'skip') {
-      nextPatch.positionMs = Math.max(0, (state.positionMs || 0) + (Number(cmd.deltaMs) || 0))
-      nextPatch.ended = false
+      Object.assign(nextPatch, {
+        positionMs: Math.max(0, (state.positionMs || 0) + (Number(cmd.deltaMs) || 0)),
+        ended: false
+      })
     } else if (action === 'selectAudio') {
       nextPatch.audio = Number(cmd.stream)
     } else if (action === 'selectSubtitle') {
@@ -946,16 +942,15 @@ export async function createReceiver({
       if (typeof cmd.volume === 'number') nextPatch.volume = Math.max(0, Math.min(1, cmd.volume))
       if (typeof cmd.muted === 'boolean') nextPatch.muted = cmd.muted
     } else {
-      throw Object.assign(new Error(`Unsupported cast action: ${action}`), { status: 400 })
+      throw httpErr(`Unsupported cast action: ${action}`, 400)
     }
 
-    const fullCmd = {
+    await dispatchCommand({
       seq: ++commandSeq,
       ...cmd,
       action,
       ...(nextPatch.positionMs !== undefined ? { positionMs: nextPatch.positionMs } : {})
-    }
-    if (onCommand) await onCommand(fullCmd, { updateState, getState: () => state })
+    })
     return updateState(nextPatch)
   }
 
@@ -1077,7 +1072,7 @@ export async function createReceiver({
     if (adHandle && sig === adSig) return
     const prev = adHandle
     adHandle = null
-    if (prev) await Promise.resolve(prev.stop?.()).catch(() => {})
+    await stopHandle(prev, 'cast mDNS ad stop failed:')
     if (closing || (!currentHost && !adapter)) return
     try {
       const mdns = adapterForHost(currentHost, adapter)
@@ -1211,7 +1206,7 @@ export async function createReceiver({
       endLoad()
       const prevAd = adHandle
       adHandle = null
-      if (prevAd) await Promise.resolve(prevAd.stop?.()).catch(() => {})
+      await stopHandle(prevAd, 'cast mDNS ad close failed:')
       stopServing()
       for (const stop of unserve.values()) stop()
       unserve.clear()
@@ -1258,6 +1253,8 @@ export function createCastController({
     if (!closing) onchange?.()
   }
 
+  const getOrEnsureNode = async () => getNode() || (ensureNode ? await ensureNode() : null)
+
   function persistSaved() {
     writeJsonAtomic(savedFile, [...saved.values()])
   }
@@ -1267,7 +1264,7 @@ export function createCastController({
     const prev = browseHandle
     browseHandle = null
     browseHost = host
-    if (prev) await Promise.resolve(prev.stop?.()).catch(() => {})
+    await stopHandle(prev, 'cast mDNS browse stop failed:')
     if (closing || (!host && !adapter)) {
       discovered.clear()
       emitChange()
@@ -1328,32 +1325,26 @@ export function createCastController({
 
   function listReceivers() {
     const merged = new Map()
+    const put = (id, row) => merged.set(id, { id, online: true, p2p: true, ...row })
     for (const d of discovered.values()) {
       const pair = pairedWith(d)
-      merged.set(listedId(d), {
-        id: listedId(d),
+      put(listedId(d), {
         name: d.name || pair?.name || 'PearTube TV',
         host: d.host,
         publicKey: pair?.publicKey || d.publicKey,
-        online: true,
         paired: Boolean(pair?.token) || d.auth === 'open',
-        p2p: true,
         transport: 'lan+p2p',
         auth: d.auth,
-        // A receiver on another PearTube version cannot be cast to until both run the same one.
         current: d.current
       })
     }
     for (const [id, s] of saved) {
       if (merged.has(id) || !s.publicKey) continue
-      merged.set(id, {
-        id,
+      put(id, {
         name: s.name || 'Paired TV',
         host: null,
         publicKey: s.publicKey,
-        online: true,
         paired: Boolean(s.token),
-        p2p: true,
         transport: 'p2p',
         auth: 'code',
         current: true
@@ -1394,7 +1385,7 @@ export function createCastController({
       throw new Error(
         'This receiver runs a different PearTube version: update PearTube on both devices'
       )
-    const node = getNode() || (ensureNode ? await ensureNode() : null)
+    const node = await getOrEnsureNode()
     if (!node) throw new Error('P2P node is not started')
     node.joinLanTopic('cast', CAST_LAN_TOPIC)
     const owner = `cast:${++holds}`
@@ -1519,7 +1510,9 @@ export function createCastController({
         active = null
         session.release()
         emitChange()
-        if (!closing && !session.stopping) castAttach({ receiverId }).catch(() => {})
+        if (!closing && !session.stopping) {
+          castAttach({ receiverId }).catch(logQuiet('cast auto-reattach failed:'))
+        }
       }
     }
     // Each wait below can outlast a stop or a newer cast: after each, a replaced open sends the TV nothing more.
@@ -1555,7 +1548,7 @@ export function createCastController({
         stillCurrent(sent === attempt)
       } finally {
         // Keep the channel open if Subscribe or Load answered before Stop.
-        if (session.stopReply) await session.stopReply.catch(() => {})
+        if (session.stopReply) await session.stopReply.catch(logQuiet('cast pending stopReply failed:'))
       }
       // A close batched with the reply fired before this session was active.
       if (control.closed) return false
@@ -1570,29 +1563,26 @@ export function createCastController({
     if (!current || closing) throw new Error('A newer cast or stop replaced this one')
   }
 
-  // Per TV, the newest cast or attach until it settles. A connection carries one cast channel, so a newer one to the
-  // same TV waits for it before it opens its own, and an attach to that TV shares it while no stop came after it. A TV
-  // slow to answer never holds up another one.
   const opening = new Map()
-  function startSession(receiverId, command, timeoutMs, checkIntent) {
-    checkIntent?.()
-    const done = openAndSend(
-      receiverId,
-      command,
-      timeoutMs,
-      opening.get(receiverId)?.done,
-      checkIntent
-    )
-    const mine = { done, attempt }
-    opening.set(receiverId, mine)
+  function trackOpening(receiverId, done, attemptVal) {
+    const entry = { done, attempt: attemptVal }
+    opening.set(receiverId, entry)
     const settle = () => {
-      if (opening.get(receiverId) === mine) opening.delete(receiverId)
+      if (opening.get(receiverId) === entry) opening.delete(receiverId)
     }
     done.then(settle, settle)
     return done
   }
 
-  // Opens a session with a receiver and sends it `command`: a load, or a status read to take over a TV that plays.
+  function startSession(receiverId, command, timeoutMs, checkIntent) {
+    checkIntent?.()
+    return trackOpening(
+      receiverId,
+      openAndSend(receiverId, command, timeoutMs, opening.get(receiverId)?.done, checkIntent),
+      attempt
+    )
+  }
+
   async function openAndSend(receiverId, command, timeoutMs, older, checkIntent) {
     const target = receiverTarget(receiverId)
     if (!target.token && target.auth !== 'open') {
@@ -1605,8 +1595,7 @@ export function createCastController({
       checkIntent?.()
       checkSession()
     }
-    // The older one has lost to this one: it closes its channel once its open or command settles.
-    await older?.catch(() => {})
+    await older?.catch(logQuiet('cast superseded open settled:'))
     check()
     let wire = commandToWire(command, target.token)
     // The link as the wire carries it: a link longer than the wire's limit loses its tail, parameters included.
@@ -1682,10 +1671,17 @@ export function createCastController({
       checkWorker?.()
       stillCurrent(mine === playIntent)
     }
-    const node = getNode() || (ensureNode ? await ensureNode() : null)
+    const node = await getOrEnsureNode()
     check()
     if (!node) throw new Error('P2P node is not started')
     const startPos = Math.max(0, Number(startPositionMs) || 0)
+    const load = (entry, magnetUrl) =>
+      startSession(
+        receiverId,
+        { action: 'load', entry, magnetUrl, startPositionMs: startPos },
+        20_000,
+        check
+      )
     const cleanStream = String(streamUrl || '').trim()
     if (cleanStream) {
       if (!isHttpStreamUrl(cleanStream))
@@ -1698,59 +1694,34 @@ export function createCastController({
         streamRelay.clear()
       }
       try {
-        return await startSession(
-          receiverId,
+        return await load(
           {
-            action: 'load',
-            entry: {
-              key: String(key || 'ext:stream'),
-              id: String(id || 'ext'),
-              title: String(title || 'PearTube Stream'),
-              size: Math.max(0, Number(size) || 0),
-              sha256: ''
-            },
-            magnetUrl,
-            startPositionMs: startPos
+            key: String(key || 'ext:stream'),
+            id: String(id || 'ext'),
+            title: String(title || 'PearTube Stream'),
+            size: Math.max(0, Number(size) || 0),
+            sha256: ''
           },
-          20_000,
-          check
+          magnetUrl
         )
       } catch (err) {
-        // Only this cast's stream: a newer cast that replaced this one may already have exposed its own.
+        // Only release this cast's stream; a newer cast may have exposed its own.
         streamRelay.release(magnetUrl)
         throw err
       }
     }
     const { item, raw } = await resolveEntryToCast(node, { key, uri })
     check()
-    // A sender that holds the film opens it, so the TV fetches it from this device over their connection. One that
-    // does not leaves the download to the TV: no second 4K stream onto a phone's Wi-Fi.
     if (item.local || (item.cachedBytes || 0) > 0) await node.warm(raw)
     check()
     streamRelay.clear()
-    // With its channel, so the TV joins that channel's swarm; without one (a global-search hit), with the relays that
-    // answered the search with it, as many as fit in the link the wire carries.
     const source = item.source || ''
     const peers = HEX64.test(source)
       ? []
       : node.searchHolders?.(`${raw.blobs}:${raw.blob.blockOffset}`) || []
-    const magnetUrl = castWatchLink(raw, source, peers)
-    return startSession(
-      receiverId,
-      {
-        action: 'load',
-        entry: {
-          key: item.key,
-          id: item.id,
-          title: item.title,
-          size: item.size,
-          sha256: item.sha256
-        },
-        magnetUrl,
-        startPositionMs: startPos
-      },
-      20_000,
-      check
+    return load(
+      { key: item.key, id: item.id, title: item.title, size: item.size, sha256: item.sha256 },
+      castWatchLink(raw, source, peers)
     )
   }
 
@@ -1792,20 +1763,11 @@ export function createCastController({
       const current = opening.get(session.receiverId)
       if (current) {
         session.onReconnect = { mine, send }
-        await current.done.catch(() => {})
+        await current.done.catch(logQuiet('cast reconnect wait settled:'))
         if (reply) return reply
       }
       stillCurrent(!expired && mine === attempt)
-      // The dial holds the TV's cast channel: a newer cast to that TV waits for it, as for an opening, and no attach
-      // shares it.
-      const done = withReceiver(session.target, {}, send)
-      const dialing = { done, attempt: null }
-      opening.set(session.receiverId, dialing)
-      const settle = () => {
-        if (opening.get(session.receiverId) === dialing) opening.delete(session.receiverId)
-      }
-      done.then(settle, settle)
-      return done
+      return trackOpening(session.receiverId, withReceiver(session.target, {}, send), null)
     }
     try {
       await Promise.race([
@@ -1868,8 +1830,8 @@ export function createCastController({
     peerStorage = null,
     onCommand = null
   } = {}) {
-    if (localReceiver) await localReceiver.close().catch(() => {})
-    const node = getNode() || (ensureNode ? await ensureNode() : null)
+    if (localReceiver) await localReceiver.close().catch(logQuiet('cast localReceiver close failed:'))
+    const node = await getOrEnsureNode()
     localReceiver = await createReceiver({
       storage,
       peerStorage,
@@ -1921,15 +1883,15 @@ export function createCastController({
     async close() {
       closing = true
       playIntent++
-      await streamRelay.close().catch(() => {})
+      await streamRelay.close().catch(logQuiet('cast streamRelay close failed:'))
       closeActiveTransport()
       const prevBrowse = browseHandle
       browseHandle = null
-      if (prevBrowse) await Promise.resolve(prevBrowse.stop?.()).catch(() => {})
+      await stopHandle(prevBrowse, 'cast mDNS browse close failed:')
       if (localReceiver) {
         const r = localReceiver
         localReceiver = null
-        await r.close().catch(() => {})
+        await r.close().catch(logQuiet('cast localReceiver shutdown failed:'))
       }
     }
   }

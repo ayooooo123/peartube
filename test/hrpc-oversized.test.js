@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import test from 'node:test'
 import b4a from 'b4a'
+import messages from 'bare-rpc/messages'
+import c from 'compact-encoding'
 import { Duplex } from 'streamx'
 import { logger } from '#logger'
 import HRPC from '../spec/ipc-hrpc/index.js'
@@ -32,9 +34,12 @@ function randomizer(seed) {
   }
 }
 
-// The app's HRPC client and the bridge over one in-memory pipe. `cut` splits what the app writes.
-function open(t, { cut = (buf) => [buf], media = null } = {}) {
+// The app's HRPC client and the bridge over one in-memory pipe. `cut` splits what the app writes, `closeMs` is how long
+// the channel takes to close. `ran` has one entry for each `size` command that ran, `replies` what the app was sent.
+function open(t, { cut = (buf) => [buf], media = null, closeMs = 0 } = {}) {
   const logs = []
+  const ran = []
+  const replies = []
   t.mock.method(logger, 'event', (...line) => logs.push(line))
   const sent = []
   const app = new Duplex({
@@ -46,14 +51,24 @@ function open(t, { cut = (buf) => [buf], media = null } = {}) {
   })
   const channel = new Duplex({
     write(chunk, cb) {
+      replies.push(chunk)
       app.push(chunk)
       cb(null)
+    },
+    destroy(cb) {
+      if (closeMs > 0) setTimeout(cb, closeMs)
+      else cb(null)
     }
   })
   app.on('error', () => {})
   channel.on('close', () => app.destroy())
   const bridge = hrpcServer.createProtocolBridge(channel, {
-    workerMethods: { size: ({ p }) => p.length },
+    workerMethods: {
+      size: ({ p }) => {
+        ran.push(p.length)
+        return p.length
+      }
+    },
     getPeerCommands: () => null,
     getMediaSessions: () => media
   })
@@ -66,7 +81,7 @@ function open(t, { cut = (buf) => [buf], media = null } = {}) {
     channel.destroy()
     app.destroy()
   })
-  return { app, bridge, channel, client, logs, sent, size }
+  return { app, bridge, channel, client, logs, ran, replies, sent, size }
 }
 
 // The text length that makes one `size` request exactly `frame` bytes long.
@@ -76,16 +91,23 @@ async function textFor(link, frame) {
   return 100_000 + frame - link.sent.reduce((a, b) => a + b, 0)
 }
 
-const tooLarge = (err) => /too large/i.test(err.message)
+const tooLarge = (err) => err.code === 'MESSAGE_TOO_LARGE' && /too large/i.test(err.message)
+const logLine = (bytes, closed) => [
+  'error',
+  'rpc',
+  'message from the app is too large',
+  { bytes, closed }
+]
 
 test('an oversized request fails with an error and the next call is answered', async (t) => {
   const link = open(t)
   assert.equal(await soon(link.size(5), 'a call before'), 5)
+  link.sent.length = 0
   await assert.rejects(soon(link.size(17 * 1024 * 1024), 'the oversized call'), tooLarge)
+  const bytes = link.sent.reduce((a, b) => a + b, 0)
   assert.equal(await soon(link.size(6), 'a call after'), 6)
   assert.equal(link.channel.destroyed, false)
-  assert.equal(link.logs.length, 1)
-  assert.doesNotMatch(JSON.stringify(link.logs), /aaaa|"size"/, 'no method and no data in the log')
+  assert.deepEqual(link.logs, [logLine(bytes, false)], 'the size, and no method or data')
 })
 
 test('a request of exactly the limit is answered, one byte more is refused', async (t) => {
@@ -210,7 +232,75 @@ test('an oversized event is dropped, with a log line and no answer', async (t) =
     link.channel.push(b4a.alloc(Math.min(left, 1 << 20)))
   }
   assert.equal(await soon(link.size(2), 'a call after'), 2)
-  assert.equal(link.logs.length, 1)
+  assert.deepEqual(link.logs, [logLine(LIMIT + 1, false)])
+})
+
+// A nine-byte id, the longest there is.
+const longId = (id) => {
+  const nine = b4a.alloc(9, 0xff)
+  nine.writeBigUInt64LE(id, 1)
+  return nine
+}
+
+test('an oversized request with the longest id gets its answer', async (t) => {
+  const link = open(t)
+  await soon(link.size(1), 'a call before')
+  link.replies.length = 0
+  link.channel.push(start(LIMIT + 1, REQUEST, ...longId(2n ** 53n - 1n)))
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(link.replies.length, 1)
+  const reply = c.decode(messages.message, link.replies[0])
+  assert.deepEqual(
+    [reply.type, reply.id, reply.error?.code],
+    [RESPONSE, 2 ** 53 - 1, 'MESSAGE_TOO_LARGE']
+  )
+  assert.equal(link.channel.destroyed, false)
+})
+
+test('nothing after a message that closes the channel runs, however slowly it closes', async (t) => {
+  let held = null // the client writes one call in two pieces
+  const link = open(t, { closeMs: 100, cut: (buf) => (held ? (held.push(buf), []) : [buf]) })
+  await soon(link.size(1), 'a call before')
+  held = []
+  link.size(2).catch(() => {})
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  const fatal = b4a.alloc(LIMIT + 1)
+  fatal.set(start(LIMIT + 1, STREAM, 9, 0, 0))
+  link.channel.push(b4a.concat([fatal, ...held]))
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  assert.equal(link.channel.destroyed, false, 'still closing')
+  assert.deepEqual(link.ran, [1])
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  assert.equal(link.channel.destroyed, true)
+  assert.deepEqual(link.ran, [1])
+  assert.deepEqual(link.logs, [logLine(LIMIT + 1, true)])
+})
+
+test('after a refusal that closes, later chunks pass nothing and are not refused again', () => {
+  assert.equal(typeof hrpcServer.createFrameGuard, 'function')
+  const out = []
+  let refused = 0
+  const guard = hrpcServer.createFrameGuard(
+    (buf) => out.push(buf),
+    () => {
+      refused++
+      return false
+    }
+  )
+  const fatal = b4a.alloc(LIMIT + 1)
+  fatal.set(start(LIMIT + 1, STREAM, 9))
+  for (const chunk of [fatal, start(14), fatal]) guard(chunk)
+  assert.deepEqual([out.length, refused], [0, 1])
+})
+
+test('an oversized request with an id that bare-rpc does not accept closes the channel, with a log line', async (t) => {
+  const link = open(t)
+  await soon(link.size(1), 'a call before')
+  const head = start(LIMIT + 1, REQUEST, ...longId(2n ** 53n))
+  assert.doesNotThrow(() => link.channel.emit('data', head))
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(link.channel.destroyed, true)
+  assert.deepEqual(link.logs, [logLine(LIMIT + 1, true)])
 })
 
 test('an oversized message that nobody can be told about closes the channel, with a log line', async (t) => {
@@ -218,7 +308,8 @@ test('an oversized message that nobody can be told about closes the channel, wit
     ['an unknown type', start(LIMIT + 1, 0x7b, 9, 0, 0)],
     ['a piece of a stream', start(LIMIT + 1, STREAM, 9, 0, 0)],
     ['an answer', start(LIMIT + 1, RESPONSE, 9, 0, 0)],
-    ['a nonsense length', start(0xffffffff, REQUEST, 9, 0, 0)]
+    ['a nonsense length', start(0xffffffff, REQUEST, 9, 0, 0)],
+    ['only the 4 bytes of a nonsense length', start(256 * 1024 * 1024 + 1).subarray(0, 4)]
   ]) {
     const link = open(t)
     await soon(link.size(1), `a call before ${name}`)
@@ -226,7 +317,7 @@ test('an oversized message that nobody can be told about closes the channel, wit
     link.channel.push(head)
     await new Promise((resolve) => setTimeout(resolve, 20))
     assert.equal(link.channel.destroyed, true, name)
-    assert.equal(link.logs.length, 1, name)
+    assert.deepEqual(link.logs, [logLine(b4a.readUInt32LE(head, 0) + 4, true)], name)
     t.mock.restoreAll()
   }
 })

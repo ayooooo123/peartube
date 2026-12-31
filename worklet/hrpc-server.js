@@ -234,16 +234,18 @@ export const MAX_FRAME_BYTES = 16 * 1024 * 1024
 const MAX_DROPPED_BYTES = 256 * 1024 * 1024 // no app sends this much: the length itself is wrong
 
 // Passes the app's bytes on in the buffers they came in, except the frames over the limit: `refuse(size, head)` gets the
-// start of such a frame (length, type and id), and the rest is dropped as it comes.
+// start of such a frame (length, type and id), and the rest is dropped as it comes. When it returns false, nothing passes
+// any more. A length over MAX_DROPPED_BYTES is refused at once, with only those 4 bytes in `head`.
 export function createFrameGuard(pass, refuse) {
   const head = b4a.alloc(14)
   let held = 0
   let left = 0 // bytes of the current frame still to come
   let dropping = false
+  let closed = false
   return (chunk) => {
     let from = 0
     let at = 0
-    while (at < chunk.byteLength) {
+    while (!closed && at < chunk.byteLength) {
       if (left > 0) {
         const n = Math.min(left, chunk.byteLength - at)
         at += n
@@ -261,11 +263,11 @@ export function createFrameGuard(pass, refuse) {
       if (held < 4) continue
       const size = 4 + b4a.readUInt32LE(head, 0)
       dropping = size > MAX_FRAME_BYTES
-      if (dropping && held < head.byteLength) continue
+      if (dropping && size <= MAX_DROPPED_BYTES && held < head.byteLength) continue
       left = size - held
       held = 0
       if (!dropping) pass(b4a.from(head.subarray(0, 4)))
-      else refuse(size, head)
+      else closed = refuse(size, head) === false
     }
     if (at > from) pass(from === 0 ? chunk : chunk.subarray(from))
   }
@@ -282,16 +284,23 @@ export function createProtocolBridge(channel, handlers) {
   let hrpcPipe = null
 
   function refuseFrame(bytes, head) {
-    const id = c.uint.decode({ start: 5, end: head.byteLength, buffer: head })
     // Only a request can be refused alone. Without a stream piece or an answer, someone would wait or read a hole.
-    const request = head[4] === constants.type.REQUEST && bytes <= MAX_DROPPED_BYTES
-    logger.event('error', 'rpc', 'message from the app is too large', { bytes, closed: !request })
-    if (!request) channel.destroy()
+    let id = -1
+    try {
+      if (bytes <= MAX_DROPPED_BYTES && head[4] === constants.type.REQUEST)
+        id = c.uint.decode({ start: 5, end: head.byteLength, buffer: head })
+    } catch (err) {
+      void err // not a number that bare-rpc accepts as an id
+    }
+    const closed = id < 0
+    logger.event('error', 'rpc', 'message from the app is too large', { bytes, closed })
+    if (closed) channel.destroy()
     else if (id > 0) {
       const error = { message: `Message too large: ${bytes} bytes`, code: 'MESSAGE_TOO_LARGE' }
       const reply = { type: constants.type.RESPONSE, id, stream: 0, error }
       hrpcPipe.write(c.encode(messages.header, reply))
     }
+    return !closed
   }
   const feed = createFrameGuard((buf) => hrpcPipe.push(buf), refuseFrame)
 

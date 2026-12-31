@@ -443,6 +443,15 @@ export async function createAccountSync(ctx) {
   }
   const onChange = (fn) => (changeListeners.add(fn), () => changeListeners.delete(fn))
   const localWriterKey = () => (accountBee ? b4a.toString(accountBee.local.key, 'hex') : '')
+  // Whether this device created the account of the current identity. False while that is not certain: the account is
+  // closed, or the identity has just changed and the open account is still the old one.
+  const createdHere = () =>
+    Boolean(
+      accountBee &&
+      !blindMirror &&
+      ctx.identity.idVault?.accountKey === currentAccountKey &&
+      localSignsGenesis(accountBee)
+    )
   const resume = () =>
     serial(() => openUnlocked({ resuming: true })).then(() => (canFlush() ? scheduleFlush() : null))
   return {
@@ -459,6 +468,7 @@ export async function createAccountSync(ctx) {
     state,
     status,
     localWriterKey,
+    createdHere,
     onChange
   }
 }

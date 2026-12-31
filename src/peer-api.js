@@ -134,6 +134,7 @@ export async function openPeerApi({
 
   const state = {
     node,
+    asksBeforeLink: true,
     acquirer,
     mirror: null,
     settings,

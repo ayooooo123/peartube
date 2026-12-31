@@ -1098,6 +1098,8 @@ class AppModel(private val app: Application) {
     val vaultError = MutableStateFlow<String?>(null)
     val autoUnlockRequested = MutableStateFlow(false)
     private val vaultEpoch = java.util.concurrent.atomic.AtomicLong(0L)
+    /** The [vaultEpoch] of the last lock. The engine's news of an unlock raises that epoch too, but not this one. */
+    @Volatile private var vaultLockEpoch = 0L
     private var backgroundLockJob: Job? = null
     @Volatile private var manualVaultLocked = false
     @Volatile private var promptedForCurrentLock = false
@@ -6225,7 +6227,7 @@ class AppModel(private val app: Application) {
         var lockEpoch = -1L
         if (shouldLock) {
             pendingVaultLock = true
-            lockEpoch = vaultEpoch.incrementAndGet()
+            lockEpoch = vaultEpoch.incrementAndGet().also { vaultLockEpoch = it }
             vaultStatus.value = vaultStatus.value.copy(locked = true)
             lockMusic()
         } else {
@@ -6349,7 +6351,7 @@ class AppModel(private val app: Application) {
         // No lock by itself where this phone has no key to open the vault again.
         if (!curVault.configured || vaultKeychain.lacksVaultKey()) return
         pendingVaultLock = true
-        val lockEpoch = vaultEpoch.incrementAndGet()
+        val lockEpoch = vaultEpoch.incrementAndGet().also { vaultLockEpoch = it }
         vaultStatus.value = curVault.copy(locked = true)
         lockMusic()
         if (!workerSuspended) {
@@ -6357,7 +6359,7 @@ class AppModel(private val app: Application) {
                 val lockedStatus = runCatching {
                     withTimeoutOrNull(8_000L) { worker.vaultLock() }
                 }.getOrNull()
-                if (lockedStatus != null && vaultEpoch.get() == lockEpoch) {
+                if (lockedStatus != null && vaultEpoch.get() == lockEpoch && !vaultBusy.value) {
                     updateVaultStatus(lockedStatus, fromRefresh = true, expectedEpoch = lockEpoch)
                     if (lockedStatus.locked) pendingVaultLock = false
                 }
@@ -6383,14 +6385,14 @@ class AppModel(private val app: Application) {
             val latestVault = vaultStatus.value
             if (!latestVault.configured || vaultKeychain.lacksVaultKey()) return@launch
             pendingVaultLock = true
-            val lockEpoch = vaultEpoch.incrementAndGet()
+            val lockEpoch = vaultEpoch.incrementAndGet().also { vaultLockEpoch = it }
             vaultStatus.value = latestVault.copy(locked = true)
             lockMusic()
             if (!workerSuspended) {
                 val lockedStatus = runCatching {
                     withTimeoutOrNull(8_000L) { worker.vaultLock() }
                 }.getOrNull()
-                if (lockedStatus != null && vaultEpoch.get() == lockEpoch) {
+                if (lockedStatus != null && vaultEpoch.get() == lockEpoch && !vaultBusy.value) {
                     updateVaultStatus(lockedStatus, fromRefresh = true, expectedEpoch = lockEpoch)
                     if (lockedStatus.locked) pendingVaultLock = false
                 }
@@ -7509,6 +7511,12 @@ class AppModel(private val app: Application) {
 
     fun unlockVaultWithBiometrics(activity: FragmentActivity) = unlockVaultWithKeys(activity, vaultKeychain.storedKeyIds())
 
+    /** Locks the engine once more: an unlock that a lock overtook may have opened it. The next return locks it again. */
+    private suspend fun lockEngineAgain() {
+        pendingVaultLock = true
+        runCatching { withTimeoutOrNull(8_000L) { worker.vaultLock() } }
+    }
+
     /** Tries the first of [keyIds]; if the engine does not accept that key, it asks again for the next one. */
     private fun unlockVaultWithKeys(activity: FragmentActivity, keyIds: List<String>) {
         if (vaultBusy.value) return
@@ -7522,7 +7530,8 @@ class AppModel(private val app: Application) {
         foregroundVaultLockJob = null
         vaultGraceJob?.cancel()
         vaultGraceJob = null
-        vaultEpoch.incrementAndGet()
+        val asked = vaultEpoch.incrementAndGet()
+        fun stopIfLocked() = check(vaultLockEpoch <= asked)
         vaultBusy.value = true
         vaultError.value = null
         autoUnlockRequested.value = false
@@ -7539,12 +7548,14 @@ class AppModel(private val app: Application) {
                     var tryNextKey = false
                     var keyOpenedVault = true
                     try {
+                        if (vaultLockEpoch > asked) return@launch
                         applyBackgroundPolicy(forceResume = true)
                         val unlockParams = JSONObject().put("vmkHex", vmkHex)
                         val unlocked = try {
                             withTimeoutOrNull(15_000L) {
                                 worker.vaultUnlock(unlockParams)
                             } ?: run {
+                                stopIfLocked()
                                 android.util.Log.w("PearTube", "vaultUnlock timed out; forcing worker resume and retrying once")
                                 worker.resume()
                                 withTimeoutOrNull(10_000L) {
@@ -7554,6 +7565,7 @@ class AppModel(private val app: Application) {
                         } catch (firstErr: Exception) {
                             if (firstErr is CancellationException) throw firstErr
                             if (firstErr.message?.contains("Not started", ignoreCase = true) == true) {
+                                stopIfLocked()
                                 android.util.Log.w("PearTube", "vaultUnlock hit Not started; starting engine with vaultKey")
                                 withTimeoutOrNull(20_000L) {
                                     worker.start(settings.value, vaultKey = vmkHex)
@@ -7561,6 +7573,7 @@ class AppModel(private val app: Application) {
                                 val st = withTimeoutOrNull(10_000L) { worker.vaultStatus() }
                                     ?: throw IllegalStateException("Vault status timed out. Tap Unlock to try again.")
                                 if (st.locked) {
+                                    stopIfLocked()
                                     withTimeoutOrNull(10_000L) {
                                         worker.vaultUnlock(unlockParams)
                                     } ?: throw IllegalStateException("Vault unlock timed out. Tap Unlock to try again.")
@@ -7573,6 +7586,7 @@ class AppModel(private val app: Application) {
                                 throw firstErr
                             }
                         }
+                        stopIfLocked()
                         if (keyOpenedVault && unlocked.status.configured && !unlocked.status.locked) {
                             runCatching { vaultKeychain.activate(keyId) }
                                 .onFailure { android.util.Log.w("PearTube", "could not mark the vault key to try first", it) }
@@ -7590,6 +7604,10 @@ class AppModel(private val app: Application) {
                         }
                     } catch (e: Exception) {
                         if (e is CancellationException) throw e
+                        if (vaultLockEpoch > asked) {
+                            lockEngineAgain()
+                            return@launch
+                        }
                         android.util.Log.e("PearTube", "unlockVaultWithBiometrics failed: ${e.message}", e)
                         vaultError.value = e.message ?: "Could not unlock vault."
                         tryNextKey = e is WorkerException && keyIds.size > 1
@@ -7628,6 +7646,7 @@ class AppModel(private val app: Application) {
         vaultGraceJob?.cancel()
         vaultGraceJob = null
         pendingVaultLock = false
+        vaultLockEpoch = vaultEpoch.incrementAndGet()
         scope.launch {
             try {
                 // A late lock still lands through the engine's vault event; this bound only frees the UI.
@@ -10992,11 +11011,12 @@ class AppModel(private val app: Application) {
         runCatching { saveSettingsToDisk(next) }
         if (!vaultStatus.value.configured) {
             starts.trySend(next)
-        } else if (!unlockVaultKey.isNullOrBlank()) {
+        } else if (!unlockVaultKey.isNullOrBlank() && !vaultStatus.value.locked) {
             // Restart in place while keeping the vault unlocked using the transient VMK from this unlock.
-            runCatching { worker.start(next, vaultKey = unlockVaultKey) }.onSuccess {
-                refresh()
-            }
+            val asked = vaultEpoch.get()
+            val started = runCatching { worker.start(next, vaultKey = unlockVaultKey) }
+            if (vaultLockEpoch > asked) lockEngineAgain()
+            if (started.isSuccess) refresh()
         }
     }
 

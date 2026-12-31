@@ -633,10 +633,11 @@ final class MusicController: ObservableObject {
         if alreadyWaits { persist(force: true) } else { persistChange() }
     }
 
-    /// `byPerson`: false when the app stops the music to restart its engine. That is no newer queue than the one of
-    /// another device.
+    /// `byPerson`: false when the app stops the music to restart its engine. Then nothing is saved, and the queue
+    /// comes back with the next list.
     func stop(byPerson: Bool = true) {
         let hadQueue = hasQueue
+        let waiting = restored ? engine.snapshot(positionMs: parkedPositionMs, updatedAt: updatedAt) : persistedPending
         audioPlayer.close(deactivateAudioSession: false)
         engine.stop()
         parkedPositionMs = 0
@@ -647,7 +648,9 @@ final class MusicController: ObservableObject {
         errorMessage = nil
         endedHandled = false
         syncPublished()
-        if byPerson, hadQueue { persistChange(emptied: true) } else { persist(force: true) }
+        if !byPerson {
+            if let waiting { setPending(waiting) }
+        } else if hadQueue { persistChange(emptied: true) } else { persist(force: true) }
     }
 
     func poll() {

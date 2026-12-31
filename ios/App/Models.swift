@@ -1032,6 +1032,11 @@ struct AppStorage {
         let kept = privateFiles.appendingPathComponent("\(name).\(UUID().uuidString).old")
         try? FileManager.default.moveItem(at: privateFiles.appendingPathComponent(name), to: kept)
     }
+    /// Copies a file that is about to be written over.
+    func keepCopy(_ name: String) throws {
+        let copy = privateFiles.appendingPathComponent("\(name).\(UUID().uuidString).old")
+        try FileManager.default.copyItem(at: privateFiles.appendingPathComponent(name), to: copy)
+    }
     func save<T: Encodable>(_ value: T, name: String) throws {
         let data = try JSONEncoder().encode(value)
         try data.write(to: privateFiles.appendingPathComponent(name), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])

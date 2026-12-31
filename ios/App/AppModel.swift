@@ -491,7 +491,10 @@ final class AppModel: ObservableObject {
 
     private func saveSettingsToDisk(_ target: Settings? = nil) throws {
         var value = (target ?? settings).forDisk(vaultConfigured: vault.configured)
-        if vault.configured, !followsInAccount, let onDisk = storage?.read("settings.json", empty: Settings()) {
+        let onDisk = storage?.read("settings.json", empty: Settings())
+        // A file that does not read is not written over without a copy.
+        if onDisk == nil { try storage?.keepCopy("settings.json") }
+        if vault.configured, !followsInAccount, let onDisk {
             value.sources = onDisk.sources
             value.relayThrough = onDisk.relayThrough
             value.bootstrap = onDisk.bootstrap
@@ -705,16 +708,19 @@ final class AppModel: ObservableObject {
         try saveSettingsToDisk(settings)
         launchArgumentsApplied = true
     }
-    func start(masterSeed: String? = nil, transientMnemonic: String? = nil) async {
+    /// `leavingLocalData`: once the new account is open, drop the history, follows and queue that the user left behind.
+    func start(masterSeed: String? = nil, transientMnemonic: String? = nil, leavingLocalData: Bool = false) async {
         while case .starting(let current) = node {
             await current.value
             if masterSeed == nil && transientMnemonic == nil { return }
         }
-        let task = Task { await runStart(masterSeed: masterSeed, transientMnemonic: transientMnemonic) }
+        let task = Task {
+            await runStart(masterSeed: masterSeed, transientMnemonic: transientMnemonic, leavingLocalData: leavingLocalData)
+        }
         node = .starting(task)
         await task.value
     }
-    private func runStart(masterSeed: String? = nil, transientMnemonic: String? = nil) async {
+    private func runStart(masterSeed: String?, transientMnemonic: String?, leavingLocalData: Bool) async {
         defer { writeEvidence(force: true) }
         guard let worker, let storage else { node = .idle; return }
         while true {
@@ -750,6 +756,14 @@ final class AppModel: ObservableObject {
         if vault.configured && vault.locked {
             clearInMemoryPersonalState()
         } else {
+            if leavingLocalData {
+                while let current = vaultMigration { await current.value }
+                history = [:]
+                storage.remove("watch-history.json")
+                storage.remove("music-state.json")
+                followsInAccount = vault.configured
+                do { try saveSettingsToDisk() } catch { self.error = error.localizedDescription }
+            }
             if vault.configured {
                 await migrateLocalStateToAccountStoreIfNeeded()
             }
@@ -5572,13 +5586,7 @@ final class AppModel: ObservableObject {
         if !importLocal {
             next.sources = []
             history = [:]
-            if vault.configured {
-                // The user chose not to bring these along, so nothing may still wait to move into the new account.
-                followsInAccount = true
-                storage?.remove("watch-history.json")
-            } else {
-                try? storage?.save(history, name: "watch-history.json")
-            }
+            if !vault.configured { try? storage?.save(history, name: "watch-history.json") }
         }
         try saveSettingsToDisk(next)
         recordProgress(force: true)
@@ -5586,6 +5594,9 @@ final class AppModel: ObservableObject {
         clearActiveExternalPlayback()
         player.close()
         music.stop(byPerson: false)
+        // The old queue must not come back in the new account. Its file stays until that account is open.
+        musicSyncTask?.cancel()
+        music.loadPersisted(PersistedMusicState())
         settings = next
         entries = []
         status = [:]
@@ -5596,12 +5607,12 @@ final class AppModel: ObservableObject {
 
         var resolvedChannelKey = channelKey
         if !resolvedChannelKey.isEmpty {
-            await start(masterSeed: resolvedSeed)
+            await start(masterSeed: resolvedSeed, leavingLocalData: !importLocal)
         } else if !mnemonic.isEmpty {
             // Disaster recovery from 12/24-word phrase: open transiently with join semantics
             // (never persisting `mnemonic` to `settings.json`) to resolve the deterministic channel key,
             // then reopen cleanly in the canonical `node/` store with `masterSeed` only.
-            await start(masterSeed: resolvedSeed, transientMnemonic: mnemonic)
+            await start(masterSeed: resolvedSeed, transientMnemonic: mnemonic, leavingLocalData: !importLocal)
             resolvedChannelKey = status.string("channel")
             if !resolvedChannelKey.isEmpty {
                 settings.tracker = resolvedChannelKey
@@ -5610,7 +5621,7 @@ final class AppModel: ObservableObject {
                 await start(masterSeed: resolvedSeed)
             }
         } else {
-            await start(masterSeed: resolvedSeed)
+            await start(masterSeed: resolvedSeed, leavingLocalData: !importLocal)
             resolvedChannelKey = status.string("channel")
         }
 
@@ -5628,7 +5639,7 @@ final class AppModel: ObservableObject {
         }
         if vault.configured && vault.locked {
             // Leave locked so the user unlocks with biometrics before changing vault.enc.
-        } else if !vault.configured && Self.canUseDeviceAuthentication && !ProcessInfo.processInfo.arguments.contains("-peartube-e2e") {
+        } else if running && !vault.configured && Self.canUseDeviceAuthentication && !ProcessInfo.processInfo.arguments.contains("-peartube-e2e") {
             await enableBiometricVault()
         }
 
@@ -5647,7 +5658,7 @@ final class AppModel: ObservableObject {
             )
         }
 
-        if vault.configured && !vault.locked {
+        if running && vault.configured && !vault.locked {
             await migrateLocalStateToAccountStoreIfNeeded(newAccount: true)
         }
 

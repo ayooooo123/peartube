@@ -311,6 +311,8 @@ export function createIdentity({
     currentSeedHex = ''
     accessKeys.clear()
     vault.lock()
+    // The engine keeps the last text a regular expression matched, and that can be the seed. A match on another releases it.
+    ;/x/.test('x')
     onUpdate?.()
     return vaultStatus()
   }

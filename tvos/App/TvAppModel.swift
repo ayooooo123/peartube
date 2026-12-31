@@ -166,7 +166,6 @@ final class TvAppModel: ObservableObject {
     @Published var videoQueue: [TvVideoQueueItem] = []
     @Published var videoQueueIndex: Int?
 
-    var hasNextInQueue: Bool { nextQueuedItem != nil }
     var nextQueuedItem: TvVideoQueueItem? {
         guard let idx = videoQueueIndex, videoQueue.indices.contains(idx + 1) else { return nil }
         return videoQueue[idx + 1]

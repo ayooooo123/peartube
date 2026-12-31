@@ -994,45 +994,6 @@ struct CastScreen: View {
 }
 
 @MainActor
-struct RemoteBar: View {
-    @ObservedObject var model: AppModel
-    var body: some View {
-        VStack(spacing: 0) {
-            PTDivider()
-            HStack {
-                Button { model.showRemote = true } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: "tv")
-                            .font(.title3)
-                            .foregroundStyle(PTColor.ok)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(model.session.object("state").object("entry").string("title"))
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(PTColor.ink)
-                                .lineLimit(1)
-                            Text("\(model.session.string("receiverName")) · \(clock(model.remoteState.positionMs))")
-                                .font(.caption)
-                                .foregroundStyle(PTColor.dim)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("cast.remote")
-
-                IconButton(title: model.remoteState.playing ? "Pause on TV" : "Play on TV", icon: model.remoteState.playing ? "pause.fill" : "play.fill", identifier: "remote.bar.pause") {
-                    Task { await model.control("togglePlay") }
-                }
-                .foregroundStyle(PTColor.pearl)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(PTColor.raised)
-        }
-    }
-}
-
-@MainActor
 struct RemoteScreen: View {
     @ObservedObject var model: AppModel
     @Environment(\.dismiss) private var dismiss

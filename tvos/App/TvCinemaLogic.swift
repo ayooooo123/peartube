@@ -62,10 +62,6 @@ struct TvCatalogEpisode: Identifiable, Codable, Hashable {
     var thumbnail: String
     var released: String
     var rating: String = ""
-
-    var codeLabel: String {
-        String(format: "S%02dE%02d", season, episode)
-    }
 }
 
 struct TvCatalogDetail: Codable, Hashable {
@@ -948,11 +944,6 @@ enum TvArtworkURL {
         if !explicit.isEmpty { return explicit }
         guard let tt = extractImdbId(imdbOrId) else { return "" }
         return "https://images.metahub.space/background/large/\(tt)/img"
-    }
-
-    static func logoURL(imdbOrId: String?) -> String {
-        guard let tt = extractImdbId(imdbOrId) else { return "" }
-        return "https://images.metahub.space/logo/medium/\(tt)/img"
     }
 
     static func resolveLoopbackURL(_ rawUrl: String?, relayUrl: String?) -> String {

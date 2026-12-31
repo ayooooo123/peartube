@@ -57,11 +57,6 @@ struct VideoQueueItem: Identifiable, Hashable {
         return !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    var episodeCode: String? {
-        guard let season, let episode else { return nil }
-        return String(format: "S%02dE%02d", season, episode)
-    }
-
     var requestTitle: String {
         if let searchTitle, !searchTitle.isEmpty { return searchTitle }
         return title
@@ -911,10 +906,6 @@ final class AppModel: ObservableObject {
             (filter != "Movies" || entry.episode == nil) && (filter != "Series" || entry.episode != nil) && (filter != "On Device" || entry.saved)
         }.sorted { a, b in a.title.localizedStandardCompare(b.title) == .orderedAscending }
     }
-    var continueEntries: [MediaEntry] {
-        entries.filter { !$0.isAlbumTrack && history[$0.key]?.partial == true }
-            .sorted { (history[$0.key]?.updatedAt ?? 0) > (history[$1.key]?.updatedAt ?? 0) }
-    }
     var continueVideos: [(tile: LibraryTile, entry: MediaEntry, progress: WatchProgress)] {
         var out: [(tile: LibraryTile, entry: MediaEntry, progress: WatchProgress)] = []
         for tile in catalog.allVideos {
@@ -1014,12 +1005,6 @@ final class AppModel: ObservableObject {
         let anySaved = usable.filter { isSaved($0) }
         if let pick = anySaved.randomElement() { return pick }
         return usable.randomElement()
-    }
-
-    func playRandomVideo(excluding excludedTileKey: String? = nil, from poolSource: [LibraryTile]? = nil) {
-        guard let tile = pickSurpriseVideo(excluding: excludedTileKey, from: poolSource),
-              let entry = primaryEntry(for: tile) else { return }
-        play(entry)
     }
 
     func openSearch(query text: String? = nil, askRelays: Bool = false) {

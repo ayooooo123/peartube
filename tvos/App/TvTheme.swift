@@ -22,11 +22,6 @@ enum TvColor {
     static let floatEdge = Color(tvHex: PTGeneratedTokens.floatEdgeHex, alpha: PTGeneratedTokens.floatEdgeAlpha)
     static let overVideoEdge = Color(tvHex: PTGeneratedTokens.overVideoEdgeHex, alpha: PTGeneratedTokens.overVideoEdgeAlpha)
 
-    static let sourceYoutube = Color(tvHex: PTGeneratedTokens.sourceYoutubeHex)
-    static let sourceRumble = Color(tvHex: PTGeneratedTokens.sourceRumbleHex)
-    static let sourceOdysee = Color(tvHex: PTGeneratedTokens.sourceOdyseeHex)
-    static let sourcePeerTube = Color(tvHex: PTGeneratedTokens.sourcePeerTubeHex)
-
     /// Gentle top readability gradient behind the floating frosted-glass top navigation bar.
     static var topScrim: LinearGradient {
         LinearGradient(

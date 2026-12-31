@@ -189,7 +189,6 @@ struct LibraryTile: Identifiable, Hashable {
     var seasonCount: Int { Set(items.compactMap(\.season)).count }
     var isFullySaved: Bool { !items.isEmpty && saved == items.count }
     var isAllYouTube: Bool { !items.isEmpty && items.allSatisfy { $0.entry.isYouTube } }
-    var hasYouTube: Bool { items.contains { $0.entry.isYouTube || $0.alts.contains(where: \.isYouTube) } }
     var monogramText: String { CatalogText.monogram(kind == .album ? album : title) }
 
     var lineText: String {

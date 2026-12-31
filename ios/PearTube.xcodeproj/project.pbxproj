@@ -69,7 +69,6 @@
 		F310B67A309312AF626D7E76 /* Bonjour.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1CADB987189272EBD0B66D6B /* Bonjour.swift */; };
 		F3797D58653920ED8D319C1B /* LibraryPlaybackTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D01D98D505544251D6B1822 /* LibraryPlaybackTests.swift */; };
 		F6D7CCE90AFC3F7C1D2D0321 /* LanTvCastClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37622470725ED9364D3632D5 /* LanTvCastClient.swift */; };
-		FDE6B6F5FFA7D6A0196C948F /* AmbientPalette.swift in Sources */ = {isa = PBXBuildFile; fileRef = 632961E2B3EB7FC44228EB54 /* AmbientPalette.swift */; };
 		FF59FA31011F1B6473644DF3 /* AcquireJobRetryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB4D83C3F6F0BE4F117C9939 /* AcquireJobRetryTests.swift */; };
 /* End PBXBuildFile section */
 
@@ -142,7 +141,6 @@
 		5F17B5436D54D5CE7C41CAD5 /* MusicPlayerScreens.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MusicPlayerScreens.swift; sourceTree = "<group>"; };
 		5FA6CE8EB5341FC9958CDC55 /* Worklet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Worklet.swift; sourceTree = "<group>"; };
 		614E79F822566AB4E9DF3CF7 /* HRPC */ = {isa = PBXFileReference; lastKnownFileType = folder; name = HRPC; path = Packages/PearTubeIPC/HRPC; sourceTree = SOURCE_ROOT; };
-		632961E2B3EB7FC44228EB54 /* AmbientPalette.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AmbientPalette.swift; sourceTree = "<group>"; };
 		653EFE46C4A72034816BE162 /* HardwarePrimitives.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HardwarePrimitives.swift; sourceTree = "<group>"; };
 		6A6B28272DDF5132BB1AB83A /* MusicHubComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MusicHubComponents.swift; sourceTree = "<group>"; };
 		6B785159FD2F01F89A06C325 /* Worker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Worker.swift; sourceTree = "<group>"; };
@@ -221,7 +219,6 @@
 			isa = PBXGroup;
 			children = (
 				EFB7C0BBFA57A92FAA9036D1 /* AccountPairingScreens.swift */,
-				632961E2B3EB7FC44228EB54 /* AmbientPalette.swift */,
 				D4A17A54BEF06AD8A74C2193 /* AppModel.swift */,
 				4857A864DAC2831EC6814560 /* CastScreen.swift */,
 				8971FB8810906E38F412C05E /* CatalogShelves.swift */,
@@ -552,7 +549,6 @@
 			buildActionMask = 2147483647;
 			files = (
 				6D94A61E3FF0C7BD1A835673 /* AccountPairingScreens.swift in Sources */,
-				FDE6B6F5FFA7D6A0196C948F /* AmbientPalette.swift in Sources */,
 				27074CB4A400D78EA7EAB627 /* AppModel.swift in Sources */,
 				F310B67A309312AF626D7E76 /* Bonjour.swift in Sources */,
 				5FF876E637774FB382C04A04 /* CastScreen.swift in Sources */,

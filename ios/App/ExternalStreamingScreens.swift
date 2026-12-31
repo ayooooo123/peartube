@@ -226,7 +226,6 @@ struct CatalogTitleDetailScreen: View {
     @State private var hideSpoilers = false
     @State private var showSeasonSheet = false
     @State private var expandSynopsis = false
-    @State private var atmosphere: PTShowAtmosphere = .defaultValue
     @State private var similarItems: [CatalogItem] = []
     @State private var similarLoading = false
 
@@ -303,7 +302,7 @@ struct CatalogTitleDetailScreen: View {
             }
             .padding(.bottom, 96)
         }
-        .background(atmosphere.tintedCanvas.ignoresSafeArea())
+        .background(PTColor.bg.ignoresSafeArea())
         .navigationTitle(detail?.title ?? "")
         .navigationBarTitleDisplayMode(.inline)
         .task(id: "\(imdbId)|\(mediaType)") {
@@ -333,7 +332,7 @@ struct CatalogTitleDetailScreen: View {
                             .aspectRatio(contentMode: .fill)
                     default:
                         LinearGradient(
-                            colors: [atmosphere.ambientGlow, PTColor.bg],
+                            colors: [PTColor.brand.opacity(0.18), PTColor.bg],
                             startPoint: .top,
                             endPoint: .bottom
                         )
@@ -344,7 +343,7 @@ struct CatalogTitleDetailScreen: View {
                 .clipped()
             } else {
                 LinearGradient(
-                    colors: [atmosphere.ambientGlow, PTColor.bg],
+                    colors: [PTColor.brand.opacity(0.18), PTColor.bg],
                     startPoint: .top,
                     endPoint: .bottom
                 )
@@ -355,9 +354,9 @@ struct CatalogTitleDetailScreen: View {
             LinearGradient(
                 stops: [
                     .init(color: PTColor.bg.opacity(0.05), location: 0.0),
-                    .init(color: atmosphere.tintedCanvas.opacity(0.35), location: 0.45),
-                    .init(color: atmosphere.tintedCanvas.opacity(0.88), location: 0.80),
-                    .init(color: atmosphere.tintedCanvas, location: 1.0)
+                    .init(color: PTColor.bg.opacity(0.35), location: 0.45),
+                    .init(color: PTColor.bg.opacity(0.88), location: 0.80),
+                    .init(color: PTColor.bg, location: 1.0)
                 ],
                 startPoint: .top,
                 endPoint: .bottom
@@ -1335,17 +1334,6 @@ struct ExternalCandidateCardView: View {
         }
     }
 
-    private func candidateMetaLine(_ c: ExternalStreamCandidate) -> String {
-        var parts: [String] = []
-        if c.sizeBytes > 0 { parts.append(bytes(c.sizeBytes)) }
-        if c.seeders > 0 { parts.append(plural(c.seeders, "seeder", "seeders")) }
-        if c.relays > 0 { parts.append(plural(c.relays, "relay", "relays")) }
-        if let fileIdx = c.fileIdx, fileIdx >= 0 { parts.append("File #\(fileIdx)") }
-        if !c.indexers.isEmpty { parts.append(c.indexers.joined(separator: ", ")) }
-        if !c.cachedProviders.isEmpty { parts.append(c.cachedProviders.joined(separator: ", ")) }
-        return parts.joined(separator: " · ")
-    }
-
     private func badgePill(_ text: String, foreground: Color, background: Color) -> some View {
         Text(text)
             .font(.caption2.weight(.semibold))
@@ -1413,19 +1401,6 @@ struct ExternalProvidersSettingsSection: View {
         case "disabled": return "Disabled"
         default: return cfg.capabilities.torrent.available ? "Embedded" : "Disabled"
         }
-    }
-
-    private var torrentStatusSummary: String {
-        let t = cfg.capabilities.torrent
-        var parts = [torrentModeLabel]
-        if t.activeTorrents > 0 {
-            parts.append(plural(t.activeTorrents, "active torrent", "active torrents"))
-        }
-        if t.cacheMaxBytes > 0 {
-            parts.append("Cache \(bytes(t.cacheBytes)) / \(bytes(t.cacheMaxBytes))")
-        }
-        parts.append(t.seedingEnabled ? "Seeding On" : "Seeding Off")
-        return parts.joined(separator: " · ")
     }
 
     var body: some View {
@@ -1988,55 +1963,6 @@ struct ExternalProvidersSettingsSection: View {
                 Text(indexer.url.isEmpty ? indexer.kindLabel : indexer.url)
             }
         }
-    }
-
-    private func debridRow(_ provider: DebridProviderConfig) -> some View {
-        let key = "debrid:\(provider.id)"
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(provider.name)
-                        .font(.subheadline.weight(.semibold))
-                    Text("\(provider.kindLabel)\(provider.apiKeyPreview.isEmpty ? "" : " · \(provider.apiKeyPreview)")")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                testButton(key: key, kind: "debrid", id: provider.id)
-                Button("Remove", role: .destructive) {
-                    Task { await removeDebrid(provider.id) }
-                }
-                .font(.caption)
-                .disabled(model.externalConfigBusy)
-            }
-            testResultLine(key)
-        }
-        .padding(.vertical, 2)
-    }
-
-    private func indexerRow(_ indexer: IndexerConfig) -> some View {
-        let key = "indexer:\(indexer.id)"
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(indexer.name)
-                        .font(.subheadline.weight(.semibold))
-                    Text("\(indexer.kindLabel) · \(indexer.url)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer()
-                testButton(key: key, kind: "indexer", id: indexer.id)
-                Button("Remove", role: .destructive) {
-                    Task { await removeIndexer(indexer.id) }
-                }
-                .font(.caption)
-                .disabled(model.externalConfigBusy)
-            }
-            testResultLine(key)
-        }
-        .padding(.vertical, 2)
     }
 
     private func usenetRow(_ server: UsenetServerConfig) -> some View {

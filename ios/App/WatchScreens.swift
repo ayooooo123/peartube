@@ -6,16 +6,6 @@ enum WatchKindFilter: String, CaseIterable {
     case series = "Series"
     case creators = "Creators"
     case clips = "Clips"
-
-    var idSuffix: String {
-        switch self {
-        case .all: return "all"
-        case .movies: return "movies"
-        case .series: return "series"
-        case .creators: return "creators"
-        case .clips: return "clips"
-        }
-    }
 }
 
 private func watchTitleHue(_ title: String) -> Int {
@@ -56,9 +46,6 @@ struct WatchScreen: View {
     private var clips: [LibraryTile] { filterTiles(model.catalog.clips) }
     private var moviesAndSeries: [LibraryTile] {
         (movies + series).sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
-    }
-    private var allFilteredVideos: [LibraryTile] {
-        (movies + series + clips).sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
     }
     private var totalCount: Int { movies.count + series.count + clips.count }
 
@@ -927,47 +914,6 @@ struct WatchScreen: View {
                             }
                             .padding(.horizontal, 16)
                         }
-                    }
-                }
-            }
-        }
-    }
-
-    private func watchCatalogRail(title: String, items: [CatalogItem]) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            PTSectionHeader(title: title, actionTitle: "Search") {
-                model.room = .search
-            }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 14) {
-                    ForEach(items.prefix(16)) { item in
-                        Button {
-                            onNavigate(.catalogTitle(item.imdbId, item.type))
-                        } label: {
-                            VStack(alignment: .leading, spacing: 6) {
-                                PosterView(
-                                    title: item.title,
-                                    year: item.year.map(String.init),
-                                    kind: item.isSeries ? .show : .movie,
-                                    url: model.discoverImageURL(item.poster),
-                                    cornerRadius: 10
-                                )
-                                .frame(width: 132)
-                                Text(item.title)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(PTColor.ink)
-                                    .lineLimit(1)
-                                if !item.subtitleText.isEmpty {
-                                    Text(item.subtitleText)
-                                        .font(.caption2)
-                                        .foregroundStyle(PTColor.dim)
-                                        .lineLimit(1)
-                                }
-                            }
-                            .frame(width: 132, alignment: .leading)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("watch.discover.\(item.imdbId)")
                     }
                 }
             }

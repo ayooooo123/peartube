@@ -74,10 +74,6 @@ struct SavedSongRecord: Identifiable, Hashable, Codable {
         CatalogText.monogram(album.isEmpty ? title : album)
     }
 
-    var isExternalOnly: Bool {
-        entryKey.isEmpty || entryKey.hasPrefix("disc:") || entryKey.hasPrefix("ext:")
-    }
-
     init(
         id: String,
         title: String,
@@ -176,11 +172,6 @@ struct SavedSongRecord: Identifiable, Hashable, Codable {
             return a.entry.size > b.entry.size
         }.first
         return best?.withFallbackArt(artUrl)
-    }
-
-    /// Returns whether any copy of this song currently exists in the user's synced library.
-    func isInLibrary(catalog: LibraryCatalog) -> Bool {
-        resolvePlayableTrack(in: catalog) != nil
     }
 
     /// Builds a `SourceCandidate` for on-demand stream resolution when no local copy exists.

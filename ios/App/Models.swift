@@ -256,7 +256,6 @@ struct MediaEntry: Identifiable, Hashable {
         return String(format: "S%02d", s)
     }
     var episodeOrder: Int { (seasonNumber ?? 0) * 10000 + (episodeNumber ?? 0) }
-    var seriesTitle: String { baseTitle }
     var groupKey: String { seasonNumber != nil ? seriesKey : "movie:\(mediaID)" }
     var saved: Bool { local || (size > 0 && cachedBytes >= size) }
     /// An entry of a PearTube channel plays by its key over IPC, so on iOS it has no stream URL.

@@ -772,17 +772,6 @@ private enum TopSearchMatch {
     case catalog(CatalogItem)
     case creator(DiscoverCreator)
     case source(MediaSourceKind, SourceCandidate)
-
-    var uniqueKey: String {
-        switch self {
-        case .libraryVideo(let tile): return "libv:\(tile.key)"
-        case .libraryAlbum(let album): return "liba:\(album.key)"
-        case .libraryTrack(let row, _, _): return "libt:\(row.entry.key)"
-        case .catalog(let item): return "cat:\(item.imdbId)"
-        case .creator(let c): return "cr:\(c.id)"
-        case .source(let src, let item): return "src:\(src.rawValue):\(item.id)"
-        }
-    }
 }
 
 private struct RankedSourceHit: Identifiable {

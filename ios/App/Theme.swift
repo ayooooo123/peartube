@@ -26,8 +26,6 @@ enum PTColor {
     static let sourceYoutube = Color(hex: PTGeneratedTokens.sourceYoutubeHex)
     static let sourceSoundCloud = Color(hex: PTGeneratedTokens.sourceSoundCloudHex)
     static let sourceRumble = Color(hex: PTGeneratedTokens.sourceRumbleHex)
-    static let sourceOdysee = Color(hex: PTGeneratedTokens.sourceOdyseeHex)
-    static let sourcePeerTube = Color(hex: PTGeneratedTokens.sourcePeerTubeHex)
 
     static var heroBottomScrim: LinearGradient {
         LinearGradient(
@@ -50,8 +48,6 @@ enum PTRadius {
 
 enum PTStroke {
     static let hairline: CGFloat = PTGeneratedTokens.strokeHairline
-    static let focus: CGFloat = PTGeneratedTokens.strokeFocus
-    static let tvFocus: CGFloat = PTGeneratedTokens.strokeTvFocus
 }
 
 extension View {

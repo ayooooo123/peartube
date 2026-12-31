@@ -61,13 +61,6 @@ func isHTTPURL(_ raw: String) -> Bool {
     return lower.hasPrefix("http://") || lower.hasPrefix("https://")
 }
 
-/// Builds a `peartube://add?url=<encoded>` deep link for forwarding from Share Extensions.
-func makeAddDeepLink(for target: String) -> URL? {
-    let allowed = CharacterSet.urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&=+#?"))
-    guard let encoded = target.addingPercentEncoding(withAllowedCharacters: allowed) else { return nil }
-    return URL(string: "peartube://add?url=\(encoded)")
-}
-
 private func stripTrailingPunctuation(_ raw: String) -> String {
     var result = raw
     let trimChars: Set<Character> = [".", ",", ";", ":", "!", "?", "\"", "'", ">", "»", "”", "’"]
@@ -471,35 +464,6 @@ struct AcquireJob: Identifiable, Decodable, Hashable {
 
 struct JobsResponse: Decodable {
     var jobs: [AcquireJob]
-}
-
-// MARK: - Plugins
-
-struct PluginInfo: Identifiable, Decodable, Hashable {
-    var name: String
-    var description: String
-    var searchable: Bool
-    var available: Bool?
-    var configured: Bool?
-
-    var id: String { name }
-
-    enum CodingKeys: String, CodingKey {
-        case name, description, searchable, available, configured
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.name = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? ""
-        self.description = (try? c.decodeIfPresent(String.self, forKey: .description)) ?? ""
-        self.searchable = (try? c.decodeIfPresent(Bool.self, forKey: .searchable)) ?? false
-        self.available = try? c.decodeIfPresent(Bool.self, forKey: .available)
-        self.configured = try? c.decodeIfPresent(Bool.self, forKey: .configured)
-    }
-}
-
-struct PluginsResponse: Decodable {
-    var plugins: [PluginInfo]
 }
 
 // MARK: - Unified Source Search
@@ -1579,11 +1543,6 @@ struct LoopbackApi {
         struct ResumeResponse: Decodable { var resumed: Int? }
         let res: ResumeResponse = try await postJSON("v1/jobs/resume", body: [:], timeout: 10)
         return res.resumed ?? 0
-    }
-
-    func listPlugins() async throws -> [PluginInfo] {
-        let response: PluginsResponse = try await getJSON("v1/plugins", timeout: 15)
-        return response.plugins
     }
 
     func searchSources(query: String, sources: [MediaSourceKind]) async throws -> SourceSearchResponse {

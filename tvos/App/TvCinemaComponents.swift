@@ -258,43 +258,7 @@ struct TvFullBleedBackdrop: View {
     }
 }
 
-// MARK: - ClearLogo & Focus Stage Header
-
-struct TvClearLogo: View {
-    let logoUrl: String
-    let fallbackTitle: String
-    var compact: Bool = false
-
-    @State private var logoImage: UIImage?
-
-    var body: some View {
-        Group {
-            if let logoImage {
-                Image(uiImage: logoImage)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(maxWidth: compact ? 460 : 560, maxHeight: compact ? 84 : 118, alignment: .leading)
-            } else {
-                Text(fallbackTitle)
-                    .font(.system(size: compact ? 44 : 54, weight: .heavy))
-                    .foregroundStyle(.white)
-                    .lineLimit(2)
-                    .minimumScaleFactor(0.8)
-            }
-        }
-        .task(id: logoUrl) {
-            if logoUrl.isEmpty {
-                logoImage = nil
-                return
-            }
-            if let hit = TvArtworkCache.shared.cached(logoUrl) {
-                logoImage = hit
-            } else {
-                logoImage = await TvArtworkCache.shared.load(logoUrl)
-            }
-        }
-    }
-}
+// MARK: - Focus Stage Header
 
 /// Title, facts and description of the focused card. Its height never changes, so the rows below
 /// stay where they are.

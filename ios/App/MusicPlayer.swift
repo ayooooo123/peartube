@@ -368,7 +368,6 @@ final class MusicController: ObservableObject {
     var currentTrack: TrackRow? { engine.currentTrack }
     var upNextTracks: [(orderIndex: Int, track: TrackRow)] { engine.upNext }
     var positionLabel: String { engine.positionLabel }
-    var canContinueOnHome: Bool { hasQueue && !finished }
 
     var progressFraction: Double {
         guard durationMs > 0 else { return 0 }

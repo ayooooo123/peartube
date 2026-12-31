@@ -87,23 +87,6 @@ enum VaultKeychain {
         return hex
     }
 
-    /// Checks whether a vault key item exists in the Keychain without prompting the user.
-    static func hasStoredKey() -> Bool {
-        let context = LAContext()
-        context.interactionNotAllowed = true
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnAttributes as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-            kSecUseAuthenticationContext as String: context
-        ]
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        return status == errSecSuccess || status == errSecInteractionNotAllowed
-    }
-
     /// Saves the vault master key data into the iOS Keychain gated by biometrics or device passcode.
     static func saveKey(_ vmkData: Data) throws {
         guard !vmkData.isEmpty else { throw VaultKeychainError.invalidKeyData }

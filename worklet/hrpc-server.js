@@ -1,7 +1,8 @@
 // HRPC server adapter binding generated `spec/ipc-hrpc/index.js` onto a duplex IPC
 // stream (such as `bare-stow-runtime`). Keeps media reads zero-JSON (60 KiB binary
-// chunks with immediate AbortController cancellation on bare-rpc CANCEL = 4) and
+// chunks, stopped at once through an AbortController when the app destroys the stream) and
 // routes control commands across worker lifecycle methods and `src/peer-commands.js`.
+// Never send CANCEL (type 4) here: the bare-rpc 1.5.0 inside `hrpc` closes the pipe on it.
 import b4a from 'b4a'
 import constants from 'bare-rpc/constants'
 import messages from 'bare-rpc/messages'

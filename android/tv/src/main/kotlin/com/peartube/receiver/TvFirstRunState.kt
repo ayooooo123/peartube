@@ -227,9 +227,6 @@ data class TvFirstRunState(
     val activeAttemptId: Long = 0L,
     val activeSessionId: String = "",
 ) {
-    val isFullScreenActive: Boolean
-        get() = activeStep != null || accountMode == TvAccountMode.Unset
-
     val effectiveStep: TvFirstRunStep?
         get() = activeStep ?: if (accountMode == TvAccountMode.Unset) TvFirstRunStep.Welcome else null
 }

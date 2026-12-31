@@ -11,17 +11,14 @@ import android.util.AtomicFile
 import android.util.Log
 import android.view.KeyEvent
 import com.peartube.app.AccountNetworkPrefs
-import com.peartube.app.AccountState
 import com.peartube.app.AccountSyncStatus
 import com.peartube.app.AcquireJob
 import com.peartube.app.CatalogBrowseItem
 import com.peartube.app.CatalogEpisode
 import com.peartube.app.CatalogTitleDetail
 import com.peartube.app.DebridProviderType
-import com.peartube.app.DiscoverBrowseResult
 import com.peartube.app.DiscoverChannelResult
 import com.peartube.app.DiscoverCreator
-import com.peartube.app.DiscoverFeed
 import com.peartube.app.DiscoverItem
 import com.peartube.app.DiscoverWatchResult
 import com.peartube.app.Entry
@@ -123,11 +120,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
-import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.URI
-import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -2229,7 +2224,6 @@ class TvModel(
 ) {
     companion object {
         private val EPISODE_CODE_RE = Regex("""s(\d{1,2})e(\d{1,3})""", RegexOption.IGNORE_CASE)
-        private val WHITESPACE_RE = Regex("\\s+")
         private const val CHAPTER_FURTHEST_MAX = 500
         private const val LAN_LOAD_FAILED = "The TV couldn’t open this title"
     }
@@ -2546,7 +2540,6 @@ class TvModel(
     val discoverLoadingMore: StateFlow<Boolean> = _discoverLoadingMore.asStateFlow()
 
     private val _discoverHasMore = MutableStateFlow(true)
-    val discoverHasMore: StateFlow<Boolean> = _discoverHasMore.asStateFlow()
 
     private val _shelfBrowseState = MutableStateFlow(TvShelfBrowseState())
     val shelfBrowseState: StateFlow<TvShelfBrowseState> = _shelfBrowseState.asStateFlow()
@@ -7462,9 +7455,6 @@ class TvModel(
     }
 
     // --- TV Account First-Run, Candidate QR Linking, Sync & Vault ---
-
-    val currentAccountMode: TvAccountMode
-        get() = _firstRunState.value.accountMode
 
     fun shouldBootAsGuest(): Boolean =
         TvFirstRunLogic.shouldBootAsGuest(_firstRunState.value.accountMode)

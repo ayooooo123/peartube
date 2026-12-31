@@ -5,7 +5,7 @@ import HyperDHT from 'hyperdht'
 import { Bonjour } from 'bonjour-service'
 import b4a from 'b4a'
 
-const PRIVATE = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/
+export const PRIVATE = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/
 const SERVICE_TYPE = 'hyperdht-mdns'
 const SERVICE_PROTOCOL = 'udp'
 const TOPIC_PREFIX = b4a.from('hyperdht-mdns:')

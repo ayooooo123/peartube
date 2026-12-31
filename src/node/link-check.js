@@ -4,34 +4,52 @@
 //
 // Nothing runs here until the DHT reports a change. Then each open connection gets a keepalive every STEP_MS. libudx
 // on the other side acknowledges those packets itself, so a peer with an older app answers too, and one received byte
-// keeps a connection for good. A connection is closed only after STEPS checks without a byte, or after eight of its
-// round trips when that is longer: on a link that lost 10% of the packets each way, the slowest of 5,200 answers from
-// a live connection took 3.5 s. Checks are counted, not time: packets that waited through a sleep or a blocked event
-// loop are read before the next check. A further change starts the checks again from zero.
+// keeps a connection for good. The first byte counts are taken one step after the change: packets of the old network
+// can still wait in the socket until then.
 //
-// The first step only sets the starting counts: packets of the old network can still wait in the socket at the change.
+// A silent connection proves nothing while the network itself is down. So each step also pings a few DHT nodes, and
+// counts only when one of these pings was answered: a late reply to an older request does not count. A connection is
+// closed after STEPS such steps without a byte, or after eight of its round trips when that is longer: on a link that
+// lost 10% of the packets each way, the slowest of 5,200 answers from a live connection took 3.5 s. Steps are counted,
+// not time: packets that waited through a sleep or a blocked event loop are read before the next step. A further
+// change starts again from zero.
 //
 // These are never closed here, and time out as before:
-// - all connections, when this node has no usable address, or until something arrives from the new network: the
-//   network itself is down then, and the same connections may work again when it returns;
-// - one that carries cast control, because closing it would end the cast.
+// - one that carries cast control or a pairing, because closing it would end the cast or the pairing;
+// - one whose peer the swarm would not dial again: only a connection that can be replaced is given up early.
 import b4a from 'b4a'
 import Protomux from 'protomux'
-import { CAST } from '../../spec/protocols.js'
+import { CAST, PAIR, PAIR_CANDIDATE } from '../../spec/protocols.js'
+import { PRIVATE } from '../lan.js'
 import { joinPeer, leavePeer } from './peer-refs.js'
 
 const STEP_MS = 500
 const STEPS = 8
+const PINGS = 3
 
 const received = (conn) => conn.rawStream?.bytesReceived || 0
-const usable = ({ host, internal }) => !internal && !/^(fe80:|169\.254\.)/i.test(host)
 
 export function createLinkCheck({ swarm, conns, stopped }) {
+  const { dht } = swarm
   let timer = null
 
   function stop() {
     clearInterval(timer)
     timer = null
+  }
+
+  // Asks the nodes heard last. One in the home network says nothing about the way to the internet.
+  function ping(onanswer) {
+    const nodes = dht.nodes.toArray({ reverse: true }).filter(({ host }) => !PRIVATE.test(host))
+    for (const node of nodes.slice(0, PINGS)) dht.ping(node).then(onanswer, () => {})
+  }
+
+  function replaceable(conn) {
+    const mux = Protomux.from(conn)
+    if ([CAST, PAIR, PAIR_CANDIDATE].some(({ protocol }) => mux.opened({ protocol }))) return false
+    const peer = swarm.peers.get(b4a.toString(conn.remotePublicKey, 'hex'))
+    if (!peer || peer.banned) return false
+    return peer.explicit || peer.topics.some((topic) => swarm.status(topic))
   }
 
   // One dial now, not after Hyperswarm's backoff. Leaving at once keeps the later retries as they were.
@@ -42,34 +60,32 @@ export function createLinkCheck({ swarm, conns, stopped }) {
     leavePeer(swarm, 'link-check', hex)
   }
 
-  swarm.dht.on('network-change', (interfaces) => {
+  dht.on('network-change', () => {
     stop()
-    if (!interfaces.some(usable)) return
-    const { udx } = swarm.dht
-    let arrived = udx.bytesReceived
-    const silent = new Map([...conns].map((conn) => [conn, received(conn)]))
-    let steps = -1
+    const silent = new Map([...conns].map((conn) => [conn, null]))
+    let answered = false
+    let steps = 0
     timer = setInterval(() => {
       if (stopped()) return stop()
-      const first = steps < 0
-      if (first || udx.bytesReceived !== arrived) steps++
+      if (answered) steps++
+      answered = false
       for (const [conn, bytes] of silent) {
         const now = received(conn)
-        if (first && !conn.destroying) {
-          // A home-network connection has a UDX of its own, whose packets are not in `arrived`.
-          if (conn.rawStream?.udx === udx) arrived += now - bytes
+        if (conn.destroying || (bytes !== null && now !== bytes)) silent.delete(conn)
+        else if (steps < STEPS || steps * STEP_MS < 8 * conn.rawStream.rtt) {
           silent.set(conn, now)
           conn.sendKeepAlive()
-        } else if (conn.destroying || now !== bytes) silent.delete(conn)
-        else if (steps < STEPS || steps * STEP_MS < 8 * conn.rawStream.rtt) conn.sendKeepAlive()
-        else {
+        } else {
           silent.delete(conn)
-          if (Protomux.from(conn).opened({ protocol: CAST.protocol })) continue
+          if (!replaceable(conn)) continue
           conn.once('close', () => redial(conn.remotePublicKey))
           conn.destroy()
         }
       }
-      if (!silent.size) stop()
+      if (!silent.size) return stop()
+      ping(() => {
+        answered = true
+      })
     }, STEP_MS)
     timer.unref?.()
   })

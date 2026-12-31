@@ -11,16 +11,15 @@ import { createRequire } from 'node:module'
 import createTestnet from 'hyperdht/testnet.js'
 import HyperDHT from 'hyperdht'
 import { createNetwork } from '../src/node/network.js'
-import { CAST } from '../spec/protocols.js'
+import { openChannel, serveChannel } from '../src/control-channel.js'
+import { CAST, PAIR, PAIR_CANDIDATE } from '../spec/protocols.js'
 
 // The relay that HyperDHT itself uses; not a direct dependency of this repo.
 const { Server: BlindRelay } = createRequire(import.meta.resolve('hyperdht'))('blind-relay')
 
 const LOOPBACK = { name: 'lo0', host: '127.0.0.1', family: 4, internal: true }
-const LINK_LOCAL = { name: 'awdl0', host: 'fe80::1', family: 6, internal: false }
 const WIFI = { name: 'en0', host: '192.0.2.10', family: 4, internal: false }
 const CELL = { name: 'pdp0', host: '198.51.100.7', family: 4, internal: false }
-const NO_LINK = [LOOPBACK, LINK_LOCAL]
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 function makeCtx(bootstrap) {
@@ -49,21 +48,26 @@ function makeCtx(bootstrap) {
   }
 }
 
-// A connection whose peer answers a keepalive after `answerMs`; null never answers.
-function fakeConn({ answerMs = null, rtt = 20 } = {}) {
+// A connection to a peer that the swarm wants. The peer answers the first keepalive that is not lost, after `answerMs`;
+// null never answers. A close takes `closeMs`.
+function fakeConn({ answerMs = null, lost = 0, rtt = 20, closeMs = 0 } = {}) {
   const conn = new EventEmitter()
   Object.assign(conn, {
     remotePublicKey: randomBytes(32),
     rawStream: { bytesReceived: 100, rtt },
+    peer: { explicit: true, banned: false, topics: [] },
     destroying: false,
     keepalives: 0,
     userData: { isProtomux: true, opened: () => false },
     sendKeepAlive() {
-      if (conn.keepalives++ === 0 && answerMs !== null) setTimeout(() => conn.receive(20), answerMs)
+      if (conn.keepalives++ === lost && answerMs !== null) {
+        setTimeout(() => conn.receive(20), answerMs)
+      }
     },
     destroy() {
       conn.destroying = true
-      conn.emit('close')
+      if (closeMs) setTimeout(() => conn.emit('close'), closeMs)
+      else conn.emit('close')
     }
   })
   return conn
@@ -76,31 +80,43 @@ async function setup(t, conns) {
   const { dht } = swarm
   t.after(() => {
     t.mock.timers.reset()
+    swarm.peers.clear()
     return net.close()
   })
   t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] })
   const udx = Object.defineProperty(dht.udx, 'bytesReceived', { value: 1000, writable: true })
+  // The DHT nodes this node knows, and how long each takes to answer a ping; null never answers.
+  const nodes = { hosts: ['203.0.113.5'], answerMs: 20, pings: 0 }
+  dht.nodes.toArray = () => nodes.hosts.map((host) => ({ host, port: 49737 }))
+  dht.ping = () => {
+    nodes.pings++
+    const { answerMs } = nodes
+    return { then: (onanswer) => answerMs !== null && setTimeout(onanswer, answerMs) }
+  }
   const dialed = []
+  const left = []
   swarm.joinPeer = (key) => dialed.push(key.toString('hex'))
-  swarm.leavePeer = () => {}
+  swarm.leavePeer = (key) => left.push(key.toString('hex'))
   for (const conn of conns) {
     conn.rawStream.udx = udx
     conn.receive = (bytes) => {
       conn.rawStream.bytesReceived += bytes
       udx.bytesReceived += bytes
     }
+    if (conn.peer) swarm.peers.set(conn.remotePublicKey.toString('hex'), conn.peer)
     swarm.emit('connection', conn, {})
   }
-  const arrive = () => (udx.bytesReceived += 50)
   return {
+    swarm,
+    nodes,
     dialed,
+    left,
     life: ctx.life,
-    // The interfaces after a change. Unless `dead`, some packet of the new network arrives.
-    change(interfaces, { dead = false } = {}) {
+    // The interfaces after a change. A reply to an older DHT request always comes in 640 ms later.
+    change(interfaces) {
       dht.emit('network-change', interfaces)
-      if (!dead) arrive()
+      setTimeout(() => (udx.bytesReceived += 50), 640)
     },
-    arrive,
     wait(ms) {
       for (let i = 0; i < ms; i += 100) t.mock.timers.tick(100)
     }
@@ -109,20 +125,22 @@ async function setup(t, conns) {
 
 test('a dead connection is closed after 4.5 s and its peer is dialed at once', async (t) => {
   const conn = fakeConn()
-  const { change, wait, dialed } = await setup(t, [conn])
+  const { change, wait, dialed, left } = await setup(t, [conn])
   change([LOOPBACK, CELL])
   wait(4400)
   assert.equal(conn.destroying, false)
   wait(200)
   assert.equal(conn.destroying, true)
   assert.deepEqual(dialed, [conn.remotePublicKey.toString('hex')])
+  assert.deepEqual(left, dialed) // one dial, not a standing order
 })
 
 test('nothing is sent or closed while the network does not change', async (t) => {
   const conn = fakeConn()
-  const { wait } = await setup(t, [conn])
+  const { wait, nodes } = await setup(t, [conn])
   wait(60_000)
   assert.equal(conn.keepalives, 0)
+  assert.equal(nodes.pings, 0)
   assert.equal(conn.destroying, false)
 })
 
@@ -148,50 +166,138 @@ test('a connection with a long round trip gets eight of them', async (t) => {
   assert.equal(conn.destroying, true)
 })
 
-test('without a usable address nothing is closed, and a pending check ends', async (t) => {
+test('a late reply to an older DHT request is no proof: only answers to new pings count', async (t) => {
   const conn = fakeConn()
-  const { change, wait } = await setup(t, [conn])
-  change([LOOPBACK, WIFI])
-  wait(2000)
-  change(NO_LINK)
-  wait(60_000)
+  const { change, wait, nodes } = await setup(t, [conn])
+  nodes.answerMs = null
+  change([LOOPBACK, CELL])
+  wait(10_000)
   assert.equal(conn.destroying, false)
-})
-
-test('while nothing at all arrives, every connection stays; the count starts when the network does', async (t) => {
-  const conn = fakeConn()
-  const { change, wait, arrive } = await setup(t, [conn])
-  change([LOOPBACK, CELL], { dead: true })
-  wait(6000)
-  assert.equal(conn.destroying, false)
-  arrive()
+  nodes.answerMs = 20 // the network works from now on
   wait(3900)
   assert.equal(conn.destroying, false)
-  wait(200)
+  wait(700)
   assert.equal(conn.destroying, true)
 })
 
-for (const up of [true, false])
-  test(`late packets of the old network do not count, and the new one ${up ? 'works' : 'is down'}`, async (t) => {
-    const conn = fakeConn()
-    const { change, wait, dialed } = await setup(t, [conn])
-    change([LOOPBACK, CELL], { dead: !up })
-    conn.receive(1200)
+test('answers to the pings of an earlier change do not count after a further one', async (t) => {
+  const conn = fakeConn()
+  const { change, wait, nodes } = await setup(t, [conn])
+  nodes.answerMs = 5000
+  change([LOOPBACK, WIFI])
+  wait(4800)
+  nodes.answerMs = null
+  change([LOOPBACK, CELL])
+  wait(60_000)
+  assert.equal(conn.destroying, false)
+})
+
+test('a DHT that answers for one more second and then stops closes nothing', async (t) => {
+  const conn = fakeConn()
+  const { change, wait, nodes } = await setup(t, [conn])
+  change([LOOPBACK, WIFI])
+  wait(1500)
+  nodes.answerMs = null // out of reach of the old Wi-Fi
+  wait(60_000)
+  assert.equal(conn.destroying, false)
+})
+
+test('a slow DHT delays the close', async (t) => {
+  const conn = fakeConn()
+  const { change, wait, nodes } = await setup(t, [conn])
+  nodes.answerMs = 3000
+  change([LOOPBACK, CELL])
+  wait(7000)
+  assert.equal(conn.destroying, false)
+  wait(1000)
+  assert.equal(conn.destroying, true)
+})
+
+test('a DHT node in the home network is no proof of the internet', async (t) => {
+  const conn = fakeConn()
+  const { change, wait, nodes } = await setup(t, [conn])
+  nodes.hosts = ['192.168.1.5', '10.0.0.7']
+  change([LOOPBACK, WIFI])
+  wait(60_000)
+  assert.equal(conn.destroying, false)
+})
+
+test('every peer silent for 3 s while the DHT answers: nothing closes', async (t) => {
+  const conns = [1, 2, 3].map(() => fakeConn({ answerMs: 3000 }))
+  const { change, wait, dialed } = await setup(t, conns)
+  change([LOOPBACK, CELL])
+  wait(60_000)
+  assert.equal(conns.filter((conn) => conn.destroying).length, 0)
+  assert.deepEqual(dialed, [])
+})
+
+test('a connection that loses the first keepalives stays when a later one is answered', async (t) => {
+  const conn = fakeConn({ answerMs: 20, lost: 5 })
+  const { change, wait } = await setup(t, [conn])
+  change([LOOPBACK, CELL])
+  wait(60_000)
+  assert.equal(conn.destroying, false)
+})
+
+test('a home-network connection that answers stays while the internet works', async (t) => {
+  const lan = fakeConn({ answerMs: 20 })
+  const { change, wait } = await setup(t, [lan])
+  lan.rawStream.udx = {} // a home-network connection has a UDX of its own
+  lan.receive = (bytes) => (lan.rawStream.bytesReceived += bytes)
+  change([LOOPBACK, WIFI, CELL])
+  wait(60_000)
+  assert.equal(lan.destroying, false)
+})
+
+test('late packets of the old network do not keep a dead connection', async (t) => {
+  const conn = fakeConn()
+  const { change, wait } = await setup(t, [conn])
+  change([LOOPBACK, CELL])
+  conn.receive(1200)
+  wait(60_000)
+  assert.equal(conn.destroying, true)
+})
+
+const TOPIC = randomBytes(32)
+for (const [name, peer, closes] of [
+  ['with an owner', { explicit: true, banned: false, topics: [] }, true],
+  ['on a topic still looked up', { explicit: false, banned: false, topics: [TOPIC] }, true],
+  ['that only dialed us', { explicit: false, banned: false, topics: [] }, false],
+  ['no longer followed', { explicit: false, banned: false, topics: [randomBytes(32)] }, false],
+  ['that is banned', { explicit: true, banned: true, topics: [TOPIC] }, false],
+  ['known from the home network only', null, false]
+])
+  test(`a silent peer ${name} is ${closes ? 'closed and dialed' : 'left alone'}`, async (t) => {
+    const conn = Object.assign(fakeConn(), { peer })
+    const { change, wait, swarm, dialed } = await setup(t, [conn])
+    swarm.status = (key) => (key === TOPIC ? {} : null)
+    change([LOOPBACK, CELL])
     wait(60_000)
-    assert.equal(conn.destroying, up)
-    assert.equal(dialed.length, up ? 1 : 0)
+    assert.deepEqual([conn.destroying, dialed.length], closes ? [true, 1] : [false, 0])
   })
 
-test('packets of a home-network connection do not show that the new network works', async (t) => {
-  const lan = fakeConn({ answerMs: 20 })
+test('a peer unfollowed during the check is left alone', async (t) => {
   const conn = fakeConn()
-  const { change, wait } = await setup(t, [lan, conn])
-  lan.rawStream.udx = {}
-  lan.receive = (bytes) => (lan.rawStream.bytesReceived += bytes)
-  change([LOOPBACK, WIFI, CELL], { dead: true })
-  lan.receive(1200)
+  const { change, wait } = await setup(t, [conn])
+  change([LOOPBACK, CELL])
+  wait(4000)
+  conn.peer.explicit = false
   wait(60_000)
-  assert.deepEqual([lan.destroying, conn.destroying], [false, false])
+  assert.equal(conn.destroying, false)
+})
+
+test('the check ends with its last connection', async (t) => {
+  const conn = fakeConn()
+  const { change, wait, nodes } = await setup(t, [conn])
+  nodes.answerMs = null
+  change([LOOPBACK, CELL])
+  wait(2000)
+  assert.ok(nodes.pings > 0, 'no DHT node was asked')
+  conn.destroy() // it timed out
+  wait(500)
+  const { pings } = nodes
+  wait(60_000)
+  assert.equal(nodes.pings, pings)
 })
 
 test('there and back within 4 s: a live connection stays, a dead one is closed and dialed once', async (t) => {
@@ -241,6 +347,17 @@ test('a suspend during the check ends it, and nothing is dialed', async (t) => {
   life.suspended = false // resumed
   wait(60_000)
   assert.equal(conn.destroying, false)
+  assert.deepEqual(dialed, [])
+})
+
+test('a suspend while a dead connection closes: its peer is not dialed', async (t) => {
+  const conn = fakeConn({ closeMs: 300 })
+  const { change, wait, dialed, life } = await setup(t, [conn])
+  change([LOOPBACK, CELL])
+  wait(4600)
+  assert.equal(conn.destroying, true)
+  life.suspended = true
+  wait(1000)
   assert.deepEqual(dialed, [])
 })
 
@@ -321,7 +438,7 @@ async function pair(t) {
   })
   await there.swarm.listen()
   here.swarm.joinPeer(there.swarm.keyPair.publicKey)
-  // Its lookup after a network change gets answers from the DHT: proof that the new network works.
+  // A lookup follows each network change, as in the app, so DHT replies come in that answer no ping of the check.
   here.swarm.join(randomBytes(32))
   const conn = await connection(here, 15_000)
   const far = await connection(there, 15_000)
@@ -331,18 +448,53 @@ async function pair(t) {
   conn.sendKeepAlive()
   far.sendKeepAlive()
   await sleep(200)
-  return { here, conn, far }
+  return { here, there, conn, far }
 }
 
-test('after a network change, a peer behind a dead connection is dialed within seconds', async (t) => {
-  const { here, conn, far } = await pair(t)
-  // Both ends send into a socket that never answers, as after a move from Wi-Fi to mobile data.
+// Both ends send into a socket that never answers, as after a move from Wi-Fi to mobile data.
+async function goDead(t, conns) {
   const hole = dgram.createSocket('udp4')
   t.after(() => hole.close())
   await new Promise((resolve) => hole.bind(0, '127.0.0.1', resolve))
   const { port } = hole.address()
-  for (const { rawStream } of [conn, far])
+  for (const { rawStream } of conns)
     rawStream.changeRemote(rawStream.socket, rawStream.remoteId, port, '127.0.0.1')?.catch(() => {})
+}
+
+const PAIR_REQUEST = {
+  sessionId: randomBytes(16),
+  nonceC: randomBytes(32),
+  mac: randomBytes(32),
+  deviceName: 'Phone',
+  channelWriterKey: randomBytes(32),
+  accountWriterKey: randomBytes(32)
+}
+const DELIVERY = {
+  sessionId: randomBytes(16),
+  nonce: randomBytes(24),
+  ciphertext: randomBytes(64)
+}
+for (const [step, spec, name, value] of [
+  ['approval', PAIR, 'request', PAIR_REQUEST],
+  ['delivery', PAIR_CANDIDATE, 'deliver', DELIVERY]
+])
+  test(`a pairing that waits for ${step} keeps its connection`, async (t) => {
+    const { here, there, conn, far } = await pair(t)
+    const asked = Promise.withResolvers()
+    const handlers = { [name]: () => (asked.resolve(), new Promise(() => {})) }
+    serveChannel(far, { spec, label: 'Test', handlers })
+    const channel = await openChannel(conn, { spec, label: 'Test' })
+    channel.call(name, value, 60_000).catch(asked.reject)
+    await asked.promise
+    await goDead(t, [conn, far])
+    for (const { swarm } of [here, there]) swarm.dht.emit('network-change', [LOOPBACK, CELL])
+    await sleep(5500)
+    assert.deepEqual([conn.destroying, far.destroying], [false, false])
+  })
+
+test('after a network change, a peer behind a dead connection is dialed within seconds', async (t) => {
+  const { here, conn, far } = await pair(t)
+  await goDead(t, [conn, far])
   await sleep(500)
 
   here.swarm.dht.emit('network-change', [LOOPBACK, CELL])

@@ -4,8 +4,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -32,10 +30,7 @@ fn format_sas(code: &str) -> String {
 }
 
 fn format_remaining_ttl(expires_at_ms: u64) -> String {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+    let now_ms = peartube::playback::now_epoch_ms();
     if expires_at_ms <= now_ms {
         return "Expiring…".to_string();
     }
@@ -47,6 +42,42 @@ fn format_remaining_ttl(expires_at_ms: u64) -> String {
     } else {
         format!("Expires in {secs}s")
     }
+}
+
+fn welcome_step_header(
+    back_id: &'static str,
+    back_label: &'static str,
+    tag: &'static str,
+    tag_color: u32,
+    on_back: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    h_flex()
+        .items_center()
+        .justify_between()
+        .child(
+            Button::new(back_id)
+                .ghost()
+                .small()
+                .icon(Icon::new(Lucide::ChevronLeft))
+                .label(back_label)
+                .on_click(on_back),
+        )
+        .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(tag_color)).child(tag))
+}
+
+fn welcome_choice_card(title: &'static str, desc: &'static str, action: Button) -> Div {
+    v_flex()
+        .p_4()
+        .gap_2p5()
+        .rounded(px(14.))
+        .bg(rgb(CARD_ELEVATED))
+        .child(
+            v_flex()
+                .gap_0p5()
+                .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(div().text_xs().text_color(rgb(DIM)).child(desc)),
+        )
+        .child(h_flex().child(action))
 }
 
 fn short_hex(key: &str) -> String {
@@ -261,81 +292,33 @@ impl PearTube {
             .when_some(self.pair_error.clone(), |t, err| {
                 t.child(div().text_xs().text_color(rgb(DANGER)).child(err))
             })
-            .child(
-                v_flex()
-                    .p_4()
-                    .gap_2p5()
-                    .rounded(px(14.))
-                    .bg(rgb(CARD_ELEVATED))
-                    .child(
-                        v_flex()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Start a new channel"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(DIM))
-                                    .child("Create a fresh personal channel and encrypted account vault on this Mac."),
-                            ),
-                    )
-                    .child(
-                        h_flex().child(
-                            Button::new("welcome-start-new")
-                                .primary()
-                                .disabled(self.pair_busy)
-                                .icon(Icon::new(Lucide::Sparkles))
-                                .label(if self.pair_busy {
-                                    "Generating recovery phrase…"
-                                } else {
-                                    "Start a new channel"
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.begin_new_channel_onboarding(cx);
-                                })),
-                        ),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .p_4()
-                    .gap_2p5()
-                    .rounded(px(14.))
-                    .bg(rgb(CARD_ELEVATED))
-                    .child(
-                        v_flex()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Link to an existing device"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(DIM))
-                                    .child("Join your existing PearTube account with a one-time invite code — no 12-word phrase needed."),
-                            ),
-                    )
-                    .child(
-                        h_flex().child(
-                            Button::new("welcome-link-existing")
-                                .icon(Icon::new(Lucide::QrCode))
-                                .label("Link to an existing device")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.welcome_mode = WelcomeMode::LinkDevice;
-                                    this.pair_error = None;
-                                    window.focus(&this.pair_code_input.read(cx).focus_handle(cx), cx);
-                                    cx.notify();
-                                })),
-                        ),
-                    ),
-            )
+            .child(welcome_choice_card(
+                "Start a new channel",
+                "Create a fresh personal channel and encrypted account vault on this Mac.",
+                Button::new("welcome-start-new")
+                    .primary()
+                    .disabled(self.pair_busy)
+                    .icon(Icon::new(Lucide::Sparkles))
+                    .label(if self.pair_busy {
+                        "Generating recovery phrase…"
+                    } else {
+                        "Start a new channel"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.begin_new_channel_onboarding(cx))),
+            ))
+            .child(welcome_choice_card(
+                "Link to an existing device",
+                "Join your existing PearTube account with a one-time invite code — no 12-word phrase needed.",
+                Button::new("welcome-link-existing")
+                    .icon(Icon::new(Lucide::QrCode))
+                    .label("Link to an existing device")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.welcome_mode = WelcomeMode::LinkDevice;
+                        this.pair_error = None;
+                        window.focus(&this.pair_code_input.read(cx).focus_handle(cx), cx);
+                        cx.notify();
+                    })),
+            ))
             .child(
                 h_flex()
                     .justify_end()
@@ -368,28 +351,13 @@ impl PearTube {
 
         v_flex()
             .gap_3p5()
-            .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        Button::new("welcome-show-phrase-back")
-                            .ghost()
-                            .small()
-                            .icon(Icon::new(Lucide::ChevronLeft))
-                            .label("Back")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cancel_new_channel_onboarding(cx);
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(WARN))
-                            .child("SHOWN ONCE ONLY"),
-                    ),
-            )
+            .child(welcome_step_header(
+                "welcome-show-phrase-back",
+                "Back",
+                "SHOWN ONCE ONLY",
+                WARN,
+                cx.listener(|this, _, _, cx| this.cancel_new_channel_onboarding(cx)),
+            ))
             .child(
                 v_flex()
                     .gap_1()
@@ -598,32 +566,19 @@ impl PearTube {
         let joining = self.pair_status.joining.clone();
         v_flex()
             .gap_3p5()
-            .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        Button::new("welcome-link-back")
-                            .ghost()
-                            .small()
-                            .icon(Icon::new(Lucide::ChevronLeft))
-                            .label("Back")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.pair_busy = false;
-                                this.pair_status.joining = None;
-                                this.welcome_mode = WelcomeMode::Choice;
-                                this.pair_error = None;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(DIM))
-                            .child("LINK EXISTING DEVICE"),
-                    ),
-            )
+            .child(welcome_step_header(
+                "welcome-link-back",
+                "Back",
+                "LINK EXISTING DEVICE",
+                DIM,
+                cx.listener(|this, _, _, cx| {
+                    this.pair_busy = false;
+                    this.pair_status.joining = None;
+                    this.welcome_mode = WelcomeMode::Choice;
+                    this.pair_error = None;
+                    cx.notify();
+                }),
+            ))
             .child(
                 div()
                     .text_sm()
@@ -667,32 +622,19 @@ impl PearTube {
     fn render_welcome_recovery_phrase(&self, cx: &mut Context<Self>) -> Div {
         v_flex()
             .gap_3p5()
-            .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        Button::new("welcome-phrase-back")
-                            .ghost()
-                            .small()
-                            .icon(Icon::new(Lucide::ChevronLeft))
-                            .label("Back to Invite Code")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.pair_busy = false;
-                                this.welcome_mode = WelcomeMode::LinkDevice;
-                                this.pair_error = None;
-                                window.focus(&this.pair_code_input.read(cx).focus_handle(cx), cx);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(DIM))
-                            .child("RECOVERY PHRASE"),
-                    ),
-            )
+            .child(welcome_step_header(
+                "welcome-phrase-back",
+                "Back to Invite Code",
+                "RECOVERY PHRASE",
+                DIM,
+                cx.listener(|this, _, window, cx| {
+                    this.pair_busy = false;
+                    this.welcome_mode = WelcomeMode::LinkDevice;
+                    this.pair_error = None;
+                    window.focus(&this.pair_code_input.read(cx).focus_handle(cx), cx);
+                    cx.notify();
+                }),
+            ))
             .child(
                 div()
                     .text_sm()

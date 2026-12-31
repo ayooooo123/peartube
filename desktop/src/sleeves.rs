@@ -7,12 +7,207 @@
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::catalog::sleeve_hash;
-use crate::theme::{ACCENT, BG, BRAND_HOVER, CARD_ELEVATED, DIM, PEARL, PEARL_INK, art_edge, cubic_scrim, over_video_edge};
+use crate::list::column;
+use crate::theme::{
+    ACCENT, BG, BRAND, BRAND_HOVER, CARD_ELEVATED, DIM, INK, PEARL, PEARL_INK, art_edge,
+    cubic_scrim, float_edge, over_video_edge,
+};
+
+pub fn scope_pill(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    leading_icon: Option<(Lucide, u32)>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .h(px(32.))
+        .px_3p5()
+        .gap_1p5()
+        .items_center()
+        .rounded(px(99.))
+        .bg(if active { rgb(PEARL).into() } else { Hsla::from(rgb(CARD_ELEVATED)) })
+        .border_1()
+        .border_color(if active { Hsla::from(rgb(PEARL)) } else { transparent_black() })
+        .text_xs()
+        .font_weight(if active { FontWeight::BOLD } else { FontWeight::MEDIUM })
+        .text_color(if active { rgb(PEARL_INK) } else { rgb(INK) })
+        .cursor_pointer()
+        .hover(|s| if active { s } else { s.bg(hsla(0., 0., 1., 0.11)).text_color(rgb(PEARL)) })
+        .on_click(on_click)
+        .when_some(leading_icon, |row, (icon, color)| {
+            row.child(Icon::new(icon).with_size(px(12.)).text_color(rgb(color)))
+        })
+        .child(label.into())
+}
+
+pub fn like_heart_btn(
+    id: impl Into<ElementId>,
+    box_px: f32,
+    icon_px: f32,
+    liked: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(box_px))
+        .rounded(px(99.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|s| s.bg(hsla(0., 0., 1., 0.10)))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |ev, win, cx| {
+            cx.stop_propagation();
+            on_click(ev, win, cx);
+        })
+        .child(
+            Icon::new(Lucide::Heart)
+                .with_size(px(icon_px))
+                .text_color(if liked { rgb(BRAND_HOVER) } else { rgb(DIM) }),
+        )
+}
+
+pub fn media_poster_card(
+    id: impl Into<ElementId>,
+    w_px: f32,
+    art: impl IntoElement,
+    title: String,
+    subtitle: Option<String>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    v_flex()
+        .id(id)
+        .flex_none()
+        .w(px(w_px))
+        .gap_2()
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(art)
+        .child(
+            v_flex()
+                .gap_0p5()
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK)).truncate().child(title))
+                .when_some(subtitle.filter(|s| !s.is_empty()), |col, sub| {
+                    col.child(div().text_xs().text_color(rgb(DIM)).truncate().child(sub))
+                }),
+        )
+}
+
+pub fn liked_songs_badge(size_px: f32, icon_px: f32, radius_px: f32) -> Div {
+    let base = div()
+        .flex_none()
+        .size(px(size_px))
+        .bg(linear_gradient(
+            140.,
+            linear_color_stop(rgb(BRAND), 0.0),
+            linear_color_stop(hsla(275. / 360., 0.62, 0.34, 1.0), 1.0),
+        ))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(Icon::new(Lucide::Heart).with_size(px(icon_px)).text_color(rgb(PEARL)));
+    if radius_px > 0.0 {
+        base.rounded(px(radius_px)).border_1().border_color(optical_hairline_color())
+    } else {
+        base
+    }
+}
+
+pub fn missing_detail_view(
+    back_id: &'static str,
+    message: &'static str,
+    on_back: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    column()
+        .py_12()
+        .gap_3()
+        .child(div().text_base().text_color(rgb(DIM)).child(message))
+        .child(Button::new(back_id).ghost().label("Back").on_click(on_back))
+        .into_any_element()
+}
+
+pub fn provenance_block(
+    trigger_id: &'static str,
+    truth_line: String,
+    open: bool,
+    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    rows: [(&'static str, String); 3],
+) -> Div {
+    v_flex()
+        .gap_2()
+        .child(
+            h_flex()
+                .id(trigger_id)
+                .items_center()
+                .gap_1p5()
+                .py_1()
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(hsla(0., 0., 1., 0.68))
+                .cursor_pointer()
+                .hover(|s| s.text_color(rgb(PEARL)))
+                .on_click(on_toggle)
+                .child(truth_line),
+        )
+        .when(open, |col| {
+            col.child(
+                v_flex()
+                    .max_w(px(360.))
+                    .p_3()
+                    .gap_2()
+                    .rounded(px(12.))
+                    .bg(rgb(CARD_ELEVATED))
+                    .border_1()
+                    .border_color(float_edge())
+                    .shadow_lg()
+                    .children(rows.into_iter().map(|(label_txt, val)| {
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_4()
+                            .text_xs()
+                            .child(div().text_color(rgb(DIM)).child(label_txt))
+                            .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(PEARL)).child(val))
+                    })),
+            )
+        })
+}
+
+pub fn read_only_channel_banner(
+    prefix: &'static str,
+    short_writer: &str,
+    heading: &'static str,
+    on_pair: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_settings: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    v_flex()
+        .p_4()
+        .gap_2()
+        .rounded(px(14.))
+        .bg(hsla(38. / 360., 0.85, 0.55, 0.12))
+        .border_1()
+        .border_color(hsla(38. / 360., 0.85, 0.62, 0.38))
+        .child(div().text_sm().font_weight(FontWeight::BOLD).text_color(rgb(0xffd27d)).child(heading))
+        .child(div().text_xs().text_color(rgb(INK)).child(format!(
+            "Acquisitions download locally, but cannot publish into this channel until the owner device grants writer access to {short_writer}… or you link with your recovery phrase / switch channels in Settings."
+        )))
+        .child(
+            h_flex()
+                .pt_1()
+                .gap_2()
+                .child(Button::new(SharedString::from(format!("{prefix}-ro-pair"))).small().primary().label("Devices & Pairing").on_click(on_pair))
+                .child(Button::new(SharedString::from(format!("{prefix}-ro-settings"))).small().label("Open Settings").on_click(on_settings)),
+        )
+}
 
 pub struct CinemaHeroStage {
     pub height: f32,

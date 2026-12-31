@@ -6,7 +6,6 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashSet;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -56,14 +55,8 @@ fn format_view_count(views: u64) -> String {
 }
 
 fn format_relative_published_ms(published_at_ms: u64) -> String {
-    if published_at_ms == 0 {
-        return String::new();
-    }
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    if now_ms == 0 || published_at_ms > now_ms {
+    let now_ms = peartube::playback::now_epoch_ms();
+    if published_at_ms == 0 || now_ms == 0 || published_at_ms > now_ms {
         return String::new();
     }
     let delta_s = (now_ms - published_at_ms) / 1000;
@@ -273,6 +266,37 @@ impl PearTube {
         );
     }
 
+    fn resolve_watch_entry_and_formats(
+        &mut self,
+        video: &DiscoverWatchResult,
+        quality_override: Option<String>,
+        client: &ApiClient,
+    ) -> Option<(Entry, Vec<Entry>)> {
+        let target_qid = quality_override
+            .filter(|q| !q.trim().is_empty())
+            .or_else(|| self.ext_video_quality.clone())
+            .unwrap_or_else(|| video.selected_quality.clone());
+        let formats: Vec<Entry> = video
+            .qualities
+            .iter()
+            .filter(|q| !q.stream_url.trim().is_empty())
+            .map(|q| quality_to_entry(video, q, client))
+            .collect();
+        let selected_opt = video
+            .qualities
+            .iter()
+            .find(|q| q.id.eq_ignore_ascii_case(&target_qid))
+            .or_else(|| video.qualities.first());
+        let selected_entry = match selected_opt {
+            Some(q) => {
+                self.ext_video_quality = Some(q.id.clone());
+                quality_to_entry(video, q, client)
+            }
+            None => fallback_watch_entry(video, client),
+        };
+        (!selected_entry.stream_url.trim().is_empty()).then_some((selected_entry, formats))
+    }
+
     fn play_resolved_discover_video(
         &mut self,
         video: DiscoverWatchResult,
@@ -289,37 +313,12 @@ impl PearTube {
             self.fail("Local engine is not ready yet.".into(), cx);
             return;
         };
-
-        let target_qid = quality_override
-            .filter(|q| !q.trim().is_empty())
-            .or_else(|| self.ext_video_quality.clone())
-            .unwrap_or_else(|| video.selected_quality.clone());
-
-        let formats: Vec<Entry> = video
-            .qualities
-            .iter()
-            .filter(|q| !q.stream_url.trim().is_empty())
-            .map(|q| quality_to_entry(&video, q, &client))
-            .collect();
-
-        let selected_opt = video
-            .qualities
-            .iter()
-            .find(|q| q.id.eq_ignore_ascii_case(&target_qid))
-            .or_else(|| video.qualities.first());
-
-        let selected_entry = match selected_opt {
-            Some(q) => {
-                self.ext_video_quality = Some(q.id.clone());
-                quality_to_entry(&video, q, &client)
-            }
-            None => fallback_watch_entry(&video, &client),
-        };
-
-        if selected_entry.stream_url.trim().is_empty() {
+        let Some((selected_entry, formats)) =
+            self.resolve_watch_entry_and_formats(&video, quality_override, &client)
+        else {
             self.fail("No playable stream URL available for this video.".into(), cx);
             return;
-        }
+        };
 
         if self.cast.session.is_some() {
             self.cast_entry_or_sheet(selected_entry, start_ms, window, cx);
@@ -495,26 +494,12 @@ impl PearTube {
             self.fail("Local engine is not ready yet.".into(), cx);
             return;
         };
-        let target_qid = quality_override
-            .filter(|q| !q.trim().is_empty())
-            .or_else(|| self.ext_video_quality.clone())
-            .unwrap_or_else(|| video.selected_quality.clone());
-        let selected_opt = video
-            .qualities
-            .iter()
-            .find(|q| q.id.eq_ignore_ascii_case(&target_qid))
-            .or_else(|| video.qualities.first());
-        let selected_entry = match selected_opt {
-            Some(q) => {
-                self.ext_video_quality = Some(q.id.clone());
-                quality_to_entry(&video, q, &client)
-            }
-            None => fallback_watch_entry(&video, &client),
-        };
-        if selected_entry.stream_url.trim().is_empty() {
+        let Some((selected_entry, _)) =
+            self.resolve_watch_entry_and_formats(&video, quality_override, &client)
+        else {
             self.fail("No playable stream URL available for this video.".into(), cx);
             return;
-        }
+        };
         let target = self.pending_cast_for(&selected_entry, 0);
         self.open_cast_sheet(Some(target), window, cx);
     }
@@ -743,32 +728,31 @@ impl PearTube {
         .detach();
     }
 
-    fn prefetch_ext_video_thumbs(&mut self, video: &DiscoverWatchResult, cx: &mut Context<Self>) {
-        self.ensure_discover_thumb(&video.thumbnail, cx);
-        self.ensure_discover_thumb(&video.creator.avatar, cx);
-        let mut paths = Vec::new();
-        for item in &video.related {
-            if !item.thumbnail.trim().is_empty() {
-                paths.push(item.thumbnail.clone());
-            }
+    fn prefetch_discover_item_thumbs(
+        &mut self,
+        extras: [&str; 2],
+        items: &[DiscoverItem],
+        cx: &mut Context<Self>,
+    ) {
+        for url in extras {
+            self.ensure_discover_thumb(url, cx);
         }
+        let paths: Vec<String> = items
+            .iter()
+            .filter(|it| !it.thumbnail.trim().is_empty())
+            .map(|it| it.thumbnail.clone())
+            .collect();
         if !paths.is_empty() {
             self.prefetch_discover_thumbs(paths, cx);
         }
     }
 
+    fn prefetch_ext_video_thumbs(&mut self, video: &DiscoverWatchResult, cx: &mut Context<Self>) {
+        self.prefetch_discover_item_thumbs([&video.thumbnail, &video.creator.avatar], &video.related, cx);
+    }
+
     fn prefetch_ext_channel_thumbs(&mut self, channel: &DiscoverChannelResult, cx: &mut Context<Self>) {
-        self.ensure_discover_thumb(&channel.creator.avatar, cx);
-        self.ensure_discover_thumb(&channel.creator.banner, cx);
-        let mut paths = Vec::new();
-        for item in &channel.items {
-            if !item.thumbnail.trim().is_empty() {
-                paths.push(item.thumbnail.clone());
-            }
-        }
-        if !paths.is_empty() {
-            self.prefetch_discover_thumbs(paths, cx);
-        }
+        self.prefetch_discover_item_thumbs([&channel.creator.avatar, &channel.creator.banner], &channel.items, cx);
     }
 
     fn ext_video_library_status(&self, video: &DiscoverWatchResult) -> DiscoverItemStatus {
@@ -851,13 +835,42 @@ impl PearTube {
             })
     }
 
-    fn render_ext_video_topbar(
+    fn render_follow_creator_button(
         &self,
+        id: &'static str,
+        small: bool,
+        is_followed: bool,
+        unfollow_id: String,
+        follow_req: DiscoverFollowRequest,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let mut btn = Button::new(id)
+            .disabled(self.discover_follow_busy)
+            .icon(Icon::new(if is_followed { Lucide::Check } else { Lucide::UserPlus }))
+            .label(if is_followed { "Following" } else { "Follow" });
+        if small {
+            btn = btn.small();
+        }
+        let btn = if is_followed { btn.ghost() } else { btn.primary() };
+        btn.on_click(cx.listener(move |this, _, _, cx| {
+            if is_followed && !unfollow_id.is_empty() {
+                this.unfollow_discover_creator(unfollow_id.clone(), cx);
+            } else if !is_followed {
+                this.follow_discover_creator(follow_req.clone(), false, cx);
+            }
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_ext_detail_topbar(
+        &self,
+        back_id: &'static str,
         source_badge: &'static str,
         is_live: bool,
-        reload_url: String,
-        reload_source: Option<String>,
-        cx: &mut Context<Self>,
+        reload_id: &'static str,
+        loading: bool,
+        on_back: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        on_reload: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Div {
         h_flex()
             .justify_between()
@@ -868,19 +881,12 @@ impl PearTube {
                     .items_center()
                     .gap_2p5()
                     .child(
-                        Button::new("ext-vid-back")
+                        Button::new(back_id)
                             .ghost()
                             .small()
                             .icon(Icon::new(Lucide::ChevronLeft))
                             .label("Back")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some((source, url, name)) = this.ext_video_return_channel.take() {
-                                    this.detail = Some(DetailView::CreatorChannel { source, url, name });
-                                    cx.notify();
-                                } else {
-                                    this.close_detail(cx);
-                                }
-                            })),
+                            .on_click(on_back),
                     )
                     .child(
                         div()
@@ -910,16 +916,42 @@ impl PearTube {
                     }),
             )
             .child(
-                Button::new("ext-vid-reload")
+                Button::new(reload_id)
                     .ghost()
                     .small()
-                    .disabled(self.ext_video_loading)
+                    .disabled(loading)
                     .icon(Icon::new(Lucide::RotateCcw))
-                    .label(if self.ext_video_loading { "Loading…" } else { "Refresh" })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_external_video(reload_url.clone(), reload_source.clone(), false, window, cx);
-                    })),
+                    .label(if loading { "Loading…" } else { "Refresh" })
+                    .on_click(on_reload),
             )
+    }
+
+    fn render_ext_video_topbar(
+        &self,
+        source_badge: &'static str,
+        is_live: bool,
+        reload_url: String,
+        reload_source: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        self.render_ext_detail_topbar(
+            "ext-vid-back",
+            source_badge,
+            is_live,
+            "ext-vid-reload",
+            self.ext_video_loading,
+            cx.listener(|this, _, _, cx| {
+                if let Some((source, url, name)) = this.ext_video_return_channel.take() {
+                    this.detail = Some(DetailView::CreatorChannel { source, url, name });
+                    cx.notify();
+                } else {
+                    this.close_detail(cx);
+                }
+            }),
+            cx.listener(move |this, _, window, cx| {
+                this.open_external_video(reload_url.clone(), reload_source.clone(), false, window, cx);
+            }),
+        )
     }
 
     fn render_ext_loading_card(&self, message: &'static str) -> Div {
@@ -1314,19 +1346,9 @@ impl PearTube {
                     ),
             )
             .when(can_follow || is_followed, |row| {
-                let btn = Button::new("ext-vid-creator-follow")
-                    .small()
-                    .disabled(self.discover_follow_busy)
-                    .icon(Icon::new(if is_followed { Lucide::Check } else { Lucide::UserPlus }))
-                    .label(if is_followed { "Following" } else { "Follow" });
-                let btn = if is_followed { btn.ghost() } else { btn.primary() };
-                row.child(btn.on_click(cx.listener(move |this, _, _, cx| {
-                    if is_followed && !unfollow_id.is_empty() {
-                        this.unfollow_discover_creator(unfollow_id.clone(), cx);
-                    } else if !is_followed {
-                        this.follow_discover_creator(follow_req.clone(), false, cx);
-                    }
-                })))
+                row.child(self.render_follow_creator_button(
+                    "ext-vid-creator-follow", true, is_followed, unfollow_id, follow_req, cx,
+                ))
             })
     }
 
@@ -1473,53 +1495,23 @@ impl PearTube {
         column()
             .py_6()
             .gap_6()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2p5()
-                            .child(
-                                Button::new("ext-ch-back")
-                                    .ghost()
-                                    .small()
-                                    .icon(Icon::new(Lucide::ChevronLeft))
-                                    .label("Back")
-                                    .on_click(cx.listener(|this, _, _, cx| this.close_detail(cx))),
-                            )
-                            .child(
-                                div()
-                                    .px_2p5()
-                                    .py_0p5()
-                                    .rounded(px(99.))
-                                    .bg(rgb(CARD_ELEVATED))
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(PEARL))
-                                    .child(badge),
-                            ),
-                    )
-                    .child(
-                        Button::new("ext-ch-reload")
-                            .ghost()
-                            .small()
-                            .disabled(self.ext_channel_loading)
-                            .icon(Icon::new(Lucide::RotateCcw))
-                            .label(if self.ext_channel_loading { "Loading…" } else { "Refresh" })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_creator_channel(
-                                    reload_src.clone(),
-                                    reload_url.clone(),
-                                    reload_name.clone(),
-                                    reload_cid.clone(),
-                                    cx,
-                                );
-                            })),
-                    ),
-            )
+            .child(self.render_ext_detail_topbar(
+                "ext-ch-back",
+                badge,
+                false,
+                "ext-ch-reload",
+                self.ext_channel_loading,
+                cx.listener(|this, _, _, cx| this.close_detail(cx)),
+                cx.listener(move |this, _, _, cx| {
+                    this.open_creator_channel(
+                        reload_src.clone(),
+                        reload_url.clone(),
+                        reload_name.clone(),
+                        reload_cid.clone(),
+                        cx,
+                    );
+                }),
+            ))
             .when(self.ext_channel_loading && self.ext_channel.is_none(), |col| {
                 col.child(self.render_ext_loading_card("Loading creator channel…"))
             })
@@ -1673,20 +1665,9 @@ impl PearTube {
                                             }),
                                     ),
                             )
-                            .child({
-                                let btn = Button::new("ext-ch-follow")
-                                    .disabled(self.discover_follow_busy)
-                                    .icon(Icon::new(if is_followed { Lucide::Check } else { Lucide::UserPlus }))
-                                    .label(if is_followed { "Following" } else { "Follow" });
-                                let btn = if is_followed { btn.ghost() } else { btn.primary() };
-                                btn.on_click(cx.listener(move |this, _, _, cx| {
-                                    if is_followed && !unfollow_id.is_empty() {
-                                        this.unfollow_discover_creator(unfollow_id.clone(), cx);
-                                    } else if !is_followed {
-                                        this.follow_discover_creator(follow_req.clone(), false, cx);
-                                    }
-                                }))
-                            }),
+                            .child(self.render_follow_creator_button(
+                                "ext-ch-follow", false, is_followed, unfollow_id, follow_req, cx,
+                            )),
                     )
                     .when(!creator.description.trim().is_empty(), |col| {
                         let (desc, _) = preview_description(&creator.description, 400);

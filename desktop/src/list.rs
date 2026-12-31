@@ -20,8 +20,11 @@ use crate::api::{AcquireJob, IdentifyResult, extract_shared_url, format_duration
 use crate::app::{ChannelLibraryTab, DetailView, ListenTab, NetworkTab, PearTube, Room, WatchKind};
 use crate::catalog::{build_catalog, monogram, plural, sleeve_hash};
 use crate::qr::qr_card;
-use crate::sleeves::{album_sleeve_with_cover, video_art_with_poster};
-use crate::theme::{ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, INK, PEARL, PEARL_INK, divider, float_edge};
+use crate::sleeves::{
+    album_sleeve_with_cover, media_poster_card, read_only_channel_banner, scope_pill,
+    video_art_with_poster,
+};
+use crate::theme::{ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, INK, PEARL, divider, float_edge};
 
 pub use peartube::playback::format_bytes;
 
@@ -1226,25 +1229,16 @@ impl PearTube {
 
         let active_tab = self.channel_tab;
         let tab_pill = |id: &'static str, lbl: String, target: ChannelLibraryTab, cx: &mut Context<Self>| {
-            let on = active_tab == target;
-            div()
-                .id(id)
-                .px_4()
-                .py_1p5()
-                .rounded(px(99.))
-                .bg(if on { rgb(PEARL).into() } else { Hsla::from(rgb(CARD_ELEVATED)) })
-                .border_1()
-                .border_color(if on { Hsla::from(rgb(PEARL)) } else { transparent_black() })
-                .text_xs()
-                .font_weight(if on { FontWeight::BOLD } else { FontWeight::MEDIUM })
-                .text_color(if on { rgb(PEARL_INK) } else { rgb(INK) })
-                .cursor_pointer()
-                .hover(|s| if on { s } else { s.bg(hsla(0., 0., 1., 0.12)).text_color(rgb(PEARL)) })
-                .on_click(cx.listener(move |this, _, _, cx| {
+            scope_pill(
+                id,
+                lbl,
+                active_tab == target,
+                None,
+                cx.listener(move |this, _, _, cx| {
                     this.channel_tab = target;
                     cx.notify();
-                }))
-                .child(lbl)
+                }),
+            )
         };
 
         let copy_uri = format!("peartube://channel/{channel_key}");
@@ -1396,55 +1390,18 @@ impl PearTube {
                             .map(|s| s.writer.chars().take(12).collect::<String>())
                             .unwrap_or_default();
                         col.when(read_only_primary, |c| {
-                            c.child(
-                                v_flex()
-                                    .p_4()
-                                    .gap_2()
-                                    .rounded(px(14.))
-                                    .bg(hsla(38. / 360., 0.85, 0.55, 0.12))
-                                    .border_1()
-                                    .border_color(hsla(38. / 360., 0.85, 0.62, 0.38))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(0xffd27d))
-                                            .child("This device is read-only on this channel"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(INK))
-                                            .child(format!(
-                                                "Acquisitions download locally, but cannot publish into this channel until the owner device grants writer access to {short_writer}… or you link with your recovery phrase / switch channels in Settings."
-                                            )),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .pt_1()
-                                            .gap_2()
-                                            .child(
-                                                Button::new("ch-ro-pair")
-                                                    .small()
-                                                    .primary()
-                                                    .label("Devices & Pairing")
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.open_settings(window, cx);
-                                                        if !this.pair_status.active && !this.pair_busy {
-                                                            this.start_device_pairing(cx);
-                                                        }
-                                                    })),
-                                            )
-                                            .child(
-                                                Button::new("ch-ro-settings")
-                                                    .small()
-                                                    .label("Open Settings")
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.open_settings(window, cx);
-                                                    })),
-                                            ),
-                                    ),
-                            )
+                            c.child(read_only_channel_banner(
+                                "ch",
+                                &short_writer,
+                                "This device is read-only on this channel",
+                                cx.listener(|this, _, window, cx| {
+                                    this.open_settings(window, cx);
+                                    if !this.pair_status.active && !this.pair_busy {
+                                        this.start_device_pairing(cx);
+                                    }
+                                }),
+                                cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
+                            ))
                         })
                         .child(
                             v_flex()
@@ -1470,133 +1427,71 @@ impl PearTube {
                                 ),
                         )
                     })
-                    // Movies
                     .when(show_movies, |col| {
                         let cards: Vec<AnyElement> = movies
                             .into_iter()
                             .map(|tile| {
                                 let tk = tile.key.clone();
                                 let sub = tile.year.clone().unwrap_or_else(|| "Movie".to_string());
-                                v_flex()
-                                    .id(SharedString::from(format!("ch-mov-{}", tile.key)))
-                                    .flex_none()
-                                    .w(px(156.))
-                                    .gap_2()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_detail(DetailView::Title(tk.clone()), cx);
-                                    }))
-                                    .child(video_art_with_poster(
-                                        &tile.title,
-                                        None,
-                                        self.video_poster_image(&tile),
-                                        156.,
-                                        234.,
-                                    ))
-                                    .child(
-                                        v_flex()
-                                            .gap_0p5()
-                                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK)).truncate().child(tile.title))
-                                            .child(div().text_xs().text_color(rgb(DIM)).truncate().child(sub)),
-                                    )
-                                    .into_any_element()
+                                let art = video_art_with_poster(&tile.title, None, self.video_poster_image(&tile), 156., 234.);
+                                media_poster_card(
+                                    SharedString::from(format!("ch-mov-{}", tile.key)),
+                                    156., art, tile.title, Some(sub),
+                                    cx.listener(move |this, _, _, cx| this.open_detail(DetailView::Title(tk.clone()), cx)),
+                                )
+                                .into_any_element()
                             })
                             .collect();
                         col.child(channel_rail("ch-mov-rail", "Movies", wrap_grid, cards))
                     })
-                    // TV Shows
                     .when(show_series, |col| {
                         let cards: Vec<AnyElement> = series
                             .into_iter()
                             .map(|tile| {
                                 let tk = tile.key.clone();
                                 let sub = tile.subtitle_line(format_bytes);
-                                v_flex()
-                                    .id(SharedString::from(format!("ch-ser-{}", tile.key)))
-                                    .flex_none()
-                                    .w(px(156.))
-                                    .gap_2()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_detail(DetailView::Title(tk.clone()), cx);
-                                    }))
-                                    .child(video_art_with_poster(
-                                        &tile.title,
-                                        Some("Series"),
-                                        self.video_poster_image(&tile),
-                                        156.,
-                                        234.,
-                                    ))
-                                    .child(
-                                        v_flex()
-                                            .gap_0p5()
-                                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK)).truncate().child(tile.title))
-                                            .child(div().text_xs().text_color(rgb(DIM)).truncate().child(sub)),
-                                    )
-                                    .into_any_element()
+                                let art = video_art_with_poster(&tile.title, Some("Series"), self.video_poster_image(&tile), 156., 234.);
+                                media_poster_card(
+                                    SharedString::from(format!("ch-ser-{}", tile.key)),
+                                    156., art, tile.title, Some(sub),
+                                    cx.listener(move |this, _, _, cx| this.open_detail(DetailView::Title(tk.clone()), cx)),
+                                )
+                                .into_any_element()
                             })
                             .collect();
                         col.child(channel_rail("ch-ser-rail", "TV Shows", wrap_grid, cards))
                     })
-                    // Videos / Clips
                     .when(show_clips, |col| {
                         let cards: Vec<AnyElement> = clips
                             .into_iter()
                             .map(|tile| {
                                 let tk = tile.key.clone();
                                 let sub = tile.subtitle_line(format_bytes);
-                                v_flex()
-                                    .id(SharedString::from(format!("ch-clip-{}", tile.key)))
-                                    .flex_none()
-                                    .w(px(244.))
-                                    .gap_2()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_detail(DetailView::Title(tk.clone()), cx);
-                                    }))
-                                    .child(video_art_with_poster(&tile.title, Some("Video"), None, 244., 138.))
-                                    .child(
-                                        v_flex()
-                                            .gap_0p5()
-                                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK)).truncate().child(tile.title))
-                                            .child(div().text_xs().text_color(rgb(DIM)).truncate().child(sub)),
-                                    )
-                                    .into_any_element()
+                                let art = video_art_with_poster(&tile.title, Some("Video"), None, 244., 138.);
+                                media_poster_card(
+                                    SharedString::from(format!("ch-clip-{}", tile.key)),
+                                    244., art, tile.title, Some(sub),
+                                    cx.listener(move |this, _, _, cx| this.open_detail(DetailView::Title(tk.clone()), cx)),
+                                )
+                                .into_any_element()
                             })
                             .collect();
                         col.child(channel_rail("ch-clip-rail", "Videos", wrap_grid, cards))
                     })
-                    // Music Albums
                     .when(show_music, |col| {
                         let cards: Vec<AnyElement> = albums
                             .into_iter()
                             .map(|alb| {
                                 let ak = alb.key.clone();
                                 let cover = self.album_cover(&alb.artist, &alb.album);
-                                v_flex()
-                                    .id(SharedString::from(format!("ch-alb-{}", alb.key)))
-                                    .flex_none()
-                                    .w(px(156.))
-                                    .gap_2()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_detail(DetailView::Album(ak.clone()), cx);
-                                    }))
-                                    .child(album_sleeve_with_cover(alb.hue, alb.seed, &alb.monogram, cover, 156.))
-                                    .child(
-                                        v_flex()
-                                            .gap_0p5()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(INK))
-                                                    .truncate()
-                                                    .child(if alb.album.is_empty() { alb.title } else { alb.album }),
-                                            )
-                                            .child(div().text_xs().text_color(rgb(DIM)).truncate().child(alb.artist)),
-                                    )
-                                    .into_any_element()
+                                let title = if alb.album.is_empty() { alb.title } else { alb.album };
+                                let art = album_sleeve_with_cover(alb.hue, alb.seed, &alb.monogram, cover, 156.);
+                                media_poster_card(
+                                    SharedString::from(format!("ch-alb-{}", alb.key)),
+                                    156., art, title, Some(alb.artist),
+                                    cx.listener(move |this, _, _, cx| this.open_detail(DetailView::Album(ak.clone()), cx)),
+                                )
+                                .into_any_element()
                             })
                             .collect();
                         col.child(channel_rail("ch-alb-rail", "Music & Albums", wrap_grid, cards))

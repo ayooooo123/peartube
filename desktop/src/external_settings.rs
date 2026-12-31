@@ -246,12 +246,32 @@ fn provider_item_row(
         )
 }
 
-fn subheading(title: &'static str) -> Div {
-    div()
-        .text_xs()
-        .font_weight(FontWeight::BOLD)
-        .text_color(rgb(DIM))
-        .child(title)
+fn section_block(title: &'static str) -> Div {
+    v_flex()
+        .gap_2()
+        .pt_2()
+        .border_t_1()
+        .border_color(divider())
+        .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(DIM)).child(title))
+}
+
+fn choice_btn(
+    id: String,
+    label: &'static str,
+    selected: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Button {
+    let btn = Button::new(SharedString::from(id)).small().label(label);
+    let btn = if selected { btn.primary() } else { btn.ghost() };
+    btn.on_click(on_click)
+}
+
+fn labeled_num_input(label: &'static str, state: &Entity<InputState>) -> Div {
+    v_flex()
+        .w(px(160.))
+        .gap_1()
+        .child(div().text_xs().text_color(rgb(DIM)).child(label))
+        .child(Input::new(state))
 }
 
 fn format_seed_ratio(ratio: f64) -> String {
@@ -828,12 +848,7 @@ impl PearTube {
         let list = ext.config.as_ref().map(|c| c.debrid.clone()).unwrap_or_default();
         let busy = ext.busy;
 
-        v_flex()
-            .gap_2()
-            .pt_2()
-            .border_t_1()
-            .border_color(divider())
-            .child(subheading("DEBRID PROVIDERS"))
+        section_block("DEBRID PROVIDERS")
             .children(list.into_iter().enumerate().map(|(i, d)| {
                 let id_test = d.id.clone();
                 let id_rm = d.id.clone();
@@ -854,10 +869,7 @@ impl PearTube {
             }))
             .child(
                 h_flex().gap_1p5().flex_wrap().children(DEBRID_PROVIDERS.iter().map(|&(id, lbl)| {
-                    let sel = ext.debrid_type == id;
-                    let btn = Button::new(SharedString::from(format!("ext-debrid-type-{id}"))).small().label(lbl);
-                    let btn = if sel { btn.primary() } else { btn.ghost() };
-                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                    choice_btn(format!("ext-debrid-type-{id}"), lbl, ext.debrid_type == id, cx.listener(move |this, _, _, cx| {
                         if let Screen::Settings(f) = &mut this.screen {
                             f.external.debrid_type = id.into();
                             cx.notify();
@@ -888,12 +900,7 @@ impl PearTube {
         let list = ext.config.as_ref().map(|c| c.indexers.clone()).unwrap_or_default();
         let busy = ext.busy;
 
-        v_flex()
-            .gap_2()
-            .pt_2()
-            .border_t_1()
-            .border_color(divider())
-            .child(subheading("INDEXERS"))
+        section_block("INDEXERS")
             .children(list.into_iter().enumerate().map(|(i, ix)| {
                 let id_test = ix.id.clone();
                 let id_rm = ix.id.clone();
@@ -914,10 +921,7 @@ impl PearTube {
             }))
             .child(
                 h_flex().gap_1p5().flex_wrap().children(INDEXER_TYPES.iter().map(|&(id, lbl)| {
-                    let sel = ext.indexer_type == id;
-                    let btn = Button::new(SharedString::from(format!("ext-ix-type-{id}"))).small().label(lbl);
-                    let btn = if sel { btn.primary() } else { btn.ghost() };
-                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                    choice_btn(format!("ext-ix-type-{id}"), lbl, ext.indexer_type == id, cx.listener(move |this, _, _, cx| {
                         if let Screen::Settings(f) = &mut this.screen {
                             f.external.indexer_type = id.into();
                             cx.notify();
@@ -947,12 +951,7 @@ impl PearTube {
         let bridge_has_key = ext.config.as_ref().is_some_and(|c| c.usenet.bridge.has_api_key);
         let busy = ext.busy;
 
-        v_flex()
-            .gap_2()
-            .pt_2()
-            .border_t_1()
-            .border_color(divider())
-            .child(subheading("USENET (NNTP & HTTP BRIDGE)"))
+        section_block("USENET (NNTP & HTTP BRIDGE)")
             .children(servers.into_iter().enumerate().map(|(i, s)| {
                 let id_test = s.id.clone();
                 let id_rm = s.id.clone();
@@ -1030,10 +1029,7 @@ impl PearTube {
             .when(ext.bridge_enabled, |col| {
                 col.child(
                     h_flex().gap_1p5().children(USENET_BRIDGE_TYPES.iter().map(|&(id, lbl)| {
-                        let sel = ext.bridge_type == id;
-                        let btn = Button::new(SharedString::from(format!("ext-bridge-type-{id}"))).small().label(lbl);
-                        let btn = if sel { btn.primary() } else { btn.ghost() };
-                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                        choice_btn(format!("ext-bridge-type-{id}"), lbl, ext.bridge_type == id, cx.listener(move |this, _, _, cx| {
                             if let Screen::Settings(f) = &mut this.screen {
                                 f.external.bridge_type = id.into();
                                 cx.notify();
@@ -1068,12 +1064,7 @@ impl PearTube {
             .map(|c| format_torrent_status_line(&c.capabilities, enforced_by_private))
             .unwrap_or_else(|| "Embedded BitTorrent engine ready".into());
 
-        v_flex()
-            .gap_2()
-            .pt_2()
-            .border_t_1()
-            .border_color(divider())
-            .child(subheading("EMBEDDED BITTORRENT ENGINE"))
+        section_block("EMBEDDED BITTORRENT ENGINE")
             .child(div().text_xs().text_color(rgb(DIM)).child(status_line))
             .child(
                 h_flex()
@@ -1116,20 +1107,8 @@ impl PearTube {
                 h_flex()
                     .gap_2()
                     .flex_wrap()
-                    .child(
-                        v_flex()
-                            .w(px(160.))
-                            .gap_1()
-                            .child(div().text_xs().text_color(rgb(DIM)).child("Cache limit (MB)"))
-                            .child(Input::new(&ext.torrent_cache_mb)),
-                    )
-                    .child(
-                        v_flex()
-                            .w(px(160.))
-                            .gap_1()
-                            .child(div().text_xs().text_color(rgb(DIM)).child("Max connections"))
-                            .child(Input::new(&ext.torrent_max_conns)),
-                    ),
+                    .child(labeled_num_input("Cache limit (MB)", &ext.torrent_cache_mb))
+                    .child(labeled_num_input("Max connections", &ext.torrent_max_conns)),
             )
             .child(
                 h_flex()
@@ -1148,20 +1127,8 @@ impl PearTube {
                                 }
                             })),
                     )
-                    .child(
-                        v_flex()
-                            .w(px(160.))
-                            .gap_1()
-                            .child(div().text_xs().text_color(rgb(DIM)).child("Max upload (KB/s)"))
-                            .child(Input::new(&ext.torrent_max_upload_kbps)),
-                    )
-                    .child(
-                        v_flex()
-                            .w(px(160.))
-                            .gap_1()
-                            .child(div().text_xs().text_color(rgb(DIM)).child("Seed ratio limit"))
-                            .child(Input::new(&ext.torrent_seed_ratio)),
-                    ),
+                    .child(labeled_num_input("Max upload (KB/s)", &ext.torrent_max_upload_kbps))
+                    .child(labeled_num_input("Seed ratio limit", &ext.torrent_seed_ratio)),
             )
     }
 
@@ -1216,12 +1183,7 @@ impl PearTube {
             "Disabled"
         };
 
-        v_flex()
-            .gap_2()
-            .pt_2()
-            .border_t_1()
-            .border_color(divider())
-            .child(subheading("P2P MAGNET INDEX"))
+        section_block("P2P MAGNET INDEX")
             .child(
                 div()
                     .text_xs()
@@ -1259,12 +1221,7 @@ impl PearTube {
             .map(|c| c.home_relay.api_token_preview.clone())
             .unwrap_or_default();
 
-        v_flex()
-            .gap_2()
-            .pt_2()
-            .border_t_1()
-            .border_color(divider())
-            .child(subheading("HOME RELAY HANDOFF"))
+        section_block("HOME RELAY HANDOFF")
             .child(
                 Checkbox::new("ext-home-relay-enabled")
                     .checked(ext.home_relay_enabled)
@@ -1333,22 +1290,14 @@ impl PearTube {
 
     fn render_ranking_section(&self, ext: &ExternalSettingsState, cx: &mut Context<Self>) -> Div {
         let busy = ext.busy;
-        v_flex()
-            .gap_2()
-            .pt_2()
-            .border_t_1()
-            .border_color(divider())
-            .child(subheading("MAX RESOLUTION & RANKING"))
+        section_block("MAX RESOLUTION & RANKING")
             .child(
                 h_flex()
                     .items_center()
                     .gap_1p5()
                     .flex_wrap()
                     .children(MAX_RESOLUTIONS.iter().map(|&res| {
-                        let sel = ext.max_resolution == res;
-                        let btn = Button::new(SharedString::from(format!("ext-res-{res}"))).small().label(res);
-                        let btn = if sel { btn.primary() } else { btn.ghost() };
-                        btn.on_click(cx.listener(move |this, _, window, cx| {
+                        choice_btn(format!("ext-res-{res}"), res, ext.max_resolution == res, cx.listener(move |this, _, window, cx| {
                             if let Screen::Settings(f) = &mut this.screen {
                                 f.external.max_resolution = res.into();
                             }

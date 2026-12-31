@@ -34,7 +34,7 @@ use crate::external_api::{
     normalize_imdb_code, parse_unified_search_query,
 };
 use crate::list::{detail_column, floating_back_pill, format_bytes};
-use crate::sleeves::{CinemaHeroStage, cinema_hero_stage, hero_synopsis_el, video_art_with_poster};
+use crate::sleeves::{CinemaHeroStage, cinema_hero_stage, hero_synopsis_el, media_poster_card, video_art_with_poster};
 use crate::theme::{
     ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, INK,
     art_edge, badge_pill, divider,
@@ -667,6 +667,122 @@ fn genre_pill(
         .on_click(on_click)
         .child(label);
     if compact { el.px_3().py_1() } else { el.px_3p5().py_1p5() }
+}
+
+fn scroll_rail_step(handle: &ScrollHandle, forward: bool) -> (f32, f32) {
+    let bounds_w: f32 = handle.bounds().size.width.into();
+    let step = (bounds_w * 0.78).max(520.0);
+    let max_x: f32 = handle.max_offset().x.into();
+    let cur = handle.offset();
+    let cur_x: f32 = cur.x.into();
+    let next_x = if forward {
+        if max_x > 0.0 { (cur_x - step).max(-max_x) } else { cur_x }
+    } else {
+        (cur_x + step).min(0.0)
+    };
+    handle.set_offset(point(px(next_x), cur.y));
+    (next_x, max_x)
+}
+
+fn append_catalog_page(
+    items: &mut Vec<CatalogBrowseItem>,
+    next_skip: &mut u32,
+    has_more: &mut bool,
+    mut incoming: Vec<CatalogBrowseItem>,
+    excluded: &HashSet<String>,
+    shuffle_scope: Option<(u64, &str)>,
+) -> Vec<(String, String)> {
+    let incoming_len = incoming.len() as u32;
+    if incoming_len == 0 {
+        *has_more = false;
+        return Vec::new();
+    }
+    if let Some((seed, scope)) = shuffle_scope {
+        shuffle_for_session(&mut incoming, seed, scope);
+    }
+    let before = items.len();
+    let merged = merge_page_items(items, &incoming, excluded);
+    let added = merged.len().saturating_sub(before);
+    let new_posters = merged[before..]
+        .iter()
+        .map(|it| (it.imdb_id.clone(), it.poster.clone()))
+        .collect();
+    *items = merged;
+    *next_skip = next_skip.saturating_add(incoming_len);
+    if added == 0 && incoming_len < 10 {
+        *has_more = false;
+    }
+    new_posters
+}
+
+fn loading_spinner_row(label: &'static str) -> Div {
+    h_flex()
+        .items_center()
+        .gap_2()
+        .py_10()
+        .child(Spinner::new().small().color(rgb(BRAND).into()))
+        .child(div().text_sm().text_color(rgb(DIM)).child(label))
+}
+
+fn paginated_grid_section(
+    cards: impl IntoIterator<Item = impl IntoElement>,
+    loading_more: bool,
+    show_load_more: bool,
+    load_more_id: &'static str,
+    on_load_more: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    v_flex()
+        .gap_5()
+        .child(h_flex().gap_4().flex_wrap().children(cards))
+        .when(loading_more, |col| {
+            col.child(
+                h_flex()
+                    .justify_center()
+                    .items_center()
+                    .gap_2()
+                    .py_4()
+                    .child(Spinner::new().small().color(rgb(BRAND).into()))
+                    .child(div().text_xs().text_color(rgb(DIM)).child("Loading more…")),
+            )
+        })
+        .when(!loading_more && show_load_more, |col| {
+            col.child(
+                h_flex().justify_center().pt_2().child(
+                    Button::new(load_more_id)
+                        .ghost()
+                        .label("Load more")
+                        .on_click(on_load_more),
+                ),
+            )
+        })
+        .into_any_element()
+}
+
+fn peartube_source_card(
+    id: String,
+    bg: u32,
+    title: String,
+    meta: String,
+    action: Button,
+) -> AnyElement {
+    h_flex()
+        .id(SharedString::from(id))
+        .justify_between()
+        .items_center()
+        .gap_3()
+        .p_3()
+        .rounded(px(12.))
+        .bg(rgb(bg))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_0p5()
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(title))
+                .child(div().text_xs().text_color(rgb(DIM)).child(meta)),
+        )
+        .child(action)
+        .into_any_element()
 }
 
 fn shelf_step_button(btn_id: String, icon: Lucide) -> Stateful<Div> {
@@ -1407,32 +1523,17 @@ impl PearTube {
                 {
                     shelf.loading_more = false;
                     match outcome {
-                        Ok(mut reply) => {
-                            let incoming_len = reply.items.len() as u32;
-                            if incoming_len == 0 {
-                                shelf.has_more = false;
-                            } else {
-                                if shelf.spec.seed_imdb.is_empty() {
-                                    let scope = format!("{shelf_id}:skip:{skip}");
-                                    shuffle_for_session(&mut reply.items, session_seed, &scope);
-                                }
-                                let before = shelf.raw_items.len();
-                                let merged = merge_page_items(
-                                    &shelf.raw_items,
-                                    &reply.items,
-                                    &sibling_excluded,
-                                );
-                                let added = merged.len().saturating_sub(before);
-                                new_posters = merged[before..]
-                                    .iter()
-                                    .map(|it| (it.imdb_id.clone(), it.poster.clone()))
-                                    .collect();
-                                shelf.raw_items = merged;
-                                shelf.next_skip = shelf.next_skip.saturating_add(incoming_len);
-                                if added == 0 && incoming_len < 10 {
-                                    shelf.has_more = false;
-                                }
-                            }
+                        Ok(reply) => {
+                            let scope = format!("{shelf_id}:skip:{skip}");
+                            let shuf = shelf.spec.seed_imdb.is_empty().then_some((session_seed, scope.as_str()));
+                            new_posters = append_catalog_page(
+                                &mut shelf.raw_items,
+                                &mut shelf.next_skip,
+                                &mut shelf.has_more,
+                                reply.items,
+                                &sibling_excluded,
+                                shuf,
+                            );
                         }
                         Err(err) => {
                             shelf.error = Some(err);
@@ -1568,34 +1669,18 @@ impl PearTube {
                 }
                 this.external_catalog.watch_grid_loading_more = false;
                 match outcome {
-                    Ok(mut reply) => {
-                        let incoming_len = reply.items.len() as u32;
-                        if incoming_len == 0 {
-                            this.external_catalog.watch_grid_has_more = false;
-                        } else {
-                            let scope = format!("watch_grid:{mt}:{genre}:skip:{skip}");
-                            shuffle_for_session(
-                                &mut reply.items,
-                                this.external_catalog.shelf_session_seed,
-                                &scope,
-                            );
-                            let before = this.external_catalog.watch_grid_items.len();
-                            let merged = merge_page_items(
-                                &this.external_catalog.watch_grid_items,
-                                &reply.items,
-                                &HashSet::new(),
-                            );
-                            let added = merged.len().saturating_sub(before);
-                            let posters: Vec<(String, String)> = merged[before..]
-                                .iter()
-                                .map(|it| (it.imdb_id.clone(), it.poster.clone()))
-                                .collect();
-                            this.external_catalog.watch_grid_items = merged;
-                            this.external_catalog.watch_grid_next_skip =
-                                this.external_catalog.watch_grid_next_skip.saturating_add(incoming_len);
-                            if added == 0 && incoming_len < 10 {
-                                this.external_catalog.watch_grid_has_more = false;
-                            }
+                    Ok(reply) => {
+                        let scope = format!("watch_grid:{mt}:{genre}:skip:{skip}");
+                        let seed = this.external_catalog.shelf_session_seed;
+                        let posters = append_catalog_page(
+                            &mut this.external_catalog.watch_grid_items,
+                            &mut this.external_catalog.watch_grid_next_skip,
+                            &mut this.external_catalog.watch_grid_has_more,
+                            reply.items,
+                            &HashSet::new(),
+                            Some((seed, scope.as_str())),
+                        );
+                        if !posters.is_empty() {
                             this.prefetch_catalog_item_posters(&posters, cx);
                         }
                     }
@@ -1730,29 +1815,17 @@ impl PearTube {
                     browse.loading = false;
                     browse.loading_more = false;
                     match outcome {
-                        Ok(mut reply) => {
-                            let incoming_len = reply.items.len() as u32;
-                            if incoming_len == 0 {
-                                browse.has_more = false;
-                            } else {
-                                if browse.spec.seed_imdb.is_empty() {
-                                    let scope = format!("browse:{shelf_id_scope}:{list_scope}:skip:{skip}");
-                                    shuffle_for_session(&mut reply.items, session_seed, &scope);
-                                }
-                                let before = browse.items.len();
-                                let merged =
-                                    merge_page_items(&browse.items, &reply.items, &HashSet::new());
-                                let added = merged.len().saturating_sub(before);
-                                new_posters = merged[before..]
-                                    .iter()
-                                    .map(|it| (it.imdb_id.clone(), it.poster.clone()))
-                                    .collect();
-                                browse.items = merged;
-                                browse.next_skip = browse.next_skip.saturating_add(incoming_len);
-                                if added == 0 && incoming_len < 10 {
-                                    browse.has_more = false;
-                                }
-                            }
+                        Ok(reply) => {
+                            let scope = format!("browse:{shelf_id_scope}:{list_scope}:skip:{skip}");
+                            let shuf = browse.spec.seed_imdb.is_empty().then_some((session_seed, scope.as_str()));
+                            new_posters = append_catalog_page(
+                                &mut browse.items,
+                                &mut browse.next_skip,
+                                &mut browse.has_more,
+                                reply.items,
+                                &HashSet::new(),
+                                shuf,
+                            );
                             if let Some(err) = reply.error {
                                 browse.error = Some(err.into());
                             }
@@ -1960,36 +2033,19 @@ impl PearTube {
                 }
                 this.external_catalog.loading_more = false;
                 match outcome {
-                    Ok(mut reply) => {
-                        let incoming_len = reply.items.len() as u32;
-                        if incoming_len == 0 {
-                            this.external_catalog.has_more = false;
-                        } else {
-                            if this.external_catalog.query.trim().is_empty() {
-                                let scope = format!("cinema:{mt}:{genre}:skip:{skip}");
-                                shuffle_for_session(
-                                    &mut reply.items,
-                                    this.external_catalog.shelf_session_seed,
-                                    &scope,
-                                );
-                            }
-                            let before = this.external_catalog.items.len();
-                            let merged = merge_page_items(
-                                &this.external_catalog.items,
-                                &reply.items,
-                                &HashSet::new(),
-                            );
-                            let added = merged.len().saturating_sub(before);
-                            let posters: Vec<(String, String)> = merged[before..]
-                                .iter()
-                                .map(|it| (it.imdb_id.clone(), it.poster.clone()))
-                                .collect();
-                            this.external_catalog.items = merged;
-                            this.external_catalog.next_skip =
-                                this.external_catalog.next_skip.saturating_add(incoming_len);
-                            if added == 0 && incoming_len < 10 {
-                                this.external_catalog.has_more = false;
-                            }
+                    Ok(reply) => {
+                        let scope = format!("cinema:{mt}:{genre}:skip:{skip}");
+                        let seed = this.external_catalog.shelf_session_seed;
+                        let shuf = this.external_catalog.query.trim().is_empty().then_some((seed, scope.as_str()));
+                        let posters = append_catalog_page(
+                            &mut this.external_catalog.items,
+                            &mut this.external_catalog.next_skip,
+                            &mut this.external_catalog.has_more,
+                            reply.items,
+                            &HashSet::new(),
+                            shuf,
+                        );
+                        if !posters.is_empty() {
                             this.prefetch_catalog_item_posters(&posters, cx);
                         }
                     }
@@ -2819,38 +2875,19 @@ impl PearTube {
             (None, false) => format!("★ {}", item.rating.trim()),
             (None, true) => String::new(),
         };
-        v_flex()
-            .id(SharedString::from(card_id))
-            .flex_none()
-            .w(px(156.))
-            .gap_2()
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.open_catalog_title(imdb.clone(), mt.clone(), cx);
-            }))
-            .child(
-                div()
-                    .rounded(px(12.))
-                    .hover(|s| s.opacity(0.92))
-                    .overflow_hidden()
-                    .child(video_art_with_poster(&item.title, badge, poster, 156., 234.)),
-            )
-            .child(
-                v_flex()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(INK))
-                            .hover(|s| s.text_color(rgb(PEARL)))
-                            .truncate()
-                            .child(item.title.clone()),
-                    )
-                    .when(!sub.is_empty(), |col| {
-                        col.child(div().text_xs().text_color(rgb(DIM)).truncate().child(sub))
-                    }),
-            )
+        let art = div()
+            .rounded(px(12.))
+            .hover(|s| s.opacity(0.92))
+            .overflow_hidden()
+            .child(video_art_with_poster(&item.title, badge, poster, 156., 234.));
+        media_poster_card(
+            SharedString::from(card_id),
+            156.,
+            art,
+            item.title.clone(),
+            Some(sub),
+            cx.listener(move |this, _, _, cx| this.open_catalog_title(imdb.clone(), mt.clone(), cx)),
+        )
     }
 
     fn render_shelf_header(
@@ -2896,29 +2933,14 @@ impl PearTube {
                     .gap_1p5()
                     .child(shelf_step_button(format!("{id_prefix}-{sid}-prev"), Lucide::ChevronLeft).on_click(
                         cx.listener(move |this, _, _, cx| {
-                            let bounds_w: f32 = left_handle.bounds().size.width.into();
-                            let step = (bounds_w * 0.78).max(520.0);
-                            let cur = left_handle.offset();
-                            let cur_x: f32 = cur.x.into();
-                            let next_x = (cur_x + step).min(0.0);
-                            left_handle.set_offset(point(px(next_x), cur.y));
+                            let (next_x, _) = scroll_rail_step(&left_handle, false);
                             this.prefetch_shelf_visible_posters(surface, &shelf_id_left, next_x, cx);
                             cx.notify();
                         }),
                     ))
                     .child(shelf_step_button(format!("{id_prefix}-{sid}-next"), Lucide::ChevronRight).on_click(
                         cx.listener(move |this, _, _, cx| {
-                            let bounds_w: f32 = right_handle.bounds().size.width.into();
-                            let step = (bounds_w * 0.78).max(520.0);
-                            let max_x: f32 = right_handle.max_offset().x.into();
-                            let cur = right_handle.offset();
-                            let cur_x: f32 = cur.x.into();
-                            let next_x = if max_x > 0.0 {
-                                (cur_x - step).max(-max_x)
-                            } else {
-                                cur_x
-                            };
-                            right_handle.set_offset(point(px(next_x), cur.y));
+                            let (next_x, max_x) = scroll_rail_step(&right_handle, true);
                             this.prefetch_shelf_visible_posters(surface, &shelf_id_right, next_x, cx);
                             if has_more_right && (max_x <= 0.0 || (max_x + next_x) <= 360.0) {
                                 this.load_more_shelf(surface, shelf_id_right.clone(), cx);
@@ -3207,29 +3229,14 @@ impl PearTube {
                         .child(
                             shelf_step_button("detail-similar-prev".to_string(), Lucide::ChevronLeft)
                                 .on_click(cx.listener(move |_, _, _, cx| {
-                                    let bounds_w: f32 = left_handle.bounds().size.width.into();
-                                    let step = (bounds_w * 0.78).max(520.0);
-                                    let cur = left_handle.offset();
-                                    let cur_x: f32 = cur.x.into();
-                                    let next_x = (cur_x + step).min(0.0);
-                                    left_handle.set_offset(point(px(next_x), cur.y));
+                                    scroll_rail_step(&left_handle, false);
                                     cx.notify();
                                 })),
                         )
                         .child(
                             shelf_step_button("detail-similar-next".to_string(), Lucide::ChevronRight)
                                 .on_click(cx.listener(move |_, _, _, cx| {
-                                    let bounds_w: f32 = right_handle.bounds().size.width.into();
-                                    let step = (bounds_w * 0.78).max(520.0);
-                                    let max_x: f32 = right_handle.max_offset().x.into();
-                                    let cur = right_handle.offset();
-                                    let cur_x: f32 = cur.x.into();
-                                    let next_x = if max_x > 0.0 {
-                                        (cur_x - step).max(-max_x)
-                                    } else {
-                                        cur_x
-                                    };
-                                    right_handle.set_offset(point(px(next_x), cur.y));
+                                    scroll_rail_step(&right_handle, true);
                                     cx.notify();
                                 })),
                         ),
@@ -3346,13 +3353,7 @@ impl PearTube {
                 col.child(div().text_xs().text_color(rgb(DANGER)).child(err))
             })
             .child(if cat.watch_grid_loading && cat.watch_grid_items.is_empty() {
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .py_10()
-                    .child(Spinner::new().small().color(rgb(BRAND).into()))
-                    .child(div().text_sm().text_color(rgb(DIM)).child("Loading titles…"))
-                    .into_any_element()
+                loading_spinner_row("Loading titles…").into_any_element()
             } else if cat.watch_grid_items.is_empty() {
                 div()
                     .py_10()
@@ -3361,44 +3362,16 @@ impl PearTube {
                     .child("No titles found for this genre.")
                     .into_any_element()
             } else {
-                v_flex()
-                    .gap_5()
-                    .child(
-                        h_flex()
-                            .gap_4()
-                            .flex_wrap()
-                            .children(cat.watch_grid_items.iter().enumerate().map(|(i, item)| {
-                                self.render_shelf_poster_card(
-                                    item,
-                                    format!("watch-ggrid-{i}-{}", item.imdb_id),
-                                    cx,
-                                )
-                            })),
-                    )
-                    .when(cat.watch_grid_loading_more, |col| {
-                        col.child(
-                            h_flex()
-                                .justify_center()
-                                .items_center()
-                                .gap_2()
-                                .py_4()
-                                .child(Spinner::new().small().color(rgb(BRAND).into()))
-                                .child(div().text_xs().text_color(rgb(DIM)).child("Loading more…")),
-                        )
-                    })
-                    .when(!cat.watch_grid_loading_more && cat.watch_grid_has_more, |col| {
-                        col.child(
-                            h_flex().justify_center().pt_2().child(
-                                Button::new("watch-ggrid-load-more")
-                                    .ghost()
-                                    .label("Load more")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.load_more_watch_grid(cx);
-                                    })),
-                            ),
-                        )
-                    })
-                    .into_any_element()
+                let cards: Vec<_> = cat.watch_grid_items.iter().enumerate().map(|(i, item)| {
+                    self.render_shelf_poster_card(item, format!("watch-ggrid-{i}-{}", item.imdb_id), cx)
+                }).collect();
+                paginated_grid_section(
+                    cards,
+                    cat.watch_grid_loading_more,
+                    cat.watch_grid_has_more,
+                    "watch-ggrid-load-more",
+                    cx.listener(|this, _, _, cx| this.load_more_watch_grid(cx)),
+                )
             })
     }
 
@@ -3477,13 +3450,7 @@ impl PearTube {
                 col.child(div().text_sm().text_color(rgb(DANGER)).child(err))
             })
             .child(if browse.loading && browse.items.is_empty() {
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .py_12()
-                    .child(Spinner::new().small().color(rgb(BRAND).into()))
-                    .child(div().text_sm().text_color(rgb(DIM)).child("Loading titles…"))
-                    .into_any_element()
+                loading_spinner_row("Loading titles…").into_any_element()
             } else if browse.items.is_empty() {
                 div()
                     .py_12()
@@ -3492,44 +3459,16 @@ impl PearTube {
                     .child("No titles available for this shelf.")
                     .into_any_element()
             } else {
-                v_flex()
-                    .gap_5()
-                    .child(
-                        h_flex()
-                            .gap_4()
-                            .flex_wrap()
-                            .children(browse.items.iter().enumerate().map(|(idx, item)| {
-                                self.render_shelf_poster_card(
-                                    item,
-                                    format!("shelf-det-{idx}-{}", item.imdb_id),
-                                    cx,
-                                )
-                            })),
-                    )
-                    .when(browse.loading_more, |col| {
-                        col.child(
-                            h_flex()
-                                .justify_center()
-                                .items_center()
-                                .gap_2()
-                                .py_4()
-                                .child(Spinner::new().small().color(rgb(BRAND).into()))
-                                .child(div().text_xs().text_color(rgb(DIM)).child("Loading more…")),
-                        )
-                    })
-                    .when(!browse.loading_more && browse.has_more, |col| {
-                        col.child(
-                            h_flex().justify_center().pt_2().child(
-                                Button::new("shelf-det-load-more")
-                                    .ghost()
-                                    .label("Load more")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.load_more_browse_shelf(cx);
-                                    })),
-                            ),
-                        )
-                    })
-                    .into_any_element()
+                let cards: Vec<_> = browse.items.iter().enumerate().map(|(idx, item)| {
+                    self.render_shelf_poster_card(item, format!("shelf-det-{idx}-{}", item.imdb_id), cx)
+                }).collect();
+                paginated_grid_section(
+                    cards,
+                    browse.loading_more,
+                    browse.has_more,
+                    "shelf-det-load-more",
+                    cx.listener(|this, _, _, cx| this.load_more_browse_shelf(cx)),
+                )
             })
     }
 
@@ -3550,13 +3489,7 @@ impl PearTube {
                 d.child(div().text_sm().text_color(rgb(DIM)).child(note))
             })
             .child(if cat.loading && cat.items.is_empty() {
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .py_8()
-                    .child(Spinner::new().small().color(rgb(BRAND).into()))
-                    .child(div().text_sm().text_color(rgb(DIM)).child("Loading catalog…"))
-                    .into_any_element()
+                loading_spinner_row("Loading catalog…").into_any_element()
             } else if cat.items.is_empty() {
                 v_flex()
                     .p_6()
@@ -3572,43 +3505,16 @@ impl PearTube {
                     )
                     .into_any_element()
             } else {
-                v_flex()
-                    .gap_5()
-                    .child(
-                        h_flex()
-                            .gap_4()
-                            .flex_wrap()
-                            .children(
-                                cat.items
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(i, item)| self.render_catalog_card(i, item, "cinema", cx)),
-                            ),
-                    )
-                    .when(cat.loading_more, |col| {
-                        col.child(
-                            h_flex()
-                                .justify_center()
-                                .items_center()
-                                .gap_2()
-                                .py_4()
-                                .child(Spinner::new().small().color(rgb(BRAND).into()))
-                                .child(div().text_xs().text_color(rgb(DIM)).child("Loading more…")),
-                        )
-                    })
-                    .when(!cat.loading_more && cat.has_more && cat.query.is_empty(), |col| {
-                        col.child(
-                            h_flex().justify_center().pt_1().child(
-                                Button::new("cinema-load-more")
-                                    .ghost()
-                                    .label("Load more")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.load_more_external_catalog(cx);
-                                    })),
-                            ),
-                        )
-                    })
-                    .into_any_element()
+                let cards: Vec<_> = cat.items.iter().enumerate().map(|(i, item)| {
+                    self.render_catalog_card(i, item, "cinema", cx)
+                }).collect();
+                paginated_grid_section(
+                    cards,
+                    cat.loading_more,
+                    cat.has_more && cat.query.is_empty(),
+                    "cinema-load-more",
+                    cx.listener(|this, _, _, cx| this.load_more_external_catalog(cx)),
+                )
             })
     }
 
@@ -3824,35 +3730,12 @@ impl PearTube {
         let cat = &self.external_catalog;
         let asked = cat.search_query.eq_ignore_ascii_case(typed);
         let q_click = typed.to_string();
-        let mut scored: Vec<(&CatalogBrowseItem, f64)> = if asked {
-            cat.search_movies
-                .iter()
-                .chain(cat.search_series.iter())
-                .enumerate()
-                .map(|(idx, item)| {
-                    let yr = item.year.map(|y| y.to_string()).unwrap_or_default();
-                    let rel = crate::search_rank::text_relevance(typed, &item.title, &yr);
-                    let base_rel = if rel > 0.0 {
-                        rel
-                    } else {
-                        (30.0 - (idx as f64) * 2.0).max(14.0)
-                    };
-                    let pop = crate::search_rank::catalog_popularity_bonus(
-                        (!item.rating.is_empty()).then_some(item.rating.as_str()),
-                        !item.poster.is_empty(),
-                        !item.backdrop.is_empty(),
-                        item.year,
-                        item.in_library,
-                        item.saved_locally,
-                    );
-                    (item, base_rel + pop - (idx as f64) * 0.45)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let combined: Vec<&CatalogBrowseItem> = scored.into_iter().take(12).map(|(item, _)| item).collect();
+        let combined: Vec<&CatalogBrowseItem> = self
+            .rank_catalog_matches(typed)
+            .into_iter()
+            .take(12)
+            .map(|(item, _)| item)
+            .collect();
         let combined_empty = combined.is_empty();
 
         v_flex()
@@ -4366,13 +4249,9 @@ impl PearTube {
             && !is_watched
             && !self.revealed_spoiler_keys.contains(&ep_id);
         let detail_p = detail.clone();
-        let imdb_q = detail.imdb_id.clone();
-        let title_q = detail.title.clone();
-        let year_q = detail.year;
+        let (ep_req_q, ep_meta_q) = build_target_request(&detail.imdb_id, &detail.title, detail.year, Some((s, e)));
+        let (ep_req_s, ep_meta_s) = (ep_req_q.clone(), ep_meta_q.clone());
         let ep_title_q = ep.title.clone();
-        let imdb_s = detail.imdb_id.clone();
-        let title_s = detail.title.clone();
-        let year_s = detail.year;
 
         h_flex()
             .id(SharedString::from(format!("cat-ep-{idx}-{s}-{e}")))
@@ -4461,16 +4340,8 @@ impl PearTube {
                             .label("Queue")
                             .tooltip("Add to Up Next")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let req = ExternalSearchRequest::for_episode(&imdb_q, &title_q, year_q, s, e);
-                                let meta = PlayTargetMeta {
-                                    id: format!("imdb:{imdb_q}:s{s:02}e{e:02}"),
-                                    title: title_q.clone(),
-                                    year: year_q,
-                                    season: Some(s),
-                                    episode: Some(e),
-                                };
                                 this.enqueue_video(
-                                    VideoQueueItem::from_external(req, meta, Some(&ep_title_q)),
+                                    VideoQueueItem::from_external(ep_req_q.clone(), ep_meta_q.clone(), Some(&ep_title_q)),
                                     false,
                                     cx,
                                 );
@@ -4482,15 +4353,7 @@ impl PearTube {
                             .small()
                             .label("Sources")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let req = ExternalSearchRequest::for_episode(&imdb_s, &title_s, year_s, s, e);
-                                let meta = PlayTargetMeta {
-                                    id: format!("imdb:{imdb_s}:s{s:02}e{e:02}"),
-                                    title: title_s.clone(),
-                                    year: year_s,
-                                    season: Some(s),
-                                    episode: Some(e),
-                                };
-                                this.open_sources_picker(req, meta, cx);
+                                this.open_sources_picker(ep_req_s.clone(), ep_meta_s.clone(), cx);
                             })),
                     ),
             )
@@ -4677,76 +4540,40 @@ impl PearTube {
                     format_bytes(lib.size),
                     if lib.local { "Saved locally" } else { "Followed channel" }
                 );
-                h_flex()
-                    .id(SharedString::from(format!("{prefix}-lib-{idx}")))
-                    .justify_between()
-                    .items_center()
-                    .gap_3()
-                    .p_3()
-                    .rounded(px(12.))
-                    .bg(rgb(bg))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(lib.title.clone()))
-                            .child(div().text_xs().text_color(rgb(DIM)).child(meta)),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("{prefix}-lib-play-{idx}")))
-                            .primary()
-                            .small()
-                            .icon(Icon::new(Lucide::Play))
-                            .label("Play")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if let Some(client) = this.api_client() {
-                                    let entry = lib_clone.clone().into_entry(&client);
-                                    if is_picker {
-                                        let picker_meta = this.sources_picker.as_ref().map(|p| p.meta.clone());
-                                        this.sources_picker = None;
-                                        this.populate_series_queue_for_playback(&entry, picker_meta.as_ref(), cx);
-                                        this.play(entry, 0, window, cx);
-                                    } else {
-                                        this.activate_entry(entry, window, cx);
-                                    }
-                                }
-                            })),
-                    )
-                    .into_any_element()
+                let btn = Button::new(SharedString::from(format!("{prefix}-lib-play-{idx}")))
+                    .primary()
+                    .small()
+                    .icon(Icon::new(Lucide::Play))
+                    .label("Play")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(client) = this.api_client() {
+                            let entry = lib_clone.clone().into_entry(&client);
+                            if is_picker {
+                                let picker_meta = this.sources_picker.as_ref().map(|p| p.meta.clone());
+                                this.sources_picker = None;
+                                this.populate_series_queue_for_playback(&entry, picker_meta.as_ref(), cx);
+                                this.play(entry, 0, window, cx);
+                            } else {
+                                this.activate_entry(entry, window, cx);
+                            }
+                        }
+                    }));
+                peartube_source_card(format!("{prefix}-lib-{idx}"), bg, lib.title.clone(), meta, btn)
             }
             PearTubeSourceItem::Global(hit) => {
                 let uri = hit.magnet_url.clone();
                 let meta = format!("{} · {}", format_bytes(hit.size), plural(hit.relays as usize, "relay", "relays"));
-                h_flex()
-                    .id(SharedString::from(format!("{prefix}-glob-{idx}")))
-                    .justify_between()
-                    .items_center()
-                    .gap_3()
-                    .p_3()
-                    .rounded(px(12.))
-                    .bg(rgb(bg))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(hit.title.clone()))
-                            .child(div().text_xs().text_color(rgb(DIM)).child(meta)),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("{prefix}-glob-play-{idx}")))
-                            .primary()
-                            .small()
-                            .label(if is_picker { "Open P2P" } else { "Play P2P" })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if is_picker {
-                                    this.sources_picker = None;
-                                }
-                                this.open_uri_or_key(uri.clone(), cx);
-                            })),
-                    )
-                    .into_any_element()
+                let btn = Button::new(SharedString::from(format!("{prefix}-glob-play-{idx}")))
+                    .primary()
+                    .small()
+                    .label(if is_picker { "Open P2P" } else { "Play P2P" })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if is_picker {
+                            this.sources_picker = None;
+                        }
+                        this.open_uri_or_key(uri.clone(), cx);
+                    }));
+                peartube_source_card(format!("{prefix}-glob-{idx}"), bg, hit.title.clone(), meta, btn)
             }
         }
     }

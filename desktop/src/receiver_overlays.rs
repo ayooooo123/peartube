@@ -27,7 +27,7 @@ use serde_json::json;
 
 use crate::TvReceiverApp;
 use crate::qr::qr_card;
-use crate::receiver_screens::{badge_pill, tv_album_sleeve};
+use crate::receiver_screens::{badge_pill, dpad_wrap, focus_ring, tv_album_sleeve};
 use crate::receiver_state::{
     SourcesOverlayAction, TvFocusZone, TvOverlay, TvSourcesPickerState, TvTrackItem,
     build_home_relay_test_config, build_sources_overlay_actions, can_save_candidate, format_bytes, shown_identity,
@@ -35,15 +35,30 @@ use crate::receiver_state::{
 use crate::theme::{
     ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, PEARL,
     card_surface, divider, float_edge,
-    RING,
 };
 
-fn dpad_wrap(focused: bool, child: impl IntoElement) -> Div {
-    div()
+fn tv_overlay_row(focused: bool, left: impl IntoElement, right: impl IntoElement) -> Div {
+    h_flex()
+        .justify_between()
+        .items_center()
+        .p_3()
         .rounded(px(10.))
+        .bg(rgb(BG))
         .border_2()
-        .border_color(if focused { rgb(RING) } else { transparent_black().into() })
-        .child(child)
+        .border_color(focus_ring(focused))
+        .child(left)
+        .child(right)
+}
+
+fn tv_choice_btn(
+    id: impl Into<SharedString>,
+    label: &'static str,
+    selected: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Button {
+    let b = Button::new(id.into()).small().label(label);
+    let b = if selected { b.primary() } else { b.ghost() };
+    b.on_click(on_click)
 }
 
 fn modal_shell(
@@ -213,14 +228,11 @@ impl TvReceiverApp {
                 }))
                 .child(
                     h_flex().gap_1p5().flex_wrap().children(DEBRID_PROVIDERS.iter().map(|(id, lbl)| {
-                        let sel = self.debrid_type == *id;
                         let pid = (*id).to_string();
-                        let b = Button::new(SharedString::from(format!("tv-deb-type-{id}"))).small().label(*lbl);
-                        let b = if sel { b.primary() } else { b.ghost() };
-                        b.on_click(cx.listener(move |this, _, _, cx| {
-                            this.debrid_type = pid.clone();
-                            cx.notify();
-                        }))
+                        tv_choice_btn(
+                            format!("tv-deb-type-{id}"), lbl, self.debrid_type == *id,
+                            cx.listener(move |this, _, _, cx| { this.debrid_type = pid.clone(); cx.notify(); }),
+                        )
                     })),
                 )
                 .child(
@@ -257,14 +269,11 @@ impl TvReceiverApp {
                 }))
                 .child(
                     h_flex().gap_1p5().flex_wrap().children(INDEXER_TYPES.iter().map(|(id, lbl)| {
-                        let sel = self.indexer_type == *id;
                         let iid = (*id).to_string();
-                        let b = Button::new(SharedString::from(format!("tv-ix-type-{id}"))).small().label(*lbl);
-                        let b = if sel { b.primary() } else { b.ghost() };
-                        b.on_click(cx.listener(move |this, _, _, cx| {
-                            this.indexer_type = iid.clone();
-                            cx.notify();
-                        }))
+                        tv_choice_btn(
+                            format!("tv-ix-type-{id}"), lbl, self.indexer_type == *id,
+                            cx.listener(move |this, _, _, cx| { this.indexer_type = iid.clone(); cx.notify(); }),
+                        )
                     })),
                 )
                 .child(
@@ -330,14 +339,11 @@ impl TvReceiverApp {
                             cx.notify();
                         })))
                         .children(USENET_BRIDGE_TYPES.iter().map(|(id, lbl)| {
-                            let sel = self.bridge_type == *id;
                             let bt = (*id).to_string();
-                            let b = Button::new(SharedString::from(format!("tv-br-{id}"))).small().label(*lbl);
-                            let b = if sel { b.primary() } else { b.ghost() };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.bridge_type = bt.clone();
-                                cx.notify();
-                            }))
+                            tv_choice_btn(
+                                format!("tv-br-{id}"), lbl, self.bridge_type == *id,
+                                cx.listener(move |this, _, _, cx| { this.bridge_type = bt.clone(); cx.notify(); }),
+                            )
                         }))
                         .child(div().flex_1().child(Input::new(&self.bridge_url)))
                         .child(div().w(px(160.)).child(Input::new(&self.bridge_key)))
@@ -422,14 +428,11 @@ impl TvReceiverApp {
                         .flex_wrap()
                         .child(div().text_xs().text_color(rgb(DIM)).child("Max Resolution:"))
                         .children(MAX_RESOLUTIONS.iter().map(|res| {
-                            let sel = self.max_resolution == *res;
                             let r = (*res).to_string();
-                            let b = Button::new(SharedString::from(format!("tv-res-{res}"))).small().label(*res);
-                            let b = if sel { b.primary() } else { b.ghost() };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.max_resolution = r.clone();
-                                cx.notify();
-                            }))
+                            tv_choice_btn(
+                                format!("tv-res-{res}"), res, self.max_resolution == *res,
+                                cx.listener(move |this, _, _, cx| { this.max_resolution = r.clone(); cx.notify(); }),
+                            )
                         })),
                 )
                 .child(
@@ -748,16 +751,10 @@ impl TvReceiverApp {
                     .children(lib.iter().enumerate().map(|(i, item)| {
                         let it = item.clone();
                         let focused = focused_action == Some(SourcesOverlayAction::LibPlay(i));
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .p_3()
-                            .rounded(px(12.))
-                            .bg(rgb(BG))
-                            .border_2()
-                            .border_color(if focused { rgb(RING) } else { transparent_black().into() })
-                            .child(div().text_sm().truncate().child(format!("{} · {}", item.title, format_bytes(item.size))))
-                            .child(dpad_wrap(
+                        tv_overlay_row(
+                            focused,
+                            div().text_sm().truncate().child(format!("{} · {}", item.title, format_bytes(item.size))),
+                            dpad_wrap(
                                 focused,
                                 Button::new(SharedString::from(format!("ov-lib-{i}"))).primary().small().label("Play").on_click(cx.listener(move |this, _, window, cx| {
                                     if let Some(client) = this.api_client() {
@@ -766,27 +763,23 @@ impl TvReceiverApp {
                                         this.play_local_entry(entry, 0, None, window, cx);
                                     }
                                 })),
-                            ))
+                            ),
+                        )
                     }))
                     .children(glob.iter().enumerate().map(|(i, hit)| {
                         let uri = hit.magnet_url.clone();
                         let focused = focused_action == Some(SourcesOverlayAction::GlobPlay(i));
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .p_3()
-                            .rounded(px(12.))
-                            .bg(rgb(BG))
-                            .border_2()
-                            .border_color(if focused { rgb(RING) } else { transparent_black().into() })
-                            .child(div().text_sm().truncate().child(format!("{} · {} · {} relays", hit.title, format_bytes(hit.size), hit.relays)))
-                            .child(dpad_wrap(
+                        tv_overlay_row(
+                            focused,
+                            div().text_sm().truncate().child(format!("{} · {} · {} relays", hit.title, format_bytes(hit.size), hit.relays)),
+                            dpad_wrap(
                                 focused,
                                 Button::new(SharedString::from(format!("ov-glob-{i}"))).primary().small().label("Play P2P").on_click(cx.listener(move |this, _, window, cx| {
                                     this.overlay = None;
                                     this.open_global_uri(uri.clone(), window, cx);
                                 })),
-                            ))
+                            ),
+                        )
                     }))
             })
             .when(!cands.is_empty(), |col| {
@@ -809,7 +802,7 @@ impl TvReceiverApp {
                             .rounded(px(12.))
                             .bg(rgb(CARD_ELEVATED))
                             .border_2()
-                            .border_color(if play_focused || save_focused { rgb(RING) } else { transparent_black().into() })
+                            .border_color(focus_ring(play_focused || save_focused))
                             .child(
                                 v_flex()
                                     .flex_1()
@@ -1005,21 +998,16 @@ impl TvReceiverApp {
                 .children(queue.iter().enumerate().map(|(i, t)| {
                     let q_track = queue.clone();
                     let focused = self.overlay_nav_idx == i + 1;
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .p_2p5()
-                        .rounded(px(10.))
-                        .bg(rgb(BG))
-                        .border_2()
-                        .border_color(if focused { rgb(RING) } else { transparent_black().into() })
-                        .child(div().text_sm().child(format!("{}. {}", t.track_no, t.title)))
-                        .child(dpad_wrap(
+                    tv_overlay_row(
+                        focused,
+                        div().text_sm().child(format!("{}. {}", t.track_no, t.title)),
+                        dpad_wrap(
                             focused,
                             Button::new(SharedString::from(format!("tv-alb-t-{i}"))).ghost().small().label("Play").on_click(cx.listener(move |this, _, _, cx| {
                                 this.start_music_queue(q_track.clone(), i, cx);
                             })),
-                        ))
+                        ),
+                    )
                 })),
         )
     }
@@ -1077,34 +1065,27 @@ impl TvReceiverApp {
                         (Some(s), Some(e)) => format!("S{s:02}E{e:02} · {}", item.entry.title),
                         _ => item.entry.title.clone(),
                     };
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .p_3()
-                        .rounded(px(10.))
-                        .bg(rgb(BG))
-                        .border_2()
-                        .border_color(if focused { rgb(RING) } else { transparent_black().into() })
-                        .child(div().text_sm().truncate().child(ep_lbl))
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(dpad_wrap(
-                                    focused,
-                                    Button::new(SharedString::from(format!("tv-lser-{i}"))).primary().small().label("Play").on_click(cx.listener(move |this, _, window, cx| {
-                                        let (items, start_idx) = build_library_series_queue(&tile_ep, Some(&entry));
-                                        this.overlay = None;
-                                        if !items.is_empty() {
-                                            this.start_video_queue(items, start_idx, false, tile_ep.title.clone(), window, cx);
-                                        } else {
-                                            this.play_standalone_entry(entry.clone(), 0, None, window, cx);
-                                        }
-                                    })),
-                                ))
-                                .child(Button::new(SharedString::from(format!("tv-lser-q-{i}"))).ghost().small().label("Queue").on_click(cx.listener(move |this, _, _, cx| {
-                                    this.enqueue_video_item(VideoQueueItem::from_entry(queue_entry.clone()), false, cx);
-                                }))),
-                        )
+                    tv_overlay_row(
+                        focused,
+                        div().text_sm().truncate().child(ep_lbl),
+                        h_flex()
+                            .gap_2()
+                            .child(dpad_wrap(
+                                focused,
+                                Button::new(SharedString::from(format!("tv-lser-{i}"))).primary().small().label("Play").on_click(cx.listener(move |this, _, window, cx| {
+                                    let (items, start_idx) = build_library_series_queue(&tile_ep, Some(&entry));
+                                    this.overlay = None;
+                                    if !items.is_empty() {
+                                        this.start_video_queue(items, start_idx, false, tile_ep.title.clone(), window, cx);
+                                    } else {
+                                        this.play_standalone_entry(entry.clone(), 0, None, window, cx);
+                                    }
+                                })),
+                            ))
+                            .child(Button::new(SharedString::from(format!("tv-lser-q-{i}"))).ghost().small().label("Queue").on_click(cx.listener(move |this, _, _, cx| {
+                                this.enqueue_video_item(VideoQueueItem::from_entry(queue_entry.clone()), false, cx);
+                            }))),
+                    )
                 })),
         )
     }
@@ -1171,35 +1152,26 @@ impl TvReceiverApp {
                 .children(snap.upcoming.iter().enumerate().map(|(off, row)| {
                     let q_idx = row.index;
                     let focused = self.overlay_nav_idx == off + 2;
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .p_3()
-                        .rounded(px(10.))
-                        .bg(rgb(BG))
-                        .border_2()
-                        .border_color(if focused { rgb(RING) } else { transparent_black().into() })
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(format!("{}. {}", off + 1, row.title)))
-                                .when(!row.subtitle.is_empty(), |c| c.child(div().text_xs().text_color(rgb(DIM)).truncate().child(row.subtitle.clone()))),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(dpad_wrap(
-                                    focused,
-                                    Button::new(SharedString::from(format!("tv-vq-play-{off}"))).primary().small().label("Play").on_click(cx.listener(move |this, _, window, cx| {
-                                        this.overlay = None;
-                                        this.play_video_queue_index(q_idx, Some(0), window, cx);
-                                    })),
-                                ))
-                                .child(Button::new(SharedString::from(format!("tv-vq-rm-{off}"))).ghost().small().label("Remove").on_click(cx.listener(move |this, _, _, cx| {
-                                    this.remove_from_video_queue(q_idx, cx);
-                                }))),
-                        )
+                    tv_overlay_row(
+                        focused,
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(format!("{}. {}", off + 1, row.title)))
+                            .when(!row.subtitle.is_empty(), |c| c.child(div().text_xs().text_color(rgb(DIM)).truncate().child(row.subtitle.clone()))),
+                        h_flex()
+                            .gap_2()
+                            .child(dpad_wrap(
+                                focused,
+                                Button::new(SharedString::from(format!("tv-vq-play-{off}"))).primary().small().label("Play").on_click(cx.listener(move |this, _, window, cx| {
+                                    this.overlay = None;
+                                    this.play_video_queue_index(q_idx, Some(0), window, cx);
+                                })),
+                            ))
+                            .child(Button::new(SharedString::from(format!("tv-vq-rm-{off}"))).ghost().small().label("Remove").on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_from_video_queue(q_idx, cx);
+                            }))),
+                    )
                 })),
         )
     }

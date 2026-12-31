@@ -26,10 +26,11 @@ use crate::list::{column, detail_column, floating_back_pill, format_bytes, grid_
 use crate::music::TrackItem;
 use crate::sleeves::{
     album_sleeve, album_sleeve_with_cover, artist_sleeve_stack_with_covers, hero_primary_btn,
-    hero_secondary_btn, optical_hairline_color,
+    hero_secondary_btn, like_heart_btn, liked_songs_badge, media_poster_card, missing_detail_view,
+    optical_hairline_color, provenance_block, read_only_channel_banner, scope_pill,
 };
 use crate::theme::{
-    ACCENT, BG, BRAND, BRAND_HOVER, CARD_ELEVATED, DIM, INK, PEARL, PEARL_INK, contract_ids, divider, float_edge,
+    ACCENT, BG, BRAND, BRAND_HOVER, CARD_ELEVATED, DIM, INK, PEARL, PEARL_INK, contract_ids, divider,
 };
 
 fn track_quality_info(row: &TrackRow) -> Option<(u32, &'static str)> {
@@ -176,54 +177,20 @@ impl PearTube {
             .flex_wrap()
             .children(tabs.into_iter().map(|(target, id, label_txt)| {
                 let is_active = *active_tab == target;
-                let is_liked_tab = target == ListenTab::Liked;
-                h_flex()
-                    .id(id)
-                    .h(px(32.))
-                    .px_3p5()
-                    .gap_1p5()
-                    .items_center()
-                    .rounded(px(99.))
-                    .bg(if is_active {
-                        rgb(PEARL).into()
-                    } else {
-                        Hsla::from(rgb(CARD_ELEVATED))
-                    })
-                    .border_1()
-                    .border_color(if is_active {
-                        Hsla::from(rgb(PEARL))
-                    } else {
-                        transparent_black()
-                    })
-                    .text_xs()
-                    .font_weight(if is_active { FontWeight::BOLD } else { FontWeight::MEDIUM })
-                    .text_color(if is_active { rgb(PEARL_INK) } else { rgb(INK) })
-                    .cursor_pointer()
-                    .hover(|s| {
-                        if is_active {
-                            s
-                        } else {
-                            s.bg(hsla(0., 0., 1., 0.11)).text_color(rgb(PEARL))
-                        }
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                let icon = (target == ListenTab::Liked).then_some((
+                    Lucide::Heart,
+                    if is_active { PEARL_INK } else if liked_count > 0 { BRAND_HOVER } else { DIM },
+                ));
+                scope_pill(
+                    id,
+                    label_txt,
+                    is_active,
+                    icon,
+                    cx.listener(move |this, _, _, cx| {
                         this.listen_discover_mode = false;
                         this.open_room(Room::Listen(target.clone()), cx);
-                    }))
-                    .when(is_liked_tab, |row| {
-                        row.child(
-                            Icon::new(Lucide::Heart)
-                                .with_size(px(12.))
-                                .text_color(if is_active {
-                                    rgb(PEARL_INK)
-                                } else if liked_count > 0 {
-                                    rgb(BRAND_HOVER)
-                                } else {
-                                    rgb(DIM)
-                                }),
-                        )
-                    })
-                    .child(label_txt)
+                    }),
+                )
             }))
     }
 
@@ -288,55 +255,18 @@ impl PearTube {
                 .gap_5()
                 .child(self.render_listen_header(&tab, cx))
                 .when(is_read_only, |col| {
-                    col.child(
-                        v_flex()
-                            .p_4()
-                            .gap_2()
-                            .rounded(px(14.))
-                            .bg(hsla(38. / 360., 0.85, 0.55, 0.12))
-                            .border_1()
-                            .border_color(hsla(38. / 360., 0.85, 0.62, 0.38))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(0xffd27d))
-                                    .child("This device is read-only on the current channel"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(INK))
-                                    .child(format!(
-                                        "Acquisitions download locally, but cannot publish into this channel until the owner device grants writer access to {short_writer}… or you link with your recovery phrase / switch channels in Settings."
-                                    )),
-                            )
-                            .child(
-                                h_flex()
-                                    .pt_1()
-                                    .gap_2()
-                                    .child(
-                                        Button::new("listen-ro-pair")
-                                            .small()
-                                            .primary()
-                                            .label("Devices & Pairing")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_settings(window, cx);
-                                                if !this.pair_status.active && !this.pair_busy {
-                                                    this.start_device_pairing(cx);
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("listen-ro-settings")
-                                            .small()
-                                            .label("Open Settings")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_settings(window, cx);
-                                            })),
-                                    ),
-                            ),
-                    )
+                    col.child(read_only_channel_banner(
+                        "listen",
+                        &short_writer,
+                        "This device is read-only on the current channel",
+                        cx.listener(|this, _, window, cx| {
+                            this.open_settings(window, cx);
+                            if !this.pair_status.active && !this.pair_busy {
+                                this.start_device_pairing(cx);
+                            }
+                        }),
+                        cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
+                    ))
                 })
                 .child(
                     v_flex()
@@ -400,19 +330,8 @@ impl PearTube {
             _ => plural(listed.len(), "track", "tracks"),
         });
 
-        let header = v_flex()
-            .gap_3()
-            .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_4()
-                    .child(div().text_size(px(30.)).font_weight(FontWeight::EXTRA_BOLD).text_color(rgb(PEARL)).child("Listen"))
-                    .when(!self.is_p2p_only_metadata(), |row| {
-                        row.child(self.render_listen_mode_switch(false, cx))
-                    }),
-            )
-            .child(self.render_listen_scope_strip(&tab, cx))
+        let header = self
+            .render_listen_header(&tab, cx)
             .child(
                 h_flex()
                     .justify_between()
@@ -595,23 +514,7 @@ impl PearTube {
                         h_flex()
                             .items_center()
                             .gap_4()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .size(px(64.))
-                                    .rounded(px(14.))
-                                    .bg(linear_gradient(
-                                        140.,
-                                        linear_color_stop(rgb(BRAND), 0.0),
-                                        linear_color_stop(hsla(275. / 360., 0.62, 0.34, 1.0), 1.0),
-                                    ))
-                                    .border_1()
-                                    .border_color(optical_hairline_color())
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(Icon::new(Lucide::Heart).with_size(px(28.)).text_color(rgb(PEARL))),
-                            )
+                            .child(liked_songs_badge(64., 28., 14.))
                             .child(
                                 v_flex()
                                     .gap_1()
@@ -694,29 +597,15 @@ impl PearTube {
                                 .children(lib_albums.into_iter().map(|alb| {
                                     let ak = alb.key.clone();
                                     let cover = self.album_cover(&alb.artist, &alb.album);
-                                    v_flex()
-                                        .id(SharedString::from(format!("lfy-alb-{}", alb.key)))
-                                        .flex_none()
-                                        .w(px(156.))
-                                        .gap_2()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.open_detail(DetailView::Album(ak.clone()), cx);
-                                        }))
-                                        .child(album_sleeve_with_cover(alb.hue, alb.seed, &alb.monogram, cover, 156.))
-                                        .child(
-                                            v_flex()
-                                                .gap_0p5()
-                                                .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(rgb(INK))
-                                                        .truncate()
-                                                        .child(if alb.album.is_empty() { alb.title } else { alb.album }),
-                                                )
-                                                .child(div().text_xs().text_color(rgb(DIM)).truncate().child(alb.artist)),
-                                        )
+                                    let title = if alb.album.is_empty() { alb.title } else { alb.album };
+                                    media_poster_card(
+                                        SharedString::from(format!("lfy-alb-{}", alb.key)),
+                                        156.,
+                                        album_sleeve_with_cover(alb.hue, alb.seed, &alb.monogram, cover, 156.),
+                                        title,
+                                        Some(alb.artist),
+                                        cx.listener(move |this, _, _, cx| this.open_detail(DetailView::Album(ak.clone()), cx)),
+                                    )
                                 })),
                         ),
                 )
@@ -738,40 +627,13 @@ impl PearTube {
                                     let seed = sleeve_hash(&format!("{}|{}", alb.artist, alb.title));
                                     let cover = self.discover_thumbs.get(&alb.art_url).cloned();
                                     let artist_open = alb.artist.clone();
-                                    let sub = if alb.year.is_empty() {
-                                        alb.artist.clone()
-                                    } else {
-                                        format!("{} · {}", alb.artist, alb.year)
-                                    };
-                                    v_flex()
-                                        .id(SharedString::from(format!("lfy-dalb-{idx}")))
-                                        .flex_none()
-                                        .w(px(156.))
-                                        .gap_2()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.explore_music_artist(artist_open.clone(), window, cx);
-                                        }))
-                                        .child(album_sleeve_with_cover(
-                                            seed % 360,
-                                            seed,
-                                            &monogram(&alb.title),
-                                            cover,
-                                            156.,
-                                        ))
-                                        .child(
-                                            v_flex()
-                                                .gap_0p5()
-                                                .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(rgb(INK))
-                                                        .truncate()
-                                                        .child(alb.title),
-                                                )
-                                                .child(div().text_xs().text_color(rgb(DIM)).truncate().child(sub)),
-                                        )
+                                    let sub = if alb.year.is_empty() { alb.artist } else { format!("{} · {}", alb.artist, alb.year) };
+                                    let art = album_sleeve_with_cover(seed % 360, seed, &monogram(&alb.title), cover, 156.);
+                                    media_poster_card(
+                                        SharedString::from(format!("lfy-dalb-{idx}")),
+                                        156., art, alb.title, Some(sub),
+                                        cx.listener(move |this, _, window, cx| this.explore_music_artist(artist_open.clone(), window, cx)),
+                                    )
                                 })),
                         ),
                 )
@@ -1037,27 +899,11 @@ impl PearTube {
                                             .child(if is_local { sub } else { format!("{sub} · Stream") }),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("{id_prefix}-like-{idx}")))
-                                    .size(px(32.))
-                                    .rounded(px(99.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(hsla(0., 0., 1., 0.10)))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.toggle_like_record(rec_for_like.clone(), cx);
-                                    }))
-                                    .child(
-                                        Icon::new(Lucide::Heart)
-                                            .with_size(px(15.))
-                                            .text_color(if is_liked { rgb(BRAND_HOVER) } else { rgb(DIM) }),
-                                    ),
-                            )
+                            .child(like_heart_btn(
+                                SharedString::from(format!("{id_prefix}-like-{idx}")),
+                                32., 15., is_liked,
+                                cx.listener(move |this, _, _, cx| { this.toggle_like_record(rec_for_like.clone(), cx); }),
+                            ))
                     }))
                     .into_any_element()
             })
@@ -1133,27 +979,11 @@ impl PearTube {
                                                     .child(rec.artist),
                                             ),
                                     )
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("{id_prefix}-like-{idx}")))
-                                            .size(px(26.))
-                                            .rounded(px(99.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(hsla(0., 0., 1., 0.10)))
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.toggle_like_record(rec_like.clone(), cx);
-                                            }))
-                                            .child(
-                                                Icon::new(Lucide::Heart)
-                                                    .with_size(px(13.))
-                                                    .text_color(if is_liked { rgb(BRAND_HOVER) } else { rgb(DIM) }),
-                                            ),
-                                    ),
+                                    .child(like_heart_btn(
+                                        SharedString::from(format!("{id_prefix}-like-{idx}")),
+                                        26., 13., is_liked,
+                                        cx.listener(move |this, _, _, cx| { this.toggle_like_record(rec_like.clone(), cx); }),
+                                    )),
                             )
                     })),
             )
@@ -1194,25 +1024,16 @@ impl PearTube {
             .and_then(TrackItem::to_saved_song_record)
             .map(|r| r.id);
         let sort_pill = |id: &'static str, lbl: &'static str, target: LikedSort, cx: &mut Context<Self>| {
-            let active = self.liked_sort == target;
-            div()
-                .id(id)
-                .px_3()
-                .py_1()
-                .rounded(px(99.))
-                .bg(if active { rgb(PEARL).into() } else { Hsla::from(rgb(CARD_ELEVATED)) })
-                .border_1()
-                .border_color(if active { Hsla::from(rgb(PEARL)) } else { transparent_black() })
-                .text_xs()
-                .font_weight(if active { FontWeight::BOLD } else { FontWeight::MEDIUM })
-                .text_color(if active { rgb(PEARL_INK) } else { rgb(DIM) })
-                .cursor_pointer()
-                .hover(|s| if active { s } else { s.text_color(rgb(PEARL)) })
-                .on_click(cx.listener(move |this, _, _, cx| {
+            scope_pill(
+                id,
+                lbl,
+                self.liked_sort == target,
+                None,
+                cx.listener(move |this, _, _, cx| {
                     this.liked_sort = target;
                     cx.notify();
-                }))
-                .child(lbl)
+                }),
+            )
         };
 
         v_flex()
@@ -1229,23 +1050,7 @@ impl PearTube {
                         h_flex()
                             .items_center()
                             .gap_4()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .size(px(56.))
-                                    .rounded(px(14.))
-                                    .bg(linear_gradient(
-                                        140.,
-                                        linear_color_stop(rgb(BRAND), 0.0),
-                                        linear_color_stop(hsla(275. / 360., 0.62, 0.34, 1.0), 1.0),
-                                    ))
-                                    .border_1()
-                                    .border_color(optical_hairline_color())
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(Icon::new(Lucide::Heart).with_size(px(24.)).text_color(rgb(PEARL))),
-                            )
+                            .child(liked_songs_badge(56., 24., 14.))
                             .child(
                                 v_flex()
                                     .gap_0p5()
@@ -1489,72 +1294,60 @@ impl PearTube {
                                     .text_color(if source_badge == "On device" { rgb(ACCENT) } else { rgb(DIM) })
                                     .child(source_badge),
                             )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("liked-unlike-{idx}")))
-                                    .size(px(32.))
-                                    .rounded(px(99.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(hsla(0., 0., 1., 0.10)))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.toggle_like_record(rec_unlike.clone(), cx);
-                                    }))
-                                    .child(Icon::new(Lucide::Heart).with_size(px(15.)).text_color(rgb(BRAND_HOVER))),
-                            )
+                            .child(like_heart_btn(
+                                SharedString::from(format!("liked-unlike-{idx}")),
+                                32., 15., true,
+                                cx.listener(move |this, _, _, cx| { this.toggle_like_record(rec_unlike.clone(), cx); }),
+                            ))
                     }))
                     .into_any_element()
             })
     }
 
     fn render_listen_mode_switch(&self, discover_active: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let mode_pill = |id: &'static str, lbl: &'static str, active: bool, on_click: Box<dyn Fn(&mut PearTube, &mut Context<PearTube>)>, cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .px_3p5()
+                .py_1()
+                .rounded(px(99.))
+                .bg(if active { rgb(PEARL) } else { transparent_black().into() })
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if active { rgb(PEARL_INK) } else { rgb(DIM) })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
+                .child(lbl)
+        };
         h_flex()
             .p_1()
             .gap_1()
             .rounded(px(99.))
             .bg(rgb(CARD_ELEVATED))
-            .child(
-                div()
-                    .id("listen-mode-browse")
-                    .px_3p5()
-                    .py_1()
-                    .rounded(px(99.))
-                    .bg(if discover_active { rgb(PEARL) } else { transparent_black().into() })
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if discover_active { rgb(PEARL_INK) } else { rgb(DIM) })
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.listen_discover_mode = true;
-                        if this.discover_music.is_none() && !this.discover_music_loading {
-                            let mood = this.discover_music_mood.clone();
-                            this.load_music_discover(mood, String::new(), None, cx);
-                        }
-                        cx.notify();
-                    }))
-                    .child("Browse & Stream"),
-            )
-            .child(
-                div()
-                    .id("listen-mode-library")
-                    .px_3p5()
-                    .py_1()
-                    .rounded(px(99.))
-                    .bg(if !discover_active { rgb(PEARL) } else { transparent_black().into() })
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if !discover_active { rgb(PEARL_INK) } else { rgb(DIM) })
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.listen_discover_mode = false;
-                        cx.notify();
-                    }))
-                    .child("Your Library"),
-            )
+            .child(mode_pill(
+                "listen-mode-browse",
+                "Browse & Stream",
+                discover_active,
+                Box::new(|this, cx| {
+                    this.listen_discover_mode = true;
+                    if this.discover_music.is_none() && !this.discover_music_loading {
+                        let mood = this.discover_music_mood.clone();
+                        this.load_music_discover(mood, String::new(), None, cx);
+                    }
+                    cx.notify();
+                }),
+                cx,
+            ))
+            .child(mode_pill(
+                "listen-mode-library",
+                "Your Library",
+                !discover_active,
+                Box::new(|this, cx| {
+                    this.listen_discover_mode = false;
+                    cx.notify();
+                }),
+                cx,
+            ))
     }
 
     /// The tracks behind a view. For You has no "Saved here" switch, so it always means the whole library.
@@ -1936,28 +1729,13 @@ impl PearTube {
                 .child(div().w(px(150.)).text_xs().text_color(rgb(DIM)).truncate().child(row.album_title.clone()))
                 .child(div().w(px(120.)).text_xs().text_color(rgb(DIM)).truncate().child(quality_text))
                 .child(div().w(px(58.)).text_xs().text_color(rgb(DIM)).text_right().child(time_text))
-                .child(
-                    div()
-                        .id(SharedString::from(format!("trk-like-{idx}-{}", row.entry.key)))
-                        .w(px(32.))
-                        .h(px(28.))
-                        .rounded(px(99.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(hsla(0., 0., 1., 0.09)))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.toggle_like_row(&row_for_like, cx);
-                        }))
-                        .child(
-                            Icon::new(Lucide::Heart)
-                                .with_size(px(14.))
-                                .text_color(if is_liked { rgb(BRAND_HOVER) } else { rgb(DIM) }),
-                        ),
-                )
+                .child(like_heart_btn(
+                    SharedString::from(format!("trk-like-{idx}-{}", row.entry.key)),
+                    30., 14., is_liked,
+                    cx.listener(move |this, _, _, cx| {
+                        this.toggle_like_row(&row_for_like, cx);
+                    }),
+                ))
                 .child(
                     div()
                         .w(px(32.))
@@ -1998,17 +1776,11 @@ impl PearTube {
 
     pub fn render_album_detail(&self, album_key: &str, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(album) = self.catalog.album_by_key(album_key).cloned() else {
-            return column()
-                .py_12()
-                .gap_3()
-                .child(div().text_base().text_color(rgb(DIM)).child("This album is no longer in your library."))
-                .child(
-                    Button::new("alb-missing-back")
-                        .ghost()
-                        .label("Back")
-                        .on_click(cx.listener(|this, _, _, cx| this.close_detail(cx))),
-                )
-                .into_any_element();
+            return missing_detail_view(
+                "alb-missing-back",
+                "This album is no longer in your library.",
+                cx.listener(|this, _, _, cx| this.close_detail(cx)),
+            );
         };
 
         let tracks = TrackItem::from_album(&album);
@@ -2249,27 +2021,13 @@ impl PearTube {
                                     .when(!sub_line.is_empty(), |d| d.child(div().text_xs().text_color(rgb(DIM)).child(sub_line))),
                             )
                             .child(div().text_xs().text_color(rgb(DIM)).child(format_bytes(item.entry.size)))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("alb-trk-like-{idx}")))
-                                    .size(px(28.))
-                                    .rounded(px(99.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(hsla(0., 0., 1., 0.09)))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.toggle_like_track(&item_for_like, cx);
-                                    }))
-                                    .child(
-                                        Icon::new(Lucide::Heart)
-                                            .with_size(px(14.))
-                                            .text_color(if is_liked { rgb(BRAND_HOVER) } else { rgb(DIM) }),
-                                    ),
-                            )
+                            .child(like_heart_btn(
+                                SharedString::from(format!("alb-trk-like-{idx}")),
+                                28., 14., is_liked,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.toggle_like_track(&item_for_like, cx);
+                                }),
+                            ))
                             .child(
                                 div()
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2321,23 +2079,12 @@ impl PearTube {
                                     .pb_2()
                                     .children(more_by.into_iter().map(|other| {
                                         let ok = other.key.clone();
-                                        v_flex()
-                                            .id(SharedString::from(format!("more-by-{}", other.key)))
-                                            .flex_none()
-                                            .w(px(144.))
-                                            .gap_1p5()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.open_detail(DetailView::Album(ok.clone()), cx);
-                                            }))
-                                            .child(album_sleeve_with_cover(
-                                                other.hue,
-                                                other.seed,
-                                                &other.monogram,
-                                                self.album_cover(&other.artist, &other.album),
-                                                144.,
-                                            ))
-                                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(other.album))
+                                        let art = album_sleeve_with_cover(other.hue, other.seed, &other.monogram, self.album_cover(&other.artist, &other.album), 144.);
+                                        media_poster_card(
+                                            SharedString::from(format!("more-by-{}", other.key)),
+                                            144., art, other.album, None,
+                                            cx.listener(move |this, _, _, cx| this.open_detail(DetailView::Album(ok.clone()), cx)),
+                                        )
                                     })),
                             ),
                     )
@@ -2386,87 +2133,39 @@ impl PearTube {
         } else {
             format!("{fidelity} ▾")
         };
-        let open = self.provenance_popover_open;
-
-        v_flex()
-            .pt_1()
-            .gap_2()
-            .child(
-                h_flex()
-                    .id("alb-provenance-trigger")
-                    .items_center()
-                    .gap_1p5()
-                    .py_1()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(hsla(0., 0., 1., 0.68))
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(rgb(PEARL)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.provenance_popover_open = !this.provenance_popover_open;
-                        cx.notify();
-                    }))
-                    .child(truth_line),
-            )
-            .when(open, |col| {
-                let row = |label_txt: &'static str, val: String| {
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .gap_4()
-                        .text_xs()
-                        .child(div().text_color(rgb(DIM)).child(label_txt))
-                        .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(PEARL)).child(val))
-                };
-                col.child(
-                    v_flex()
-                        .max_w(px(360.))
-                        .p_3()
-                        .gap_2()
-                        .rounded(px(12.))
-                        .bg(rgb(CARD_ELEVATED))
-                        .border_1()
-                        .border_color(float_edge())
-                        .shadow_lg()
-                        .child(row("Origin", origin_name))
-                        .child(row(
-                            "Availability",
-                            format!(
-                                "{} of {} saved · {}",
-                                album.saved,
-                                total,
-                                format_bytes(total_bytes)
-                            ),
-                        ))
-                        .child(row(
-                            "Fidelity",
-                            if album.all_yt {
-                                "YouTube · AAC 128 kbps".to_string()
-                            } else if yt_count > 0 {
-                                format!("{} library · {} YouTube", total.saturating_sub(yt_count), yt_count)
-                            } else if album.releases > 1 {
-                                format!("Library master · {}", plural(album.releases, "release", "releases"))
-                            } else {
-                                "Library master".to_string()
-                            },
-                        )),
-                )
-            })
+        let fidelity_detail = if album.all_yt {
+            "YouTube · AAC 128 kbps".to_string()
+        } else if yt_count > 0 {
+            format!("{} library · {} YouTube", total.saturating_sub(yt_count), yt_count)
+        } else if album.releases > 1 {
+            format!("Library master · {}", plural(album.releases, "release", "releases"))
+        } else {
+            "Library master".to_string()
+        };
+        provenance_block(
+            "alb-provenance-trigger",
+            truth_line,
+            self.provenance_popover_open,
+            cx.listener(|this, _, _, cx| {
+                this.provenance_popover_open = !this.provenance_popover_open;
+                cx.notify();
+            }),
+            [
+                ("Origin", origin_name),
+                ("Availability", format!("{} of {} saved · {}", album.saved, total, format_bytes(total_bytes))),
+                ("Fidelity", fidelity_detail),
+            ],
+        )
+        .pt_1()
     }
 
     pub fn render_artist_detail(&self, artist_key: &str, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(artist) = self.catalog.artist_by_key(artist_key).cloned() else {
-            return column()
-                .py_12()
-                .gap_3()
-                .child(div().text_base().text_color(rgb(DIM)).child("This artist is no longer in your library."))
-                .child(
-                    Button::new("art-missing-back")
-                        .ghost()
-                        .label("Back")
-                        .on_click(cx.listener(|this, _, _, cx| this.close_detail(cx))),
-                )
-                .into_any_element();
+            return missing_detail_view(
+                "art-missing-back",
+                "This artist is no longer in your library.",
+                cx.listener(|this, _, _, cx| this.close_detail(cx)),
+            );
         };
 
         let albums: Vec<AlbumTile> = artist
@@ -2556,23 +2255,13 @@ impl PearTube {
                             .flex_wrap()
                             .children(albums.into_iter().map(|alb| {
                                 let ak = alb.key.clone();
-                                v_flex()
-                                    .id(SharedString::from(format!("art-alb-{}", alb.key)))
-                                    .w(px(148.))
-                                    .gap_1p5()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_detail(DetailView::Album(ak.clone()), cx);
-                                    }))
-                                    .child(album_sleeve_with_cover(
-                                        alb.hue,
-                                        alb.seed,
-                                        &alb.monogram,
-                                        self.album_cover(&alb.artist, &alb.album),
-                                        148.,
-                                    ))
-                                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(alb.album))
-                                    .child(div().text_xs().text_color(rgb(DIM)).child(plural(alb.items.len(), "track", "tracks")))
+                                let sub = plural(alb.items.len(), "track", "tracks");
+                                let art = album_sleeve_with_cover(alb.hue, alb.seed, &alb.monogram, self.album_cover(&alb.artist, &alb.album), 148.);
+                                media_poster_card(
+                                    SharedString::from(format!("art-alb-{}", alb.key)),
+                                    148., art, alb.album, Some(sub),
+                                    cx.listener(move |this, _, _, cx| this.open_detail(DetailView::Album(ak.clone()), cx)),
+                                )
                             })),
                     ),
             )
@@ -2621,27 +2310,13 @@ impl PearTube {
                                     )
                                     .child(div().w(px(200.)).text_xs().text_color(rgb(DIM)).truncate().child(item.album.clone()))
                                     .child(div().text_xs().text_color(rgb(DIM)).child(format_bytes(item.entry.size)))
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("art-trk-like-{idx}")))
-                                            .size(px(28.))
-                                            .rounded(px(99.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(hsla(0., 0., 1., 0.09)))
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.toggle_like_track(&item_for_like, cx);
-                                            }))
-                                            .child(
-                                                Icon::new(Lucide::Heart)
-                                                    .with_size(px(14.))
-                                                    .text_color(if is_liked { rgb(BRAND_HOVER) } else { rgb(DIM) }),
-                                            ),
-                                    )
+                                    .child(like_heart_btn(
+                                        SharedString::from(format!("art-trk-like-{idx}")),
+                                        28., 14., is_liked,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.toggle_like_track(&item_for_like, cx);
+                                        }),
+                                    ))
                             })),
                     )
                     .when(!show_all && all_tracks.len() > 8, |this| {

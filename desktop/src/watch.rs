@@ -20,8 +20,12 @@ use crate::external_api::{CatalogBrowseItem, ExternalSearchRequest, PlayTargetMe
 use crate::external_ui::ShelfSurface;
 use crate::home::ResumeVideo;
 use crate::list::{column, detail_column, floating_back_pill, format_bytes, grid_columns, label};
-use crate::sleeves::{CinemaHeroStage, cinema_hero_stage, held_dot, hero_primary_btn, hero_secondary_btn, hero_synopsis_el, video_art_with_poster};
-use crate::theme::{ACCENT, BRAND, BRAND_HOVER, CARD_ELEVATED, DIM, INK, PEARL, PEARL_INK, divider, float_edge};
+use crate::sleeves::{
+    CinemaHeroStage, cinema_hero_stage, held_dot, hero_primary_btn, hero_secondary_btn,
+    hero_synopsis_el, media_poster_card, missing_detail_view, provenance_block, scope_pill,
+    video_art_with_poster,
+};
+use crate::theme::{ACCENT, BRAND, BRAND_HOVER, CARD_ELEVATED, DIM, INK, PEARL, divider};
 use crate::video_queue::{VideoQueueItem, build_library_series_queue};
 
 impl PearTube {
@@ -513,15 +517,15 @@ impl PearTube {
                     d.child(div().py_12().text_center().text_color(rgb(DIM)).child("No videos match that filter."))
                 })
                 .when(!ms_combined.is_empty(), |d| {
-                    d.child(self.render_poster_grid("Your Library", &ms_combined, cx))
+                    d.child(self.render_video_grid("Your Library", &ms_combined, false, cx))
                 })
                 .when(!clips.is_empty(), |d| {
-                    d.child(self.render_clips_grid("Clips", &clips, cx))
+                    d.child(self.render_video_grid("Clips", &clips, true, cx))
                 })
             })
             .when(has_videos && *kind == WatchKind::Movies, |col| {
                 col.when(!movies.is_empty(), |d| {
-                    d.child(self.render_poster_grid("Your Movies", &movies, cx))
+                    d.child(self.render_video_grid("Your Movies", &movies, false, cx))
                 })
                 .when(p2p_only && movies.is_empty(), |d| {
                     d.child(div().py_12().text_center().text_color(rgb(DIM)).child("No movies match that filter."))
@@ -529,7 +533,7 @@ impl PearTube {
             })
             .when(has_videos && *kind == WatchKind::Series, |col| {
                 col.when(!series.is_empty(), |d| {
-                    d.child(self.render_poster_grid("Your TV Shows", &series, cx))
+                    d.child(self.render_video_grid("Your TV Shows", &series, false, cx))
                 })
                 .when(p2p_only && series.is_empty(), |d| {
                     d.child(div().py_12().text_center().text_color(rgb(DIM)).child("No series match that filter."))
@@ -548,33 +552,29 @@ impl PearTube {
         clips_len: usize,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let chip = |id: &'static str, txt: String, target: WatchKind, cx: &mut Context<Self>| {
-            let active = *kind == target;
+        let chip = |id: &'static str, txt: &'static str, target: WatchKind, cx: &mut Context<Self>| {
+            scope_pill(
+                id,
+                txt,
+                *kind == target,
+                None,
+                cx.listener(move |this, _, _, cx| this.open_room(Room::Watch(target.clone()), cx)),
+            )
+        };
+        let src_pill = |id: SharedString, label: String, active: bool, on_click: Box<dyn Fn(&mut PearTube, &mut Context<PearTube>)>, cx: &mut Context<Self>| {
             div()
                 .id(id)
-                .px_3p5()
-                .py_1p5()
+                .px_2p5()
+                .py_0p5()
                 .rounded(px(99.))
-                .bg(if active {
-                    Hsla::from(rgb(PEARL))
-                } else {
-                    Hsla::from(rgb(CARD_ELEVATED))
-                })
+                .bg(if active { Hsla::from(rgb(CARD_ELEVATED)) } else { transparent_black() })
                 .border_1()
-                .border_color(if active {
-                    Hsla::from(rgb(PEARL))
-                } else {
-                    transparent_black()
-                })
+                .border_color(if active { rgb(BRAND) } else { transparent_black().into() })
                 .text_xs()
-                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                .text_color(if active { rgb(PEARL_INK) } else { rgb(DIM) })
+                .text_color(if active { rgb(INK) } else { rgb(DIM) })
                 .cursor_pointer()
-                .hover(|s| if active { s } else { s.text_color(rgb(INK)).bg(hsla(0., 0., 1., 0.11)) })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_room(Room::Watch(target.clone()), cx);
-                }))
-                .child(txt)
+                .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
+                .child(label)
         };
         let sources = self.status.as_ref().map(|s| s.sources.clone()).unwrap_or_default();
         let has_local = all_count > 0 || movies_len > 0 || series_len > 0 || clips_len > 0;
@@ -591,13 +591,11 @@ impl PearTube {
                         h_flex()
                             .gap_2()
                             .flex_wrap()
-                            .child(chip("watch-all", "All".to_string(), WatchKind::All, cx))
-                            .child(chip("watch-movies", "Movies".to_string(), WatchKind::Movies, cx))
-                            .child(chip("watch-series", "TV Shows".to_string(), WatchKind::Series, cx))
-                            .child(chip("watch-creators", "Creators".to_string(), WatchKind::Creators, cx))
-                            .when(clips_len > 0, |row| {
-                                row.child(chip("watch-clips", "Clips".to_string(), WatchKind::Clips, cx))
-                            }),
+                            .child(chip("watch-all", "All", WatchKind::All, cx))
+                            .child(chip("watch-movies", "Movies", WatchKind::Movies, cx))
+                            .child(chip("watch-series", "TV Shows", WatchKind::Series, cx))
+                            .child(chip("watch-creators", "Creators", WatchKind::Creators, cx))
+                            .when(clips_len > 0, |row| row.child(chip("watch-clips", "Clips", WatchKind::Clips, cx))),
                     )
                     .when(has_local && *kind != WatchKind::Creators, |row| {
                         row.child(
@@ -616,25 +614,16 @@ impl PearTube {
                     h_flex()
                         .gap_1p5()
                         .flex_wrap()
-                        .child({
-                            let active = self.watch_source_filter.is_none();
-                            div()
-                                .id("watch-src-all")
-                                .px_2p5()
-                                .py_0p5()
-                                .rounded(px(99.))
-                                .bg(if active { Hsla::from(rgb(CARD_ELEVATED)) } else { transparent_black() })
-                                .border_1()
-                                .border_color(if active { rgb(BRAND) } else { transparent_black().into() })
-                                .text_xs()
-                                .text_color(if active { rgb(INK) } else { rgb(DIM) })
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.watch_source_filter = None;
-                                    cx.notify();
-                                }))
-                                .child("All channels")
-                        })
+                        .child(src_pill(
+                            "watch-src-all".into(),
+                            "All channels".into(),
+                            self.watch_source_filter.is_none(),
+                            Box::new(|this, cx| {
+                                this.watch_source_filter = None;
+                                cx.notify();
+                            }),
+                            cx,
+                        ))
                         .children(sources.iter().take(12).map(|src| {
                             let sk = src.key.clone();
                             let active = self.watch_source_filter.as_deref() == Some(src.key.as_str());
@@ -646,23 +635,17 @@ impl PearTube {
                                 let short: String = src.key.chars().take(6).collect();
                                 format!("{short}…")
                             };
-                            div()
-                                .id(SharedString::from(format!("watch-src-{}", src.key)))
-                                .px_2p5()
-                                .py_0p5()
-                                .rounded(px(99.))
-                                .bg(if active { Hsla::from(rgb(CARD_ELEVATED)) } else { transparent_black() })
-                                .border_1()
-                                .border_color(if active { rgb(BRAND) } else { transparent_black().into() })
-                                .text_xs()
-                                .text_color(if active { rgb(INK) } else { rgb(DIM) })
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                            src_pill(
+                                format!("watch-src-{}", src.key).into(),
+                                name,
+                                active,
+                                Box::new(move |this, cx| {
                                     this.watch_source_filter = Some(sk.clone());
                                     this.focus_source_bg(sk.clone(), cx);
                                     cx.notify();
-                                }))
-                                .child(name)
+                                }),
+                                cx,
+                            )
                         })),
                 )
             })
@@ -722,27 +705,18 @@ impl PearTube {
             };
             ("poster", 154., 228., b)
         };
-        v_flex()
-            .id(SharedString::from(format!("{prefix}-{}", tile.key)))
-            .w(px(card_w))
-            .gap_2()
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.open_detail(DetailView::Title(tk.clone()), cx);
-            }))
-            .child(video_art_with_poster(
-                &tile.title,
-                badge,
-                if is_clip { None } else { self.video_poster_image(tile) },
-                card_w,
-                art_h,
-            ))
-            .child(
-                v_flex()
-                    .gap_0p5()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(tile.title.clone()))
-                    .child(div().text_xs().text_color(rgb(DIM)).truncate().child(sub)),
-            )
+        let art = video_art_with_poster(
+            &tile.title,
+            badge,
+            if is_clip { None } else { self.video_poster_image(tile) },
+            card_w,
+            art_h,
+        );
+        media_poster_card(
+            SharedString::from(format!("{prefix}-{}", tile.key)),
+            card_w, art, tile.title.clone(), Some(sub),
+            cx.listener(move |this, _, _, cx| this.open_detail(DetailView::Title(tk.clone()), cx)),
+        )
     }
 
     fn render_virtual_video_grid(
@@ -802,7 +776,7 @@ impl PearTube {
             .into_any_element()
     }
 
-    fn render_poster_grid(&self, heading: &'static str, tiles: &[&VideoTile], cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_video_grid(&self, heading: &'static str, tiles: &[&VideoTile], is_clip: bool, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .gap_3()
             .child(div().text_lg().font_weight(FontWeight::BOLD).child(heading))
@@ -810,19 +784,7 @@ impl PearTube {
                 h_flex()
                     .gap_4()
                     .flex_wrap()
-                    .children(tiles.iter().map(|tile| self.render_video_card(tile, false, cx))),
-            )
-    }
-
-    fn render_clips_grid(&self, heading: &'static str, tiles: &[&VideoTile], cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .gap_3()
-            .child(div().text_lg().font_weight(FontWeight::BOLD).child(heading))
-            .child(
-                h_flex()
-                    .gap_4()
-                    .flex_wrap()
-                    .children(tiles.iter().map(|tile| self.render_video_card(tile, true, cx))),
+                    .children(tiles.iter().map(|tile| self.render_video_card(tile, is_clip, cx))),
             )
     }
 }
@@ -901,17 +863,11 @@ struct TitleActionTarget {
 impl PearTube {
     pub fn render_title_detail(&self, tile_key: &str, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(tile) = self.catalog.video_by_key(tile_key).cloned() else {
-            return column()
-                .py_12()
-                .gap_3()
-                .child(div().text_base().text_color(rgb(DIM)).child("This title is no longer in your library."))
-                .child(
-                    Button::new("vid-missing-back")
-                        .ghost()
-                        .label("Back")
-                        .on_click(cx.listener(|this, _, _, cx| this.close_detail(cx))),
-                )
-                .into_any_element();
+            return missing_detail_view(
+                "vid-missing-back",
+                "This title is no longer in your library.",
+                cx.listener(|this, _, _, cx| this.close_detail(cx)),
+            );
         };
 
         let (primary_entry, next_ep) = self.resolve_title_resume_entries(&tile);
@@ -1166,66 +1122,34 @@ impl PearTube {
             format!("{state_word} ▾")
         };
         let has_private = tile.items.iter().any(|i| i.entry.is_private);
-        let open = self.provenance_popover_open;
-
-        v_flex()
-            .gap_2()
-            .child(
-                h_flex()
-                    .id("title-provenance-trigger")
-                    .items_center()
-                    .gap_1p5()
-                    .py_1()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(hsla(0., 0., 1., 0.68))
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(rgb(PEARL)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.provenance_popover_open = !this.provenance_popover_open;
-                        cx.notify();
-                    }))
-                    .child(truth_line),
-            )
-            .when(open, |col| {
-                let row = |label_txt: &'static str, val: String| {
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .gap_4()
-                        .text_xs()
-                        .child(div().text_color(rgb(DIM)).child(label_txt))
-                        .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(PEARL)).child(val))
-                };
-                col.child(
-                    v_flex()
-                        .max_w(px(360.))
-                        .p_3()
-                        .gap_2()
-                        .rounded(px(12.))
-                        .bg(rgb(CARD_ELEVATED))
-                        .border_1()
-                        .border_color(float_edge())
-                        .shadow_lg()
-                        .child(row("Origin", origin_name))
-                        .child(row(
-                            "Cached locally",
-                            if total_bytes > 0 {
-                                format!("{} / {}", format_bytes(cached_bytes), format_bytes(total_bytes))
-                            } else {
-                                tile.state_label()
-                            },
-                        ))
-                        .child(row(
-                            "Access",
-                            if has_private {
-                                "Private channel pass".to_string()
-                            } else {
-                                format!("{} · Public swarm", plural(total_items, "file", "files"))
-                            },
-                        )),
-                )
-            })
+        provenance_block(
+            "title-provenance-trigger",
+            truth_line,
+            self.provenance_popover_open,
+            cx.listener(|this, _, _, cx| {
+                this.provenance_popover_open = !this.provenance_popover_open;
+                cx.notify();
+            }),
+            [
+                ("Origin", origin_name),
+                (
+                    "Cached locally",
+                    if total_bytes > 0 {
+                        format!("{} / {}", format_bytes(cached_bytes), format_bytes(total_bytes))
+                    } else {
+                        tile.state_label()
+                    },
+                ),
+                (
+                    "Access",
+                    if has_private {
+                        "Private channel pass".to_string()
+                    } else {
+                        format!("{} · Public swarm", plural(total_items, "file", "files"))
+                    },
+                ),
+            ],
+        )
     }
 
     fn render_title_season_pills(

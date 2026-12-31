@@ -3,7 +3,6 @@ use std::{ops::RangeInclusive, time::Duration};
 use crate::{Hsla, Pixels, Rems, Rgba};
 
 const CRITICAL_DAMPING_TOLERANCE: f32 = 1e-4;
-const DEFAULT_SPRING_EPSILON: f32 = 0.001;
 
 /// The physical parameters of a damped harmonic oscillator.
 ///
@@ -449,111 +448,6 @@ impl Interpolate for Hsla {
             a: f32::interpolate(from.a, to.a, phase),
         }
     }
-}
-
-/// Controls how a spring advances and resolves its presentation value.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SpringPlayback {
-    /// Advances toward the latest target, preserving velocity across retargets.
-    #[default]
-    Running,
-    /// Holds the current position and velocity until playback resumes.
-    Paused,
-    /// Holds the current position and discards velocity.
-    Stopped,
-    /// Snaps to the latest target and discards velocity.
-    Completed,
-    /// Returns to the initial value and discards velocity.
-    Cancelled,
-}
-
-/// A stateful spring animation targeting a value or projected path.
-#[derive(Clone, Debug)]
-pub struct SpringAnimation<T = ()> {
-    pub(crate) config: SpringConfig,
-    pub(crate) target: T,
-    pub(crate) epsilon: f32,
-    pub(crate) initial: Option<f32>,
-    pub(crate) playback: SpringPlayback,
-}
-
-impl SpringAnimation<()> {
-    /// Creates a spring animation builder.
-    pub fn new(config: SpringConfig) -> Self {
-        Self {
-            config,
-            target: (),
-            epsilon: DEFAULT_SPRING_EPSILON,
-            initial: None,
-            playback: SpringPlayback::Running,
-        }
-    }
-
-    /// Sets the value or path targeted by this spring.
-    pub fn to<T: SpringTarget>(self, target: T) -> SpringAnimation<T> {
-        let SpringAnimation {
-            config,
-            target: (),
-            epsilon,
-            initial,
-            playback,
-        } = self;
-        SpringAnimation {
-            config,
-            target,
-            epsilon,
-            initial,
-            playback,
-        }
-    }
-}
-
-impl<T> SpringAnimation<T> {
-    /// Sets the settling tolerance in the target's scalar coordinate space.
-    pub fn with_epsilon(mut self, epsilon: f32) -> Self {
-        self.epsilon = epsilon;
-        self
-    }
-
-    /// Sets how the spring advances or resolves its current value.
-    pub fn playback(mut self, playback: SpringPlayback) -> Self {
-        self.playback = playback;
-        self
-    }
-}
-
-impl<T: SpringTarget> SpringAnimation<T> {
-    /// Sets the coordinate used when this element has no prior spring state.
-    pub fn from(mut self, initial: T) -> Self {
-        self.initial = Some(initial.target());
-        self
-    }
-}
-
-/// Adapts a spring starting at zero with no velocity to GPUI's duration-based easing API.
-///
-/// The returned easing can overshoot the normalized 0..1 output range. Retargeting
-/// this duration-based form restarts the spring; use [`SpringConfig::step`] when
-/// preserving velocity matters.
-pub fn sampled_easing(config: SpringConfig, epsilon: f32) -> (Duration, impl Fn(f32) -> f32) {
-    let initial_state = SpringState {
-        position: 0.0,
-        velocity: 0.0,
-    };
-    let duration = config.settle_time(initial_state, 1.0, epsilon);
-    let duration_seconds = duration.as_secs_f32();
-
-    (duration, move |progress| {
-        if progress <= 0.0 {
-            0.0
-        } else if progress >= 1.0 {
-            1.0
-        } else {
-            config
-                .step(initial_state, 1.0, progress * duration_seconds)
-                .position
-        }
-    })
 }
 
 fn envelope_decay_start(constant: f32, linear: f32, decay: f32) -> f32 {

@@ -16,20 +16,19 @@ use cocoa::{
     },
     base::{id, nil},
     foundation::{
-        NSArray, NSAutoreleasePool, NSData, NSDictionary, NSFastEnumeration, NSInteger, NSNotFound,
+        NSArray, NSAutoreleasePool, NSDictionary, NSFastEnumeration, NSInteger, NSNotFound,
         NSOperatingSystemVersion, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, NSUInteger,
         NSUserDefaults,
     },
 };
-use dispatch2::DispatchQueue;
 use gpui::{
     AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, ExternalDragPayload,
     ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource, KeyDownEvent, Keystroke,
     Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput,
-    PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
-    SharedString, Size, SystemWindowTab, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControlArea, WindowKind, WindowParams, WindowVisibility, point, px, size,
+    PlatformInputHandler, PlatformWindow, Point, RequestFrameOptions, Size, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind, WindowParams,
+    WindowVisibility, point, px, size,
 };
 
 use core_foundation::base::{CFRelease, CFTypeRef};
@@ -37,7 +36,6 @@ use core_foundation_sys::base::CFEqual;
 use core_foundation_sys::number::{CFBooleanGetValue, CFBooleanRef};
 use core_graphics::display::{CGDirectDisplayID, CGRect};
 use ctor::ctor;
-use futures::channel::oneshot;
 use gpui_util::ResultExt;
 use objc::{
     class,
@@ -52,7 +50,7 @@ use objc2::{
     runtime::{AnyObject as Objc2Object, ProtocolObject},
 };
 use objc2_app_kit::{
-    NSAlert, NSAlertStyle, NSBeep, NSButton as Objc2NSButton, NSDraggingImageComponent,
+    NSBeep, NSButton as Objc2NSButton, NSDraggingImageComponent,
     NSDraggingImageComponentIconKey, NSDraggingItem, NSPasteboardWriting, NSTrackingArea,
     NSTrackingAreaOptions, NSView as Objc2NSView, NSWindow as Objc2NSWindow,
     NSWindowButton as Objc2NSWindowButton, NSWorkspace,
@@ -62,7 +60,6 @@ use parking_lot::Mutex;
 use raw_window_handle as rwh;
 use smallvec::SmallVec;
 use std::{
-    cell::Cell,
     ffi::{CStr, CString, c_void},
     mem,
     ops::Range,
@@ -71,7 +68,7 @@ use std::{
     ptr::{self, NonNull},
     rc::Rc,
     sync::{
-        Arc, Once, Weak,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -79,14 +76,10 @@ use std::{
 
 const WINDOW_STATE_IVAR: &str = "windowState";
 
-static RESTORES_WORKSPACE_AT_LAUNCH_DEFAULT: Once = Once::new();
-
 static mut WINDOW_CLASS: *const Class = ptr::null();
 static mut PANEL_CLASS: *const Class = ptr::null();
 static mut VIEW_CLASS: *const Class = ptr::null();
 static mut BLURRED_VIEW_CLASS: *const Class = ptr::null();
-static mut WINDOW_STATE_ARCHIVER_DELEGATE_CLASS: *const Class = ptr::null();
-static mut WINDOW_STATE_UNARCHIVER_CLASS: *const Class = ptr::null();
 
 #[allow(non_upper_case_globals)]
 const NSWindowStyleMaskNonactivatingPanel: NSWindowStyleMask =
@@ -112,12 +105,6 @@ const NSDragOperationCopy: NSDragOperation = 1;
 const NSDragOperationMove: NSDragOperation = 16;
 const NSDRAGGING_CONTEXT_OUTSIDE_APPLICATION: NSInteger = 0;
 const NSDRAGGING_CONTEXT_WITHIN_APPLICATION: NSInteger = 1;
-#[derive(PartialEq)]
-pub enum UserTabbingPreference {
-    Never,
-    Always,
-    InFullScreen,
-}
 
 #[ctor(unsafe)]
 unsafe fn build_classes() {
@@ -305,74 +292,6 @@ unsafe fn build_classes() {
             );
             decl.register()
         };
-        WINDOW_STATE_ARCHIVER_DELEGATE_CLASS = {
-            let mut decl =
-                ClassDecl::new("GPUIWindowStateArchiverDelegate", class!(NSObject)).unwrap();
-            decl.add_method(
-                sel!(archiver:willEncodeObject:),
-                window_state_archiver_will_encode_object
-                    as extern "C" fn(&Object, Sel, id, id) -> id,
-            );
-            decl.register()
-        };
-        WINDOW_STATE_UNARCHIVER_CLASS = {
-            let mut decl =
-                ClassDecl::new("GPUIWindowStateKeyedUnarchiver", class!(NSKeyedUnarchiver))
-                    .unwrap();
-            decl.add_method(
-                sel!(_windowRestorationOptions),
-                window_state_unarchiver_restoration_options as extern "C" fn(&Object, Sel) -> id,
-            );
-            decl.register()
-        };
-    }
-}
-
-// NSKeyedArchiverDelegate callback that skips objects which don't adopt `NSSecureCoding`
-// (the window itself and its NSView hierarchy), so encoding the window's restorable state
-// succeeds. AppKit still encodes the window frame and its persistent window-management
-// identifier, which is what the Space restoration on relaunch keys off.
-extern "C" fn window_state_archiver_will_encode_object(
-    _this: &Object,
-    _sel: Sel,
-    _archiver: id,
-    object: id,
-) -> id {
-    // SAFETY: `object` is whatever AppKit hands the delegate during archiving; we only send it
-    // `isKindOfClass:` with valid class arguments, which is safe for any Objective-C object.
-    unsafe {
-        if object.is_null() {
-            return object;
-        }
-        let is_view: BOOL = msg_send![object, isKindOfClass: class!(NSView)];
-        let is_window: BOOL = msg_send![object, isKindOfClass: class!(NSWindow)];
-        if is_view == YES || is_window == YES {
-            nil
-        } else {
-            object
-        }
-    }
-}
-
-// Override of the private `_windowRestorationOptions` on our NSKeyedUnarchiver subclass.
-// Returning a default-initialized `NSWindowRestorationOptions` tells AppKit to restore the
-// window to its original Space. This is the macOS 15+ path (FB15644170: the
-// `NSWindowRestoresWorkspaceAtLaunch` user default no longer works there).
-extern "C" fn window_state_unarchiver_restoration_options(_this: &Object, _sel: Sel) -> id {
-    if !is_macos_version_at_least(NSOperatingSystemVersion::new(15, 0, 0)) {
-        return nil;
-    }
-    // SAFETY: we look the class up by name and only send it `alloc`/`init`/`autorelease`, all of
-    // which have the standard `-> id` signature. Returning `nil` when the class is absent is valid.
-    unsafe {
-        match Class::get("NSWindowRestorationOptions") {
-            Some(class) => {
-                let options: id = msg_send![class, alloc];
-                let options: id = msg_send![options, init];
-                msg_send![options, autorelease]
-            }
-            None => nil,
-        }
     }
 }
 
@@ -518,31 +437,6 @@ unsafe fn build_window_class(name: &'static str, superclass: &Class) -> *const C
         decl.add_method(
             sel!(addTitlebarAccessoryViewController:),
             add_titlebar_accessory_view_controller as extern "C" fn(&Object, Sel, id),
-        );
-
-        decl.add_method(
-            sel!(moveTabToNewWindow:),
-            move_tab_to_new_window as extern "C" fn(&Object, Sel, id),
-        );
-
-        decl.add_method(
-            sel!(mergeAllWindows:),
-            merge_all_windows as extern "C" fn(&Object, Sel, id),
-        );
-
-        decl.add_method(
-            sel!(selectNextTab:),
-            select_next_tab as extern "C" fn(&Object, Sel, id),
-        );
-
-        decl.add_method(
-            sel!(selectPreviousTab:),
-            select_previous_tab as extern "C" fn(&Object, Sel, id),
-        );
-
-        decl.add_method(
-            sel!(toggleTabBar:),
-            toggle_tab_bar as extern "C" fn(&Object, Sel, id),
         );
 
         decl.register()
@@ -698,11 +592,6 @@ struct MacWindowState {
     fullscreen_restore_bounds: Bounds<Pixels>,
     is_exiting_fullscreen: bool,
     simple_fullscreen_state: Option<SimpleFullscreenState>,
-    move_tab_to_new_window_callback: Option<Box<dyn FnMut()>>,
-    merge_all_windows_callback: Option<Box<dyn FnMut()>>,
-    select_next_tab_callback: Option<Box<dyn FnMut()>>,
-    select_previous_tab_callback: Option<Box<dyn FnMut()>>,
-    toggle_tab_bar_callback: Option<Box<dyn FnMut()>>,
     activated_least_once: bool,
     closed: Arc<AtomicBool>,
     accesskit_adapter: Option<accesskit_macos::SubclassingAdapter>,
@@ -1151,11 +1040,6 @@ impl MacWindow {
                 fullscreen_restore_bounds: Bounds::default(),
                 is_exiting_fullscreen: false,
                 simple_fullscreen_state: None,
-                move_tab_to_new_window_callback: None,
-                merge_all_windows_callback: None,
-                select_next_tab_callback: None,
-                select_previous_tab_callback: None,
-                toggle_tab_bar_callback: None,
                 activated_least_once: false,
                 closed: Arc::new(AtomicBool::new(false)),
                 accesskit_adapter: None,
@@ -1270,36 +1154,6 @@ impl MacWindow {
                 }
             }
 
-            if allows_automatic_window_tabbing
-                && !main_window.is_null()
-                && main_window != native_window
-            {
-                let main_window_is_fullscreen = main_window
-                    .styleMask()
-                    .contains(NSWindowStyleMask::NSFullScreenWindowMask);
-                let user_tabbing_preference = Self::get_user_tabbing_preference()
-                    .unwrap_or(UserTabbingPreference::InFullScreen);
-                let should_add_as_tab = user_tabbing_preference == UserTabbingPreference::Always
-                    || user_tabbing_preference == UserTabbingPreference::InFullScreen
-                        && main_window_is_fullscreen;
-
-                if should_add_as_tab {
-                    let main_window_can_tab: BOOL =
-                        msg_send![main_window, respondsToSelector: sel!(addTabbedWindow:ordered:)];
-                    let main_window_visible: BOOL = msg_send![main_window, isVisible];
-
-                    if main_window_can_tab == YES && main_window_visible == YES {
-                        let _: () = msg_send![main_window, addTabbedWindow: native_window ordered: NSWindowOrderingMode::NSWindowAbove];
-
-                        // Ensure the window is visible immediately after adding the tab, since the tab bar is updated with a new entry at this point.
-                        // Note: Calling orderFront here can break fullscreen mode (makes fullscreen windows exit fullscreen), so only do this if the main window is not fullscreen.
-                        if !main_window_is_fullscreen {
-                            let _: () = msg_send![native_window, orderFront: nil];
-                        }
-                    }
-                }
-            }
-
             if focus && show {
                 native_window.makeKeyAndOrderFront_(nil);
             } else if show {
@@ -1356,33 +1210,6 @@ impl MacWindow {
             }
 
             window_handles
-        }
-    }
-
-    pub fn get_user_tabbing_preference() -> Option<UserTabbingPreference> {
-        unsafe {
-            let defaults: id = NSUserDefaults::standardUserDefaults();
-            let domain = ns_string("NSGlobalDomain");
-            let key = ns_string("AppleWindowTabbingMode");
-
-            let dict: id = msg_send![defaults, persistentDomainForName: domain];
-            let value: id = if !dict.is_null() {
-                msg_send![dict, objectForKey: key]
-            } else {
-                nil
-            };
-
-            let value_str = if !value.is_null() {
-                CStr::from_ptr(NSString::UTF8String(value)).to_string_lossy()
-            } else {
-                "".into()
-            };
-
-            match value_str.as_ref() {
-                "manual" => Some(UserTabbingPreference::Never),
-                "always" => Some(UserTabbingPreference::Always),
-                _ => Some(UserTabbingPreference::InFullScreen),
-            }
         }
     }
 }
@@ -1468,173 +1295,6 @@ impl PlatformWindow for MacWindow {
             .detach();
     }
 
-    fn merge_all_windows(&self) {
-        let native_window = self.0.lock().native_window;
-        extern "C" fn merge_windows_async(context: *mut std::ffi::c_void) {
-            unsafe {
-                let native_window = context as id;
-                let _: () = msg_send![native_window, mergeAllWindows:nil];
-            }
-        }
-
-        unsafe {
-            DispatchQueue::main()
-                .exec_async_f(native_window as *mut std::ffi::c_void, merge_windows_async);
-        }
-    }
-
-    fn move_tab_to_new_window(&self) {
-        let native_window = self.0.lock().native_window;
-        extern "C" fn move_tab_async(context: *mut std::ffi::c_void) {
-            unsafe {
-                let native_window = context as id;
-                let _: () = msg_send![native_window, moveTabToNewWindow:nil];
-                let _: () = msg_send![native_window, makeKeyAndOrderFront: nil];
-            }
-        }
-
-        unsafe {
-            DispatchQueue::main()
-                .exec_async_f(native_window as *mut std::ffi::c_void, move_tab_async);
-        }
-    }
-
-    fn toggle_window_tab_overview(&self) {
-        let native_window = self.0.lock().native_window;
-        unsafe {
-            let _: () = msg_send![native_window, toggleTabOverview:nil];
-        }
-    }
-
-    fn set_tabbing_identifier(&self, tabbing_identifier: Option<String>) {
-        let native_window = self.0.lock().native_window;
-        unsafe {
-            let allows_automatic_window_tabbing = tabbing_identifier.is_some();
-            if allows_automatic_window_tabbing {
-                let () = msg_send![class!(NSWindow), setAllowsAutomaticWindowTabbing: YES];
-            } else {
-                let () = msg_send![class!(NSWindow), setAllowsAutomaticWindowTabbing: NO];
-            }
-
-            if let Some(tabbing_identifier) = tabbing_identifier {
-                let tabbing_id = ns_string(tabbing_identifier.as_str());
-                let _: () = msg_send![native_window, setTabbingIdentifier: tabbing_id];
-            } else {
-                let _: () = msg_send![native_window, setTabbingIdentifier:nil];
-            }
-        }
-    }
-
-    fn native_window_state(&self) -> Option<Vec<u8>> {
-        let native_window = {
-            let state = self.0.lock();
-            if state.is_fullscreen() || state.simple_fullscreen_state.is_some() {
-                return None;
-            }
-            state.native_window
-        };
-        // SAFETY: `native_window` is a live `NSWindow` retained by this window's state, and the
-        // selectors below are AppKit/Foundation methods sent with their documented signatures. The
-        // archived bytes are copied into an owned `Vec` before the objects we allocated are
-        // released, so no pointer into Objective-C memory escapes this block.
-        unsafe {
-            let archiver: id = msg_send![class!(NSKeyedArchiver), alloc];
-            let archiver: id = msg_send![archiver, initRequiringSecureCoding: YES];
-            if archiver.is_null() {
-                log::warn!("failed to create an archiver for the native window state");
-                return None;
-            }
-            let delegate: id = msg_send![WINDOW_STATE_ARCHIVER_DELEGATE_CLASS, new];
-            let _: () = msg_send![archiver, setDelegate: delegate];
-            let _: () = msg_send![native_window, encodeRestorableStateWithCoder: archiver];
-            let _: () = msg_send![archiver, finishEncoding];
-            // The archiver holds a weak reference to its delegate; clear it before the delegate
-            // is released below.
-            let _: () = msg_send![archiver, setDelegate: nil];
-
-            let data: id = msg_send![archiver, encodedData];
-            let bytes = if data.is_null() {
-                ptr::null()
-            } else {
-                data.bytes() as *const u8
-            };
-            let state = if bytes.is_null() {
-                log::warn!("the archiver produced no data for the native window state");
-                None
-            } else {
-                Some(std::slice::from_raw_parts(bytes, data.length() as usize).to_vec())
-            };
-
-            let _: () = msg_send![delegate, release];
-            let _: () = msg_send![archiver, release];
-            state
-        }
-    }
-
-    fn restore_native_window_state(&self, state: &[u8]) {
-        if state.is_empty() {
-            return;
-        }
-        let native_window = self.0.lock().native_window;
-        // SAFETY: `native_window` is a live `NSWindow` retained by this window's state. The NSData,
-        // NSKeyedUnarchiver and `restoreStateWithCoder:` selectors are sent with their documented
-        // signatures, and the `NSData` only borrows `state` for the duration of this synchronous
-        // call (it is consumed before `state` could be freed).
-        unsafe {
-            let data = NSData::dataWithBytes_length_(
-                nil,
-                state.as_ptr() as *const c_void,
-                state.len() as u64,
-            );
-            if data.is_null() {
-                log::warn!(
-                    "failed to wrap {} bytes of native window state",
-                    state.len()
-                );
-                return;
-            }
-
-            // On macOS < 15 the `NSWindowRestoresWorkspaceAtLaunch` user default controls whether
-            // the window is restored to its original Space. On macOS 15+ that default is broken
-            // (FB15644170), and the `_windowRestorationOptions` override on our unarchiver subclass
-            // handles it instead.
-            if !is_macos_version_at_least(NSOperatingSystemVersion::new(15, 0, 0)) {
-                RESTORES_WORKSPACE_AT_LAUNCH_DEFAULT.call_once(|| {
-                    let defaults: id = NSUserDefaults::standardUserDefaults();
-                    let key = ns_string("NSWindowRestoresWorkspaceAtLaunch");
-                    let yes_value: id = msg_send![class!(NSNumber), numberWithBool: YES];
-                    let dict: id = msg_send![
-                        class!(NSDictionary),
-                        dictionaryWithObject: yes_value
-                        forKey: key
-                    ];
-                    let _: () = msg_send![defaults, registerDefaults: dict];
-                });
-            }
-
-            let unarchiver: id = msg_send![WINDOW_STATE_UNARCHIVER_CLASS, alloc];
-            let mut error: id = nil;
-            let unarchiver: id =
-                msg_send![unarchiver, initForReadingFromData: data error: &mut error];
-            if unarchiver.is_null() {
-                log::warn!(
-                    "failed to unarchive the native window state: {}",
-                    ns_error_description(error)
-                );
-                return;
-            }
-            let _: () = msg_send![native_window, restoreStateWithCoder: unarchiver];
-            let error: id = msg_send![unarchiver, error];
-            if !error.is_null() {
-                log::warn!(
-                    "failed to restore the native window state: {}",
-                    ns_error_description(error)
-                );
-            }
-            let _: () = msg_send![unarchiver, release];
-        }
-    }
-
     fn set_traffic_light_position(&self, position: Point<Pixels>) {
         let mut state = self.0.lock();
         state.traffic_light_position = Some(position);
@@ -1714,90 +1374,6 @@ impl PlatformWindow for MacWindow {
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
         self.0.as_ref().lock().input_handler.take()
-    }
-
-    fn prompt(
-        &self,
-        level: PromptLevel,
-        msg: &str,
-        detail: Option<&str>,
-        answers: &[PromptButton],
-    ) -> Option<oneshot::Receiver<usize>> {
-        use objc2_foundation::{NSInteger, NSString};
-
-        // NSAlert's first button keeps Return and Cancel keeps Escape, but the keyboard
-        // focus (and therefore Space) defaults to Cancel, leaving the middle button of
-        // prompts like "Save / Don't Save / Cancel" unreachable from the keyboard. Move
-        // the initial focus onto the last non-cancel, non-default button instead.
-        let initial_focus_ix = answers
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, label)| !label.is_cancel())
-            .map(|(ix, _)| ix)
-            .filter(|&ix| ix > 0);
-
-        let alert = NSAlert::new(self.1);
-        alert.setAlertStyle(match level {
-            PromptLevel::Critical => NSAlertStyle::Critical,
-            PromptLevel::Warning => NSAlertStyle::Warning,
-            PromptLevel::Info => NSAlertStyle::Informational,
-        });
-        let message = NSString::from_str(msg);
-        alert.setMessageText(message.as_ref());
-
-        if let Some(detail) = detail {
-            let detail_text = NSString::from_str(detail);
-            alert.setInformativeText(detail_text.as_ref());
-        }
-
-        let mut initial_focus_button: Option<Retained<Objc2NSButton>> = None;
-        for (ix, answer) in answers.iter().enumerate() {
-            let title = NSString::from_str(answer.label());
-            let button = alert.addButtonWithTitle(&title);
-            button.setTag(ix as NSInteger);
-
-            if answer.is_cancel() {
-                if let Some(key) = core::char::from_u32(crate::events::ESCAPE_KEY as u32) {
-                    let key = NSString::from_str(&key.to_string());
-                    button.setKeyEquivalent(&key);
-                }
-            } else if Some(ix) == initial_focus_ix {
-                initial_focus_button = Some(button);
-            }
-        }
-
-        if let Some(button) = initial_focus_button {
-            alert.window().setInitialFirstResponder(Some(&button));
-        }
-
-        let (done_tx, done_rx) = oneshot::channel();
-        let done_tx = Cell::new(Some(done_tx));
-
-        let block = RcBlock::new(move |answer: NSInteger| {
-            if let Some(done_tx) = done_tx.take() {
-                let _ = done_tx.send(answer.try_into().unwrap());
-            }
-        });
-
-        let lock = self.0.lock();
-        let native_window = lock.native_window;
-        let closed = lock.closed.clone();
-        let executor = lock.foreground_executor.clone();
-        executor
-            .spawn(async move {
-                if !closed.load(Ordering::Acquire) {
-                    // SAFETY: `native_window` is an Objective-C `NSWindow` pointer
-                    // owned by the platform window; bridge it into objc2.
-                    let sheet_window: &Objc2NSWindow =
-                        unsafe { &*(native_window as *const Objc2NSWindow) };
-
-                    alert.beginSheetModalForWindow_completionHandler(sheet_window, Some(&block));
-                }
-            })
-            .detach();
-
-        Some(done_rx)
     }
 
     fn activate(&self) {
@@ -2075,62 +1651,6 @@ impl PlatformWindow for MacWindow {
 
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
         self.0.lock().appearance_changed_callback = Some(callback);
-    }
-
-    fn tabbed_windows(&self) -> Option<Vec<SystemWindowTab>> {
-        unsafe {
-            let windows: id = msg_send![self.0.lock().native_window, tabbedWindows];
-            if windows.is_null() {
-                return None;
-            }
-
-            let count: NSUInteger = msg_send![windows, count];
-            let mut result = Vec::new();
-            for i in 0..count {
-                let window: id = msg_send![windows, objectAtIndex:i];
-                if msg_send![window, isKindOfClass: WINDOW_CLASS] {
-                    let handle = get_window_state(&*window).lock().handle;
-                    let title: id = msg_send![window, title];
-                    let title = SharedString::from(title.to_str().to_string());
-
-                    result.push(SystemWindowTab::new(title, handle));
-                }
-            }
-
-            Some(result)
-        }
-    }
-
-    fn tab_bar_visible(&self) -> bool {
-        unsafe {
-            let tab_group: id = msg_send![self.0.lock().native_window, tabGroup];
-            if tab_group.is_null() {
-                false
-            } else {
-                let tab_bar_visible: BOOL = msg_send![tab_group, isTabBarVisible];
-                tab_bar_visible == YES
-            }
-        }
-    }
-
-    fn on_move_tab_to_new_window(&self, callback: Box<dyn FnMut()>) {
-        self.0.as_ref().lock().move_tab_to_new_window_callback = Some(callback);
-    }
-
-    fn on_merge_all_windows(&self, callback: Box<dyn FnMut()>) {
-        self.0.as_ref().lock().merge_all_windows_callback = Some(callback);
-    }
-
-    fn on_select_next_tab(&self, callback: Box<dyn FnMut()>) {
-        self.0.as_ref().lock().select_next_tab_callback = Some(callback);
-    }
-
-    fn on_select_previous_tab(&self, callback: Box<dyn FnMut()>) {
-        self.0.as_ref().lock().select_previous_tab_callback = Some(callback);
-    }
-
-    fn on_toggle_tab_bar(&self, callback: Box<dyn FnMut()>) {
-        self.0.as_ref().lock().toggle_tab_bar_callback = Some(callback);
     }
 
     fn frame_waker(&self) -> Option<std::rc::Rc<dyn Fn()>> {
@@ -3097,16 +2617,6 @@ pub(crate) fn is_macos_version_at_least(version: NSOperatingSystemVersion) -> bo
     unsafe { NSProcessInfo::processInfo(nil).isOperatingSystemAtLeastVersion(version) }
 }
 
-fn ns_error_description(error: id) -> String {
-    if error.is_null() {
-        return "unknown error".to_owned();
-    }
-    unsafe {
-        let description: id = msg_send![error, localizedDescription];
-        description.to_str().to_owned()
-    }
-}
-
 extern "C" fn window_did_move(this: &Object, _: Sel, _: id) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
@@ -3924,69 +3434,5 @@ extern "C" fn add_titlebar_accessory_view_controller(this: &Object, _: Sel, view
         let mut frame: NSRect = msg_send![accessory_view, frame];
         frame.size.height = 0.0;
         let _: () = msg_send![accessory_view, setFrame: frame];
-    }
-}
-
-extern "C" fn move_tab_to_new_window(this: &Object, _: Sel, _: id) {
-    unsafe {
-        let _: () = msg_send![super(this, class!(NSWindow)), moveTabToNewWindow:nil];
-
-        let window_state = get_window_state(this);
-        let mut lock = window_state.as_ref().lock();
-        if let Some(mut callback) = lock.move_tab_to_new_window_callback.take() {
-            drop(lock);
-            callback();
-            window_state.lock().move_tab_to_new_window_callback = Some(callback);
-        }
-    }
-}
-
-extern "C" fn merge_all_windows(this: &Object, _: Sel, _: id) {
-    unsafe {
-        let _: () = msg_send![super(this, class!(NSWindow)), mergeAllWindows:nil];
-
-        let window_state = get_window_state(this);
-        let mut lock = window_state.as_ref().lock();
-        if let Some(mut callback) = lock.merge_all_windows_callback.take() {
-            drop(lock);
-            callback();
-            window_state.lock().merge_all_windows_callback = Some(callback);
-        }
-    }
-}
-
-extern "C" fn select_next_tab(this: &Object, _sel: Sel, _id: id) {
-    let window_state = unsafe { get_window_state(this) };
-    let mut lock = window_state.as_ref().lock();
-    if let Some(mut callback) = lock.select_next_tab_callback.take() {
-        drop(lock);
-        callback();
-        window_state.lock().select_next_tab_callback = Some(callback);
-    }
-}
-
-extern "C" fn select_previous_tab(this: &Object, _sel: Sel, _id: id) {
-    let window_state = unsafe { get_window_state(this) };
-    let mut lock = window_state.as_ref().lock();
-    if let Some(mut callback) = lock.select_previous_tab_callback.take() {
-        drop(lock);
-        callback();
-        window_state.lock().select_previous_tab_callback = Some(callback);
-    }
-}
-
-extern "C" fn toggle_tab_bar(this: &Object, _sel: Sel, _id: id) {
-    unsafe {
-        let _: () = msg_send![super(this, class!(NSWindow)), toggleTabBar:nil];
-
-        let window_state = get_window_state(this);
-        let mut lock = window_state.as_ref().lock();
-        lock.move_traffic_light();
-
-        if let Some(mut callback) = lock.toggle_tab_bar_callback.take() {
-            drop(lock);
-            callback();
-            window_state.lock().toggle_tab_bar_callback = Some(callback);
-        }
     }
 }

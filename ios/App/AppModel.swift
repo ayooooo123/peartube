@@ -984,29 +984,6 @@ final class AppModel: ObservableObject {
         return tile.firstEntry
     }
 
-    func pickSurpriseVideo(excluding excludedTileKey: String? = nil, from poolSource: [LibraryTile]? = nil) -> LibraryTile? {
-        let base = (poolSource ?? catalog.allVideos).filter { tile in
-            guard let entry = primaryEntry(for: tile) else { return false }
-            return entry.playable
-        }
-        guard !base.isEmpty else { return nil }
-        let candidates = base.filter { $0.key != excludedTileKey }
-        let usable = candidates.isEmpty ? base : candidates
-        func isUnwatched(_ tile: LibraryTile) -> Bool {
-            !tile.items.contains { (history[$0.entry.key]?.positionMs ?? 0) > 0 }
-        }
-        func isSaved(_ tile: LibraryTile) -> Bool {
-            tile.isFullySaved || tile.saved > 0
-        }
-        let savedUnwatched = usable.filter { isSaved($0) && isUnwatched($0) }
-        if let pick = savedUnwatched.randomElement() { return pick }
-        let anyUnwatched = usable.filter { isUnwatched($0) }
-        if let pick = anyUnwatched.randomElement() { return pick }
-        let anySaved = usable.filter { isSaved($0) }
-        if let pick = anySaved.randomElement() { return pick }
-        return usable.randomElement()
-    }
-
     func openSearch(query text: String? = nil, askRelays: Bool = false) {
         room = .search
         if let text {

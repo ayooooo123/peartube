@@ -1394,15 +1394,6 @@ struct ExternalProvidersSettingsSection: View {
         (privateRoutingDraft ?? false) || model.settings.privateRouting || model.status.flag("privateRouting")
     }
 
-    private var torrentModeLabel: String {
-        switch cfg.capabilities.torrent.mode {
-        case "embedded": return "Embedded"
-        case "http-engine": return "HTTP Engine"
-        case "disabled": return "Disabled"
-        default: return cfg.capabilities.torrent.available ? "Embedded" : "Disabled"
-        }
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 26) {
             if let msg = model.externalConfigMessage, !msg.isEmpty {

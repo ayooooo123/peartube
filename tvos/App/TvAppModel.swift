@@ -72,7 +72,6 @@ struct TvStagePreview: Hashable {
     var description: String = ""
     var backdropUrl: String = ""
     var fallbackPosterUrl: String = ""
-    var logoUrl: String = ""
     var seed: Int = 7
     var badge: String = ""
 }
@@ -1664,24 +1663,7 @@ final class TvAppModel: ObservableObject {
         videoPresentation.start(sessionID: session.id)
         musicPlayer.stop()
         showSourcesSheet = false
-        recordRecentWatch(
-            TvRecentWatchItem(
-                id: session.recentWatchId,
-                kind: session.kind,
-                title: session.title,
-                subtitle: session.subtitle,
-                imdbId: session.imdbId,
-                mediaType: session.mediaType,
-                entryKey: session.entryKey,
-                backdropUrl: session.backdropUrl,
-                year: session.year,
-                season: session.season,
-                episode: session.episode,
-                positionMs: session.startPositionMs,
-                durationMs: 0,
-                watchedAtMs: Int64(Date().timeIntervalSince1970 * 1000.0)
-            )
-        )
+        recordRecentWatch(makeRecentWatch(session: session, positionMs: session.startPositionMs, durationMs: 0))
         activePlayback = session
     }
 
@@ -1696,23 +1678,25 @@ final class TvAppModel: ObservableObject {
             furthestPositions = furthest
             saveFurthestPositions(furthest)
         }
-        recordRecentWatch(
-            TvRecentWatchItem(
-                id: session.recentWatchId,
-                kind: session.kind,
-                title: session.title,
-                subtitle: session.subtitle,
-                imdbId: session.imdbId,
-                mediaType: session.mediaType,
-                entryKey: session.entryKey,
-                backdropUrl: session.backdropUrl,
-                year: session.year,
-                season: session.season,
-                episode: session.episode,
-                positionMs: max(0, positionMs),
-                durationMs: max(0, durationMs),
-                watchedAtMs: Int64(Date().timeIntervalSince1970 * 1000.0)
-            )
+        recordRecentWatch(makeRecentWatch(session: session, positionMs: max(0, positionMs), durationMs: max(0, durationMs)))
+    }
+
+    private func makeRecentWatch(session: TvPlaybackSession, positionMs: Int64, durationMs: Int64) -> TvRecentWatchItem {
+        TvRecentWatchItem(
+            id: session.recentWatchId,
+            kind: session.kind,
+            title: session.title,
+            subtitle: session.subtitle,
+            imdbId: session.imdbId,
+            mediaType: session.mediaType,
+            entryKey: session.entryKey,
+            backdropUrl: session.backdropUrl,
+            year: session.year,
+            season: session.season,
+            episode: session.episode,
+            positionMs: positionMs,
+            durationMs: durationMs,
+            watchedAtMs: Int64(Date().timeIntervalSince1970 * 1000.0)
         )
     }
 

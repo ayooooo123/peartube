@@ -704,10 +704,6 @@ struct SourceSearchResponse: Decodable {
     var grouped: [String: [SourceCandidate]]
     var errors: [String: String]
 
-    var totalResults: Int {
-        grouped.values.reduce(0) { $0 + $1.count }
-    }
-
     func results(for source: MediaSourceKind) -> [SourceCandidate] {
         grouped[source.rawValue] ?? []
     }

@@ -12,6 +12,44 @@ private func watchTitleHue(_ title: String) -> Int {
     Int(CatalogText.sleeveHash(title) % 360)
 }
 
+private struct DiscoverVideoThumbnail: View {
+    @ObservedObject var model: AppModel
+    let item: DiscoverItem
+    let width: CGFloat
+    let height: CGFloat
+    let cornerRadius: CGFloat
+    var badgeHPadding: CGFloat = 4
+    var badgeVPadding: CGFloat = 1
+    var badgeOuterPadding: CGFloat = 4
+
+    var body: some View {
+        ZStack(alignment: .bottomTrailing) {
+            if let url = model.discoverImageURL(item.thumbnail) {
+                AsyncImage(url: url) { phase in
+                    if case .success(let img) = phase {
+                        img.resizable().scaledToFill()
+                    } else {
+                        PTColor.raised
+                    }
+                }
+            } else {
+                PTColor.raised
+            }
+            if let dur = item.durationText {
+                Text(dur)
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(PTColor.ink)
+                    .padding(.horizontal, badgeHPadding)
+                    .padding(.vertical, badgeVPadding)
+                    .background(PTColor.bg.opacity(0.84), in: RoundedRectangle(cornerRadius: 4))
+                    .padding(badgeOuterPadding)
+            }
+        }
+        .frame(width: width, height: height)
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+    }
+}
+
 @MainActor
 struct WatchScreen: View {
     @ObservedObject var model: AppModel
@@ -664,30 +702,7 @@ struct WatchScreen: View {
                 Task { await model.playDiscoverItem(item) }
             } label: {
                 HStack(spacing: 12) {
-                    ZStack(alignment: .bottomTrailing) {
-                        if let url = model.discoverImageURL(item.thumbnail) {
-                            AsyncImage(url: url) { phase in
-                                if case .success(let img) = phase {
-                                    img.resizable().scaledToFill()
-                                } else {
-                                    PTColor.raised
-                                }
-                            }
-                        } else {
-                            PTColor.raised
-                        }
-                        if let dur = item.durationText {
-                            Text(dur)
-                                .font(.caption2.monospacedDigit().weight(.semibold))
-                                .foregroundStyle(PTColor.ink)
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1)
-                                .background(PTColor.bg.opacity(0.84), in: RoundedRectangle(cornerRadius: 4))
-                                .padding(4)
-                        }
-                    }
-                    .frame(width: 96, height: 54)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    DiscoverVideoThumbnail(model: model, item: item, width: 96, height: 54, cornerRadius: 8)
 
                     VStack(alignment: .leading, spacing: 3) {
                         Text(item.title)
@@ -873,30 +888,16 @@ struct WatchScreen: View {
                                         Task { await model.playDiscoverItem(item) }
                                     } label: {
                                         VStack(alignment: .leading, spacing: 6) {
-                                            ZStack(alignment: .bottomTrailing) {
-                                                if let url = model.discoverImageURL(item.thumbnail) {
-                                                    AsyncImage(url: url) { phase in
-                                                        if case .success(let img) = phase {
-                                                            img.resizable().scaledToFill()
-                                                        } else {
-                                                            PTColor.raised
-                                                        }
-                                                    }
-                                                } else {
-                                                    PTColor.raised
-                                                }
-                                                if let dur = item.durationText {
-                                                    Text(dur)
-                                                        .font(.caption2.monospacedDigit().weight(.semibold))
-                                                        .foregroundStyle(PTColor.ink)
-                                                        .padding(.horizontal, 5)
-                                                        .padding(.vertical, 2)
-                                                        .background(PTColor.bg.opacity(0.84), in: RoundedRectangle(cornerRadius: 4))
-                                                        .padding(6)
-                                                }
-                                            }
-                                            .frame(width: 210, height: 118)
-                                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                                            DiscoverVideoThumbnail(
+                                                model: model,
+                                                item: item,
+                                                width: 210,
+                                                height: 118,
+                                                cornerRadius: 10,
+                                                badgeHPadding: 5,
+                                                badgeVPadding: 2,
+                                                badgeOuterPadding: 6
+                                            )
 
                                             Text(item.title)
                                                 .font(.caption.weight(.semibold))
@@ -1882,30 +1883,7 @@ struct CreatorChannelScreen: View {
                 Task { await model.playDiscoverItem(item) }
             } label: {
                 HStack(spacing: 12) {
-                    ZStack(alignment: .bottomTrailing) {
-                        if let url = model.discoverImageURL(item.thumbnail) {
-                            AsyncImage(url: url) { phase in
-                                if case .success(let img) = phase {
-                                    img.resizable().scaledToFill()
-                                } else {
-                                    PTColor.raised
-                                }
-                            }
-                        } else {
-                            PTColor.raised
-                        }
-                        if let dur = item.durationText {
-                            Text(dur)
-                                .font(.caption2.monospacedDigit().weight(.semibold))
-                                .foregroundStyle(PTColor.ink)
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1)
-                                .background(PTColor.bg.opacity(0.84), in: RoundedRectangle(cornerRadius: 4))
-                                .padding(4)
-                        }
-                    }
-                    .frame(width: 104, height: 58)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    DiscoverVideoThumbnail(model: model, item: item, width: 104, height: 58, cornerRadius: 8)
 
                     VStack(alignment: .leading, spacing: 3) {
                         Text(item.title)

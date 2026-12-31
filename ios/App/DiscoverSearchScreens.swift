@@ -2325,12 +2325,21 @@ struct SearchScreen: View {
         return parts.joined(separator: " · ")
     }
 
-    private func youtubeCard(_ item: SourceCandidate) -> some View {
-        let state = model.saveStates[item.id] ?? .idle
-        return VStack(alignment: .leading, spacing: 4) {
+    private func mediaSourceCard<MenuContent: View>(
+        _ item: SourceCandidate,
+        source: MediaSourceKind,
+        label: String,
+        audioOnly: Bool,
+        playId: String,
+        saveId: String,
+        state: InlineSaveState,
+        @ViewBuilder menuItems: () -> MenuContent,
+        @ViewBuilder errorLines: () -> some View
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 12) {
                 Button {
-                    Task { await model.playSourceCandidate(item, source: .youtube, audioOnly: false) }
+                    Task { await model.playSourceCandidate(item, source: source, audioOnly: audioOnly) }
                 } label: {
                     HStack(spacing: 12) {
                         sourceThumb(item.thumbnail)
@@ -2340,7 +2349,7 @@ struct SearchScreen: View {
                                 .foregroundStyle(PTColor.ink)
                                 .lineLimit(2)
                                 .multilineTextAlignment(.leading)
-                            Text(mediaMetaLine(author: item.displayAuthor, duration: item.length, extra: "YouTube"))
+                            Text(mediaMetaLine(author: item.displayAuthor, duration: item.length, extra: label))
                                 .font(.caption)
                                 .foregroundStyle(PTColor.dim)
                                 .lineLimit(1)
@@ -2352,128 +2361,81 @@ struct SearchScreen: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(model.externalPlayBusy)
-                .accessibilityIdentifier("source.youtube.play.\(item.videoId ?? item.id)")
+                .accessibilityIdentifier(playId)
 
                 Menu {
                     Button("Play now", systemImage: "play.fill") {
-                        Task { await model.playSourceCandidate(item, source: .youtube, audioOnly: false) }
+                        Task { await model.playSourceCandidate(item, source: source, audioOnly: audioOnly) }
                     }
-                    Button(state == .saving ? "Saving…" : "Save to library", systemImage: "arrow.down.circle") {
-                        Task { await model.mirrorYouTubeTrack(item) }
-                    }
-                    .disabled(state == .saving)
+                    menuItems()
                 } label: {
                     rowTrailingIcon(state: state)
                 }
                 .accessibilityLabel("Options for \(item.title)")
-                .accessibilityIdentifier("source.youtube.save.\(item.videoId ?? item.id)")
+                .accessibilityIdentifier(saveId)
             }
-            inlineErrorView(state)
+            errorLines()
             PTDivider()
         }
     }
 
+    private func youtubeCard(_ item: SourceCandidate) -> some View {
+        let state = model.saveStates[item.id] ?? .idle
+        return mediaSourceCard(
+            item, source: .youtube, label: "YouTube", audioOnly: false,
+            playId: "source.youtube.play.\(item.videoId ?? item.id)",
+            saveId: "source.youtube.save.\(item.videoId ?? item.id)",
+            state: state,
+            menuItems: {
+                Button(state == .saving ? "Saving…" : "Save to library", systemImage: "arrow.down.circle") {
+                    Task { await model.mirrorYouTubeTrack(item) }
+                }
+                .disabled(state == .saving)
+            },
+            errorLines: { inlineErrorView(state) }
+        )
+    }
+
     private func soundcloudCard(_ item: SourceCandidate) -> some View {
         let state = model.saveStates[item.id] ?? .idle
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 12) {
-                Button {
-                    Task { await model.playSourceCandidate(item, source: .soundcloud, audioOnly: true) }
-                } label: {
-                    HStack(spacing: 12) {
-                        sourceThumb(item.thumbnail)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(item.title)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(PTColor.ink)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                            Text(mediaMetaLine(author: item.displayAuthor, duration: item.length, extra: "SoundCloud"))
-                                .font(.caption)
-                                .foregroundStyle(PTColor.dim)
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 4)
-                    }
-                    .padding(.vertical, 6)
-                    .contentShape(Rectangle())
+        return mediaSourceCard(
+            item, source: .soundcloud, label: "SoundCloud", audioOnly: true,
+            playId: "source.soundcloud.play.\(item.trackId ?? item.id)",
+            saveId: "source.soundcloud.save.\(item.trackId ?? item.id)",
+            state: state,
+            menuItems: {
+                Button(state == .saving ? "Saving…" : "Save to library", systemImage: "arrow.down.circle") {
+                    Task { await model.mirrorSoundCloudTrack(item) }
                 }
-                .buttonStyle(.plain)
-                .disabled(model.externalPlayBusy)
-                .accessibilityIdentifier("source.soundcloud.play.\(item.trackId ?? item.id)")
-
-                Menu {
-                    Button("Play now", systemImage: "play.fill") {
-                        Task { await model.playSourceCandidate(item, source: .soundcloud, audioOnly: true) }
-                    }
-                    Button(state == .saving ? "Saving…" : "Save to library", systemImage: "arrow.down.circle") {
-                        Task { await model.mirrorSoundCloudTrack(item) }
-                    }
-                    .disabled(state == .saving)
-                } label: {
-                    rowTrailingIcon(state: state)
-                }
-                .accessibilityLabel("Options for \(item.title)")
-                .accessibilityIdentifier("source.soundcloud.save.\(item.trackId ?? item.id)")
-            }
-            inlineErrorView(state)
-            PTDivider()
-        }
+                .disabled(state == .saving)
+            },
+            errorLines: { inlineErrorView(state) }
+        )
     }
 
     private func rumbleCard(_ item: SourceCandidate) -> some View {
         let videoState = model.saveStates["\(item.id):video"] ?? .idle
         let audioState = model.saveStates["\(item.id):audio"] ?? .idle
-        let displayState: InlineSaveState = videoState != .idle ? videoState : audioState
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 12) {
-                Button {
-                    Task { await model.playSourceCandidate(item, source: .rumble, audioOnly: false) }
-                } label: {
-                    HStack(spacing: 12) {
-                        sourceThumb(item.thumbnail)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(item.title)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(PTColor.ink)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                            Text(mediaMetaLine(author: item.displayAuthor, duration: item.length, extra: "Rumble"))
-                                .font(.caption)
-                                .foregroundStyle(PTColor.dim)
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 4)
-                    }
-                    .padding(.vertical, 6)
-                    .contentShape(Rectangle())
+        return mediaSourceCard(
+            item, source: .rumble, label: "Rumble", audioOnly: false,
+            playId: "source.rumble.play.\(item.rumbleId ?? item.id)",
+            saveId: "source.rumble.saveVideo.\(item.rumbleId ?? item.id)",
+            state: videoState != .idle ? videoState : audioState,
+            menuItems: {
+                Button("Save video", systemImage: "film") {
+                    Task { await model.mirrorRumbleItem(item, audio: false) }
                 }
-                .buttonStyle(.plain)
-                .disabled(model.externalPlayBusy)
-                .accessibilityIdentifier("source.rumble.play.\(item.rumbleId ?? item.id)")
-
-                Menu {
-                    Button("Play now", systemImage: "play.fill") {
-                        Task { await model.playSourceCandidate(item, source: .rumble, audioOnly: false) }
-                    }
-                    Button("Save video", systemImage: "film") {
-                        Task { await model.mirrorRumbleItem(item, audio: false) }
-                    }
-                    .disabled(videoState == .saving)
-                    Button("Save audio", systemImage: "music.note") {
-                        Task { await model.mirrorRumbleItem(item, audio: true) }
-                    }
-                    .disabled(audioState == .saving)
-                } label: {
-                    rowTrailingIcon(state: displayState)
+                .disabled(videoState == .saving)
+                Button("Save audio", systemImage: "music.note") {
+                    Task { await model.mirrorRumbleItem(item, audio: true) }
                 }
-                .accessibilityLabel("Options for \(item.title)")
-                .accessibilityIdentifier("source.rumble.saveVideo.\(item.rumbleId ?? item.id)")
+                .disabled(audioState == .saving)
+            },
+            errorLines: {
+                inlineErrorView(videoState)
+                inlineErrorView(audioState)
             }
-            inlineErrorView(videoState)
-            inlineErrorView(audioState)
-            PTDivider()
-        }
+        )
     }
 
     @ViewBuilder

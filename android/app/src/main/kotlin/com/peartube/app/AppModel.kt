@@ -10298,21 +10298,15 @@ class AppModel(private val app: Application) {
         scope.launch {
             try {
                 oneLink { }
-                val localOwn = localOwnPublishedEntries()
-                val ask = localOwn.isNotEmpty() || holdsLocalItems()
-                val res = worker.pairJoin(
-                    uriOrCode = trimmed,
-                    deviceName = deviceName,
-                    applyNow = !ask,
-                )
+                // The approval can take minutes, so the claim and the question both come after it.
+                val res = worker.pairJoin(uriOrCode = trimmed, deviceName = deviceName, applyNow = false)
                 if (!res.paired || !res.hasSecret) {
                     pairError.value = "Pairing did not complete."
                     return@launch
                 }
                 val seed = res.masterSeed
                 val legacyPhrase = if (seed.isBlank()) res.mnemonic else ""
-                val currentChannel = status.value?.channel.orEmpty()
-                if (ask && (res.channelKey.isBlank() || res.channelKey != currentChannel || linkAnswer.declined)) {
+                if (mustAsk(res.channelKey)) {
                     pendingLocalMigration.value = PendingLocalMigration(
                         masterSeed = seed,
                         mnemonic = legacyPhrase,
@@ -10320,8 +10314,8 @@ class AppModel(private val app: Application) {
                         accountKey = res.accountKey,
                         inviterName = res.inviterName,
                         deviceName = deviceName,
-                        localChannelKey = currentChannel,
-                        localEntryCount = localOwn.size,
+                        localChannelKey = status.value?.channel.orEmpty(),
+                        localEntryCount = localOwnPublishedEntries().size,
                     )
                     showLinkDeviceSheet.value = false
                     return@launch
@@ -10333,6 +10327,7 @@ class AppModel(private val app: Application) {
                     deviceName = deviceName,
                     importLocalChannelKey = null,
                     migrateLocalPersonalState = true,
+                    asked = false,
                     activity = activity,
                 )
             } catch (e: Exception) {
@@ -10360,15 +10355,14 @@ class AppModel(private val app: Application) {
         scope.launch {
             try {
                 oneLink { }
-                val localOwn = localOwnPublishedEntries()
-                if (localOwn.isNotEmpty() || holdsLocalItems()) {
+                if (mustAsk("")) {
                     pendingLocalMigration.value = PendingLocalMigration(
                         masterSeed = "",
                         mnemonic = cleaned,
                         channelKey = "",
                         deviceName = deviceName,
                         localChannelKey = status.value?.channel.orEmpty(),
-                        localEntryCount = localOwn.size,
+                        localEntryCount = localOwnPublishedEntries().size,
                     )
                     showLinkDeviceSheet.value = false
                     return@launch
@@ -10380,6 +10374,7 @@ class AppModel(private val app: Application) {
                     deviceName = deviceName,
                     importLocalChannelKey = null,
                     migrateLocalPersonalState = true,
+                    asked = false,
                     activity = activity,
                 )
             } catch (e: Exception) {
@@ -10404,6 +10399,7 @@ class AppModel(private val app: Application) {
                     deviceName = pending.deviceName.ifBlank { defaultDeviceName() },
                     importLocalChannelKey = pending.localChannelKey.takeIf { importLocalItems && pending.localEntryCount > 0 && it.isNotBlank() },
                     migrateLocalPersonalState = importLocalItems,
+                    asked = true,
                     activity = activity,
                 )
             } catch (e: Exception) {
@@ -10427,6 +10423,10 @@ class AppModel(private val app: Application) {
         watchHistory.value.isNotEmpty() || visitedShelves.value.isNotEmpty() || musicState.value.hasQueue ||
         soulseekSettings.value.username.isNotBlank() || discoverCreators.value.isNotEmpty() ||
         runCatching { loopbackApi.listDiscoverCreators().getOrThrow().isNotEmpty() }.getOrDefault(true)
+
+    /** Only a link back to this phone's own channel, blank when not known, goes on without the question. */
+    private suspend fun mustAsk(channelKey: String): Boolean = (localOwnPublishedEntries().isNotEmpty() || holdsLocalItems()) &&
+        (channelKey.isBlank() || channelKey != status.value?.channel || linkAnswer.declined)
 
     private fun localOwnPublishedEntries(): List<Entry> {
         val ownChannel = status.value?.channel.orEmpty()
@@ -10484,8 +10484,11 @@ class AppModel(private val app: Application) {
         deviceName: String,
         importLocalChannelKey: String?,
         migrateLocalPersonalState: Boolean,
+        asked: Boolean,
         activity: FragmentActivity?,
     ) = oneLink {
+        // Another link or a new entry can come between the decision not to ask and this lock.
+        check(asked || !mustAsk(channelKey)) { "This phone changed while you were linking. Link again." }
         val localSourcesSnapshot = settings.value.sources
         val localWatchSnapshot = watchHistory.value
         val localCreatorsSnapshot = discoverCreators.value

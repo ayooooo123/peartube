@@ -128,8 +128,12 @@ class VaultStateKeptTest {
                 val reply = JSONObject().put("key", key).apply { if (queue) put("queued", true).put("pendingCount", 1) }
                 answer(method, reply, continuation)
             }
-            "pairJoin" -> JSONObject().put("paired", true).put("masterSeed", "5e".repeat(32))
-                .put("channelKey", LINKED).put("accountKey", LINKED_ACCOUNT)
+            "pairJoin" -> {
+                if (params.getBoolean("applyNow")) claims.incrementAndGet()
+                val reply = JSONObject().put("paired", true).put("masterSeed", "5e".repeat(32))
+                    .put("channelKey", LINKED).put("accountKey", LINKED_ACCOUNT)
+                answer(method, reply, continuation)
+            }
             "claimDevice" -> {
                 claims.incrementAndGet()
                 onClaim()
@@ -890,6 +894,30 @@ class VaultStateKeptTest {
         model.linkWithRecoveryPhrase(List(12) { "abandon" }.joinToString(" "), "Phone")
         until("the link ends") { !model.pairBusy.value && Engine.claims.get() > 0 }
         assertEquals(null, model.pendingLocalMigration.value)
+    }
+
+    @Test
+    fun anInviteThatIsApprovedAfterANoAsksAgain() = replying(JSONObject().put("creators", JSONArray())) { url ->
+        val model = unlocked()
+        model.status.value = Status.from(JSONObject().put("apiUrl", url))
+        Engine.hold = "pairJoin"
+        model.joinDeviceWithInvite("PT-synthetic", "Phone")
+        until("the invite waits for its approval") { Engine.release != null }
+        val claimsOfTheInvite = Engine.claims.get()
+        model.closeLinkDeviceSheet()
+        model.entries.value = listOf(entry("mine"))
+        model.watchHistory.value = mapOf("old" to WatchProgress("old", "id:old", 1_000L, 60_000L, 5_000L))
+        model.linkWithRecoveryPhrase(List(12) { "abandon" }.joinToString(" "), "Phone")
+        until("the words ask") { model.pendingLocalMigration.value != null }
+        model.resolveLocalMigration(importLocalItems = false)
+        until("the link ends") { !model.pairBusy.value }
+        settle()
+        assertEquals("the words link the phone", LINKED, model.settings.value.tracker)
+        Engine.release!!.invoke()
+        settle()
+        assertNothingSent()
+        assertTrue("the person is asked again", model.pendingLocalMigration.value != null)
+        assertEquals("the approval alone changes no account", 0, claimsOfTheInvite)
     }
 
     /** Each new entry of a phone that is on its own account, or that declined an import, still reaches the account. */

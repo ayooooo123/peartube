@@ -525,6 +525,13 @@ for (const [when, look] of [
       p.poll()
     }
   ],
+  [
+    'by the poll, in a hidden tab with an open player',
+    (p) => {
+      p.run("blocked = true; document.visibilityState = 'hidden'")
+      p.poll()
+    }
+  ],
   ['when a hidden tab comes back', (p) => p.comeBack()]
 ]) {
   test(`a lock that sent the page no event is found ${when}`, async () => {

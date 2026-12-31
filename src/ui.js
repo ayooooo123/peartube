@@ -2090,11 +2090,12 @@ function signInFirst (sent) {
 }
 // Every call goes through here: the token rides along, a 401 asks for it, errors come back as messages.
 // silence: give up after this many milliseconds without a new byte, for a read that others wait for. A slow one goes on.
-async function api (path, { method, body, silence } = {}) {
+async function api (path, { method, body, silence, cuts } = {}) {
   const cut = silence ? new AbortController() : null, sent = token
   let timer = 0
   const heard = () => { clearTimeout(timer); timer = setTimeout(() => cut.abort(), silence) }
   if (cut) heard()
+  if (cuts) cuts.push(cut)
   try {
     const res = await fetch(path, { method: method || (body !== undefined ? 'POST' : 'GET'), headers: authHeaders(body !== undefined), body: body !== undefined ? JSON.stringify(body) : undefined, signal: cut ? cut.signal : undefined })
     if (cut && res.status === 401) throw signInFirst(sent)
@@ -2241,7 +2242,7 @@ for (const evName of ['pointerup', 'pointercancel', 'blur']) {
   addEventListener(evName, () => {
     if (!pressing) return
     pressing = false
-    if (refreshQueued) { refreshQueued = false; setTimeout(refresh, 0) }
+    if (refreshQueued) flushRefresh(0)
     if (srcHeld) setTimeout(srcFlush, 0)
   })
 }
@@ -2583,22 +2584,30 @@ function refresh () {
     }
   })()
 }
+// Starts the read that waited for a press or the player. It answers a waiting event too: one read, not two.
+function flushRefresh (ms) {
+  refreshQueued = false
+  if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = 0 }
+  setTimeout(refresh, ms)
+}
 async function refreshNow () {
   if (pressing || playerBlocking()) { refreshQueued = true; return }
   // This read answers every event so far.
-  const count = ++refreshCount
+  refreshCount++
   idleTicks = 0
   refreshBegan = Date.now()
   if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = 0 }
   eventOwed = false
-  const read = path => api(path, { silence: READ_SILENCE_MS })
+  // The reads of this pass end with it: a library still on its way would run beside the one of the next try.
+  const cuts = []
+  const read = path => api(path, { silence: READ_SILENCE_MS, cuts })
   try {
     // A job missing from a list asked for after it started is gone (dismissed or trimmed), not yet to come.
     const asked = Date.now()
     const status = read('/v1/status')
     // Before the first library lands, the header shows the relay's real peers instead of "0 peers".
     const first = !S.loaded
-    if (first) status.then(st => { if (count === refreshCount) { S.status = st; recordNetSample(st) } }, () => {})
+    if (first) status.then(st => { S.status = st; recordNetSample(st) }, () => {})
     const [st, src, ent, jb, pl, set, ident, , pr, ext] = await Promise.all([
       status, read('/v1/sources'), read('/v1/entries'), read('/v1/jobs'),
       read('/v1/plugins').catch(() => ({ plugins: [] })),
@@ -2626,6 +2635,7 @@ async function refreshNow () {
     S.loadError = null
     restoreMusic()
   } catch (err) {
+    for (const cut of cuts) cut.abort()
     noteRelayFailure(err)
     // Before the first library, the loading space turns into this error with a retry instead of loading forever.
     S.loadError = err
@@ -12089,7 +12099,7 @@ document.addEventListener('visibilitychange', () => { if (document.visibilitySta
 async function refreshTick () {
   const busy = S.jobs.some(j => j.status === 'running' || j.status === 'queued' || j.status === 'copying' || j.status === 'transferring' || j.status === 'announcing') || plugin('p2p-replicate').replicating || plugin('blob-rechunk').running
   const visible = document.visibilityState === 'visible'
-  if (visible) vaultCheck()
+  if (visible || playerBlocking()) vaultCheck()
   if (busy) return soon()
   if (!visible || refreshing) return
   if (++idleTicks >= 15) return soon()
@@ -13378,7 +13388,7 @@ function setMiniPlayer (mini) {
   if (mini) {
     if (typeof setPlayerFsActive === 'function') setPlayerFsActive(false)
     if (typeof restoreDeferredLibraryImages === 'function') restoreDeferredLibraryImages()
-    if (refreshQueued && !pressing) { refreshQueued = false; setTimeout(refresh, 0) }
+    if (refreshQueued && !pressing) flushRefresh(0)
   } else {
     if (typeof deferLibraryImagesForPlayer === 'function') deferLibraryImagesForPlayer()
     if (typeof setPlayerFsActive === 'function') setPlayerFsActive(true)
@@ -14127,7 +14137,7 @@ function closePlayer (opts = {}) {
       }
     }, idleMs)
   }
-  if (refreshQueued) { refreshQueued = false; setTimeout(refresh, 50) }
+  if (refreshQueued) flushRefresh(50)
 }
 
 function prewarmEntry (e) {

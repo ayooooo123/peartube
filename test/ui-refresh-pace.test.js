@@ -20,6 +20,8 @@ function piece(re) {
 const fn = (name) => piece(new RegExp('\\n(async )?function ' + name + ' \\('))
 const line = (start) => piece(new RegExp('\\n' + start))
 
+const flushLines = [...script.matchAll(/^ *(if \(refreshQueued.*)$/gm)].map((m) => m[1])
+
 // The page's own code on a clock of its own. Each request takes `took` ms.
 function openPage({ took = 100, vault = null } = {}) {
   let now = 10_000
@@ -43,8 +45,12 @@ function openPage({ took = 100, vault = null } = {}) {
     if (net.hold.has(path)) {
       calls.push({ path, at: now })
       await new Promise((resolve, reject) => {
-        held.push({ path, resolve })
-        signal?.addEventListener('abort', () => reject(new Error('aborted')))
+        const wait = { path, resolve }
+        held.push(wait)
+        signal?.addEventListener('abort', () => {
+          held.splice(held.indexOf(wait), 1)
+          reject(new Error('aborted'))
+        })
       })
       return new Response(JSON.stringify(answer || {}), { status: answer?.error || 200 })
     }
@@ -84,6 +90,7 @@ function openPage({ took = 100, vault = null } = {}) {
       at(net.took, () => resolve(new Response(body, { status: 200 })))
     })
   }
+  const waiting = (path) => held.filter((h) => h.path === path).length
   const release = (path) => {
     for (let i = held.length - 1; i >= 0; i--)
       if (held[i].path === path) held.splice(i, 1)[0].resolve()
@@ -122,6 +129,7 @@ function openPage({ took = 100, vault = null } = {}) {
     line('const soon = ') || fn('soon'),
     fn('refresh'),
     fn('refreshNow'),
+    fn('flushRefresh'),
     fn('noteRelayFailure'),
     line('let vaultAsked = 0'),
     line('let vaultNews = 0'),
@@ -141,7 +149,9 @@ function openPage({ took = 100, vault = null } = {}) {
       script.indexOf('\nevents.onmessage = '),
       script.indexOf('\nsetInterval(() => { if (tvsOpen()')
     ),
-    'return { refresh, comeBack, connect: () => events.onopen?.(), block: (on) => { blocked = on }, event: () => events.onmessage({ data: \'{"event":"update"}\' }) }'
+    // The places that start the read which waited for a press or the player.
+    `const flushes = [${flushLines.map((l) => `() => { ${l} }`)}]`,
+    'return { refresh, flushes, comeBack, connect: () => events.onopen?.(), block: (on) => { blocked = on }, event: () => events.onmessage({ data: \'{"event":"update"}\' }) }'
   ].join('\n')
   const setInterval = (run, ms) => {
     const again = () => {
@@ -176,7 +186,7 @@ function openPage({ took = 100, vault = null } = {}) {
   }
   const reads = (path = '/v1/entries') => calls.filter((c) => c.path === path).map((c) => c.at)
   const moveClock = (ms) => (moved += ms)
-  return { ...own, S, net, pass, reads, release, moveClock, now: () => now }
+  return { ...own, S, net, pass, reads, waiting, release, moveClock, now: () => now }
 }
 
 test('the first event after a quiet time refreshes the page 250 ms later', async () => {
@@ -468,6 +478,56 @@ test('behind the full-screen player the tick asks only for the vault', async () 
   await p.pass(9000)
   assert.equal(p.reads('/v1/status').length, 0)
   assert.equal(p.reads('/v1/vault/status').length, 2)
+})
+
+test('a player that closes just before a waiting refresh starts one full read, not two', async () => {
+  assert.equal(flushLines.length, 3, 'a press ends, the player shrinks, the player closes')
+  for (const i of flushLines.keys()) {
+    const p = openPage()
+    p.block(true)
+    p.event()
+    await p.pass(1000)
+    p.event()
+    await p.pass(230)
+    p.block(false)
+    p.flushes[i]()
+    await p.pass(3000)
+    assert.equal(p.reads().length, 1, flushLines[i])
+  }
+})
+
+test('a failed read ends the library download beside it: trying again has one, and only its answer counts', async () => {
+  const p = openPage()
+  p.net.hold.add('/v1/entries')
+  p.net.answers['/v1/entries'] = { results: [{ id: 'old' }] }
+  p.net.answers['/v1/status'] = { error: 503 }
+  p.refresh()
+  await p.pass(1000)
+  assert.equal(p.S.relayError?.status, 503, 'the error is that of the read that failed')
+  assert.equal(p.S.offline, false)
+  assert.equal(p.waiting('/v1/entries'), 0, 'the download has ended')
+  p.net.answers = { '/v1/entries': { results: [{ id: 'new' }] } }
+  p.refresh()
+  await p.pass(1000)
+  assert.equal(p.waiting('/v1/entries'), 1)
+  assert.equal(p.S.relayError.status, 503, 'nothing changes before the next answer')
+  p.release('/v1/entries')
+  await p.pass(100)
+  assert.deepEqual(p.S.entries, [{ id: 'new' }])
+  assert.equal(p.S.relayError, null)
+  assert.equal(p.S.offline, false)
+})
+
+test('a failed read does not end the vault read beside it', async () => {
+  const p = openPage({ vault: { configured: true, locked: false } })
+  p.net.hold.add('/v1/vault/status')
+  p.net.answers = { '/v1/vault/status': LOCKED, '/v1/status': { error: 503 } }
+  p.refresh()
+  await p.pass(1000)
+  assert.equal(p.S.relayError?.status, 503)
+  p.release('/v1/vault/status')
+  await p.pass(100)
+  assert.equal(p.S.vault.locked, true)
 })
 
 test('opening settings shows a pairing that is already under way', async () => {

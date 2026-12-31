@@ -8,6 +8,7 @@ import com.peartube.app.Entry
 import com.peartube.app.Settings
 import com.peartube.app.Status
 import com.peartube.app.VaultStatus
+import com.peartube.app.WatchProgress
 import com.peartube.shared.EngineTransport
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -223,7 +224,9 @@ class TvAccountDetailsOwnerTest {
     fun aTvOnAccountA() {
         Settings(tracker = CHANNEL_A, relayThrough = listOf("relay-of-a")).save(castDir)
         TvPersistedAccountChoice.save(castDir, TvPersistedAccountChoice(TvAccountMode.Linked, linkedChannelKey = CHANNEL_A))
-        historyFile.writeText("""{"film-of-a":{"position":60000,"duration":6000000,"at":1}}""")
+        historyFile.writeText(
+            JSONObject().put("film-of-a", WatchProgress("film-of-a", "film-of-a", 60_000, 6_000_000, 1).json()).toString(),
+        )
         model = TvModel(ctx, workerOn(engine))
         settle()
         engine.update()
@@ -797,14 +800,13 @@ class TvAccountDetailsOwnerTest {
         settle()
         assertEquals("saved before", listOf("d".repeat(64)), savedSources())
         forgetStatus()
+        // The first two status calls fail, so the event is missed. The third one finds account A.
         engine.failStatus = 2
-        engine.sourcesEvent("e".repeat(64))
-        settle()
-        assertEquals("both status calls failed", 0, engine.failStatus)
-        // The node closes after the refresh found account A, and before it reads the followed channels.
         engine.hold = "pairStatus"
-        engine.update()
+        engine.sourcesEvent("e".repeat(64))
         waitFor("the details of A") { engine.heldCount > 0 }
+        assertEquals("both status calls failed", 0, engine.failStatus)
+        // The node closes before the refresh reads the followed channels.
         engine.open = ""
         engine.calls.clear()
         engine.release()

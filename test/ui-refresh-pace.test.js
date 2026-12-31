@@ -151,7 +151,7 @@ function openPage({ took = 100, vault = null } = {}) {
     ),
     // The places that start the read which waited for a press or the player.
     `const flushes = [${flushLines.map((l) => `() => { ${l} }`)}]`,
-    'return { refresh, flushes, comeBack, connect: () => events.onopen?.(), block: (on) => { blocked = on }, event: () => events.onmessage({ data: \'{"event":"update"}\' }) }'
+    'return { refresh, flushes, comeBack, hide: () => { document.visibilityState = "hidden" }, connect: () => events.onopen?.(), block: (on) => { blocked = on }, event: () => events.onmessage({ data: \'{"event":"update"}\' }) }'
   ].join('\n')
   const setInterval = (run, ms) => {
     const again = () => {
@@ -379,6 +379,17 @@ test('a lock elsewhere is seen without any event while a job runs and the librar
   p.net.hold.add('/v1/entries')
   p.refresh()
   await p.pass(3000)
+  p.net.answers['/v1/vault/status'] = LOCKED
+  await p.pass(8000)
+  assert.equal(p.S.vault.locked, true)
+})
+
+test('a lock elsewhere is seen in a hidden tab while a job runs and the library read is stuck', async () => {
+  const p = openPage({ vault: { configured: true, locked: false } })
+  p.hide()
+  p.S.jobs = [{ status: 'running' }]
+  p.net.hold.add('/v1/entries')
+  await p.pass(9000)
   p.net.answers['/v1/vault/status'] = LOCKED
   await p.pass(8000)
   assert.equal(p.S.vault.locked, true)

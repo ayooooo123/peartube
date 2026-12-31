@@ -2730,7 +2730,7 @@ function askEmptyAgain (news) {
   return (emptyAsked = true)
 }
 // Looks for a lock on its own, whatever refresh() does and whatever the last answer was: at a relay event, at every
-// tick of a visible page, and when a hidden tab comes back.
+// tick of a page that is visible, plays full screen or has a refresh under way, and when a hidden tab comes back.
 function vaultCheck () {
   vaultNews++
   if (vaultRead || vaultPause) vaultOwed = true
@@ -12099,7 +12099,7 @@ document.addEventListener('visibilitychange', () => { if (document.visibilitySta
 async function refreshTick () {
   const busy = S.jobs.some(j => j.status === 'running' || j.status === 'queued' || j.status === 'copying' || j.status === 'transferring' || j.status === 'announcing') || plugin('p2p-replicate').replicating || plugin('blob-rechunk').running
   const visible = document.visibilityState === 'visible'
-  if (visible || playerBlocking()) vaultCheck()
+  if (visible || refreshing || playerBlocking()) vaultCheck()
   if (busy) return soon()
   if (!visible || refreshing) return
   if (++idleTicks >= 15) return soon()

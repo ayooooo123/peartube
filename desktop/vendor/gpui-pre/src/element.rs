@@ -31,8 +31,6 @@
 //! elements when you need to take manual control of the layout and painting process, such as when using
 //! your own custom layout algorithm or rendering a code editor.
 
-#[cfg(any(feature = "inspector", debug_assertions))]
-use crate::InspectorElementPath;
 use crate::{
     A11ySubtreeBuilder, App, ArenaBox, AvailableSpace, Bounds, Context, DispatchNodeId, ElementId,
     FocusHandle, InspectorElementId, LayoutId, Pixels, Point, Size, Style, Window,
@@ -365,17 +363,6 @@ impl<E: Element> Drawable<E> {
                     .map(|element_id| prepare_element_id(element_id, window));
 
                 let inspector_id;
-                #[cfg(any(feature = "inspector", debug_assertions))]
-                {
-                    inspector_id = if window.inspector_enabled() {
-                        self.element
-                            .source_location()
-                            .map(|source| prepare_inspector_id(source, window))
-                    } else {
-                        None
-                    };
-                }
-                #[cfg(not(any(feature = "inspector", debug_assertions)))]
                 {
                     inspector_id = None;
                 }
@@ -440,24 +427,6 @@ impl<E: Element> Drawable<E> {
                             self.element.write_a11y_info(&mut node);
                             window.a11y.node_bounds.insert(node_id, bounds);
                             pushed_a11y_node = window.a11y.nodes.push(node_id, node);
-                            #[cfg(debug_assertions)]
-                            if pushed_a11y_node {
-                                let view = window
-                                    .a11y
-                                    .view_type_names
-                                    .get(&window.current_view())
-                                    .copied();
-                                let source_location = self.element.source_location();
-                                window.a11y.nodes.record_node_info(
-                                    node_id,
-                                    crate::window::a11y::debug::NodeDebugInfo {
-                                        synthetic: false,
-                                        view,
-                                        element_id: global_id.last().map(|id| format!("{id:?}")),
-                                        source_location,
-                                    },
-                                );
-                            }
                         }
                     }
                 }
@@ -475,24 +444,10 @@ impl<E: Element> Drawable<E> {
 
                 if pushed_a11y_node {
                     if let Some(global_id) = global_id.as_ref() {
-                        #[cfg(debug_assertions)]
-                        let creator = crate::window::a11y::debug::NodeCreator {
-                            view: window
-                                .a11y
-                                .view_type_names
-                                .get(&window.current_view())
-                                .copied(),
-                            element_id: global_id.last().map(|id| format!("{id:?}")),
-                            source_location: self.element.source_location(),
-                        };
                         let mut builder = A11ySubtreeBuilder::new(
                             global_id.accesskit_node_id(),
                             &mut window.a11y.nodes,
                         );
-                        #[cfg(debug_assertions)]
-                        {
-                            builder = builder.with_creator(creator);
-                        }
                         self.element
                             .a11y_synthetic_children(&mut prepaint, &mut builder);
                     }
@@ -859,15 +814,3 @@ fn prepare_element_id(element_id: ElementId, window: &mut Window) -> GlobalEleme
     window.element_id_stack.global_id()
 }
 
-#[cfg(any(feature = "inspector", debug_assertions))]
-#[inline(never)]
-fn prepare_inspector_id(
-    source: &'static panic::Location<'static>,
-    window: &mut Window,
-) -> InspectorElementId {
-    let path = InspectorElementPath {
-        global_id: window.element_id_stack.global_id(),
-        source_location: source,
-    };
-    window.build_inspector_element_id(path)
-}

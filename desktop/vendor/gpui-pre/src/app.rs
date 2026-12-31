@@ -27,8 +27,6 @@ use gpui_util::{ResultExt, debug_panic};
 use http_client::{HttpClient, Url};
 use smallvec::SmallVec;
 
-#[cfg(any(feature = "inspector", debug_assertions))]
-use crate::InspectorElementRegistry;
 use crate::asset_cache::CachedLoad;
 use crate::{
     Action, ActionBuildError, ActionRegistry, ActivationPolicy, ActivityGuard, Any, AnyView,
@@ -40,11 +38,9 @@ use crate::{
     PlatformKeyboardMapper, Point, Priority, PromptBuilder, PromptButton, PromptHandle,
     PromptLevel, Render, RenderImage, RenderablePromptHandle, Reservation, ScreenCaptureSource,
     SharedString, SubscriberSet, Subscription, SvgRenderer, SystemNotification,
-    SystemNotificationResponse, Task, TextRenderingMode, TextSystem, ThermalState, Window,
-    WindowAppearance, WindowButtonLayout, WindowHandle, WindowId, WindowInvalidator,
-    WindowingRequest,
-    colors::{Colors, GlobalColors},
-    hash, init_app_menus,
+    SystemNotificationResponse, Task, TextRenderingMode, TextSystem,
+    ThermalState, Window, WindowAppearance, WindowButtonLayout, WindowHandle, WindowId,
+    WindowInvalidator, WindowingRequest, hash, init_app_menus,
 };
 
 mod async_context;
@@ -236,8 +232,6 @@ impl Application {
             on_finish_launching(cx);
         }));
 
-        #[cfg(target_family = "wasm")]
-        std::mem::forget(self);
     }
 
     /// Start the application for an embedder that drives the run loop itself.
@@ -750,26 +744,14 @@ impl SystemWindowTabController {
 }
 
 pub(crate) enum GpuiMode {
-    #[cfg(any(test, feature = "test-support"))]
-    Test {
-        skip_drawing: bool,
-    },
     Production,
 }
 
 impl GpuiMode {
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn test() -> Self {
-        GpuiMode::Test {
-            skip_drawing: false,
-        }
-    }
 
     #[inline]
     pub(crate) fn skip_drawing(&self) -> bool {
         match self {
-            #[cfg(any(test, feature = "test-support"))]
-            GpuiMode::Test { skip_drawing } => *skip_drawing,
             GpuiMode::Production => false,
         }
     }
@@ -800,10 +782,6 @@ pub struct App {
     platform_owned_drag: Option<PlatformOwnedDrag>,
     pub(crate) background_executor: BackgroundExecutor,
     pub(crate) foreground_executor: ForegroundExecutor,
-    #[cfg(feature = "profiler")]
-    foreground_journal: crate::profiler::journal::ForegroundJournal,
-    #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
-    hang_monitor: Option<crate::profiler::hang::HangMonitor>,
     pub(crate) entities: EntityMap,
     pub(crate) new_entity_observers: SubscriberSet<TypeId, NewEntityListener>,
     pub(crate) windows: SlotMap<WindowId, Option<Box<Window>>>,
@@ -865,10 +843,6 @@ pub struct App {
         FxHashMap<EntityId, FxHashMap<WindowId, WindowInvalidator>>,
     pub(crate) tracked_entities: FxHashMap<WindowId, FxHashSet<EntityId>>,
     pub(crate) current_window_by_entity: FxHashMap<EntityId, WindowId>,
-    #[cfg(any(feature = "inspector", debug_assertions))]
-    pub(crate) inspector_renderer: Option<crate::InspectorRenderer>,
-    #[cfg(any(feature = "inspector", debug_assertions))]
-    pub(crate) inspector_element_registry: InspectorElementRegistry,
     #[cfg(any(test, feature = "test-support", debug_assertions))]
     pub(crate) name: Option<&'static str>,
     pub(crate) text_rendering_mode: Rc<Cell<TextRenderingMode>>,
@@ -888,8 +862,6 @@ pub struct App {
 
     // We need to ensure the leak detector drops last, after all tasks, callbacks and things have been dropped.
     // Otherwise it may report false positives.
-    #[cfg(any(test, gpui_leak_detection))]
-    _ref_counts: Arc<RwLock<EntityRefCounts>>,
 }
 
 impl App {
@@ -905,17 +877,12 @@ impl App {
             background_executor.is_main_thread(),
             "must construct App on main thread"
         );
-        #[cfg(feature = "profiler")]
-        let foreground_journal = crate::profiler::journal::install_foreground_journal();
         let synced_animation_epoch = background_executor.now();
 
         let text_system = Arc::new(TextSystem::new(platform.text_system()));
         let entities = EntityMap::new();
         let keyboard_layout = platform.keyboard_layout();
         let keyboard_mapper = platform.keyboard_mapper();
-
-        #[cfg(any(test, gpui_leak_detection))]
-        let _ref_counts = entities.ref_counts_drop_handle();
 
         let app = Rc::new_cyclic(|this| AppCell {
             app: RefCell::new(App {
@@ -930,10 +897,6 @@ impl App {
                 platform_owned_drag: None,
                 background_executor,
                 foreground_executor,
-                #[cfg(feature = "profiler")]
-                foreground_journal,
-                #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
-                hang_monitor: None,
                 svg_renderer: SvgRenderer::new(asset_source.clone()),
                 loading_assets: Default::default(),
                 asset_source,
@@ -976,10 +939,6 @@ impl App {
                 layout_id_buffer: Default::default(),
                 propagate_event: true,
                 prompt_builder: Some(PromptBuilder::Default),
-                #[cfg(any(feature = "inspector", debug_assertions))]
-                inspector_renderer: None,
-                #[cfg(any(feature = "inspector", debug_assertions))]
-                inspector_element_registry: InspectorElementRegistry::default(),
                 quit_mode: QuitMode::default(),
                 quitting: false,
                 cursor_hide_mode: CursorHideMode::default(),
@@ -992,15 +951,11 @@ impl App {
                 element_arena: RefCell::new(Arena::new(1024 * 1024)),
                 event_arena: Arena::new(1024 * 1024),
 
-                #[cfg(any(test, gpui_leak_detection))]
-                _ref_counts,
             }),
         });
 
         init_app_menus(platform.as_ref(), &app.borrow());
         SystemWindowTabController::init(&mut app.borrow_mut());
-        #[cfg(feature = "profiler")]
-        crate::profiler::journal::observe_power(&app.borrow());
 
         platform.on_keyboard_layout_change(Box::new({
             let app = Rc::downgrade(&app);
@@ -1089,43 +1044,6 @@ impl App {
         self.entities.ref_counts_drop_handle()
     }
 
-    /// Captures a snapshot of all entities that currently have alive handles.
-    ///
-    /// The returned [`LeakDetectorSnapshot`] can later be passed to
-    /// [`assert_no_new_leaks`](Self::assert_no_new_leaks) to verify that no
-    /// entities created after the snapshot are still alive.
-    #[cfg(any(test, gpui_leak_detection))]
-    pub fn leak_detector_snapshot(&self) -> LeakDetectorSnapshot {
-        self.entities.leak_detector_snapshot()
-    }
-
-    /// Asserts that no entities created after `snapshot` still have alive handles.
-    ///
-    /// Entities that were already tracked at the time of the snapshot are ignored,
-    /// even if they still have handles. Only *new* entities (those whose
-    /// `EntityId` was not present in the snapshot) are considered leaks.
-    ///
-    /// # Panics
-    ///
-    /// Panics if any new entity handles exist. The panic message lists every
-    /// leaked entity with its type name, and includes allocation-site backtraces
-    /// when `LEAK_BACKTRACE` is set.
-    #[cfg(any(test, gpui_leak_detection))]
-    pub fn assert_no_new_leaks(&self, snapshot: &LeakDetectorSnapshot) {
-        self.entities.assert_no_new_leaks(snapshot)
-    }
-
-    /// Without leak detection compiled in, this records nothing.
-    #[cfg(all(feature = "test-support", not(any(test, gpui_leak_detection))))]
-    pub fn leak_detector_snapshot(&self) -> LeakDetectorSnapshot {
-        LeakDetectorSnapshot::default()
-    }
-
-    /// Without leak detection compiled in, this checks nothing. Set
-    /// `GPUI_LEAK_DETECTION` when building to enable it.
-    #[cfg(all(feature = "test-support", not(any(test, gpui_leak_detection))))]
-    pub fn assert_no_new_leaks(&self, _snapshot: &LeakDetectorSnapshot) {}
-
     /// Quit the application gracefully.
     ///
     /// Native applications give handlers registered with [`Context::on_app_quit`]
@@ -1134,28 +1052,11 @@ impl App {
     pub fn shutdown(&mut self) {
         // Requested first so the final hang poll overlaps with the quit
         // handlers. It's awaited alongside them, within `SHUTDOWN_TIMEOUT`.
-        #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
-        let hang_monitor_flush = self
-            .hang_monitor
-            .as_ref()
-            .and_then(|hang_monitor| hang_monitor.request_flush());
 
         let mut futures: Vec<LocalBoxFuture<'static, ()>> = Vec::new();
 
         for observer in self.quit_observers.remove(&()) {
             futures.push(observer(self));
-        }
-
-        #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
-        if let Some(flushed) = hang_monitor_flush {
-            futures.push(
-                async move {
-                    if flushed.await.is_err() {
-                        log::warn!("hang monitor exited before flushing");
-                    }
-                }
-                .boxed_local(),
-            );
         }
 
         self.windows.clear();
@@ -1164,7 +1065,6 @@ impl App {
         self.quitting = true;
 
         let futures = futures::future::join_all(futures);
-        #[cfg(not(target_family = "wasm"))]
         if self
             .foreground_executor
             .block_with_timeout(SHUTDOWN_TIMEOUT, futures)
@@ -1172,8 +1072,6 @@ impl App {
         {
             log::error!("timed out waiting on app_will_quit");
         }
-        #[cfg(target_family = "wasm")]
-        self.foreground_executor.spawn(futures).detach();
 
         self.quitting = false;
     }
@@ -1728,26 +1626,11 @@ impl App {
         self.platform.write_to_clipboard(item)
     }
 
-    /// Reads data from the primary selection buffer.
-    /// Only available on Linux.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    pub fn read_from_primary(&self) -> Option<ClipboardItem> {
-        self.platform.read_from_primary()
-    }
-
-    /// Writes data to the primary selection buffer.
-    /// Only available on Linux.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    pub fn write_to_primary(&self, item: ClipboardItem) {
-        self.platform.write_to_primary(item)
-    }
-
     /// Reads data from macOS's "Find" pasteboard.
     ///
     /// Used to share the current search string between apps.
     ///
     /// https://developer.apple.com/documentation/appkit/nspasteboard/name-swift.struct/find
-    #[cfg(target_os = "macos")]
     pub fn read_from_find_pasteboard(&self) -> Option<ClipboardItem> {
         self.platform.read_from_find_pasteboard()
     }
@@ -1757,29 +1640,8 @@ impl App {
     /// Used to share the current search string between apps.
     ///
     /// https://developer.apple.com/documentation/appkit/nspasteboard/name-swift.struct/find
-    #[cfg(target_os = "macos")]
     pub fn write_to_find_pasteboard(&self, item: ClipboardItem) {
         self.platform.write_to_find_pasteboard(item)
-    }
-
-    /// Writes credentials to the platform keychain.
-    pub fn write_credentials(
-        &self,
-        url: &str,
-        username: &str,
-        password: &[u8],
-    ) -> Task<Result<()>> {
-        self.platform.write_credentials(url, username, password)
-    }
-
-    /// Reads credentials from the platform keychain.
-    pub fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
-        self.platform.read_credentials(url)
-    }
-
-    /// Deletes credentials from the platform keychain.
-    pub fn delete_credentials(&self, url: &str) -> Task<Result<()>> {
-        self.platform.delete_credentials(url)
     }
 
     /// Directs the platform's default browser to open the given URL.
@@ -1807,38 +1669,14 @@ impl App {
         self.platform.set_app_identity(identifier, name);
     }
 
-    /// Posts a notification to the operating system's notification center.
-    ///
-    /// Posting a notification whose [`SystemNotification::tag`] matches an
-    /// earlier one replaces that notification where the platform supports it.
-    /// No-op on platforms without notification support, or when delivery is
-    /// unavailable (e.g. authorization was denied).
-    pub fn show_system_notification(&self, notification: SystemNotification) {
-        self.platform.show_system_notification(notification);
-    }
+    pub fn show_system_notification(&self, _notification: SystemNotification) {}
 
-    /// Removes the delivered or pending notification with this tag.
-    ///
-    /// Best-effort: some platforms cannot retract a notification once shown,
-    /// in which case it ages out of the notification center on its own.
-    pub fn dismiss_system_notification(&self, tag: &str) {
-        self.platform.dismiss_system_notification(tag);
-    }
+    pub fn dismiss_system_notification(&self, _tag: &str) {}
 
-    /// Registers the handler invoked when the user activates a system
-    /// notification, either by clicking its body or one of its action
-    /// buttons. Subsequent registrations replace the handler.
-    pub fn on_system_notification_response<F>(&self, mut callback: F)
+    pub fn on_system_notification_response<F>(&self, _callback: F)
     where
         F: 'static + FnMut(SystemNotificationResponse, &mut App),
     {
-        let this = self.this.clone();
-        self.platform
-            .on_system_notification_response(Box::new(move |response| {
-                if let Some(app) = this.upgrade() {
-                    callback(response, &mut app.borrow_mut());
-                }
-            }));
     }
 
     /// Returns the full pathname of the current app bundle.
@@ -2007,21 +1845,6 @@ impl App {
                     }
                 }
             } else {
-                #[cfg(any(test, feature = "test-support"))]
-                if matches!(self.mode, GpuiMode::Test { .. }) {
-                    for window in self
-                        .windows
-                        .values()
-                        .filter_map(|window| {
-                            let window = window.as_deref()?;
-                            window.invalidator.is_dirty().then_some(window.handle)
-                        })
-                        .collect::<Vec<_>>()
-                    {
-                        self.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
-                            .unwrap();
-                    }
-                }
 
                 if self.pending_effects.is_empty() {
                     for window in self.windows.values().filter_map(|window| window.as_deref()) {
@@ -2221,52 +2044,6 @@ impl App {
         &self.foreground_executor
     }
 
-    /// Returns the foreground work journal for this app's foreground thread.
-    /// Apps constructed on the same thread share the stream.
-    #[cfg(feature = "profiler")]
-    pub fn foreground_journal(&self) -> crate::profiler::journal::ForegroundJournal {
-        self.foreground_journal.clone()
-    }
-
-    /// Starts detecting foreground hangs on a dedicated thread.
-    ///
-    /// Nothing is spawned unless the app calls this. The thread polls a
-    /// detector over this app's foreground journal every `config.interval`
-    /// and passes each poll's incidents, including empty polls, to `on_poll`
-    /// on that thread. When the app quits, a final poll with
-    /// [`HangMonitorPollReason::Flush`] runs during shutdown, concurrently
-    /// with quit handlers and within [`SHUTDOWN_TIMEOUT`], so `on_poll` can
-    /// deliver batched results.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the monitor was already started or its thread can't be
-    /// spawned.
-    ///
-    /// [`HangMonitorPollReason::Flush`]: crate::profiler::hang::HangMonitorPollReason::Flush
-    #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
-    pub fn start_hang_monitor(
-        &mut self,
-        config: crate::profiler::hang::HangMonitorConfig,
-        on_poll: impl FnMut(crate::profiler::hang::HangMonitorPoll) + Send + 'static,
-    ) -> Result<(), crate::profiler::hang::HangMonitorError> {
-        use crate::profiler::hang::{HangDetector, HangMonitor, HangMonitorError};
-
-        if self.hang_monitor.is_some() {
-            debug_assert!(false, "the hang monitor was started twice");
-            return Err(HangMonitorError::AlreadyStarted);
-        }
-        let detector = HangDetector::new(
-            self.foreground_journal(),
-            config.threshold,
-            config.frame_budget,
-        );
-        let monitor = HangMonitor::spawn(detector, config.interval, on_poll)
-            .map_err(HangMonitorError::Spawn)?;
-        self.hang_monitor = Some(monitor);
-        Ok(())
-    }
-
     /// Spawns the future returned by the given function on the main thread. The closure will be invoked
     /// with [AsyncApp], which allows the application state to be accessed across await points.
     #[track_caller]
@@ -2403,12 +2180,6 @@ impl App {
         let global_type = TypeId::of::<G>();
         self.push_effect(Effect::NotifyGlobalObservers { global_type });
         self.globals_by_type.insert(global_type, Box::new(global));
-    }
-
-    /// Clear all stored globals. Does not notify global observers.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn clear_globals(&mut self) {
-        self.globals_by_type.drain();
     }
 
     /// Remove the global of the given type from the app context. Does not notify global observers.
@@ -2989,14 +2760,6 @@ impl App {
         self.loading_assets.remove(&asset_id);
     }
 
-    /// Check whether an asset is present in GPUI's cache (loading or loaded),
-    /// without fetching it.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn has_asset<A: Asset>(&self, source: &A::Source) -> bool {
-        let asset_id = (TypeId::of::<A>(), hash(source));
-        self.loading_assets.contains_key(&asset_id)
-    }
-
     /// Starts loading an uncached asset and returns its result once available.
     ///
     /// Pending loads and completed results are cached until [`Self::remove_asset`].
@@ -3110,29 +2873,15 @@ impl App {
         }
     }
 
-    /// Sets the renderer for the inspector.
-    #[cfg(any(feature = "inspector", debug_assertions))]
-    pub fn set_inspector_renderer(&mut self, f: crate::InspectorRenderer) {
-        self.inspector_renderer = Some(f);
-    }
-
-    /// Registers a renderer specific to an inspector state.
-    #[cfg(any(feature = "inspector", debug_assertions))]
     pub fn register_inspector_element<T: 'static, R: crate::IntoElement, F>(
         &mut self,
-        factory: impl 'static + Fn(&mut Window, &mut App) -> F,
+        _factory: impl 'static + Fn(&mut Window, &mut App) -> F,
     ) where
         F: 'static + FnMut(crate::InspectorElementId, &T, &mut Window, &mut App) -> R,
     {
-        self.inspector_element_registry.register(factory);
     }
 
-    /// Initializes gpui's default colors for the application.
-    ///
-    /// These colors can be accessed through `cx.default_colors()`.
-    pub fn init_colors(&mut self) {
-        self.set_global(GlobalColors(Arc::new(Colors::default())));
-    }
+    pub fn set_inspector_renderer(&mut self, _renderer: crate::InspectorRenderer) {}
 
     #[inline(never)]
     fn update_window_erased(

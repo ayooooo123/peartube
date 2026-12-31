@@ -29,13 +29,9 @@ use gpui::{
     CursorStyle, ForegroundExecutor, GraphicalEnvironment, KeyContext, Keymap, Menu, MenuItem,
     OsMenu, OwnedMenu, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
     PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, Result, SystemMenuType, Task,
-    ThermalState, WindowAppearance, WindowKind, WindowParams, WindowingRequest,
-    popup::PopupNotSupportedError,
+    ThermalState, WindowAppearance, WindowParams, WindowingRequest,
 };
-use gpui_apple::{
-    keychain,
-    thermal::{self, ThermalObserver},
-};
+use gpui_apple::thermal::{self, ThermalObserver};
 use gpui_util::{ResultExt, new_std_command};
 use itertools::Itertools;
 use objc::{
@@ -206,7 +202,6 @@ pub(crate) struct MacPlatformState {
     keyboard_mapper: Rc<MacKeyboardMapper>,
     /// Mirrors `[NSCursor setHiddenUntilMouseMoves:]` state, which AppKit doesn't expose.
     cursor_visible: Arc<AtomicBool>,
-    system_notifications: crate::system_notifications::SystemNotificationState,
 }
 
 /// The activation policy that stands for a windowing mode: an app is headless while it has no
@@ -230,18 +225,7 @@ impl MacPlatform {
         let marker = MainThreadMarker::new().expect("Mac platform not created on main thread");
         let dispatcher = Arc::new(AppleDispatcher::new());
 
-        #[cfg(feature = "font-kit")]
         let text_system = Arc::new(gpui_apple::AppleTextSystem::new());
-
-        #[cfg(not(feature = "font-kit"))]
-        let text_system = {
-            if !headless {
-                log::warn!(
-                    "gpui_macos was compiled without the `font-kit` feature, so no text will be rendered."
-                );
-            }
-            Arc::new(gpui::NoopTextSystem::new())
-        };
 
         let keyboard_layout = MacKeyboardLayout::new();
         let keyboard_mapper = Rc::new(MacKeyboardMapper::new(keyboard_layout.id()));
@@ -274,7 +258,6 @@ impl MacPlatform {
             menus: None,
             keyboard_mapper,
             cursor_visible: Arc::new(AtomicBool::new(true)),
-            system_notifications: crate::system_notifications::SystemNotificationState::new(),
         });
         Self(state, marker)
     }
@@ -757,12 +740,6 @@ impl Platform for MacPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> Result<Box<dyn PlatformWindow>> {
-        // Native popups are not implemented on macOS yet. Rejecting lets callers fall back to
-        // gpui's in-window popovers.
-        if let WindowKind::AnchoredPopup(_) = options.kind {
-            return Err(PopupNotSupportedError.into());
-        }
-
         let (cursor_visible, foreground_executor, background_executor, renderer_context) = {
             let guard = self.0.lock();
             (
@@ -1097,27 +1074,6 @@ impl Platform for MacPlatform {
         )))
     }
 
-    fn show_system_notification(&self, notification: gpui::SystemNotification) {
-        let mut state = self.0.lock();
-        let executor = state.foreground_executor.clone();
-        state.system_notifications.show(&executor, notification);
-    }
-
-    fn dismiss_system_notification(&self, tag: &str) {
-        let mut state = self.0.lock();
-        let executor = state.foreground_executor.clone();
-        state.system_notifications.dismiss(&executor, tag);
-    }
-
-    fn on_system_notification_response(
-        &self,
-        callback: Box<dyn FnMut(gpui::SystemNotificationResponse)>,
-    ) {
-        let mut state = self.0.lock();
-        let executor = state.foreground_executor.clone();
-        state.system_notifications.on_response(&executor, callback);
-    }
-
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
         Box::new(MacKeyboardLayout::new())
     }
@@ -1234,26 +1190,6 @@ impl Platform for MacPlatform {
     fn write_to_find_pasteboard(&self, item: ClipboardItem) {
         let state = self.0.lock();
         state.find_pasteboard.write(item);
-    }
-
-    fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
-        let url = url.to_string();
-        let username = username.to_string();
-        let password = password.to_vec();
-        self.background_executor()
-            .spawn(async move { Ok(keychain::write_credentials(&url, &username, &password)?) })
-    }
-
-    fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
-        let url = url.to_string();
-        self.background_executor()
-            .spawn(async move { Ok(keychain::read_credentials(&url)?) })
-    }
-
-    fn delete_credentials(&self, url: &str) -> Task<Result<()>> {
-        let url = url.to_string();
-        self.background_executor()
-            .spawn(async move { Ok(keychain::delete_credentials(&url)?) })
     }
 }
 

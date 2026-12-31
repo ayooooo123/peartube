@@ -16,9 +16,6 @@ use taffy::{
     tree::NodeId,
 };
 
-#[cfg(feature = "stacker")]
-type StackSafe<T> = stacksafe::StackSafe<T>;
-#[cfg(not(feature = "stacker"))]
 type StackSafe<T> = T;
 
 type MeasureFn =
@@ -97,8 +94,6 @@ impl TaffyLayoutEngine {
     ) -> LayoutId {
         let taffy_style = style.to_taffy(rem_size, scale_factor);
         let measure = Box::new(measure) as Box<MeasureFn>;
-        #[cfg(feature = "stacker")]
-        let measure = StackSafe::new(measure);
 
         self.taffy
             .new_leaf_with_context(taffy_style, NodeContext { measure })

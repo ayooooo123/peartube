@@ -20,9 +20,9 @@ use crate::{
     Display, Element, ElementId, Entity, EntityId, ExternalDragPayload, ExternalDragPayloadSource,
     FileDropEvent, FocusHandle, Global, GlobalElementId, Hitbox, HitboxBehavior, HitboxId,
     InspectorElementId, IntoElement, IsZero, KeyContext, KeyDownEvent, KeyUpEvent, KeyboardButton,
-    KeyboardClickEvent, LayoutId, LongPressEvent, ModifiersChangedEvent, MouseButton,
+    KeyboardClickEvent, LayoutId, ModifiersChangedEvent, MouseButton,
     MouseClickEvent, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MousePressureEvent,
-    MouseUpEvent, OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels, Point, Render,
+    MouseUpEvent, Overflow, ParentElement, PinchEvent, Pixels, Point, Render,
     ScrollWheelEvent, SharedString, Size, Style, StyleRefinement, Styled, Task, TooltipId,
     TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
 };
@@ -32,7 +32,7 @@ use refineable::Refineable;
 use smallvec::SmallVec;
 use std::{
     any::{Any, TypeId},
-    cell::{Cell, RefCell},
+    cell::RefCell,
     cmp::Ordering,
     fmt::Debug,
     marker::PhantomData,
@@ -44,9 +44,6 @@ use std::{
 
 use super::ImageCacheProvider;
 
-#[cfg(feature = "stacker")]
-type StackSafe<T> = stacksafe::StackSafe<T>;
-#[cfg(not(feature = "stacker"))]
 type StackSafe<T> = T;
 
 const DRAG_THRESHOLD: f64 = 2.;
@@ -90,30 +87,15 @@ impl<T: 'static> DragMoveEvent<T> {
 }
 
 impl Interactivity {
-    /// Create an `Interactivity`, capturing the caller location in debug mode.
-    #[cfg(any(feature = "inspector", debug_assertions))]
-    #[track_caller]
-    pub fn new() -> Interactivity {
-        Interactivity {
-            source_location: Some(core::panic::Location::caller()),
-            ..Default::default()
-        }
-    }
 
     /// Create an `Interactivity`, capturing the caller location in debug mode.
-    #[cfg(not(any(feature = "inspector", debug_assertions)))]
     pub fn new() -> Interactivity {
         Interactivity::default()
     }
 
     /// Gets the source location of construction. Returns `None` when not in debug mode.
     pub fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        #[cfg(any(feature = "inspector", debug_assertions))]
-        {
-            self.source_location
-        }
 
-        #[cfg(not(any(feature = "inspector", debug_assertions)))]
         {
             None
         }
@@ -881,19 +863,6 @@ pub trait InteractiveElement: Sized {
     /// Selectors are only recorded in debug builds with the `test-support`
     /// feature. Elsewhere this is a no-op, so `test-support` can stay enabled
     /// in release builds without the per-frame cost.
-    #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
-    fn debug_selector(mut self, f: impl FnOnce() -> String) -> Self {
-        self.interactivity().debug_selector = Some(f());
-        self
-    }
-
-    /// Set a key that can be used to look up this element's bounds
-    /// in the [`crate::VisualTestContext::debug_bounds`] map.
-    ///
-    /// Selectors are only recorded in debug builds with the `test-support`
-    /// feature. Elsewhere this is a no-op, so `test-support` can stay enabled
-    /// in release builds without the per-frame cost.
-    #[cfg(not(any(test, all(debug_assertions, feature = "test-support"))))]
     #[inline]
     fn debug_selector(self, _: impl FnOnce() -> String) -> Self {
         self
@@ -1857,15 +1826,9 @@ pub struct DivFrameState {
 /// Interactivity state displayed an manipulated in the inspector.
 #[derive(Clone)]
 pub struct DivInspectorState {
-    /// The inspected element's base style. This is used for both inspecting and modifying the
-    /// state. In the future it will make sense to separate the read and write, possibly tracking
-    /// the modifications.
-    #[cfg(any(feature = "inspector", debug_assertions))]
-    pub base_style: Box<StyleRefinement>,
-    /// Inspects the bounds of the element.
     pub bounds: Bounds<Pixels>,
-    /// Size of the children of the element, or `bounds.size` if it has no children.
     pub content_size: Size<Pixels>,
+    pub base_style: Box<StyleRefinement>,
 }
 
 impl Styled for Div {
@@ -1882,10 +1845,6 @@ impl InteractiveElement for Div {
 
 impl ParentElement for Div {
     fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
-        #[cfg(feature = "stacker")]
-        self.children
-            .extend(elements.into_iter().map(StackSafe::new));
-        #[cfg(not(feature = "stacker"))]
         self.children.extend(elements);
     }
 }
@@ -2197,11 +2156,6 @@ pub struct Interactivity {
     pub(crate) override_role: Option<accesskit::Role>,
     pub(crate) aria: AriaProperties,
 
-    #[cfg(any(feature = "inspector", debug_assertions))]
-    pub(crate) source_location: Option<&'static core::panic::Location<'static>>,
-
-    #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
-    pub(crate) debug_selector: Option<String>,
 }
 
 impl Interactivity {
@@ -2214,22 +2168,6 @@ impl Interactivity {
         cx: &mut App,
         f: impl FnOnce(Style, &mut Window, &mut App) -> LayoutId,
     ) -> LayoutId {
-        #[cfg(any(feature = "inspector", debug_assertions))]
-        window.with_inspector_state(
-            _inspector_id,
-            cx,
-            |inspector_state: &mut Option<DivInspectorState>, _window| {
-                if let Some(inspector_state) = inspector_state {
-                    self.base_style = inspector_state.base_style.clone();
-                } else {
-                    *inspector_state = Some(DivInspectorState {
-                        base_style: self.base_style.clone(),
-                        bounds: Default::default(),
-                        content_size: Default::default(),
-                    })
-                }
-            },
-        );
 
         window.with_optional_element_state::<InteractiveElementState, _>(
             global_id,
@@ -2311,18 +2249,6 @@ impl Interactivity {
     ) -> R {
         self.content_size = content_size;
 
-        #[cfg(any(feature = "inspector", debug_assertions))]
-        window.with_inspector_state(
-            _inspector_id,
-            cx,
-            |inspector_state: &mut Option<DivInspectorState>, _window| {
-                if let Some(inspector_state) = inspector_state {
-                    inspector_state.bounds = bounds;
-                    inspector_state.content_size = content_size;
-                }
-            },
-        );
-
         if let Some(focus_handle) = self.tracked_focus_handle.as_ref() {
             window.set_focus_handle(focus_handle, cx);
 
@@ -2372,12 +2298,6 @@ impl Interactivity {
                         if self.tooltip_builder.is_some() {
                             self.tooltip_id = set_tooltip_on_window(active_tooltip, window);
                         } else {
-                            // If there is no longer a tooltip builder, remove the active tooltip.
-                            if let Some(long_press_tooltip_active) =
-                                element_state.long_press_tooltip_active.as_ref()
-                            {
-                                long_press_tooltip_active.set(false);
-                            }
                             element_state.active_tooltip.take();
                         }
                     }
@@ -2523,13 +2443,6 @@ impl Interactivity {
 
                 let style = self.compute_style_internal(hitbox, element_state.as_mut(), window, cx);
 
-                #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
-                if let Some(debug_selector) = &self.debug_selector {
-                    window
-                        .next_frame
-                        .record_debug_bounds(debug_selector.clone(), bounds);
-                }
-
                 self.paint_hover_group_handler(window, cx);
 
                 if style.visibility == Visibility::Hidden {
@@ -2615,12 +2528,6 @@ impl Interactivity {
                                         f(&style, window, cx);
 
                                         if let Some(_hitbox) = hitbox {
-                                            #[cfg(any(feature = "inspector", debug_assertions))]
-                                            window.insert_inspector_hitbox(
-                                                _hitbox.id,
-                                                _inspector_id,
-                                                cx,
-                                            );
 
                                             if let Some(group) = self.group.as_ref() {
                                                 GroupHitboxes::pop(group, cx);
@@ -2677,7 +2584,7 @@ impl Interactivity {
                         origin: hitbox.origin,
                         size: text.size(FONT_SIZE),
                     };
-                    if let Some(source_location) = self.source_location
+                    if let Some(source_location) = self.source_location()
                         && text_bounds.contains(&window.mouse_position())
                         && window.modifiers().secondary()
                     {
@@ -3193,10 +3100,6 @@ impl Interactivity {
                     .pending_mouse_down
                     .get_or_insert_with(Default::default)
                     .clone();
-                let long_press_tooltip_active = element_state
-                    .long_press_tooltip_active
-                    .get_or_insert_with(Default::default)
-                    .clone();
 
                 let tooltip_is_hoverable = tooltip_builder.hoverable;
                 let build_tooltip = Rc::new(move |window: &mut Window, cx: &mut App| {
@@ -3224,7 +3127,6 @@ impl Interactivity {
                     build_tooltip,
                     check_is_hovered,
                     check_is_hovered_during_prepaint,
-                    long_press_tooltip_active,
                     self.tooltip_show_delay,
                     window,
                 );
@@ -3605,6 +3507,60 @@ impl Interactivity {
 
 /// The per-frame state of an interactive element. Used for tracking stateful interactions like clicks
 /// and scroll offsets.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OngoingScroll {
+    last_event: Option<scheduler::Instant>,
+    axis: Option<crate::Axis>,
+}
+
+impl OngoingScroll {
+    pub fn filter(&mut self, delta: &mut Point<Pixels>, touch_phase: TouchPhase) {
+        const SCROLL_EVENT_SEPARATION: Duration = Duration::from_millis(28);
+        const UNLOCK_PERCENT: f32 = 1.9;
+        const UNLOCK_LOWER_BOUND: Pixels = px(6.);
+
+        if matches!(touch_phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            self.last_event = None;
+            self.axis = None;
+            return;
+        }
+        let (x, y) = (delta.x.abs(), delta.y.abs());
+        if x.is_zero() && y.is_zero() {
+            if touch_phase == TouchPhase::Started {
+                self.last_event = None;
+                self.axis = None;
+            }
+            return;
+        }
+        let now = scheduler::Instant::now();
+        let starts_new = touch_phase == TouchPhase::Started
+            || self
+                .last_event
+                .is_none_or(|t| now.duration_since(t) >= SCROLL_EVENT_SEPARATION);
+        let mut axis = self.axis;
+        if starts_new {
+            axis = Some(if x <= y {
+                crate::Axis::Vertical
+            } else {
+                crate::Axis::Horizontal
+            });
+        } else if x.max(y) >= UNLOCK_LOWER_BOUND {
+            match axis {
+                Some(crate::Axis::Vertical) if x > y && x >= y * UNLOCK_PERCENT => axis = None,
+                Some(crate::Axis::Horizontal) if y > x && y >= x * UNLOCK_PERCENT => axis = None,
+                _ => {}
+            }
+        }
+        self.last_event = Some(now);
+        self.axis = axis;
+        match axis {
+            Some(crate::Axis::Vertical) => delta.x = Pixels::ZERO,
+            Some(crate::Axis::Horizontal) => delta.y = Pixels::ZERO,
+            None => {}
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct InteractiveElementState {
     pub(crate) focus_handle: Option<FocusHandle>,
@@ -3623,7 +3579,6 @@ pub struct InteractiveElementState {
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
     ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
     pub(crate) active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
-    long_press_tooltip_active: Option<Rc<Cell<bool>>>,
 }
 
 /// Whether or not the element or a group that contains it is clicked by the mouse.
@@ -3715,7 +3670,6 @@ pub(crate) fn register_tooltip_mouse_handlers(
     build_tooltip: Rc<dyn Fn(&mut Window, &mut App) -> Option<(AnyView, bool)>>,
     check_is_hovered: Rc<dyn Fn(&Window) -> bool>,
     check_is_hovered_during_prepaint: Rc<dyn Fn(&Window) -> bool>,
-    long_press_tooltip_active: Rc<Cell<bool>>,
     show_delay: Option<Duration>,
     window: &mut Window,
 ) {
@@ -3748,44 +3702,6 @@ pub(crate) fn register_tooltip_mouse_handlers(
         move |_: &MouseDownEvent, _phase, window: &mut Window, _cx| {
             if !tooltip_id.is_some_and(|tooltip_id| tooltip_id.is_hovered(window)) {
                 clear_active_tooltip_if_not_hoverable(&active_tooltip, window);
-            }
-        }
-    });
-
-    window.on_mouse_event({
-        let active_tooltip = active_tooltip.clone();
-        let build_tooltip = build_tooltip.clone();
-        let check_is_hovered_during_prepaint = check_is_hovered_during_prepaint.clone();
-        move |event: &LongPressEvent, phase, window, cx| {
-            if !phase.bubble() {
-                return;
-            }
-
-            match event.phase {
-                TouchPhase::Started if !window.default_prevented() && check_is_hovered(window) => {
-                    if show_tooltip(
-                        &active_tooltip,
-                        &build_tooltip,
-                        &check_is_hovered_during_prepaint,
-                        Some(long_press_tooltip_active.clone()),
-                        window,
-                        cx,
-                    ) {
-                        long_press_tooltip_active.set(true);
-                        window.prevent_default();
-                        cx.stop_propagation();
-                    }
-                }
-                TouchPhase::Ended | TouchPhase::Cancelled
-                    if long_press_tooltip_active.replace(false) =>
-                {
-                    clear_active_tooltip(&active_tooltip, window);
-                    cx.stop_propagation();
-                }
-                TouchPhase::Started
-                | TouchPhase::Moved
-                | TouchPhase::Ended
-                | TouchPhase::Cancelled => {}
             }
         }
     });
@@ -3893,7 +3809,6 @@ fn handle_tooltip_mouse_move(
                             &active_tooltip,
                             &build_tooltip,
                             &check_is_hovered_during_prepaint,
-                            None,
                             window,
                             cx,
                         );
@@ -3915,7 +3830,6 @@ fn show_tooltip(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
     build_tooltip: &Rc<dyn Fn(&mut Window, &mut App) -> Option<(AnyView, bool)>>,
     check_is_hovered_during_prepaint: &Rc<dyn Fn(&Window) -> bool>,
-    long_press_tooltip_active: Option<Rc<Cell<bool>>>,
     window: &mut Window,
     cx: &mut App,
 ) -> bool {
@@ -3927,12 +3841,6 @@ fn show_tooltip(
                 view,
                 mouse_position: window.mouse_position(),
                 check_visible_and_update: Rc::new(move |tooltip_bounds, window, cx| {
-                    if long_press_tooltip_active
-                        .as_ref()
-                        .is_some_and(|active| active.get())
-                    {
-                        return true;
-                    }
                     let Some(active_tooltip) = weak_active_tooltip.upgrade() else {
                         return false;
                     };

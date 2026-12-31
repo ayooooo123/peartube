@@ -21,8 +21,6 @@ use std::{
 
 use super::Context;
 use crate::util::atomic_incr_if_not_zero;
-#[cfg(any(test, gpui_leak_detection))]
-use collections::HashMap;
 
 slotmap::new_key_type! {
     /// A unique identifier for a entity across the application.
@@ -63,8 +61,6 @@ pub(crate) struct EntityMap {
 pub(crate) struct EntityRefCounts {
     counts: SlotMap<EntityId, AtomicUsize>,
     dropped_entity_ids: Vec<EntityId>,
-    #[cfg(any(test, gpui_leak_detection))]
-    leak_detector: LeakDetector,
 }
 
 pub(super) struct LeaseInner {
@@ -79,11 +75,6 @@ impl EntityMap {
             ref_counts: Arc::new(RwLock::new(EntityRefCounts {
                 counts: SlotMap::with_key(),
                 dropped_entity_ids: Vec::new(),
-                #[cfg(any(test, gpui_leak_detection))]
-                leak_detector: LeakDetector {
-                    next_handle_id: 0,
-                    entity_handles: HashMap::default(),
-                },
             })),
         }
     }
@@ -91,27 +82,6 @@ impl EntityMap {
     #[doc(hidden)]
     pub fn ref_counts_drop_handle(&self) -> Arc<RwLock<EntityRefCounts>> {
         self.ref_counts.clone()
-    }
-
-    /// Captures a snapshot of all entities that currently have alive handles.
-    ///
-    /// The returned [`LeakDetectorSnapshot`] can later be passed to
-    /// [`assert_no_new_leaks`](Self::assert_no_new_leaks) to verify that no
-    /// entities created after the snapshot are still alive.
-    #[cfg(any(test, gpui_leak_detection))]
-    pub fn leak_detector_snapshot(&self) -> LeakDetectorSnapshot {
-        self.ref_counts.read().leak_detector.snapshot()
-    }
-
-    /// Asserts that no entities created after `snapshot` still have alive handles.
-    ///
-    /// See [`LeakDetector::assert_no_new_leaks`] for details.
-    #[cfg(any(test, gpui_leak_detection))]
-    pub fn assert_no_new_leaks(&self, snapshot: &LeakDetectorSnapshot) {
-        self.ref_counts
-            .read()
-            .leak_detector
-            .assert_no_new_leaks(snapshot)
     }
 
     /// Reserve a slot for an entity, which you can subsequently use with `insert`.
@@ -268,8 +238,6 @@ pub struct AnyEntity {
     pub(crate) entity_id: EntityId,
     pub(crate) entity_type: TypeId,
     entity_map: Weak<RwLock<EntityRefCounts>>,
-    #[cfg(any(test, gpui_leak_detection))]
-    handle_id: HandleId,
 }
 
 impl AnyEntity {
@@ -277,19 +245,10 @@ impl AnyEntity {
         id: EntityId,
         entity_type: TypeId,
         entity_map: Weak<RwLock<EntityRefCounts>>,
-        #[cfg(any(test, gpui_leak_detection))] type_name: &'static str,
     ) -> Self {
         Self {
             entity_id: id,
             entity_type,
-            #[cfg(any(test, gpui_leak_detection))]
-            handle_id: entity_map
-                .clone()
-                .upgrade()
-                .unwrap()
-                .write()
-                .leak_detector
-                .handle_created(id, Some(type_name)),
             entity_map,
         }
     }
@@ -345,14 +304,6 @@ impl Clone for AnyEntity {
             entity_id: self.entity_id,
             entity_type: self.entity_type,
             entity_map: self.entity_map.clone(),
-            #[cfg(any(test, gpui_leak_detection))]
-            handle_id: self
-                .entity_map
-                .upgrade()
-                .unwrap()
-                .write()
-                .leak_detector
-                .handle_created(self.entity_id, None),
         }
     }
 }
@@ -374,13 +325,6 @@ impl Drop for AnyEntity {
             }
         }
 
-        #[cfg(any(test, gpui_leak_detection))]
-        if let Some(entity_map) = self.entity_map.upgrade() {
-            entity_map
-                .write()
-                .leak_detector
-                .handle_released(self.entity_id, self.handle_id)
-        }
     }
 }
 
@@ -452,8 +396,6 @@ impl<T: 'static> Entity<T> {
                 id,
                 TypeId::of::<T>(),
                 entity_map,
-                #[cfg(any(test, gpui_leak_detection))]
-                std::any::type_name::<T>(),
             ),
             entity_type: PhantomData,
         }
@@ -626,67 +568,7 @@ impl AnyWeakEntity {
             entity_id: self.entity_id,
             entity_type: self.entity_type,
             entity_map: self.entity_ref_counts.clone(),
-            #[cfg(any(test, gpui_leak_detection))]
-            handle_id: self
-                .entity_ref_counts
-                .upgrade()
-                .unwrap()
-                .write()
-                .leak_detector
-                .handle_created(self.entity_id, None),
         })
-    }
-
-    /// Asserts that the entity referenced by this weak handle has been fully released.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// let entity = cx.new(|_| MyEntity::new());
-    /// let weak = entity.downgrade();
-    /// drop(entity);
-    ///
-    /// // Verify the entity was released
-    /// weak.assert_released();
-    /// ```
-    ///
-    /// # Debugging Leaks
-    ///
-    /// With leak detection enabled (build with `GPUI_LEAK_DETECTION=1`), a failure
-    /// lists each leaked handle. Also set the `LEAK_BACKTRACE` environment variable
-    /// to see where they were allocated:
-    ///
-    /// ```bash
-    /// GPUI_LEAK_DETECTION=1 LEAK_BACKTRACE=1 cargo test my_test
-    /// ```
-    ///
-    /// # Panics
-    ///
-    /// - Panics if any strong handles to the entity are still alive.
-    /// - Panics if the entity was recently dropped but cleanup hasn't completed yet
-    ///   (resources are retained until the end of the effect cycle).
-    #[cfg(any(test, feature = "test-support", gpui_leak_detection))]
-    pub fn assert_released(&self) {
-        #[cfg(any(test, gpui_leak_detection))]
-        self.entity_ref_counts
-            .upgrade()
-            .unwrap()
-            .write()
-            .leak_detector
-            .assert_released(self.entity_id);
-
-        if self
-            .entity_ref_counts
-            .upgrade()
-            .and_then(|ref_counts| Some(ref_counts.read().counts.get(self.entity_id)?.load(SeqCst)))
-            .is_some()
-        {
-            panic!(
-                "entity is still alive, or was recently dropped and its resources are retained \
-                 until the end of the effect cycle. Build with GPUI_LEAK_DETECTION=1 to list \
-                 its live handles."
-            )
-        }
     }
 
     /// Creates a weak entity that can never be upgraded.
@@ -890,324 +772,3 @@ impl<T: 'static> PartialOrd for WeakEntity<T> {
     }
 }
 
-/// Controls whether backtraces are captured when entity handles are created.
-///
-/// Set the `LEAK_BACKTRACE` environment variable to any non-empty value to enable
-/// backtrace capture. This helps identify where leaked handles were allocated.
-#[cfg(any(test, gpui_leak_detection))]
-static LEAK_BACKTRACE: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| std::env::var("LEAK_BACKTRACE").is_ok_and(|b| !b.is_empty()));
-
-/// Unique identifier for a specific entity handle instance.
-///
-/// This is distinct from `EntityId` - while multiple handles can point to the same
-/// entity (same `EntityId`), each handle has its own unique `HandleId`.
-#[cfg(any(test, gpui_leak_detection))]
-#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
-pub(crate) struct HandleId {
-    id: u64,
-}
-
-/// Tracks entity handle allocations to detect leaks.
-///
-/// The leak detector is enabled in tests and when the `leak-detection` feature is active.
-/// It tracks every `Entity<T>` and `AnyEntity` handle that is created and released,
-/// allowing you to verify that all handles to an entity have been properly dropped.
-///
-/// # How do leaks happen?
-///
-/// Entities are reference-counted structures that can own other entities
-/// allowing to form cycles. If such a strong-reference counted cycle is
-/// created, all participating strong entities in this cycle will effectively
-/// leak as they cannot be released anymore.
-///
-/// Cycles can also happen if an entity owns a task or subscription that it
-/// itself owns a strong reference to the entity again.
-///
-/// # Usage
-///
-/// You can use `WeakEntity::assert_released` or `AnyWeakEntity::assert_released`
-/// to verify that an entity has been fully released:
-///
-/// ```ignore
-/// let entity = cx.new(|_| MyEntity::new());
-/// let weak = entity.downgrade();
-/// drop(entity);
-///
-/// // This will panic if any handles to the entity are still alive
-/// weak.assert_released();
-/// ```
-///
-/// # Debugging Leaks
-///
-/// When a leak is detected, the detector will panic with information about the leaked
-/// handles. To see where the leaked handles were allocated, set the `LEAK_BACKTRACE`
-/// environment variable:
-///
-/// ```bash
-/// LEAK_BACKTRACE=1 cargo test my_test
-/// ```
-///
-/// This will capture and display backtraces for each leaked handle, helping you
-/// identify where leaked handles were created.
-///
-/// # How It Works
-///
-/// - When an entity handle is created (via `Entity::new`, `Entity::clone`, or
-///   `WeakEntity::upgrade`), `handle_created` is called to register the handle.
-/// - When a handle is dropped, `handle_released` removes it from tracking.
-/// - `assert_released` verifies that no handles remain for a given entity.
-#[cfg(any(test, gpui_leak_detection))]
-pub(crate) struct LeakDetector {
-    next_handle_id: u64,
-    entity_handles: HashMap<EntityId, EntityLeakData>,
-}
-
-/// A snapshot of the set of alive entities at a point in time.
-///
-/// Created by [`LeakDetector::snapshot`]. Can later be passed to
-/// [`LeakDetector::assert_no_new_leaks`] to verify that no new entity
-/// handles remain between the snapshot and the current state.
-#[cfg(any(test, feature = "test-support", gpui_leak_detection))]
-#[derive(Default)]
-pub struct LeakDetectorSnapshot {
-    #[cfg(any(test, gpui_leak_detection))]
-    entity_ids: collections::HashSet<EntityId>,
-}
-
-#[cfg(any(test, gpui_leak_detection))]
-struct EntityLeakData {
-    handles: HashMap<HandleId, Option<backtrace::Backtrace>>,
-    type_name: &'static str,
-}
-
-#[cfg(any(test, gpui_leak_detection))]
-impl LeakDetector {
-    /// Records that a new handle has been created for the given entity.
-    ///
-    /// Returns a unique `HandleId` that must be passed to `handle_released` when
-    /// the handle is dropped. If `LEAK_BACKTRACE` is set, captures a backtrace
-    /// at the allocation site.
-    #[track_caller]
-    pub fn handle_created(
-        &mut self,
-        entity_id: EntityId,
-        type_name: Option<&'static str>,
-    ) -> HandleId {
-        let id = gpui_util::post_inc(&mut self.next_handle_id);
-        let handle_id = HandleId { id };
-        let handles = self
-            .entity_handles
-            .entry(entity_id)
-            .or_insert_with(|| EntityLeakData {
-                handles: HashMap::default(),
-                type_name: type_name.unwrap_or("<unknown>"),
-            });
-        handles.handles.insert(
-            handle_id,
-            LEAK_BACKTRACE.then(backtrace::Backtrace::new_unresolved),
-        );
-        handle_id
-    }
-
-    /// Records that a handle has been released (dropped).
-    ///
-    /// This removes the handle from tracking. The `handle_id` should be the same
-    /// one returned by `handle_created` when the handle was allocated.
-    pub fn handle_released(&mut self, entity_id: EntityId, handle_id: HandleId) {
-        if let std::collections::hash_map::Entry::Occupied(mut data) =
-            self.entity_handles.entry(entity_id)
-        {
-            data.get_mut().handles.remove(&handle_id);
-            if data.get().handles.is_empty() {
-                data.remove();
-            }
-        }
-    }
-
-    /// Asserts that all handles to the given entity have been released.
-    ///
-    /// # Panics
-    ///
-    /// Panics if any handles to the entity are still alive. The panic message
-    /// includes backtraces for each leaked handle if `LEAK_BACKTRACE` is set,
-    /// otherwise it suggests setting the environment variable to get more info.
-    pub fn assert_released(&mut self, entity_id: EntityId) {
-        use std::fmt::Write as _;
-
-        if let Some(data) = self.entity_handles.remove(&entity_id) {
-            let mut out = String::new();
-            for (_, backtrace) in data.handles {
-                if let Some(mut backtrace) = backtrace {
-                    backtrace.resolve();
-                    let backtrace = BacktraceFormatter(backtrace);
-                    writeln!(out, "Leaked handle:\n{:?}", backtrace).unwrap();
-                } else {
-                    writeln!(
-                        out,
-                        "Leaked handle: (export LEAK_BACKTRACE to find allocation site)"
-                    )
-                    .unwrap();
-                }
-            }
-            panic!("Handles for {} leaked:\n{out}", data.type_name);
-        }
-    }
-
-    /// Captures a snapshot of all entity IDs that currently have alive handles.
-    ///
-    /// The returned [`LeakDetectorSnapshot`] can later be passed to
-    /// [`assert_no_new_leaks`](Self::assert_no_new_leaks) to verify that no
-    /// entities created after the snapshot are still alive.
-    pub fn snapshot(&self) -> LeakDetectorSnapshot {
-        LeakDetectorSnapshot {
-            entity_ids: self.entity_handles.keys().copied().collect(),
-        }
-    }
-
-    /// Asserts that no entities created after `snapshot` still have alive handles.
-    ///
-    /// Entities that were already tracked at the time of the snapshot are ignored,
-    /// even if they still have handles. Only *new* entities (those whose
-    /// `EntityId` was not present in the snapshot) are considered leaks.
-    ///
-    /// # Panics
-    ///
-    /// Panics if any new entity handles exist. The panic message lists every
-    /// leaked entity with its type name, and includes allocation-site backtraces
-    /// when `LEAK_BACKTRACE` is set.
-    pub fn assert_no_new_leaks(&self, snapshot: &LeakDetectorSnapshot) {
-        use std::fmt::Write as _;
-
-        let mut out = String::new();
-        for (entity_id, data) in &self.entity_handles {
-            if snapshot.entity_ids.contains(entity_id) {
-                continue;
-            }
-            for (_, backtrace) in &data.handles {
-                if let Some(backtrace) = backtrace {
-                    let mut backtrace = backtrace.clone();
-                    backtrace.resolve();
-                    let backtrace = BacktraceFormatter(backtrace);
-                    writeln!(
-                        out,
-                        "Leaked handle for entity {} ({entity_id:?}):\n{:?}",
-                        data.type_name, backtrace
-                    )
-                    .unwrap();
-                } else {
-                    writeln!(
-                        out,
-                        "Leaked handle for entity {} ({entity_id:?}): (export LEAK_BACKTRACE to find allocation site)",
-                        data.type_name
-                    )
-                    .unwrap();
-                }
-            }
-        }
-
-        if !out.is_empty() {
-            panic!("New entity leaks detected since snapshot:\n{out}");
-        }
-    }
-}
-
-#[cfg(any(test, gpui_leak_detection))]
-impl Drop for LeakDetector {
-    fn drop(&mut self) {
-        use std::fmt::Write;
-
-        if self.entity_handles.is_empty() || std::thread::panicking() {
-            return;
-        }
-
-        let mut out = String::new();
-        for (entity_id, data) in self.entity_handles.drain() {
-            for (_handle, backtrace) in data.handles {
-                if let Some(mut backtrace) = backtrace {
-                    backtrace.resolve();
-                    let backtrace = BacktraceFormatter(backtrace);
-                    writeln!(
-                        out,
-                        "Leaked handle for entity {} ({entity_id:?}):\n{:?}",
-                        data.type_name, backtrace
-                    )
-                    .unwrap();
-                } else {
-                    writeln!(
-                        out,
-                        "Leaked handle for entity {} ({entity_id:?}): (export LEAK_BACKTRACE to find allocation site)",
-                        data.type_name
-                    )
-                    .unwrap();
-                }
-            }
-        }
-        panic!("Exited with leaked handles:\n{out}");
-    }
-}
-
-#[cfg(any(test, gpui_leak_detection))]
-struct BacktraceFormatter(backtrace::Backtrace);
-
-#[cfg(any(test, gpui_leak_detection))]
-impl fmt::Debug for BacktraceFormatter {
-    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
-        use backtrace::{BacktraceFmt, BytesOrWideString, PrintFmt};
-
-        let style = if fmt.alternate() {
-            PrintFmt::Full
-        } else {
-            PrintFmt::Short
-        };
-
-        // When printing paths we try to strip the cwd if it exists, otherwise
-        // we just print the path as-is. Note that we also only do this for the
-        // short format, because if it's full we presumably want to print
-        // everything.
-        let cwd = std::env::current_dir();
-        let mut print_path = move |fmt: &mut fmt::Formatter<'_>, path: BytesOrWideString<'_>| {
-            let path = path.into_path_buf();
-            if style != PrintFmt::Full {
-                if let Ok(cwd) = &cwd {
-                    if let Ok(suffix) = path.strip_prefix(cwd) {
-                        return fmt::Display::fmt(&suffix.display(), fmt);
-                    }
-                }
-            }
-            fmt::Display::fmt(&path.display(), fmt)
-        };
-
-        let mut f = BacktraceFmt::new(fmt, style, &mut print_path);
-        f.add_context()?;
-        let mut strip = true;
-        for frame in self.0.frames() {
-            if let [symbol, ..] = frame.symbols()
-                && let Some(name) = symbol.name()
-                && let Some(filename) = name.as_str()
-            {
-                match filename {
-                    "test::run_test_in_process"
-                    | "scheduler::executor::spawn_local_with_source_location::impl$1::poll<core::pin::Pin<alloc::boxed::Box<dyn$<core::future::future::Future<assoc$<Output,enum2$<core::result::Result<workspace::OpenResult,anyhow::Error> > > > >,alloc::alloc::Global> > >" => {
-                        strip = true
-                    }
-                    "gpui::app::entity_map::LeakDetector::handle_created" => {
-                        strip = false;
-                        continue;
-                    }
-                    "zed::main" => {
-                        strip = true;
-                        f.frame().backtrace_frame(frame)?;
-                    }
-                    _ => {}
-                }
-            }
-            if strip {
-                continue;
-            }
-            f.frame().backtrace_frame(frame)?;
-        }
-        f.finish()?;
-        Ok(())
-    }
-}

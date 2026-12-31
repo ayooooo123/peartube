@@ -175,13 +175,6 @@ mod any_view {
         cx: &mut App,
     ) -> AnyElement {
         let view = view.clone().downcast::<V>().unwrap();
-        // Record the view's Render type name so the accessibility debug dump can
-        // attribute nodes to the view that produced them.
-        #[cfg(debug_assertions)]
-        window
-            .a11y
-            .view_type_names
-            .insert(view.entity_id(), std::any::type_name::<V>());
         view.update(cx, |view, cx| view.render(window, cx).into_any_element())
     }
 }
@@ -259,8 +252,6 @@ pub struct ViewElement<V: View> {
     view: Option<V>,
     entity_id: Option<EntityId>,
     cached_style: Option<StyleRefinement>,
-    #[cfg(feature = "profiler")]
-    view_type_name: &'static str,
     #[cfg(debug_assertions)]
     source: &'static core::panic::Location<'static>,
 }
@@ -281,8 +272,6 @@ impl<V: View> ViewElement<V> {
         ViewElement {
             entity_id,
             cached_style: None,
-            #[cfg(feature = "profiler")]
-            view_type_name,
             view: Some(view),
             #[cfg(debug_assertions)]
             source: core::panic::Location::caller(),
@@ -350,8 +339,6 @@ impl<V: View> Element for ViewElement<V> {
     ) -> (LayoutId, Self::RequestLayoutState) {
         if let Some(entity_id) = self.entity_id {
             // Stateful path: create a reactive boundary.
-            #[cfg(feature = "profiler")]
-            let start = window.window_profiler.begin_view();
             let view = &mut self.view;
             let layout = request_layout_view(
                 entity_id,
@@ -359,12 +346,6 @@ impl<V: View> Element for ViewElement<V> {
                 window,
                 cx,
                 &mut |window, cx| view.take().unwrap().render(window, cx).into_any_element(),
-            );
-            #[cfg(feature = "profiler")]
-            window.window_profiler.end_view(
-                start,
-                self.view_type_name,
-                crate::profiler::ViewPhase::RequestLayout,
             );
             layout
         } else {
@@ -390,8 +371,6 @@ impl<V: View> Element for ViewElement<V> {
     ) -> Option<AnyElement> {
         if let Some(entity_id) = self.entity_id {
             // Stateful path.
-            #[cfg(feature = "profiler")]
-            let start = window.window_profiler.begin_view();
             let prepainted = prepaint_view(
                 entity_id,
                 global_id,
@@ -406,12 +385,6 @@ impl<V: View> Element for ViewElement<V> {
                         .render(window, cx)
                         .into_any_element()
                 },
-            );
-            #[cfg(feature = "profiler")]
-            window.window_profiler.end_view(
-                start,
-                self.view_type_name,
-                crate::profiler::ViewPhase::Prepaint,
             );
             prepainted
         } else {
@@ -432,8 +405,6 @@ impl<V: View> Element for ViewElement<V> {
     ) {
         if let Some(entity_id) = self.entity_id {
             // Stateful path.
-            #[cfg(feature = "profiler")]
-            let start = window.window_profiler.begin_view();
             paint_view(
                 entity_id,
                 self.cached_style.is_some(),
@@ -441,12 +412,6 @@ impl<V: View> Element for ViewElement<V> {
                 element,
                 window,
                 cx,
-            );
-            #[cfg(feature = "profiler")]
-            window.window_profiler.end_view(
-                start,
-                self.view_type_name,
-                crate::profiler::ViewPhase::Paint,
             );
         } else {
             // Stateless path: just paint the element.

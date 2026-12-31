@@ -2,37 +2,21 @@ mod app_menu;
 mod keyboard;
 mod keystroke;
 
-/// Types for configuring parent-anchored popup windows such as menus, dropdowns and tooltips.
-pub mod popup;
-
-#[cfg(all(
-    any(target_os = "windows", target_os = "linux"),
-    feature = "screen-capture"
-))]
-pub(crate) type PlatformScreenCaptureFrame = scap::frame::Frame;
-#[cfg(not(feature = "screen-capture"))]
 pub(crate) type PlatformScreenCaptureFrame = ();
-#[cfg(all(target_os = "macos", feature = "screen-capture"))]
-pub(crate) type PlatformScreenCaptureFrame =
-    objc2_core_foundation::CFRetained<objc2_core_video::CVImageBuffer>;
 
 use crate::{
     Action, AnyWindowHandle, App, AsyncWindowContext, BackgroundExecutor, Bounds,
     DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult, Edges, ExternalDragPayload, Font,
     FontId, FontMetrics, FontRun, ForegroundExecutor, GlyphId, GpuSpecs, Hsla, ImageSource, Keymap,
-    LineLayout, MissingGlyphSink, Pixels, PlatformGestures, PlatformInput, Point, Priority,
+    LineLayout, MissingGlyphSink, Pixels, PlatformInput, Point, Priority,
     RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Scene, ShapedGlyph,
     ShapedRun, SharedString, Size, SvgRenderer, SystemWindowTab, Task, Window, WindowControlArea,
     hash, point, px, size,
 };
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
-use anyhow::bail;
 use anyhow::{Context as _, Result};
 use async_task::Runnable;
 use collections::FxHashMap;
 use futures::channel::oneshot;
-#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-use image::RgbaImage;
 use image::codecs::gif::GifDecoder;
 use image::{AnimationDecoder as _, DynamicImage, Frame};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -171,83 +155,11 @@ impl ActivityGuard {
 }
 
 // TODO(jk): return an enum instead of a string
-/// Return which compositor we're guessing we'll use.
-/// Does not attempt to connect to the given compositor.
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
-#[inline]
-pub fn guess_compositor() -> &'static str {
-    if std::env::var_os("ZED_HEADLESS").is_some() {
-        return "Headless";
-    }
-    GraphicalEnvironment::detect().guess_compositor()
-}
-
-/// The graphical session to connect to: the variables that locate its display server, as some
-/// process sees them.
-///
-/// A long-running process can outlive the graphical session it was started in, so a platform
-/// that attaches to a display server later can be given a fresher environment than its own.
-/// While connected, programs the platform launches (for example to open a URL) get these
-/// variables instead of the ones this process started with. Apply
-/// [`App::graphical_environment`] to the programs an app launches, for the same reason.
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
-#[derive(Clone, Debug, Default)]
-pub struct GraphicalEnvironment {
-    /// `WAYLAND_DISPLAY`: a socket name relative to `xdg_runtime_dir`, or an absolute path.
-    pub wayland_display: Option<OsString>,
-    /// `DISPLAY`: the X11 display name.
-    pub x11_display: Option<OsString>,
-    /// `XDG_RUNTIME_DIR`: the directory containing Wayland sockets.
-    pub xdg_runtime_dir: Option<OsString>,
-    /// `XDG_ACTIVATION_TOKEN`: lets the first window take focus on Wayland.
-    ///
-    /// A platform takes this process's token from its environment when it's created, and uses
-    /// it if it starts windowed. Pass one here to switch to windowed mode later, for example
-    /// the token of the process that asked for a window.
-    pub activation_token: Option<String>,
-}
-
-/// The graphical session to connect to: the Windows session whose desktop windows appear on.
-///
-/// A process can only show windows in its own session, so switching to windowed mode fails if
-/// this names another one, for example when a process started over SSH is asked to show a
-/// window on the desktop.
-#[cfg(target_os = "windows")]
-#[derive(Clone, Debug, Default)]
-pub struct GraphicalEnvironment {
-    /// The session ID, as `ProcessIdToSessionId` reports it. `None` means this process's own
-    /// session.
-    pub session_id: Option<u32>,
-}
-
-#[cfg(target_os = "windows")]
-impl GraphicalEnvironment {
-    /// Returns the environment of this process's session.
-    pub fn detect() -> Self {
-        let mut session_id = 0;
-        // SAFETY: `session_id` is a valid pointer for the call's duration.
-        let result = unsafe {
-            windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(
-                windows::Win32::System::Threading::GetCurrentProcessId(),
-                &mut session_id,
-            )
-        };
-        Self {
-            session_id: result.is_ok().then_some(session_id),
-        }
-    }
-
-    /// Does nothing on this platform: programs inherit the session of the process that
-    /// starts them.
-    pub fn apply_to(&self, _command: &mut std::process::Command) {}
-}
 
 /// The graphical session to connect to. Carries nothing yet on this platform.
-#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "windows")))]
 #[derive(Clone, Debug, Default)]
 pub struct GraphicalEnvironment;
 
-#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "windows")))]
 impl GraphicalEnvironment {
     /// Returns the environment of this process's graphical session.
     pub fn detect() -> Self {
@@ -265,67 +177,6 @@ pub enum WindowingRequest {
     Headless,
     /// Connected to the display server that the environment names.
     Windowed(GraphicalEnvironment),
-}
-
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
-impl GraphicalEnvironment {
-    /// Reads the display variables from this process's environment.
-    ///
-    /// This only reads environment variables: whether they name a reachable display server is
-    /// checked when a platform connects. Leaves `activation_token` unset: see its documentation.
-    pub fn detect() -> Self {
-        Self {
-            wayland_display: std::env::var_os("WAYLAND_DISPLAY"),
-            x11_display: std::env::var_os("DISPLAY"),
-            xdg_runtime_dir: std::env::var_os("XDG_RUNTIME_DIR"),
-            activation_token: None,
-        }
-    }
-
-    /// Sets this environment's display variables on `command`, and removes the ones it doesn't
-    /// set, so the program connects to this graphical session rather than the one this process
-    /// started in. Leaves `XDG_ACTIVATION_TOKEN` alone.
-    pub fn apply_to(&self, command: &mut std::process::Command) {
-        for (name, value) in [
-            ("WAYLAND_DISPLAY", &self.wayland_display),
-            ("DISPLAY", &self.x11_display),
-            ("XDG_RUNTIME_DIR", &self.xdg_runtime_dir),
-        ] {
-            match value {
-                Some(value) => command.env(name, value),
-                None => command.env_remove(name),
-            };
-        }
-    }
-
-    /// Returns the compositor this environment selects: Wayland, then X11, then headless.
-    ///
-    /// Does not attempt to connect to the compositor.
-    pub fn guess_compositor(&self) -> &'static str {
-        let is_set =
-            |value: &Option<OsString>| value.as_ref().is_some_and(|value| !value.is_empty());
-        if cfg!(feature = "wayland") && is_set(&self.wayland_display) {
-            "Wayland"
-        } else if cfg!(feature = "x11") && is_set(&self.x11_display) {
-            "X11"
-        } else {
-            "Headless"
-        }
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
-bitflags::bitflags! {
-    /// The windowing modes a platform may start in or switch to.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct WindowingModes: u8 {
-        /// Connected to a Wayland compositor.
-        const WAYLAND = 1 << 0;
-        /// Connected to an X server.
-        const X11 = 1 << 1;
-        /// No display server. Windows lay out and handle input but draw nothing.
-        const HEADLESS = 1 << 2;
-    }
 }
 
 #[expect(missing_docs)]
@@ -447,13 +298,6 @@ pub trait Platform: 'static {
     /// Desktop platforms never invoke this.
     fn on_memory_warning(&self, _callback: Box<dyn FnMut()>) {}
 
-    /// The platform's gesture recognition services, if it provides any
-    /// beyond gpui's portable recognizers. See
-    /// [`PlatformGestures`](crate::PlatformGestures).
-    fn gestures(&self) -> Option<Rc<dyn PlatformGestures>> {
-        None
-    }
-
     fn set_menus(&self, menus: Vec<Menu>, keymap: &Keymap);
     fn get_menus(&self) -> Option<Vec<OwnedMenu>> {
         None
@@ -485,36 +329,6 @@ pub trait Platform: 'static {
     /// before opening windows or posting notifications.
     fn set_app_identity(&self, identifier: &str, name: &str) {
         _ = (identifier, name);
-    }
-
-    /// Posts a notification to the operating system's notification center.
-    ///
-    /// Posting a notification whose [`SystemNotification::tag`] matches an
-    /// earlier one replaces that notification where the platform supports it.
-    /// No-op on platforms without notification support, or when delivery is
-    /// unavailable (e.g. authorization was denied).
-    fn show_system_notification(&self, notification: SystemNotification) {
-        _ = notification;
-    }
-
-    /// Removes the delivered or pending notification with this tag.
-    ///
-    /// Best-effort: some platforms cannot retract a notification once shown,
-    /// in which case it ages out of the notification center on its own.
-    fn dismiss_system_notification(&self, tag: &str) {
-        _ = tag;
-    }
-
-    /// Registers the callback invoked when the user activates a system
-    /// notification, either by clicking its body or one of its action
-    /// buttons.
-    ///
-    /// Implementations must invoke the callback on the main thread.
-    fn on_system_notification_response(
-        &self,
-        callback: Box<dyn FnMut(SystemNotificationResponse)>,
-    ) {
-        _ = callback;
     }
 
     fn compositor_name(&self) -> &'static str {
@@ -553,19 +367,8 @@ pub trait Platform: 'static {
         Task::ready(Ok(self.read_from_clipboard()))
     }
 
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    fn read_from_primary(&self) -> Option<ClipboardItem>;
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    fn write_to_primary(&self, item: ClipboardItem);
-
-    #[cfg(target_os = "macos")]
     fn read_from_find_pasteboard(&self) -> Option<ClipboardItem>;
-    #[cfg(target_os = "macos")]
     fn write_to_find_pasteboard(&self, item: ClipboardItem);
-
-    fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>>;
-    fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>>;
-    fn delete_credentials(&self, url: &str) -> Task<Result<()>>;
 
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout>;
     fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper>;
@@ -611,40 +414,23 @@ pub trait PlatformDisplay: Debug {
     }
 }
 
-/// A notification posted to the operating system's notification center,
-/// rather than rendered as in-app UI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SystemNotification {
-    /// Stable identity for the notification. Posting a new notification with
-    /// the same tag replaces the previous one where the platform supports it,
-    /// and responses carry the tag back to the application.
     pub tag: SharedString,
-    /// The notification's headline.
     pub title: SharedString,
-    /// Additional text displayed below the title.
     pub body: SharedString,
-    /// Buttons offered on the notification. Platforms that cannot display
-    /// action buttons show the notification without them.
     pub actions: Vec<SystemNotificationAction>,
 }
 
-/// A button offered on a [`SystemNotification`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SystemNotificationAction {
-    /// Identifies the action in [`SystemNotificationResponse::action_id`]
-    /// when the user presses this button.
     pub id: SharedString,
-    /// The button's user-visible label.
     pub label: SharedString,
 }
 
-/// The user's activation of a [`SystemNotification`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SystemNotificationResponse {
-    /// The [`SystemNotification::tag`] of the activated notification.
     pub tag: SharedString,
-    /// The pressed action button's [`SystemNotificationAction::id`], or
-    /// `None` when the user activated the notification body itself.
     pub action_id: Option<SharedString>,
 }
 
@@ -816,14 +602,6 @@ impl WindowButton {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    fn index(&self) -> usize {
-        match self {
-            WindowButton::Minimize => 0,
-            WindowButton::Maximize => 1,
-            WindowButton::Close => 2,
-        }
-    }
 }
 
 /// Maximum number of [`WindowButton`]s per side in the titlebar.
@@ -839,99 +617,6 @@ pub struct WindowButtonLayout {
     pub left: [Option<WindowButton>; MAX_BUTTONS_PER_SIDE],
     /// Buttons on the right side of the titlebar.
     pub right: [Option<WindowButton>; MAX_BUTTONS_PER_SIDE],
-}
-
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
-impl WindowButtonLayout {
-    /// Returns Zed's built-in fallback button layout for Linux titlebars.
-    pub fn linux_default() -> Self {
-        Self {
-            left: [None; MAX_BUTTONS_PER_SIDE],
-            right: [
-                Some(WindowButton::Minimize),
-                Some(WindowButton::Maximize),
-                Some(WindowButton::Close),
-            ],
-        }
-    }
-
-    /// Parses a GNOME-style `button-layout` string (e.g. `"close,minimize:maximize"`).
-    pub fn parse(layout_string: &str) -> Result<Self> {
-        fn parse_side(
-            s: &str,
-            seen_buttons: &mut [bool; MAX_BUTTONS_PER_SIDE],
-            unrecognized: &mut Vec<String>,
-        ) -> [Option<WindowButton>; MAX_BUTTONS_PER_SIDE] {
-            let mut result = [None; MAX_BUTTONS_PER_SIDE];
-            let mut i = 0;
-            for name in s.split(',') {
-                let trimmed = name.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let button = match trimmed {
-                    "minimize" => Some(WindowButton::Minimize),
-                    "maximize" => Some(WindowButton::Maximize),
-                    "close" => Some(WindowButton::Close),
-                    other => {
-                        unrecognized.push(other.to_string());
-                        None
-                    }
-                };
-                if let Some(button) = button {
-                    if seen_buttons[button.index()] {
-                        continue;
-                    }
-                    if let Some(slot) = result.get_mut(i) {
-                        *slot = Some(button);
-                        seen_buttons[button.index()] = true;
-                        i += 1;
-                    }
-                }
-            }
-            result
-        }
-
-        let (left_str, right_str) = layout_string.split_once(':').unwrap_or(("", layout_string));
-        let mut unrecognized = Vec::new();
-        let mut seen_buttons = [false; MAX_BUTTONS_PER_SIDE];
-        let layout = Self {
-            left: parse_side(left_str, &mut seen_buttons, &mut unrecognized),
-            right: parse_side(right_str, &mut seen_buttons, &mut unrecognized),
-        };
-
-        if !unrecognized.is_empty()
-            && layout.left.iter().all(Option::is_none)
-            && layout.right.iter().all(Option::is_none)
-        {
-            bail!(
-                "button layout string {:?} contains no valid buttons (unrecognized: {})",
-                layout_string,
-                unrecognized.join(", ")
-            );
-        }
-
-        Ok(layout)
-    }
-
-    /// Formats the layout back into a GNOME-style `button-layout` string.
-    #[cfg(test)]
-    pub fn format(&self) -> String {
-        fn format_side(buttons: &[Option<WindowButton>; MAX_BUTTONS_PER_SIDE]) -> String {
-            buttons
-                .iter()
-                .flatten()
-                .map(|button| match button {
-                    WindowButton::Minimize => "minimize",
-                    WindowButton::Maximize => "maximize",
-                    WindowButton::Close => "close",
-                })
-                .collect::<Vec<_>>()
-                .join(",")
-        }
-
-        format!("{}:{}", format_side(&self.left), format_side(&self.right))
-    }
 }
 
 /// A type to describe which sides of the window are currently tiled in some way
@@ -1010,10 +695,6 @@ pub struct RequestFrameOptions {
 /// source; the remaining bits encode nanoseconds from `origin`. `u64::MAX` is empty.
 /// Without the `profiler` feature, this accumulator has no timestamp storage.
 pub struct PlatformFrameSignal {
-    #[cfg(feature = "profiler")]
-    origin: Instant,
-    #[cfg(feature = "profiler")]
-    first_signal: std::sync::atomic::AtomicU64,
 }
 
 impl Default for PlatformFrameSignal {
@@ -1026,10 +707,6 @@ impl PlatformFrameSignal {
     /// Creates an empty signal accumulator.
     pub fn new() -> Self {
         Self {
-            #[cfg(feature = "profiler")]
-            origin: Instant::now(),
-            #[cfg(feature = "profiler")]
-            first_signal: std::sync::atomic::AtomicU64::new(u64::MAX),
         }
     }
 
@@ -1049,40 +726,11 @@ impl PlatformFrameSignal {
     #[inline]
     #[cfg_attr(not(feature = "profiler"), expect(unused_variables))]
     pub fn record(&self, at: Instant, source: FrameRequestSource) {
-        #[cfg(feature = "profiler")]
-        {
-            let nanoseconds = at
-                .saturating_duration_since(self.origin)
-                .as_nanos()
-                .min(u128::from((u64::MAX >> 1) - 1)) as u64;
-            let source_bit = match source {
-                FrameRequestSource::NativeCallback => 0,
-                FrameRequestSource::LocalSchedule => 1,
-            };
-            self.first_signal.fetch_min(
-                (nanoseconds << 1) | source_bit,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-        }
     }
 
     /// Drains the first platform frame request time and source, leaving the accumulator empty.
     #[inline]
     pub fn take(&self) -> Option<(Instant, FrameRequestSource)> {
-        #[cfg(feature = "profiler")]
-        {
-            let signal = self
-                .first_signal
-                .swap(u64::MAX, std::sync::atomic::Ordering::Relaxed);
-            (signal != u64::MAX).then(|| {
-                let source = match signal & 1 {
-                    0 => FrameRequestSource::NativeCallback,
-                    _ => FrameRequestSource::LocalSchedule,
-                };
-                (self.origin + Duration::from_nanos(signal >> 1), source)
-            })
-        }
-        #[cfg(not(feature = "profiler"))]
         {
             None
         }
@@ -1263,7 +911,6 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn is_simple_fullscreen(&self) -> bool {
         false
     }
-    #[cfg(target_os = "macos")]
     fn set_traffic_light_position(&self, _position: Point<Pixels>) {}
     fn show_character_palette(&self) {}
     fn titlebar_double_click(&self, _is_resizable: bool, _is_minimizable: bool) {}
@@ -1282,9 +929,6 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     fn restore_native_window_state(&self, _state: &[u8]) {}
 
-    #[cfg(target_os = "windows")]
-    fn get_raw_handle(&self) -> windows::Win32::Foundation::HWND;
-
     // Linux specific methods
     fn inner_window_bounds(&self) -> WindowBounds {
         self.window_bounds()
@@ -1300,8 +944,6 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     fn start_window_resize(&self, _edge: ResizeEdge) {}
     fn set_exclusive_zone(&self, _zone: Pixels) {}
-    #[cfg(all(target_os = "linux", feature = "wayland"))]
-    fn set_exclusive_edge(&self, _edge: layer_shell::Anchor) {}
     fn set_input_region(&self, _region: Option<&[Bounds<Pixels>]>) {}
     fn window_decorations(&self) -> Decorations {
         Decorations::Server
@@ -1361,39 +1003,6 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Inform the adapter of updated window bounds.
     fn a11y_update_window_bounds(&self) {}
 
-    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-    fn as_test(&mut self) -> Option<&mut TestWindow> {
-        None
-    }
-
-    /// Renders the given scene to a texture and returns the pixel data as an RGBA image.
-    /// This does not present the frame to screen - useful for visual testing where we want
-    /// to capture what would be rendered without displaying it or requiring the window to be visible.
-    #[cfg(any(test, feature = "test-support"))]
-    fn render_to_image(&self, _scene: &Scene) -> Result<RgbaImage> {
-        anyhow::bail!("render_to_image not implemented for this platform")
-    }
-}
-
-/// A renderer for headless windows that can produce real rendered output.
-#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-pub trait PlatformHeadlessRenderer {
-    /// Render a scene and return the result as an RGBA image.
-    fn render_scene_to_image(
-        &mut self,
-        scene: &Scene,
-        size: Size<DevicePixels>,
-    ) -> Result<RgbaImage>;
-
-    /// Render a scene to an offscreen target without reading the result back.
-    ///
-    /// This is the headless analogue of presenting a frame: it performs the
-    /// same CPU-side scene encoding and GPU submission as drawing to a real
-    /// window, but doesn't block on GPU completion or copy pixels back.
-    fn render_scene(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<()>;
-
-    /// Returns the sprite atlas used by this renderer.
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
 }
 
 /// Type alias for runnables with metadata.
@@ -1446,17 +1055,8 @@ pub trait PlatformDispatcher: Send + Sync {
         ActivityGuard::noop()
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-    fn as_test(&self) -> Option<&TestDispatcher> {
-        None
-    }
-
     // This cfg must match the `threaded_dispatcher` module's, which implements
     // this method whenever it compiles.
-    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-    fn as_threaded(&self) -> Option<&ThreadedDispatcher> {
-        None
-    }
 }
 
 #[expect(missing_docs)]
@@ -1718,10 +1318,6 @@ pub trait PlatformAtlas {
     ) -> Result<Option<AtlasTile>>;
     fn remove(&self, key: &AtlasKey);
 
-    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-    fn contains(&self, _key: &AtlasKey) -> bool {
-        false
-    }
 }
 
 #[doc(hidden)]
@@ -1848,10 +1444,6 @@ impl PlatformAtlas for HeadlessAtlas {
         self.0.lock().remove(key);
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-    fn contains(&self, key: &AtlasKey) -> bool {
-        self.0.lock().contains(key)
-    }
 }
 
 #[doc(hidden)]
@@ -2589,7 +2181,6 @@ pub struct WindowParams {
 
     pub window_min_size: Option<Size<Pixels>>,
 
-    #[cfg(target_os = "macos")]
     pub tabbing_identifier: Option<String>,
 }
 
@@ -2680,21 +2271,8 @@ pub enum WindowKind {
     /// use sparingly!
     PopUp,
 
-    /// A parent-anchored, platform-native popup window for menus, comboboxes, context menus and
-    /// tooltips. Unlike [`WindowKind::PopUp`], it is positioned relative to a parent window.
-    ///
-    /// The popup's size comes from [`WindowOptions::window_bounds`], whose origin is ignored.
-    /// See [`popup::PopupOptions`] for the placement options. Platforms without a native
-    /// implementation reject it with [`popup::PopupNotSupportedError`].
-    AnchoredPopup(popup::PopupOptions),
-
     /// A floating window that appears on top of its parent window
     Floating,
-
-    /// A Wayland LayerShell window, used to draw overlays or backgrounds for applications such as
-    /// docks, notifications or wallpapers.
-    #[cfg(all(target_os = "linux", feature = "wayland"))]
-    LayerShell(layer_shell::LayerShellOptions),
 
     /// A window that appears on top of its parent window and blocks interaction with it
     /// until the modal window is closed
@@ -3274,13 +2852,6 @@ impl Image {
     /// Use the GPUI `remove_asset` API to drop this image, if possible.
     pub fn remove_asset(self: Arc<Self>, cx: &mut App) {
         ImageSource::Image(self).remove_asset(cx);
-    }
-
-    /// Check whether this image is present in GPUI's asset cache (loading or
-    /// loaded), without fetching it.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn is_asset_cached(self: &Arc<Self>, cx: &App) -> bool {
-        ImageSource::Image(self.clone()).is_asset_cached(cx)
     }
 
     /// Convert the clipboard image to an `ImageData` object.

@@ -34,7 +34,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -65,7 +64,6 @@ import androidx.compose.ui.unit.sp
 import com.peartube.app.Entry
 import com.peartube.app.player.Track
 import com.peartube.shared.clock
-import kotlinx.coroutines.delay
 import org.json.JSONObject
 import java.util.Locale
 import kotlin.math.abs
@@ -79,45 +77,18 @@ data class TvCastMusicMetadata(
     val monogram: String,
 )
 
-enum class TvMusicControlKind {
-    None,
-    Play,
-    Pause,
-    Seek,
-    Stop,
-}
+enum class TvMusicControlKind { None, Play, Pause, Seek, Stop }
 
 data class TvMusicControlPlan(
     val kind: TvMusicControlKind = TvMusicControlKind.None,
     val targetPositionMs: Long? = null,
 )
 
-/**
- * Pure JVM-testable rules for detecting cast music, extracting track metadata,
- * planning remote cast transport commands, and formatting cast state updates.
- */
 object TvMusicCastLogic {
-    private val MUSIC_ID_PREFIXES = listOf(
-        "music:",
-        "audio:",
-        "album:",
-        "mb:",
-        "discogs:",
-        "track:",
-        "ytmusic:",
-        "soundcloud:",
-    )
-    private val MUSIC_KEY_PREFIXES = listOf(
-        "music:",
-        "audio:",
-        "ext:ytmusic:",
-        "ext:music:",
-        "ytmusic:",
-    )
-    private val AUDIO_EXT_REGEX = Regex(
-        """\.(mp3|flac|m4a|aac|ogg|opus|wav|alac|aiff)(\?.*)?$""",
-        RegexOption.IGNORE_CASE,
-    )
+    private val MUSIC_ID_PREFIXES = listOf("music:", "audio:", "album:", "mb:", "discogs:", "track:", "ytmusic:", "soundcloud:")
+    private val MUSIC_KEY_PREFIXES = listOf("music:", "audio:", "ext:ytmusic:", "ext:music:", "ytmusic:")
+    private val AUDIO_EXT_REGEX = Regex("""\.(mp3|flac|m4a|aac|ogg|opus|wav|alac|aiff)(\?.*)?$""", RegexOption.IGNORE_CASE)
+    private val SEPARATORS = listOf(" — ", " – ", " - ")
 
     fun isMusicCast(cmd: TvCommand, matchedEntry: Entry? = null): Boolean {
         val kindLower = cmd.mediaKind.trim().lowercase(Locale.ROOT)
@@ -128,42 +99,22 @@ object TvMusicCastLogic {
         if (hasMusicPrefix(cmd.entryId, MUSIC_ID_PREFIXES)) return true
         if (hasMusicPrefix(cmd.entryKey, MUSIC_KEY_PREFIXES)) return true
         val url = cmd.streamUrl ?: cmd.httpStreamUrl ?: ""
-        if (AUDIO_EXT_REGEX.containsMatchIn(cmd.title) ||
+        return AUDIO_EXT_REGEX.containsMatchIn(cmd.title) ||
             AUDIO_EXT_REGEX.containsMatchIn(cmd.entryId) ||
             AUDIO_EXT_REGEX.containsMatchIn(url)
-        ) {
-            return true
-        }
-        return false
     }
 
-    /**
-     * Runtime fallback for untagged cast URLs: when NativePlayer probes tracks and finds
-     * at least one audio stream and zero video streams, promote playback to the music player.
-     */
-    fun isAudioOnlyTracks(tracks: List<Track>): Boolean {
-        if (tracks.isEmpty()) return false
-        val hasAudio = tracks.any { it.kind.equals("audio", ignoreCase = true) }
-        val hasVideo = tracks.any { it.kind.equals("video", ignoreCase = true) }
-        return hasAudio && !hasVideo
-    }
+    fun isAudioOnlyTracks(tracks: List<Track>): Boolean =
+        tracks.any { it.kind.equals("audio", ignoreCase = true) } &&
+            tracks.none { it.kind.equals("video", ignoreCase = true) }
 
-    /**
-     * Cast music stays accessible through the top navigation menu indicator pill (`TvMusicTopNavPill`)
-     * without taking up the bottom of the screen with the full-width mini bar.
-     */
     fun shouldShowBottomMiniBar(state: TvMusicPlayerState): Boolean =
         state.isActive && !state.expanded && !state.isCast
 
-    fun parseCastTrackMetadata(
-        cmd: TvCommand,
-        matchedEntry: Entry? = null,
-    ): TvCastMusicMetadata {
+    fun parseCastTrackMetadata(cmd: TvCommand, matchedEntry: Entry? = null): TvCastMusicMetadata {
         val rawTitle = cmd.title.trim().ifBlank { matchedEntry?.title?.trim().orEmpty() }.ifBlank { "Cast Music" }
         val explicitArtist = cmd.artist.trim().ifBlank { matchedEntry?.music?.artist?.trim().orEmpty() }
-        val explicitAlbum = cmd.album.trim().ifBlank {
-            if (matchedEntry?.music != null) matchedEntry.title.trim() else ""
-        }
+        val explicitAlbum = cmd.album.trim().ifBlank { if (matchedEntry?.music != null) matchedEntry.title.trim() else "" }
         val (parsedTitle, parsedArtist) = if (explicitArtist.isNotEmpty()) {
             val cleanTrack = matchedEntry?.music?.title?.trim()?.takeIf { it.isNotEmpty() }
                 ?: stripTrailingArtist(rawTitle, explicitArtist)
@@ -174,16 +125,8 @@ object TvMusicCastLogic {
         val finalTitle = parsedTitle.ifBlank { rawTitle }
         val finalArtist = parsedArtist.ifBlank { "Cast from Phone" }
         val finalAlbum = explicitAlbum.ifBlank { "Cast from Phone" }
-        val seedSource = "${finalTitle.lowercase(Locale.ROOT)}|${finalArtist.lowercase(Locale.ROOT)}|${cmd.entryKey}"
-        val seed = abs(seedSource.hashCode().toLong()).coerceAtLeast(1L)
-        return TvCastMusicMetadata(
-            title = finalTitle,
-            artist = finalArtist,
-            album = finalAlbum,
-            artUrl = cmd.artUrl.trim(),
-            seed = seed,
-            monogram = buildMonogram(finalTitle, finalArtist),
-        )
+        val seed = abs("${finalTitle.lowercase(Locale.ROOT)}|${finalArtist.lowercase(Locale.ROOT)}|${cmd.entryKey}".hashCode().toLong()).coerceAtLeast(1L)
+        return TvCastMusicMetadata(finalTitle, finalArtist, finalAlbum, cmd.artUrl.trim(), seed, buildMonogram(finalTitle, finalArtist))
     }
 
     fun resolveCastMusicControl(
@@ -197,15 +140,8 @@ object TvMusicCastLogic {
             "play" -> TvMusicControlPlan(TvMusicControlKind.Play)
             "pause" -> TvMusicControlPlan(TvMusicControlKind.Pause)
             "togglePlay" -> TvMusicControlPlan(if (state.playing) TvMusicControlKind.Pause else TvMusicControlKind.Play)
-            "seek" -> {
-                val target = clampSeek(positionMs ?: return TvMusicControlPlan(), state.durationMs)
-                TvMusicControlPlan(TvMusicControlKind.Seek, targetPositionMs = target)
-            }
-            "skip" -> {
-                val delta = deltaMs ?: return TvMusicControlPlan()
-                val target = clampSeek(state.positionMs + delta, state.durationMs)
-                TvMusicControlPlan(TvMusicControlKind.Seek, targetPositionMs = target)
-            }
+            "seek" -> positionMs?.let { TvMusicControlPlan(TvMusicControlKind.Seek, clampSeek(it, state.durationMs)) } ?: TvMusicControlPlan()
+            "skip" -> deltaMs?.let { TvMusicControlPlan(TvMusicControlKind.Seek, clampSeek(state.positionMs + it, state.durationMs)) } ?: TvMusicControlPlan()
             "stop" -> TvMusicControlPlan(TvMusicControlKind.Stop)
             else -> TvMusicControlPlan()
         }
@@ -216,29 +152,20 @@ object TvMusicCastLogic {
         return if (durationMs > 0L) nonNeg.coerceAtMost(durationMs) else nonNeg
     }
 
-    fun buildCastMusicReportJson(
-        state: TvMusicPlayerState,
-        ended: Boolean = false,
-        idle: Boolean = false,
-    ): JSONObject {
+    fun buildCastMusicReportJson(state: TvMusicPlayerState, ended: Boolean = false, idle: Boolean = false): JSONObject =
         if (idle) {
-            return JSONObject()
-                .put("idle", true)
-                .put("playing", false)
-                .put("buffering", false)
-                .put("ended", true)
-                .put("positionMs", 0L)
+            JSONObject().put("idle", true).put("playing", false).put("buffering", false).put("ended", true).put("positionMs", 0L)
+        } else {
+            JSONObject()
+                .put("positionMs", state.positionMs.coerceAtLeast(0L))
+                .put("durationMs", state.durationMs.takeIf { it > 0L } ?: JSONObject.NULL)
+                .put("playing", state.playing && !ended)
+                .put("buffering", state.buffering && !ended)
+                .put("ended", ended)
+                .put("error", state.error ?: JSONObject.NULL)
+                .put("audio", 0)
+                .put("subtitle", -1)
         }
-        return JSONObject()
-            .put("positionMs", state.positionMs.coerceAtLeast(0L))
-            .put("durationMs", state.durationMs.takeIf { it > 0L } ?: JSONObject.NULL)
-            .put("playing", state.playing && !ended)
-            .put("buffering", state.buffering && !ended)
-            .put("ended", ended)
-            .put("error", state.error ?: JSONObject.NULL)
-            .put("audio", 0)
-            .put("subtitle", -1)
-    }
 
     fun castSourceBadgeLabel(mode: String?): String = when (mode?.lowercase(Locale.ROOT)) {
         "private-p2p" -> "CAST · PRIVATE P2P"
@@ -248,13 +175,11 @@ object TvMusicCastLogic {
 
     private fun hasMusicPrefix(value: String, prefixes: List<String>): Boolean {
         val lower = value.trim().lowercase(Locale.ROOT)
-        if (lower.isEmpty()) return false
-        return prefixes.any { lower.startsWith(it) }
+        return lower.isNotEmpty() && prefixes.any { lower.startsWith(it) }
     }
 
     private fun stripTrailingArtist(rawTitle: String, artist: String): String {
-        val separators = listOf(" — ", " – ", " - ")
-        for (sep in separators) {
+        for (sep in SEPARATORS) {
             val suffix = "$sep$artist"
             if (rawTitle.endsWith(suffix, ignoreCase = true)) {
                 val stripped = rawTitle.dropLast(suffix.length).trim()
@@ -265,15 +190,12 @@ object TvMusicCastLogic {
     }
 
     private fun splitTitleAndArtist(raw: String): Pair<String, String> {
-        val separators = listOf(" — ", " – ", " - ")
-        for (sep in separators) {
+        for (sep in SEPARATORS) {
             val idx = raw.indexOf(sep)
             if (idx > 0 && idx + sep.length < raw.length) {
                 val left = raw.substring(0, idx).trim()
                 val right = raw.substring(idx + sep.length).trim()
-                if (left.isNotEmpty() && right.isNotEmpty()) {
-                    return left to right
-                }
+                if (left.isNotEmpty() && right.isNotEmpty()) return left to right
             }
         }
         return raw to ""
@@ -300,47 +222,17 @@ fun TvMusicEqualizerBars(
     modifier: Modifier = Modifier,
 ) {
     val transition = rememberInfiniteTransition(label = "tvMusicEq")
-    val p1 by transition.animateFloat(
-        initialValue = 0.28f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(tween(420, easing = FastOutSlowInEasing), RepeatMode.Reverse),
-        label = "eq1",
-    )
-    val p2 by transition.animateFloat(
-        initialValue = 0.88f,
-        targetValue = 0.24f,
-        animationSpec = infiniteRepeatable(tween(520, easing = FastOutSlowInEasing), RepeatMode.Reverse),
-        label = "eq2",
-    )
-    val p3 by transition.animateFloat(
-        initialValue = 0.42f,
-        targetValue = 0.96f,
-        animationSpec = infiniteRepeatable(tween(360, easing = FastOutSlowInEasing), RepeatMode.Reverse),
-        label = "eq3",
-    )
+    val p1 by transition.animateFloat(0.28f, 1.0f, infiniteRepeatable(tween(420, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "eq1")
+    val p2 by transition.animateFloat(0.88f, 0.24f, infiniteRepeatable(tween(520, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "eq2")
+    val p3 by transition.animateFloat(0.42f, 0.96f, infiniteRepeatable(tween(360, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "eq3")
     val heights = if (playing) listOf(p1, p2, p3) else listOf(0.35f, 0.55f, 0.35f)
-    Row(
-        modifier = modifier.height(maxHeight),
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
-        verticalAlignment = Alignment.Bottom,
-    ) {
+    Row(modifier = modifier.height(maxHeight), horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.Bottom) {
         heights.forEach { frac ->
-            Box(
-                modifier = Modifier
-                    .width(barWidth)
-                    .fillMaxHeight(frac.coerceIn(0.2f, 1f))
-                    .clip(CircleShape)
-                    .background(color),
-            )
+            Box(Modifier.width(barWidth).fillMaxHeight(frac.coerceIn(0.2f, 1f)).clip(CircleShape).background(color))
         }
     }
 }
 
-/**
- * Accessible "Now Playing" pill embedded directly in the floating top navigation bar.
- * Pressing Up from any shelf immediately reaches this pill so users can open the full
- * music player in one click without scrolling past shelves.
- */
 @Composable
 fun TvMusicTopNavPill(
     state: TvMusicPlayerState,
@@ -349,57 +241,28 @@ fun TvMusicTopNavPill(
 ) {
     val title = state.displayTitle.ifBlank { return }
     var focused by remember { mutableStateOf(false) }
-    val bg = when {
-        focused -> TvPearl
-        else -> TvBrandSoft.copy(alpha = 0.88f)
-    }
     val fg = if (focused) TvPearlInk else TvInk
     val eqColor = if (focused) TvPearlInk else if (state.isCast) TvAccent else TvBrandHover
 
     Row(
         modifier = modifier
             .clip(CircleShape)
-            .background(bg)
-            .border(
-                width = if (focused) 1.5.dp else 0.dp,
-                color = if (focused) TvWhite else Color.Transparent,
-                shape = CircleShape,
-            )
-            .tvClickable(
-                onFocusChange = { focused = it },
-                onClick = onClick,
-            )
+            .background(if (focused) TvPearl else TvBrandSoft.copy(alpha = 0.88f))
+            .border(if (focused) 1.5.dp else 0.dp, if (focused) TvWhite else Color.Transparent, CircleShape)
+            .tvClickable(onFocusChange = { focused = it }, onClick = onClick)
             .padding(horizontal = 11.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        TvMusicEqualizerBars(playing = state.playing, color = eqColor, barWidth = 2.5.dp, maxHeight = 12.dp)
-        Text(
-            text = title,
-            color = fg,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Bold,
-            maxLines = 1,
-            softWrap = false,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.widthIn(max = 116.dp),
-        )
+        TvMusicEqualizerBars(state.playing, eqColor, barWidth = 2.5.dp, maxHeight = 12.dp)
+        Text(title, color = fg, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 116.dp))
         if (state.isCast) {
             Box(
-                modifier = Modifier
-                    .clip(CircleShape)
+                Modifier.clip(CircleShape)
                     .background(if (focused) TvPearlInk.copy(alpha = 0.14f) else TvAccent.copy(alpha = 0.2f))
                     .padding(horizontal = 5.dp, vertical = 2.dp),
             ) {
-                Text(
-                    text = "CAST",
-                    color = if (focused) TvPearlInk else TvAccent,
-                    fontSize = 9.5.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    letterSpacing = 0.5.sp,
-                    maxLines = 1,
-                    softWrap = false,
-                )
+                Text("CAST", color = if (focused) TvPearlInk else TvAccent, fontSize = 9.5.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 0.5.sp, maxLines = 1, softWrap = false)
             }
         }
     }
@@ -431,11 +294,7 @@ fun TvMusicMiniBar(
     onStop: () -> Unit,
 ) {
     val trackTitle = state.displayTitle.ifBlank { return }
-    val progressFrac = if (state.durationMs > 0L) {
-        (state.positionMs.toFloat() / state.durationMs.toFloat()).coerceIn(0f, 1f)
-    } else {
-        0f
-    }
+    val progressFrac = if (state.durationMs > 0L) (state.positionMs.toFloat() / state.durationMs.toFloat()).coerceIn(0f, 1f) else 0f
     val hasQueueControls = state.queue.size > 1
     var infoFocused by remember { mutableStateOf(false) }
 
@@ -443,133 +302,58 @@ fun TvMusicMiniBar(
         modifier = Modifier
             .fillMaxWidth()
             .tvPanel(RoundedCornerShape(18.dp), TvCardElevated.copy(alpha = 0.96f))
-            .border(
-                width = if (infoFocused) 1.5.dp else TvStrokeHairline,
-                color = if (infoFocused) TvPearl else TvFloatEdge,
-                shape = RoundedCornerShape(18.dp),
-            ),
+            .border(if (infoFocused) 1.5.dp else TvStrokeHairline, if (infoFocused) TvPearl else TvFloatEdge, RoundedCornerShape(18.dp)),
     ) {
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .height(3.dp)
-                .background(TvWhite.copy(alpha = 0.08f)),
-        ) {
-            Box(
-                Modifier
-                    .fillMaxWidth(progressFrac)
-                    .fillMaxHeight()
-                    .background(if (state.isCast) TvAccent else TvBrand),
-            )
+        Box(Modifier.fillMaxWidth().height(3.dp).background(TvWhite.copy(alpha = 0.08f))) {
+            Box(Modifier.fillMaxWidth(progressFrac).fillMaxHeight().background(if (state.isCast) TvAccent else TvBrand))
         }
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // Focusable track card region: clicking expands straight into the dedicated full player.
             Row(
                 modifier = Modifier
                     .weight(1f)
                     .clip(RoundedCornerShape(12.dp))
                     .background(if (infoFocused) TvWhite.copy(alpha = 0.10f) else Color.Transparent)
-                    .tvClickable(
-                        onFocusChange = { infoFocused = it },
-                        onClick = onOpenPlayer,
-                    )
+                    .tvClickable(onFocusChange = { infoFocused = it }, onClick = onOpenPlayer)
                     .padding(horizontal = 8.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Box(
-                    modifier = Modifier
-                        .size(46.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .border(TvStrokeHairline, TvArtEdge, RoundedCornerShape(10.dp)),
+                    Modifier.size(46.dp).clip(RoundedCornerShape(10.dp)).border(TvStrokeHairline, TvArtEdge, RoundedCornerShape(10.dp)),
                     contentAlignment = Alignment.Center,
                 ) {
-                    TvPosterImage(
-                        url = state.artUrl,
-                        fallbackTitle = trackTitle,
-                        monogram = state.monogram,
-                        seed = state.seed,
-                        modifier = Modifier.fillMaxSize(),
-                    )
+                    TvPosterImage(state.artUrl, trackTitle, state.monogram, state.seed, Modifier.fillMaxSize())
                     Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(4.dp)
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(TvBg.copy(alpha = 0.78f))
-                            .padding(horizontal = 4.dp, vertical = 3.dp),
+                        Modifier.align(Alignment.BottomEnd).padding(4.dp).clip(RoundedCornerShape(4.dp))
+                            .background(TvBg.copy(alpha = 0.78f)).padding(horizontal = 4.dp, vertical = 3.dp),
                     ) {
-                        TvMusicEqualizerBars(
-                            playing = state.playing,
-                            color = if (state.isCast) TvAccent else TvBrandHover,
-                            barWidth = 2.dp,
-                            maxHeight = 9.dp,
-                        )
+                        TvMusicEqualizerBars(state.playing, if (state.isCast) TvAccent else TvBrandHover, barWidth = 2.dp, maxHeight = 9.dp)
                     }
                 }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = trackTitle,
-                            color = TvInk,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
-                        )
-                        if (state.isCast) {
-                            TvBadge(
-                                text = "CAST",
-                                color = TvAccent,
-                                background = TvAccent.copy(alpha = 0.16f),
-                            )
-                        }
-                        if (state.buffering) {
-                            CircularProgressIndicator(
-                                color = TvBrandHover,
-                                strokeWidth = 2.dp,
-                                modifier = Modifier.size(13.dp),
-                            )
-                        }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(trackTitle, color = TvInk, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                        if (state.isCast) TvBadge("CAST", TvAccent, TvAccent.copy(alpha = 0.16f))
+                        if (state.buffering) CircularProgressIndicator(color = TvBrandHover, strokeWidth = 2.dp, modifier = Modifier.size(13.dp))
                     }
-                    val timeStr = if (state.durationMs > 0L) {
-                        "${clock(state.positionMs)} / ${clock(state.durationMs)}"
-                    } else {
-                        clock(state.positionMs)
-                    }
-                    val subtitleParts = buildList {
-                        state.artist.takeIf { it.isNotBlank() }?.let(::add)
-                        state.albumTitle.takeIf { it.isNotBlank() && !it.equals(state.artist, ignoreCase = true) }?.let(::add)
-                        add(timeStr)
-                    }
-                    Text(
-                        text = subtitleParts.joinToString(" · "),
-                        color = TvDim,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                    val timeStr = if (state.durationMs > 0L) "${clock(state.positionMs)} / ${clock(state.durationMs)}" else clock(state.positionMs)
+                    val subtitleParts = listOfNotNull(
+                        state.artist.takeIf { it.isNotBlank() },
+                        state.albumTitle.takeIf { it.isNotBlank() && !it.equals(state.artist, ignoreCase = true) },
+                        timeStr,
                     )
+                    Text(subtitleParts.joinToString(" · "), color = TvDim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
 
             TvFocusButton("Open Player", primary = true, onClick = onOpenPlayer)
-            if (hasQueueControls) {
-                TvFocusButton("Prev", onClick = onPrev)
-            }
+            if (hasQueueControls) TvFocusButton("Prev", onClick = onPrev)
             TvFocusButton(if (state.playing) "Pause" else "Play", onClick = onTogglePlay)
-            if (hasQueueControls) {
-                TvFocusButton("Next", onClick = onNext)
-            }
+            if (hasQueueControls) TvFocusButton("Next", onClick = onNext)
             TvFocusButton("Stop", accent = TvDanger, onClick = onStop)
         }
     }
@@ -596,11 +380,7 @@ private fun TvMusicSeekBar(
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
             .background(if (focused) TvWhite.copy(alpha = 0.08f) else Color.Transparent)
-            .border(
-                width = if (focused) 1.5.dp else 0.dp,
-                color = if (focused) TvPearl.copy(alpha = 0.85f) else Color.Transparent,
-                shape = RoundedCornerShape(14.dp),
-            )
+            .border(if (focused) 1.5.dp else 0.dp, if (focused) TvPearl.copy(alpha = 0.85f) else Color.Transparent, RoundedCornerShape(14.dp))
             .padding(horizontal = 12.dp, vertical = 10.dp)
             .onFocusChanged { focused = it.isFocused }
             .onPreviewKeyEvent { ev ->
@@ -623,355 +403,144 @@ private fun TvMusicSeekBar(
             .pointerInput(dur) {
                 if (dur > 0L) {
                     detectTapGestures { offset ->
-                        val target = ((offset.x / barWidthPx.toFloat()).coerceIn(0f, 1f) * dur.toFloat()).toLong()
-                        onSeek(target)
+                        onSeek(((offset.x / barWidthPx.toFloat()).coerceIn(0f, 1f) * dur.toFloat()).toLong())
                     }
                 }
             },
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Canvas(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(if (focused) 18.dp else 12.dp),
-        ) {
+        Canvas(Modifier.fillMaxWidth().height(if (focused) 18.dp else 12.dp)) {
             val trackH = if (focused) 7.dp.toPx() else 5.dp.toPx()
             val cy = size.height / 2f
             val top = cy - trackH / 2f
             val radius = CornerRadius(trackH / 2f, trackH / 2f)
-            drawRoundRect(
-                color = TvWhite.copy(alpha = 0.22f),
-                topLeft = Offset(0f, top),
-                size = Size(size.width, trackH),
-                cornerRadius = radius,
-            )
+            drawRoundRect(TvWhite.copy(alpha = 0.22f), Offset(0f, top), Size(size.width, trackH), radius)
             val fillW = (size.width * frac).coerceIn(0f, size.width)
             if (fillW > 0f) {
-                drawRoundRect(
-                    color = if (focused) TvPearl else accentColor,
-                    topLeft = Offset(0f, top),
-                    size = Size(fillW, trackH),
-                    cornerRadius = radius,
-                )
+                drawRoundRect(if (focused) TvPearl else accentColor, Offset(0f, top), Size(fillW, trackH), radius)
             }
             if (focused && dur > 0L) {
                 val knobR = 7.5.dp.toPx()
-                val knobX = fillW.coerceIn(knobR, (size.width - knobR).coerceAtLeast(knobR))
-                drawCircle(color = TvWhite, radius = knobR, center = Offset(knobX, cy))
+                drawCircle(TvWhite, knobR, Offset(fillW.coerceIn(knobR, (size.width - knobR).coerceAtLeast(knobR)), cy))
             }
         }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             val summary = buildString {
                 append(clock(positionMs))
                 append(" / ")
                 append(if (dur > 0L) clock(dur) else "--:--")
-                if (remainingMs > 0L) {
-                    append("  ·  -")
-                    append(clock(remainingMs))
-                }
-                if (endsAt != null) {
-                    append("  ·  ")
-                    append(endsAt)
-                }
+                if (remainingMs > 0L) append("  ·  -${clock(remainingMs)}")
+                if (endsAt != null) append("  ·  $endsAt")
             }
-            Text(
-                text = summary,
-                color = TvInk,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
+            Text(summary, color = TvInk, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
             if (focused && dur > 0L) {
-                Text(
-                    text = "◀ / ▶ Scrub",
-                    color = TvPearl,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(start = 12.dp),
-                )
+                Text("◀ / ▶ Scrub", color = TvPearl, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 12.dp))
             }
         }
     }
 }
 
-/**
- * Dedicated full-screen 10-foot music player opened from the minimized dock or top-nav pill.
- * Pressing Back minimizes back to TV browsing while music continues playing uninterrupted.
- */
 @Composable
-fun TvFullMusicPlayerScreen(
-    model: TvModel,
-    state: TvMusicPlayerState,
-) {
+fun TvFullMusicPlayerScreen(model: TvModel, state: TvMusicPlayerState) {
     val playPauseFocus = remember { FocusRequester() }
     val clockState = LocalTvClock.current
     val trackTitle = state.displayTitle.ifBlank { "Now Playing" }
     val hasQueue = state.queue.size > 1
     val accent = if (state.isCast) TvAccent else TvBrandHover
 
-    BackHandler(enabled = true) {
-        model.minimizeMusicPlayer()
-    }
+    BackHandler(enabled = true) { model.minimizeMusicPlayer() }
+    TvDelayedFocus(Unit, target = playPauseFocus, delayMs = 70L)
 
-    LaunchedEffect(Unit) {
-        delay(70)
-        runCatching { playPauseFocus.requestFocus() }
-    }
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(TvBg),
-    ) {
-        TvFullBleedBackdrop(
-            backdropUrl = state.artUrl,
-            fallbackTitle = trackTitle,
-            seed = state.seed,
-            bottomScrimAlpha = 0.92f,
-        )
+    Box(Modifier.fillMaxSize().background(TvBg)) {
+        TvFullBleedBackdrop(state.artUrl, trackTitle, state.seed, bottomScrimAlpha = 0.92f)
         Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.radialGradient(
-                        0f to (if (state.isCast) TvAccent else TvBrand).copy(alpha = 0.22f),
-                        0.55f to TvBg.copy(alpha = 0.72f),
-                        1f to TvBg.copy(alpha = 0.94f),
-                    ),
+            Modifier.fillMaxSize().background(
+                Brush.radialGradient(
+                    0f to (if (state.isCast) TvAccent else TvBrand).copy(alpha = 0.22f),
+                    0.55f to TvBg.copy(alpha = 0.72f),
+                    1f to TvBg.copy(alpha = 0.94f),
                 ),
+            ),
         )
 
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 56.dp, vertical = 32.dp),
-            verticalArrangement = Arrangement.SpaceBetween,
-        ) {
-            // Top bar: source badge, audio telemetry, wall clock, Minimize button
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    TvMusicEqualizerBars(playing = state.playing, color = accent, barWidth = 3.dp, maxHeight = 16.dp)
-                    TvBadge(
-                        text = if (state.isCast) TvMusicCastLogic.castSourceBadgeLabel(state.castMode) else "MUSIC PLAYER",
-                        color = accent,
-                        background = accent.copy(alpha = 0.16f),
-                    )
+        Column(Modifier.fillMaxSize().padding(horizontal = 56.dp, vertical = 32.dp), verticalArrangement = Arrangement.SpaceBetween) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    TvMusicEqualizerBars(state.playing, accent, barWidth = 3.dp, maxHeight = 16.dp)
+                    TvBadge(if (state.isCast) TvMusicCastLogic.castSourceBadgeLabel(state.castMode) else "MUSIC PLAYER", accent, accent.copy(alpha = 0.16f))
                     val techBadge = listOfNotNull(
                         state.audioCodec?.takeIf { it.isNotBlank() }?.uppercase(Locale.ROOT),
                         state.audioOutput?.takeIf { it.isNotBlank() },
                     ).joinToString(" · ")
                     if (techBadge.isNotEmpty()) {
-                        TvBadge(
-                            text = techBadge,
-                            color = TvInk.copy(alpha = 0.85f),
-                            background = TvWhite.copy(alpha = 0.10f),
-                        )
+                        TvBadge(techBadge, TvInk.copy(alpha = 0.85f), TvWhite.copy(alpha = 0.10f))
                     }
                 }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                ) {
-                    Text(
-                        text = clockState.wallClockText,
-                        color = TvInk.copy(alpha = 0.88f),
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
-                    TvFocusButton(
-                        label = "Minimize",
-                        onClick = model::minimizeMusicPlayer,
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    Text(clockState.wallClockText, color = TvInk.copy(alpha = 0.88f), fontSize = 18.sp, fontWeight = FontWeight.Medium)
+                    TvFocusButton("Minimize", onClick = model::minimizeMusicPlayer)
                 }
             }
 
-            // Center stage: Artwork + Track details + optional Up Next queue
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .padding(vertical = 24.dp),
+                Modifier.fillMaxWidth().weight(1f).padding(vertical = 24.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(44.dp),
             ) {
-                // Crisp square album artwork sleeve with subtle artwork edge
                 Box(
-                    modifier = Modifier
-                        .size(292.dp)
-                        .clip(RoundedCornerShape(24.dp))
-                        .border(TvStrokeHairline, TvArtEdge, RoundedCornerShape(24.dp)),
+                    Modifier.size(292.dp).clip(RoundedCornerShape(24.dp)).border(TvStrokeHairline, TvArtEdge, RoundedCornerShape(24.dp)),
                     contentAlignment = Alignment.Center,
                 ) {
-                    TvPosterImage(
-                        url = state.artUrl,
-                        fallbackTitle = trackTitle,
-                        monogram = state.monogram,
-                        seed = state.seed,
-                        modifier = Modifier.fillMaxSize(),
-                    )
+                    TvPosterImage(state.artUrl, trackTitle, state.monogram, state.seed, Modifier.fillMaxSize())
                 }
 
-                // Track metadata, live status & scrubber
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Text(
-                        text = if (state.isCast) "NOW CASTING" else "NOW PLAYING",
-                        color = accent,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.6.sp,
-                    )
-                    Text(
-                        text = trackTitle,
-                        color = TvWhite,
-                        fontSize = 36.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(if (state.isCast) "NOW CASTING" else "NOW PLAYING", color = accent, fontSize = 13.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.6.sp)
+                    Text(trackTitle, color = TvWhite, fontSize = 36.sp, fontWeight = FontWeight.ExtraBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     if (state.artist.isNotBlank()) {
-                        Text(
-                            text = state.artist,
-                            color = TvInk.copy(alpha = 0.88f),
-                            fontSize = 22.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        Text(state.artist, color = TvInk.copy(alpha = 0.88f), fontSize = 22.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     if (state.albumTitle.isNotBlank() && !state.albumTitle.equals(state.artist, ignoreCase = true)) {
-                        Text(
-                            text = state.albumTitle,
-                            color = TvDim,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        Text(state.albumTitle, color = TvDim, fontSize = 16.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     if (state.buffering) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.padding(top = 4.dp),
-                        ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(top = 4.dp)) {
                             CircularProgressIndicator(color = accent, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
                             Text("Buffering audio stream…", color = TvDim, fontSize = 14.sp)
                         }
                     }
-                    state.error?.takeIf { it.isNotBlank() }?.let { err ->
-                        Text(
-                            text = err,
-                            color = TvDanger,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 2,
-                        )
+                    state.error?.takeIf { it.isNotBlank() }?.let {
+                        Text(it, color = TvDanger, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 2)
                     }
-
                     Spacer(Modifier.height(8.dp))
-
-                    TvMusicSeekBar(
-                        positionMs = state.positionMs,
-                        durationMs = state.durationMs,
-                        accentColor = accent,
-                        onSeek = model::seekMusicTo,
-                    )
-
+                    TvMusicSeekBar(state.positionMs, state.durationMs, accent, model::seekMusicTo)
                     Spacer(Modifier.height(6.dp))
-
-                    // D-pad transport row
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (hasQueue) {
-                            TvFocusButton("Prev", onClick = model::prevMusicTrack)
-                        }
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (hasQueue) TvFocusButton("Prev", onClick = model::prevMusicTrack)
                         TvFocusButton("-15s", onClick = { model.skipMusicBy(-15_000L) })
-                        TvFocusButton(
-                            label = if (state.playing) "Pause" else "Play",
-                            primary = true,
-                            modifier = Modifier.focusRequester(playPauseFocus),
-                            onClick = model::toggleMusicPlayPause,
-                        )
+                        TvFocusButton(if (state.playing) "Pause" else "Play", primary = true, modifier = Modifier.focusRequester(playPauseFocus), onClick = model::toggleMusicPlayPause)
                         TvFocusButton("+15s", onClick = { model.skipMusicBy(15_000L) })
-                        if (hasQueue) {
-                            TvFocusButton("Next", onClick = model::nextMusicTrack)
-                        }
+                        if (hasQueue) TvFocusButton("Next", onClick = model::nextMusicTrack)
                         TvFocusButton("Stop", accent = TvDanger, onClick = model::stopMusic)
                     }
                 }
 
-                // Queue sidebar when playing an album / multi-track list
                 if (hasQueue) {
                     Column(
-                        modifier = Modifier
-                            .width(300.dp)
-                            .fillMaxHeight()
-                            .tvPanel(RoundedCornerShape(20.dp), TvCardElevated.copy(alpha = 0.86f))
-                            .padding(16.dp),
+                        Modifier.width(300.dp).fillMaxHeight().tvPanel(RoundedCornerShape(20.dp), TvCardElevated.copy(alpha = 0.86f)).padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Text(
-                            text = "UP NEXT (${state.queue.size})",
-                            color = TvDim,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.2.sp,
-                        )
-                        LazyColumn(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                            contentPadding = PaddingValues(bottom = 8.dp),
-                        ) {
+                        Text("UP NEXT (${state.queue.size})", color = TvDim, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp)
+                        LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 8.dp)) {
                             itemsIndexed(state.queue, key = { idx, row -> "${idx}_${row.entry.key}" }) { idx, row ->
                                 val isCur = idx == state.index
                                 TvFocusableCard(onClick = { model.playMusicQueueIndex(idx) }, containerColor = TvSurface) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                    ) {
-                                        Text(
-                                            text = "${idx + 1}",
-                                            color = if (isCur) accent else TvDim,
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            modifier = Modifier.width(22.dp),
-                                        )
+                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        Text("${idx + 1}", color = if (isCur) accent else TvDim, fontSize = 13.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(22.dp))
                                         Column(Modifier.weight(1f)) {
-                                            Text(
-                                                text = row.name,
-                                                color = if (isCur) accent else TvInk,
-                                                fontSize = 14.sp,
-                                                fontWeight = if (isCur) FontWeight.Bold else FontWeight.Medium,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
+                                            Text(row.name, color = if (isCur) accent else TvInk, fontSize = 14.sp, fontWeight = if (isCur) FontWeight.Bold else FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                             if (row.artist.isNotBlank()) {
-                                                Text(
-                                                    text = row.artist,
-                                                    color = TvDim,
-                                                    fontSize = 12.sp,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
+                                                Text(row.artist, color = TvDim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                             }
                                         }
                                     }
@@ -982,13 +551,7 @@ fun TvFullMusicPlayerScreen(
                 }
             }
 
-            // Bottom hint
-            Text(
-                text = "Press Back to minimize and keep listening while browsing PearTube",
-                color = TvDim.copy(alpha = 0.85f),
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-            )
+            Text("Press Back to minimize and keep listening while browsing PearTube", color = TvDim.copy(alpha = 0.85f), fontSize = 13.sp, fontWeight = FontWeight.Medium)
         }
     }
 }

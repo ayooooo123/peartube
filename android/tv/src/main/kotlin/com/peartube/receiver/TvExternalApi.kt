@@ -1,6 +1,7 @@
 package com.peartube.receiver
 
 import com.peartube.app.LoopbackApi
+import com.peartube.app.prewarmExternalTitle as sharedPrewarmExternalTitle
 import org.json.JSONObject
 import java.util.Locale
 
@@ -12,20 +13,16 @@ data class TvExternalPrewarmResult(
     val reason: String? = null,
 ) {
     companion object {
-        fun from(json: JSONObject): TvExternalPrewarmResult {
-            val reasonRaw = if (json.has("reason") && !json.isNull("reason")) {
-                json.optString("reason").trim().takeIf { it.isNotEmpty() }
-            } else {
-                null
-            }
-            return TvExternalPrewarmResult(
-                ok = json.optBoolean("ok", false),
-                id = if (json.has("id") && !json.isNull("id")) json.optString("id").trim() else "",
-                mode = if (json.has("mode") && !json.isNull("mode")) json.optString("mode").trim() else "",
-                cached = json.optBoolean("cached", false),
-                reason = reasonRaw,
-            )
-        }
+        private fun JSONObject.optCleanString(key: String): String =
+            if (has(key) && !isNull(key)) optString(key).trim() else ""
+
+        fun from(json: JSONObject): TvExternalPrewarmResult = TvExternalPrewarmResult(
+            ok = json.optBoolean("ok", false),
+            id = json.optCleanString("id"),
+            mode = json.optCleanString("mode"),
+            cached = json.optBoolean("cached", false),
+            reason = json.optCleanString("reason").takeIf { it.isNotEmpty() },
+        )
     }
 }
 
@@ -61,22 +58,14 @@ suspend fun LoopbackApi.prewarmExternalTitle(
     episode: Int? = null,
     query: String = "",
     preferExternal: Boolean = false,
-): Result<TvExternalPrewarmResult> {
-    val payload = buildExternalPrewarmPayload(
-        id = id,
-        imdbId = imdbId,
-        type = type,
-        title = title,
-        year = year,
-        season = season,
-        episode = episode,
-        query = query,
-        preferExternal = preferExternal,
-    )
-    return requestJson(
-        method = "POST",
-        path = "/v1/external/prewarm",
-        body = payload,
-        readTimeoutMs = 30_000,
-    ).mapCatching { TvExternalPrewarmResult.from(it) }
-}
+): Result<TvExternalPrewarmResult> = sharedPrewarmExternalTitle(
+    id = id,
+    imdbId = imdbId,
+    type = type,
+    title = title,
+    year = year,
+    season = season,
+    episode = episode,
+    query = query,
+    preferExternal = preferExternal,
+).mapCatching { TvExternalPrewarmResult.from(it) }

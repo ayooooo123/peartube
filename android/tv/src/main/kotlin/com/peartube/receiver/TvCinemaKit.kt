@@ -70,6 +70,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.CatalogBrowseItem
 import com.peartube.player.tv.TvNowPlayingButton
+import com.peartube.shared.CatalogShelf
+import com.peartube.shared.CatalogShelfLogic
+import com.peartube.shared.CatalogShelfSpec
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import org.json.JSONArray
@@ -404,139 +407,28 @@ object TvSearchHistoryLogic {
     }
 }
 
-/**
- * Specification for a curated Movie/Series shelf on Home or Discover.
- */
-data class TvShelfSpec(
-    val id: String,
-    val title: String,
-    val type: String,
-    val list: String = "top",
-    val genre: String = "",
-)
+typealias TvShelfSpec = CatalogShelfSpec
+typealias TvCatalogShelf = CatalogShelf
 
-/**
- * Live state of a curated shelf supporting infinite horizontal pagination and zero cross-shelf duplicates.
- */
-data class TvCatalogShelf(
-    val id: String,
-    val title: String,
-    val type: String,
-    val list: String = "top",
-    val genre: String = "",
-    val items: List<CatalogBrowseItem> = emptyList(),
-    val loadingMore: Boolean = false,
-    val hasMore: Boolean = true,
-    val nextSkip: Int = 0,
-)
-
-/**
- * Pure, unit-testable shelf curation and zero-duplicate pagination rules.
- */
 object TvShelfLogic {
-    val HOME_SHELF_SPECS: List<TvShelfSpec> = listOf(
-        TvShelfSpec("home_trending_movies", "Trending Movies", type = "movie", list = "top"),
-        TvShelfSpec("home_trending_series", "Trending TV Shows", type = "series", list = "top"),
-        TvShelfSpec("home_scifi_movies", "Sci-Fi & Future Cinema", type = "movie", list = "top", genre = "Sci-Fi"),
-        TvShelfSpec("home_drama_series", "Acclaimed Drama Series", type = "series", list = "imdbRating", genre = "Drama"),
-        TvShelfSpec("home_action_movies", "Action & Adventure", type = "movie", list = "top", genre = "Action"),
-        TvShelfSpec("home_crime_series", "Crime & Mystery Series", type = "series", list = "top", genre = "Crime"),
-        TvShelfSpec("home_thriller_movies", "Edge-of-Your-Seat Thrillers", type = "movie", list = "top", genre = "Thriller"),
-        TvShelfSpec("home_comedy_series", "Comedy Series", type = "series", list = "top", genre = "Comedy"),
-        TvShelfSpec("home_top_rated_movies", "Critically Acclaimed Films", type = "movie", list = "imdbRating"),
-        TvShelfSpec("home_scifi_series", "Sci-Fi & Fantasy Series", type = "series", list = "top", genre = "Sci-Fi"),
-        TvShelfSpec("home_mystery_movies", "Mystery & Detective Films", type = "movie", list = "top", genre = "Mystery"),
-        TvShelfSpec("home_thriller_series", "Binge-Worthy Thriller Series", type = "series", list = "top", genre = "Thriller"),
-        TvShelfSpec("home_horror_movies", "Horror & Midnight Cinema", type = "movie", list = "top", genre = "Horror"),
-        TvShelfSpec("home_top_rated_series", "Highest Rated TV Series", type = "series", list = "imdbRating"),
-        TvShelfSpec("home_docs_movies", "Documentaries & True Stories", type = "movie", list = "top", genre = "Documentary"),
-        TvShelfSpec("home_fantasy_movies", "Epic Fantasy & Adventure", type = "movie", list = "top", genre = "Fantasy"),
-        TvShelfSpec("home_action_series", "Action & Spy Series", type = "series", list = "top", genre = "Action"),
-        TvShelfSpec("home_comedy_movies", "Comedy Films", type = "movie", list = "top", genre = "Comedy"),
-        TvShelfSpec("home_docs_series", "Docuseries & Real World", type = "series", list = "top", genre = "Documentary"),
-        TvShelfSpec("home_animation_movies", "Animation & Family", type = "movie", list = "top", genre = "Animation"),
-    )
+    val HOME_SHELF_SPECS: List<TvShelfSpec> = CatalogShelfLogic.HOME_SHELF_SPECS
+    val DISCOVER_MOVIE_SHELF_SPECS: List<TvShelfSpec> = CatalogShelfLogic.DISCOVER_MOVIE_SHELF_SPECS
+    val DISCOVER_SERIES_SHELF_SPECS: List<TvShelfSpec> = CatalogShelfLogic.DISCOVER_SERIES_SHELF_SPECS
 
-    val DISCOVER_MOVIE_SHELF_SPECS: List<TvShelfSpec> = listOf(
-        TvShelfSpec("disc_m_top", "Trending Movies", type = "movie", list = "top"),
-        TvShelfSpec("disc_m_rated", "Top Rated Cinema", type = "movie", list = "imdbRating"),
-        TvShelfSpec("disc_m_action", "Action", type = "movie", list = "top", genre = "Action"),
-        TvShelfSpec("disc_m_scifi", "Sci-Fi", type = "movie", list = "top", genre = "Sci-Fi"),
-        TvShelfSpec("disc_m_thriller", "Thriller", type = "movie", list = "top", genre = "Thriller"),
-        TvShelfSpec("disc_m_drama", "Drama", type = "movie", list = "top", genre = "Drama"),
-        TvShelfSpec("disc_m_comedy", "Comedy", type = "movie", list = "top", genre = "Comedy"),
-        TvShelfSpec("disc_m_horror", "Horror", type = "movie", list = "top", genre = "Horror"),
-        TvShelfSpec("disc_m_crime", "Crime & Noir", type = "movie", list = "top", genre = "Crime"),
-        TvShelfSpec("disc_m_mystery", "Mystery", type = "movie", list = "top", genre = "Mystery"),
-        TvShelfSpec("disc_m_fantasy", "Fantasy", type = "movie", list = "top", genre = "Fantasy"),
-        TvShelfSpec("disc_m_adventure", "Adventure", type = "movie", list = "top", genre = "Adventure"),
-        TvShelfSpec("disc_m_bio", "Biography", type = "movie", list = "top", genre = "Biography"),
-        TvShelfSpec("disc_m_history", "History & War", type = "movie", list = "top", genre = "History"),
-        TvShelfSpec("disc_m_doc", "Documentary", type = "movie", list = "top", genre = "Documentary"),
-        TvShelfSpec("disc_m_anim", "Animation", type = "movie", list = "top", genre = "Animation"),
-    )
-
-    val DISCOVER_SERIES_SHELF_SPECS: List<TvShelfSpec> = listOf(
-        TvShelfSpec("disc_s_top", "Trending TV Shows", type = "series", list = "top"),
-        TvShelfSpec("disc_s_rated", "Highest Rated Series", type = "series", list = "imdbRating"),
-        TvShelfSpec("disc_s_drama", "Drama", type = "series", list = "top", genre = "Drama"),
-        TvShelfSpec("disc_s_scifi", "Sci-Fi & Fantasy", type = "series", list = "top", genre = "Sci-Fi"),
-        TvShelfSpec("disc_s_crime", "Crime & Mystery", type = "series", list = "top", genre = "Crime"),
-        TvShelfSpec("disc_s_mystery", "Mystery", type = "series", list = "top", genre = "Mystery"),
-        TvShelfSpec("disc_s_comedy", "Comedy", type = "series", list = "top", genre = "Comedy"),
-        TvShelfSpec("disc_s_action", "Action & Adventure", type = "series", list = "top", genre = "Action"),
-        TvShelfSpec("disc_s_thriller", "Thriller", type = "series", list = "top", genre = "Thriller"),
-        TvShelfSpec("disc_s_horror", "Horror", type = "series", list = "top", genre = "Horror"),
-        TvShelfSpec("disc_s_fantasy", "Fantasy", type = "series", list = "top", genre = "Fantasy"),
-        TvShelfSpec("disc_s_adventure", "Adventure", type = "series", list = "top", genre = "Adventure"),
-        TvShelfSpec("disc_s_doc", "Docuseries", type = "series", list = "top", genre = "Documentary"),
-        TvShelfSpec("disc_s_anim", "Animation", type = "series", list = "top", genre = "Animation"),
-    )
-
-    private fun normalizedKey(item: CatalogBrowseItem): String =
-        item.imdbId.trim().lowercase(Locale.ROOT).ifBlank {
-            "${item.type.lowercase(Locale.ROOT)}:${item.title.trim().lowercase(Locale.ROOT)}:${item.year ?: 0}"
-        }
-
-    fun deduplicateShelves(rawShelves: List<TvCatalogShelf>): List<TvCatalogShelf> {
-        val seen = HashSet<String>()
-        return rawShelves.map { shelf ->
-            val unique = ArrayList<CatalogBrowseItem>(shelf.items.size)
-            for (item in shelf.items) {
-                val k = normalizedKey(item)
-                if (seen.add(k)) {
-                    unique.add(item)
-                }
-            }
-            shelf.copy(items = unique)
-        }
-    }
+    fun deduplicateShelves(rawShelves: List<TvCatalogShelf>): List<TvCatalogShelf> =
+        CatalogShelfLogic.deduplicateShelves(rawShelves)
 
     fun mergePageItems(
         existing: List<CatalogBrowseItem>,
         incoming: List<CatalogBrowseItem>,
         globalExcludedIds: Set<String> = emptySet(),
-    ): List<CatalogBrowseItem> {
-        val seen = HashSet<String>(globalExcludedIds.map { it.trim().lowercase(Locale.ROOT) })
-        val out = ArrayList<CatalogBrowseItem>(existing.size + incoming.size)
-        for (item in existing) {
-            seen.add(normalizedKey(item))
-            out.add(item)
-        }
-        for (item in incoming) {
-            val k = normalizedKey(item)
-            if (seen.add(k)) {
-                out.add(item)
-            }
-        }
-        return out
-    }
+    ): List<CatalogBrowseItem> = CatalogShelfLogic.mergePageItems(existing, incoming, globalExcludedIds)
 
     fun <T> shuffleForSession(
         items: List<T>,
         sessionSeed: Long,
         scopeKey: String,
-    ): List<T> = com.peartube.shared.CatalogShelfLogic.shuffleForSession(items, sessionSeed, scopeKey)
+    ): List<T> = CatalogShelfLogic.shuffleForSession(items, sessionSeed, scopeKey)
 }
 
 /**
@@ -1723,10 +1615,7 @@ fun TvQuickActionDialog(
     onDismiss: () -> Unit,
 ) {
     val firstFocus = remember { FocusRequester() }
-    LaunchedEffect(menu.title) {
-        delay(50)
-        runCatching { firstFocus.requestFocus() }
-    }
+    TvDelayedFocus(menu.title, target = firstFocus, delayMs = 50L)
     TvModalOverlay(
         title = menu.title,
         subtitle = menu.subtitle.ifBlank { null },

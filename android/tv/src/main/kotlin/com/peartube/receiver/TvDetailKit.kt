@@ -180,14 +180,14 @@ internal class TvDetailPage(val list: LazyListState, val focus: TvBrowseFocus, p
 
     /** Focuses the row that the person left, else the main action. */
     fun land(main: FocusRequester) {
-        if (!focus.land()) runCatching { main.requestFocus() }
+        if (!focus.land()) main.tryRequestFocus()
     }
 
     /** From the second section back to the main action. */
     fun returnTo(main: FocusRequester) {
         scope.launch {
             list.animateScrollToItem(0)
-            runCatching { main.requestFocus() }
+            main.tryRequestFocus()
         }
     }
 
@@ -456,7 +456,7 @@ internal fun TvSeasonTabs(
         Row(
             modifier = Modifier
                 .weight(1f)
-                .focusProperties { onEnter = { runCatching { chosen.requestFocus() } } }
+                .focusProperties { onEnter = { chosen.tryRequestFocus() } }
                 .focusGroup()
                 .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(28.dp),
@@ -537,7 +537,7 @@ internal fun <T> TvWideRow(
         state = list,
         modifier = modifier
             .fillMaxWidth()
-            .focusProperties { onEnter = { runCatching { requester.requestFocus() } } }
+            .focusProperties { onEnter = { requester.tryRequestFocus() } }
             .focusGroup(),
         horizontalArrangement = Arrangement.spacedBy(16.dp),
         contentPadding = PaddingValues(horizontal = TvPageInset, vertical = TvRingRoom),

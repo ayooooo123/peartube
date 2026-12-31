@@ -300,7 +300,7 @@ internal class TvPosterRowState(
     /** Moves the focus to the card that took the place of a removed focused card. */
     suspend fun refocus() {
         withFrameNanos {}
-        runCatching { slots[keys[tvPosterLanding(keys, lastKey, lastIndex)]]?.requester?.requestFocus() }
+        slots[keys[tvPosterLanding(keys, lastKey, lastIndex)]]?.requester?.tryRequestFocus()
     }
 
     suspend fun showWide(slot: TvPosterSlot, ready: Boolean) {
@@ -398,7 +398,7 @@ fun TvPosterRow(
             modifier = modifier
                 .fillMaxWidth()
                 .then(if (bleed) Modifier.bleed(insetStart, insetEnd) else Modifier)
-                .focusProperties { onEnter = { runCatching { state.landing()?.requester?.requestFocus() } } }
+                .focusProperties { onEnter = { state.landing()?.requester?.tryRequestFocus() } }
                 .focusGroup()
                 .onFocusChanged { state.focusChanged(it.hasFocus) }
                 .onSizeChanged { width = it.width },
@@ -443,10 +443,8 @@ class TvBrowseFocus internal constructor(row: String?) {
         return false
     }
 
-    private fun focus(key: String?): Boolean {
-        val requester = requesters[key ?: return false] ?: return false
-        return runCatching { requester.requestFocus() }.getOrDefault(false)
-    }
+    private fun focus(key: String?): Boolean =
+        key?.let(requesters::get)?.tryRequestFocus() == true
 
     /** For the box around the screen: a focus that enters it goes to the remembered row. */
     fun screen(first: String? = null): Modifier = Modifier

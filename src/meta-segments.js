@@ -114,10 +114,6 @@ export function parseSegmentsKey(rawKey) {
   }
 }
 
-export function isValidSegmentsKey(rawKey) {
-  return parseSegmentsKey(rawKey) !== null
-}
-
 export function normalizeSegmentSpan(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const rawStart = raw.startMs !== undefined ? raw.startMs : raw.start_ms

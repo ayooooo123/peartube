@@ -181,7 +181,7 @@ function buildNabUrl(indexer, req) {
   return u.href
 }
 
-async function queryTorznab(indexer, req, opts) {
+async function fetchNabItems(indexer, req, opts, prefix) {
   const url = buildNabUrl(indexer, req)
   const res = await httpFetch(url, {
     timeoutMs: opts.timeoutMs,
@@ -194,11 +194,25 @@ async function queryTorznab(indexer, req, opts) {
   for (const block of items.slice(0, RAW_PER_INDEXER)) {
     const title = xmlTag(block, 'title')
     if (!title) continue
-    const attrs = xmlAttrs(block, 'torznab')
+    const attrs = xmlAttrs(block, prefix)
     const link = xmlTag(block, 'link')
     const encMatch = /<enclosure\b[^>]*url=["']([^"']+)["'][^>]*>/i.exec(block)
     const encUrl = encMatch ? decodeXml(encMatch[1]) : ''
     const encLenMatch = /<enclosure\b[^>]*length=["'](\d+)["'][^>]*>/i.exec(block)
+    const sizeBytes =
+      Number(attrs.size) ||
+      Number(xmlTag(block, 'size')) ||
+      Number(encLenMatch?.[1]) ||
+      parseSizeBytes(title)
+    out.push({ title, attrs, link, encUrl, sizeBytes })
+  }
+  return out
+}
+
+async function queryTorznab(indexer, req, opts) {
+  const items = await fetchNabItems(indexer, req, opts, 'torznab')
+  const out = []
+  for (const { title, attrs, link, encUrl, sizeBytes } of items) {
     let rawMagnet = attrs.magneturl || ''
     if (!rawMagnet && link.startsWith('magnet:')) rawMagnet = link
     if (!rawMagnet && encUrl.startsWith('magnet:')) rawMagnet = encUrl
@@ -206,11 +220,6 @@ async function queryTorznab(indexer, req, opts) {
     const torrentUrl = !rawMagnet && /^https?:\/\//i.test(encUrl || link) ? encUrl || link : ''
     if (!infoHash && !torrentUrl) continue
     const magnet = rawMagnet || (infoHash ? buildMagnet(infoHash, title) : '')
-    const sizeBytes =
-      Number(attrs.size) ||
-      Number(xmlTag(block, 'size')) ||
-      Number(encLenMatch?.[1]) ||
-      parseSizeBytes(title)
     out.push({
       id: candidateIdFor('magnet', infoHash || magnet || torrentUrl),
       kind: 'magnet',
@@ -233,29 +242,11 @@ async function queryTorznab(indexer, req, opts) {
 }
 
 async function queryNewznab(indexer, req, opts) {
-  const url = buildNabUrl(indexer, req)
-  const res = await httpFetch(url, {
-    timeoutMs: opts.timeoutMs,
-    allowPrivate: opts.allowPrivate,
-    allowLan: opts.allowLan
-  })
-  if (res.status < 200 || res.status >= 300) throw new Error(`${indexer.name}: HTTP ${res.status}`)
-  const items = res.body.match(/<item\b[\s\S]*?<\/item>/gi) || []
+  const items = await fetchNabItems(indexer, req, opts, 'newznab')
   const out = []
-  for (const block of items.slice(0, RAW_PER_INDEXER)) {
-    const title = xmlTag(block, 'title')
-    if (!title) continue
-    const attrs = xmlAttrs(block, 'newznab')
-    const link = xmlTag(block, 'link')
-    const encMatch = /<enclosure\b[^>]*url=["']([^"']+)["'][^>]*>/i.exec(block)
-    const nzbUrl = decodeXml(encMatch?.[1] || link)
+  for (const { title, attrs, link, encUrl, sizeBytes } of items) {
+    const nzbUrl = encUrl || link
     if (!/^https?:\/\//i.test(nzbUrl)) continue
-    const encLenMatch = /<enclosure\b[^>]*length=["'](\d+)["'][^>]*>/i.exec(block)
-    const sizeBytes =
-      Number(attrs.size) ||
-      Number(xmlTag(block, 'size')) ||
-      Number(encLenMatch?.[1]) ||
-      parseSizeBytes(title)
     out.push({
       id: candidateIdFor('nzb', nzbUrl),
       kind: 'nzb',

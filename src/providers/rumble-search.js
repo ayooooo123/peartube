@@ -1,26 +1,10 @@
 // Rumble search parsing: the video result cards of a Rumble search page.
+import { decodeEntities } from '../discover-feeds.js'
 
 export const RUMBLE_SEARCH_CAP = 20
 
-function decodeHtml(raw) {
-  return String(raw || '')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;/g, "'")
-    .replace(/&#(\d+);/g, (_m, n) => {
-      const cp = Number(n)
-      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : ''
-    })
-    .replace(/&#x([0-9a-f]+);/gi, (_m, h) => {
-      const cp = parseInt(h, 16)
-      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : ''
-    })
-}
-
 function stripTags(raw) {
-  return decodeHtml(String(raw || '').replace(/<[^>]+>/g, ' '))
+  return decodeEntities(String(raw || '').replace(/<[^>]+>/g, ' '))
     .replace(/\s+/g, ' ')
     .trim()
 }
@@ -61,7 +45,7 @@ function parseCard(chunk, siteOrigin, thumbUrls) {
   const altMatch = /<img[^>]+alt=["']([^"']+)["']/i.exec(chunk)
   const title =
     (
-      stripTags(h3Match?.[1]) || decodeHtml(titleAttrMatch?.[1] || altMatch?.[1] || '').trim()
+      stripTags(h3Match?.[1]) || decodeEntities(titleAttrMatch?.[1] || altMatch?.[1] || '').trim()
     ).slice(0, 300) || rumbleId
 
   const channelMatch =
@@ -84,7 +68,7 @@ function parseCard(chunk, siteOrigin, thumbUrls) {
   const imgMatch = /<img[^>]+(?:data-src|src)=["']([^"']+)["'][^>]*>/i.exec(chunk)
   if (imgMatch && thumbUrls) {
     try {
-      const thumbUrl = new URL(decodeHtml(imgMatch[1]), siteOrigin).href
+      const thumbUrl = new URL(decodeEntities(imgMatch[1]), siteOrigin).href
       if (/^https?:\/\//i.test(thumbUrl)) {
         thumbUrls.set(rumbleId, thumbUrl)
         while (thumbUrls.size > 256) thumbUrls.delete(thumbUrls.keys().next().value)

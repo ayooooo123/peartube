@@ -94,7 +94,7 @@ export const page = `<!doctype html>
   .rooms a:active { opacity: .75; }
   .rooms a[aria-current='page'] { color: var(--text); background: transparent; }
   .rooms a[aria-current='page']::after { content: ''; position: absolute; left: 12px; right: 12px; bottom: 2px; height: 2px; border-radius: 2px; background: var(--text); }
-  .rooms .ti, .rooms .narrow-only { display: none; }
+  .rooms .ti { display: none; }
   .ti { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
   .find-box { position: relative; flex: 1 1 260px; min-width: 160px; max-width: 380px; margin-left: auto; }
   .find-box svg { position: absolute; left: 13px; top: 50%; width: 15px; height: 15px; margin-top: -7.5px; color: var(--dim); pointer-events: none; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; }
@@ -490,7 +490,6 @@ export const page = `<!doctype html>
   .cand { display: flex; align-items: center; gap: 10px; padding: 8px; border: 1px solid transparent; border-radius: 10px; background: var(--raised); cursor: pointer; font-weight: 500; }
   .cand:has(input:checked) { border-color: var(--brand); background: var(--raised); }
   .cand .poster { width: 32px; height: 48px; font-size: 14px; }
-  .qr { width: 160px; height: 160px; background: #fff; border-radius: 8px; padding: 8px; }
   /* A menu is a modal dialog beside its control (placeMenu); on a narrow screen it is a sheet at the bottom. */
   html.has-overlay { overflow: hidden; }
   dialog.menu { position: fixed; inset: auto; margin: 0; width: 260px; max-width: calc(100vw - 16px); max-height: calc(100dvh - 16px); overflow-y: auto; overscroll-behavior: contain; padding: 6px; background: var(--card-fill); color: var(--text); border: 1px solid var(--float-edge); border-radius: var(--r-card); box-shadow: 0 18px 50px rgb(0 0 0 / .45); }
@@ -517,8 +516,8 @@ export const page = `<!doctype html>
   .vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   @media (max-width: 700px) {
     /* A thumb needs 44 px: the bar's buttons, chips, fields and rows all reach it. */
-    .bar .btn, .bar .add-link, .bar .icon-btn, .bar .brand, .bar .more-btn, .bar .net-pill, .btn, .chip, select, input:not([type='checkbox'], [type='radio'], [type='range'], [type='hidden']), .seg-btn, .track-play, .album-play, .np-art, .np-btn, .track-del, .ic-btn, .person, .album-open, .row-all, .page-by, .track-of { min-height: 44px; }
-    .bar .add-link, .bar .icon-btn, .bar .brand, .album-play, .np-art, .np-btn, .track-play, .track-del, .ic-btn { min-width: 44px; }
+    .bar .btn, .bar .add-link, .bar .icon-btn, .bar .brand, .bar .more-btn, .bar .net-pill, .btn, .chip, select, input:not([type='checkbox'], [type='radio'], [type='range'], [type='hidden']), .seg-btn, .track-play, .np-art, .np-btn, .track-del, .ic-btn, .person, .album-open, .row-all, .page-by, .track-of { min-height: 44px; }
+    .bar .add-link, .bar .icon-btn, .bar .brand, .np-art, .np-btn, .track-play, .track-del, .ic-btn { min-width: 44px; }
     .btn.dots { min-width: 44px; }
     .np-title, #detail .page-head a, #detail .track-by a, .track-of { display: inline-flex; align-items: center; min-height: 44px; }
     :root { --nav-h: calc(56px + env(safe-area-inset-bottom, 0px)); }
@@ -540,7 +539,6 @@ export const page = `<!doctype html>
     .rooms a { flex: 1; min-height: 56px; padding: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; font-size: 11px; line-height: 14px; }
     .rooms a[aria-current='page']::after { display: none; }
     .rooms .ti { display: block; width: 22px; height: 22px; }
-    .rooms .narrow-only { display: flex; }
     .keep { grid-template-columns: minmax(0, 1fr); gap: 14px; }
     .keep-row .keep-art { width: 112px; }
     .keep-row .keep-art.square { width: 64px; }

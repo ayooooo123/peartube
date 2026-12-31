@@ -73,19 +73,3 @@ export function profileForDevice ({ model = '', userAgent = '', friendlyName = '
   // Default conservative Cast profile for unknown/generic "Chromecast" models.
   return CHROMECAST_2ND_GEN
 }
-
-export function profileSupports (profile, candidate = {}) {
-  const p = profile || CHROMECAST_2ND_GEN
-  const { container, video, audio, height = 0, hls = false, audioOnly = false } = candidate
-  if (hls && !p.hls) return false
-  if (!container || !p.containers.includes(container)) return false
-  if (!audioOnly) {
-    if (!video || !p.video.includes(video)) return false
-    if (Number(height) > 0 && Number(height) > p.maxHeight) return false
-  }
-  if (audio && audio !== 'none' && !p.audio.includes(audio)) return false
-  if (!audio || audio === 'none') {
-    if (audioOnly) return false
-  }
-  return true
-}

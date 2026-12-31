@@ -50,14 +50,15 @@ export function createLinkCheck({ swarm, conns, stopped }) {
     return [CAST, PAIR, PAIR_CANDIDATE].some(({ protocol }) => mux.opened({ protocol }))
   }
 
-  // The swarm still looks for this peer itself. A topic that is only announced finds nobody.
+  // The swarm still looks for this peer itself. A topic that is only announced finds nobody. `_clientSessions` is a
+  // private field of Hyperswarm: its public `isClient` stays true after the last lookup ends beside an announcement.
   function wanted(peer) {
     if (!peer || peer.banned) return false
     return (
       peer.explicit ||
       peer.topics.some((topic) => {
         const discovery = swarm.status(topic)
-        return discovery?.isClient && !discovery.destroying
+        return discovery?._clientSessions > 0 && !discovery.destroying
       })
     )
   }
@@ -68,7 +69,8 @@ export function createLinkCheck({ swarm, conns, stopped }) {
     const peer = swarm.peers.get(hex)
     if (inSession(conn) || !wanted(peer)) return
     conn.once('close', () => {
-      if (stopped() || !wanted(peer)) return
+      // The swarm has already dropped the record of a peer that had dialed us; a newer record counts first.
+      if (stopped() || !wanted(swarm.peers.get(hex) ?? peer)) return
       joinPeer(swarm, 'link-check', hex)
       leavePeer(swarm, 'link-check', hex)
     })

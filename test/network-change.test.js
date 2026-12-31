@@ -86,13 +86,14 @@ async function setup(t, conns) {
   t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] })
   const udx = Object.defineProperty(dht.udx, 'bytesReceived', { value: 1000, writable: true })
   // The DHT nodes this node knows, and how long each takes to answer a ping; null never answers.
-  const nodes = { hosts: ['203.0.113.5'], answerMs: 20, pings: 0 }
+  const nodes = { hosts: ['203.0.113.5'], gone: [], answerMs: 20, pings: 0 }
   dht.nodes.toArray = () => nodes.hosts.map((host) => ({ host, port: 49737 }))
   dht.ping = (node, { retry } = {}) => {
     nodes.pings++
     const { answerMs } = nodes
     // As in dht-rpc: up to four tries of 1 s each, or only one. A later reply is dropped.
-    const inTime = answerMs !== null && answerMs < (retry === false ? 1000 : 4000)
+    const answers = answerMs !== null && !nodes.gone.includes(node.host)
+    const inTime = answers && answerMs < (retry === false ? 1000 : 4000)
     return new Promise((resolve) => inTime && setTimeout(resolve, answerMs))
   }
   const dialed = []
@@ -254,6 +255,16 @@ test('a home-network connection that answers stays while the internet works', as
   assert.equal(lan.destroying, false)
 })
 
+test('two DHT nodes that are gone do not hide that a third one answers', async (t) => {
+  const conn = fakeConn()
+  const { change, wait, nodes } = await setup(t, [conn])
+  nodes.hosts = ['203.0.113.5', '203.0.113.6', '203.0.113.7']
+  nodes.gone = nodes.hosts.slice(0, 2)
+  change([LOOPBACK, CELL])
+  await wait(4600)
+  assert.equal(conn.destroying, true)
+})
+
 test('late packets of the old network do not keep a dead connection', async (t) => {
   const conn = fakeConn()
   const { change, wait } = await setup(t, [conn])
@@ -265,11 +276,16 @@ test('late packets of the old network do not keep a dead connection', async (t) 
 
 const TOPIC = randomBytes(32)
 const ON_TOPIC = { explicit: false, banned: false, topics: [TOPIC] }
-const LOOKUP = { isClient: true, isServer: true, destroying: null }
+const LOOKUP = { isClient: true, _clientSessions: 1, isServer: true, destroying: null }
 for (const [name, peer, closes, discovery = LOOKUP] of [
   ['with an owner', { explicit: true, banned: false, topics: [] }, true],
   ['on a topic still looked up', ON_TOPIC, true],
-  ['on a topic only announced', ON_TOPIC, false, { ...LOOKUP, isClient: false }],
+  [
+    'on a topic only announced',
+    ON_TOPIC,
+    false,
+    { ...LOOKUP, isClient: false, _clientSessions: 0 }
+  ],
   ['on a topic being left', ON_TOPIC, false, { ...LOOKUP, destroying: Promise.resolve() }],
   ['that only dialed us', { explicit: false, banned: false, topics: [] }, false],
   ['no longer followed', { explicit: false, banned: false, topics: [randomBytes(32)] }, false],
@@ -305,6 +321,23 @@ test('a peer unfollowed while its dead connection closes is not dialed', async (
   await wait(60_000)
   assert.deepEqual(dialed, [])
 })
+
+for (const [name, record, dials] of [
+  ['is replaced by a banned one', { explicit: true, banned: true, topics: [] }, 0],
+  ['goes with it, as after an incoming connection,', undefined, 1]
+])
+  test(`a peer whose record ${name} while its dead connection closes is dialed ${dials} times`, async (t) => {
+    const conn = fakeConn({ closeMs: 300 })
+    const { change, wait, dialed, swarm } = await setup(t, [conn])
+    change([LOOPBACK, CELL])
+    await wait(4600)
+    assert.equal(conn.destroying, true)
+    const hex = conn.remotePublicKey.toString('hex')
+    if (record) swarm.peers.set(hex, record)
+    else swarm.peers.delete(hex)
+    await wait(60_000)
+    assert.equal(dialed.length, dials)
+  })
 
 test('the check ends with its last connection', async (t) => {
   const conn = fakeConn()
@@ -520,6 +553,30 @@ test('after a network change, a peer behind a dead connection is dialed within s
   here.swarm.dht.emit('network-change', [LOOPBACK, CELL])
   assert.ok(await connection(here, 8000, conn), 'no new connection 8 s after the network change')
   assert.equal(conn.destroying, true)
+})
+
+// As in our search: a standing announcement of a topic, and beside it a lookup that ends. The peer had dialed us, so
+// only the lookup finds it again. Real sessions: this also fails if Hyperswarm's private session count goes away.
+test('a dead incoming connection is replaced only while a lookup can find its peer', async (t) => {
+  const run = async (lookupEnds) => {
+    const { here: peer, there: node, conn: far, far: conn } = await pair(t)
+    const topic = randomBytes(32)
+    await peer.swarm.join(topic, { server: true, client: false }).flushed()
+    node.swarm.join(topic, { server: true, client: false })
+    const lookup = node.swarm.join(topic, { server: false, client: true })
+    await lookup.flushed()
+    const { explicit, topics } = node.swarm.peers.get(conn.remotePublicKey.toString('hex'))
+    assert.deepEqual([explicit, topics.length], [false, 1], 'the lookup did not find the peer')
+    await goDead(t, [conn, far])
+    node.swarm.dht.emit('network-change', [LOOPBACK, CELL])
+    await sleep(2000)
+    if (lookupEnds) await lookup.destroy()
+    await sleep(3500)
+    const closed = conn.destroying
+    return [closed, closed && Boolean(await connection(node, 3000, conn))]
+  }
+  const [ended, goesOn] = await Promise.all([run(true), run(false)])
+  assert.deepEqual({ ended, goesOn }, { ended: [false, false], goesOn: [true, true] })
 })
 
 test('repeated network changes keep a quiet connection that still works', async (t) => {

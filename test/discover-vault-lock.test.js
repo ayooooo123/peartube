@@ -248,6 +248,59 @@ test('the plain list stays when the sealed copy lost a field of a record', (t) =
   assert.ok(existsSync(plainFile(dir)), 'the only complete copy is kept')
 })
 
+// JSON writes half an emoji as an escape such as \ud83d. The Rust engine refuses the whole file for one of those.
+for (const kind of ['plain', 'sealed']) {
+  test(`a name cut through an emoji leaves no half character in the ${kind} list`, async (t) => {
+    const cut = (n, length) => 'a'.repeat(length - 1) + '\u{1F600}'.slice(0, n)
+    const before = {
+      version: 1,
+      creators: [
+        { ...creator(1), name: cut(1, 120) },
+        { id: 'newer:1', source: 'newer', name: cut(1, 120) }
+      ]
+    }
+    const dir = tempDir(t)
+    let app = null
+    const open = () => {
+      app = kind === 'sealed' ? openDiscover(t, { dir }) : null
+      return app?.discover ?? createDiscover({ storage: dir })
+    }
+    if (kind === 'plain') writeFileSync(plainFile(dir), JSON.stringify(before))
+    const discover = open()
+    if (kind === 'sealed') {
+      writeFileSync(sealedFile(dir), JSON.stringify(app.vault.encryptPayload(before)))
+      discover.reloadFromVault()
+    }
+    const readSaved = () => {
+      const file = JSON.parse(readFileSync((kind === 'sealed' ? sealedFile : plainFile)(dir)))
+      return kind === 'sealed' ? app.vault.decryptPayload(file.nonce, file.ct) : file
+    }
+    const whole = (length) => `${'a'.repeat(length - 1)}\uFFFD`
+
+    await discover.followCreator({ ...creator(2), name: cut(2, 120), handle: cut(2, 80) })
+    if (kind === 'sealed') discover.reloadFromVault()
+    await discover.followCreator({ ...creator(3), name: `${'a'.repeat(118)}\u{1F600}` })
+
+    assert.doesNotMatch(JSON.stringify(readSaved()), /\\ud[89a-f]/i)
+    assert.deepEqual(
+      readSaved().creators.map((c) => [c.id, c.name]),
+      [
+        [creator(3).id, `${'a'.repeat(118)}\u{1F600}`],
+        [creator(2).id, whole(120)],
+        [creator(1).id, whole(120)],
+        ['newer:1', whole(120)]
+      ],
+      'every record once, old and new, and a whole emoji unchanged'
+    )
+    const reopened = open().listCreators().creators
+    assert.deepEqual(
+      names(reopened),
+      [whole(120), whole(120), `${'a'.repeat(118)}\u{1F600}`].sort()
+    )
+    assert.equal(reopened.find((c) => c.id === creator(2).id).handle, whole(80))
+  })
+}
+
 // `during` runs while the follow of creator 1 still waits for its site.
 async function followWhile(t, during) {
   const site = Promise.withResolvers()

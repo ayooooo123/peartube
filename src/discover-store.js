@@ -10,7 +10,12 @@ const isCreator = (c) =>
   typeof c.id === 'string' &&
   typeof c.url === 'string'
 
-// `rejected`: records this version cannot show (damaged, or from a newer version). They are saved again unchanged.
+// Names are cut at a fixed length, which can leave half an emoji at the end. The Rust engine cannot read a follow file
+// with such a half in it, and then hides every follow. So every string is saved with a whole character in its place.
+const wholeCharacters = (_key, value) => (typeof value === 'string' ? value.toWellFormed() : value)
+
+// `rejected`: records this version cannot show (damaged, or from a newer version). They are saved again, otherwise
+// unchanged.
 const splitRecords = (list) => ({
   creators: list.filter(isCreator),
   rejected: list.filter((c) => !isCreator(c))
@@ -155,8 +160,12 @@ export function createDiscoverStore({
   let encryptedBlocked = false
   // The rejected records of the files read so far, as JSON. Every save writes them behind the creators.
   const rejected = new Set()
-  const keepRejected = (list) => list.forEach((c) => rejected.add(JSON.stringify(c)))
-  const withRejected = (creators) => [...creators, ...[...rejected].map((c) => JSON.parse(c))]
+  const keepRejected = (list) =>
+    list.forEach((c) => rejected.add(JSON.stringify(c, wholeCharacters)))
+  const withRejected = (creators) => [
+    ...JSON.parse(JSON.stringify(creators, wholeCharacters)),
+    ...[...rejected].map((c) => JSON.parse(c))
+  ]
 
   // The only place that deletes discover.json while a vault is on. Returns `creators` with the follows of that file
   // added. The file goes only when the sealed list, read back, holds every one of those records whole, and only when the

@@ -1,16 +1,11 @@
-// A device whose vault is another channel's can still claim a channel whose owner record names that vault's owner
-// key. The write reads that record first, with no timeout. A lock or a seed switch during the read zeroized the vault's
-// secret keys, and the resumed write signed its claim with the cleared key, as the public key still matched.
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { createRequire } from 'node:module'
-import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import b4a from 'b4a'
 import { createNode } from '../src/index.js'
 import { deriveIdentity, mnemonicToMasterSeed } from '../src/mnemonic.js'
+import { makeTempTracker, settleWrite as settle } from './helpers/p2p.mjs'
 
 const PHRASE = 'legal winner thank year wave sausage worth useful legal winner thank yellow'
 const { ownerPublicKey } = deriveIdentity(PHRASE)
@@ -21,26 +16,9 @@ const OTHER_SEED = b4a.toString(
   'hex'
 )
 
-const dirs = []
-const tmp = () => {
-  const dir = mkdtempSync(join(tmpdir(), 'peartube-claim-vault-change-'))
-  dirs.push(dir)
-  return dir
-}
-after(() => {
-  for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
-})
+const { tmp, cleanup } = makeTempTracker('peartube-claim-vault-change-')
+after(cleanup)
 
-const settle = (write, ms) =>
-  Promise.race([
-    write.then(
-      () => 'landed',
-      (err) => err
-    ),
-    new Promise((resolve) => setTimeout(resolve, ms, 'still waiting'))
-  ])
-
-// The owner record arrives from a peer when the test lets it; it names this vault's owner key.
 const require = createRequire(import.meta.url)
 const Hyperbee = createRequire(require.resolve('autobee'))('hyperbee2')
 function heldOwnerRecord(t) {

@@ -1,54 +1,27 @@
-// A relay copies a library of more than 24 film cores, also when one listed title has no holder.
-// A seeder publishes 25 films, each in its own core, and lists one more title whose core nobody holds.
-// The pass takes the cores that it knows no length and no peer for in key order, and that title's key
-// is the smallest, so the pass waits 45 s on it before the films that come after it. The node keeps 24
-// film cores open and closes the oldest, and Hypercore keeps the peer of a core with no open session
-// for only 20-40 s: a pass that goes on using a session the node closed copies nothing of that film.
-// After the pass ends and the seeder closes, every film is read from the follower's own disk with a
-// read that cannot fetch, and compared byte for byte.
-// Writes desktop/target/e2e/replicate-many-films-result.json, also when blocks are missing.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createHash, randomBytes } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 import { Readable } from 'node:stream'
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
-import { createMirrorHost } from '../src/mirror.js'
 import { until } from './helpers/common.mjs'
+import { readLocalBlob as readLocal, runReplicatePass, sha256 } from './helpers/p2p.mjs'
+import { writeE2eArtifact } from './helpers/relay.mjs'
 
 const FILMS = 25
 const STALL_MS = 45_000
-const tmp = label => mkdtempSync(join(tmpdir(), `peartube-replicate-${label}-`))
-const sha256 = buf => createHash('sha256').update(buf).digest('hex')
+const tmp = (label) => mkdtempSync(join(tmpdir(), `peartube-replicate-${label}-`))
 
-async function readLocal (node, op) {
-  const core = node.store.get({ key: Buffer.from(op.blobs, 'hex'), active: false })
-  try {
-    await core.ready()
-    const parts = []
-    for (let i = op.blob.blockOffset; i < op.blob.blockOffset + op.blob.blockLength; i++) {
-      const block = await core.get(i, { wait: false })
-      if (!block) return { missingBlock: i, bytes: null }
-      parts.push(block)
-    }
-    return { missingBlock: -1, bytes: Buffer.concat(parts) }
-  } finally {
-    await core.close().catch(() => {})
-  }
-}
-
-test('a relay copies every film of a library with more than 24 cores, past a title that no peer holds', { timeout: 480_000 }, async t => {
+test('a relay copies every film of a library with more than 24 cores, past a title that no peer holds', { timeout: 480_000 }, async (t) => {
   const testnet = await createTestnet(3)
   let seeder
   let follower
   let mirror
   t.after(async () => {
-    if (mirror) await mirror.close().catch(() => {})
-    if (follower) await follower.close().catch(() => {})
-    if (seeder) await seeder.close().catch(() => {})
+    await Promise.allSettled([mirror?.close(), follower?.close(), seeder?.close()])
     await testnet.destroy()
   })
 
@@ -79,13 +52,13 @@ test('a relay copies every film of a library with more than 24 cores, past a tit
   follower = await createNode({ storage: followerDir, bootstrap: testnet.bootstrap, tracker: seeder.status().tracker })
   const ids = [...films.map(({ op }) => op.id), 'imdb:tt0001099']
   await until(async () => {
-    const listed = new Set((await follower.search()).map(item => item.id))
-    return ids.every(id => listed.has(id))
+    const listed = new Set((await follower.search()).map((item) => item.id))
+    return ids.every((id) => listed.has(id))
   }, 120_000, 'the follower to list all titles')
 
   const handed = new Map()
   const blobCore = follower.blobCore
-  follower.blobCore = async hex => {
+  follower.blobCore = async (hex) => {
     const sessions = handed.get(hex) || []
     handed.set(hex, sessions)
     try {
@@ -98,23 +71,13 @@ test('a relay copies every film of a library with more than 24 cores, past a tit
     }
   }
 
-  const startedAt = Date.now()
-  mirror = await createMirrorHost({
-    node: follower,
-    storage: followerDir,
-    acquirer: null,
-    replicate: true,
-    replicateMinFreeBytes: 0,
-    replicateStallMs: STALL_MS,
-    pollIntervalMs: 0
+  const pass = await runReplicatePass(follower, followerDir, {
+    stallMs: STALL_MS,
+    totalEntries: FILMS + 1
   })
-  const info = await until(() => {
-    const state = mirror.list().find(p => p.name === 'p2p-replicate')
-    return state && !state.replicating && state.totalEntries === FILMS + 1 && state
-  }, 300_000, 'the replicate pass to end')
-  const report = { ...info }
-  const passMs = Date.now() - startedAt
-  const closedSessions = new Map(films.map(({ op }) => [op.blobs, (handed.get(op.blobs) || []).some(c => c.closed)]))
+  mirror = pass.mirror
+  const { report, passMs } = pass
+  const closedSessions = new Map(films.map(({ op }) => [op.blobs, (handed.get(op.blobs) || []).some((c) => c.closed)]))
 
   await seeder.close()
   const problems = []
@@ -127,7 +90,7 @@ test('a relay copies every film of a library with more than 24 cores, past a tit
       problems.push(`${prefix}: the local bytes differ from the published bytes`)
     }
   }
-  const result = {
+  writeE2eArtifact('replicate-many-films-result.json', {
     ok: problems.length === 0,
     films: FILMS,
     listedTitles: FILMS + 1,
@@ -142,10 +105,7 @@ test('a relay copies every film of a library with more than 24 cores, past a tit
     },
     sessionsClosedBeforePassEnd: [...closedSessions.values()].filter(Boolean).length,
     problems
-  }
-  const artifactDir = join('desktop', 'target', 'e2e')
-  mkdirSync(artifactDir, { recursive: true })
-  writeFileSync(join(artifactDir, 'replicate-many-films-result.json'), JSON.stringify(result, null, 2))
+  })
 
   assert.equal(problems.length, 0, `${problems.length} of ${FILMS} films are not whole on the follower's disk after the pass ended and the seeder closed:\n${problems.join('\n')}\npass report: ${JSON.stringify(report)}`)
   assert.equal(report.skippedUnavailable, 1, 'premise: the pass waited for the one title that no peer holds')

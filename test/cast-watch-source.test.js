@@ -1,79 +1,28 @@
 import assert from 'node:assert/strict'
-import { createHash, randomBytes } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { randomBytes } from 'node:crypto'
 import { Readable } from 'node:stream'
 import test from 'node:test'
-import createTestnet from 'hyperdht/testnet.js'
-import { createCastController, createReceiver } from '../src/cast.js'
-import { createNode } from '../src/index.js'
-import { createMediaSessionManager } from '../src/media-session.js'
 import { parseUri } from '../src/protocol.js'
 import { until } from './helpers/common.mjs'
+import { publishAndRelayPin, setupCastNetwork, sha256 } from './helpers/p2p.mjs'
 
-const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex')
 const MiB = 1024 * 1024
 const ID = 'imdb:tt0371746'
 
-// The sender follows the channel and also opened the film's watch link, which names that channel, so its catalog lists
-// the film twice: under the channel and under `watch/`. The player casts the `watch/` key it plays. Only a relay that
-// follows the channel holds the film, and it does not announce the film itself, so the TV finds it only through the
-// channel the cast link names.
 test('a cast of a watch key names the channel the sender opened it from', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'peartube-cast-watch-source-'))
-  const testnet = await createTestnet(3)
-  const open = (name) => createNode({ storage: join(dir, name), bootstrap: testnet.bootstrap })
-  const origin = await open('origin')
-  const relay = await open('relay')
-  const sender = await open('sender')
-  const tvNode = await open('tv')
   let load = null
-  const tv = await createReceiver({
-    storage: join(dir, 'tv-cast'),
-    port: 0,
-    lanHost: null,
-    node: tvNode,
-    onCommand: async (cmd) => {
-      if (cmd.action === 'load') load = cmd
+  const { origin, relay, sender, tv, cast, media } = await setupCastNetwork(t, {
+    prefix: 'peartube-cast-watch-source-',
+    nodeNames: ['origin', 'relay', 'sender', 'tv'],
+    onLoad: (cmd) => {
+      load = cmd
     }
   })
-  const cast = createCastController({
-    storage: join(dir, 'sender-cast'),
-    getNode: () => sender,
-    getLanHost: () => null
+  const { bytes, channel } = await publishAndRelayPin(origin, relay, {
+    id: ID,
+    title: 'Watch Source Cast',
+    sizeBytes: 12 * MiB
   })
-  const media = createMediaSessionManager({
-    getStore: () => tvNode.openStoreSession(),
-    resolveBlob: tvNode.resolveBlob,
-    findEntry: (key) => tvNode.findEntry(key),
-    windowBytes: tvNode.blobWindowBytes
-  })
-  tvNode.registerMediaSessions(media)
-  t.after(async () => {
-    await media.abortAll()
-    await cast.close()
-    await tv.close()
-    for (const node of [tvNode, sender, relay, origin]) await node.close().catch(() => {})
-    await testnet.destroy()
-    rmSync(dir, { recursive: true, force: true })
-  })
-
-  const bytes = randomBytes(12 * MiB)
-  bytes.set([0x1a, 0x45, 0xdf, 0xa3], 0)
-  await origin.publish({ id: ID, title: 'Watch Source Cast' }, Readable.from([bytes]))
-  const channel = origin.status().channel
-  await relay.addSource({ key: channel, kind: 'channel', alias: 'origin' })
-  const [held] = await until(async () => {
-    const rows = await relay.search(ID)
-    return rows.length === 1 && rows
-  }, 'the relay to list the film')
-  await relay.pin(held.key)
-  await until(
-    async () => (await relay.search(ID)).every((row) => row.cachedBytes >= row.size),
-    'the relay to hold the film whole'
-  )
-  await origin.close()
 
   await sender.addSource({ key: channel, kind: 'channel', alias: 'origin' })
   const [listed] = await until(async () => {
@@ -107,37 +56,11 @@ test('a cast of a watch key names the channel the sender opened it from', async 
   assert.equal(sha256(got), sha256(bytes.subarray(offset, offset + MiB)))
 })
 
-// Channel A lists the film twice (two uploads, two cores) and channel B once. A cast of A's key keeps all three copies
-// in the sender's failover group, so the sender can still read B's copy when A's go.
 test('a cast keeps every copy of the file in the failover group', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'peartube-cast-failover-'))
-  const testnet = await createTestnet(3)
-  const open = (name) => createNode({ storage: join(dir, name), bootstrap: testnet.bootstrap })
-  const a = await open('a')
-  const b = await open('b')
-  const sender = await open('sender')
-  const tvNode = await open('tv')
-  let load = null
-  const tv = await createReceiver({
-    storage: join(dir, 'tv-cast'),
-    port: 0,
-    lanHost: null,
-    node: tvNode,
-    onCommand: async (cmd) => {
-      if (cmd.action === 'load') load = cmd
-    }
-  })
-  const cast = createCastController({
-    storage: join(dir, 'sender-cast'),
-    getNode: () => sender,
-    getLanHost: () => null
-  })
-  t.after(async () => {
-    await cast.close()
-    await tv.close()
-    for (const node of [tvNode, sender, b, a]) await node.close().catch(() => {})
-    await testnet.destroy()
-    rmSync(dir, { recursive: true, force: true })
+  const { a, b, sender, tv, cast, loaded } = await setupCastNetwork(t, {
+    prefix: 'peartube-cast-failover-',
+    nodeNames: ['a', 'b', 'sender', 'tv'],
+    withMedia: false
   })
 
   const bytes = randomBytes(2 * MiB)
@@ -159,6 +82,7 @@ test('a cast keeps every copy of the file in the failover group', async (t) => {
 
   const paired = await cast.pairReceiver({ uri: tv.info().pairingUri })
   await cast.castPlay({ receiverId: paired.id, key })
+  const load = loaded()
   assert.ok(load?.mediaKey, 'the TV took the cast')
   assert.equal(await otherCopies(), 2, "the sender keeps B's copy to fail over to")
 })

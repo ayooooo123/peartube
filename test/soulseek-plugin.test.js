@@ -1,25 +1,11 @@
-// End-to-end verification of the Soulseek provider plugin on a real Bare relay (`bin/relay.js`):
-//   1. Unconfigured plugin is inert (`status: 'not configured'`), dials nothing, and refuses search/mirror cleanly.
-//   2. Missing addon prebuild reports `status: 'unavailable'` lazily without crashing the relay process.
-//   3. Search against a loopback Soulseek server + peers normalises candidates, ranks `slots && queue === 0` first,
-//      then ascending `queue`, then bit depth/sample rate, and enforces `SOULSEEK_SEARCH_CAP`.
-//   4. Mirror downloads tracks into `<storage>/staging/<Artist> - <Album> (<Year>)/` one level deep, reports progress
-//      through `/v1/jobs`, stores peer bytes unmodified, announces the peer's own release tag when the caller names no
-//      album, and pins the folder to a caller-supplied release id (which wins over the peer's tags).
-//   5. Credentials (`slskUser`, `slskPass`) never appear in `/v1/plugins`, `/v1/settings`, `/v1/jobs`, `/v1/entries`,
-//      or stdout/stderr logs.
-// Writes `desktop/target/e2e/soulseek-plugin-result.json`.
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
 import { createServer } from 'node:net'
 import { deflateSync } from 'node:zlib'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
-import { join, dirname, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { createInterface } from 'node:readline'
+import { join } from 'node:path'
 import createTestnet from 'hyperdht/testnet.js'
 import { albumKey, parseTags } from '../src/tags.js'
 import { SOULSEEK_SEARCH_CAP, createSoulseekPlugin, normalizeSoulseekCandidates, placeSingleTrack } from '../src/providers/soulseek.js'
@@ -27,7 +13,8 @@ import { removeEntries } from '../src/http.js'
 import { createSettings } from '../src/settings.js'
 import { createNode } from '../src/index.js'
 import { createMirrorHost } from '../src/mirror.js'
-import { freePort } from './helpers/common.mjs'
+import { sleep } from './helpers/common.mjs'
+import { buildTestFlac, callRelayApi, startBareRelay, writeE2eArtifact } from './helpers/relay.mjs'
 
 test('a lone track is placed in its album folder as NN - Title, or refused with the reason', () => {
   const tagged = placeSingleTrack({ tags: { album: 'Giant Steps', albumArtist: 'John Coltrane', title: 'Naima', year: 1960, track: 6 }, filename: '@@m\\x\\y\\zz.flac' })
@@ -47,14 +34,10 @@ test('a lone track is placed in its album folder as NN - Title, or refused with 
   assert.match(placeSingleTrack({ tags: { album: 'A', artist: 'B' }, filename: '@@m\\B - A\\intro.flac' }).error, /track number/)
 })
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const artifact = join(root, 'desktop/target/e2e/soulseek-plugin-result.json')
 const results = { startedAt: new Date().toISOString(), checks: {} }
-const sleep = ms => new Promise(r => setTimeout(r, ms))
 
 after(() => {
-  mkdirSync(join(root, 'desktop/target/e2e'), { recursive: true })
-  writeFileSync(artifact, JSON.stringify({ ...results, finishedAt: new Date().toISOString() }, null, 2) + '\n')
+  writeE2eArtifact('soulseek-plugin-result.json', { ...results, finishedAt: new Date().toISOString() })
 })
 
 function u32le (n) {
@@ -91,18 +74,8 @@ function listenLoopback (srv) {
   })
 }
 
-function buildFlac (tags, audioBytes = 96 * 1024) {
-  const enc = s => Buffer.from(s, 'utf8')
-  const vendor = enc('peartube-slsk-stub')
-  const entries = Object.entries(tags).map(([k, v]) => enc(`${k}=${v}`))
-  const parts = [u32le(vendor.length), vendor, u32le(entries.length)]
-  for (const e of entries) parts.push(u32le(e.length), e)
-  const comment = Buffer.concat(parts)
-  const header = Buffer.from([0x84, (comment.length >> 16) & 0xff, (comment.length >> 8) & 0xff, comment.length & 0xff])
-  const payload = Buffer.alloc(audioBytes)
-  for (let i = 0; i < payload.length; i++) payload[i] = (i * 31 + 7) & 0xff
-  return Buffer.concat([enc('fLaC'), header, comment, payload])
-}
+const buildFlac = (tags, audioBytes = 96 * 1024) =>
+  buildTestFlac(tags, { audioBytes, pattern: true, vendor: 'peartube-slsk-stub' })
 
 async function startStubSoulseekNetwork ({ filesByPeer, searchPeers }) {
   const sockets = new Set()
@@ -564,7 +537,6 @@ test('sharing is a relay setting: env value, UI override, and a reopen to apply 
 })
 
 test('relay E2E: unconfigured inert, stub search+mirror one-level staging, mb: announce, and zero credential leaks', { timeout: 240_000 }, async t => {
-  const testnet = await createTestnet(3)
   const dir = mkdtempSync(join(tmpdir(), 'peartube-slsk-e2e-'))
   const storage = join(dir, 'storage')
   mkdirSync(storage, { recursive: true })
@@ -656,58 +628,17 @@ test('relay E2E: unconfigured inert, stub search+mirror one-level staging, mb: a
     ]
   })
 
-  const apiPort = await freePort()
-  const logs = []
-  const proc = spawn(join(root, 'node_modules/.bin/bare'), [join(root, 'bin/relay.js')], {
-    cwd: root,
-    env: {
-      PATH: process.env.PATH,
-      HOME: storage,
-      PEARTUBE_STORAGE: storage,
-      PEARTUBE_API_PORT: String(apiPort),
-      PEARTUBE_API_HOST: '127.0.0.1',
-      PEARTUBE_BOOTSTRAP: testnet.bootstrap.map(b => `${b.host}:${b.port}`).join(','),
-      // An OS-assigned port, so this test never collides with a relay already bound to the default 50300.
-      PEARTUBE_SLSK_LISTEN_PORT: '0'
-    },
-    stdio: ['ignore', 'pipe', 'pipe']
-  })
-  createInterface({ input: proc.stdout }).on('line', line => logs.push(line))
-  createInterface({ input: proc.stderr }).on('line', line => logs.push(line))
-
   t.after(async () => {
-    if (proc.exitCode === null && proc.signalCode === null) {
-      proc.kill('SIGTERM')
-      await new Promise(r => { proc.once('exit', r); setTimeout(r, 3000) })
-      if (proc.exitCode === null) proc.kill('SIGKILL')
-    }
     await stub.close()
-    await testnet.destroy()
     rmSync(dir, { recursive: true, force: true })
   })
-
-  await new Promise((resolveReady, reject) => {
-    const timer = setTimeout(() => reject(new Error('relay did not start: ' + logs.join('\n'))), 60_000)
-    const check = line => {
-      if (line.includes('relay ready')) {
-        clearTimeout(timer)
-        resolveReady()
-      }
-    }
-    for (const l of logs) check(l)
-    createInterface({ input: proc.stdout }).on('line', check)
-    proc.once('exit', code => reject(new Error(`relay exited ${code}: ${logs.join('\n')}`)))
+  const relay = await startBareRelay(t, {
+    storage,
+    waitReady: true,
+    extraEnv: { PEARTUBE_SLSK_LISTEN_PORT: '0' }
   })
-
-  const base = `http://127.0.0.1:${apiPort}`
-  const call = async (method, path, body) => {
-    const res = await fetch(base + path, {
-      method,
-      headers: body !== undefined ? { 'content-type': 'application/json' } : {},
-      body: body !== undefined ? JSON.stringify(body) : undefined
-    })
-    return { status: res.status, data: await res.json() }
-  }
+  const { logs } = relay
+  const call = (method, path, body) => callRelayApi(relay.base, method, path, body)
 
   // 1. Unconfigured plugin is inert: zero connections to Soulseek server, reports `not configured`.
   const initialPlugins = (await call('GET', '/v1/plugins')).data.plugins

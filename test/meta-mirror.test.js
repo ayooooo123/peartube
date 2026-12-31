@@ -1,6 +1,5 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createServer } from 'node:http'
 import { Readable } from 'node:stream'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -8,120 +7,23 @@ import { join } from 'node:path'
 import b4a from 'b4a'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
+import * as metaMirror from '../src/meta-mirror.js'
 import { MAX_ART_BYTES } from '../src/meta-wire.js'
 import { openPeerApi } from '../src/peer-api.js'
 import { until } from './helpers/common.mjs'
+import {
+  makeJpeg,
+  makePng,
+  makeWebpVp8,
+  makeWebpVp8l,
+  makeWebpVp8x,
+  startMockRoutes as startMockOrigin
+} from './helpers/p2p.mjs'
 
-let metaMirror = null
-try {
-  metaMirror = await import('../src/meta-mirror.js')
-} catch (err) {
-  void err
-}
-
-function makeTmpDir (t) {
+function makeTmpDir(t) {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-meta-mirror-test-'))
-  t.after(() => { rmSync(dir, { recursive: true, force: true }) })
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
   return dir
-}
-
-function makeWebpVp8x (width, height, tag = 0) {
-  const buf = b4a.alloc(32)
-  buf.write('RIFF', 0, 'latin1')
-  buf.writeUInt32LE(24, 4)
-  buf.write('WEBPVP8X', 8, 'latin1')
-  buf.writeUInt32LE(10, 16)
-  const w1 = width - 1
-  const h1 = height - 1
-  buf[24] = w1 & 0xff
-  buf[25] = (w1 >> 8) & 0xff
-  buf[26] = (w1 >> 16) & 0xff
-  buf[27] = h1 & 0xff
-  buf[28] = (h1 >> 8) & 0xff
-  buf[29] = (h1 >> 16) & 0xff
-  buf[30] = tag & 0xff
-  buf[31] = (tag >> 8) & 0xff
-  return buf
-}
-
-function makeWebpVp8l (width, height) {
-  const buf = b4a.alloc(28)
-  buf.write('RIFF', 0, 'latin1')
-  buf.writeUInt32LE(20, 4)
-  buf.write('WEBPVP8L', 8, 'latin1')
-  buf.writeUInt32LE(8, 16)
-  buf[20] = 0x2f
-  const bits = ((width - 1) & 0x3fff) | (((height - 1) & 0x3fff) << 14)
-  buf.writeUInt32LE(bits >>> 0, 21)
-  return buf
-}
-
-function makeWebpVp8 (width, height) {
-  const buf = b4a.alloc(32)
-  buf.write('RIFF', 0, 'latin1')
-  buf.writeUInt32LE(24, 4)
-  buf.write('WEBPVP8 ', 8, 'latin1')
-  buf.writeUInt32LE(12, 16)
-  buf[20] = 0x10 // keyframe (bit 0 = 0)
-  buf[23] = 0x9d
-  buf[24] = 0x01
-  buf[25] = 0x2a
-  buf.writeUInt16LE(width & 0x3fff, 26)
-  buf.writeUInt16LE(height & 0x3fff, 28)
-  return buf
-}
-
-function makePng (width, height, salt = 0) {
-  const buf = b4a.alloc(33)
-  b4a.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0)
-  buf.writeUInt32BE(13, 8)
-  buf.write('IHDR', 12, 'latin1')
-  buf.writeUInt32BE(width, 16)
-  buf.writeUInt32BE(height, 20)
-  buf[24] = 8
-  buf[25] = 2
-  buf[32] = salt & 0xff
-  return buf
-}
-
-function makeJpeg (width, height, salt = 0) {
-  const buf = b4a.alloc(24)
-  buf[0] = 0xff
-  buf[1] = 0xd8 // SOI
-  buf[2] = 0xff
-  buf[3] = 0xe0 // APP0
-  buf.writeUInt16BE(4, 4)
-  buf[6] = salt & 0xff
-  buf[7] = 0x00
-  buf[8] = 0xff
-  buf[9] = 0xc0 // SOF0
-  buf.writeUInt16BE(11, 10)
-  buf[12] = 8
-  buf.writeUInt16BE(height, 13)
-  buf.writeUInt16BE(width, 15)
-  buf[17] = 3
-  buf[21] = 0xff
-  buf[22] = 0xd9 // EOI
-  return buf
-}
-
-async function startMockOrigin (t, routes) {
-  const hits = []
-  const server = createServer((req, res) => {
-    hits.push(req.url)
-    const entry = routes[req.url]
-    if (!entry) {
-      res.writeHead(404, { 'content-type': 'text/html' })
-      res.end('<html><body>Not Found</body></html>')
-      return
-    }
-    res.writeHead(entry.status || 200, { 'content-type': entry.contentType || 'application/json' })
-    res.end(entry.body)
-  })
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
-  t.after(() => new Promise(resolve => server.close(resolve)))
-  const { port } = server.address()
-  return { baseUrl: `http://127.0.0.1:${port}`, hits }
 }
 
 test('sniffArtHeader extracts MIME + dimensions for WebP/PNG/JPEG and rejects invalid/oversized data', () => {
@@ -172,7 +74,7 @@ test('encodeThumbHash produces deterministic compact <=25-byte ThumbHashes', () 
   assert.throws(() => encodeThumbHash(4, 4, b4a.alloc(10)), /too short/)
 })
 
-test('end-to-end mirrorCinemetaTitle + mirrorMusicRelease + rebuildSnapshot + P2P sparse follower', { timeout: 90_000 }, async t => {
+test('end-to-end mirrorCinemetaTitle + mirrorMusicRelease + rebuildSnapshot + P2P sparse follower', { timeout: 90_000 }, async (t) => {
   assert.ok(metaMirror, 'src/meta-mirror.js must exist')
   const { createMetaMirror } = metaMirror
 
@@ -285,20 +187,17 @@ test('end-to-end mirrorCinemetaTitle + mirrorMusicRelease + rebuildSnapshot + P2
   assert.equal(m1.artDeduped, 0)
   assert.equal(m1.card.ratingX10, 87)
 
-  // Second movie reuses matrix-poster.webp -> must deduplicate!
   const m2 = await mirror.mirrorCinemetaTitle('imdb:tt0234215')
   assert.equal(m2.artAdded, 0)
   assert.equal(m2.artDeduped, 1, 'shared poster must deduplicate via BLAKE2b hash')
   assert.equal(m2.card.posterHash, m1.card.posterHash)
 
-  // Mirror series (movie 404 -> falls through to /meta/series/tt0903747.json)
   const s1 = await mirror.mirrorCinemetaTitle('tt0903747')
   assert.equal(s1.card.kind, 'series')
   assert.equal(s1.card.year, 2008)
   assert.equal(s1.detail.items.length, 2)
   assert.equal(s1.detail.items[0].subId, 'imdb:tt0903747:s01e01')
 
-  // Mirror MusicBrainz release + Cover Art Archive cover
   const a1 = await mirror.mirrorMusicRelease(albumUuid)
   assert.equal(a1.id, `mb:${albumUuid}`)
   assert.equal(a1.card.kind, 'album')
@@ -313,7 +212,6 @@ test('end-to-end mirrorCinemetaTitle + mirrorMusicRelease + rebuildSnapshot + P2
   assert.ok(snap.listCount >= 6, `expected popular + featured + genre shelves, got ${snap.listCount}`)
   assert.ok(snap.bucketCount >= 5)
 
-  // Remote sparse follower reads everything strictly over P2P
   await follower.meta.addSource(ch.uri)
   const remCard = await until(() => follower.meta.getCard('imdb:tt0133093'), 30_000, 'follower reads Matrix card')
   assert.equal(remCard.title, 'The Matrix')
@@ -341,7 +239,6 @@ test('end-to-end mirrorCinemetaTitle + mirrorMusicRelease + rebuildSnapshot + P2
   const featuredAlbums = await until(() => follower.meta.getList('album', 'featured'), 30_000, 'follower reads album/featured')
   assert.deepEqual(featuredAlbums.ids, [`mb:${albumUuid}`])
 
-  // Multi-word 3-char typeahead: "The Matrix" must be found by BOTH "the" and "mat"!
   const byThe = await follower.meta.searchIndex('movie', 'the')
   assert.ok(byThe.some(h => h.id === 'imdb:tt0133093'), 'The Matrix must match prefix "the"')
   const byMat = await follower.meta.searchIndex('movie', 'mat')
@@ -350,7 +247,7 @@ test('end-to-end mirrorCinemetaTitle + mirrorMusicRelease + rebuildSnapshot + P2
   assert.ok(byDaft.some(h => h.id === `mb:${albumUuid}`), 'Album must match subtitle artist word prefix "daf"')
 })
 
-test('privacy fail-closed: p2pOnly blocks ALL clearnet HTTP requests in mirror methods', { timeout: 45_000 }, async t => {
+test('privacy fail-closed: p2pOnly blocks ALL clearnet HTTP requests in mirror methods', { timeout: 45_000 }, async (t) => {
   assert.ok(metaMirror, 'src/meta-mirror.js must exist')
   const { createMetaMirror } = metaMirror
 
@@ -360,7 +257,6 @@ test('privacy fail-closed: p2pOnly blocks ALL clearnet HTTP requests in mirror m
   const node = await createNode({ storage: makeTmpDir(t), bootstrap: [] })
   t.after(() => node.close())
 
-  // Publish an entry into node's catalog so mirrorNodeCatalog would otherwise attempt to mirror it
   await node.publish({ id: 'imdb:tt0133093', title: 'The Matrix 1999' }, Readable.from([b4a.from('dummy-video-bytes')]))
   const ch = await node.meta.createChannel({ alias: 'Private Meta' })
   node.meta.setP2pOnly(true)
@@ -390,7 +286,7 @@ test('privacy fail-closed: p2pOnly blocks ALL clearnet HTTP requests in mirror m
   assert.equal(origin.hits.length, 0, `expected ZERO HTTP requests when p2pOnly=true, got ${origin.hits.length}`)
 })
 
-test('ingestRecords bulk import + mirrorNodeCatalog + snapshot rebuild', { timeout: 45_000 }, async t => {
+test('ingestRecords bulk import + mirrorNodeCatalog + snapshot rebuild', { timeout: 45_000 }, async (t) => {
   assert.ok(metaMirror, 'src/meta-mirror.js must exist')
   const { createMetaMirror } = metaMirror
 
@@ -423,7 +319,7 @@ test('ingestRecords bulk import + mirrorNodeCatalog + snapshot rebuild', { timeo
     allowPrivate: true
   })
 
-  async function * sampleStream () {
+  async function* sampleStream() {
     yield {
       card: { id: 'imdb:tt0111161', kind: 'movie', title: 'The Shawshank Redemption', subtitle: 'Hope sets you free', year: 1994, ratingX10: 93, genres: ['Drama'] },
       detail: { id: 'imdb:tt0111161', synopsis: 'Two imprisoned men bond over years.' },
@@ -432,7 +328,7 @@ test('ingestRecords bulk import + mirrorNodeCatalog + snapshot rebuild', { timeo
     }
     yield {
       card: { id: 'imdb:tt0068646', kind: 'movie', title: 'The Godfather', subtitle: 'Crime Saga', year: 1972, ratingX10: 92, genres: ['Crime', 'Drama'] },
-      posterBytes: sharedPoster // duplicate bytes -> artDeduped++
+      posterBytes: sharedPoster
     }
   }
 
@@ -442,7 +338,6 @@ test('ingestRecords bulk import + mirrorNodeCatalog + snapshot rebuild', { timeo
   assert.equal(bulk.artAdded, 2)
   assert.equal(bulk.artDeduped, 1)
 
-  // mirrorNodeCatalog discovers imdb:tt0083658 from node's catalog and skips already-mirrored imdb:tt0111161
   await node.publish({ id: 'imdb:tt0111161', title: 'The Shawshank Redemption 1994' }, Readable.from([b4a.from('a')]))
   await node.publish({ id: 'imdb:tt0083658', title: 'Blade Runner 1982' }, Readable.from([b4a.from('b')]))
   const cat = await mirror.mirrorNodeCatalog({ limit: 10 })
@@ -461,7 +356,7 @@ test('ingestRecords bulk import + mirrorNodeCatalog + snapshot rebuild', { timeo
   assert.ok(runnerHits.some(h => h.id === 'imdb:tt0083658'), 'Runner word prefix must find Blade Runner')
 })
 
-test('openPeerApi preserves node.meta p2pOnlyMetadata and seedFullMetadata on startup', { timeout: 45_000 }, async t => {
+test('openPeerApi preserves node.meta p2pOnlyMetadata and seedFullMetadata on startup', { timeout: 45_000 }, async (t) => {
   assert.ok(metaMirror, 'src/meta-mirror.js must exist')
   const storage = makeTmpDir(t)
   const node = await createNode({
@@ -485,7 +380,6 @@ test('openPeerApi preserves node.meta p2pOnlyMetadata and seedFullMetadata on st
   assert.equal(status.p2pOnlyMetadata, true)
   assert.equal(status.seedFullMetadata, true)
 
-  // Explicit toggle off via POST /v1/meta/sources must still work cleanly
   const offRes = await fetch(`${api.url}/v1/meta/sources`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -497,7 +391,7 @@ test('openPeerApi preserves node.meta p2pOnlyMetadata and seedFullMetadata on st
   assert.equal(node.meta.isP2pOnly(), false)
 })
 
-test('listCards and rebuildSnapshot work on a multi-writer synced metadata channel', { timeout: 90_000 }, async t => {
+test('listCards and rebuildSnapshot work on a multi-writer synced metadata channel', { timeout: 90_000 }, async (t) => {
   assert.ok(metaMirror, 'src/meta-mirror.js must exist')
   const { createMetaMirror } = metaMirror
 
@@ -526,7 +420,7 @@ test('listCards and rebuildSnapshot work on a multi-writer synced metadata chann
 
   await until(async () => {
     await writer2.meta.getCard('imdb:tt0133093')
-    return writer2.meta.listSources().find(s => s.key === ch.key)?.writable
+    return writer2.meta.listSources().find((s) => s.key === ch.key)?.writable
   }, 30_000, 'writer2 becomes writable mod')
 
   await writer2.meta.putCard(ch.key, {

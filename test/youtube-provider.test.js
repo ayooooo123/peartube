@@ -1,32 +1,15 @@
-// End-to-end verification of the YouTube source on a real Bare relay (`bin/relay.js`) with a stub `ubit` (`UBIT_BIN`):
-//   1. `POST /v1/search/sources` marks every row with its source and `lossy: true`, never invents peer fields for a
-//      video, still answers when another source fails (one `errors` entry), and refuses an unknown source.
-//   2. `stream: true` sends one `source` event per source, then `done`.
-//   3. A save asks ubit for audio only (`-a`), lands in `<Artist> - <Album> (<Year>) [YouTube]/NN - Title.m4a` byte
-//      for byte, and is announced as `yt:<hex>:s01eNN` (hex equal to the importer's `album:` hash, so the names agree
-//      and the ids do not) with the artist from the pin, since an M4A carries no tags the importer reads.
-//   4. A track YouTube will not send is reported on the job and does not lose the rest of the album; an album with
-//      no track saved fails with YouTube's reason.
-//   5. Deleting the album removes the saved files from disk, and a re-scan imports nothing.
-//   6. Three empty answers in a row report the source as `degraded`; so does YouTube's bot check, which stops the
-//      album at the first refusal (one request, not one per track) and clears on the next save that works.
-// Writes `desktop/target/e2e/youtube-provider-result.json`.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
-import { join, dirname, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { createInterface } from 'node:readline'
+import { join } from 'node:path'
 import createTestnet from 'hyperdht/testnet.js'
 import { albumKey } from '../src/tags.js'
 import { createNode } from '../src/index.js'
 import { createMirrorHost } from '../src/mirror.js'
-import { freePort, until } from './helpers/common.mjs'
-
-const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+import { until } from './helpers/common.mjs'
+import { callRelayApi, startBareRelay, writeE2eArtifact } from './helpers/relay.mjs'
 
 // `ubit info --json ytsearch:<q>` and `ubit get <url> ... -o <dir>`; every call's argv is appended to `calls.log`.
 function writeStubUbit (binDir) {
@@ -75,49 +58,14 @@ test('YouTube source: unified search, audio-only save into a yt: album, partial 
   const binDir = join(dir, 'bin')
   for (const d of [storage, watchDir, binDir]) mkdirSync(d, { recursive: true })
   const ubit = writeStubUbit(binDir)
-  const testnet = await createTestnet(3)
-  const apiPort = await freePort()
-  const logs = []
-  const proc = spawn(join(root, 'node_modules/.bin/bare'), [join(root, 'bin/relay.js')], {
-    cwd: root,
-    env: {
-      PATH: process.env.PATH,
-      HOME: storage,
-      UBIT_BIN: ubit,
-      PEARTUBE_STORAGE: storage,
-      PEARTUBE_WATCH_DIR: watchDir,
-      PEARTUBE_API_PORT: String(apiPort),
-      PEARTUBE_API_HOST: '127.0.0.1',
-      PEARTUBE_BOOTSTRAP: testnet.bootstrap.map(b => `${b.host}:${b.port}`).join(','),
-      PEARTUBE_SLSK_LISTEN_PORT: '0'
-    },
-    stdio: ['ignore', 'pipe', 'pipe']
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const relay = await startBareRelay(t, {
+    storage,
+    waitReady: true,
+    extraEnv: { UBIT_BIN: ubit, PEARTUBE_WATCH_DIR: watchDir, PEARTUBE_SLSK_LISTEN_PORT: '0' }
   })
-  createInterface({ input: proc.stdout }).on('line', line => logs.push(line))
-  createInterface({ input: proc.stderr }).on('line', line => logs.push(line))
-  t.after(async () => {
-    if (proc.exitCode === null && proc.signalCode === null) {
-      proc.kill('SIGTERM')
-      await new Promise(r => { proc.once('exit', r); setTimeout(r, 3000) })
-      if (proc.exitCode === null) proc.kill('SIGKILL')
-    }
-    await testnet.destroy()
-    rmSync(dir, { recursive: true, force: true })
-  })
-  await until(() => {
-    if (proc.exitCode !== null) throw new Error(`relay exited ${proc.exitCode}: ${logs.join('\n')}`)
-    return logs.some(l => l.includes('relay ready'))
-  }, 60_000)
-
-  const base = `http://127.0.0.1:${apiPort}`
-  const call = async (method, path, body) => {
-    const res = await fetch(base + path, {
-      method,
-      headers: body !== undefined ? { 'content-type': 'application/json' } : {},
-      body: body !== undefined ? JSON.stringify(body) : undefined
-    })
-    return { status: res.status, data: await res.json() }
-  }
+  const { base } = relay
+  const call = (method, path, body) => callRelayApi(base, method, path, body)
   const plugin = async () => (await until(async () => (await call('GET', '/v1/plugins')).data.plugins.find(p => p.name === 'youtube')))
   assert.equal((await plugin()).status, 'ready')
 
@@ -302,9 +250,7 @@ test('YouTube source: unified search, audio-only save into a yt: album, partial 
   assert.equal(again.status, 200, JSON.stringify(again.data))
   assert.equal((await plugin()).canSave, true)
 
-  const out = join(root, 'desktop/target/e2e')
-  mkdirSync(out, { recursive: true })
-  writeFileSync(join(out, 'youtube-provider-result.json'), JSON.stringify({
+  writeE2eArtifact('youtube-provider-result.json', {
     at: new Date().toISOString(),
     search: both.data.bySource,
     streamEvents: events.map(e => e.event),
@@ -312,7 +258,7 @@ test('YouTube source: unified search, audio-only save into a yt: album, partial 
     ids: entries.map(e => e.id),
     removed: removed.data.filesDeleted,
     degradedMessage: degraded.message
-  }, null, 2) + '\n')
+  })
 })
 
 // A finished save must not touch the import folder while another import holds it, because that wait can be long (a

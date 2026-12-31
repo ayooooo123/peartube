@@ -24,21 +24,31 @@ export async function waitForPageTarget(port, targetId = null, maxTicks = 100, t
 
 export async function connectCdpClient(
   wsUrl,
-  { onEvent, consoleLevels = ['error', 'warning'], logLevels = ['error', 'warning'] } = {}
+  { onEvent, consoleLevels = ['error', 'warning'], logLevels = ['error', 'warning'], onOpen } = {}
 ) {
   const ws = new WebSocket(wsUrl)
-  await new Promise((resolve, reject) => {
-    ws.onopen = resolve
-    ws.onerror = reject
-  })
   let seq = 0
   const pending = new Map()
   const issues = []
-  const send = (method, params = {}) =>
+  const failPending = (err) => {
+    for (const entry of pending.values()) entry.reject(err)
+    pending.clear()
+  }
+  const send = (method, params = {}, sessionId = undefined) =>
     new Promise((resolve, reject) => {
+      if (ws.readyState !== WebSocket.OPEN) {
+        reject(new Error(`CDP WebSocket not open for ${method}`))
+        return
+      }
       const id = ++seq
       pending.set(id, { resolve, reject })
-      ws.send(JSON.stringify({ id, method, params }))
+      try {
+        const msg = sessionId ? { id, method, params, sessionId } : { id, method, params }
+        ws.send(JSON.stringify(msg))
+      } catch (err) {
+        pending.delete(id)
+        reject(err)
+      }
     })
   ws.onmessage = (ev) => {
     const m = JSON.parse(ev.data)
@@ -71,6 +81,29 @@ export async function connectCdpClient(
       issues.push(`${prefix}: ` + m.params.entry.text + ' ' + (m.params.entry.url || ''))
     }
   }
+  await new Promise((resolve, reject) => {
+    let settled = false
+    const fail = (err) => {
+      failPending(err)
+      if (!settled) {
+        settled = true
+        reject(err)
+      }
+    }
+    ws.onopen = async () => {
+      try {
+        if (onOpen) await onOpen(send)
+        if (!settled) {
+          settled = true
+          resolve()
+        }
+      } catch (err) {
+        fail(err)
+      }
+    }
+    ws.onerror = (err) => fail(new Error(`CDP WebSocket error: ${err?.message || 'connection failed'}`))
+    ws.onclose = (ev) => fail(new Error(`CDP WebSocket closed (code=${ev?.code ?? 'unknown'})`))
+  })
   const evaluate = async (expression) => {
     const r = await send('Runtime.evaluate', {
       expression,
@@ -80,7 +113,7 @@ export async function connectCdpClient(
     if (r.exceptionDetails) {
       throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text)
     }
-    return r.result.value
+    return r.result?.value
   }
   return { ws, send, evaluate, issues }
 }

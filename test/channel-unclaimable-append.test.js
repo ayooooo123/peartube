@@ -1,34 +1,15 @@
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, randomBytes } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { until } from './helpers/common.mjs'
+import { makeTempTracker, settleWrite as settle } from './helpers/p2p.mjs'
 
-const dirs = []
-const tmp = () => {
-  const dir = mkdtempSync(join(tmpdir(), 'peartube-unclaimable-'))
-  dirs.push(dir)
-  return dir
-}
-after(() => {
-  for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
-})
+const { tmp, cleanup } = makeTempTracker('peartube-unclaimable-')
+after(cleanup)
 
-const settle = (write, ms) =>
-  Promise.race([
-    write.then(
-      () => 'landed',
-      (err) => err
-    ),
-    new Promise((resolve) => setTimeout(resolve, ms, 'still waiting'))
-  ])
-
-// Another identity follows that channel as its own, as a phone whose seed no longer matches the account.
 async function unclaimableFollower(t) {
   const owner = await createNode({ storage: tmp(), bootstrap: [] })
   const channel = owner.status().channel

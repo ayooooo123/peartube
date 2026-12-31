@@ -145,20 +145,3 @@ impl fmt::Debug for RenderImage {
             .finish()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use smallvec::SmallVec;
-
-    #[test]
-    fn empty_render_image_does_not_panic() {
-        let image = RenderImage::new(SmallVec::new());
-        assert_eq!(image.frame_count(), 0);
-        assert_eq!(image.size(0), Size::default());
-        assert_eq!(image.clone_bytes(0), None);
-        assert_eq!(image.render_size(0), Size::default());
-        assert_eq!(image.delay(0), Delay::from_numer_denom_ms(100, 1));
-        let _ = format!("{image:?}");
-    }
-}

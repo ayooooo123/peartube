@@ -175,37 +175,6 @@ impl ActionTiming {
     }
 }
 
-// The profiler is careful to never block when the lock is held, therefore a
-// spinlock is optimal.
-#[cfg(feature = "profiler")]
-static ACTION_STATISTICS: spin::Mutex<ActionStatistics> =
-    const { spin::Mutex::new(ActionStatistics::new()) };
-
-#[doc(hidden)]
-#[cfg(feature = "profiler")]
-pub(crate) fn update_running_action(
-    action: &(dyn Action + 'static),
-    cx: &mut crate::App,
-) -> &'static str {
-    let now = Instant::now();
-    let action = action.type_id();
-    let action = cx.actions.try_resolve_action(&action).unwrap_or("un-named");
-    ACTION_STATISTICS.lock().update_running_action(action, now);
-    action
-}
-
-#[doc(hidden)]
-#[cfg(feature = "profiler")]
-pub(crate) fn save_action_timing() {
-    ACTION_STATISTICS.lock().save_action_timing();
-}
-
-#[doc(hidden)]
-#[cfg(feature = "profiler")]
-pub fn take_action_stats() -> ActionStatistics {
-    ACTION_STATISTICS.lock().take()
-}
-
 #[doc(hidden)]
 #[cfg(not(feature = "profiler"))]
 pub fn take_action_stats() -> ActionStatistics {

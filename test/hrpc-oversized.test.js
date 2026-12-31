@@ -17,7 +17,8 @@ const sha256 = (buf) => createHash('sha256').update(buf).digest('hex')
 const soon = (promise, what) => {
   let timer = null
   const late = new Promise((_resolve, reject) => {
-    timer = setTimeout(() => reject(new Error(`no answer: ${what}`)), 3000)
+    const none = new assert.AssertionError({ message: `no answer: ${what}` })
+    timer = setTimeout(() => reject(none), 3000)
   })
   return Promise.race([promise, late]).finally(() => clearTimeout(timer))
 }
@@ -283,6 +284,7 @@ test('normal frames before, between and after oversized ones in the same chunks 
     b4a.writeUInt32LE(frame, n, 0)
     return frame
   }
+  assert.equal(typeof hrpcServer.createFrameGuard, 'function')
   const oversized = (id) => {
     const frame = b4a.alloc(LIMIT + id)
     b4a.writeUInt32LE(frame, LIMIT + id - 4, 0)

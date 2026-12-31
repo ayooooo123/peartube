@@ -51,7 +51,7 @@ const config = {
         CFBundleDisplayName: 'PearTube', CFBundleVersion: '$(CURRENT_PROJECT_VERSION)', CFBundleShortVersionString: '$(MARKETING_VERSION)',
         UILaunchScreen: {}, NSLocalNetworkUsageDescription: 'PearTube discovers nearby peers and TV receivers on your Wi-Fi network.',
         NSCameraUsageDescription: 'Scan PearTube channel and TV pairing QR codes.',
-        NSFaceIDUsageDescription: 'Unlock your PearTube recovery vault with Face ID.',
+        NSFaceIDUsageDescription: 'Unlock your PearTube recovery vault and show your recovery words with Face ID.',
         NSBonjourServices: ['_hyperdht-mdns._udp', '_peartube-cast._tcp', '_peartube-tvcast._tcp'],
         NSAppTransportSecurity: { NSAllowsLocalNetworking: true },
         CFBundleURLTypes: [{ CFBundleURLName: 'PearTube', CFBundleURLSchemes: ['peartube'] }],

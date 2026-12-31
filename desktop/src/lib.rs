@@ -6,6 +6,7 @@
 pub mod api;
 pub mod catalog;
 pub mod catalog_shelves;
+mod engine_folders;
 pub mod external_api;
 pub mod ipc_schema {
     include!(concat!(env!("OUT_DIR"), "/peartube_ipc_schema.rs"));
@@ -20,13 +21,19 @@ pub mod mini_drag;
 pub mod playback;
 pub mod playback_continuity;
 #[forbid(unsafe_code)]
+pub mod recovery_words;
+#[forbid(unsafe_code)]
 pub mod refresh_pace;
+#[forbid(unsafe_code)]
+pub mod personal_files;
 pub mod search_rank;
 pub mod settings;
 #[forbid(unsafe_code)]
 pub mod soundfont;
 #[forbid(unsafe_code)]
 pub mod state_file;
+#[cfg(test)]
+mod test_files;
 #[forbid(unsafe_code)]
 pub mod thumbhash;
 #[forbid(unsafe_code)]

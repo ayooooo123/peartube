@@ -404,7 +404,7 @@ impl PearTube {
                         div()
                             .text_xs()
                             .text_color(rgb(DIM))
-                            .child("This phrase is shown once now and never stored by PearTube. Only its derived key is saved in your encrypted macOS Keychain vault. If you lose all your devices, these 12 words are the only way to recover your channel."),
+                            .child("This phrase is shown once now, and PearTube does not store it. Write down the 12 words and keep them. Also link a second device: the words alone do not bring back your history."),
                     ),
             )
             .when_some(self.pair_error.clone(), |t, err| {
@@ -697,8 +697,9 @@ impl PearTube {
                 div()
                     .text_sm()
                     .text_color(rgb(DIM))
-                    .child("Enter your 12- or 24-word PearTube recovery phrase to restore your channel and private Account Sync."),
+                    .child("Enter your 12- or 24-word PearTube recovery phrase."),
             )
+            .child(div().text_sm().text_color(rgb(DIM)).child(peartube::recovery_words::RESTORE_NEEDS))
             .when_some(self.pair_error.clone(), |t, err| {
                 t.child(div().text_xs().text_color(rgb(DANGER)).child(err))
             })
@@ -1115,6 +1116,9 @@ impl PearTube {
                         "Paste the peartube://pair/… link or PT-… short invite code shown on your existing device."
                     }),
             )
+            .when(self.settings_link_fallback, |t| {
+                t.child(div().text_xs().text_color(rgb(DIM)).child(peartube::recovery_words::RESTORE_NEEDS))
+            })
             .child(if self.settings_link_fallback {
                 Input::new(&self.recovery_phrase_input).cleanable(true)
             } else {

@@ -196,6 +196,9 @@ class Worker(context: Context) {
     suspend fun accountState(): AccountState =
         AccountState.from(call("accountState") as? JSONObject)
 
+    /** The account's records by key, each with its `value` and `rev`, as they read back now. */
+    suspend fun accountRecords(): JSONObject = (call("accountState") as JSONObject).getJSONObject("raw")
+
     suspend fun accountMergePlan(localSnapshot: JSONObject): AccountMergePlan =
         AccountMergePlan.from(call("accountMergePlan", JSONObject().put("localSnapshot", localSnapshot)) as? JSONObject)
 
@@ -259,6 +262,10 @@ class Worker(context: Context) {
         RecoveryPhraseDraft.from(
             call("generateRecoveryPhrase", JSONObject().put("wordCount", wordCount)) as? JSONObject,
         )
+
+    /** The saved words of the open account, for the one section that shows them. Never log or keep the reply. */
+    suspend fun recoveryWords(): RecoveryPhraseDraft =
+        RecoveryPhraseDraft.from(call("recoveryWords") as? JSONObject)
 
     suspend fun claimDevice(
         masterSeed: String = "",

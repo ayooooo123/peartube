@@ -235,7 +235,7 @@ struct SettingsScreen: View {
             let vaultTitle = !model.vault.configured ? "Vault Off" : (model.vault.locked ? "Vault Locked" : "Vault Armed")
             let vaultSub = !model.vault.configured
                 ? "Keys not protected by hardware lock"
-                : (model.vault.locked ? "Secret keys wiped · Background playback continues" : "iOS Keychain · Hardware-backed")
+                : (model.vault.locked ? "Keys cleared from memory · Background playback continues" : "iOS Keychain · Hardware-backed")
 
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 12) {
@@ -796,10 +796,11 @@ struct SettingsScreen: View {
                         .padding(12)
                         .ptFieldChrome(fill: PTColor.surface, cornerRadius: 12)
                         .accessibilityIdentifier("settings.sources")
-                    Text("Recovery phrases are shown once when creating a channel and are never stored on this device.")
-                        .font(.caption)
-                        .foregroundStyle(PTColor.dim)
-                        .accessibilityIdentifier("settings.mnemonicNote")
+                    RecoveryWordsSection(
+                        identity: model.identity,
+                        vaultLocked: model.vault.configured && model.vault.locked,
+                        reveal: RecoveryWordsReveal(fetch: { try await model.recoveryWords() })
+                    )
 
                     if !model.sources.isEmpty {
                         PTEngravedSectionHeader(index: "FOLLOWED", title: "Channels")

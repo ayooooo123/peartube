@@ -265,20 +265,14 @@ jobs:
           retention-days: 1
 
   image:
-    # Joins the native amd64 and arm64 digests into the multi-arch :main, :latest, :<engine> and :sha-<commit> tags.
+    # Joins the native amd64 and arm64 digests into the multi-arch :sha-<commit> tag. Relays follow the shared tags
+    # (:latest, :main, :<engine>), so a push never moves those: promote-relay.yml does, when a person starts it.
     if: github.event_name == 'push'
     needs: [test, cast, lint, contract, image-build]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          sparse-checkout: native.lock
-          sparse-checkout-cone-mode: false
       - id: meta
-        run: |
-          eng=$(node -p 'JSON.parse(fs.readFileSync("./native.lock", "utf8")).engine.relay || "js"')
-          echo "engine=$eng" >> "$GITHUB_OUTPUT"
-          echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/peartube-relay" >> "$GITHUB_OUTPUT"
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/peartube-relay" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
         with:
           path: digests
@@ -298,8 +292,5 @@ jobs:
             sources="$sources ${{ steps.meta.outputs.image }}@$(cat "$f")"
           done
           docker buildx imagetools create \
-            -t "${{ steps.meta.outputs.image }}:${{ github.ref_name }}" \
-            -t "${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.engine }}" \
-            -t "${{ steps.meta.outputs.image }}:latest" \
             -t "${{ steps.meta.outputs.image }}:sha-${{ github.sha }}" \
             $sources

@@ -334,7 +334,7 @@ private fun SaveRecoveryPhraseView(
 }
 
 @Composable
-private fun PhraseWordCell(
+internal fun PhraseWordCell(
     index: Int,
     word: String,
     modifier: Modifier = Modifier,
@@ -418,7 +418,7 @@ fun VaultLockScreen(
             )
 
             Text(
-                text = "Your account keys are cleared from RAM and encrypted at rest. Unlock to access your private library, history, and synced channels.",
+                text = "PearTube cleared your account keys from memory. Unlock to open your private library, history, and synced channels.",
                 color = Dim,
                 fontSize = 14.5.sp,
                 lineHeight = 21.sp,

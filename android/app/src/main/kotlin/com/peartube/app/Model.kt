@@ -588,6 +588,8 @@ data class IdentityInfo(
     val role: String? = null,
     val writable: Boolean = false,
     val mnemonicSet: Boolean = false,
+    /** "needed", "confirmed" or "unknown"; missing or any other value means unknown. */
+    val wordsBackup: String = "",
     val vaultConfigured: Boolean = false,
     val vaultLocked: Boolean = false,
     val mnemonic: String = "",
@@ -604,6 +606,7 @@ data class IdentityInfo(
                 role = json.optString("role").takeUnless { json.isNull("role") || it.isEmpty() },
                 writable = json.optBoolean("writable"),
                 mnemonicSet = json.optBoolean("mnemonicSet"),
+                wordsBackup = json.optString("wordsBackup"),
                 vaultConfigured = json.optBoolean("vaultConfigured"),
                 vaultLocked = json.optBoolean("vaultLocked"),
                 mnemonic = json.optString("mnemonic"),

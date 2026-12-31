@@ -22,6 +22,8 @@ mod play;
 mod qr;
 mod settings_screen;
 mod sleeves;
+#[cfg(test)]
+mod test_files;
 mod theme;
 mod video;
 mod watch;
@@ -110,6 +112,9 @@ fn main() {
         Some(lock) => lock,
         None => return,
     };
+    if !peartube::worker::prepare_engine_folders() {
+        return;
+    }
     let (url_tx, url_rx) = futures_channel::mpsc::unbounded::<String>();
     for arg in std::env::args().skip(1) {
         if arg.starts_with("peartube:") {

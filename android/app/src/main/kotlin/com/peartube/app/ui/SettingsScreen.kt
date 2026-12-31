@@ -1317,7 +1317,7 @@ fun SettingsScreen(model: AppModel) {
                 Field("Follow channels", "One peartube://channel/… link per line.") {
                     KeyField(sources, singleLine = false) { sources = it }
                 }
-                Hint("Your 12-word recovery phrase is shown only once during setup and is never stored on this device.")
+                RecoveryWordsSection(model)
                 HeroPrimaryButton(
                     text = "Save Channels",
                     shape = PillShape,

@@ -11,6 +11,8 @@
 
 use std::sync::atomic::{Ordering, compiler_fence};
 
+use crate::worker::{AccountStorage, VaultStatus};
+
 pub const SERVICE: &str = "com.peartube.vault.vmk.v1";
 
 /// Explicitly overwrites a byte slice with zeroes using volatile writes and a compiler fence
@@ -33,12 +35,22 @@ pub fn zeroize_string(s: &mut String) {
     s.clear();
 }
 
+/// The end of a Touch ID / macOS password prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnerCheck {
+    Passed,
+    Cancelled,
+    /// This Mac has no password set.
+    NoLock,
+    Failed,
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::ptr;
 
-    use super::{SERVICE, zeroize_bytes};
+    use super::{OwnerCheck, SERVICE, zeroize_bytes};
 
     unsafe extern "C" {
         fn pt_authenticate_device_owner(
@@ -63,6 +75,8 @@ mod macos {
         fn pt_free_bytes(ptr: *mut u8);
         fn pt_configure_main_window_metal_memory();
         fn pt_is_main_window_occluded() -> c_int;
+        fn pt_hide_main_window_from_capture() -> c_int;
+        fn pt_return_window_to_capture();
         fn pt_http_get_image_bytes(
             url_utf8: *const c_char,
             max_bytes: usize,
@@ -154,6 +168,18 @@ mod macos {
         unsafe { pt_is_main_window_occluded() != 0 }
     }
 
+    /// Takes the main window out of screen capture. False when it is not the key window, or off the main thread.
+    pub fn hide_main_window_from_capture() -> bool {
+        // SAFETY: The shim touches AppKit only on the main thread.
+        unsafe { pt_hide_main_window_from_capture() != 0 }
+    }
+
+    /// Gives the window the sharing type it had before `hide_main_window_from_capture`.
+    pub fn return_window_to_capture() {
+        // SAFETY: The shim touches AppKit only on the main thread.
+        unsafe { pt_return_window_to_capture() };
+    }
+
     pub fn http_get_image_bytes(url: &str, max_bytes: usize, timeout_secs: f64) -> Result<Vec<u8>, String> {
         let c_url = CString::new(url).map_err(|_| "Invalid URL".to_string())?;
         let mut out_ptr: *mut u8 = ptr::null_mut();
@@ -182,6 +208,21 @@ mod macos {
             } else {
                 Err("Image HTTP request failed".to_string())
             }
+        }
+    }
+
+    /// Asks the owner of this Mac to confirm `prompt`. Blocks until the prompt closes.
+    pub fn check_device_owner(prompt: &CStr) -> OwnerCheck {
+        // SAFETY: `prompt` is NUL-terminated and outlives the call; the shim skips a null error buffer.
+        owner_check(unsafe { pt_authenticate_device_owner(prompt.as_ptr(), ptr::null_mut(), 0) })
+    }
+
+    pub(super) fn owner_check(result: c_int) -> OwnerCheck {
+        match result {
+            0 => OwnerCheck::Passed,
+            1 => OwnerCheck::Cancelled,
+            2 => OwnerCheck::NoLock,
+            _ => OwnerCheck::Failed,
         }
     }
 
@@ -569,11 +610,24 @@ mod macos {
 
 #[cfg(target_os = "macos")]
 pub use macos::{
-    bind_pip_window_to_app, configure_main_window_metal_memory, configure_pip_window, delete_key,
+    bind_pip_window_to_app, check_device_owner, configure_main_window_metal_memory, configure_pip_window, delete_key,
     downscale_image_bytes, drag_bound_pip_window, generate_vmk_hex, has_stored_key,
-    http_get_image_bytes, is_main_window_occluded, load_key, reparent_video_view, save_key,
-    set_video_view_in_app_mini, unbind_pip_windows,
+    hide_main_window_from_capture, http_get_image_bytes, is_main_window_occluded, load_key,
+    reparent_video_view, return_window_to_capture, save_key, set_video_view_in_app_mini, unbind_pip_windows,
 };
+
+#[cfg(not(target_os = "macos"))]
+pub fn check_device_owner(_prompt: &std::ffi::CStr) -> OwnerCheck {
+    OwnerCheck::Failed
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn hide_main_window_from_capture() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn return_window_to_capture() {}
 
 #[cfg(not(target_os = "macos"))]
 pub fn configure_main_window_metal_memory() {}
@@ -636,9 +690,79 @@ pub fn delete_key() -> Result<(), String> {
     Err("Native Keychain vault is only supported on macOS.".to_string())
 }
 
+/// Whether it is certain that this Mac has no vault, so that no vault needs the key in the Keychain. Only then may the
+/// key be replaced (`save_key` deletes the old one first) or deleted. `status` is the engine's answer, and `on_disk`
+/// says whether there is a vault file.
+pub fn no_vault_saved(status: &Result<VaultStatus, String>, on_disk: AccountStorage) -> bool {
+    status.as_ref().is_ok_and(|status| !status.configured) && on_disk == AccountStorage::Absent
+}
+
+#[cfg(test)]
+mod vault_key_tests {
+    use super::no_vault_saved;
+    use crate::worker::{AccountStorage, VaultStatus, vault_storage};
+
+    #[test]
+    fn the_vault_key_is_replaced_or_deleted_only_when_there_is_no_vault() {
+        let status = |configured| VaultStatus { configured, ..VaultStatus::default() };
+        let stopped = || Err("The P2P worker stopped".to_string());
+        assert!(no_vault_saved(&Ok(status(false)), AccountStorage::Absent));
+        assert!(!no_vault_saved(&Ok(status(true)), AccountStorage::Absent), "the vault was saved and the reply failed");
+        assert!(!no_vault_saved(&stopped(), AccountStorage::Absent), "nobody knows if the vault was saved");
+        for on_disk in [AccountStorage::Present, AccountStorage::Unreadable] {
+            assert!(!no_vault_saved(&Ok(status(false)), on_disk), "{on_disk:?}");
+            assert!(!no_vault_saved(&stopped(), on_disk), "{on_disk:?}");
+        }
+    }
+
+    #[test]
+    fn a_vault_file_is_found_in_the_engine_folder() {
+        let dir = std::env::temp_dir().join(format!("peartube-vault-storage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp folder");
+        std::fs::write(dir.join("identity.json"), "{}").expect("write identity");
+        let before = vault_storage(&dir);
+        std::fs::write(dir.join("vault.enc"), "{}").expect("write vault");
+        let after = vault_storage(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((before, after), (AccountStorage::Absent, AccountStorage::Present));
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
-    use super::downscale_image_bytes;
+    use std::ffi::{c_int, c_long};
+
+    use super::macos::owner_check;
+    use super::{OwnerCheck, downscale_image_bytes};
+
+    unsafe extern "C" {
+        fn pt_owner_policy() -> c_int;
+        fn pt_owner_result(la_error: c_long) -> c_int;
+    }
+
+    // Codes from LAError.h. Neither function shows a prompt.
+    #[test]
+    fn without_touch_id_macos_asks_for_the_password_and_only_no_password_is_no_lock() {
+        // LAPolicyDeviceOwnerAuthentication: Touch ID or the password. 1 is Touch ID only.
+        assert_eq!(unsafe { pt_owner_policy() }, 2);
+
+        let check = |code| owner_check(unsafe { pt_owner_result(code) });
+        assert_eq!(check(-5), OwnerCheck::NoLock, "PasscodeNotSet");
+        for (code, name) in [(-6, "BiometryNotAvailable"), (-7, "BiometryNotEnrolled"), (-8, "BiometryLockout")] {
+            assert_eq!(check(code), OwnerCheck::Failed, "{name}");
+        }
+        for (code, name) in [(-2, "UserCancel"), (-4, "SystemCancel"), (-9, "AppCancel")] {
+            assert_eq!(check(code), OwnerCheck::Cancelled, "{name}");
+        }
+        for code in (-1100..=100).filter(|code| *code != -5) {
+            assert!(!matches!(check(code), OwnerCheck::NoLock | OwnerCheck::Passed), "LAError {code}");
+        }
+    }
+
+    #[test]
+    fn without_a_main_window_nothing_is_hidden_from_capture() {
+        assert!(!super::hide_main_window_from_capture());
+    }
 
     #[test]
     fn downscales_oversized_png_and_preserves_small_png() {

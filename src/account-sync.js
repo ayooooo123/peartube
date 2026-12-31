@@ -5,6 +5,14 @@ import {
   planSoulseek,
   planVisitedShelves
 } from './account-discover.js'
+import {
+  isCleared,
+  normalizeWatchClear,
+  planWatchHistory,
+  watchClearKey,
+  watchClearOf,
+  watchClearTime
+} from './account-watch.js'
 import { formatAccessUri } from './mnemonic.js'
 import { HEX64, cleanText } from './protocol.js'
 
@@ -70,6 +78,11 @@ export function canonicalizeAccountKey(logicalKey) {
     const entryKey = trimmed.slice(6).trim()
     if (!entryKey) throw new Error('Account watch key requires an entryKey')
     return `watch:${entryKey}`
+  }
+  if (lower.startsWith('watch-cleared:')) {
+    const at = watchClearTime(lower)
+    if (!at) throw new Error('Account clear key must be watch-cleared:<ms>')
+    return watchClearKey(at)
   }
   if (lower.startsWith('discover:')) {
     const rest = trimmed.slice(9)
@@ -255,6 +268,7 @@ export function canonicalizeAccountWrite(logicalKey, value, nowMs = Date.now()) 
   const now = normalizeTsMs(nowMs, Date.now())
   const obj = isPlainObj(value) ? value : {}
   if (key.startsWith('watch:')) return { key, value: normalizeWatchValue(key.slice(6), obj, now) }
+  if (watchClearTime(key)) return { key, value: normalizeWatchClear(key, obj) }
   if (key === 'music:state') return { key, value: normalizeMusicValue(obj, now) }
   if (key.startsWith('source:')) return { key, value: normalizeSourceValue(key.slice(7), obj, now) }
   if (key.startsWith('discover:'))
@@ -289,8 +303,19 @@ function normalizeTombstones(tombstones) {
   return out
 }
 
-export function groupAccountRecords(decrypted, tombstones = null) {
+// `clear` is what the history clears remove, when the caller knows more of them than the records hold.
+export function groupAccountRecords(decrypted, tombstones = null, clear = null) {
+  const entries = [
+    ...(decrypted instanceof Map ? decrypted.entries() : Object.entries(decrypted || {}))
+  ]
+  clear ??= watchClearOf(
+    entries.map(([key, item]) => [key, item?.value]),
+    Date.now()
+  )
   const out = {
+    watchClearedAt: clear.clearedAt,
+    watchClearedTimes: clear.times,
+    watchClearWaiting: Boolean(clear.clearWaiting),
     sources: [],
     metaSources: [],
     watchHistory: {},
@@ -306,8 +331,6 @@ export function groupAccountRecords(decrypted, tombstones = null) {
     tombstones: normalizeTombstones(tombstones),
     raw: {}
   }
-  const entries = decrypted instanceof Map ? decrypted.entries() : Object.entries(decrypted || {})
-
   for (const [rawKey, item] of entries) {
     let canon
     try {
@@ -316,6 +339,11 @@ export function groupAccountRecords(decrypted, tombstones = null) {
       continue
     }
     const { key, value } = canon
+    if (key.startsWith('watch:') && isCleared(value.updatedAt, clear)) {
+      // An older copy of this row on the device goes too.
+      out.tombstones[key] = { rev: item.rev || 0, ts: value.updatedAt, writer: item.writer || '' }
+      continue
+    }
     out.raw[key] = { ...item, value }
     if (key.startsWith('source:')) out.sources.push(value)
     else if (key.startsWith('meta:')) out.metaSources.push(value)
@@ -375,47 +403,6 @@ function planSources(local, remote, tombstones) {
   updateAlias.sort((a, b) => a.key.localeCompare(b.key))
   remove.sort((a, b) => a.localeCompare(b))
   return { add, updateAlias, remove }
-}
-
-function collectLocalWatchMap(rawWatch) {
-  const localMap = new Map()
-  const items = Array.isArray(rawWatch)
-    ? rawWatch.map((v) => [String(v?.entryKey || v?.key || v?.id || '').trim(), v])
-    : Object.entries(isPlainObj(rawWatch) ? rawWatch : {})
-  for (const [mapKey, item] of items) {
-    const entryKey = String(item?.entryKey || item?.key || mapKey || '').trim()
-    if (entryKey) localMap.set(entryKey, { entryKey, updatedAt: normalizeTsMs(item?.updatedAt, 0) })
-  }
-  return localMap
-}
-
-function planWatchHistory(local, remote, tombstones) {
-  const localMap = collectLocalWatchMap(local.watchHistory)
-  const remoteMap = new Map()
-  for (const [rawKey, rawVal] of Object.entries(
-    isPlainObj(remote.watchHistory) ? remote.watchHistory : {}
-  )) {
-    const entryKey = String(rawVal?.key || rawKey || '').trim()
-    if (entryKey)
-      remoteMap.set(entryKey, normalizeWatchValue(entryKey, isPlainObj(rawVal) ? rawVal : {}, 0))
-  }
-  const put = []
-  const remove = []
-  for (const [entryKey, rVal] of remoteMap) {
-    const tomb = tombstones[`watch:${entryKey}`]
-    if (tomb && tomb.ts > rVal.updatedAt) continue
-    const cur = localMap.get(entryKey)
-    if (!cur || rVal.updatedAt > cur.updatedAt) put.push({ entryKey, ...rVal })
-  }
-  for (const [tKey, tomb] of Object.entries(tombstones)) {
-    if (!tKey.startsWith('watch:')) continue
-    const entryKey = tKey.slice(6)
-    const cur = remoteMap.has(entryKey) ? null : localMap.get(entryKey)
-    if (cur && (!tomb.ts || !cur.updatedAt || tomb.ts >= cur.updatedAt)) remove.push(entryKey)
-  }
-  put.sort((a, b) => a.entryKey.localeCompare(b.entryKey))
-  remove.sort((a, b) => a.localeCompare(b))
-  return { put, remove }
 }
 
 function planMusicState(local, remote, tombstones) {
@@ -486,14 +473,23 @@ function planNetworkPrefs(local, remote, tombstones) {
   return same ? { apply: null, restartNeeded: false } : { apply: rem, restartNeeded: true }
 }
 
-export function accountMergePlan(localSnapshot = {}, remoteState = {}) {
+export function accountMergePlan(localSnapshot = {}, remoteState = {}, now = Date.now()) {
   const local = isPlainObj(localSnapshot) ? localSnapshot : {}
   const remote = isPlainObj(remoteState) ? remoteState : {}
   const tombstones = normalizeTombstones(remote.tombstones)
   return {
     sources: planSources(local, remote, tombstones),
     metaSources: Array.isArray(remote.metaSources) ? remote.metaSources : [],
-    watchHistory: planWatchHistory(local, remote, tombstones),
+    watchHistory: planWatchHistory(local, remote, tombstones, {
+      normalizeTsMs,
+      normalizeWatchValue,
+      now
+    }),
+    // The one rule for every list of watched rows on this device: a row goes when its time is at or before
+    // `watchClearedAt`, or in `watchClearedTimes`.
+    watchClearedAt: Number(remote.watchClearedAt) || 0,
+    watchClearedTimes: remote.watchClearedTimes || [],
+    watchClearWaiting: Boolean(remote.watchClearWaiting),
     musicState: planMusicState(local, remote, tombstones),
     discoverCreators: planDiscoverCreators(local, remote, tombstones, normalizeTsMs),
     accessKeys: planAccessKeys(local, remote, tombstones),

@@ -320,7 +320,7 @@ export function createIdentity({
   }
 
   function sealPending(record) {
-    return vault.sealPending(record, idVault?.sealPublicKey || '')
+    return vault.sealPending(record, idVault?.sealPublicKey || '', idVault?.sealKeyPair)
   }
 
   function switchMasterSeed(seedHex) {

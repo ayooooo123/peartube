@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 struct AppFailure: LocalizedError {
@@ -374,6 +375,10 @@ struct VaultStatus: Equatable {
         slots = j.objects("slots").map(VaultSlotInfo.init)
         pendingCount = Int(j.number("pendingCount"))
     }
+
+    /// Whether a failed vault setup may take back its device key. `status` is what the engine says after the failure.
+    /// Only a clear "no vault" counts: without its key, a vault that was saved cannot be opened again.
+    static func mayDropNewKey(_ status: [String: Any]?) -> Bool { status?["configured"] as? Bool == false }
 }
 
 struct AccountSyncStatus: Equatable {
@@ -398,6 +403,38 @@ struct AccountSyncStatus: Equatable {
         }
         recordCount = Int(j.number("recordCount"))
         lastSyncAt = j.number("lastSyncAt")
+    }
+}
+
+/// What the account holds, read before and after local data moves into it.
+struct AccountRecords {
+    private let raw: [String: Any]
+    private let tombstones: [String: Any]
+
+    init(_ state: [String: Any]) {
+        raw = state.object("raw")
+        tombstones = state.object("tombstones")
+    }
+
+    func value(_ key: String) -> [String: Any]? {
+        (raw[key] as? [String: Any])?["value"] as? [String: Any]
+    }
+
+    /// True if the account has this record at least as new as `updatedAt`, or saw it deleted after that. The engine
+    /// keeps whole milliseconds.
+    func covers(_ key: String, updatedAt: Double = 0) -> Bool {
+        if let value = value(key) {
+            return max(value.number("updatedAt"), value.number("visitedAt")) >= updatedAt.rounded(.down)
+        }
+        guard let deleted = tombstones[key] as? [String: Any] else { return false }
+        return deleted.number("ts") >= updatedAt.rounded(.down)
+    }
+
+    /// True if the account's network settings name all these relays and bootstrap nodes.
+    func namesNetwork(of settings: Settings) -> Bool {
+        let value = value("prefs:network") ?? [:]
+        return Set(settings.relayThrough.map { $0.lowercased() }).isSubset(of: value["relayThrough"] as? [String] ?? [])
+            && Set(settings.bootstrap).isSubset(of: value["bootstrap"] as? [String] ?? [])
     }
 }
 
@@ -914,6 +951,33 @@ struct PendingLocalMigration: Identifiable, Equatable {
     }
 }
 
+/// What was on this device before it was linked, when the person did not add it to the account.
+struct DataBeforeLink: Codable {
+    static let filePrefix = "before-link-"
+    /// The device had a linked account already, so this came from there.
+    var fromLinkedAccount: Bool?
+    var sources: [SourceSpec]
+    var history: [String: WatchProgress]
+    var creators: [DiscoverCreator]
+    var shelves: [VisitedShelf]
+    var queue: PersistedMusicState
+
+    var summary: String {
+        [
+            (sources.count + creators.count, "follow", "follows"),
+            (history.count, "watched video", "watched videos"),
+            (shelves.count, "visited shelf", "visited shelves"),
+            (queue.queueKeys.count, "queued song", "queued songs")
+        ].filter { $0.0 > 0 }.map { plural($0.0, $0.1, $0.2) }.joined(separator: ", ")
+    }
+}
+
+/// One kept file and its row in Settings.
+struct FileBeforeLink: Identifiable, Equatable {
+    let id: String
+    let title: String
+}
+
 struct AppStorage {
     let root: URL
     let node: URL
@@ -963,6 +1027,60 @@ struct AppStorage {
     func load<T: Decodable>(_ name: String, fallback: T) -> T {
         guard let data = try? Data(contentsOf: privateFiles.appendingPathComponent(name)), let result = try? JSONDecoder().decode(T.self, from: data) else { return fallback }
         return result
+    }
+    func exists(_ name: String) -> Bool {
+        FileManager.default.fileExists(atPath: privateFiles.appendingPathComponent(name).path)
+    }
+    /// `empty` if there is no file, `nil` if there is one that does not read. Such a file is not empty: keep it.
+    func read<T: Decodable>(_ name: String, empty: T) -> T? {
+        guard exists(name) else { return empty }
+        guard let data = try? Data(contentsOf: privateFiles.appendingPathComponent(name)) else { return nil }
+        return try? JSONDecoder().decode(T.self, from: data)
+    }
+    /// Like `read`, for a file sealed under the vault-derived key.
+    func readSealed<T: Decodable>(_ name: String, empty: T, key: SymmetricKey) -> T? {
+        guard exists(name) else { return empty }
+        guard let data = try? Data(contentsOf: privateFiles.appendingPathComponent(name)) else { return nil }
+        return SealedFurthest.open(T.self, data, key: key)
+    }
+    func writeSealed(_ sealed: Data, name: String) throws {
+        try sealed.write(to: privateFiles.appendingPathComponent(name), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+    /// Fails if the file does not read back from disk.
+    func writeChecked(_ data: Data, name: String) throws {
+        try writeSealed(data, name: name)
+        guard try Data(contentsOf: privateFiles.appendingPathComponent(name)) == data else {
+            throw AppFailure("The saved copy does not read back.")
+        }
+    }
+    /// The plain file goes only after its sealed replacement reads back from disk.
+    func writeSealed(_ sealed: Data, name: String, replacing plain: String) throws {
+        try writeChecked(sealed, name: name)
+        remove(plain)
+    }
+    @MainActor
+    func filesBeforeLink(key: SymmetricKey?) -> [FileBeforeLink] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: privateFiles.path)) ?? [])
+            .filter { $0.hasPrefix(DataBeforeLink.filePrefix) && !$0.hasSuffix(".old") }.sorted()
+            .map { name in
+                let url = privateFiles.appendingPathComponent(name)
+                let day = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate?
+                    .formatted(date: .abbreviated, time: .omitted) ?? "the link"
+                let data = readBeforeLink(name, key: key)
+                let from = data?.fromLinkedAccount == true ? "came from the account linked before" : "\(AppModel.thisDevice) had before"
+                return FileBeforeLink(id: name, title: "Add what \(from) \(day): \(data?.summary ?? "cannot be read now")")
+            }
+    }
+    /// `nil` if the file does not read, or is sealed and there is no key now.
+    func readBeforeLink(_ name: String, key: SymmetricKey?) -> DataBeforeLink? {
+        guard let data = try? Data(contentsOf: privateFiles.appendingPathComponent(name)) else { return nil }
+        guard name.hasSuffix(".sealed") else { return try? JSONDecoder().decode(DataBeforeLink.self, from: data) }
+        return key.flatMap { SealedFurthest.open(DataBeforeLink.self, data, key: $0) }
+    }
+    /// Keeps a file under another name, out of the way of a new one.
+    func setAside(_ name: String) {
+        let kept = privateFiles.appendingPathComponent("\(name).\(UUID().uuidString).old")
+        try? FileManager.default.moveItem(at: privateFiles.appendingPathComponent(name), to: kept)
     }
     func save<T: Encodable>(_ value: T, name: String) throws {
         let data = try JSONEncoder().encode(value)

@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { isDeepStrictEqual } from 'node:util'
 import b4a from 'b4a'
 import c from 'compact-encoding'
 import Corestore from 'corestore'
@@ -559,6 +560,12 @@ async function openFilm(t, { onDevice, beforeWrite = () => {} }) {
 }
 
 const NOTHING = { reads: 0, writes: 0, streams: 0, listeners: 0 }
+// The film is on a real disk, so a busy machine can need more than one settle. The asserts say if it never came.
+async function until(check) {
+  for (let i = 0; i < 50 && !check(); i++) await settle()
+  await settle()
+}
+const nothing = (open) => until(() => isDeepStrictEqual(open(), NOTHING))
 
 for (const withErr of [false, true]) {
   const how = withErr ? 'with an error' : 'without an error'
@@ -567,11 +574,11 @@ for (const withErr of [false, true]) {
     const { readStream, open } = await openFilm(t, { onDevice: false })
     const { answers, uncaught, read, cancel } = mediaReader(t, readStream)
     read(1, 1_000_000)
-    await settle()
+    await until(() => open().reads === 1 && answers[1])
     assert.equal(open().reads, 1, 'the read waits')
     assert.equal(answers[1].bytes, '')
     cancel(1, withErr)
-    await settle()
+    await nothing(open)
 
     assert.deepEqual(open(), NOTHING)
     assert.deepEqual(uncaught, [])
@@ -582,10 +589,10 @@ for (const withErr of [false, true]) {
     const { uncaught, read, pause, cancel } = mediaReader(t, readStream)
     read(1, 1_000_000)
     pause(1)
-    await settle()
+    await until(() => open().writes === 1)
     assert.equal(open().writes, 1, 'a write waits for the reader')
     cancel(1, withErr)
-    await settle()
+    await nothing(open)
 
     assert.deepEqual(open(), NOTHING)
     assert.deepEqual(uncaught, [])
@@ -597,10 +604,10 @@ test('a film that is closed while its reader is paused leaves nothing open', asy
   const { answers, uncaught, read, pause } = mediaReader(t, readStream)
   read(1, 1_000_000)
   pause(1)
-  await settle()
+  await until(() => open().writes === 1)
   assert.equal(open().writes, 1, 'a write waits for the reader')
   await media.close(1)
-  await settle()
+  await nothing(open)
 
   assert.deepEqual(open(), NOTHING)
   assert.deepEqual(answers[1].ends, [[CLOSE_ERROR, 'Unknown media handle', '']])
@@ -622,10 +629,10 @@ for (const [how, only, opts] of [
     })
     const { answers, uncaught, read, pause } = mediaReader(t, readStream)
     read(1, 122_880)
-    await settle()
+    await until(() => answers[1]?.bytes.length === 61_440 && open().writes === 1)
     assert.equal(open().writes, 1, 'the last chunk waits for the reader')
     await media.abortAll(only ? hex : null, opts)
-    await settle()
+    await nothing(open)
 
     assert.equal(answers[1].bytes.length, 61_440)
     assert.deepEqual(answers[1].ends, [[CLOSE_ERROR, 'Unknown media handle', '']])

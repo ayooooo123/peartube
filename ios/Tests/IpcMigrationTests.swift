@@ -165,6 +165,15 @@ final class IpcMigrationTests: XCTestCase {
         XCTAssertFalse(isP2PEntry(uiSeed))
     }
 
+    func testRunningDownloadsNeverShareAName() {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let names = DownloadNames()
+        XCTAssertEqual(names.reserve("film.mkv", in: folder), "film.mkv")
+        XCTAssertEqual(names.reserve("Film.mkv", in: folder), "Film (2).mkv")
+        names.release("film.mkv")
+        XCTAssertEqual(names.reserve("film.mkv", in: folder), "film.mkv")
+    }
+
     func testDownloadNeedsAKnownSize() throws {
         XCTAssertEqual(try AppModel.downloadSize(opened: 8, expected: 5), 8)
         XCTAssertEqual(try AppModel.downloadSize(opened: 0, expected: 5), 5)

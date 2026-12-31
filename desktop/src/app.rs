@@ -24,7 +24,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use peartube::keychain;
 use peartube::library_reload::draw_each;
-use peartube::media_source::{DownloadSource, download_source};
+use peartube::media_source::{DownloadName, DownloadSource, download_source};
 use peartube::personal_files::{self, AccountCopy, normalize_meta_key, normalize_ts_ms};
 use peartube::refresh_pace::{RefreshPace, Usage};
 use peartube::settings::{Settings, SourceSpec};
@@ -10533,7 +10533,7 @@ fn sanitize_download_stem(raw: &str) -> String {
     }
 }
 
-fn unique_download_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+fn unique_download_path(dir: &Path, stem: &str, ext: &str) -> Result<DownloadName, String> {
     let lower = stem.to_ascii_lowercase();
     let known = [".mkv", ".mp4", ".webm", ".mov", ".avi", ".m4v", ".ts", ".ogv", ".ogg", ".flac", ".mp3"];
     let (base, suffix) = known
@@ -10541,17 +10541,12 @@ fn unique_download_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
         .find(|e| lower.ends_with(*e))
         .map(|e| (&stem[..stem.len() - e.len()], *e))
         .unwrap_or((stem, ext));
-    let first = dir.join(format!("{base}{suffix}"));
-    if !first.exists() && !dir.join(format!("{base}{suffix}.part")).exists() {
-        return first;
-    }
-    for n in 2..1000 {
-        let candidate = dir.join(format!("{base} ({n}){suffix}"));
-        if !candidate.exists() && !dir.join(format!("{base} ({n}){suffix}.part")).exists() {
-            return candidate;
-        }
-    }
-    dir.join(format!("{base}-{}{suffix}", std::process::id()))
+    let last = format!("{base}-{}{suffix}", std::process::id());
+    let names = std::iter::once(format!("{base}{suffix}"))
+        .chain((2..1000).map(|n| format!("{base} ({n}){suffix}")))
+        .filter(|name| !dir.join(name).exists() && !dir.join(format!("{name}.part")).exists())
+        .chain(std::iter::once(last));
+    DownloadName::reserve(dir, names)
 }
 
 fn stream_entry_to_downloads(
@@ -10613,7 +10608,8 @@ fn stream_entry_to_downloads(
     } else {
         ext
     };
-    let final_path = unique_download_path(&downloads_dir, &stem, &ext);
+    let name = unique_download_path(&downloads_dir, &stem, &ext)?;
+    let final_path = name.path();
     let part_path = downloads_dir.join(format!(
         "{}.part",
         final_path.file_name().and_then(|s| s.to_str()).unwrap_or("media.mkv")
@@ -10648,11 +10644,11 @@ fn stream_entry_to_downloads(
                 let _ = std::fs::remove_file(&part_path);
                 return Err(format!("Incomplete transfer ({written} of {expected_size} bytes)"));
             }
-            std::fs::rename(&part_path, &final_path).map_err(|e| {
+            std::fs::rename(&part_path, final_path).map_err(|e| {
                 let _ = std::fs::remove_file(&part_path);
                 format!("Finalize download: {e}")
             })?;
-            Ok(final_path)
+            Ok(final_path.to_owned())
         }
         Err(err) => {
             let _ = std::fs::remove_file(&part_path);

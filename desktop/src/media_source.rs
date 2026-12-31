@@ -7,8 +7,9 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
@@ -297,27 +298,51 @@ fn downloads_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn unique_download_path(dir: &std::path::Path, filename: &str) -> PathBuf {
+/// The files that running downloads write, in lower case: a Mac disk takes `Film.mkv` and `film.mkv` as one file.
+static DOWNLOADS_IN_USE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// A file name that one running download has for itself. Dropping it makes the name free again.
+pub struct DownloadName(PathBuf);
+
+impl DownloadName {
+    /// Takes the first of `names` that no running download has. The lock also covers the disk checks inside `names`.
+    pub fn reserve(dir: &Path, names: impl Iterator<Item = String>) -> Result<Self, String> {
+        let mut in_use = DOWNLOADS_IN_USE.lock();
+        names
+            .map(|name| dir.join(name))
+            .find(|path| in_use.insert(Self::key(path)))
+            .map(Self)
+            .ok_or_else(|| "Downloads has too many files with this name".to_owned())
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn key(path: &Path) -> String {
+        path.to_string_lossy().to_lowercase()
+    }
+}
+
+impl Drop for DownloadName {
+    fn drop(&mut self) {
+        DOWNLOADS_IN_USE.lock().remove(&Self::key(&self.0));
+    }
+}
+
+fn unique_download_path(dir: &Path, filename: &str) -> Result<DownloadName, String> {
     let clean = filename.trim();
     let name = if clean.is_empty() { "media.mkv" } else { clean };
-    let first = dir.join(name);
-    if !first.exists() {
-        return first;
-    }
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
         _ => (name, None),
     };
-    for n in 2..10_000 {
-        let candidate = match ext {
-            Some(e) => dir.join(format!("{stem} ({n}).{e}")),
-            None => dir.join(format!("{stem} ({n})")),
-        };
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    first
+    let numbered = (2..10_000).map(|n| match ext {
+        Some(e) => format!("{stem} ({n}).{e}"),
+        None => format!("{stem} ({n})"),
+    });
+    let names = std::iter::once(name.to_owned()).chain(numbered);
+    DownloadName::reserve(dir, names.filter(|name| !dir.join(name).exists()))
 }
 
 /// Streams a P2P entry directly over HRPC `mediaOpen` + `mediaRead` into `~/Downloads/`.
@@ -327,6 +352,7 @@ pub fn download_p2p_entry(
     cancel: &Arc<AtomicBool>,
 ) -> Result<PathBuf, String> {
     let w = worker()?;
+    let dir = downloads_dir()?;
     let opened = w.media_open_blocking(MediaOpenReq {
         kind: "p2p".into(),
         key: entry.key.clone(),
@@ -334,31 +360,37 @@ pub fn download_p2p_entry(
         blob_spec: Bytes::new(),
         purpose: "download".into(),
     })?;
-    let dir = downloads_dir()?;
     let filename = if opened.suggested_filename.is_empty() {
         format!("{}.mkv", entry.title.trim())
     } else {
         opened.suggested_filename.clone()
     };
-    let res = save_download(&dir, &filename, opened.size, downloaded, cancel, |on_chunk| {
-        w.media_read_stream_blocking(
-            MediaReadReq {
-                handle: opened.handle,
-                offset: 0,
-                length: opened.size as u64,
-            },
-            cancel,
-            &Arc::new(tokio::sync::Notify::new()),
-            on_chunk,
-        )
-    });
+    let res = save_download(
+        &dir,
+        &filename,
+        opened.size,
+        downloaded,
+        cancel,
+        |on_chunk| {
+            w.media_read_stream_blocking(
+                MediaReadReq {
+                    handle: opened.handle,
+                    offset: 0,
+                    length: opened.size as u64,
+                },
+                cancel,
+                &Arc::new(tokio::sync::Notify::new()),
+                on_chunk,
+            )
+        },
+    );
     w.media_close_async(opened.handle);
     res
 }
 
 /// Writes what `read` delivers to a `.part` file in `dir`, and gives it its final name when all `size` bytes came.
 fn save_download(
-    dir: &std::path::Path,
+    dir: &Path,
     filename: &str,
     size: i64,
     downloaded: &AtomicU64,
@@ -368,7 +400,8 @@ fn save_download(
     if size <= 0 {
         return Err("This title has no size, so it cannot be downloaded".into());
     }
-    let final_path = unique_download_path(dir, filename);
+    let name = unique_download_path(dir, filename)?;
+    let final_path = name.path();
     let part_path = final_path.with_extension(format!(
         "{}part",
         final_path
@@ -391,22 +424,22 @@ fn save_download(
         downloaded.store(written, Ordering::Relaxed);
         Ok(true)
     });
-    drop(file);
-
+    let res = res.and_then(|()| {
+        // A stream that closes early can end without an error.
+        if written != size as u64 {
+            return Err(format!("Incomplete download ({written} of {size} bytes)"));
+        }
+        file.sync_all()
+            .and_then(|()| std::fs::rename(&part_path, final_path))
+            .map_err(|e| format!("Cannot save download {}: {e}", final_path.display()))
+    });
     if let Err(err) = res {
-        let _ = std::fs::remove_file(&part_path);
+        if let Err(e) = std::fs::remove_file(&part_path) {
+            eprintln!("peartube: an unfinished download was not deleted: {e}");
+        }
         return Err(err);
     }
-    // A stream that closes early can end without an error.
-    if written != size as u64 {
-        let _ = std::fs::remove_file(&part_path);
-        return Err(format!("Incomplete download ({written} of {size} bytes)"));
-    }
-    std::fs::rename(&part_path, &final_path).map_err(|e| {
-        let _ = std::fs::remove_file(&part_path);
-        format!("Cannot save download {}: {e}", final_path.display())
-    })?;
-    Ok(final_path)
+    Ok(final_path.to_owned())
 }
 
 #[cfg(test)]
@@ -415,17 +448,32 @@ mod tests {
 
     /// Saves `chunks` as a film of `size` bytes, from a stream that then closes without an error. Returns the result
     /// and the files left in the folder.
-    fn save(size: i64, chunks: &[&[u8]], cancel: bool) -> (Result<PathBuf, String>, Vec<(String, Vec<u8>)>) {
+    fn save(
+        size: i64,
+        chunks: &[&[u8]],
+        cancel: bool,
+    ) -> (Result<PathBuf, String>, Vec<(String, Vec<u8>)>) {
         let dir = crate::test_files::TestDir::new();
         let cancelled = AtomicBool::new(false);
-        let res = save_download(&dir.0, "film.mkv", size, &AtomicU64::new(0), &cancelled, |on_chunk| {
-            for chunk in chunks {
-                on_chunk(chunk)?;
-                cancelled.store(cancel, Ordering::Release);
-            }
-            Ok(())
-        });
-        let files = std::fs::read_dir(&dir.0)
+        let res = save_download(
+            &dir.0,
+            "film.mkv",
+            size,
+            &AtomicU64::new(0),
+            &cancelled,
+            |on_chunk| {
+                for chunk in chunks {
+                    on_chunk(chunk)?;
+                    cancelled.store(cancel, Ordering::Release);
+                }
+                Ok(())
+            },
+        );
+        (res, files_in(&dir.0))
+    }
+
+    fn files_in(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<_> = std::fs::read_dir(dir)
             .unwrap()
             .map(|file| {
                 let path = file.unwrap().path();
@@ -433,7 +481,68 @@ mod tests {
                 (name, std::fs::read(path).unwrap())
             })
             .collect();
-        (res, files)
+        files.sort();
+        files
+    }
+
+    /// Saves `bytes` as a film of 8 bytes, and calls `midway` after the first half.
+    fn save_as(
+        dir: &Path,
+        name: &str,
+        bytes: &[u8],
+        midway: impl FnOnce(),
+    ) -> Result<PathBuf, String> {
+        save_download(
+            dir,
+            name,
+            8,
+            &AtomicU64::new(0),
+            &AtomicBool::new(false),
+            |on_chunk| {
+                on_chunk(&bytes[..4])?;
+                midway();
+                on_chunk(&bytes[4..])?;
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn two_downloads_with_one_name_at_a_time_are_both_whole() {
+        for second_name in ["film.mkv", "Film.mkv"] {
+            let dir = crate::test_files::TestDir::new();
+            let mut second = None;
+            let first = save_as(&dir.0, "film.mkv", b"abcdefgh", || {
+                second = Some(save_as(&dir.0, second_name, b"ijklmnop", || {}));
+            });
+            let second_file = second_name.replace(".mkv", " (2).mkv");
+            let mut whole = vec![
+                ("film.mkv".to_owned(), b"abcdefgh".to_vec()),
+                (second_file.clone(), b"ijklmnop".to_vec()),
+            ];
+            whole.sort();
+            assert_eq!(files_in(&dir.0), whole);
+            assert_eq!(first, Ok(dir.0.join("film.mkv")));
+            assert_eq!(second, Some(Ok(dir.0.join(second_file))));
+        }
+    }
+
+    #[test]
+    fn a_failed_download_gives_its_name_back() {
+        let dir = crate::test_files::TestDir::new();
+        assert!(save_as(&dir.0, "film.mkv", b"abcdef", || {}).is_err());
+        let panicked = std::panic::catch_unwind(|| {
+            save_as(&dir.0, "film.mkv", b"abcdefgh", || panic!("stop"))
+        });
+        assert!(panicked.is_err());
+        assert_eq!(
+            save_as(&dir.0, "film.mkv", b"abcdefgh", || {}),
+            Ok(dir.0.join("film.mkv"))
+        );
+        assert_eq!(
+            files_in(&dir.0),
+            vec![("film.mkv".to_owned(), b"abcdefgh".to_vec())]
+        );
     }
 
     #[test]
@@ -462,7 +571,10 @@ mod tests {
         for size in [0, -1] {
             let (res, files) = save(size, &[], false);
             assert_eq!(files, vec![]);
-            assert_eq!(res, Err("This title has no size, so it cannot be downloaded".into()));
+            assert_eq!(
+                res,
+                Err("This title has no size, so it cannot be downloaded".into())
+            );
         }
     }
 

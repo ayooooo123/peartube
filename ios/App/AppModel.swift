@@ -6160,13 +6160,15 @@ final class AppModel: ObservableObject {
         let fallback = clean.isEmpty ? "PearTube Video.mkv" : (clean.hasSuffix(".mkv") ? clean : "\(clean).mkv")
         let disposition = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition")
         let rawName = filenameFromDisposition(disposition) ?? fallback
-        let fileName = rawName.replacingOccurrences(of: "[/\\\\:*?\"<>|\\x00-\\x1f]+", with: " ", options: .regularExpression)
+        let cleanName = rawName.replacingOccurrences(of: "[/\\\\:*?\"<>|\\x00-\\x1f]+", with: " ", options: .regularExpression)
             .split(whereSeparator: \.isWhitespace).joined(separator: " ")
         guard let docDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
             throw AppFailure("Documents directory unavailable")
         }
         let docs = docDir.appendingPathComponent("Downloads", isDirectory: true)
         try FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+        let fileName = DownloadNames.shared.reserve(cleanName, in: docs)
+        defer { DownloadNames.shared.release(fileName) }
         let finalURL = docs.appendingPathComponent(fileName)
         let partURL = docs.appendingPathComponent(".\(fileName).part")
         try? FileManager.default.removeItem(at: partURL)
@@ -6234,21 +6236,24 @@ final class AppModel: ObservableObject {
         let ext = opened.ext.isEmpty ? "mkv" : opened.ext
         let fallback = cleanFallback.isEmpty ? "PearTube Video.\(ext)" : (cleanFallback.contains(".") ? cleanFallback : "\(cleanFallback).\(ext)")
         let rawName = opened.suggestedFilename.isEmpty ? fallback : opened.suggestedFilename
-        let fileName = rawName.replacingOccurrences(of: "[/\\\\:*?\"<>|\\x00-\\x1f]+", with: " ", options: .regularExpression)
+        let cleanName = rawName.replacingOccurrences(of: "[/\\\\:*?\"<>|\\x00-\\x1f]+", with: " ", options: .regularExpression)
             .split(whereSeparator: \.isWhitespace).joined(separator: " ")
         guard let docDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
             throw AppFailure("Documents directory unavailable")
         }
         let docs = docDir.appendingPathComponent("Downloads", isDirectory: true)
         try FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+        let fileName = DownloadNames.shared.reserve(cleanName, in: docs)
+        defer { DownloadNames.shared.release(fileName) }
         let finalURL = docs.appendingPathComponent(fileName)
         let partURL = docs.appendingPathComponent(".\(fileName).part")
-        try? FileManager.default.removeItem(at: partURL)
-        FileManager.default.createFile(atPath: partURL.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: partURL)
         var written: Int64 = 0
         let stream = try await transport.mediaRead(handle: opened.handle, offset: 0, length: UInt(targetSize))
         do {
+            try? FileManager.default.removeItem(at: partURL)
+            FileManager.default.createFile(atPath: partURL.path, contents: nil)
+            let handle = try FileHandle(forWritingTo: partURL)
+            defer { try? handle.close() }
             var lastUpdate = Date.distantPast
             for try await chunk in stream {
                 if Task.isCancelled {
@@ -6274,7 +6279,6 @@ final class AppModel: ObservableObject {
             return fileName
         } catch {
             await stream.destroy()
-            try? handle.close()
             try? FileManager.default.removeItem(at: partURL)
             throw error
         }
@@ -6322,6 +6326,33 @@ final class AppModel: ObservableObject {
             return text.replacingOccurrences(of: "(?i)(token|apiToken|pairCode|seed|secretKey|privateKey)=([^&\\s]+)", with: "$1=[REDACTED]", options: .regularExpression)
         }
         return value
+    }
+}
+
+/// The file names that running downloads use, so that no two of them write one file.
+final class DownloadNames: @unchecked Sendable {
+    static let shared = DownloadNames()
+    private let lock = NSLock()
+    private var inUse = Set<String>()
+
+    /// Takes `name`, or "name (2)" and so on while another download has it. Only `name` itself may replace an older file.
+    func reserve(_ name: String, in folder: URL) -> String {
+        lock.withLock {
+            let base = name as NSString
+            let ext = base.pathExtension.isEmpty ? "" : ".\(base.pathExtension)"
+            var (free, number) = (name, 1)
+            while inUse.contains(free.lowercased())
+                || (number > 1 && FileManager.default.fileExists(atPath: folder.appendingPathComponent(free).path)) {
+                number += 1
+                free = "\(base.deletingPathExtension) (\(number))\(ext)"
+            }
+            inUse.insert(free.lowercased())
+            return free
+        }
+    }
+
+    func release(_ name: String) {
+        _ = lock.withLock { inUse.remove(name.lowercased()) }
     }
 }
 

@@ -55,6 +55,7 @@ import kotlinx.coroutines.launch
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -98,6 +99,8 @@ class VideoPageTest {
             var waitingForPeers = false
             @Volatile var error: String? = null
             @Volatile var hasPicture = true
+            /** The file has no sound track. */
+            @Volatile var silent = false
             @Volatile var stalled = false
             @Volatile var ended = false
             /** Whether a seek after the end plays the film again. In an older player it only moves the clock. */
@@ -132,7 +135,7 @@ class VideoPageTest {
                 } else """{
                 "positionMs":$position,"durationMs":120000,"playing":false,"buffering":$stalled,"ended":$ended,
                 ${if (hasPicture) "\"videoWidth\":1280," else ""}${error?.let { "\"error\":\"$it\"," }.orEmpty()}
-                "audio":$audio,"subtitle":$subtitle,
+                "audio":${if (silent) null else audio},"subtitle":$subtitle,
                 "tracks":[{"kind":"audio","stream":3,"title":"Main","codec":"aac"},
                           {"kind":"audio","stream":5,"title":"Commentary","codec":"aac"},
                           {"kind":"subtitle","stream":8,"title":"English","codec":"srt"}],
@@ -166,6 +169,7 @@ class VideoPageTest {
         Player.background = false
         Player.error = null
         Player.hasPicture = true
+        Player.silent = false
         Player.stalled = false
         Player.ended = false
         Player.playsAgain = true
@@ -359,10 +363,7 @@ class VideoPageTest {
         settle(8_000)
     }
 
-    /** Plays the first of two films to its end, with the chapters open. */
-    private fun endWithANextFilm(playsAgain: Boolean = true, parent: CompositionContext? = null) {
-        show(parent = parent)
-        Player.playsAgain = playsAgain
+    private fun queueANextFilm() {
         ReflectionHelpers.getField<MutableStateFlow<VideoQueueState>>(model, "_videoQueue").value = VideoQueueState(
             items = listOf(
                 VideoQueueItem(entry = video.entry, title = "Sample film"),
@@ -370,11 +371,42 @@ class VideoPageTest {
             ),
             currentIndex = 0,
         )
+    }
+
+    /** Plays the first of two films to its end, with the chapters open. */
+    private fun endWithANextFilm(playsAgain: Boolean = true, parent: CompositionContext? = null) {
+        show(parent = parent)
+        Player.playsAgain = playsAgain
+        queueANextFilm()
         action("Chapters").performClick()
         Player.position = 120_000L
         Player.ended = true
         settle(600)
         rule.onNode(hasText("Play Now")).assertExists()
+    }
+
+    /** The player refuses the video of the first of two films, and the film ends. */
+    private fun refuseTheVideo(silent: Boolean) {
+        show()
+        queueANextFilm()
+        Player.error = "unsupported video"
+        Player.hasPicture = false
+        Player.silent = silent
+        Player.position = 120_000L
+        Player.ended = true
+        settle(8_000)
+    }
+
+    @Test fun aRefusedFilmWithoutSoundStaysWithItsError() {
+        refuseTheVideo(silent = true)
+        assertEquals("A refused film must not go on to the next one", 0, model.videoQueue.value.currentIndex)
+        assertNotEquals("A refused film must not count as watched", 120_000L, model.watchHistory.value[video.entry.key]?.positionMs)
+        rule.onNode(hasText("unsupported video")).assertExists()
+    }
+
+    @Test fun aRefusedFilmWithSoundGoesOnAtItsEnd() {
+        refuseTheVideo(silent = false)
+        assertEquals("The end of the sound must go on to the next film", 1, model.videoQueue.value.currentIndex)
     }
 
     /** Runs the clock until the app reads the player once more. Returns the time that took. */

@@ -28,6 +28,7 @@ import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
+import com.peartube.app.Entry
 import com.peartube.app.Settings
 import com.peartube.app.player.NativePlayer
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,6 +37,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -351,9 +353,7 @@ class TvPlayerRouteTest {
         assertTrue("A seek must not show it again", covered())
     }
 
-    /** Plays the first of two films to its end. The next one has no source, so going on to it only moves the queue. */
-    private fun endWithANextFilm() {
-        play()
+    private fun queueANextFilm() {
         ReflectionHelpers.getField<MutableStateFlow<TvVideoQueueState>>(app.model, "_videoQueue").value = TvVideoQueueState(
             items = listOf(
                 TvVideoQueueItem(kind = TvVideoQueueItemKind.External, title = "A walk along the coast"),
@@ -361,7 +361,50 @@ class TvPlayerRouteTest {
             ),
             currentIndex = 0,
         )
+    }
+
+    /** Plays the first of two films to its end. The next one has no source, so going on to it only moves the queue. */
+    private fun endWithANextFilm() {
+        play()
+        queueANextFilm()
         end()
+    }
+
+    /** The player refuses the video of a film from the library, and the film ends. No second source is tried. */
+    private fun refuseTheVideo(silent: Boolean) {
+        play()
+        ReflectionHelpers.getField<MutableStateFlow<TvActivePlayback?>>(app.model, "_activePlayback").value = TvActivePlayback(
+            kind = TvPlaybackKind.Local,
+            title = "A walk along the coast",
+            streamUrl = "http://127.0.0.1:9/never-opened",
+            entry = Entry("coast", "coast", "A walk along the coast", 0L, "", false, streamUrl = ""),
+        )
+        settle(1_500)
+        queueANextFilm()
+        recovery().value = TvPlaybackRecoveryState(active = true)
+        ShadowPlayer.silent = silent
+        ShadowPlayer.error = "unsupported video"
+        ShadowPlayer.end()
+        settle(9_000)
+    }
+
+    private fun recovery() =
+        ReflectionHelpers.getField<MutableStateFlow<TvPlaybackRecoveryState>>(app.model, "_playbackRecovery")
+
+    @Test
+    fun aRefusedFilmWithoutSoundStaysWithItsError() {
+        refuseTheVideo(silent = true)
+        assertEquals("A refused film must not go on to the next one", 0, app.model.videoQueue.value.currentIndex)
+        assertNotEquals("A refused film must not count as watched", 3_600_000L, app.model.watchHistory.value["coast"]?.positionMs)
+        recovery().value = TvPlaybackRecoveryState(exhausted = true)
+        settle()
+        rule.onNode(hasText("unsupported video")).assertExists()
+    }
+
+    @Test
+    fun aRefusedFilmWithSoundGoesOnAtItsEnd() {
+        refuseTheVideo(silent = false)
+        assertEquals("The end of the sound must go on to the next film", 1, app.model.videoQueue.value.currentIndex)
     }
 
     private fun end() {
@@ -546,6 +589,8 @@ class TvPlayerRouteTest {
             @Volatile var audio = 1
             @Volatile var error: String? = null
             @Volatile var videoWidth: Int? = null
+            /** The file has no sound track. */
+            @Volatile var silent = false
             @Volatile var ended = false
             /** Whether a seek after the end plays the film again. In an older player it only moves the clock. */
             @Volatile var playsAgain = true
@@ -564,6 +609,7 @@ class TvPlayerRouteTest {
                 tracks = JSONArray()
                 error = null
                 videoWidth = null
+                silent = false
                 ended = false
                 playsAgain = true
                 playing = true
@@ -634,7 +680,7 @@ class TvPlayerRouteTest {
                 return JSONObject()
                     .put("positionMs", positionMs).put("durationMs", 3_600_000L)
                     .put("playing", playing).put("buffering", false).put("ended", ended)
-                    .put("tracks", tracks).put("audio", audio).put("chapters", chapters)
+                    .put("tracks", tracks).putOpt("audio", audio.takeUnless { silent }).put("chapters", chapters)
                     .put("presentedFrames", 100L).put("lastPresentedPtsMs", positionMs)
                     .putOpt("error", error).putOpt("videoWidth", videoWidth)
                     .toString()

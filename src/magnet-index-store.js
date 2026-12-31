@@ -12,9 +12,9 @@ import {
   words
 } from './magnet-record.js'
 import { readJsonState, writeJsonState } from './state-file.js'
+import { createRefusedConns } from './search-query.js'
 import { logger } from '#logger'
 
-const MAX_REFUSED = 256
 const WINDOW_MS = 10_000
 const PER_CHANNEL = 4
 const PER_NODE = 20
@@ -28,7 +28,7 @@ function overLimit(stamps, max, now) {
 
 export function createMagnetStateHelpers({ storage, refusedTtlMs }) {
   const store = new Map()
-  const refusedConns = new Map()
+  const { refusedConns, pruneRefused, isRefused, markRefused } = createRefusedConns(refusedTtlMs)
   const peerHits = new Map()
   const nodeHits = []
   const filePath = storage ? join(storage, 'magnet-index.json') : null
@@ -37,34 +37,6 @@ export function createMagnetStateHelpers({ storage, refusedTtlMs }) {
     for (const [k, rec] of store) {
       if (now - rec.updatedAt > RECORD_TTL_MS) store.delete(k)
     }
-  }
-
-  function pruneRefused(now = Date.now()) {
-    for (const [conn, until] of refusedConns) {
-      if (until <= now || conn.destroyed) refusedConns.delete(conn)
-    }
-  }
-
-  function isRefused(conn, now = Date.now()) {
-    const until = refusedConns.get(conn)
-    return until !== undefined && until > now
-  }
-
-  function markRefused(conn, now = Date.now()) {
-    if (!conn || conn.destroyed) return
-    pruneRefused(now)
-    if (refusedConns.size >= MAX_REFUSED && !refusedConns.has(conn)) {
-      let oldestConn = null
-      let oldestUntil = Infinity
-      for (const [c, until] of refusedConns) {
-        if (until < oldestUntil) {
-          oldestUntil = until
-          oldestConn = c
-        }
-      }
-      if (oldestConn) refusedConns.delete(oldestConn)
-    }
-    refusedConns.set(conn, now + refusedTtlMs)
   }
 
   function loadStore() {

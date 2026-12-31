@@ -1,10 +1,73 @@
 // What global search (src/search.js) reads from a query and a hit, and the relays that answered each file.
 import b4a from 'b4a'
 import { ID, parseUri } from './protocol.js'
+import { diversityBucketForAddress } from './private-overlay.js'
 import { byRelevance, matches } from './search-rank.js'
 
 export const MAX_URI = 2048 // UTF-8 bytes
 const HOLDERS_PER_FILE = 4
+const MAX_REFUSED = 256
+
+export function createRefusedConns(ttlMs, maxRefused = MAX_REFUSED) {
+  const refusedConns = new Map()
+  const pruneRefused = (now = Date.now()) => {
+    for (const [conn, until] of refusedConns) {
+      if (until <= now || conn.destroyed) refusedConns.delete(conn)
+    }
+  }
+  const isRefused = (conn, now = Date.now()) => {
+    const until = refusedConns.get(conn)
+    return until !== undefined && until > now
+  }
+  const markRefused = (conn, now = Date.now()) => {
+    if (!conn || conn.destroyed) return
+    pruneRefused(now)
+    if (refusedConns.size >= maxRefused && !refusedConns.has(conn)) {
+      let oldestConn = null
+      let oldestUntil = Infinity
+      for (const [c, until] of refusedConns) {
+        if (until < oldestUntil) {
+          oldestUntil = until
+          oldestConn = c
+        }
+      }
+      if (oldestConn) refusedConns.delete(oldestConn)
+    }
+    refusedConns.set(conn, now + ttlMs)
+  }
+  return { refusedConns, pruneRefused, isRefused, markRefused }
+}
+
+export function rollbackAsk(run, fromTopic, bucket) {
+  if (fromTopic) {
+    if (run.topicAsked > 0) run.topicAsked--
+    if (bucket) {
+      const count = run.buckets.get(bucket) || 0
+      if (count <= 1) run.buckets.delete(bucket)
+      else run.buckets.set(bucket, count - 1)
+    }
+    return
+  }
+  if (run.nonTopicAsked > 0) run.nonTopicAsked--
+}
+
+export function claimAsk(run, conn, hex, fromTopic, { isRefused, topicBudget, perBucket, askConnected }) {
+  if (!hex || conn.destroyed || run.asked.has(hex) || isRefused(conn)) return null
+  let bucket = ''
+  if (fromTopic) {
+    if (run.topicAsked >= topicBudget) return null
+    const raw = conn.rawStream
+    bucket = diversityBucketForAddress(raw?.remoteHost, raw?.remotePort, true) || hex
+    if ((run.buckets.get(bucket) || 0) >= perBucket) return null
+    run.buckets.set(bucket, (run.buckets.get(bucket) || 0) + 1)
+    run.topicAsked++
+  } else {
+    if (run.nonTopicAsked >= askConnected) return null
+    run.nonTopicAsked++
+  }
+  run.asked.add(hex)
+  return bucket
+}
 
 export const validId = (mid) =>
   typeof mid === 'string' && mid.length <= 80 && ID.test(mid.toLowerCase())

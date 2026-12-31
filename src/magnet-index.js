@@ -4,7 +4,7 @@ import hypercoreCrypto from 'hypercore-crypto'
 import b4a from 'b4a'
 import { MAGNET_INDEX } from '../spec/protocols.js'
 import { openChannel, serveChannel } from './control-channel.js'
-import { diversityBucketForAddress } from './private-overlay.js'
+import { claimAsk, rollbackAsk } from './search-query.js'
 import { createMagnetStateHelpers } from './magnet-index-store.js'
 import {
   MAX_RECORDS,
@@ -226,37 +226,6 @@ export function createMagnetIndex({
     return p
   }
 
-  function rollbackAsk(run, fromTopic, bucket) {
-    if (fromTopic) {
-      if (run.topicAsked > 0) run.topicAsked--
-      if (bucket) {
-        const count = run.buckets.get(bucket) || 0
-        if (count <= 1) run.buckets.delete(bucket)
-        else run.buckets.set(bucket, count - 1)
-      }
-      return
-    }
-    if (run.nonTopicAsked > 0) run.nonTopicAsked--
-  }
-
-  function claimAsk(run, conn, hex, fromTopic) {
-    if (!hex || conn.destroyed || run.asked.has(hex) || isRefused(conn)) return null
-    let bucket = ''
-    if (fromTopic) {
-      if (run.topicAsked >= run.topicBudget) return null
-      const raw = conn.rawStream
-      bucket = diversityBucketForAddress(raw?.remoteHost, raw?.remotePort, true) || hex
-      if ((run.buckets.get(bucket) || 0) >= PER_BUCKET) return null
-      run.buckets.set(bucket, (run.buckets.get(bucket) || 0) + 1)
-      run.topicAsked++
-    } else {
-      if (run.nonTopicAsked >= ASK_CONNECTED) return null
-      run.nonTopicAsked++
-    }
-    run.asked.add(hex)
-    return bucket
-  }
-
   function applyQueryHits(run, hex, res) {
     const list = Array.isArray(res?.records) ? res.records.slice(0, MAX_RECORDS) : []
     let added = false
@@ -285,7 +254,12 @@ export function createMagnetIndex({
 
   async function ask(run, conn, fromTopic) {
     const hex = hexOf(conn)
-    const bucket = claimAsk(run, conn, hex, fromTopic)
+    const bucket = claimAsk(run, conn, hex, fromTopic, {
+      isRefused,
+      topicBudget: run.topicBudget,
+      perBucket: PER_BUCKET,
+      askConnected: ASK_CONNECTED
+    })
     if (bucket === null) return
     run.pending++
     try {

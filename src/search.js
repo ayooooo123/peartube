@@ -11,8 +11,17 @@ import b4a from 'b4a'
 import { SEARCH } from '../spec/protocols.js'
 import { openChannel, serveChannel } from './control-channel.js'
 import { describeEntry, formatWatchUri } from './protocol.js'
-import { diversityBucketForAddress } from './private-overlay.js'
-import { MAX_URI, answerOrder, checkHit, holdersIn, newRun, validId } from './search-query.js'
+import {
+  MAX_URI,
+  answerOrder,
+  checkHit,
+  claimAsk,
+  createRefusedConns,
+  holdersIn,
+  newRun,
+  rollbackAsk,
+  validId
+} from './search-query.js'
 import { fold, rankTitle, words } from './search-rank.js'
 
 export const SEARCH_TOPIC = hypercoreCrypto.hash(b4a.from('peartube/search/v2/0'))
@@ -27,7 +36,6 @@ const KEEP_RUNS = 8
 const FRESH_MS = 10_000 // the same search asked again after this asks every relay again, so newer files show up
 const REFRESH_COOLDOWN_MS = 2500
 const REFUSED_TTL_MS = 10_000
-const MAX_REFUSED = 256
 const LIST_MS = 15_000 // a relay rebuilds its list of offered files at most this often
 const SERVE_CHANNELS = 64
 const WINDOW_MS = 10_000
@@ -73,39 +81,11 @@ export function createGlobalSearch({
   const inFlight = new Map() // query key -> run a call still waits on, even if pushed out of `runs`
   const controls = new Map() // conn -> Promise<control>
   const topicConns = new Map() // conn -> peerInfo, for connections the search lookup dialed
-  const refusedConns = new Map() // conn -> timestamp until refused peer is skipped
+  const { refusedConns, pruneRefused, isRefused, markRefused } = createRefusedConns(refusedTtlMs)
   const served = new Set() // open search channels, oldest first
   const peerHits = new Map() // peerHex -> stamp[]
   const unpairs = new Map() // conn -> stop answering
   const nodeHits = []
-
-  function pruneRefused(now = Date.now()) {
-    for (const [conn, until] of refusedConns) {
-      if (until <= now || conn.destroyed) refusedConns.delete(conn)
-    }
-  }
-
-  function isRefused(conn, now = Date.now()) {
-    const until = refusedConns.get(conn)
-    return until !== undefined && until > now
-  }
-
-  function markRefused(conn, now = Date.now()) {
-    if (!conn || conn.destroyed) return
-    pruneRefused(now)
-    if (refusedConns.size >= MAX_REFUSED && !refusedConns.has(conn)) {
-      let oldestConn = null
-      let oldestUntil = Infinity
-      for (const [c, until] of refusedConns) {
-        if (until < oldestUntil) {
-          oldestUntil = until
-          oldestConn = c
-        }
-      }
-      if (oldestConn) refusedConns.delete(oldestConn)
-    }
-    refusedConns.set(conn, now + refusedTtlMs)
-  }
 
   // ---- answering (relay) ----
 
@@ -277,37 +257,6 @@ export function createGlobalSearch({
     return p
   }
 
-  function rollbackAsk(run, fromTopic, bucket) {
-    if (fromTopic) {
-      if (run.topicAsked > 0) run.topicAsked--
-      if (bucket) {
-        const count = run.buckets.get(bucket) || 0
-        if (count <= 1) run.buckets.delete(bucket)
-        else run.buckets.set(bucket, count - 1)
-      }
-      return
-    }
-    if (run.nonTopicAsked > 0) run.nonTopicAsked--
-  }
-
-  function claimAsk(run, conn, hex, fromTopic) {
-    if (!hex || conn.destroyed || run.asked.has(hex) || isRefused(conn)) return null
-    let bucket = ''
-    if (fromTopic) {
-      if (run.topicAsked >= run.topicBudget + (run.late ? ASK_TOPIC : 0)) return null
-      const raw = conn.rawStream
-      bucket = diversityBucketForAddress(raw?.remoteHost, raw?.remotePort, true) || hex
-      if ((run.buckets.get(bucket) || 0) >= PER_BUCKET) return null
-      run.buckets.set(bucket, (run.buckets.get(bucket) || 0) + 1)
-      run.topicAsked++
-    } else {
-      if (run.nonTopicAsked >= ASK_CONNECTED) return null
-      run.nonTopicAsked++
-    }
-    run.asked.add(hex)
-    return bucket
-  }
-
   function applySearchHits(run, conn, hex, res) {
     const hits = Array.isArray(res?.hits) ? res.hits.slice(0, MAX_HITS) : []
     let added = false
@@ -332,7 +281,12 @@ export function createGlobalSearch({
 
   async function ask(run, conn, fromTopic) {
     const hex = hexOf(conn)
-    const bucket = claimAsk(run, conn, hex, fromTopic)
+    const bucket = claimAsk(run, conn, hex, fromTopic, {
+      isRefused,
+      topicBudget: run.topicBudget + (run.late ? ASK_TOPIC : 0),
+      perBucket: PER_BUCKET,
+      askConnected: ASK_CONNECTED
+    })
     if (bucket === null) return
     run.pending++
     try {

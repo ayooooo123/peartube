@@ -567,7 +567,7 @@ export const page = `<!doctype html>
     #playerModal .p-title { white-space: normal; }
   }
   /* The browser cinema HUD borrows the Mac player's over-picture chrome and quiet violet controls. */
-  #playerModal { --p-bg:#08090c; --p-surface:#101218; --p-raised:#171a22; --p-line:#232733; --p-text:#f2f4f8; --p-dim:#98a0b3;
+  #playerModal { --p-bg:#08090c; --p-surface:#101218; --p-text:#f2f4f8; --p-dim:#98a0b3;
     position: fixed; inset: 0; background: var(--p-bg); color: var(--p-text); z-index: 100; display: none; flex-direction: column; overflow: hidden; }
   #playerModal.open { display: flex; }
   body.player-fs-active > header.top, body.player-fs-active > main, body.player-fs-active > #np, body.player-fs-active > #castBar, body.player-fs-active > #offlineBar { display: none !important; }

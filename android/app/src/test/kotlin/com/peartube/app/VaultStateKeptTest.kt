@@ -88,6 +88,10 @@ class VaultStateKeptTest {
             /** Runs inside the first account call of a link. */
             @Volatile var onClaim: () -> Unit = {}
             val claims = AtomicInteger()
+            /** How many engine starts fail from now on. */
+            val startsToFail = AtomicInteger()
+            /** The channel in the engine's status, when a test needs one. */
+            @Volatile var statusChannel: String? = null
             /** The settings of each engine start. */
             val starts = CopyOnWriteArrayList<String>()
             val account = ConcurrentHashMap<String, JSONObject>()
@@ -116,12 +120,16 @@ class VaultStateKeptTest {
                 onClaim()
                 JSONObject().put("claimed", true).put("channel", LINKED)
             }
-            "start" -> JSONObject().also { starts += params.getJSONObject("settings").toString() }
+            "start" -> {
+                if (startsToFail.get() > 0 && startsToFail.getAndDecrement() > 0) throw WorkerException("no network")
+                JSONObject().also { starts += params.getJSONObject("settings").toString() }
+            }
             "vaultStatus" -> if (openAfterLink) {
                 JSONObject().put("configured", true).put("locked", false).put("channelKey", LINKED)
             } else {
                 throw WorkerException("not in this test: $method")
             }
+            "status" -> JSONObject().put("channel", statusChannel ?: throw WorkerException("not in this test: $method"))
             "accountSyncStatus" -> JSONObject().put("open", true).put("accountKey", accountKey)
             "accountState" -> JSONObject().put("raw", JSONObject(account as Map<*, *>)).put("tombstones", JSONObject())
             else -> throw WorkerException("not in this test: $method")
@@ -172,6 +180,8 @@ class VaultStateKeptTest {
         Engine.openAfterLink = false
         Engine.onClaim = {}
         Engine.claims.set(0)
+        Engine.startsToFail.set(0)
+        Engine.statusChannel = null
         Engine.starts.clear()
         Engine.account.clear()
         Engine.writes.clear()
@@ -470,10 +480,12 @@ class VaultStateKeptTest {
     private val movedKeys = listOf("source:$channel", "shelf:anna", "watch:old", "discover:youtube:UC1", "soulseek:config")
 
     /** Enters 12 words on a phone with a shelf, a watched title, follows, a queue, Soulseek and network settings. */
-    private fun enterWords(titles: Boolean = true): AppModel {
-        plainShelvesAndSettings()
-        file("watch-history.json").writeText(history)
-        musicStore().save(queue(1, 1_000L))
+    private fun enterWords(titles: Boolean = true, again: Boolean = false): AppModel {
+        if (!again) {
+            plainShelvesAndSettings()
+            file("watch-history.json").writeText(history)
+            musicStore().save(queue(1, 1_000L))
+        }
         val model = AppModel(app).also { models += it }
         if (titles) model.entries.value = listOf(entry("mine"))
         model.soulseekSettings.value = SoulseekPeerSettings(username = "anna", passwordSet = true)
@@ -484,8 +496,10 @@ class VaultStateKeptTest {
         return model
     }
 
-    private fun link(yes: Boolean): AppModel {
-        val model = enterWords()
+    private fun link(yes: Boolean, again: Boolean = false): AppModel {
+        val model = enterWords(again = again)
+        Engine.starts.clear()
+        Engine.claims.set(0)
         model.resolveLocalMigration(importLocalItems = yes)
         until("the link ends") { !model.pairBusy.value && Engine.claims.get() > 0 }
         settle()
@@ -544,6 +558,103 @@ class VaultStateKeptTest {
         settle()
         assertNothingSent()
         assertStillOnThePhone(again)
+    }
+
+    private fun assertFollowIsBack(model: AppModel) {
+        assertEquals("the app has the follow once", 1, model.settings.value.sources.count { it.key == channel })
+        assertTrue("the settings file has the follow", channel in file("settings.json").readText())
+    }
+
+    /** The link did not happen, so the phone's own vault gets what the phone holds, as if nobody had asked. */
+    private fun assertOwnVaultGetsEverything(model: AppModel) {
+        assertNothingSent()
+        setLocked(model, false)
+        assertInAccount()
+        until("the watched title arrives") { "watch:old" in Engine.account }
+        call(model, "syncMusicStateToAccount", queue(1, 2_000L))
+        until("the queue arrives") { "music:state" in Engine.writes }
+    }
+
+    /** Says "no", and then the engine cannot start. It is still on the account of before. */
+    private fun failedLink(): AppModel {
+        val model = enterWords()
+        Engine.startsToFail.set(1)
+        model.resolveLocalMigration(importLocalItems = false)
+        until("the link fails") { !model.pairBusy.value && Engine.startsToFail.get() == 0 }
+        settle()
+        assertEquals("the phone stays on its channel", OWN, model.settings.value.tracker)
+        return model
+    }
+
+    /** Says "no", and the app is killed inside the first account call: the files are those of that moment. */
+    private fun killedLink() {
+        val names = listOf("settings.json", "link-answer.json")
+        val atClaim = ConcurrentHashMap<String, String>()
+        Engine.onClaim = {
+            if (atClaim.isEmpty()) names.filter { file(it).exists() }.forEach { atClaim[it] = file(it).readText() }
+        }
+        shutDown(link(yes = false))
+        for (name in names) atClaim[name]?.let { file(name).writeText(it) } ?: file(name).delete()
+        Engine.starts.clear()
+    }
+
+    @Test
+    fun aFailedLinkAfterANoLosesNothing() {
+        val model = failedLink()
+        assertFollowIsBack(model)
+        shutDown(model)
+        val again = AppModel(app).also { models += it }
+        settle()
+        assertFollowIsBack(again)
+        assertOwnVaultGetsEverything(again)
+    }
+
+    @Test
+    fun aKillBeforeTheAccountChangesLosesNothing() {
+        killedLink()
+        val again = AppModel(app).also { models += it }
+        settle()
+        assertFollowIsBack(again)
+        assertTrue("the engine gets the follow", channel in Engine.starts.last())
+        assertOwnVaultGetsEverything(again)
+    }
+
+    @Test
+    fun aKillAfterTheAccountChangedSendsNothing() {
+        killedLink()
+        Engine.accountKey = "b2".repeat(32)
+        // A half-done claim: the new seed is saved, and the status still names the old channel.
+        Engine.statusChannel = OWN
+        val again = AppModel(app).also { models += it }
+        settle()
+        call(again, "updateVaultStatus", VaultStatus(configured = true, locked = false, channelKey = LINKED), false, -1L)
+        settle()
+        assertTrue("the engine starts without the declined follow", Engine.starts.isNotEmpty() && Engine.starts.none { channel in it })
+        assertFalse("the old channel in the status brings no follow back", again.settings.value.sources.any { it.key == channel })
+        assertNothingSent()
+        assertStillOnThePhone(again)
+    }
+
+    @Test
+    fun aFinishedNoStaysAfterARestart() {
+        shutDown(link(yes = false))
+        Engine.starts.clear()
+        val again = AppModel(app).also { models += it }
+        settle()
+        assertFalse("the follow does not come back", again.settings.value.sources.any { it.key == channel })
+        assertTrue("nor to the engine", Engine.starts.isNotEmpty() && Engine.starts.none { channel in it })
+        assertTrue("a finished link keeps no older answer", dir.listFiles()!!.none { it.isFile && "\"before\"" in it.readText() })
+    }
+
+    @Test
+    fun aYesAfterAFailedNoSendsEverythingOnce() {
+        shutDown(failedLink())
+        Engine.openAfterLink = true
+        link(yes = true, again = true)
+        until("the account holds each item") { (movedKeys + "prefs:network").all(Engine.account::containsKey) }
+        for (key in listOf("source:$channel", "shelf:anna", "watch:old")) {
+            assertEquals("$key is sent once", 1, Engine.writes.count { it == key })
+        }
     }
 
     @Test

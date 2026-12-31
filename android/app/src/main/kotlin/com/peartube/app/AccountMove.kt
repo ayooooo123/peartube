@@ -99,15 +99,34 @@ class LinkAnswer(dir: File) {
         return (0 until held.length()).any { held.optInt(it) in hashes }
     }
 
-    fun save(yes: Boolean, follows: List<SourceSpec>, items: List<String>) {
-        val kept = saved?.optJSONArray("follows") ?: JSONArray()
+    /**
+     * A link that has begun and has not finished: the account of before it, its declined follows, the answer before.
+     * A finished one has no account and no answer before, and keeps the declined follows of the earlier links too.
+     */
+    val openLink get() = saved?.optJSONObject("link")?.takeIf { it.optString("account").isNotEmpty() }
+
+    /** [account] is the account that is open before the link. */
+    fun save(yes: Boolean, follows: List<SourceSpec>, items: List<String>, account: String) {
         val held = if (yes) JSONArray() else saved?.optJSONArray("held") ?: JSONArray()
-        if (!yes) {
-            follows.forEach { kept.put(it.toJson()) }
-            items.forEach { held.put(it.hashCode()) }
-        }
-        val next = JSONObject().put("answer", if (yes) "yes" else "no").put("follows", kept).put("held", held)
-        file.writeText(next.toString())
+        if (!yes) items.forEach { held.put(it.hashCode()) }
+        val declined = JSONArray(if (yes) emptyList<JSONObject>() else follows.map { it.toJson() })
+        val link = JSONObject().put("account", account).put("follows", declined).put("before", saved)
+        write(JSONObject().put("answer", if (yes) "yes" else "no").put("held", held).put("link", link))
+    }
+
+    fun finishLink() =
+        write(JSONObject(saved.toString()).put("link", JSONObject().put("follows", JSONArray(declinedFollows(saved)))))
+
+    private fun declinedFollows(note: JSONObject?): List<Any> {
+        val link = note?.optJSONObject("link") ?: return emptyList()
+        val follows = link.getJSONArray("follows")
+        return declinedFollows(link.optJSONObject("before")) + List(follows.length()) { follows[it] }
+    }
+
+    fun undoLink() = write(openLink?.optJSONObject("before"))
+
+    private fun write(next: JSONObject?) {
+        if (next == null) file.delete() else file.writeText(next.toString())
         saved = next
     }
 }

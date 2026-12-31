@@ -6064,7 +6064,7 @@ class AppModel(private val app: Application) {
         scope.launch {
             for (next in starts) {
                 try {
-                    worker.start(next)
+                    startEngine(next)
                     reclaimLegacyStorageOnce()
                     refresh()
                     accountSyncTriggers.trySend(Unit)
@@ -7579,6 +7579,8 @@ class AppModel(private val app: Application) {
                         pendingVaultLock = false
                         manualVaultLocked = false
                         promptedForCurrentLock = false
+                        // First, so that the move of the plain files then sees the right answer.
+                        if (!pairBusy.value) runCatching { undoFailedLink(linkAnswer.openLink) }
                         updateVaultStatus(unlocked.status)
                         vaultError.value = null
                         // Unblock the UI immediately; refresh catalog and account sync in the background.
@@ -10400,6 +10402,7 @@ class AppModel(private val app: Application) {
                 )
             } catch (e: Exception) {
                 error.value = e.message ?: "Could not complete device linking."
+                if (linkAnswer.openLink != null) runCatching { startEngine(settings.value, linking = false) }
             } finally {
                 pairBusy.value = false
             }
@@ -10411,7 +10414,7 @@ class AppModel(private val app: Application) {
     }
 
     /** Whether a link must ask first. What is not loaded counts as held: a locked vault, or follows without an answer. */
-    private suspend fun holdsLocalItems(): Boolean = vaultStatus.value.locked ||
+    private suspend fun holdsLocalItems(): Boolean = vaultStatus.value.locked || linkAnswer.openLink != null ||
         settings.value.sources.isNotEmpty() || settings.value.networkItems().isNotEmpty() ||
         watchHistory.value.isNotEmpty() || visitedShelves.value.isNotEmpty() || musicState.value.hasQueue ||
         soulseekSettings.value.username.isNotBlank() || discoverCreators.value.isNotEmpty() ||
@@ -10422,6 +10425,29 @@ class AppModel(private val app: Application) {
         return entries.value.filter { entry ->
             entry.local && (ownChannel.isEmpty() || entry.source == ownChannel || !entry.key.startsWith("channel:"))
         }
+    }
+
+    private suspend fun startEngine(next: Settings, linking: Boolean = pairBusy.value) {
+        val link = linkAnswer.openLink.takeIf { !linking }
+        worker.start(next)
+        undoFailedLink(link)
+    }
+
+    /**
+     * When the account of before [link] is still open, the link did not happen: its declined follows and the former
+     * answer come back. Only for an engine that has just started or unlocked: a claim saves the new seed while the old
+     * account stays open, and the status still names the old channel.
+     */
+    private suspend fun undoFailedLink(link: JSONObject?) {
+        if (link == null) return
+        val account = runCatching { worker.accountSyncStatus().accountKey }.getOrNull()
+        if (account != link.getString("account") || linkAnswer.openLink !== link) return
+        val follows = link.getJSONArray("follows").let { list -> List(list.length()) { SourceSpec.from(list.getJSONObject(it)) } }
+        fun Settings.withFollows() = copy(sources = (sources + follows).distinctBy { it.key.lowercase(Locale.ROOT) })
+        Settings.load(dataDir).withFollows().save(dataDir)
+        settings.value = settings.value.withFollows()
+        linkAnswer.undoLink()
+        startEngine(settings.value, linking = false)
     }
 
     private suspend fun applyLinkedAccount(
@@ -10443,8 +10469,12 @@ class AppModel(private val app: Application) {
         // follows that it starts with, so declined ones leave the settings and stay in the answer file.
         val plain = Settings.load(dataDir)
         val held = settings.value.networkItems() + musicState.value.queue.map { it.key }
-        linkAnswer.save(migrateLocalPersonalState, plain.sources, held)
-        if (!migrateLocalPersonalState) plain.copy(sources = emptyList()).save(dataDir)
+        val accountBefore = runCatching { worker.accountSyncStatus().accountKey }.getOrDefault("")
+        linkAnswer.save(migrateLocalPersonalState, plain.sources, held, accountBefore)
+        if (!migrateLocalPersonalState) {
+            plain.copy(sources = emptyList()).save(dataDir)
+            settings.value = settings.value.copy(sources = emptyList())
+        }
 
         val initialClaim = runCatching {
             worker.claimDevice(masterSeed = masterSeed, mnemonic = mnemonic, alias = deviceName)
@@ -10487,6 +10517,7 @@ class AppModel(private val app: Application) {
         }
         saveSettingsToDisk(nextSettings)
         settings.value = nextSettings
+        linkAnswer.finishLink()
         markOnboardingCompleted()
 
         if (importLocalChannelKey != null && importLocalChannelKey != resolvedChannel) {

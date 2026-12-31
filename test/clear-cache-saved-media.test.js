@@ -22,6 +22,7 @@ import { syncBuiltinESMExports } from 'node:module'
 import { openReceiverStorage } from '../src/cast.js'
 import { readJsonState } from '../src/state-file.js'
 import { createAcquirer } from '../src/acquire.js'
+import { until } from './helpers/common.mjs'
 
 // Cleanup frees what streaming left behind. It never deletes media this device published or saved, also when the
 // list of saved copies (kept-copies.json) is damaged or gone.
@@ -29,16 +30,6 @@ import { createAcquirer } from '../src/acquire.js'
 // is whole too, and must not stay on the disk for ever.
 const BYTES = 3 * BLOB_BLOCK_SIZE
 const LIST = 'kept-copies.json'
-
-async function until(fn, label) {
-  const end = Date.now() + 30_000
-  for (;;) {
-    const value = await fn()
-    if (value) return value
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${label}`)
-    await new Promise((resolve) => setTimeout(resolve, 100))
-  }
-}
 
 async function heldBlocks(node, blobs) {
   const core = await node.blobCore(blobs)

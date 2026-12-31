@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { createNode } from '../src/index.js'
 import { deriveIdentity } from '../src/mnemonic.js'
 import { createAccountSync } from '../src/node/account.js'
+import { until } from './helpers/common.mjs'
 
 const PHRASE =
   'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'
@@ -20,16 +21,6 @@ function tmp() {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-account-shutdown-test-'))
   dirs.push(dir)
   return dir
-}
-
-async function until(fn, ms, label) {
-  const end = Date.now() + ms
-  for (;;) {
-    const value = await fn()
-    if (value) return value
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${label}`)
-    await new Promise((resolve) => setTimeout(resolve, 100))
-  }
 }
 
 const progress = (key, positionMs) => ({

@@ -11,19 +11,10 @@ import hypercoreCrypto from 'hypercore-crypto'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { createPrivateGuard } from '../src/private-overlay.js'
+import { until } from './helpers/common.mjs'
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'peartube-meta-test-'))
 const blake2bHex = buf => b4a.toString(hypercoreCrypto.hash(buf), 'hex')
-
-async function until (fn, ms = 45_000, label = 'condition') {
-  const end = Date.now() + ms
-  for (;;) {
-    const value = await fn()
-    if (value) return value
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${label}`)
-    await new Promise(resolve => setTimeout(resolve, 150))
-  }
-}
 
 function makeMatchingShardBytes (size, targetShardIdx) {
   for (let i = 0; i < 512; i++) {

@@ -15,19 +15,10 @@ import { createPrivateGuard } from '../src/private-overlay.js'
 import { createSettings } from '../src/settings.js'
 import { generateMnemonic } from '../src/mnemonic.js'
 import { BLOB_BLOCK_SIZE, formatWatchUri } from '../src/protocol.js'
+import { until } from './helpers/common.mjs'
 
 const tmp = label => mkdtempSync(join(tmpdir(), `peartube-p0e-${label}-`))
 const sha256Hex = buf => createHash('sha256').update(buf).digest('hex')
-
-async function until (fn, ms = 60_000, label = 'condition') {
-  const end = Date.now() + ms
-  for (;;) {
-    const val = await fn()
-    if (val) return val
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${label}`)
-    await new Promise(resolve => setTimeout(resolve, 200))
-  }
-}
 
 function makeNetCtx (opts) {
   const registeredTopics = new Map()

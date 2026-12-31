@@ -10,6 +10,7 @@ import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { MAX_ART_BYTES } from '../src/meta-wire.js'
 import { openPeerApi } from '../src/peer-api.js'
+import { until } from './helpers/common.mjs'
 
 let metaMirror = null
 try {
@@ -22,16 +23,6 @@ function makeTmpDir (t) {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-meta-mirror-test-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   return dir
-}
-
-async function until (fn, ms = 45_000, label = 'condition') {
-  const end = Date.now() + ms
-  for (;;) {
-    const value = await fn()
-    if (value) return value
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${label}`)
-    await new Promise(resolve => setTimeout(resolve, 150))
-  }
 }
 
 function makeWebpVp8x (width, height, tag = 0) {

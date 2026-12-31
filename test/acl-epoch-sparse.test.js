@@ -12,21 +12,12 @@ import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { makeApply } from '../src/apply.js'
 import { decodeOp, isSystemViewKey } from '../src/protocol.js'
+import { until } from './helpers/common.mjs'
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'peartube-acl-'))
 const zero = '0'.repeat(64)
 const blob = { blockOffset: 0, blockLength: 1, byteOffset: 0, byteLength: 1 }
 const announce = (id, title) => ({ type: 'announce', id, title, size: 1, sha256: zero, blobs: zero, blob })
-
-async function until (fn, ms = 120_000, label = 'condition') {
-  const end = Date.now() + ms
-  for (;;) {
-    const value = await fn()
-    if (value) return value
-    if (Date.now() > end) throw new Error(`timed out waiting for ${label}`)
-    await new Promise(resolve => setTimeout(resolve, 250))
-  }
-}
 
 function makeMockView (initialEntries = []) {
   const map = new Map(initialEntries.map(([k, v]) => [k, b4a.isBuffer(v) ? v : b4a.from(String(v))]))

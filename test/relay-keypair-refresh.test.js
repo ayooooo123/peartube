@@ -10,19 +10,10 @@ import createTestnet from 'hyperdht/testnet.js'
 import b4a from 'b4a'
 import { createNode } from '../src/index.js'
 import * as settings from '../src/settings.js'
+import { until } from './helpers/common.mjs'
 
 const tmp = label => mkdtempSync(join(tmpdir(), `peartube-refresh-${label}-`))
 const sha256 = buf => createHash('sha256').update(buf).digest('hex')
-
-async function until (fn, ms, label) {
-  const end = Date.now() + ms
-  for (;;) {
-    const value = await fn()
-    if (value) return value
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${label}`)
-    await new Promise(resolve => setTimeout(resolve, 150))
-  }
-}
 
 test('relayKeyPair persists the same Ed25519 identity across restarts with 0600 permissions', () => {
   assert.equal(typeof settings.relayKeyPair, 'function', 'relayKeyPair must be exported')

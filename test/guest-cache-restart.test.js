@@ -10,20 +10,11 @@ import { Readable } from 'node:stream'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { createMirrorHost } from '../src/mirror.js'
+import { until } from './helpers/common.mjs'
 
 const LIST = 'kept-copies.json'
 const BLOCKS = 3
 const BYTES = BLOCKS * 512 * 1024
-
-async function until(read, what) {
-  const end = Date.now() + 30_000
-  while (Date.now() < end) {
-    const value = await read()
-    if (value) return value
-    await new Promise((resolve) => setTimeout(resolve, 50))
-  }
-  throw new Error(`timed out: ${what}`)
-}
 
 async function heldBlocks(node, blobs) {
   const core = await node.blobCore(blobs)

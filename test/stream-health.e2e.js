@@ -22,6 +22,7 @@ import { createNode } from '../src/index.js'
 import { createAcquirer } from '../src/acquire.js'
 import { createApi } from '../src/http.js'
 import { createMirrorHost } from '../src/mirror.js'
+import { until } from './helpers/common.mjs'
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'peartube-health-'))
 // Feeds and acquire sources are loopback HTTP servers: opt in to private URLs (src/ssrf.js).
@@ -29,16 +30,6 @@ process.env.PEARTUBE_ALLOW_PRIVATE_URLS = '1'
 const sha = b => createHash('sha256').update(b).digest('hex')
 const result = { checks: {} }
 const outDir = join(import.meta.dirname, '..', 'desktop', 'target', 'e2e')
-
-async function until (fn, ms = 180_000) {
-  const end = Date.now() + ms
-  for (;;) {
-    const value = await fn()
-    if (value) return value
-    if (Date.now() > end) throw new Error('timed out')
-    await new Promise(resolve => setTimeout(resolve, 250))
-  }
-}
 
 async function apiFor (t, node) {
   const api = createApi({ node, acquirer: null })

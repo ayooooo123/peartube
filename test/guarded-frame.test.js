@@ -11,6 +11,7 @@ import b4a from 'b4a'
 import { createHiverelaySeeder, unseedRequestEncoding } from '../src/hiverelay.js'
 import { createTrafficGate } from '../src/traffic.js'
 import { guardedFrame } from '../src/guarded-frame.js'
+import { until } from './helpers/common.mjs'
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 const varint53 = b4a.from([0xff, 0, 0, 0, 0, 0, 0, 0x20, 0])
@@ -24,14 +25,6 @@ async function pair (t) {
   t.after(() => { a.destroy(); b.destroy() })
   await Promise.all([a.opened, b.opened])
   return { a, b }
-}
-
-async function until (fn, ms, label) {
-  const end = Date.now() + ms
-  while (!fn()) {
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${label}`)
-    await sleep(20)
-  }
 }
 
 test('guardedFrame: oversized or undecodable input is null, and the cursor ends at the message end', () => {

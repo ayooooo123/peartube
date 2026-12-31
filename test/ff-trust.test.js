@@ -11,18 +11,9 @@ import Corestore from 'corestore'
 import Hyperswarm from 'hyperswarm'
 import { createNode } from '../src/index.js'
 import { makeApply } from '../src/apply.js'
+import { until } from './helpers/common.mjs'
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'peartube-test-'))
-
-async function until (fn, ms = 120000) {
-  const end = Date.now() + ms
-  for (;;) {
-    const value = await fn()
-    if (value) return value
-    if (Date.now() > end) throw new Error('timed out')
-    await new Promise(resolve => setTimeout(resolve, 250))
-  }
-}
 
 const zero = '0'.repeat(64)
 const blob = { blockOffset: 0, blockLength: 1, byteOffset: 0, byteLength: 1 }

@@ -24,18 +24,12 @@ import { openChannel, serveChannel } from '../src/control-channel.js'
 import { createGlobalSearch } from '../src/search.js'
 import { createHiverelaySeeder, seedAcceptEncoding, seedDenyEncoding, seedRequestEncoding, unseedRequestEncoding } from '../src/hiverelay.js'
 import { createTrafficGate } from '../src/traffic.js'
+import { until } from './helpers/common.mjs'
 
 const COUNT = 100_000
 const FRAME = getEncoding('@peartube/frame')
 const tmp = label => mkdtempSync(join(tmpdir(), `peartube-random-${label}-`))
 const tick = () => new Promise(resolve => setImmediate(resolve))
-async function until (fn, ms, label) {
-  const end = Date.now() + ms
-  while (!fn()) {
-    if (Date.now() > end) throw new Error(`timed out: ${label}`)
-    await new Promise(resolve => setTimeout(resolve, 20))
-  }
-}
 const faults = []
 process.on('uncaughtException', err => faults.push(err))
 process.on('unhandledRejection', err => faults.push(err))

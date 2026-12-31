@@ -13,12 +13,12 @@ import { spawn } from 'node:child_process'
 import { request as httpRequest } from 'node:http'
 import { randomBytes } from 'node:crypto'
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
-import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import createTestnet from 'hyperdht/testnet.js'
 import { createApi } from '../src/http.js'
+import { freePort, until } from './helpers/common.mjs'
 
 const root = new URL('..', import.meta.url).pathname
 const tmp = () => mkdtempSync(join(tmpdir(), 'peartube-api-security-'))
@@ -31,22 +31,6 @@ const EVIL = 'http://evil.example'
 function writeResults () {
   mkdirSync(join(root, 'desktop/target/e2e'), { recursive: true })
   writeFileSync(artifact, JSON.stringify({ ...results, updatedAt: new Date().toISOString() }, null, 2) + '\n')
-}
-
-function freePort () {
-  return new Promise(resolve => {
-    const s = createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)) })
-  })
-}
-
-async function until (fn, ms, label) {
-  const end = Date.now() + ms
-  for (;;) {
-    const value = await fn()
-    if (value) return value
-    if (Date.now() > end) throw new Error(label)
-    await wait(250)
-  }
 }
 
 test('relay: read-only resolve, owner-only writes, env-only import folder, off flags, clean SIGTERM', { timeout: 180_000 }, async t => {

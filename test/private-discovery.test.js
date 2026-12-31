@@ -13,6 +13,7 @@ import createTestnet from 'hyperdht/testnet.js'
 import hypercoreCrypto from 'hypercore-crypto'
 import { createNode } from '../src/index.js'
 import { attemptDirectHopBypass, createPrivateGuard, diversityBucketForAddress, publishStandaloneRouteCard } from '../src/private-overlay.js'
+import { until } from './helpers/common.mjs'
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'peartube-private-discovery-'))
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
@@ -23,16 +24,6 @@ const evidence = { startedAt: new Date().toISOString(), scenarios: {} }
 function writeArtifact () {
   mkdirSync(join(process.cwd(), 'desktop/target/e2e'), { recursive: true })
   writeFileSync(artifactPath, JSON.stringify({ ...evidence, updatedAt: new Date().toISOString() }, null, 2) + '\n')
-}
-
-async function until (fn, ms = 90_000, label = 'Private peers did not converge') {
-  const end = Date.now() + ms
-  for (;;) {
-    const value = await fn()
-    if (value) return value
-    if (Date.now() > end) throw new Error(label)
-    await wait(250)
-  }
 }
 
 function spawnGuardDaemon ({ cwd, bootstrap }) {

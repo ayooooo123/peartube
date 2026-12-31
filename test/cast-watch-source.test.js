@@ -10,21 +10,11 @@ import { createCastController, createReceiver } from '../src/cast.js'
 import { createNode } from '../src/index.js'
 import { createMediaSessionManager } from '../src/media-session.js'
 import { parseUri } from '../src/protocol.js'
+import { until } from './helpers/common.mjs'
 
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex')
 const MiB = 1024 * 1024
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const ID = 'imdb:tt0371746'
-
-async function until(fn, label, ms = 60_000) {
-  const end = Date.now() + ms
-  for (;;) {
-    const value = await fn()
-    if (value) return value
-    if (Date.now() > end) throw new Error(`timed out waiting for ${label}`)
-    await sleep(250)
-  }
-}
 
 // The sender follows the channel and also opened the film's watch link, which names that channel, so its catalog lists
 // the film twice: under the channel and under `watch/`. The player casts the `watch/` key it plays. Only a relay that

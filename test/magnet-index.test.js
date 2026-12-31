@@ -24,6 +24,7 @@ import {
 } from '../src/magnet-index.js'
 import { createPrivateGuard } from '../src/private-overlay.js'
 import { serveChannel } from '../src/control-channel.js'
+import { until } from './helpers/common.mjs'
 
 const FRAME = getEncoding('@peartube/frame')
 const QUERY = getEncoding('@peartube/magnet-query')
@@ -37,16 +38,6 @@ const HASH_A = '11'.repeat(20)
 const HASH_B = '22'.repeat(20)
 const HASH_C = '33'.repeat(20)
 const HASH_D = '44'.repeat(20)
-
-async function until (fn, ms = 30_000, label = 'condition') {
-  const end = Date.now() + ms
-  for (;;) {
-    const value = await fn()
-    if (value) return value
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${label}`)
-    await sleep(200)
-  }
-}
 
 function rawChannel (conn, protocol) {
   const frames = new Map()

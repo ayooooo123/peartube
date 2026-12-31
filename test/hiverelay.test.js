@@ -24,6 +24,7 @@ import b4a from 'b4a'
 import { createNode } from '../src/index.js'
 import { createMirrorHost } from '../src/mirror.js'
 import { createApi } from '../src/http.js'
+import { until } from './helpers/common.mjs'
 
 const tmp = label => mkdtempSync(join(tmpdir(), `peartube-hr-${label}-`))
 const sha256 = buf => createHash('sha256').update(buf).digest('hex')
@@ -33,16 +34,6 @@ const RELAY_DISCOVERY_TOPIC = (() => {
   sodium.crypto_generichash(out, b4a.from('hiverelay-discovery-v1'))
   return out
 })()
-
-async function until (fn, ms = 90_000, label = 'condition') {
-  const end = Date.now() + ms
-  for (;;) {
-    const val = await fn()
-    if (val) return val
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${label}`)
-    await new Promise(resolve => setTimeout(resolve, 200))
-  }
-}
 
 // Decodes protobuf length-delimited fields so our wire-exact mock HiveRelay proves Hyperbee v2 Header + Node validity.
 function decodePbFields (buf, start = 0, end = buf.byteLength) {

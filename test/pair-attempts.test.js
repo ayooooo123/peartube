@@ -52,15 +52,7 @@ function privateSwarm(fields) {
   }
 }
 
-// Two pairJoins or two pairAccepts run side by side (a retry while the first still looks for its
-// peer). Each holds its pair topic on the LAN, and the first to end released the other's hold:
-// the attempt still waiting could no longer be found on the LAN.
-test('a failed dial keeps the LAN topic of the dial beside it', async (t) => {
-  // The dials' timers do not hold the event loop open.
-  const alive = setInterval(() => {}, 1_000)
-  t.after(() => clearInterval(alive))
-  // As `network-topics.js` does: a join of a held name does nothing, and a leave deletes it.
-  const lan = new Map()
+function makePairSwarm({ joinLanTopic = () => {}, leaveLanTopic = () => {} } = {}) {
   const session = () => ({ refresh: async () => {}, destroy: async () => {} })
   const swarm = namingSwarm({ join: session, keyPair: { publicKey: Buffer.alloc(32, 1) } })
   const pairing = createDevicePairing({
@@ -74,17 +66,28 @@ test('a failed dial keeps the LAN topic of the dial beside it', async (t) => {
       lan: null,
       peerConns: new Set(),
       connListeners: new Set(),
-      joinLanTopic: (name, topic) => {
-        if (!lan.has(name)) lan.set(name, topic)
-      },
-      leaveLanTopic: (name) => {
-        lan.delete(name)
-      }
+      joinLanTopic,
+      leaveLanTopic
     },
     channel: { primaryKey: 'c'.repeat(64), channel: { writable: false } },
     account: { open: async () => {}, claimDevice: async () => {} },
     life: { closing: false },
     update: () => {}
+  })
+  return { swarm, pairing }
+}
+
+test('a failed dial keeps the LAN topic of the dial beside it', async (t) => {
+  const alive = setInterval(() => {}, 1_000)
+  t.after(() => clearInterval(alive))
+  const lan = new Map()
+  const { pairing } = makePairSwarm({
+    joinLanTopic: (name, topic) => {
+      if (!lan.has(name)) lan.set(name, topic)
+    },
+    leaveLanTopic: (name) => {
+      lan.delete(name)
+    }
   })
   const holds = (topic) => [...lan.values()].some((held) => held.equals(topic))
 
@@ -108,32 +111,10 @@ test('a failed dial keeps the LAN topic of the dial beside it', async (t) => {
   t.diagnostic('the waiting dials end at their 60 s timeout; the test exits without them')
 })
 
-// A pairing dial joins its peer directly. Its end leaves the peer only when pairing named it, and
-// only with its last dial: a peer that another part of the node joined stays named.
 test('a pairing dial leaves only the peer it named', async (t) => {
   const alive = setInterval(() => {}, 1_000)
   t.after(() => clearInterval(alive))
-  const session = () => ({ refresh: async () => {}, destroy: async () => {} })
-  const swarm = namingSwarm({ join: session, keyPair: { publicKey: Buffer.alloc(32, 1) } })
-  const pairing = createDevicePairing({
-    identity: {
-      idVault: { channelKey: 'c'.repeat(64) },
-      isVaultLocked: () => false,
-      onVaultLock: () => () => {}
-    },
-    net: {
-      swarm,
-      lan: null,
-      peerConns: new Set(),
-      connListeners: new Set(),
-      joinLanTopic: () => {},
-      leaveLanTopic: () => {}
-    },
-    channel: { primaryKey: 'c'.repeat(64), channel: { writable: false } },
-    account: { open: async () => {}, claimDevice: async () => {} },
-    life: { closing: false },
-    update: () => {}
-  })
+  const { swarm, pairing } = makePairSwarm()
   const node = createNodeRuntime({
     net: { swarm, lan: null, peerConns: new Set(), connListeners: new Set() },
     life: { closing: false }
@@ -907,22 +888,7 @@ async function runJoinThenEndCell(cell) {
 // the inviter's approve through the worker with a cancel, a vault lock or the close right behind
 // it, while an earlier writer change still runs. The approve was sent first: the device is
 // approved, and the inviter grants its writer key and says it approved, all three or none.
-async function runGrantThenEndCell(cell) {
-  const found = new Findings()
-  const grants = []
-  // The node's order of writer changes: each starts once the one requested before it ended.
-  let turn = Promise.resolve()
-  const inWriterOrder = (fn) => {
-    const run = turn.then(fn)
-    turn = run.catch(() => {})
-    return run
-  }
-  const inviter = fakeDevice({ grants, inWriterOrder })
-  const uri = inviter.pairing.start({ deviceName: 'Inviter' }).uri
-  const invite = parsePairInvite(uri)
-  const keys = derivePairKeys(invite.inviteSecret)
-
-  // The device is played by hand, so it can send a writer key of its own.
+async function sendHandPairRequest(inviter, invite, keys, { nonceC, channelWriterKey }) {
   const device = NoiseSecretStream.keyPair()
   const conn = await noiseLink(inviter.keyPair, device)
   inviter.attach(conn.a)
@@ -931,9 +897,7 @@ async function runGrantThenEndCell(cell) {
     { spec: PAIR, label: 'HandDevice', refused: 'r', duplicate: 'd', timedOut: 't' },
     STEP_MS
   )
-  const writerKey = 'e'.repeat(64)
-  const nonceC = b4a.alloc(32, 7)
-  const deciding = ctrl.call(
+  const answer = ctrl.call(
     'request',
     {
       sessionId: invite.sessionId,
@@ -946,12 +910,34 @@ async function runGrantThenEndCell(cell) {
         deviceName: 'Device'
       }),
       deviceName: 'Device',
-      channelWriterKey: b4a.from(writerKey, 'hex'),
+      channelWriterKey,
       accountWriterKey: b4a.alloc(32)
     },
     STEP_MS
   )
-  deciding.catch(() => {})
+  answer.catch(() => {})
+  return { conn, ctrl, answer }
+}
+
+async function runGrantThenEndCell(cell) {
+  const found = new Findings()
+  const grants = []
+  let turn = Promise.resolve()
+  const inWriterOrder = (fn) => {
+    const run = turn.then(fn)
+    turn = run.catch(() => {})
+    return run
+  }
+  const inviter = fakeDevice({ grants, inWriterOrder })
+  const uri = inviter.pairing.start({ deviceName: 'Inviter' }).uri
+  const invite = parsePairInvite(uri)
+  const keys = derivePairKeys(invite.inviteSecret)
+
+  const writerKey = 'e'.repeat(64)
+  const { conn, ctrl, answer: deciding } = await sendHandPairRequest(inviter, invite, keys, {
+    nonceC: b4a.alloc(32, 7),
+    channelWriterKey: b4a.from(writerKey, 'hex')
+  })
   const pending = inviter.pairing.status().pendingRequest
   found.check(
     'P4',
@@ -1129,37 +1115,12 @@ test('a single-use invite takes no second request while its approve grants the f
   const invite = parsePairInvite(inviter.pairing.start({ deviceName: 'Inviter' }).uri)
   const keys = derivePairKeys(invite.inviteSecret)
   const links = []
-  // A device played by hand: its request, sent with the invite.
   async function request(byte) {
-    const device = NoiseSecretStream.keyPair()
-    const conn = await noiseLink(inviter.keyPair, device)
-    inviter.attach(conn.a)
-    const ctrl = await openChannel(
-      conn.b,
-      { spec: PAIR, label: 'HandDevice', refused: 'r', duplicate: 'd', timedOut: 't' },
-      STEP_MS
-    )
+    const { conn, ctrl, answer } = await sendHandPairRequest(inviter, invite, keys, {
+      nonceC: b4a.alloc(32, byte),
+      channelWriterKey: b4a.alloc(32, byte)
+    })
     links.push(ctrl, conn)
-    const nonceC = b4a.alloc(32, byte)
-    const answer = ctrl.call(
-      'request',
-      {
-        sessionId: invite.sessionId,
-        nonceC,
-        mac: computePairRequestMac(keys.inviteAuthKey, {
-          sessionId: invite.sessionId,
-          candidatePub: device.publicKey,
-          inviterPub: inviter.keyPair.publicKey,
-          nonceC,
-          deviceName: 'Device'
-        }),
-        deviceName: 'Device',
-        channelWriterKey: b4a.alloc(32, byte),
-        accountWriterKey: b4a.alloc(32)
-      },
-      STEP_MS
-    )
-    answer.catch(() => {})
     return answer
   }
   const first = request(1)

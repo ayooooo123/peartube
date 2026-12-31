@@ -27,6 +27,7 @@ import { removeEntries } from '../src/http.js'
 import { createSettings } from '../src/settings.js'
 import { createNode } from '../src/index.js'
 import { createMirrorHost } from '../src/mirror.js'
+import { freePort } from './helpers/common.mjs'
 
 test('a lone track is placed in its album folder as NN - Title, or refused with the reason', () => {
   const tagged = placeSingleTrack({ tags: { album: 'Giant Steps', albumArtist: 'John Coltrane', title: 'Naima', year: 1960, track: 6 }, filename: '@@m\\x\\y\\zz.flac' })
@@ -81,17 +82,6 @@ function frameU32 (code, parts) {
 function frameU8 (code, parts) {
   const body = Buffer.concat([Buffer.from([code]), ...parts])
   return Buffer.concat([u32le(body.byteLength), body])
-}
-
-function freePort () {
-  return new Promise((resolvePort, reject) => {
-    const srv = createServer()
-    srv.once('error', reject)
-    srv.listen(0, '127.0.0.1', () => {
-      const { port } = srv.address()
-      srv.close(() => resolvePort(port))
-    })
-  })
 }
 
 function listenLoopback (srv) {

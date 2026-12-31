@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
+import { until } from './helpers/common.mjs'
 
 const dirs = []
 const tmp = () => {
@@ -26,16 +27,6 @@ const settle = (write, ms) =>
     ),
     new Promise((resolve) => setTimeout(resolve, ms, 'still waiting'))
   ])
-
-const until = async (fn, ms = 20_000) => {
-  const end = Date.now() + ms
-  while (Date.now() < end) {
-    const value = await fn()
-    if (value) return value
-    await new Promise((resolve) => setTimeout(resolve, 100))
-  }
-  throw new Error('timed out')
-}
 
 // Another identity follows that channel as its own, as a phone whose seed no longer matches the account.
 async function unclaimableFollower(t) {

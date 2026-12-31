@@ -14,19 +14,10 @@ import b4a from 'b4a'
 import createTestnet from 'hyperdht/testnet.js'
 import hypercoreCrypto from 'hypercore-crypto'
 import { createNode } from '../src/index.js'
+import { until } from './helpers/common.mjs'
 
 const ID = 'music:followedremove'
 const tmp = (label) => mkdtempSync(join(tmpdir(), `peartube-followed-remove-${label}-`))
-
-async function until(fn, ms, label) {
-  const end = Date.now() + ms
-  for (;;) {
-    const value = await fn()
-    if (value) return value
-    if (Date.now() > end) throw new Error(`timed out: ${label}`)
-    await delay(100)
-  }
-}
 
 test(
   'remove after a follower streamed the song: the publisher never opens the core it deletes',

@@ -11,22 +11,13 @@ import { createCastController, createReceiver } from '../src/cast.js'
 import { createNode } from '../src/index.js'
 import { createMediaSessionManager } from '../src/media-session.js'
 import { formatWatchUri, parseUri } from '../src/protocol.js'
+import { until } from './helpers/common.mjs'
 
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex')
 const MiB = 1024 * 1024
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const ID = 'imdb:tt0371746'
 const TITLE = 'Search Holder Cast'
-
-async function until(fn, label, ms = 60_000) {
-  const end = Date.now() + ms
-  for (;;) {
-    const value = await fn()
-    if (value) return value
-    if (Date.now() > end) throw new Error(`timed out waiting for ${label}`)
-    await sleep(250)
-  }
-}
 
 // Only a relay that follows the film's channel holds the film, and it answers global search; it does not announce the
 // film itself, so the TV can find it only through the cast link. The sender found the film with global search, so

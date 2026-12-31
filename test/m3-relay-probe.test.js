@@ -9,7 +9,6 @@ import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { createServer as createHttpServer, request as httpRequest } from 'node:http'
-import { createServer as createNetServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -21,6 +20,7 @@ import Hyperblobs from 'hyperblobs'
 import { createBlobRangeServer } from '../src/blob-server.js'
 import { createApi } from '../src/http.js'
 import { createNode } from '../src/index.js'
+import { freePort } from './helpers/common.mjs'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const tmp = label => mkdtempSync(join(tmpdir(), `peartube-m3-probe-${label}-`))
@@ -68,16 +68,6 @@ function httpGet (url, headers = {}) {
     })
     req.on('error', reject)
     req.end()
-  })
-}
-
-function freePort () {
-  return new Promise((resolve, reject) => {
-    const s = createNetServer()
-    s.listen(0, '127.0.0.1', () => {
-      const { port } = s.address()
-      s.close(err => (err ? reject(err) : resolve(port)))
-    })
   })
 }
 

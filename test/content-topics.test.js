@@ -15,19 +15,10 @@ import { createNode } from '../src/index.js'
 import { createLan } from '../src/lan.js'
 import { formatWatchUri, parseUri } from '../src/protocol.js'
 import { mdnsBus } from './mdns.js'
+import { until } from './helpers/common.mjs'
 
 const tmp = label => mkdtempSync(join(tmpdir(), `peartube-topics-${label}-`))
 const sha256 = buf => createHash('sha256').update(buf).digest('hex')
-
-async function until (fn, ms, label) {
-  const end = Date.now() + ms
-  for (;;) {
-    const value = await fn()
-    if (value) return value
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${label}`)
-    await new Promise(resolve => setTimeout(resolve, 200))
-  }
-}
 
 test('a video is announced by its publisher and by a relay that cached it, never by a viewer', { timeout: 120_000 }, async t => {
   const testnet = await createTestnet(3)

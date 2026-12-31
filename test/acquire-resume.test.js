@@ -15,6 +15,7 @@ import Hyperblobs from 'hyperblobs'
 import b4a from 'b4a'
 import { createNode } from '../src/index.js'
 import { createAcquirer } from '../src/acquire.js'
+import { until } from './helpers/common.mjs'
 
 // The sources are loopback HTTP servers: opt in to private URLs (src/ssrf.js).
 process.env.PEARTUBE_ALLOW_PRIVATE_URLS = '1'
@@ -28,16 +29,6 @@ const WANT = createHash('sha256').update(FILE).digest('hex')
 const BIG = randomBytes(96 * 1024 * 1024 + 12345)
 const WANT_BIG = createHash('sha256').update(BIG).digest('hex')
 const CHECKPOINT = 64 * 1024 * 1024
-
-async function until (fn, ms = 90_000, label = 'condition') {
-  const end = Date.now() + ms
-  for (;;) {
-    const val = await fn()
-    if (val) return val
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${label}`)
-    await new Promise(resolve => setTimeout(resolve, 100))
-  }
-}
 
 test('an interrupted acquisition resumes from the core, not from byte 0', { timeout: 180_000 }, async () => {
   const served = { bytes: 0, ranges: [], ifRanges: [] }

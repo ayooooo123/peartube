@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createNode } from '../src/index.js'
 import { createNodeMethods } from '../worklet/node-methods.js'
+import { until } from './helpers/common.mjs'
 
 const PHRASE_A =
   'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'
@@ -23,16 +24,6 @@ const dirs = []
 after(() => {
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
 })
-
-async function until(fn, ms, label) {
-  const end = Date.now() + ms
-  for (;;) {
-    const value = await fn()
-    if (value) return value
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${label}`)
-    await new Promise((resolve) => setTimeout(resolve, 100))
-  }
-}
 
 const progress = (key, positionMs) => ({
   key,

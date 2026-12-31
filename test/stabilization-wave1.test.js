@@ -1106,29 +1106,10 @@ test('JS #5: failed Autobee ready() in wakeSource closes namespace and all child
 // Finding #6 (peartube-js): Migration must not delete ghost sources on failure
 // ---------------------------------------------------------------------------
 
-test('JS #6: migrateLocalLibrary does not delete ghost source or write marker when legacy copy fails', async (t) => {
-  const legacyDir = withTempDir(t, 'mig-legacy')
-  const activeDir = withTempDir(t, 'mig-active')
-
-  // Seed a legacy store with one announced film, then delete its blob core so copy fails/is incomplete.
-  const oldNode = await createNode({ storage: legacyDir, bootstrap: [] })
-  const oldKey = oldNode.status().channel
-  const op = await oldNode.put(
-    { id: 'imdb:tt9911001', title: 'Important Legacy Film' },
-    Readable.from([randomBytes(64 * 1024)])
-  )
-  await oldNode.append(op)
-  await oldNode.close()
-
-  // Build a real active node that follows oldKey and has source:<oldKey> in account sync.
-  const activeNode = await createNode({ storage: activeDir, bootstrap: [] })
-  t.after(async () => {
-    await activeNode.close().catch(() => {})
-  })
+function buildMigrationFixture(activeDir, activeNode, oldKey, putFn, activeSeed = '') {
+  const activeKey = activeNode.status().channel
   const removedSources = []
   const deletedAccountKeys = []
-
-  // Inject a failing blobs.put into a real createMigrator bound to activeNode's real store/channel.
   const migrator = createMigrator({
     opts: { storage: activeDir, worklet: false },
     life: { closing: false },
@@ -1136,25 +1117,17 @@ test('JS #6: migrateLocalLibrary does not delete ghost source or write marker wh
       foundedKey: () => '',
       formerFoundedKeys: () => [],
       isVaultLocked: () => false,
-      idVault: { channelKey: activeNode.status().channel }
+      idVault: { channelKey: activeKey, masterSeedHex: () => activeSeed }
     },
     storage: { store: activeNode.store },
     channel: {
-      primaryKey: activeNode.status().channel,
+      primaryKey: activeKey,
       primaryCache: { entries: [] },
       refreshPrimaryCache: async () => {},
       append: async () => {}
     },
-    blobs: {
-      adoptOwned: async () => false,
-      put: async () => {
-        throw new Error('simulated disk full during migration copy')
-      }
-    },
-    net: {
-      announceContent: () => {},
-      leaveContent: () => {}
-    },
+    blobs: { adoptOwned: async () => false, put: putFn },
+    net: { announceContent: () => {}, leaveContent: () => {} },
     sources: {
       listSources: () => [{ key: oldKey, kind: 'channel' }],
       removeSource: async (k) => {
@@ -1169,6 +1142,34 @@ test('JS #6: migrateLocalLibrary does not delete ghost source or write marker wh
     },
     update: () => {}
   })
+  return { migrator, removedSources, deletedAccountKeys }
+}
+
+test('JS #6: migrateLocalLibrary does not delete ghost source or write marker when legacy copy fails', async (t) => {
+  const legacyDir = withTempDir(t, 'mig-legacy')
+  const activeDir = withTempDir(t, 'mig-active')
+
+  const oldNode = await createNode({ storage: legacyDir, bootstrap: [] })
+  const oldKey = oldNode.status().channel
+  const op = await oldNode.put(
+    { id: 'imdb:tt9911001', title: 'Important Legacy Film' },
+    Readable.from([randomBytes(64 * 1024)])
+  )
+  await oldNode.append(op)
+  await oldNode.close()
+
+  const activeNode = await createNode({ storage: activeDir, bootstrap: [] })
+  t.after(async () => {
+    await activeNode.close().catch(() => {})
+  })
+  const { migrator, removedSources, deletedAccountKeys } = buildMigrationFixture(
+    activeDir,
+    activeNode,
+    oldKey,
+    async () => {
+      throw new Error('simulated disk full during migration copy')
+    }
+  )
 
   const res = await migrator.migrateLocalLibrary({
     legacyDirs: [legacyDir],
@@ -1194,7 +1195,6 @@ test('JS #6: migration propagates bee.update() failure, founded-key lookup failu
   })
   const activeKey = activeNode.status().channel
 
-  // Seed a legacy store with one media entry.
   const legacyDir = withTempDir(t, 'mig-legacy-2')
   const oldNode = await createNode({ storage: legacyDir, bootstrap: [] })
   const oldKey = oldNode.status().channel
@@ -1205,46 +1205,8 @@ test('JS #6: migration propagates bee.update() failure, founded-key lookup failu
   await oldNode.append(op)
   await oldNode.close()
 
-  const buildMigrator = (putFn, activeSeed = '') => {
-    const removedSources = []
-    const deletedAccountKeys = []
-    const migrator = createMigrator({
-      opts: { storage: activeDir, worklet: false },
-      life: { closing: false },
-      identity: {
-        foundedKey: () => '',
-        formerFoundedKeys: () => [],
-        isVaultLocked: () => false,
-        idVault: { channelKey: activeKey, masterSeedHex: () => activeSeed }
-      },
-      storage: { store: activeNode.store },
-      channel: {
-        primaryKey: activeKey,
-        primaryCache: { entries: [] },
-        refreshPrimaryCache: async () => {},
-        append: async () => {}
-      },
-      blobs: {
-        adoptOwned: async () => false,
-        put: putFn
-      },
-      net: { announceContent: () => {}, leaveContent: () => {} },
-      sources: {
-        listSources: () => [{ key: oldKey, kind: 'channel' }],
-        removeSource: async (k) => {
-          removedSources.push(k)
-        }
-      },
-      account: {
-        state: async () => ({ raw: { [`source:${oldKey}`]: { key: oldKey } } }),
-        del: async (k) => {
-          deletedAccountKeys.push(k)
-        }
-      },
-      update: () => {}
-    })
-    return { migrator, removedSources, deletedAccountKeys }
-  }
+  const buildMigrator = (putFn, activeSeed = '') =>
+    buildMigrationFixture(activeDir, activeNode, oldKey, putFn, activeSeed)
 
   // 1. Pre-fix unversioned marker with uncopied media must NOT be trusted to delete legacyDir.
   const marker = join(legacyDir, `.migrated-to-${activeKey.slice(0, 16)}`)

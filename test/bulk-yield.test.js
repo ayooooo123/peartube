@@ -20,22 +20,13 @@ import { createNode } from '../src/index.js'
 import { createMirrorHost } from '../src/mirror.js'
 import { createLan } from '../src/lan.js'
 import { mdnsBus } from './mdns.js'
+import { until } from './helpers/common.mjs'
 
 const tmp = label => mkdtempSync(join(tmpdir(), `peartube-yield-${label}-`))
 const sha256 = buf => createHash('sha256').update(buf).digest('hex')
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 const BULK_MBPS = 16
 const REPLICATE_MBPS = 64
-
-async function until (fn, ms, label) {
-  const end = Date.now() + ms
-  for (;;) {
-    const val = await fn()
-    if (val) return val
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${label}`)
-    await sleep(200)
-  }
-}
 
 test('replica backfill over LAN stops while a viewer streams, then resumes', { timeout: 240_000 }, async t => {
   const testnet = await createTestnet(3)

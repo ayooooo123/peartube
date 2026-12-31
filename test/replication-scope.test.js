@@ -12,18 +12,9 @@ import hypercoreCrypto from 'hypercore-crypto'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { SEARCH_TOPIC } from '../src/search.js'
+import { until } from './helpers/common.mjs'
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'peartube-scope-test-'))
-
-async function until (fn, ms = 30_000, label = 'condition') {
-  const end = Date.now() + ms
-  for (;;) {
-    const value = await fn()
-    if (value) return value
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${label}`)
-    await new Promise(resolve => setTimeout(resolve, 150))
-  }
-}
 
 test('single-Corestore scoped replication never leaks unshared channel or active video discoveryKeys to another channel peer', async t => {
   const testnet = await createTestnet(3)

@@ -14,7 +14,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { createServer } from 'node:net'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
@@ -25,18 +24,9 @@ import createTestnet from 'hyperdht/testnet.js'
 import { albumKey } from '../src/tags.js'
 import { createNode } from '../src/index.js'
 import { createMirrorHost } from '../src/mirror.js'
+import { freePort, until } from './helpers/common.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const freePort = () => new Promise(res => { const s = createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => res(port)) }) })
-const until = async (fn, ms = 30_000) => {
-  const end = Date.now() + ms
-  for (;;) {
-    const v = await fn()
-    if (v) return v
-    if (Date.now() > end) throw new Error('timed out')
-    await new Promise(r => setTimeout(r, 150))
-  }
-}
 
 // `ubit info --json ytsearch:<q>` and `ubit get <url> ... -o <dir>`; every call's argv is appended to `calls.log`.
 function writeStubUbit (binDir) {

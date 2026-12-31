@@ -2014,9 +2014,62 @@ function linkTree(from, to) {
   }
 }
 
-// The first placement of a clip (`mode`: a rename or a move across file systems) stops at `stopAt`; a restart
-// finishes it. `denied`: the album folder denies access at the first restart, and a second one after access returns
-// finishes it. Answers the first rule it breaks, or null.
+async function runStopSnapshot({ storage, stopped, mode, stopAt, onRename, run }) {
+  const rename = fs.renameSync
+  const rm = fs.rmSync
+  const fsync = fs.fsyncSync
+  const moving =
+    mode === 'copy'
+      ? (from, to, partDir) => moveIntoPlace(from, to, partDir, crossDeviceRename)
+      : undefined
+  let taken = false
+  let moved = false
+  let part
+  const take = (at) => {
+    if (at !== stopAt || taken) return
+    taken = true
+    linkTree(storage, stopped)
+  }
+  const stopping = (from, to, partDir) => {
+    part = join(partDir, 'part')
+    if (moving) moving(from, to, partDir)
+    else renameSync(from, to)
+    moved = true
+    take('after the move')
+  }
+  const restore = () => {
+    fs.renameSync = rename
+    fs.rmSync = rm
+    fs.fsyncSync = fsync
+    syncBuiltinESMExports()
+  }
+  fs.rmSync = (path, ...rest) => {
+    rm(path, ...rest)
+    if (
+      basename(String(path)) === 'into' &&
+      basename(dirname(String(path))).startsWith('.slsk-part-')
+    )
+      take('after the note removal')
+  }
+  fs.fsyncSync = (fd) => {
+    fsync(fd)
+    if (part && existsSync(part) && fs.statSync(part).ino === fs.fstatSync(fd).ino)
+      take('after the fsync')
+  }
+  fs.renameSync = (from, to) => {
+    rename(from, to)
+    if (basename(String(to)) === MIRRORED_LIST) return moved && take('after the list')
+    onRename(to, { moved, take })
+  }
+  syncBuiltinESMExports()
+  try {
+    await run({ stopping })
+  } finally {
+    restore()
+  }
+  return { taken, moving }
+}
+
 async function clipCell(mode, stopAt, denied) {
   const root = mkdtempSync(join(tmpdir(), 'pt-slsk-clip-stop-'))
   let locked = []
@@ -2024,81 +2077,43 @@ async function clipCell(mode, stopAt, denied) {
   const stopped = join(root, 'stopped')
   const staging = join(storage, 'staging')
   const jobsFile = join(storage, 'soulseek-jobs.json')
-  const rename = fs.renameSync
-  const rm = fs.rmSync
-  const fsync = fs.fsyncSync
   const clip = track(67)
   const peerName = 'Music\\Artist - Album\\Clip.flac'
   const served = () => new Map([[peerName, [clip]]])
-  const moving =
-    mode === 'copy'
-      ? (from, to, partDir) => moveIntoPlace(from, to, partDir, crossDeviceRename)
-      : undefined
   try {
     mkdirSync(storage)
-    // The process stops at `stopAt`: the files stay as they are at that moment.
-    let taken = false
-    let moved = false
     let recorded = false
-    let part
-    const take = (at) => {
-      if (at !== stopAt || taken) return
-      taken = true
-      linkTree(storage, stopped)
-    }
-    const stopping = (from, to, partDir) => {
-      part = join(partDir, 'part')
-      if (moving) moving(from, to, partDir)
-      else renameSync(from, to)
-      moved = true
-      take('after the move')
-    }
-    fs.rmSync = (path, ...rest) => {
-      rm(path, ...rest)
-      if (
-        basename(String(path)) === 'into' &&
-        basename(dirname(String(path))).startsWith('.slsk-part-')
-      )
-        take('after the note removal')
-    }
-    fs.fsyncSync = (fd) => {
-      fsync(fd)
-      if (part && existsSync(part) && fs.statSync(part).ino === fs.fstatSync(fd).ino)
-        take('after the fsync')
-    }
-    fs.renameSync = (from, to) => {
-      rename(from, to)
-      // The album folder gets an empty list before the move.
-      if (basename(String(to)) === MIRRORED_LIST) return moved && take('after the list')
-      if (String(to).endsWith('.flac.json')) return take('after the sidecar')
-      if (to !== jobsFile) return
-      const entry = JSON.parse(readFileSync(to, 'utf8')).jobs[0]
-      if (!recorded && entry?.partDir) {
-        recorded = true
-        take('after the record')
-      } else if (moved && !entry?.placing) take('after the last save')
-    }
-    syncBuiltinESMExports()
-    const first = plugin(storage, { served: served(), move: stopping })
-    await first.mirror({
-      username: 'peer',
-      title: 'Artist - Clip',
-      id: 'yt:clip1',
-      wait: true,
-      files: [{ filename: peerName, size: clip.length }]
+    const { taken, moving } = await runStopSnapshot({
+      storage,
+      stopped,
+      mode,
+      stopAt,
+      onRename(to, { moved, take }) {
+        if (String(to).endsWith('.flac.json')) return take('after the sidecar')
+        if (to !== jobsFile) return
+        const entry = JSON.parse(readFileSync(to, 'utf8')).jobs[0]
+        if (!recorded && entry?.partDir) {
+          recorded = true
+          take('after the record')
+        } else if (moved && !entry?.placing) take('after the last save')
+      },
+      async run({ stopping }) {
+        const first = plugin(storage, { served: served(), move: stopping })
+        await first.mirror({
+          username: 'peer',
+          title: 'Artist - Clip',
+          id: 'yt:clip1',
+          wait: true,
+          files: [{ filename: peerName, size: clip.length }]
+        })
+        await first.stop()
+      }
     })
-    await first.stop()
-    fs.renameSync = rename
-    fs.rmSync = rm
-    fs.fsyncSync = fsync
-    syncBuiltinESMExports()
     assert.ok(taken, `the placement reached "${stopAt}"`)
     rmSync(storage, { recursive: true, force: true })
     renameSync(stopped, storage)
 
     if (denied) {
-      // The import folder is writable, the album folder denies access at the next start, and a start after access
-      // returns finishes the placement.
       locked = readdirSync(staging)
         .filter((n) => !n.startsWith('.'))
         .map((n) => join(staging, n))
@@ -2142,21 +2157,11 @@ async function clipCell(mode, stopAt, denied) {
   } catch (err) {
     return String(err?.message ?? err).split('\n')[0]
   } finally {
-    fs.renameSync = rename
-    fs.rmSync = rm
-    fs.fsyncSync = fsync
-    syncBuiltinESMExports()
     for (const dir of locked) chmodSync(dir, 0o755)
     rmSync(root, { recursive: true, force: true })
   }
 }
 
-// A clip's first placement stops at each of its steps, with a rename and with a move across file systems: the restart
-// places the clip once, on the list of mirrored files, with the id and title of its sidecar. A stop after the note of
-// a copy went, before its sidecar was written, left a clip that the restart could not find (the download gone, a new
-// inode), and the import named it by its file name. Each stop runs again with an album folder that denies access at
-// the first restart: a recovery took the failed lookup for a missing copy, let the note go and skipped the sidecar,
-// and the start after access returned lost the id and title.
 test('a clip whose first placement stops at any step keeps its id and title after a restart', async () => {
   const stops = {
     rename: [
@@ -2190,9 +2195,6 @@ test('a clip whose first placement stops at any step keeps its id and title afte
   assert.deepEqual(failed, [], 'every stop keeps the clip')
 })
 
-// A restart's recovery (`mode`: a rename or a move across file systems) finds another program's file at the planned
-// name, so it moves the download to a numbered name, and stops at `stopAt`; the next start finishes it. Answers the
-// first rule it breaks, or null.
 async function numberedCell(mode, stopAt) {
   const root = mkdtempSync(join(tmpdir(), 'pt-slsk-numbered-stop-'))
   const storage = join(root, 'storage')
@@ -2200,15 +2202,8 @@ async function numberedCell(mode, stopAt) {
   const watch = join(storage, 'watch')
   const album = join(watch, 'Artist', 'Album')
   const jobsFile = join(storage, 'soulseek-jobs.json')
-  const rename = fs.renameSync
-  const rm = fs.rmSync
-  const fsync = fs.fsyncSync
   const full = track(89)
   const theirs = Buffer.from('a file of another program')
-  const moving =
-    mode === 'copy'
-      ? (from, to, partDir) => moveIntoPlace(from, to, partDir, crossDeviceRename)
-      : undefined
   try {
     mkdirSync(album, { recursive: true })
     writeFileSync(join(album, '01 - One.flac'), theirs)
@@ -2224,56 +2219,26 @@ async function numberedCell(mode, stopAt) {
       ]
     })
     writeJobs(storage, [job.entry])
-    // The process stops at `stopAt`: the files stay as they are at that moment.
-    let taken = false
-    let moved = false
     let recorded = false
     let named = false
-    let part
-    const take = (at) => {
-      if (at !== stopAt || taken) return
-      taken = true
-      linkTree(storage, stopped)
-    }
-    const stopping = (from, to, partDir) => {
-      part = join(partDir, 'part')
-      if (moving) moving(from, to, partDir)
-      else renameSync(from, to)
-      moved = true
-      take('after the move')
-    }
-    fs.rmSync = (path, ...rest) => {
-      rm(path, ...rest)
-      if (
-        basename(String(path)) === 'into' &&
-        basename(dirname(String(path))).startsWith('.slsk-part-')
-      )
-        take('after the note removal')
-    }
-    fs.fsyncSync = (fd) => {
-      fsync(fd)
-      if (part && existsSync(part) && fs.statSync(part).ino === fs.fstatSync(fd).ino)
-        take('after the fsync')
-    }
-    fs.renameSync = (from, to) => {
-      rename(from, to)
-      if (basename(String(to)) === MIRRORED_LIST) return moved && take('after the list')
-      if (to !== jobsFile) return
-      const entry = JSON.parse(readFileSync(to, 'utf8')).jobs.find((j) => j.id === 'cell')
-      if (!recorded && entry?.partDir) {
-        recorded = true
-        take('after the record')
-      } else if (!named && !moved && entry?.placing?.[0]?.to?.endsWith('(2).flac')) {
-        named = true
-        take('after the name save')
-      } else if (moved && !entry?.placing) take('after the last save')
-    }
-    syncBuiltinESMExports()
-    await plugin(storage, { stagingRoot: watch, move: stopping }).stop()
-    fs.renameSync = rename
-    fs.rmSync = rm
-    fs.fsyncSync = fsync
-    syncBuiltinESMExports()
+    const { taken, moving } = await runStopSnapshot({
+      storage,
+      stopped,
+      mode,
+      stopAt,
+      onRename(to, { moved, take }) {
+        if (to !== jobsFile) return
+        const entry = JSON.parse(readFileSync(to, 'utf8')).jobs.find((j) => j.id === 'cell')
+        if (!recorded && entry?.partDir) {
+          recorded = true
+          take('after the record')
+        } else if (!named && !moved && entry?.placing?.[0]?.to?.endsWith('(2).flac')) {
+          named = true
+          take('after the name save')
+        } else if (moved && !entry?.placing) take('after the last save')
+      },
+      run: ({ stopping }) => plugin(storage, { stagingRoot: watch, move: stopping }).stop()
+    })
     assert.ok(taken, `the placement reached "${stopAt}"`)
     rmSync(storage, { recursive: true, force: true })
     renameSync(stopped, storage)
@@ -2313,10 +2278,6 @@ async function numberedCell(mode, stopAt) {
   } catch (err) {
     return String(err?.message ?? err).split('\n')[0]
   } finally {
-    fs.renameSync = rename
-    fs.rmSync = rm
-    fs.fsyncSync = fsync
-    syncBuiltinESMExports()
     rmSync(root, { recursive: true, force: true })
   }
 }

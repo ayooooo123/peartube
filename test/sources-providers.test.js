@@ -16,18 +16,9 @@ import { downloadPage, identify } from '../src/identify.js'
 import { send } from '../src/art.js'
 import { albumKey } from '../src/tags.js'
 import { page } from '../src/ui.js'
+import { until } from './helpers/common.mjs'
 
 process.env.PEARTUBE_ALLOW_PRIVATE_URLS = '1'
-
-const until = async (fn, ms = 30_000) => {
-  const end = Date.now() + ms
-  for (;;) {
-    const v = await fn()
-    if (v) return v
-    if (Date.now() > end) throw new Error('timed out')
-    await new Promise(r => setTimeout(r, 100))
-  }
-}
 
 // 1x1 valid PNG pixel for thumbnail proxy verification.
 const TINY_PNG = Buffer.from(

@@ -29,11 +29,11 @@ import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import createTestnet from 'hyperdht/testnet.js'
+import { freePort } from './helpers/common.mjs'
 
 const root = new URL('..', import.meta.url).pathname
 const tmp = () => mkdtempSync(join(tmpdir(), 'peartube-relay-shutdown-'))
@@ -44,15 +44,6 @@ after(() => {
   mkdirSync(join(root, 'desktop/target/e2e'), { recursive: true })
   writeFileSync(artifact, JSON.stringify({ ...results, finishedAt: new Date().toISOString() }, null, 2) + '\n')
 })
-
-function freePort () {
-  return new Promise(resolve => {
-    const srv = createServer().listen(0, '127.0.0.1', () => {
-      const { port } = srv.address()
-      srv.close(() => resolve(port))
-    })
-  })
-}
 
 // The probe plugins use only globals: Bare resolves no package from a plugins folder outside the repository.
 // Their module state lasts as long as the process, so a replacement plugin host calls the same factory again.

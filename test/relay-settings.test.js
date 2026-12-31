@@ -21,7 +21,6 @@ import { randomBytes } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer as createHttpServer } from 'node:http'
 import { get as httpsGet } from 'node:https'
-import { createServer } from 'node:net'
 import { createSocket } from 'node:dgram'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -32,6 +31,7 @@ import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { createAcquirer } from '../src/acquire.js'
 import { createPrivateGuard } from '../src/private-overlay.js'
+import { freePort, until } from './helpers/common.mjs'
 
 const root = new URL('..', import.meta.url).pathname
 const tmp = () => mkdtempSync(join(tmpdir(), 'peartube-relay-settings-'))
@@ -47,15 +47,6 @@ after(() => {
   writeFileSync(artifact, JSON.stringify({ ...results, finishedAt: new Date().toISOString() }, null, 2) + '\n')
 })
 
-function freePort () {
-  return new Promise(resolve => {
-    const srv = createServer().listen(0, '127.0.0.1', () => {
-      const { port } = srv.address()
-      srv.close(() => resolve(port))
-    })
-  })
-}
-
 // The relay's DHT holds this UDP port: a second bind on it fails.
 function udpBound (port) {
   return new Promise(resolve => {
@@ -63,16 +54,6 @@ function udpBound (port) {
     sock.once('error', () => { sock.close(); resolve(true) })
     sock.bind(port, () => sock.close(() => resolve(false)))
   })
-}
-
-async function until (fn, ms, label) {
-  const end = Date.now() + ms
-  for (;;) {
-    const value = await fn()
-    if (value) return value
-    if (Date.now() > end) throw new Error('Timed out: ' + label)
-    await wait(250)
-  }
 }
 
 // The guards announced on the guard topics of `version` (v2 now; v1 was the released one).

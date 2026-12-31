@@ -11,18 +11,9 @@ import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { makeApply, makeIsTrusted } from '../src/apply.js'
 import { makeAccountApply, makeAccountIsTrusted } from '../src/account-apply.js'
+import { until } from './helpers/common.mjs'
 
 const tmp = label => mkdtempSync(join(tmpdir(), `peartube-eq-owner-${label}-`))
-
-async function until (fn, ms, label) {
-  const end = Date.now() + ms
-  for (;;) {
-    const value = await fn()
-    if (value) return value
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${label}`)
-    await new Promise(resolve => setTimeout(resolve, 150))
-  }
-}
 
 function fakeView () {
   const map = new Map()

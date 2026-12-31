@@ -19,20 +19,11 @@ import { createAcquirer } from '../src/acquire.js'
 import { createMirrorHost } from '../src/mirror.js'
 import { createApi } from '../src/http.js'
 import { generateMnemonic } from '../src/mnemonic.js'
+import { until } from './helpers/common.mjs'
 const tmp = name => mkdtempSync(join(tmpdir(), `peartube-prolif-${name}-`))
 // Acquire sources and feeds are loopback HTTP servers: opt in to private URLs (src/ssrf.js).
 process.env.PEARTUBE_ALLOW_PRIVATE_URLS = '1'
 const sha256 = buf => createHash('sha256').update(buf).digest('hex')
-
-async function until (fn, ms = 90000, label = 'condition') {
-  const end = Date.now() + ms
-  for (;;) {
-    const val = await fn()
-    if (val) return val
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${label}`)
-    await new Promise(resolve => setTimeout(resolve, 250))
-  }
-}
 
 test('channels, gossip discovery, cross-channel magnet seeding, reciprocity, Stremio & M3U work end to end', { timeout: 240000 }, async t => {
   const testnet = await createTestnet(3)

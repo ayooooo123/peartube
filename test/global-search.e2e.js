@@ -24,6 +24,7 @@ import { createMirrorHost } from '../src/mirror.js'
 import { createPrivateGuard } from '../src/private-overlay.js'
 import { SEARCH_TOPIC } from '../src/search.js'
 import { serveChannel } from '../src/control-channel.js'
+import { until } from './helpers/common.mjs'
 
 const FRAME = getEncoding('@peartube/frame')
 const QUERY = getEncoding('@peartube/search-query')
@@ -33,16 +34,6 @@ const REMOTE_ERROR = getEncoding('@peartube/remote-error')
 const tmp = () => mkdtempSync(join(tmpdir(), 'peartube-search-'))
 const sha = buf => createHash('sha256').update(buf).digest('hex')
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
-
-async function until (fn, ms = 120_000) {
-  const end = Date.now() + ms
-  for (;;) {
-    const value = await fn()
-    if (value) return value
-    if (Date.now() > end) throw new Error('timed out')
-    await sleep(500)
-  }
-}
 
 async function publish (node, id, title, bytes, opts = {}) {
   const op = await node.put({ id, title, ...opts }, Readable.from([bytes]))

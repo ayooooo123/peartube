@@ -15,21 +15,11 @@ import { join } from 'node:path'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { createMirrorHost } from '../src/mirror.js'
+import { until } from './helpers/common.mjs'
 
 const STALL_MS = 120_000
 const tmp = label => mkdtempSync(join(tmpdir(), `peartube-far-holder-${label}-`))
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 const connected = (a, b) => [...a.peerConnections()].some(c => c.remotePublicKey && Buffer.from(c.remotePublicKey).toString('hex') === b.peerKey)
-
-async function until (fn, ms, label) {
-  const end = Date.now() + ms
-  for (;;) {
-    const val = await fn()
-    if (val) return val
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${label}`)
-    await sleep(200)
-  }
-}
 
 async function readLocal (node, op) {
   const core = node.store.get({ key: Buffer.from(op.blobs, 'hex'), active: false })

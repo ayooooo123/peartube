@@ -22,6 +22,7 @@ import { getEncoding } from '../spec/hyperschema/index.js'
 import { GUARD } from '../spec/protocols.js'
 import { openChannel, serveChannel } from '../src/control-channel.js'
 import { createPrivateGuard, createPrivateSwarm, diversityBucketForAddress, keepDuplicateInnerStream, publishStandaloneRouteCard } from '../src/private-overlay.js'
+import { until } from './helpers/common.mjs'
 
 const root = new URL('..', import.meta.url).pathname
 const artifact = join(root, 'desktop/target/e2e/private-guard-result.json')
@@ -39,16 +40,6 @@ const varint53 = b4a.from([0xff, 0, 0, 0, 0, 0, 0, 0x20, 0])
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 const hex = b => b4a.toString(b, 'hex')
 const opened = { refused: 'refused', duplicate: 'duplicate', timedOut: 'timed out' }
-
-async function until (fn, ms, label) {
-  const end = Date.now() + ms
-  for (;;) {
-    const v = await fn()
-    if (v) return v
-    if (Date.now() > end) throw new Error(`timed out: ${label}`)
-    await sleep(50)
-  }
-}
 
 async function connect (dht, guardKey) {
   const conn = dht.connect(guardKey, { keyPair: HyperDHT.keyPair(randomBytes(32)) })

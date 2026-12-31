@@ -13,6 +13,7 @@ import c from 'compact-encoding'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { createPrivateGuard } from '../src/private-overlay.js'
+import { until } from './helpers/common.mjs'
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'peartube-meta-peer-test-'))
 
@@ -21,16 +22,6 @@ async function loadMetaPeer () {
   try { mod = await import('../src/meta-peer.js') } catch (err) { void err }
   assert.ok(mod, 'src/meta-peer.js must exist')
   return mod
-}
-
-async function until (fn, ms = 45_000, label = 'condition') {
-  const end = Date.now() + ms
-  for (;;) {
-    const value = await fn()
-    if (value) return value
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${label}`)
-    await new Promise(resolve => setTimeout(resolve, 150))
-  }
 }
 
 test('zero-gatekeeper P2P metadata exchange over existing video channel connection with zero metaSources', { timeout: 90_000 }, async t => {

@@ -12,20 +12,11 @@ import { createAcquirer } from '../src/acquire.js'
 import { createApi } from '../src/http.js'
 import { generateMnemonic } from '../src/mnemonic.js'
 import { createPrivateGuard } from '../src/private-overlay.js'
+import { until } from './helpers/common.mjs'
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'peartube-test-'))
 // Acquire sources are loopback HTTP servers: opt in to private URLs (src/ssrf.js).
 process.env.PEARTUBE_ALLOW_PRIVATE_URLS = '1'
-
-async function until (fn, ms = 120000) {
-  const end = Date.now() + ms
-  for (;;) {
-    const value = await fn()
-    if (value) return value
-    if (Date.now() > end) throw new Error('timed out')
-    await new Promise(resolve => setTimeout(resolve, 250))
-  }
-}
 
 async function network (t, role = 'writer') {
   const testnet = await createTestnet(3)

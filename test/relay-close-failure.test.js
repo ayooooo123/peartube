@@ -21,11 +21,11 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import createTestnet from 'hyperdht/testnet.js'
+import { freePort } from './helpers/common.mjs'
 
 const root = new URL('..', import.meta.url).pathname
 const artifact = join(root, 'desktop/target/e2e/relay-close-failure-result.json')
@@ -35,15 +35,6 @@ after(() => {
   mkdirSync(join(root, 'desktop/target/e2e'), { recursive: true })
   writeFileSync(artifact, JSON.stringify({ ...results, finishedAt: new Date().toISOString() }, null, 2) + '\n')
 })
-
-function freePort () {
-  return new Promise(resolve => {
-    const srv = createServer().listen(0, '127.0.0.1', () => {
-      const { port } = srv.address()
-      srv.close(() => resolve(port))
-    })
-  })
-}
 
 const reason = 'probe: the channel did not close'
 // What the relay says in place of a reason that it cannot read.

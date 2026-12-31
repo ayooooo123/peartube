@@ -26,6 +26,7 @@
 		490B9468C45895C9D05498AE /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8DA9B39804AFBFA374A5CAAD /* Theme.swift */; };
 		4B1772D3984DD0504D0DCF73 /* MusicPlayerScreens.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F17B5436D54D5CE7C41CAD5 /* MusicPlayerScreens.swift */; };
 		4BDD89D1471AD8E17D1A61EF /* LikedSongsStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2E8810D52D9612ECAA29E6 /* LikedSongsStore.swift */; };
+		4CCBCE00BE5C9C4FDEF01ED4 /* SharedMediaLogic.swift in Sources */ = {isa = PBXBuildFile; fileRef = A68C5D1773C51723D175251D /* SharedMediaLogic.swift */; };
 		514D8502803EDC5BF84BBE70 /* PlayerScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = D169D9DC7C20208A72DEC729 /* PlayerScreen.swift */; };
 		5645BF9BB7631D91BD9B69A8 /* MusicHubComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6A6B28272DDF5132BB1AB83A /* MusicHubComponents.swift */; };
 		59A17850037285863DAB117E /* CatalogShelfLogicTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37825C78A272410FA627CFC9 /* CatalogShelfLogicTests.swift */; };
@@ -154,6 +155,7 @@
 		97FC0C5D0E3A47287AEC0C52 /* CinemaComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CinemaComponents.swift; sourceTree = "<group>"; };
 		9DB09FF22D2272D8328B6694 /* PearTubeUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = PearTubeUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		9F9F58B5F7EB13BAA83B443E /* MusicResumeAfterUnlockTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MusicResumeAfterUnlockTests.swift; sourceTree = "<group>"; };
+		A68C5D1773C51723D175251D /* SharedMediaLogic.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedMediaLogic.swift; sourceTree = "<group>"; };
 		A8B51B81E7C4A61511DDCF7C /* PearTube.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = PearTube.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		AC1B8B5614C68379B8548F6C /* LibraryCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryCatalog.swift; sourceTree = "<group>"; };
 		AF2E8810D52D9612ECAA29E6 /* LikedSongsStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LikedSongsStore.swift; sourceTree = "<group>"; };
@@ -250,6 +252,7 @@
 				54396578CE68371748796A62 /* RelaySettingsView.swift */,
 				013262C987688CF3973506D1 /* SearchRanking.swift */,
 				12739CFFE5A96DF56DD4CABA /* SettingsScreen.swift */,
+				A68C5D1773C51723D175251D /* SharedMediaLogic.swift */,
 				4230C4A66C096F26968EB031 /* Sleeves.swift */,
 				8DA9B39804AFBFA374A5CAAD /* Theme.swift */,
 				CBC59533A2A5D6726006E433 /* WatchScreens.swift */,
@@ -582,6 +585,7 @@
 				793895B11DB0E14077E8B634 /* RelaySettingsView.swift in Sources */,
 				8A5EEECE629627BCD9D8AF0A /* SearchRanking.swift in Sources */,
 				6307F6EB476C9997D3D69F28 /* SettingsScreen.swift in Sources */,
+				4CCBCE00BE5C9C4FDEF01ED4 /* SharedMediaLogic.swift in Sources */,
 				08ADDC35BD0D705A6822F5D0 /* Sleeves.swift in Sources */,
 				490B9468C45895C9D05498AE /* Theme.swift in Sources */,
 				A67F2622228F729B2FCDAF05 /* VaultKeychain.swift in Sources */,

@@ -57,6 +57,24 @@ async function storeIsProvablyEmpty(coreStorage, storage) {
   return true
 }
 
+export const WORKLET_ROCKSDB_BASE_OPTS = {
+  maxFileOpeningThreads: 2,
+  blockCache: false,
+  tableCacheIndexAndFilterBlocks: false,
+  topLevelIndexPinningTier: 0,
+  partitionPinningTier: 0,
+  unpartitionedPinningTier: 0,
+  optimizeFiltersForMemory: true
+}
+
+export const WORKLET_SMALL_STORAGE_OPTS = {
+  ...WORKLET_ROCKSDB_BASE_OPTS,
+  writeBufferSize: 4 * 1024 * 1024,
+  maxOpenFiles: 16,
+  maxBackgroundJobs: 2,
+  treeCache: { maxSize: 128 }
+}
+
 // `open` is a seam for tests that check the options the store is opened with.
 export async function createStorage(ctx, { open = openCorestore } = {}) {
   const { storage, worklet: isWorklet } = ctx.opts
@@ -75,17 +93,11 @@ export async function createStorage(ctx, { open = openCorestore } = {}) {
   const copiesBlobGarbage = isWorklet && ctx.opts.suspendable === false
   const storageOpts = isWorklet
     ? {
+        ...WORKLET_ROCKSDB_BASE_OPTS,
         ...(copiesBlobGarbage ? { blobGarbageCollectionAgeCutOff: 0 } : {}),
         writeBufferSize: isMobileWorklet ? 12 * 1024 * 1024 : 32 * 1024 * 1024,
         maxOpenFiles: 48,
         maxBackgroundJobs: isMobileWorklet ? 3 : 4,
-        maxFileOpeningThreads: 2,
-        blockCache: false,
-        tableCacheIndexAndFilterBlocks: false,
-        topLevelIndexPinningTier: 0,
-        partitionPinningTier: 0,
-        unpartitionedPinningTier: 0,
-        optimizeFiltersForMemory: true,
         treeCache: { maxSize: 512 },
         columnFamilies: [LOCAL_DB_CF]
       }

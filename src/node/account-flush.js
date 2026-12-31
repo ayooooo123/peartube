@@ -1,17 +1,5 @@
-// Drains sealed-pending offline account writes once the vault unlocks and the Account Autobee is writable.
-export const WORKLET_ACCOUNT_STORAGE_OPTS = {
-  writeBufferSize: 4 * 1024 * 1024,
-  maxOpenFiles: 16,
-  maxBackgroundJobs: 2,
-  maxFileOpeningThreads: 2,
-  blockCache: false,
-  tableCacheIndexAndFilterBlocks: false,
-  topLevelIndexPinningTier: 0,
-  partitionPinningTier: 0,
-  unpartitionedPinningTier: 0,
-  optimizeFiltersForMemory: true,
-  treeCache: { maxSize: 128 }
-}
+import { logger } from '#logger'
+export { WORKLET_SMALL_STORAGE_OPTS as WORKLET_ACCOUNT_STORAGE_OPTS } from './storage.js'
 
 export function createAccountFlush(ctx, { canFlush, put, del }) {
   let flushing = null
@@ -78,7 +66,9 @@ export function createAccountFlush(ctx, { canFlush, put, del }) {
         await flushPending(pending, ctx.identity.clearSealedPending, owner)
       } while (flushAgain && canFlush())
     })()
-      .catch(() => {})
+      .catch((err) => {
+        logger.debug('account pending flush ended:', err?.message || err)
+      })
       .finally(() => {
         flushing = null
       })
@@ -97,12 +87,14 @@ export function announceAccountWakeup(accountWakeup, accountBee) {
     for (const peer of session.peers) {
       try {
         session.announce(peer, hint)
-        // ast-grep-ignore: js-no-empty-catch -- wakeup announce is best-effort
-      } catch {}
+      } catch (err) {
+        logger.debug('account wakeup announce skipped:', err?.message || err)
+      }
     }
     try {
       session.broadcastLookup()
-      // ast-grep-ignore: js-no-empty-catch -- wakeup broadcast is best-effort
-    } catch {}
+    } catch (err) {
+      logger.debug('account wakeup broadcast skipped:', err?.message || err)
+    }
   }
 }

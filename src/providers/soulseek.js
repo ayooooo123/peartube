@@ -14,7 +14,6 @@ import {
   closeSync,
   copyFileSync,
   existsSync,
-  fstatSync,
   fsyncSync,
   linkSync,
   lstatSync,
@@ -33,32 +32,27 @@ import process from 'node:process'
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path'
 import b4a from 'b4a'
 import { ID, MAX_TITLE, MEDIA_FILE } from '../protocol.js'
-import { albumKey, parseTags } from '../tags.js'
+import { albumKey } from '../tags.js'
 import {
   ALBUM_PIN,
   formatAlbumDir,
   freePath,
   freePaths,
   noteMirrored,
+  readHeadTags,
   safeSegment
 } from './staging.js'
 import { readJsonState, syncParentDir, writeJsonState } from '../state-file.js'
 import { logger } from '#logger'
 
-// Maximum normalised file candidates returned by `POST /v1/providers/soulseek/search` after ranking.
 export const SOULSEEK_SEARCH_CAP = 200
 const DEFAULT_SERVER = 'vps.slsknet.org:2271'
-// Peers open file connections back to this TCP port; it must be published/forwarded for downloads to arrive.
 export const DEFAULT_LISTEN_PORT = 50300
 export const DEFAULT_SHARE_MAX_FILES = 2000
-const TAG_READ_LIMIT = 1024 * 1024
 const BROWSE_TIMEOUT_MS = 30_000
 const BROWSE_TTL_MS = 5 * 60_000
 const BROWSE_CACHE_MAX = 16
-// The addon drops a closed client's pending replies, so calls still waiting on it reject with this `reason` instead.
 const SESSION_CLOSED = 'session-closed'
-// A download whose peer never answers (no queue place, no transfer) or says "ready" but never opens the file
-// connection is failed with the reason; a peer that reported a queue place is waited on.
 const NO_ANSWER_MS = 3 * 60_000
 const NO_CONNECT_MS = 90_000
 const DURABLE_RETRY_BACKOFF_MS = [5_000, 15_000, 45_000, 120_000, 300_000]
@@ -66,14 +60,27 @@ const MAX_AUTO_WAKE_RESUMES = 3
 const STALE_JOB_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const JOBS_FILENAME = 'soulseek-jobs.json'
 
-// The temp folder a placement makes for itself in the import folder (`recordPartDir`). Its `owner` file holds a random
-// token that the job records before the first copy: a name alone does not make a folder the job's.
 const PART_DIR_PREFIX = '.slsk-part-'
 const PART_DIR_NAME = /^\.slsk-part-[A-Za-z0-9]{6}$/
 const PART_NAME_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
 const PART_OWNER = 'owner'
 const PART_FILE = 'part'
 const PART_INTO = 'into'
+
+const httpErr = (msg, status, extra = null) =>
+  Object.assign(new Error(msg), { ...(status != null ? { status } : {}), ...extra })
+const logQuiet = (label) => (err) => logger.debug(label, err?.message || err)
+const albumTotalOf = (items) =>
+  items.every((f) => f.size > 0) ? items.reduce((sum, f) => sum + f.size, 0) : null
+function uniqueDestName(base, index, seenLower) {
+  if (!seenLower.has(base.toLowerCase())) return base
+  const ext = extname(base)
+  return `${String(index + 1).padStart(2, '0')} - ${basename(base, ext)}${ext}`
+}
+const isCancelableStatus = (j) =>
+  j.status === 'queued' ||
+  j.status === 'transferring' ||
+  (j.status === 'announcing' && j.phase === 'waiting')
 
 const placingError = (failure) =>
   `Moving the saved files into the import folder failed: ${failure}. The app tries again when it restarts.`
@@ -327,8 +334,8 @@ function existingTrackSize(tmpDest, item, completedFiles, destName) {
   let existingSize = 0
   try {
     existingSize = statSync(tmpDest).size || 0
-  } catch {
-    // ast-grep-ignore: js-no-empty-catch -- unreadable partial treated as missing
+  } catch (err) {
+    if (err?.code !== 'ENOENT') logger.debug('soulseek existingTrackSize stat failed:', err?.message || err)
     return 0
   }
   const recordedDone = completedFiles.includes(destName)
@@ -338,50 +345,55 @@ function existingTrackSize(tmpDest, item, completedFiles, destName) {
   return 0
 }
 
+function statSizeOrPart(dest) {
+  try {
+    return statSync(dest).size || 0
+  } catch (err) {
+    if (err?.code !== 'ENOENT') logger.debug('soulseek persisted track stat failed:', err?.message || err)
+    return partLen(dest)
+  }
+}
+
 function partLen(dest) {
   try {
     return statSync(`${dest}.part`).size || 0
-  } catch {
-    // ast-grep-ignore: js-no-empty-catch -- missing .part file means 0 bytes resumed
+  } catch (err) {
+    if (err?.code !== 'ENOENT') logger.debug('soulseek partLen stat failed:', err?.message || err)
     return 0
   }
 }
 
-// Plain-English reason for a failed browse or download; `reason` tags the cause so `info()` can flag the listen port.
 function peerError(err, username, port, secrets) {
   const msg = String(err?.message || err || '')
   const at = port ? `port ${port}` : 'its Soulseek port'
   if (/indirect connection/i.test(msg)) {
-    return Object.assign(
-      new Error(
-        `Could not connect to ${username}: it is offline, or behind a firewall while peers cannot reach this relay on ${at}.`
-      ),
-      { status: 502, reason: 'no-inbound' }
+    return httpErr(
+      `Could not connect to ${username}: it is offline, or behind a firewall while peers cannot reach this relay on ${at}.`,
+      502,
+      { reason: 'no-inbound' }
     )
   }
   if (/timed out/i.test(msg)) {
-    return Object.assign(
-      new Error(
-        `${username} did not answer: it may be offline, or unable to reach this relay on ${at}.`
-      ),
-      { status: 504, reason: 'no-answer' }
+    return httpErr(
+      `${username} did not answer: it may be offline, or unable to reach this relay on ${at}.`,
+      504,
+      { reason: 'no-answer' }
     )
   }
   const denied = /upload denied by peer: (.*)$/i.exec(msg)
-  if (denied)
-    return Object.assign(
-      new Error(
-        `${username} refused the file: ${scrub(denied[1] || 'no reason given', secrets).replace(/\.+$/, '')}.`
-      ),
-      { status: 502, reason: 'refused' }
+  if (denied) {
+    return httpErr(
+      `${username} refused the file: ${scrub(denied[1] || 'no reason given', secrets).replace(/\.+$/, '')}.`,
+      502,
+      { reason: 'refused' }
     )
-  if (/upload failed/i.test(msg))
-    return Object.assign(
-      new Error(`${username} could not send the file (upload failed on their side).`),
-      { status: 502, reason: 'refused' }
-    )
-  return Object.assign(new Error(scrub(msg || 'Soulseek request failed', secrets)), {
-    status: Number(err?.status) || 502,
+  }
+  if (/upload failed/i.test(msg)) {
+    return httpErr(`${username} could not send the file (upload failed on their side).`, 502, {
+      reason: 'refused'
+    })
+  }
+  return httpErr(scrub(msg || 'Soulseek request failed', secrets), Number(err?.status) || 502, {
     reason: 'error'
   })
 }
@@ -503,6 +515,9 @@ export function placeSingleTrack({
         .slice(0, 20)}`
     }
   }
+  let from = 'peer folder'
+  if (release) from = 'release'
+  else if (taggedAlbum || tags?.mbid || tags?.discogs) from = 'tags'
   return {
     // A release known only by its id still gets a folder of its own, never one shared with other unnamed albums.
     folder: formatAlbumDir({
@@ -517,31 +532,7 @@ export function placeSingleTrack({
     release: pin,
     albumTitle: [artist, album].filter(Boolean).join(' · ').slice(0, MAX_TITLE),
     trackTitle: title,
-    from: release ? 'release' : taggedAlbum || tags?.mbid || tags?.discogs ? 'tags' : 'peer folder'
-  }
-}
-
-function readHeadTags(filePath) {
-  let fd = -1
-  try {
-    fd = openSync(filePath, 'r')
-    const buf = b4a.alloc(Math.min(fstatSync(fd).size, TAG_READ_LIMIT))
-    let read = 0
-    while (read < buf.length) {
-      const n = readSync(fd, buf, read, buf.length - read, read)
-      if (n <= 0) break
-      read += n
-    }
-    return parseTags(read === buf.length ? buf : buf.subarray(0, read))
-  } catch {
-    return null
-  } finally {
-    if (fd >= 0) {
-      try {
-        closeSync(fd)
-        // ast-grep-ignore: js-no-empty-catch -- best-effort fd cleanup after reading tags
-      } catch {}
-    }
+    from
   }
 }
 
@@ -682,6 +673,77 @@ export function createSoulseekPlugin({
 
   const secrets = () => [creds.pass, creds.user].filter(Boolean)
   const configured = () => Boolean(creds.user && creds.pass)
+  async function requireConfigured() {
+    if (configured()) return
+    await ensureAddon()
+    throw httpErr('Soulseek is not configured', 400)
+  }
+  const probeAddon = () =>
+    ensureAddon().then(
+      () => onchange?.(),
+      logQuiet('soulseek addon probe failed:')
+    )
+  const runJobAsync = (id, clientArg, ctx) =>
+    executeJob(id, clientArg, ctx).catch(logQuiet(`soulseek job ${id} failed:`))
+  const runPlacingCleanup = (job, workDir) => {
+    if (job.partDir && removeStalePartDir(job.partDir, job.placing, workDir, saveJobs))
+      delete job.partDir
+    return finishPlacing(job, workDir)
+  }
+  const resetJobForRetry = (j) => {
+    Object.assign(j, {
+      status: 'queued',
+      phase: 'queued',
+      error: null,
+      speed: 0,
+      queuePlace: null,
+      progressAt: Date.now()
+    })
+    delete j.note
+  }
+  function makeJobRecord({
+    jobId,
+    callerId,
+    callerRelease,
+    rawTitle,
+    items,
+    peer,
+    status = 'queued',
+    phase = 'queued',
+    created = Date.now(),
+    file = '',
+    fileIndex = 1,
+    listenPort: lp = 0,
+    bytes = 0,
+    total = albumTotalOf(items),
+    error = null,
+    extra = null
+  }) {
+    return {
+      jobId,
+      id: callerId && ID.test(callerId) ? callerId : callerRelease,
+      title: rawTitle || peerFolderHint(items)?.album || 'Album download',
+      plugin: 'soulseek',
+      channel: true,
+      private: false,
+      status,
+      created,
+      peer,
+      file: file || basename(items[0].filename.replace(/\\/g, '/')),
+      fileIndex,
+      fileCount: items.length,
+      phase,
+      queuePlace: null,
+      speed: 0,
+      listenPort: lp,
+      bytes,
+      total,
+      error,
+      ...extra,
+      cancelled: false,
+      progressAt: Date.now()
+    }
+  }
 
   async function ensureAddon() {
     if (addonState === 'loaded') return addonMod
@@ -750,31 +812,25 @@ export function createSoulseekPlugin({
     clientCalls.delete(c)
     for (const reject of calls || []) {
       reject(
-        Object.assign(
-          new Error('The Soulseek connection closed before the request finished. Try again.'),
-          { status: 503, reason: SESSION_CLOSED }
-        )
+        httpErr('The Soulseek connection closed before the request finished. Try again.', 503, {
+          reason: SESSION_CLOSED
+        })
       )
     }
   }
 
   async function ensureLoggedIn() {
-    if (closed) throw Object.assign(new Error('Soulseek plugin is closed'), { status: 503 })
-    if (!configured())
-      throw Object.assign(new Error('Soulseek credentials are not configured'), { status: 400 })
+    if (closed) throw httpErr('Soulseek plugin is closed', 503)
+    if (!configured()) throw httpErr('Soulseek credentials are not configured', 400)
     const mod = await ensureAddon()
     if (!mod) {
       const detail = addonError ? ` (${addonError})` : ''
-      throw Object.assign(new Error(`Soulseek addon is unavailable on this platform${detail}`), {
-        status: 503
-      })
+      throw httpErr(`Soulseek addon is unavailable on this platform${detail}`, 503)
     }
     const { host, port } = parseServer(creds.server)
     const wantKey = `${host}:${port}\n${creds.user}\n${creds.pass}`
     if (client && clientKey !== wantKey) closeClient()
     if (!client) {
-      // The addon takes its share options from the environment when a client is made (its constructor has only
-      // `listenPort`), so the relay's settings are handed over there, overriding any env value the host set.
       process.env.PEARTUBE_SLSK_SHARE = slskShare ? '1' : '0'
       process.env.PEARTUBE_SLSK_SHARE_MAX_FILES = String(slskShareMaxFiles)
       client = new mod.Soulseek({ listenPort })
@@ -784,7 +840,6 @@ export function createSoulseekPlugin({
     const st = client.state()
     if (st?.connected && st?.logged_in) return client
     if (!loginPromise) {
-      // A login outlived by its client (closed on a settings change) must not close or clear the next one's.
       const c = client
       const pending = whileOpen(c, c.login(host, port, creds.user, creds.pass))
         .then((res) => {
@@ -794,10 +849,7 @@ export function createSoulseekPlugin({
         .catch((err) => {
           if (err?.reason === SESSION_CLOSED) throw err
           if (client === c) closeClient()
-          throw Object.assign(
-            new Error(scrub(err?.message || 'Soulseek login failed', secrets())),
-            { status: 502 }
-          )
+          throw httpErr(scrub(err?.message || 'Soulseek login failed', secrets()), 502)
         })
         .finally(() => {
           if (loginPromise === pending) loginPromise = null
@@ -808,12 +860,9 @@ export function createSoulseekPlugin({
   }
 
   async function search({ query, limit = SOULSEEK_SEARCH_CAP, timeoutMs = searchTimeoutMs } = {}) {
-    if (!configured()) {
-      await ensureAddon()
-      throw Object.assign(new Error('Soulseek is not configured'), { status: 400 })
-    }
+    await requireConfigured()
     const q = String(query || '').trim()
-    if (!q) throw Object.assign(new Error('query is required'), { status: 400 })
+    if (!q) throw httpErr('query is required', 400)
     const c = await ensureLoggedIn()
     const cap =
       Number.isFinite(Number(limit)) && Number(limit) > 0
@@ -828,9 +877,7 @@ export function createSoulseekPlugin({
       hits = await whileOpen(c, c.search(q, waitMs))
     } catch (err) {
       if (err?.reason === SESSION_CLOSED) throw err
-      throw Object.assign(new Error(scrub(err?.message || 'Soulseek search failed', secrets())), {
-        status: 502
-      })
+      throw httpErr(scrub(err?.message || 'Soulseek search failed', secrets()), 502)
     }
     const candidates = normalizeSoulseekCandidates(hits, cap)
     remember(candidates)
@@ -869,14 +916,10 @@ export function createSoulseekPlugin({
     lastInboundFailure = Date.now()
   }
 
-  // A peer's shared media, cached per username for BROWSE_TTL_MS (a concurrent second call shares the same request).
   async function browse({ username, refresh = false } = {}) {
-    if (!configured()) {
-      await ensureAddon()
-      throw Object.assign(new Error('Soulseek is not configured'), { status: 400 })
-    }
+    await requireConfigured()
     const user = String(username || '').trim()
-    if (!user) throw Object.assign(new Error('username is required'), { status: 400 })
+    if (!user) throw httpErr('username is required', 400)
     const hit = browseCache.get(user)
     if (hit && !refresh && Date.now() - hit.at < BROWSE_TTL_MS) {
       const res = await hit.promise
@@ -1043,62 +1086,40 @@ export function createSoulseekPlugin({
       if (status !== 'done' && existsSync(workDir)) {
         const seenNames = new Set()
         for (let i = 0; i < entry.items.length; i++) {
-          const item = entry.items[i]
-          let destName = item.base
-          if (seenNames.has(destName.toLowerCase())) {
-            const ext = extname(destName)
-            destName = `${String(i + 1).padStart(2, '0')} - ${basename(destName, ext)}${ext}`
-          }
+          const destName = uniqueDestName(entry.items[i].base, i, seenNames)
           seenNames.add(destName.toLowerCase())
-          const dest = join(workDir, destName)
-          try {
-            diskBytes += statSync(dest).size || 0
-          } catch {
-            // ast-grep-ignore: js-no-empty-catch -- incomplete track falls back to .part length
-            diskBytes += partLen(dest)
-          }
+          diskBytes += statSizeOrPart(join(workDir, destName))
         }
       }
       const bytes =
         status === 'done' ? Number(entry.bytes) || 0 : Math.max(diskBytes, Number(entry.bytes) || 0)
       const items = entry.items
-      const albumTotal = items.every((f) => f.size > 0)
-        ? items.reduce((sum, f) => sum + f.size, 0)
-        : null
-      const callerId = entry.request.callerId || ''
-      const callerRelease = entry.request.callerRelease || null
-      const rawTitle = entry.request.rawTitle || ''
       let phase = 'queued'
       if (status === 'failed') phase = 'failed'
       else if (status === 'done') phase = 'completed'
-      const job = {
+      const job = makeJobRecord({
         jobId: entry.id,
-        id: callerId && ID.test(callerId) ? callerId : callerRelease,
-        title: rawTitle || peerFolderHint(items)?.album || 'Album download',
-        plugin: 'soulseek',
-        channel: true,
-        private: false,
-        status,
-        created: Number(entry.created) || now,
+        callerId: entry.request.callerId || '',
+        callerRelease: entry.request.callerRelease || null,
+        rawTitle: entry.request.rawTitle || '',
+        items,
         peer: entry.request.username,
-        file: entry.file || basename(items[0].filename.replace(/\\/g, '/')),
-        fileIndex: Math.max(1, Math.min(Number(entry.fileIndex) || 1, items.length)),
-        fileCount: items.length,
+        status,
         phase,
-        queuePlace: null,
-        speed: 0,
-        listenPort: 0,
+        created: Number(entry.created) || now,
+        file: entry.file || '',
+        fileIndex: Math.max(1, Math.min(Number(entry.fileIndex) || 1, items.length)),
         bytes,
-        total: entry.total ?? albumTotal,
+        total: entry.total ?? albumTotalOf(items),
         error,
-        ...(entry.note ? { note: entry.note } : {}),
-        ...(saved ? { saved: true } : {}),
-        ...(placing ? { placing } : {}),
-        ...(partDir ? { partDir } : {}),
-        ...(status === 'done' ? { size: bytes, sha256s: [] } : {}),
-        cancelled: false,
-        progressAt: now
-      }
+        extra: {
+          ...(entry.note ? { note: entry.note } : {}),
+          ...(saved ? { saved: true } : {}),
+          ...(placing ? { placing } : {}),
+          ...(partDir ? { partDir } : {}),
+          ...(status === 'done' ? { size: bytes, sha256s: [] } : {})
+        }
+      })
       jobs.set(entry.id, job)
       jobMeta.set(entry.id, {
         request: entry.request,
@@ -1112,13 +1133,12 @@ export function createSoulseekPlugin({
     }
     for (const [id, job] of jobs) {
       const { workDir } = jobMeta.get(id)
-      // The temp folder that a stopped placement left goes before the placement is tried again. Its record stays while
-      // the folder does not go (the drive is offline or read-only): it is the only way to find the copy that a stopped
-      // move left there.
-      if (job.partDir && removeStalePartDir(job.partDir, job.placing, workDir, saveJobs))
-        delete job.partDir
-      if (!job.placing) continue
-      const unplaced = finishPlacing(job, workDir)
+      if (!job.placing) {
+        if (job.partDir && removeStalePartDir(job.partDir, job.placing, workDir, saveJobs))
+          delete job.partDir
+        continue
+      }
+      const unplaced = runPlacingCleanup(job, workDir)
       if (unplaced) job.error = placingError(unplaced)
     }
     if (jobs.size > 0) saveJobs()
@@ -1507,8 +1527,6 @@ export function createSoulseekPlugin({
     if (!job || !meta) throw new Error('Job not found')
     const { request, items, workDir } = meta
     const { username, callerId, callerRelease, rawTitle, callerTrack } = request
-    const albumTotal = () =>
-      items.every((f) => f.size > 0) ? items.reduce((sum, f) => sum + f.size, 0) : null
     mkdirSync(workDir, { recursive: true, mode: 0o700 })
 
     const downloadAttempt = (activeClient, item, tmpDest, onProgress) =>
@@ -1627,11 +1645,7 @@ export function createSoulseekPlugin({
         if (closed || job.cancelled) throw new Error('Cancelled')
         const item = items[i]
         const usedNames = new Set(downloaded.map((d) => d.name.toLowerCase()))
-        let destName = item.base
-        if (usedNames.has(destName.toLowerCase())) {
-          const ext = extname(destName)
-          destName = `${String(i + 1).padStart(2, '0')} - ${basename(destName, ext)}${ext}`
-        }
+        const destName = uniqueDestName(item.base, i, usedNames)
         const tmpDest = join(workDir, destName)
 
         const existingSize = persistJobs
@@ -1667,7 +1681,7 @@ export function createSoulseekPlugin({
           const tot = Number(prog?.total) || 0
           if (tot > item.size) {
             item.size = tot
-            const t = albumTotal()
+            const t = albumTotalOf(items)
             if (t != null) job.total = Math.max(job.total || 0, t)
           }
           const statusChanged = job.phase !== phase
@@ -1965,12 +1979,9 @@ export function createSoulseekPlugin({
   }
 
   async function mirror(payload = {}, ctx) {
-    if (!configured()) {
-      await ensureAddon()
-      throw Object.assign(new Error('Soulseek is not configured'), { status: 400 })
-    }
+    await requireConfigured()
     const username = String(payload.username || '').trim()
-    if (!username) throw Object.assign(new Error('username is required'), { status: 400 })
+    if (!username) throw httpErr('username is required', 400)
     const rawFiles = Array.isArray(payload.files) ? payload.files : []
     const items = []
     for (const entry of rawFiles) {
@@ -1990,47 +2001,25 @@ export function createSoulseekPlugin({
           : known?.size || 0
       items.push({ filename, base: safeSegment(base, 'track.flac'), size })
     }
-    if (!items.length)
-      throw Object.assign(new Error('files must list at least one audio file'), { status: 400 })
+    if (!items.length) throw httpErr('files must list at least one audio file', 400)
 
     const c = await ensureLoggedIn()
     const callerId = typeof payload.id === 'string' ? payload.id.trim().toLowerCase() : ''
     const callerRelease = parseRelease(callerId) || parseRelease(payload.releaseId)
     const rawTitle =
       typeof payload.title === 'string' ? payload.title.trim().slice(0, MAX_TITLE) : ''
-    // A caller that names the track (`mb:<release>:s01e05`) gives its number to a lone file with none of its own.
     const callerTrack = Number(/:s\d{2}e(\d{2,3})$/.exec(callerId)?.[1]) || null
 
     const jobId = randomUUID()
-    // The album's size once every file's size is known (from the caller, an earlier search or browse, or the peer as
-    // each transfer starts); null until then, so a percentage is never computed against a partial sum.
-    const albumTotal = () =>
-      items.every((f) => f.size > 0) ? items.reduce((sum, f) => sum + f.size, 0) : null
-    const job = {
+    const job = makeJobRecord({
       jobId,
-      id: callerId && ID.test(callerId) ? callerId : callerRelease,
-      title: rawTitle || peerFolderHint(items)?.album || 'Album download',
-      plugin: 'soulseek',
-      channel: true,
-      private: false,
-      // 'queued' (waiting on the peer) | 'transferring' | 'announcing' | 'done' | 'failed' | 'cancelled'
-      status: 'queued',
-      created: Date.now(),
+      callerId,
+      callerRelease,
+      rawTitle,
+      items,
       peer: username,
-      file: basename(items[0].filename.replace(/\\/g, '/')),
-      fileIndex: 1,
-      fileCount: items.length,
-      // The addon's transfer phase: 'queued' | 'connecting' | 'transferring' | 'completed' | 'failed' | 'cancelled'
-      phase: 'queued',
-      queuePlace: null,
-      speed: 0,
-      listenPort: advertisedPort(),
-      bytes: 0,
-      total: albumTotal(),
-      error: null,
-      cancelled: false,
-      progressAt: Date.now()
-    }
+      listenPort: advertisedPort()
+    })
     if (ctx) hostCtx = ctx
     trimJobs()
     jobs.set(jobId, job)
@@ -2049,12 +2038,8 @@ export function createSoulseekPlugin({
 
     mkdirSync(workDir, { recursive: true, mode: 0o700 })
 
-    const runDownload = () => executeJob(jobId, c, ctx)
-
-    if (payload.wait === true) {
-      return runDownload()
-    }
-    runDownload().catch(() => {})
+    if (payload.wait === true) return executeJob(jobId, c, ctx)
+    runJobAsync(jobId, c, ctx)
     return { queued: true, job: publicSlskJob(job) }
   }
 
@@ -2123,12 +2108,7 @@ export function createSoulseekPlugin({
     const j = jobs.get(jobId)
     if (!j) return null
     const meta = jobMeta.get(jobId)
-    // Cancel works until this album's own import starts: while it waits for another import, nothing is placed yet.
-    if (
-      j.status === 'queued' ||
-      j.status === 'transferring' ||
-      (j.status === 'announcing' && j.phase === 'waiting')
-    ) {
+    if (isCancelableStatus(j)) {
       j.cancelled = true
       j.status = 'cancelled'
       notifyWake()
@@ -2138,12 +2118,8 @@ export function createSoulseekPlugin({
       return publicSlskJob(j)
     }
     if (j.status !== 'announcing') {
-      // A job with files not yet placed holds the only full copy: it goes only once the moves succeed.
       if (j.placing && meta) {
-        // A temp folder that a restart could not remove goes first: its part copy can take the room that the moves
-        // need.
-        if (removeStalePartDir(j.partDir, j.placing, meta.workDir, saveJobs)) delete j.partDir
-        const failure = finishPlacing(j, meta.workDir)
+        const failure = runPlacingCleanup(j, meta.workDir)
         if (failure) {
           j.error = placingError(failure)
           saveJobs()
@@ -2168,12 +2144,9 @@ export function createSoulseekPlugin({
     const meta = jobMeta.get(jobId)
     if (!j || !meta) return null
     if (j.status !== 'failed' || meta.activeRunner) return publicSlskJob(j)
-    // A saved job holds its downloads: a retry finishes their moves into the import folder and never downloads again.
     if (j.saved) {
       if (!j.placing) return publicSlskJob(j)
-      // A temp folder that a restart could not remove goes first: its part copy can take the room that the moves need.
-      if (removeStalePartDir(j.partDir, j.placing, meta.workDir, saveJobs)) delete j.partDir
-      const failure = finishPlacing(j, meta.workDir)
+      const failure = runPlacingCleanup(j, meta.workDir)
       j.error = failure
         ? placingError(failure)
         : 'The files are in the import folder. The next import adds them.'
@@ -2181,21 +2154,13 @@ export function createSoulseekPlugin({
       onchange?.()
       return publicSlskJob(j)
     }
-    Object.assign(j, {
-      status: 'queued',
-      phase: 'queued',
-      error: null,
-      cancelled: false,
-      speed: 0,
-      queuePlace: null,
-      progressAt: Date.now()
-    })
-    delete j.note
+    resetJobForRetry(j)
+    j.cancelled = false
     meta.transientFailure = false
     meta.autoResumes = 0
     saveJobs()
     onchange?.()
-    executeJob(jobId, null, ctx || hostCtx).catch(() => {})
+    runJobAsync(jobId, null, ctx || hostCtx)
     return publicSlskJob(j)
   }
 
@@ -2208,7 +2173,7 @@ export function createSoulseekPlugin({
       if (!meta || meta.activeRunner || j.cancelled || j.status !== 'queued') continue
       j.progressAt = Date.now()
       started = true
-      executeJob(id, null, ctx || hostCtx).catch(() => {})
+      runJobAsync(id, null, ctx || hostCtx)
     }
     if (started) onchange?.()
   }
@@ -2226,25 +2191,16 @@ export function createSoulseekPlugin({
         active++
         continue
       }
-      // A saved album is imported by the next scan; resuming it would download and place it a second time.
       if (j.saved) continue
       const resumeQueued = j.status === 'queued'
       const resumeTransient =
         j.status === 'failed' && meta.transientFailure && meta.autoResumes < MAX_AUTO_WAKE_RESUMES
       if (resumeQueued || resumeTransient) {
         if (resumeTransient) meta.autoResumes++
-        Object.assign(j, {
-          status: 'queued',
-          phase: 'queued',
-          error: null,
-          speed: 0,
-          queuePlace: null,
-          progressAt: Date.now()
-        })
-        delete j.note
+        resetJobForRetry(j)
         active++
         started = true
-        executeJob(id, null, ctx || hostCtx).catch(() => {})
+        runJobAsync(id, null, ctx || hostCtx)
       }
     }
     if (started) {
@@ -2273,14 +2229,7 @@ export function createSoulseekPlugin({
     }
     if (changed) {
       closeClient()
-      if (configured() && addonState === 'unloaded') {
-        ensureAddon().then(
-          () => {
-            onchange?.()
-          },
-          () => {}
-        )
-      }
+      if (configured() && addonState === 'unloaded') probeAddon()
       onchange?.()
       if (persistJobs) wakeJobs(hostCtx)
     }
@@ -2330,23 +2279,15 @@ export function createSoulseekPlugin({
     closed = true
     for (const j of jobs.values()) {
       if (persistJobs) {
-        if (
-          j.status === 'queued' ||
-          j.status === 'transferring' ||
-          (j.status === 'announcing' && j.phase === 'waiting')
-        ) {
+        if (isCancelableStatus(j)) {
           j.status = 'queued'
           j.phase = 'queued'
           j.speed = 0
           j.queuePlace = null
         }
-      } else {
-        if (j.status === 'queued' || j.status === 'transferring') j.cancelled = true
-        // A mirror waiting for another import has placed nothing: closing ends it as a cancel, not as a failure.
-        if (j.status === 'announcing' && j.phase === 'waiting') {
-          j.cancelled = true
-          j.status = 'cancelled'
-        }
+      } else if (isCancelableStatus(j)) {
+        j.cancelled = true
+        if (j.status === 'announcing') j.status = 'cancelled'
       }
     }
     notifyWake()
@@ -2355,15 +2296,7 @@ export function createSoulseekPlugin({
   }
 
   if (persistJobs) loadPersistedJobs()
-  // Probe addon availability lazily when configured so /v1/plugins stays unconfigured-inert when credentials are empty,
-  // and reports `unavailable` when configured on a platform without a prebuild.
-  if (configured())
-    ensureAddon().then(
-      () => {
-        onchange?.()
-      },
-      () => {}
-    )
+  if (configured()) probeAddon()
 
   return {
     name: 'soulseek',

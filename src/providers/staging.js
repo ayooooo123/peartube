@@ -1,8 +1,39 @@
 // What every source provider shares about the staging (import) folder: how an album folder is named and pinned, and
 // how the files a relay put there itself are told from the owner's.
-import { existsSync, readdirSync } from 'node:fs'
+import { closeSync, existsSync, fstatSync, openSync, readSync, readdirSync } from 'node:fs'
 import { basename, extname, join } from 'node:path'
+import b4a from 'b4a'
 import { readJsonState, writeJsonState } from '../state-file.js'
+import { parseTags } from '../tags.js'
+import { logger } from '#logger'
+
+const TAG_READ_LIMIT = 1024 * 1024
+
+export function readHeadTags(filePath) {
+  let fd = -1
+  try {
+    fd = openSync(filePath, 'r')
+    const buf = b4a.alloc(Math.min(fstatSync(fd).size, TAG_READ_LIMIT))
+    let read = 0
+    while (read < buf.length) {
+      const n = readSync(fd, buf, read, buf.length - read, read)
+      if (n <= 0) break
+      read += n
+    }
+    return parseTags(read === buf.length ? buf : buf.subarray(0, read))
+  } catch (err) {
+    logger.debug('staging readHeadTags failed:', err?.message || err)
+    return null
+  } finally {
+    if (fd >= 0) {
+      try {
+        closeSync(fd)
+      } catch (err) {
+        logger.debug('staging tag fd close failed:', err?.message || err)
+      }
+    }
+  }
+}
 
 // A mirror told which album it fills pins its folder to that release in this dot file (skipped by the media walk);
 // the importer then announces every file in the folder under it, whatever the files' tags say. Source bytes are never
@@ -106,7 +137,10 @@ export function clipBytes(s, max) {
   let out = ''
   for (const ch of s) {
     const cp = ch.codePointAt(0)
-    bytes += cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4
+    if (cp <= 0x7f) bytes += 1
+    else if (cp <= 0x7ff) bytes += 2
+    else if (cp <= 0xffff) bytes += 3
+    else bytes += 4
     if (bytes > max) break
     out += ch
   }

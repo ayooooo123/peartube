@@ -20,25 +20,12 @@ use parking_lot::RwLock;
 use slotmap::SlotMap;
 
 pub use async_context::*;
-#[cfg(feature = "bench-support")]
-pub use bench_context::{
-    BenchAppContext, BenchMeasurement, BenchReport, BenchWindowContext, CountingAllocator,
-    MetricReport, bench_platform,
-};
 use collections::{FxHashMap, FxHashSet, HashMap, TypeIdHashMap, TypeIdHashSet, VecDeque};
 pub use context::*;
 pub use entity_map::*;
 use gpui_util::{ResultExt, debug_panic};
-#[cfg(any(test, feature = "test-support"))]
-pub use headless_app_context::*;
 use http_client::{HttpClient, Url};
 use smallvec::SmallVec;
-#[cfg(any(test, feature = "test-support"))]
-pub use test_app::*;
-#[cfg(any(test, feature = "test-support"))]
-pub use test_context::*;
-#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
-pub use visual_test_context::*;
 
 #[cfg(any(feature = "inspector", debug_assertions))]
 use crate::InspectorElementRegistry;
@@ -61,18 +48,8 @@ use crate::{
 };
 
 mod async_context;
-#[cfg(feature = "bench-support")]
-mod bench_context;
 mod context;
 mod entity_map;
-#[cfg(any(test, feature = "test-support"))]
-mod headless_app_context;
-#[cfg(any(test, feature = "test-support"))]
-mod test_app;
-#[cfg(any(test, feature = "test-support"))]
-mod test_context;
-#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
-mod visual_test_context;
 
 /// The duration for which native applications wait for futures returned from
 /// [Context::on_app_quit] before fully quitting.
@@ -3584,165 +3561,5 @@ impl<'a, T> Drop for GpuiBorrow<'a, T> {
         self.app.notify(lease.id);
         self.app.entities.end_lease(lease);
         self.app.finish_update();
-    }
-}
-
-#[cfg(test)]
-mod test {
-    use std::{
-        cell::{Cell, RefCell},
-        ffi::OsString,
-        path::PathBuf,
-        rc::Rc,
-    };
-
-    #[cfg(unix)]
-    use std::os::unix::ffi::OsStringExt;
-
-    use crate::{
-        AppContext, Context, Empty, FallbackFontClass, IntoElement, MissingGlyph, Render,
-        TestAppContext, Window,
-    };
-
-    struct RenderCounter(Rc<Cell<usize>>);
-
-    impl Render for RenderCounter {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            self.0.set(self.0.get() + 1);
-            Empty
-        }
-    }
-
-    #[gpui::test]
-    fn async_app_refresh_flushes_refresh_effect(cx: &mut TestAppContext) {
-        let render_count = Rc::new(Cell::new(0));
-
-        let _window = cx.add_window({
-            let render_count = render_count.clone();
-            move |_, _| RenderCounter(render_count)
-        });
-
-        cx.run_until_parked();
-        let render_count_before_refresh = render_count.get();
-
-        cx.to_async().refresh();
-
-        assert_eq!(render_count.get(), render_count_before_refresh + 1);
-    }
-
-    #[gpui::test]
-    fn missing_glyph_callbacks_follow_subscription_lifetime(cx: &mut TestAppContext) {
-        let observed = Rc::new(RefCell::new(Vec::new()));
-        let subscription = cx.update(|cx| {
-            let observed = observed.clone();
-            cx.on_missing_glyphs(move |missing_glyphs, _| {
-                observed.borrow_mut().extend_from_slice(missing_glyphs);
-            })
-        });
-        cx.update(|cx| {
-            cx.text_system()
-                .report_missing_glyphs_in_test(vec![missing_glyph("active")]);
-        });
-        cx.run_until_parked();
-        assert_eq!(observed.borrow().as_slice(), &[missing_glyph("active")]);
-
-        let second_observed = Rc::new(RefCell::new(Vec::new()));
-        let second_subscription = cx.update(|cx| {
-            let second_observed = second_observed.clone();
-            cx.on_missing_glyphs(move |missing_glyphs, _| {
-                second_observed
-                    .borrow_mut()
-                    .extend_from_slice(missing_glyphs);
-            })
-        });
-        cx.update(|cx| {
-            cx.text_system()
-                .report_missing_glyphs_in_test(vec![missing_glyph("replacement")]);
-        });
-        cx.run_until_parked();
-        assert_eq!(observed.borrow().as_slice(), &[missing_glyph("active")]);
-        assert_eq!(
-            second_observed.borrow().as_slice(),
-            &[missing_glyph("replacement")]
-        );
-
-        drop(subscription);
-        cx.update(|cx| {
-            cx.text_system()
-                .report_missing_glyphs_in_test(vec![missing_glyph("after old drop")]);
-        });
-        cx.run_until_parked();
-        assert_eq!(
-            second_observed.borrow().as_slice(),
-            &[
-                missing_glyph("replacement"),
-                missing_glyph("after old drop")
-            ]
-        );
-
-        drop(second_subscription);
-        cx.update(|cx| {
-            cx.text_system()
-                .report_missing_glyphs_in_test(vec![missing_glyph("inactive")]);
-        });
-        cx.run_until_parked();
-        assert_eq!(second_observed.borrow().len(), 2);
-    }
-
-    #[test]
-    fn test_gpui_borrow() {
-        let cx = TestAppContext::single();
-        let observation_count = Rc::new(RefCell::new(0));
-
-        let state = cx.update(|cx| {
-            let state = cx.new(|_| false);
-            cx.observe(&state, {
-                let observation_count = observation_count.clone();
-                move |_, _| {
-                    let mut count = observation_count.borrow_mut();
-                    *count += 1;
-                }
-            })
-            .detach();
-
-            state
-        });
-
-        cx.update(|cx| {
-            // Calling this like this so that we don't clobber the borrow_mut above
-            *std::borrow::BorrowMut::borrow_mut(&mut state.as_mut(cx)) = true;
-        });
-
-        cx.update(|cx| {
-            state.write(cx, false);
-        });
-
-        assert_eq!(*observation_count.borrow(), 2);
-    }
-
-    #[gpui::test]
-    async fn test_restart_preserves_path_and_arguments(cx: &mut TestAppContext) {
-        #[cfg(unix)]
-        let user_data_dir = OsString::from_vec(b"/tmp/zed data/\xff".to_vec());
-        #[cfg(not(unix))]
-        let user_data_dir = OsString::from("C:\\zed data");
-        let arguments = vec![OsString::from("--user-data-dir"), user_data_dir];
-        let restart_path = PathBuf::from("updated-zed");
-        let _application =
-            super::Application(cx.app.clone()).with_restart_arguments(arguments.clone());
-        let restart = cx.expect_restart();
-
-        cx.update(|cx| {
-            cx.set_restart_path(restart_path.clone());
-            cx.restart();
-        });
-
-        let (path, restart_arguments) = restart.await.expect("restart was not requested");
-        assert_eq!(path, Some(restart_path));
-        assert_eq!(restart_arguments, arguments);
-    }
-
-    fn missing_glyph(grapheme: &'static str) -> MissingGlyph {
-        MissingGlyph::new(grapheme.into(), FallbackFontClass::Proportional)
     }
 }

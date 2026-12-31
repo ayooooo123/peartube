@@ -16,8 +16,6 @@ mod bounds_tree;
 mod color;
 /// The default colors used by GPUI.
 pub mod colors;
-#[cfg(feature = "profiler")]
-mod debug_overlay;
 mod element;
 mod elements;
 mod executor;
@@ -36,22 +34,7 @@ mod platform;
 pub mod prelude;
 /// Profiling utilities for task, frame, and thread performance tracking.
 pub mod profiler;
-#[cfg(any(
-    test,
-    target_os = "windows",
-    target_os = "linux",
-    target_family = "wasm",
-    feature = "test-support",
-    feature = "bench-support"
-))]
-#[expect(missing_docs)]
-pub mod queue;
-/// A seeded, mutable element tree for benchmarks and tests of GPUI rendering.
-#[cfg(any(test, feature = "bench-support"))]
-pub mod randomized_element_tree;
 mod scene;
-#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-mod seeds;
 mod shared_uri;
 mod spring;
 mod style;
@@ -60,8 +43,6 @@ mod subscription;
 mod svg_renderer;
 mod tab_stop;
 mod taffy;
-#[cfg(any(test, feature = "test-support"))]
-pub mod test;
 mod text_system;
 mod util;
 mod view;
@@ -69,13 +50,6 @@ mod window;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use proptest;
-#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-pub use seeds::calculate_seeds;
-
-#[cfg(doc)]
-pub mod _accessibility;
-#[cfg(doc)]
-pub mod _ownership_and_data_flow;
 
 /// Do not touch, here be dragons for use by gpui_macros and such.
 #[doc(hidden)]
@@ -105,8 +79,6 @@ pub use asset_cache::*;
 pub use assets::*;
 pub use color::*;
 pub use ctor::ctor;
-#[cfg(feature = "profiler")]
-pub use debug_overlay::*;
 pub use element::*;
 pub use elements::*;
 pub use executor::*;
@@ -194,8 +166,6 @@ pub use keymap::*;
 pub use path_builder::*;
 pub use platform::*;
 pub use profiler::*;
-#[cfg(any(target_os = "windows", target_os = "linux", target_family = "wasm"))]
-pub use queue::{PriorityQueueReceiver, PriorityQueueSender};
 pub use refineable::*;
 pub use scene::*;
 pub use shared_uri::*;
@@ -207,8 +177,6 @@ pub use svg_renderer::*;
 pub(crate) use tab_stop::*;
 use taffy::TaffyLayoutEngine;
 pub use taffy::{AvailableSpace, LayoutId};
-#[cfg(any(test, feature = "test-support"))]
-pub use test::*;
 pub use text_system::*;
 pub use util::{FutureExt, Timeout};
 pub use view::*;

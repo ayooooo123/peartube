@@ -424,6 +424,10 @@ final class AppModel: ObservableObject {
     private var furthestSaved = Date.distantPast
     /// Seals furthest positions at rest while a vault is set up; present only between a biometric unlock and a lock.
     private var furthestSealKey: SymmetricKey?
+    /// Whether this unlock has merged what the sealed file holds. Until then nothing is written to that file.
+    private var sealedFurthestMerged = false
+    private var sealedRecentsMerged = false
+    private static let sealedRecentsFile = "recent-watches.sealed"
     private var evidenceSaved = Date.distantPast
     private var tickCount = 0
     private var applyingRemoteAccountSync = false
@@ -435,6 +439,11 @@ final class AppModel: ObservableObject {
     private var lastAppliedNetworkSignature = ""
     private var appliedAccessKeyIDs: Set<String> = []
     private var vaultMigrationCompleted = false
+    private var vaultMigration: Task<Void, Never>?
+    /// Set once the account holds the follows and relays of `settings.json`. Until then that file keeps its own.
+    private var followsInAccount = false
+    /// From the moment local data is left behind until the new account opens: the lists still come from the old one.
+    private var leavingAccount = false
     /// Changes with each Play of the user or the queue, and when playback closes. The answer of a request counts only
     /// while this is still the identity that `beginPlayRequest` gave it.
     private var playRequest = UUID()
@@ -483,7 +492,15 @@ final class AppModel: ObservableObject {
     }
 
     private func saveSettingsToDisk(_ target: Settings? = nil) throws {
-        let value = (target ?? settings).forDisk(vaultConfigured: vault.configured)
+        var value = (target ?? settings).forDisk(vaultConfigured: vault.configured)
+        let onDisk = storage?.read("settings.json", empty: Settings())
+        // A file that does not read is not written over without a copy.
+        if onDisk == nil { try storage?.keepCopy("settings.json") }
+        if vault.configured, !followsInAccount, let onDisk {
+            value.sources = onDisk.sources
+            value.relayThrough = onDisk.relayThrough
+            value.bootstrap = onDisk.bootstrap
+        }
         try storage?.save(value, name: "settings.json")
     }
 
@@ -497,9 +514,6 @@ final class AppModel: ObservableObject {
         becauseYouWatchedTask?.cancel()
         furthestPositions = [:]
         furthestSealKey = nil
-        if vault.configured {
-            storage?.remove("recent-watches.json")
-        }
         visitedShelves = []
         discoverCreators = []
         discoverFeed = nil
@@ -701,11 +715,13 @@ final class AppModel: ObservableObject {
             await current.value
             if masterSeed == nil && transientMnemonic == nil { return }
         }
-        let task = Task { await runStart(masterSeed: masterSeed, transientMnemonic: transientMnemonic) }
+        let task = Task {
+            await runStart(masterSeed: masterSeed, transientMnemonic: transientMnemonic)
+        }
         node = .starting(task)
         await task.value
     }
-    private func runStart(masterSeed: String? = nil, transientMnemonic: String? = nil) async {
+    private func runStart(masterSeed: String?, transientMnemonic: String?) async {
         defer { writeEvidence(force: true) }
         guard let worker, let storage else { node = .idle; return }
         while true {
@@ -722,6 +738,7 @@ final class AppModel: ObservableObject {
                     masterSeed: masterSeed
                 )
                 if let reason = worker.closeReason { throw WorkerError(message: reason) }
+                leavingAccount = false
                 break
             } catch {
                 if worker.isClosed && workerRestartsLeft > 0 { continue }
@@ -741,9 +758,7 @@ final class AppModel: ObservableObject {
         if vault.configured && vault.locked {
             clearInMemoryPersonalState()
         } else {
-            if vault.configured {
-                await migrateLocalStateToAccountStoreIfNeeded()
-            }
+            await migrateLocalStateToAccountStoreIfNeeded()
             await pullAccountSync()
         }
     }
@@ -754,7 +769,7 @@ final class AppModel: ObservableObject {
             var sanitized = next
             sanitized.mnemonic = ""
             try saveSettingsToDisk(sanitized)
-            recordProgress(force: true); clearVideoQueueState(); clearActiveExternalPlayback(); player.close(); music.stop()
+            recordProgress(force: true); clearVideoQueueState(); clearActiveExternalPlayback(); player.close(); music.stop(byPerson: false)
             settings = sanitized; entries = []; status = [:]; downBpsHistory = []; upBpsHistory = []; sourceFilter = ""; showSettings = false
             if sanitized.configured || sanitized.hasSources { markOnboardingCompleted() }
             workerRestartsLeft = Self.workerRestartLimit
@@ -800,7 +815,7 @@ final class AppModel: ObservableObject {
             Task { await pullAccountSync() }
         case "pair":
             pairStatus = PairStatus(event.object("pair"))
-        case "sources":
+        case "sources" where !leavingAccount:
             settings.sources = event.objects("sources").map(SourceSpec.init)
             do { try saveSettingsToDisk(settings) } catch { self.error = error.localizedDescription }
             Task { await refresh() }
@@ -1865,40 +1880,74 @@ final class AppModel: ObservableObject {
         if !vault.configured {
             try? storage.save(furthestPositions, name: "furthest-positions.json")
         } else if let key = furthestSealKey, !vault.locked {
-            try? writeSealedFurthest(SealedFurthest.seal(furthestPositions, key: key), storage: storage)
+            if !sealedFurthestMerged { loadSealedFurthest() }
+            if sealedFurthestMerged {
+                try? storage.writeSealed(SealedFurthest.seal(furthestPositions, key: key), name: SealedFurthest.fileName)
+            }
         } else {
             return
         }
         furthestSaved = Date()
     }
 
-    private func writeSealedFurthest(_ sealed: Data, storage: AppStorage) throws {
-        try sealed.write(
-            to: storage.privateFiles.appendingPathComponent(SealedFurthest.fileName),
-            options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
-        )
+    /// The local half of an unlock. Not private: the tests have no biometric key to unlock with.
+    /// A file sealed under an earlier vault never opens with a new key, so a new vault sets it aside.
+    func openLocalSeals(vmkHex: String, newVault: Bool = false) {
+        furthestSealKey = SealedFurthest.key(vmkHex: vmkHex)
+        sealedFurthestMerged = false
+        sealedRecentsMerged = false
+        loadSealedFurthest()
+        loadSealedRecents()
+        if newVault {
+            if !sealedFurthestMerged { storage?.setAside(SealedFurthest.fileName); loadSealedFurthest() }
+            if !sealedRecentsMerged { storage?.setAside(Self.sealedRecentsFile); loadSealedRecents() }
+        }
+        if !sealedFurthestMerged || !sealedRecentsMerged {
+            NSLog("PearTube: a sealed file on this device does not open. It is kept and not written to.")
+        }
+        sealPlaintextFurthestIfNeeded()
+        sealPlaintextRecentsIfNeeded()
     }
 
-    /// Called after a biometric unlock: merge the sealed records into memory (the further position wins per key).
+    /// Merges the sealed records into memory (the further position wins per key).
     private func loadSealedFurthest() {
         guard let storage, let key = furthestSealKey,
-              let data = try? Data(contentsOf: storage.privateFiles.appendingPathComponent(SealedFurthest.fileName)),
-              let sealed = SealedFurthest.open(data, key: key) else { return }
+              let sealed = storage.readSealed(SealedFurthest.fileName, empty: [String: FurthestPosition](), key: key)
+        else { return }
         furthestPositions = SealedFurthest.merge(furthestPositions, sealed)
+        sealedFurthestMerged = true
     }
 
-    /// Moves a plaintext furthest-positions file under the vault-derived key. The plaintext file goes only after
-    /// its sealed replacement is on disk; with no key yet, or after a failed write, it stays for the next unlock.
-    private func sealPlaintextFurthestIfNeeded() {
-        guard let storage, vault.configured, !vault.locked,
-              FileManager.default.fileExists(atPath: storage.privateFiles.appendingPathComponent("furthest-positions.json").path)
+    private func loadSealedRecents() {
+        guard let storage, let key = furthestSealKey,
+              let sealed = storage.readSealed(Self.sealedRecentsFile, empty: [RecentWatchItem](), key: key)
         else { return }
-        let plaintext = storage.load("furthest-positions.json", fallback: [String: FurthestPosition]())
-        let result = SealedFurthest.migrate(furthestPositions, plaintext: plaintext, key: furthestSealKey) { data in
-            try writeSealedFurthest(data, storage: storage)
-        }
-        furthestPositions = result.store
-        if result.sealed { storage.remove("furthest-positions.json") }
+        recentWatches = RecentWatchLogic.merge(recentWatches, sealed)
+        sealedRecentsMerged = true
+    }
+
+    /// Moves a plaintext furthest-positions file under the vault-derived key. With no key yet, with a sealed file
+    /// that does not open, or after a failed write, the plaintext file stays for the next unlock.
+    private func sealPlaintextFurthestIfNeeded() {
+        guard let storage, vault.configured, !vault.locked, storage.exists("furthest-positions.json"),
+              let plaintext = storage.read("furthest-positions.json", empty: [String: FurthestPosition]())
+        else { return }
+        let key = sealedFurthestMerged ? furthestSealKey : nil
+        furthestPositions = SealedFurthest.migrate(furthestPositions, plaintext: plaintext, key: key) { data in
+            try storage.writeSealed(data, name: SealedFurthest.fileName, replacing: "furthest-positions.json")
+        }.store
+    }
+
+    /// The same for recent watches, which never sync either.
+    private func sealPlaintextRecentsIfNeeded() {
+        guard let storage, vault.configured, !vault.locked, storage.exists("recent-watches.json"),
+              let plaintext = storage.read("recent-watches.json", empty: [RecentWatchItem]())
+        else { return }
+        recentWatches = RecentWatchLogic.merge(recentWatches, plaintext)
+        guard sealedRecentsMerged, let key = furthestSealKey else { return }
+        try? storage.writeSealed(
+            SealedFurthest.seal(recentWatches, key: key), name: Self.sealedRecentsFile, replacing: "recent-watches.json"
+        )
     }
     func clearHistory() {
         let keys = Array(history.keys)
@@ -1912,9 +1961,11 @@ final class AppModel: ObservableObject {
         furthestPositions = [:]
         storage?.remove("furthest-positions.json")
         storage?.remove(SealedFurthest.fileName)
+        for file in storage?.leftFiles("watch-history.json") ?? [] { storage?.remove(file) }
         if vault.configured {
             storage?.remove("watch-history.json")
             storage?.remove("recent-watches.json")
+            storage?.remove(Self.sealedRecentsFile)
             Task {
                 for key in keys {
                     await syncAccountDelete(key: "watch:\(key)")
@@ -3860,8 +3911,16 @@ final class AppModel: ObservableObject {
     }
 
     private func persistRecentWatches(force: Bool) {
-        guard !vault.configured else { return }
         if force || Date().timeIntervalSince(recentWatchesSaved) > 5 {
+            if vault.configured {
+                guard let storage, let key = furthestSealKey, !vault.locked else { return }
+                if !sealedRecentsMerged { loadSealedRecents() }
+                if sealedRecentsMerged {
+                    try? storage.writeSealed(SealedFurthest.seal(recentWatches, key: key), name: Self.sealedRecentsFile)
+                }
+                recentWatchesSaved = Date()
+                return
+            }
             do {
                 try storage?.save(recentWatches, name: "recent-watches.json")
                 recentWatchesSaved = Date()
@@ -4578,6 +4637,12 @@ final class AppModel: ObservableObject {
             guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
             if !running { await start() }
             guard running else { throw AppFailure("The P2P worker has not started.") }
+            // Saving a key replaces the stored one, which a vault that is already there still needs.
+            let current = try await worker.vaultStatus()
+            guard VaultStatus.mayDropNewKey(current) else {
+                vault = VaultStatus(current)
+                throw AppFailure("This device already has a vault. Unlock it instead.")
+            }
             var vmkData = try VaultKeychain.generateVmkHexData()
             defer { VaultKeychain.zeroize(&vmkData) }
             guard let vmkHex = String(data: vmkData, encoding: .utf8), vmkHex.count == 64 else {
@@ -4591,15 +4656,14 @@ final class AppModel: ObservableObject {
                     "slotLabel": "\(UIDevice.current.name) (\(VaultKeychain.biometryLabel))"
                 ])
                 vault = VaultStatus(res.object("status"))
-                furthestSealKey = SealedFurthest.key(vmkHex: vmkHex)
-                sealPlaintextFurthestIfNeeded()
+                openLocalSeals(vmkHex: vmkHex, newVault: true)
             } catch {
-                VaultKeychain.deleteKey()
+                let after = try? await worker.vaultStatus()
+                if VaultStatus.mayDropNewKey(after) { VaultKeychain.deleteKey() }
                 throw error
             }
             settings.mnemonic = ""
-            vaultMigrationCompleted = false
-            await migrateLocalStateToAccountStoreIfNeeded()
+            await migrateLocalStateToAccountStoreIfNeeded(newAccount: true)
             notice = "Vault encrypted and protected with \(VaultKeychain.biometryLabel)"
             await refresh()
         } catch {
@@ -4628,9 +4692,7 @@ final class AppModel: ObservableObject {
             let res = try await worker.vaultUnlock(["vmkHex": vmkHex])
             pendingVaultLock = false
             vault = VaultStatus(res.object("status"))
-            furthestSealKey = SealedFurthest.key(vmkHex: vmkHex)
-            loadSealedFurthest()
-            sealPlaintextFurthestIfNeeded()
+            openLocalSeals(vmkHex: vmkHex)
             let pendingCount = res.objects("pending").count
             await migrateLocalStateToAccountStoreIfNeeded()
             await pullAccountSync()
@@ -4668,25 +4730,80 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Migrates local plaintext personal state into encrypted `account-store/`, deletes legacy
-    /// plaintext JSON files (`watch-history.json`, `visited-shelves.json`, `music-state.json`),
-    /// and rewrites stripped `settings.json` once the vault is configured and unlocked.
-    private func migrateLocalStateToAccountStoreIfNeeded() async {
-        guard running, vault.configured, !vault.locked, !vaultMigrationCompleted else { return }
-        guard let storage else { return }
+    /// Migrates local plaintext personal state into encrypted `account-store/` once the vault is configured and
+    /// unlocked. One run at a time; what a run could not finish, the next start or unlock does.
+    private func migrateLocalStateToAccountStoreIfNeeded(newAccount: Bool = false) async {
+        while let current = vaultMigration { await current.value }
+        if newAccount {
+            vaultMigrationCompleted = false
+            followsInAccount = false
+        }
+        guard running, !vault.locked, !vaultMigrationCompleted else { return }
+        let task = Task {
+            await takeBackLeftData()
+            if vault.configured { await migrateLocalStateToAccountStore() }
+            vaultMigration = nil
+        }
+        vaultMigration = task
+        await task.value
+    }
+
+    /// Brings back what the user left behind when this same account was replaced. Files of other accounts stay.
+    private func takeBackLeftData() async {
+        guard let storage, let owner = try? await worker?.accountSyncStatus().accountKey, owner.count == 64, running, !vault.locked else { return }
+        for file in storage.leftFiles("watch-history.json", owner: owner) {
+            guard var merged = storage.read("watch-history.json", empty: [String: WatchProgress]()),
+                  let left = storage.read(file, empty: [String: WatchProgress]()) else { continue }
+            merged.merge(left) { $0.updatedAt >= $1.updatedAt ? $0 : $1 }
+            guard (try? storage.saveReadingBack(merged, name: "watch-history.json")) != nil else { continue }
+            history.merge(merged) { $0.updatedAt >= $1.updatedAt ? $0 : $1 }
+            storage.remove(file)
+        }
+        // Only the newest queue comes back, the others stay aside. An empty queue does not count, however new it is.
+        let queues = storage.leftFiles("music-state.json", owner: owner)
+            .compactMap { file in storage.read(file, empty: PersistedMusicState()).map { (file: file, state: $0) } }
+            .filter { !$0.state.queueKeys.isEmpty }
+        if storage.read("music-state.json", empty: PersistedMusicState())?.queueKeys.isEmpty == true,
+           let (file, left) = queues.max(by: { $0.state.updatedAt < $1.state.updatedAt }),
+           (try? storage.saveReadingBack(left, name: "music-state.json")) != nil {
+            if !music.hasQueue { music.loadPersisted(left); music.restoreIfNeeded(catalog: catalog) }
+            storage.remove(file)
+        }
+        for file in storage.leftFiles("settings.json", owner: owner) {
+            guard let left = storage.read(file, empty: Settings()), var live = storage.read("settings.json", empty: Settings()) else { continue }
+            live.addLists(of: left)
+            guard (try? storage.saveReadingBack(live, name: "settings.json")) != nil else { continue }
+            followsInAccount = false
+            settings.addLists(of: left)
+            for spec in left.sources { _ = try? await worker?.request("addSource", spec.json) }
+            storage.remove(file)
+        }
+    }
+
+    /// Writes what the account lacks, reads the account back, and only then removes each legacy plaintext file
+    /// (`watch-history.json`, `visited-shelves.json`, `music-state.json`) and the lists in `settings.json`, if the
+    /// account holds all of it.
+    private func migrateLocalStateToAccountStore() async {
+        guard let storage, let worker,
+              let before = try? await accountRecords(worker), vault.configured, !vault.locked else { return }
+        var missing: [(key: String, value: [String: Any])] = []
 
         let ownChannel = status.string("channel").lowercased()
         let trackerKey = settings.tracker.lowercased()
-
-        for spec in settings.sources {
+        let diskSettings = storage.read("settings.json", empty: Settings())
+        var follows: [String: SourceSpec] = [:]
+        for spec in settings.sources + (diskSettings?.sources ?? []) {
             let key = spec.key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard key.count == 64, key != ownChannel, key != trackerKey else { continue }
-            await syncSourcePut(spec)
+            guard key.count == 64, key != ownChannel, key != trackerKey, follows[key] == nil else { continue }
+            follows[key] = spec
+        }
+        for (key, spec) in follows where !before.covers("source:\(key)") {
+            missing.append(("source:\(key)", sourcePayload(key: key, spec)))
         }
 
         var mergedHistory = history
-        let diskHistory = storage.load("watch-history.json", fallback: [String: WatchProgress]())
-        for (k, v) in diskHistory {
+        let diskHistory = storage.read("watch-history.json", empty: [String: WatchProgress]())
+        for (k, v) in diskHistory ?? [:] {
             if let existing = mergedHistory[k] {
                 if v.updatedAt > existing.updatedAt { mergedHistory[k] = v }
             } else {
@@ -4694,7 +4811,11 @@ final class AppModel: ObservableObject {
             }
         }
         history = mergedHistory
-        for (entryKey, progress) in mergedHistory where progress.positionMs > 0 {
+        func watchKey(_ entryKey: String) -> String {
+            "watch:\(entryKey.trimmingCharacters(in: .whitespacesAndNewlines))"
+        }
+        for (entryKey, progress) in mergedHistory
+        where progress.positionMs > 0 && !before.covers(watchKey(entryKey), updatedAt: progress.updatedAt) {
             let payload: [String: Any] = [
                 "key": entryKey,
                 "id": entryKey,
@@ -4702,44 +4823,92 @@ final class AppModel: ObservableObject {
                 "durationMs": progress.durationMs,
                 "updatedAt": progress.updatedAt
             ]
-            await syncAccountPut(key: "watch:\(entryKey)", value: payload)
+            missing.append((watchKey(entryKey), payload))
         }
 
         var mergedShelves = visitedShelves
-        let diskShelves = storage.load("visited-shelves.json", fallback: [VisitedShelf]())
-        for shelf in diskShelves {
+        let diskShelves = storage.read("visited-shelves.json", empty: [VisitedShelf]())
+        for shelf in diskShelves ?? [] {
             if !mergedShelves.contains(where: { $0.peer.caseInsensitiveCompare(shelf.peer) == .orderedSame }) {
                 mergedShelves.append(shelf)
             }
         }
         visitedShelves = mergedShelves
         for shelf in mergedShelves {
-            await syncVisitedShelfPut(shelf)
+            guard let (key, value) = shelfRecord(shelf), !before.covers(key, updatedAt: shelf.visitedAt) else { continue }
+            missing.append((key, value))
         }
 
-        let diskMusic = storage.load("music-state.json", fallback: PersistedMusicState())
-        if !diskMusic.queueKeys.isEmpty {
-            scheduleMusicStateSync(diskMusic)
+        let diskMusic = storage.read("music-state.json", empty: PersistedMusicState())
+        if let diskMusic, !diskMusic.queueKeys.isEmpty, !before.covers("music:state", updatedAt: diskMusic.updatedAt) {
+            missing.append(("music:state", musicPayload(diskMusic)))
         }
 
-        for creator in discoverCreators {
-            await syncDiscoverCreatorPut(creator)
+        let creators = discoverCreators.compactMap(discoverRecord)
+        missing += creators.filter { !before.covers($0.key) }
+
+        // The account's own network settings stay; relays and nodes that only this device knows are added to them.
+        let accountNetwork = before.value("prefs:network")
+        let local = diskSettings ?? Settings()
+        if !before.namesNetwork(of: local) || (accountNetwork == nil && settings.privateRouting) {
+            var network = Settings()
+            network.privateRouting = accountNetwork?.flag("privateRouting") ?? settings.privateRouting
+            network.relayThrough = accountNetwork?["relayThrough"] as? [String] ?? []
+            network.relayThrough += local.relayThrough.filter { !network.relayThrough.contains($0.lowercased()) }
+            network.bootstrap = accountNetwork?["bootstrap"] as? [String] ?? []
+            network.bootstrap += local.bootstrap.filter { !network.bootstrap.contains($0) }
+            missing.append(("prefs:network", networkPayload(network)))
         }
 
-        if settings.privateRouting || !settings.relayThrough.isEmpty || !settings.bootstrap.isEmpty {
-            await syncNetworkPrefs(settings)
+        for record in missing {
+            guard running, !vault.locked else { return }
+            if let res = try? await worker.accountPut(key: record.key, value: record.value), res.flag("queued") {
+                vault.pendingCount = Int(res.number("pendingCount"))
+            }
+        }
+        var after = before
+        if !missing.isEmpty {
+            guard let readBack = try? await accountRecords(worker) else { return }
+            after = readBack
         }
 
-        storage.remove("watch-history.json")
-        storage.remove("recent-watches.json")
-        // Furthest positions never sync, so the account store has no record for them; they stay on this device,
-        // sealed under the vault-derived key.
-        sealPlaintextFurthestIfNeeded()
-        storage.remove("visited-shelves.json")
-        storage.remove("music-state.json")
+        let historyMoved = diskHistory?.allSatisfy {
+            $0.value.positionMs <= 0 || after.covers(watchKey($0.key), updatedAt: $0.value.updatedAt)
+        } ?? false
+        if historyMoved { storage.remove("watch-history.json") }
+
+        let shelvesMoved = diskShelves?.allSatisfy { shelf in
+            shelfRecord(shelf).map { after.covers($0.key, updatedAt: shelf.visitedAt) } ?? true
+        } ?? false
+        if shelvesMoved { storage.remove("visited-shelves.json") }
+
+        let musicMoved = diskMusic.map {
+            $0.queueKeys.isEmpty || after.covers("music:state", updatedAt: $0.updatedAt)
+        } ?? false
+        if musicMoved { storage.remove("music-state.json") }
+
+        followsInAccount = diskSettings != nil && after.namesNetwork(of: local)
+            && follows.keys.allSatisfy { after.covers("source:\($0)") }
         settings.mnemonic = ""
         try? saveSettingsToDisk(settings)
-        vaultMigrationCompleted = true
+
+        // Furthest positions and recent watches never sync, so the account store has no record for them; they stay
+        // on this device, sealed under the vault-derived key.
+        sealPlaintextFurthestIfNeeded()
+        sealPlaintextRecentsIfNeeded()
+
+        vaultMigrationCompleted = historyMoved && shelvesMoved && musicMoved && followsInAccount
+            && creators.allSatisfy { after.covers($0.key) }
+        if !vaultMigrationCompleted {
+            NSLog("PearTube: some saved data is not in the account yet. It stays on this device.")
+        }
+    }
+
+    private func accountRecords(_ worker: Worker) async throws -> AccountRecords {
+        guard let state = try await worker.request("accountState") as? [String: Any], state["raw"] is [String: Any] else {
+            throw AppFailure("The account did not answer.")
+        }
+        return AccountRecords(state)
     }
 
     func vaultSealPending(_ record: [String: Any]) async {
@@ -4872,8 +5041,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func scheduleMusicStateSync(_ state: PersistedMusicState) {
-        guard !applyingRemoteAccountSync else { return }
+    private func musicPayload(_ state: PersistedMusicState) -> [String: Any] {
         let currentKey: String
         if state.order.indices.contains(state.index) {
             let qi = state.order[state.index]
@@ -4881,7 +5049,7 @@ final class AppModel: ObservableObject {
         } else {
             currentKey = state.queueKeys.indices.contains(state.index) ? state.queueKeys[state.index] : ""
         }
-        let payload: [String: Any] = [
+        return [
             "trackKey": currentKey,
             "queueKeys": state.queueKeys,
             "order": state.order,
@@ -4894,6 +5062,11 @@ final class AppModel: ObservableObject {
             "finished": state.finished,
             "updatedAt": state.updatedAt > 0 ? state.updatedAt : Date().timeIntervalSince1970 * 1000
         ]
+    }
+
+    private func scheduleMusicStateSync(_ state: PersistedMusicState) {
+        guard !applyingRemoteAccountSync else { return }
+        let payload = musicPayload(state)
         let immediate = !music.isPlaying
         let now = Date()
         let elapsed = now.timeIntervalSince(musicSyncLastPush)
@@ -4920,13 +5093,11 @@ final class AppModel: ObservableObject {
     private func syncSourcePut(_ spec: SourceSpec) async {
         let key = spec.key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard key.count == 64 else { return }
-        let payload: [String: Any] = [
-            "key": key,
-            "kind": "channel",
-            "alias": spec.alias,
-            "addedAt": Date().timeIntervalSince1970 * 1000
-        ]
-        await syncAccountPut(key: "source:\(key)", value: payload)
+        await syncAccountPut(key: "source:\(key)", value: sourcePayload(key: key, spec))
+    }
+
+    private func sourcePayload(key: String, _ spec: SourceSpec) -> [String: Any] {
+        ["key": key, "kind": "channel", "alias": spec.alias, "addedAt": Date().timeIntervalSince1970 * 1000]
     }
 
     private func syncSourceDelete(_ key: String) async {
@@ -4936,8 +5107,13 @@ final class AppModel: ObservableObject {
     }
 
     private func syncDiscoverCreatorPut(_ creator: DiscoverCreator) async {
+        guard let record = discoverRecord(creator) else { return }
+        await syncAccountPut(key: record.key, value: record.value)
+    }
+
+    private func discoverRecord(_ creator: DiscoverCreator) -> (key: String, value: [String: Any])? {
         let src = creator.source.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !src.isEmpty, !creator.id.isEmpty else { return }
+        guard !src.isEmpty, !creator.id.isEmpty else { return nil }
         let payload: [String: Any] = [
             "source": src,
             "id": creator.id,
@@ -4946,7 +5122,7 @@ final class AppModel: ObservableObject {
             "handle": creator.handle,
             "addedAt": creator.followedAt > 0 ? creator.followedAt : Date().timeIntervalSince1970 * 1000
         ]
-        await syncAccountPut(key: "discover:\(src):\(creator.id)", value: payload)
+        return ("discover:\(src):\(creator.id)", payload)
     }
 
     private func syncDiscoverCreatorDelete(_ creator: DiscoverCreator) async {
@@ -4967,8 +5143,13 @@ final class AppModel: ObservableObject {
     }
 
     private func syncVisitedShelfPut(_ shelf: VisitedShelf) async {
+        guard let record = shelfRecord(shelf) else { return }
+        await syncAccountPut(key: record.key, value: record.value)
+    }
+
+    private func shelfRecord(_ shelf: VisitedShelf) -> (key: String, value: [String: Any])? {
         let peer = shelf.peer.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !peer.isEmpty else { return }
+        guard !peer.isEmpty else { return nil }
         var payload: [String: Any] = [
             "peer": peer,
             "label": peer,
@@ -4976,7 +5157,7 @@ final class AppModel: ObservableObject {
         ]
         if let tracks = shelf.trackCount { payload["trackCount"] = tracks }
         if let folders = shelf.folderCount { payload["folderCount"] = folders }
-        await syncAccountPut(key: "shelf:\(peer.lowercased())", value: payload)
+        return ("shelf:\(peer.lowercased())", payload)
     }
 
     private func syncVisitedShelfDelete(_ peer: String) async {
@@ -4986,12 +5167,11 @@ final class AppModel: ObservableObject {
     }
 
     private func syncNetworkPrefs(_ target: Settings) async {
-        let payload: [String: Any] = [
-            "privateRouting": target.privateRouting,
-            "relayThrough": target.relayThrough,
-            "bootstrap": target.bootstrap
-        ]
-        await syncAccountPut(key: "prefs:network", value: payload)
+        await syncAccountPut(key: "prefs:network", value: networkPayload(target))
+    }
+
+    private func networkPayload(_ target: Settings) -> [String: Any] {
+        ["privateRouting": target.privateRouting, "relayThrough": target.relayThrough, "bootstrap": target.bootstrap]
     }
 
     private func buildAccountLocalSnapshot() -> [String: Any] {
@@ -5058,7 +5238,7 @@ final class AppModel: ObservableObject {
             discoverCreators = loaded
         }
         let snapshot = buildAccountLocalSnapshot()
-        guard let rawPlan = try? await worker.accountMergePlan(localSnapshot: snapshot) else { return }
+        guard let rawPlan = try? await worker.accountMergePlan(localSnapshot: snapshot), !leavingAccount else { return }
         let plan = AccountMergePlan(rawPlan)
 
         applyingRemoteAccountSync = true
@@ -5417,6 +5597,13 @@ final class AppModel: ObservableObject {
             throw AppFailure("Account linking requires a valid recovery seed.")
         }
 
+        let owner = try await importLocal ? "" : worker?.accountSyncStatus().accountKey ?? ""
+        guard importLocal || owner.count == 64 else { throw AppFailure("Unlock this account before you switch to another one.") }
+        recordProgress(force: true)
+        clearVideoQueueState()
+        clearActiveExternalPlayback()
+        player.close()
+        music.stop(byPerson: false)
         // Snapshot local state before switching channels so we can migrate it into Account Sync if requested.
         let savedSources = settings.sources
         let savedHistory = history
@@ -5430,18 +5617,28 @@ final class AppModel: ObservableObject {
         next.mnemonic = ""
         next.configured = true
         if !importLocal {
-            next.sources = []
-            history = [:]
-            if !vault.configured {
-                try? storage?.save(history, name: "watch-history.json")
+            await refreshAccountSyncStatus() // lets the last position leave for the old account first
+            while let current = vaultMigration { await current.value }
+            guard running, let storage else { throw AppFailure("The P2P worker has not started.") }
+            // From here to the start of the new account nothing waits, so nothing else can save in between.
+            do {
+                try storage.leave("watch-history.json", owner: owner)
+                try storage.leave("music-state.json", owner: owner)
+                var lists = Settings(); lists.addLists(of: storage.load("settings.json", fallback: Settings()))
+                try storage.saveReadingBack(lists, name: storage.leftName("settings.json", owner: owner))
+                (next.sources, next.relayThrough, next.bootstrap) = ([], [], [])
+                followsInAccount = true // else the save keeps the lists on disk
+                try saveSettingsToDisk(next)
+            } catch {
+                await migrateLocalStateToAccountStoreIfNeeded(newAccount: true) // takes everything back
+                throw error
             }
-        }
-        try saveSettingsToDisk(next)
-        recordProgress(force: true)
-        clearVideoQueueState()
-        clearActiveExternalPlayback()
-        player.close()
-        music.stop()
+            history = [:]
+            (vaultMigrationCompleted, leavingAccount) = (false, true)
+        } else { try saveSettingsToDisk(next) }
+        // The old queue must not come back in the new account.
+        musicSyncTask?.cancel()
+        music.loadPersisted(PersistedMusicState())
         settings = next
         entries = []
         status = [:]
@@ -5470,6 +5667,7 @@ final class AppModel: ObservableObject {
             resolvedChannelKey = status.string("channel")
         }
 
+        guard running else { throw AppFailure(error ?? "The account did not open.") }
         if let worker, running {
             _ = try? await worker.claimDevice(masterSeed: resolvedSeed, alias: UIDevice.current.name)
             if importLocal {
@@ -5484,7 +5682,7 @@ final class AppModel: ObservableObject {
         }
         if vault.configured && vault.locked {
             // Leave locked so the user unlocks with biometrics before changing vault.enc.
-        } else if !vault.configured && Self.canUseDeviceAuthentication && !ProcessInfo.processInfo.arguments.contains("-peartube-e2e") {
+        } else if running && !vault.configured && Self.canUseDeviceAuthentication && !ProcessInfo.processInfo.arguments.contains("-peartube-e2e") {
             await enableBiometricVault()
         }
 
@@ -5503,9 +5701,8 @@ final class AppModel: ObservableObject {
             )
         }
 
-        if vault.configured && !vault.locked {
-            vaultMigrationCompleted = false
-            await migrateLocalStateToAccountStoreIfNeeded()
+        if running && vault.configured && !vault.locked {
+            await migrateLocalStateToAccountStoreIfNeeded(newAccount: true)
         }
 
         await refresh()

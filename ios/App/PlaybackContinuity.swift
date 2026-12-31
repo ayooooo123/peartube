@@ -416,15 +416,19 @@ enum SealedFurthest {
         )
     }
 
-    static func seal(_ store: [String: FurthestPosition], key: SymmetricKey) throws -> Data {
+    static func seal<T: Encodable>(_ store: T, key: SymmetricKey) throws -> Data {
         try ChaChaPoly.seal(JSONEncoder().encode(store), using: key).combined
     }
 
     /// Nil when the file is damaged or was sealed under another vault key.
     static func open(_ data: Data, key: SymmetricKey) -> [String: FurthestPosition]? {
+        open([String: FurthestPosition].self, data, key: key)
+    }
+
+    static func open<T: Decodable>(_ type: T.Type, _ data: Data, key: SymmetricKey) -> T? {
         guard let box = try? ChaChaPoly.SealedBox(combined: data),
               let plain = try? ChaChaPoly.open(box, using: key) else { return nil }
-        return try? JSONDecoder().decode([String: FurthestPosition].self, from: plain)
+        return try? JSONDecoder().decode(type, from: plain)
     }
 
     /// Folds [other] into [store]; per key the further position wins.

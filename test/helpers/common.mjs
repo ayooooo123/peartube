@@ -37,19 +37,71 @@ export function freePort() {
   })
 }
 
-export function listenHttp(handler) {
+export function closeHttpServer(srv) {
+  return new Promise((resolve) => {
+    srv.close(() => resolve())
+    srv.closeAllConnections?.()
+  })
+}
+
+export function listenHttp(handlerOrServer) {
   return new Promise((resolve, reject) => {
-    const srv = createHttpServer(handler)
+    const srv =
+      typeof handlerOrServer === 'function' ? createHttpServer(handlerOrServer) : handlerOrServer
     srv.once('error', reject)
     srv.listen(0, '127.0.0.1', () => {
       const { port } = srv.address()
       resolve({
         srv,
+        port,
         url: `http://127.0.0.1:${port}`,
-        close: () => new Promise((r) => srv.close(() => r()))
+        close: () => closeHttpServer(srv)
       })
     })
   })
+}
+
+export function sendJson(res, data, status = 200) {
+  res.writeHead(status, { 'content-type': 'application/json' })
+  res.end(JSON.stringify(data))
+}
+
+export function parseByteRange(header, total) {
+  const m = /^bytes=(\d+)-(\d*)$/i.exec(String(header || ''))
+  if (!m) return null
+  const start = Number(m[1])
+  const end = m[2] ? Math.min(total - 1, Number(m[2])) : total - 1
+  return { start, end }
+}
+
+export function serveRangedBuffer(req, res, buf, contentType = 'application/octet-stream') {
+  const range = parseByteRange(req.headers.range, buf.byteLength)
+  if (range) {
+    const slice = buf.subarray(range.start, range.end + 1)
+    res.writeHead(206, {
+      'content-type': contentType,
+      'content-length': String(slice.byteLength),
+      'content-range': `bytes ${range.start}-${range.end}/${buf.byteLength}`,
+      'accept-ranges': 'bytes'
+    })
+    res.end(req.method === 'HEAD' ? undefined : slice)
+    return
+  }
+  res.writeHead(200, {
+    'content-type': contentType,
+    'content-length': String(buf.byteLength),
+    'accept-ranges': 'bytes'
+  })
+  res.end(req.method === 'HEAD' ? undefined : buf)
+}
+
+export function makeTsPacket(fillByte) {
+  const buf = b4a.alloc(188, fillByte)
+  buf[0] = 0x47
+  buf[1] = 0x40
+  buf[2] = 0x11
+  buf[3] = 0x10
+  return buf
 }
 
 export async function apiJson(baseUrl, path, { method = 'GET', body = null, timeoutMs = 0 } = {}) {
@@ -98,14 +150,23 @@ export function createPipePair({ checkDestroyed = false } = {}) {
   return [a, b]
 }
 
-export async function waitFor(fn, { timeoutMs = 15_000, intervalMs = 80, label = 'condition' } = {}) {
+export async function waitFor(
+  fn,
+  { timeoutMs = 15_000, intervalMs = 80, label = 'condition', ignoreErrors = false } = {}
+) {
   const deadline = Date.now() + timeoutMs
+  let lastErr = null
   while (Date.now() < deadline) {
-    const v = await fn()
-    if (v) return v
+    try {
+      const v = await fn()
+      if (v) return v
+    } catch (err) {
+      if (!ignoreErrors) throw err
+      lastErr = err
+    }
     await sleep(intervalMs)
   }
-  throw new Error(`Timed out waiting for ${label}`)
+  throw new Error(`Timed out waiting for ${label}${lastErr ? `: ${lastErr.message}` : ''}`)
 }
 
 export async function createNoisePair(t = null, { initiatorOpts, responderOpts } = {}) {

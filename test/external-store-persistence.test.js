@@ -16,35 +16,66 @@ import { createExternalStreaming } from '../src/external/manager.js'
 import { createExternalStore } from '../src/external/store.js'
 import * as workletHelpers from '../worklet/helpers.js'
 
+const torbox = (apiKey, extra = {}) => ({
+  id: 'tb-1',
+  type: 'torbox',
+  name: 'TorBox',
+  apiKey,
+  ...extra
+})
+
+const indexer = (apiKey, extra = {}) => ({
+  id: 'ix-1',
+  type: 'torznab',
+  name: 'Indexer',
+  url: 'https://indexer.example/api',
+  apiKey,
+  ...extra
+})
+
+function makeDirs(t, prefix, names, chmodDirs = []) {
+  const root = mkdtempSync(join(tmpdir(), prefix))
+  const dirs = {}
+  for (const name of names) {
+    dirs[name] = join(root, name)
+    mkdirSync(dirs[name], { recursive: true })
+  }
+  t.after(() => {
+    for (const key of chmodDirs) {
+      if (existsSync(dirs[key])) chmodSync(dirs[key], 0o700)
+    }
+    rmSync(root, { recursive: true, force: true })
+  })
+  return dirs
+}
+
+function makeStreaming(storage, configStorage, extra = {}) {
+  return createExternalStreaming({
+    storage,
+    configStorage,
+    getNode: () => null,
+    getAcquirer: () => null,
+    getCinemetaUrl: () => 'https://v3-cinemeta.strem.io',
+    ...extra
+  })
+}
+
 test('createExternalStore migrates external-providers.json from legacy storage dir to stable dir on open', (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'peartube-ext-migrate-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const { 'peer-seed': legacyPeerDir, cast: stableDir } = makeDirs(t, 'peartube-ext-migrate-', [
+    'peer-seed',
+    'cast'
+  ])
 
-  const legacyPeerDir = join(root, 'peer-seed')
-  const stableDir = join(root, 'cast')
-  mkdirSync(legacyPeerDir, { recursive: true })
-  mkdirSync(stableDir, { recursive: true })
-
-  // Old build saved TorBox & indexer keys in volatile peer-seed storage.
   const legacyStore = createExternalStore(legacyPeerDir)
   legacyStore.update({
-    debrid: [{ id: 'tb-1', type: 'torbox', name: 'TorBox', apiKey: 'tb-live-secret-999' }],
-    indexers: [
-      {
-        id: 'ix-1',
-        type: 'torznab',
-        name: 'My Torznab',
-        url: 'https://indexer.example/api',
-        apiKey: 'ix-live-secret-888'
-      }
-    ]
+    debrid: [torbox('tb-live-secret-999')],
+    indexers: [indexer('ix-live-secret-888', { name: 'My Torznab' })]
   })
   const legacyPath = join(legacyPeerDir, 'external-providers.json')
   const legacyBefore = readFileSync(legacyPath, 'utf8')
   assert.equal(existsSync(legacyPath), true)
   assert.equal(existsSync(join(stableDir, 'external-providers.json')), false)
 
-  // New build opens on stableDir with legacyPeerDir as migration fallback.
   const migrated = createExternalStore(stableDir, { legacyStorageDirs: [legacyPeerDir] })
   assert.equal(migrated.get().debrid.length, 1)
   assert.equal(migrated.get().debrid[0].type, 'torbox')
@@ -52,13 +83,11 @@ test('createExternalStore migrates external-providers.json from legacy storage d
   assert.equal(migrated.get().indexers.length, 1)
   assert.equal(migrated.get().indexers[0].apiKey, 'ix-live-secret-888')
   assert.equal(existsSync(join(stableDir, 'external-providers.json')), true)
-  // Legacy source remains intact after migration.
   assert.equal(readFileSync(legacyPath, 'utf8'), legacyBefore)
   if (process.platform !== 'win32') {
     assert.equal(statSync(join(stableDir, 'external-providers.json')).mode & 0o777, 0o600)
   }
 
-  // Subsequent opens without the legacy dir present still read the migrated keys from stableDir.
   rmSync(legacyPeerDir, { recursive: true, force: true })
   const reopened = createExternalStore(stableDir)
   assert.equal(reopened.get().debrid[0].apiKey, 'tb-live-secret-999')
@@ -66,34 +95,17 @@ test('createExternalStore migrates external-providers.json from legacy storage d
 })
 
 test('legacy migration ignores 0-byte destination and valid-but-empty earlier candidate', (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'peartube-ext-precedence-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const {
+    cast: stableDir,
+    'empty-legacy': emptyLegacy,
+    'usb-peer-seed': populatedLegacy
+  } = makeDirs(t, 'peartube-ext-precedence-', ['cast', 'empty-legacy', 'usb-peer-seed'])
 
-  const stableDir = join(root, 'cast')
-  const emptyLegacy = join(root, 'empty-legacy')
-  const populatedLegacy = join(root, 'usb-peer-seed')
-  mkdirSync(stableDir, { recursive: true })
-  mkdirSync(emptyLegacy, { recursive: true })
-  mkdirSync(populatedLegacy, { recursive: true })
-
-  // 0-byte corrupt/truncated destination file must not block migration.
   writeFileSync(join(stableDir, 'external-providers.json'), '')
-
-  // First legacy candidate is valid JSON (e.g., ranking edit only) with empty provider lists.
   createExternalStore(emptyLegacy).update({ ranking: { maxResolution: '1080p' } })
-
-  // Second legacy candidate holds the real TorBox & indexer API keys.
   createExternalStore(populatedLegacy).update({
-    debrid: [{ id: 'tb-1', type: 'torbox', name: 'TorBox', apiKey: 'tb-usb-secret-111' }],
-    indexers: [
-      {
-        id: 'ix-1',
-        type: 'torznab',
-        name: 'Prowlarr',
-        url: 'https://prowlarr.example/api',
-        apiKey: 'ix-usb-secret-222'
-      }
-    ]
+    debrid: [torbox('tb-usb-secret-111')],
+    indexers: [indexer('ix-usb-secret-222', { name: 'Prowlarr', url: 'https://prowlarr.example/api' })]
   })
 
   const store = createExternalStore(stableDir, {
@@ -106,29 +118,16 @@ test('legacy migration ignores 0-byte destination and valid-but-empty earlier ca
 })
 
 test('late legacy recovery recovers un-cleared lists after ranking save but respects explicit clear', (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'peartube-ext-late-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const { cast: stableDir, 'usb-peer-seed': usbPeerDir } = makeDirs(t, 'peartube-ext-late-', [
+    'cast',
+    'usb-peer-seed'
+  ])
 
-  const stableDir = join(root, 'cast')
-  const usbPeerDir = join(root, 'usb-peer-seed')
-  mkdirSync(stableDir, { recursive: true })
-  mkdirSync(usbPeerDir, { recursive: true })
-
-  // USB drive holds previously saved TorBox + indexer keys, unplugged at initial boot.
   createExternalStore(usbPeerDir).update({
-    debrid: [{ id: 'tb-1', type: 'torbox', name: 'TorBox', apiKey: 'tb-late-usb-key' }],
-    indexers: [
-      {
-        id: 'ix-1',
-        type: 'torznab',
-        name: 'Indexer',
-        url: 'https://indexer.example/api',
-        apiKey: 'ix-late-usb-key'
-      }
-    ]
+    debrid: [torbox('tb-late-usb-key')],
+    indexers: [indexer('ix-late-usb-key')]
   })
 
-  // Boot without USB mounted: ranking save writes stable/external-providers.json with empty lists.
   const store = createExternalStore(stableDir)
   store.update({ ranking: { maxResolution: '1080p', preferHdr: false } })
   assert.equal(store.get().debrid.length, 0)
@@ -136,11 +135,9 @@ test('late legacy recovery recovers un-cleared lists after ranking save but resp
   assert.equal(store.get().indexers.length, 0)
   assert.equal(store.get().indexersCleared, false)
 
-  // User explicitly clears indexers while USB is unplugged.
   store.update({ indexers: [] })
   assert.equal(store.get().indexersCleared, true)
 
-  // USB remounts later: late recovery restores un-cleared debrid, keeps ranking, and does NOT resurrect cleared indexers.
   const recovered = store.recoverLegacyStorage([usbPeerDir])
   assert.equal(recovered, true)
   assert.equal(store.get().ranking.maxResolution, '1080p')
@@ -152,25 +149,15 @@ test('late legacy recovery recovers un-cleared lists after ranking save but resp
 
 test('failed destination write during legacy recovery surfaces error and keeps legacy source intact', (t) => {
   if (process.platform === 'win32' || process.getuid?.() === 0) return
-  const root = mkdtempSync(join(tmpdir(), 'peartube-ext-write-err-'))
-  const stableDir = join(root, 'readonly-cast')
-  const legacyDir = join(root, 'legacy')
-  t.after(() => {
-    try {
-      chmodSync(stableDir, 0o700)
-    } catch (err) {
-      void err
-    }
-    rmSync(root, { recursive: true, force: true })
-  })
+  const { 'readonly-cast': stableDir, legacy: legacyDir } = makeDirs(
+    t,
+    'peartube-ext-write-err-',
+    ['readonly-cast', 'legacy'],
+    ['readonly-cast']
+  )
 
-  mkdirSync(stableDir, { recursive: true })
-  mkdirSync(legacyDir, { recursive: true })
-  createExternalStore(legacyDir).update({
-    debrid: [{ id: 'tb-1', type: 'torbox', name: 'TorBox', apiKey: 'tb-durable-key' }]
-  })
+  createExternalStore(legacyDir).update({ debrid: [torbox('tb-durable-key')] })
 
-  // Make destination directory read-only so persisting migration fails.
   chmodSync(stableDir, 0o500)
   let reportedError = null
   const store = createExternalStore(stableDir, {
@@ -181,12 +168,10 @@ test('failed destination write during legacy recovery surfaces error and keeps l
   })
   assert.ok(reportedError)
   assert.ok(store.getMigrationError())
-  // Failed migration must not treat keys as durably persisted; direct retry throws too.
   assert.equal(store.get().debrid.length, 0)
   assert.throws(() => store.recoverLegacyStorage([legacyDir]))
   assert.equal(existsSync(join(legacyDir, 'external-providers.json')), true)
 
-  // Once destination is writable again, pending migration succeeds.
   chmodSync(stableDir, 0o700)
   assert.equal(store.recoverLegacyStorage([legacyDir]), true)
   assert.equal(store.getMigrationError(), null)
@@ -194,48 +179,23 @@ test('failed destination write during legacy recovery surfaces error and keeps l
 })
 
 test('switching peer storage dir preserves TorBox and indexer keys in stable configStorage', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'peartube-ext-switch-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const { cast: stableDir, 'peer-a': peerA, 'peer-b': peerB } = makeDirs(t, 'peartube-ext-switch-', [
+    'cast',
+    'peer-a',
+    'peer-b'
+  ])
 
-  const stableDir = join(root, 'cast')
-  const peerA = join(root, 'peer-a')
-  const peerB = join(root, 'peer-b')
-  mkdirSync(stableDir, { recursive: true })
-  mkdirSync(peerA, { recursive: true })
-  mkdirSync(peerB, { recursive: true })
-
-  const extA = createExternalStreaming({
-    storage: peerA,
-    configStorage: stableDir,
-    legacyConfigStorageDirs: [peerA],
-    getNode: () => null,
-    getAcquirer: () => null,
-    getCinemetaUrl: () => 'https://v3-cinemeta.strem.io'
-  })
+  const extA = makeStreaming(peerA, stableDir, { legacyConfigStorageDirs: [peerA] })
   await extA.updateConfig({
-    debrid: [{ id: 'tb-1', type: 'torbox', name: 'TorBox', apiKey: 'tb-keep-across-switch' }],
+    debrid: [torbox('tb-keep-across-switch')],
     indexers: [
-      {
-        id: 'ix-1',
-        type: 'torznab',
-        name: 'Prowlarr',
-        url: 'https://prowlarr.example/api',
-        apiKey: 'ix-keep-across-switch'
-      }
+      indexer('ix-keep-across-switch', { name: 'Prowlarr', url: 'https://prowlarr.example/api' })
     ]
   })
   assert.equal(existsSync(join(stableDir, 'external-providers.json')), true)
   assert.equal(existsSync(join(peerA, 'external-providers.json')), false)
 
-  // Node storage switches to peerB (e.g., USB SSD mounted late or standalone->account transition).
-  const extB = createExternalStreaming({
-    storage: peerB,
-    configStorage: stableDir,
-    legacyConfigStorageDirs: [peerB, peerA],
-    getNode: () => null,
-    getAcquirer: () => null,
-    getCinemetaUrl: () => 'https://v3-cinemeta.strem.io'
-  })
+  const extB = makeStreaming(peerB, stableDir, { legacyConfigStorageDirs: [peerB, peerA] })
   const cfg = extB.getConfig()
   assert.equal(cfg.debrid.length, 1)
   assert.equal(cfg.debrid[0].type, 'torbox')
@@ -248,29 +208,16 @@ test('switching peer storage dir preserves TorBox and indexer keys in stable con
 })
 
 test('real save/export/import round-trip syncs explicit last-provider removal and resists unconfigured peer clobber', (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'peartube-ext-sync-roundtrip-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const {
+    'device-a': dirA,
+    'device-b': dirB,
+    'device-fresh': dirFresh
+  } = makeDirs(t, 'peartube-ext-sync-roundtrip-', ['device-a', 'device-b', 'device-fresh'])
 
-  const dirA = join(root, 'device-a')
-  const dirB = join(root, 'device-b')
-  const dirFresh = join(root, 'device-fresh')
-  mkdirSync(dirA, { recursive: true })
-  mkdirSync(dirB, { recursive: true })
-  mkdirSync(dirFresh, { recursive: true })
-
-  // Device A configures TorBox + Indexer and syncs to Device B.
   const storeA = createExternalStore(dirA)
   storeA.update({
-    debrid: [{ id: 'tb-1', type: 'torbox', name: 'TorBox', apiKey: 'tb-local-key-123' }],
-    indexers: [
-      {
-        id: 'ix-1',
-        type: 'torznab',
-        name: 'Indexer',
-        url: 'https://indexer.example/api',
-        apiKey: 'ix-local-key-456'
-      }
-    ],
+    debrid: [torbox('tb-local-key-123')],
+    indexers: [indexer('ix-local-key-456')],
     ranking: { maxResolution: '2160p', preferHdr: true },
     updatedAt: 1_000
   })
@@ -279,30 +226,25 @@ test('real save/export/import round-trip syncs explicit last-provider removal an
   assert.equal(storeB.get().debrid[0].apiKey, 'tb-local-key-123')
   assert.equal(storeB.get().indexers[0].apiKey, 'ix-local-key-456')
 
-  // Unconfigured Device Fresh toggles ranking with a newer timestamp and exports via real exportForSync().
   const storeFresh = createExternalStore(dirFresh)
   storeFresh.update({ ranking: { maxResolution: '1080p', preferHdr: false }, updatedAt: 2_000 })
   const freshExport = storeFresh.exportForSync()
   assert.equal(freshExport.debridCleared, false)
   assert.equal(freshExport.indexersCleared, false)
 
-  // Device B imports Fresh's export: ranking updates, local TorBox & Indexer keys are preserved!
   assert.equal(storeB.importFromSync(freshExport), true)
   assert.equal(storeB.get().ranking.maxResolution, '1080p')
   assert.equal(storeB.get().debrid[0].apiKey, 'tb-local-key-123')
   assert.equal(storeB.get().indexers[0].apiKey, 'ix-local-key-456')
 
-  // Device A explicitly removes its last debrid and indexer providers (UI sends `[]`), then saves an unrelated ranking edit.
   storeA.update({ debrid: [], updatedAt: 3_000 })
   storeA.update({ indexers: [], updatedAt: 3_100 })
   storeA.update({ ranking: { excludeCam: false }, updatedAt: 3_200 })
 
-  // Persisted disk reload retains debridCleared & indexersCleared across restarts and unrelated saves.
   const storeAReopened = createExternalStore(dirA)
   assert.equal(storeAReopened.get().debridCleared, true)
   assert.equal(storeAReopened.get().indexersCleared, true)
 
-  // Real exportForSync() carries deletion intent to Device B, which clears both lists and persists clear intent.
   const clearExport = storeAReopened.exportForSync()
   assert.equal(clearExport.debridCleared, true)
   assert.equal(clearExport.indexersCleared, true)
@@ -312,7 +254,6 @@ test('real save/export/import round-trip syncs explicit last-provider removal an
   assert.equal(storeB.get().indexers.length, 0)
   assert.equal(storeB.get().indexersCleared, true)
 
-  // Device B then makes an unrelated save and exports: providers stay cleared and never resurrect.
   storeB.update({ ranking: { preferHdr: true }, updatedAt: 4_000 })
   const bReopened = createExternalStore(dirB)
   assert.equal(bReopened.get().debridCleared, true)
@@ -321,9 +262,8 @@ test('real save/export/import round-trip syncs explicit last-provider removal an
   assert.equal(storeAReopened.get().debrid.length, 0)
   assert.equal(storeAReopened.get().indexers.length, 0)
 
-  // Adding a provider back resets the clear flag to false.
   storeAReopened.update({
-    debrid: [{ id: 'tb-2', type: 'torbox', name: 'TorBox 2', apiKey: 'tb-restored-789' }],
+    debrid: [torbox('tb-restored-789', { id: 'tb-2', name: 'TorBox 2' })],
     updatedAt: 5_000
   })
   assert.equal(storeAReopened.get().debridCleared, false)
@@ -334,64 +274,35 @@ test('real save/export/import round-trip syncs explicit last-provider removal an
 })
 
 test('importing newer never-configured peer preserves local deletion markers against USB resurrection', (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'peartube-ext-clear-retain-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const {
+    'device-a': dirA,
+    'device-fresh': dirFresh,
+    'usb-peer-seed': usbDir
+  } = makeDirs(t, 'peartube-ext-clear-retain-', ['device-a', 'device-fresh', 'usb-peer-seed'])
 
-  const dirA = join(root, 'device-a')
-  const dirFresh = join(root, 'device-fresh')
-  const usbDir = join(root, 'usb-peer-seed')
-  mkdirSync(dirA, { recursive: true })
-  mkdirSync(dirFresh, { recursive: true })
-  mkdirSync(usbDir, { recursive: true })
+  const oldProviders = {
+    debrid: [torbox('tb-old-usb-key')],
+    indexers: [indexer('ix-old-usb-key')]
+  }
+  createExternalStore(usbDir).update({ ...oldProviders, updatedAt: 1_000 })
 
-  // Old USB drive still holds the deleted TorBox + indexer keys.
-  createExternalStore(usbDir).update({
-    debrid: [{ id: 'tb-1', type: 'torbox', name: 'TorBox', apiKey: 'tb-old-usb-key' }],
-    indexers: [
-      {
-        id: 'ix-1',
-        type: 'torznab',
-        name: 'Indexer',
-        url: 'https://indexer.example/api',
-        apiKey: 'ix-old-usb-key'
-      }
-    ],
-    updatedAt: 1_000
-  })
-
-  // Device A had providers, then explicitly deleted both lists.
   const storeA = createExternalStore(dirA)
-  storeA.update({
-    debrid: [{ id: 'tb-1', type: 'torbox', name: 'TorBox', apiKey: 'tb-old-usb-key' }],
-    indexers: [
-      {
-        id: 'ix-1',
-        type: 'torznab',
-        name: 'Indexer',
-        url: 'https://indexer.example/api',
-        apiKey: 'ix-old-usb-key'
-      }
-    ],
-    updatedAt: 2_000
-  })
+  storeA.update({ ...oldProviders, updatedAt: 2_000 })
   storeA.update({ debrid: [], indexers: [], updatedAt: 3_000 })
   assert.equal(storeA.get().debridCleared, true)
   assert.equal(storeA.get().indexersCleared, true)
 
-  // Never-configured Device Fresh saves a newer ranking preference and exports normally (clear flags false).
   const storeFresh = createExternalStore(dirFresh)
   storeFresh.update({ ranking: { maxResolution: '1080p', preferHdr: false }, updatedAt: 5_000 })
   const freshExport = storeFresh.exportForSync()
   assert.equal(freshExport.debridCleared, false)
   assert.equal(freshExport.indexersCleared, false)
 
-  // Device A imports Fresh's newer export: ranking updates, but local deletion markers MUST be retained.
   assert.equal(storeA.importFromSync(freshExport), true)
   assert.equal(storeA.get().ranking.maxResolution, '1080p')
   assert.equal(storeA.get().debridCleared, true)
   assert.equal(storeA.get().indexersCleared, true)
 
-  // Reopen from disk and attempt legacy USB recovery: deleted keys MUST stay deleted.
   const reopenedA = createExternalStore(dirA)
   assert.equal(reopenedA.get().debridCleared, true)
   assert.equal(reopenedA.get().indexersCleared, true)
@@ -401,39 +312,30 @@ test('importing newer never-configured peer preserves local deletion markers aga
 })
 
 test('importFromSync rejects missing or zero updatedAt clears while keeping non-destructive legacy imports', (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'peartube-ext-ts-clear-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
-
-  const dirPop = join(root, 'populated')
-  const dirEmpty = join(root, 'empty')
-  const dirLegacy = join(root, 'legacy-import')
-  const usbDir = join(root, 'usb-peer-seed')
-  mkdirSync(dirPop, { recursive: true })
-  mkdirSync(dirEmpty, { recursive: true })
-  mkdirSync(dirLegacy, { recursive: true })
-  mkdirSync(usbDir, { recursive: true })
+  const {
+    populated: dirPop,
+    empty: dirEmpty,
+    'legacy-import': dirLegacy,
+    'usb-peer-seed': usbDir
+  } = makeDirs(t, 'peartube-ext-ts-clear-', [
+    'populated',
+    'empty',
+    'legacy-import',
+    'usb-peer-seed'
+  ])
 
   createExternalStore(usbDir).update({
-    debrid: [{ id: 'tb-u', type: 'torbox', name: 'TorBox', apiKey: 'tb-usb-recovery-key' }],
+    debrid: [torbox('tb-usb-recovery-key', { id: 'tb-u' })],
     updatedAt: 500
   })
 
   const populated = createExternalStore(dirPop)
   populated.update({
-    debrid: [{ id: 'tb-1', type: 'torbox', name: 'TorBox', apiKey: 'tb-keep-me' }],
-    indexers: [
-      {
-        id: 'ix-1',
-        type: 'torznab',
-        name: 'Indexer',
-        url: 'https://indexer.example/api',
-        apiKey: 'ix-keep-me'
-      }
-    ],
+    debrid: [torbox('tb-keep-me')],
+    indexers: [indexer('ix-keep-me')],
     updatedAt: 1_000
   })
 
-  // Missing or zero updatedAt MUST NOT delete populated providers.
   assert.equal(
     populated.importFromSync({
       debrid: [],
@@ -459,7 +361,6 @@ test('importFromSync rejects missing or zero updatedAt clears while keeping non-
   assert.equal(populated.get().indexersCleared, false)
   assert.equal(populated.get().updatedAt, 1_000)
 
-  // Mixed timestamp-less payload: ignore ONLY the unauthorized clear while reconciling unrelated settings.
   assert.equal(
     populated.importFromSync({
       allowExternalOverClearnet: true,
@@ -476,7 +377,6 @@ test('importFromSync rejects missing or zero updatedAt clears while keeping non-
   assert.equal(populated.get().indexersCleared, false)
   assert.equal(populated.get().updatedAt, 1_000)
 
-  // Re-importing the exact same mixed payload is a no-op and returns false.
   assert.equal(
     populated.importFromSync({
       allowExternalOverClearnet: true,
@@ -487,7 +387,6 @@ test('importFromSync rejects missing or zero updatedAt clears while keeping non-
     false
   )
 
-  // Missing or zero updatedAt MUST NOT persist clear markers on an empty store.
   const empty = createExternalStore(dirEmpty)
   assert.equal(
     empty.importFromSync({ debrid: [], debridCleared: true, indexers: [], indexersCleared: true }),
@@ -508,7 +407,6 @@ test('importFromSync rejects missing or zero updatedAt clears while keeping non-
   assert.equal(empty.recoverLegacyStorage([usbDir]), true)
   assert.equal(empty.get().debrid[0].apiKey, 'tb-usb-recovery-key')
 
-  // Non-destructive legacy import without updatedAt still works and never sets clear markers.
   const legacyTarget = createExternalStore(dirLegacy)
   assert.equal(
     legacyTarget.importFromSync({
@@ -523,21 +421,16 @@ test('importFromSync rejects missing or zero updatedAt clears while keeping non-
 })
 
 test('malformed nonempty primary config is kept intact and surfaces error instead of being overwritten', (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'peartube-ext-malformed-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
-
-  const stableDir = join(root, 'cast')
-  const legacyDir = join(root, 'usb-peer-seed')
-  mkdirSync(stableDir, { recursive: true })
-  mkdirSync(legacyDir, { recursive: true })
+  const { cast: stableDir, 'usb-peer-seed': legacyDir } = makeDirs(t, 'peartube-ext-malformed-', [
+    'cast',
+    'usb-peer-seed'
+  ])
 
   const primaryPath = join(stableDir, 'external-providers.json')
   const corruptBytes = '{"debrid": [{"type": "torbox", "apiKey": "salvage-me"'
   writeFileSync(primaryPath, corruptBytes, 'utf8')
 
-  createExternalStore(legacyDir).update({
-    debrid: [{ id: 'tb-old', type: 'torbox', name: 'TorBox', apiKey: 'tb-older-backup' }]
-  })
+  createExternalStore(legacyDir).update({ debrid: [torbox('tb-older-backup', { id: 'tb-old' })] })
 
   let surfaced = null
   const store = createExternalStore(stableDir, {
@@ -555,18 +448,14 @@ test('malformed nonempty primary config is kept intact and surfaces error instea
 })
 
 test('late legacy recovery produces strictly newer updatedAt even when primary timestamp is ahead of local clock', (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'peartube-ext-monotonic-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
-
-  const stableDir = join(root, 'cast')
-  const usbDir = join(root, 'usb-peer-seed')
-  const peerDir = join(root, 'linked-peer')
-  mkdirSync(stableDir, { recursive: true })
-  mkdirSync(usbDir, { recursive: true })
-  mkdirSync(peerDir, { recursive: true })
+  const {
+    cast: stableDir,
+    'usb-peer-seed': usbDir,
+    'linked-peer': peerDir
+  } = makeDirs(t, 'peartube-ext-monotonic-', ['cast', 'usb-peer-seed', 'linked-peer'])
 
   createExternalStore(usbDir).update({
-    debrid: [{ id: 'tb-1', type: 'torbox', name: 'TorBox', apiKey: 'tb-future-clock-key' }],
+    debrid: [torbox('tb-future-clock-key')],
     updatedAt: 1_000
   })
 
@@ -588,34 +477,20 @@ test('late legacy recovery produces strictly newer updatedAt even when primary t
 })
 
 test('recoverExternalLegacyDirs recovers late USB keys without closing peerApi and survives write errors', async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'peartube-ext-live-recover-'))
-  const castDir = join(root, 'cast')
-  const usbDir = join(root, 'usb-peer-seed')
-  const roCastDir = join(root, 'readonly-cast')
-  t.after(() => {
-    try {
-      chmodSync(roCastDir, 0o700)
-    } catch (err) {
-      void err
-    }
-    rmSync(root, { recursive: true, force: true })
-  })
+  const {
+    cast: castDir,
+    'usb-peer-seed': usbDir,
+    'readonly-cast': roCastDir
+  } = makeDirs(
+    t,
+    'peartube-ext-live-recover-',
+    ['cast', 'usb-peer-seed', 'readonly-cast'],
+    ['readonly-cast']
+  )
 
-  mkdirSync(castDir, { recursive: true })
-  mkdirSync(usbDir, { recursive: true })
-  mkdirSync(roCastDir, { recursive: true })
+  createExternalStore(usbDir).update({ debrid: [torbox('tb-live-usb-key')] })
 
-  createExternalStore(usbDir).update({
-    debrid: [{ id: 'tb-1', type: 'torbox', name: 'TorBox', apiKey: 'tb-live-usb-key' }]
-  })
-
-  const ext = createExternalStreaming({
-    storage: castDir,
-    configStorage: castDir,
-    getNode: () => null,
-    getAcquirer: () => null,
-    getCinemetaUrl: () => 'https://v3-cinemeta.strem.io'
-  })
+  const ext = makeStreaming(castDir, castDir)
   assert.equal(ext.getConfig().debrid.length, 0)
 
   let closed = false
@@ -641,15 +516,8 @@ test('recoverExternalLegacyDirs recovers late USB keys without closing peerApi a
   assert.equal(ext.getConfig().debrid.length, 1)
   assert.equal(ext.getConfig().debrid[0].hasApiKey, true)
 
-  // Read-only destination failure must surface without throwing or closing the running API.
   if (process.platform !== 'win32' && process.getuid?.() !== 0) {
-    const roExt = createExternalStreaming({
-      storage: roCastDir,
-      configStorage: roCastDir,
-      getNode: () => null,
-      getAcquirer: () => null,
-      getCinemetaUrl: () => 'https://v3-cinemeta.strem.io'
-    })
+    const roExt = makeStreaming(roCastDir, roCastDir)
     chmodSync(roCastDir, 0o500)
     let roClosed = false
     const roApi = {

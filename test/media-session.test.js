@@ -328,6 +328,29 @@ test('media session skips download prefetch when a non-writable blob is already 
   assert.equal(downloadCalls, 0, 'fully local non-writable blob must skip core.download prefetch')
 })
 
+async function raceDeadline(promise, ms, onReject = null) {
+  // Keeps the event loop alive while the in-memory link and unref'd stall timer run.
+  const deadline = new AbortController()
+  const run = onReject ? promise.then(() => 'done', onReject) : promise.then(() => 'done')
+  const outcome = await Promise.race([
+    run,
+    sleep(ms, 'still waiting', { signal: deadline.signal }).catch(() => 'cancelled')
+  ])
+  deadline.abort()
+  return outcome
+}
+
+function makeReaderMgr(t, createMediaSessionManager, reader, opts = {}) {
+  const mgr = createMediaSessionManager({
+    getStore: () => reader.session(),
+    resolveBlob: async (keyBuf) => ({ key: keyBuf, active: true }),
+    stallMs: 300,
+    ...opts
+  })
+  t.after(() => mgr.abortAll())
+  return mgr
+}
+
 test('media session closes a connection that stops delivering blocks, so the read finishes over a fresh one', async (t) => {
   const { blobSpecEncoding, createMediaSessionManager } = await loadMediaSession()
   const { store: writer, hex, blobSpec, payload } = await createSeededBlob(t, blobSpecEncoding)
@@ -339,12 +362,7 @@ test('media session closes a connection that stops delivering blocks, so the rea
   })
   link.cut()
 
-  const mgr = createMediaSessionManager({
-    getStore: () => reader.session(),
-    resolveBlob: async (keyBuf) => ({ key: keyBuf, active: true }),
-    stallMs: 300
-  })
-  t.after(() => mgr.abortAll())
+  const mgr = makeReaderMgr(t, createMediaSessionManager, reader)
   const opened = await mgr.open({
     kind: 'p2p',
     key: 'wedged',
@@ -359,13 +377,7 @@ test('media session closes a connection that stops delivering blocks, so the rea
       received.push(ch)
     }
   )
-  // The in-memory link holds no handle and the watchdog timer is unref'd: this deadline keeps the event loop alive.
-  const deadline = new AbortController()
-  const outcome = await Promise.race([
-    read.then(() => 'done'),
-    sleep(5000, 'still waiting', { signal: deadline.signal }).catch(() => 'cancelled')
-  ])
-  deadline.abort()
+  const outcome = await raceDeadline(read, 5000)
   assert.equal(outcome, 'done', 'a read on a silent connection must finish over a fresh one')
   assert.equal(joins, 2)
   assert.ok(b4a.equals(b4a.concat(received), payload))
@@ -373,7 +385,6 @@ test('media session closes a connection that stops delivering blocks, so the rea
 
 test('media session guards the seek of a non-uniform blob, so a read past its start finishes over a fresh connection', async (t) => {
   const { blobSpecEncoding, createMediaSessionManager } = await loadMediaSession()
-  // 64 KiB blocks: a read that starts past byte 0 first seeks the Merkle tree over the network for its block.
   const {
     store: writer,
     hex,
@@ -388,32 +399,19 @@ test('media session guards the seek of a non-uniform blob, so a read past its st
   })
   link.cut()
 
-  const mgr = createMediaSessionManager({
-    getStore: () => reader.session(),
-    resolveBlob: async (keyBuf) => ({ key: keyBuf, active: true }),
-    stallMs: 300
-  })
-  t.after(() => mgr.abortAll())
+  const mgr = makeReaderMgr(t, createMediaSessionManager, reader)
   const opened = await mgr.open({ kind: 'p2p', key: 'seek', blobs: hex, blobSpec, purpose: 'play' })
   const offset = 700_000
   const received = []
   const read = mgr.readStream({ handle: opened.handle, offset, length: 100_000 }, async (ch) => {
     received.push(ch)
   })
-  // The in-memory link holds no handle and the watchdog timer is unref'd: this deadline keeps the event loop alive.
-  const deadline = new AbortController()
-  const outcome = await Promise.race([
-    read.then(() => 'done'),
-    sleep(5000, 'still waiting', { signal: deadline.signal }).catch(() => 'cancelled')
-  ])
-  deadline.abort()
+  const outcome = await raceDeadline(read, 5000)
   assert.equal(outcome, 'done', 'a seek on a silent connection must finish over a fresh one')
   assert.equal(joins, 2)
   assert.ok(b4a.equals(b4a.concat(received), payload.subarray(offset, offset + 100_000)))
 })
 
-// A read whose seek waits on a silent connection, with no connection to replace it. `stop(mgr, signal)` ends the read
-// 100 ms in, before the 300 ms stall wait. Returns how the read ended and whether the guard closed the connection.
 async function stopDuringSeek(t, stop) {
   const { blobSpecEncoding, createMediaSessionManager } = await loadMediaSession()
   const {
@@ -425,12 +423,7 @@ async function stopDuringSeek(t, stop) {
   let closed = false
   link.readerSide.once('close', () => (closed = true))
   link.cut()
-  const mgr = createMediaSessionManager({
-    getStore: () => reader.session(),
-    resolveBlob: async (keyBuf) => ({ key: keyBuf, active: true }),
-    stallMs: 300
-  })
-  t.after(() => mgr.abortAll())
+  const mgr = makeReaderMgr(t, createMediaSessionManager, reader)
   const opened = await mgr.open({ kind: 'p2p', key: 'stop', blobs: hex, blobSpec, purpose: 'play' })
   const ac = new AbortController()
   const read = mgr.readStream(
@@ -440,17 +433,7 @@ async function stopDuringSeek(t, stop) {
   )
   await sleep(100)
   stop(mgr, ac)
-  // The in-memory link holds no handle and the watchdog timer is unref'd: this deadline keeps the event loop alive.
-  const deadline = new AbortController()
-  const outcome = await Promise.race([
-    read.then(
-      () => 'done',
-      (err) => `failed: ${err.message}`
-    ),
-    sleep(2000, 'still waiting', { signal: deadline.signal }).catch(() => 'cancelled')
-  ])
-  deadline.abort()
-  // Well past the stall wait: a watch left running would have closed the connection by now.
+  const outcome = await raceDeadline(read, 2000, (err) => `failed: ${err.message}`)
   await sleep(1000)
   return { outcome, closed }
 }
@@ -470,19 +453,13 @@ test('media session fails a read suspended during its seek, and stops its stall 
 test('media session keeps a slow connection that still delivers a block packet by packet', async (t) => {
   const { blobSpecEncoding, createMediaSessionManager } = await loadMediaSession()
   const { store: writer, hex, blobSpec, payload } = await createSeededBlob(t, blobSpecEncoding)
-  // About 400 KiB/s: one 512 KiB block takes over a second, far past stallMs, yet bytes arrive all the time.
   const { reader, link } = await createReaderOf(t, writer, hex, {
     trickle: { sliceBytes: 16 * 1024, everyMs: 40 }
   })
   let closed = false
   link.readerSide.once('close', () => (closed = true))
 
-  const mgr = createMediaSessionManager({
-    getStore: () => reader.session(),
-    resolveBlob: async (keyBuf) => ({ key: keyBuf, active: true }),
-    stallMs: 300
-  })
-  t.after(() => mgr.abortAll())
+  const mgr = makeReaderMgr(t, createMediaSessionManager, reader)
   const opened = await mgr.open({ kind: 'p2p', key: 'slow', blobs: hex, blobSpec, purpose: 'play' })
   const received = []
   const read = mgr.readStream(
@@ -491,12 +468,7 @@ test('media session keeps a slow connection that still delivers a block packet b
       received.push(ch)
     }
   )
-  const deadline = new AbortController()
-  const outcome = await Promise.race([
-    read.then(() => 'done'),
-    sleep(20_000, 'still waiting', { signal: deadline.signal }).catch(() => 'cancelled')
-  ])
-  deadline.abort()
+  const outcome = await raceDeadline(read, 20_000)
   assert.equal(closed, false, 'a slow link that still delivers must not be closed')
   assert.equal(outcome, 'done')
   assert.ok(b4a.equals(b4a.concat(received), payload))
@@ -509,12 +481,7 @@ test('media session keeps the connection while the player holds back a read', as
   let closed = false
   link.readerSide.once('close', () => (closed = true))
 
-  const mgr = createMediaSessionManager({
-    getStore: () => reader.session(),
-    resolveBlob: async (keyBuf) => ({ key: keyBuf, active: true }),
-    stallMs: 300
-  })
-  t.after(() => mgr.abortAll())
+  const mgr = makeReaderMgr(t, createMediaSessionManager, reader)
   const opened = await mgr.open({
     kind: 'p2p',
     key: 'paused',

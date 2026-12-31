@@ -115,6 +115,27 @@ test('parseHlsTsSegments classifies live sliding-window playlists vs VOD playlis
   assert.equal(vod.isLive, false)
 })
 
+async function startServer(t, handler) {
+  const srv = http.createServer(handler)
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => srv.close(resolve)))
+  return `http://127.0.0.1:${srv.address().port}`
+}
+
+async function startHlsProxy(t, cdnHandler, playlistPath) {
+  const cdnBase = await startServer(t, cdnHandler)
+  const session = await createHlsTsSession({
+    playlistUrl: `${cdnBase}${playlistPath}`,
+    allowPrivate: true
+  })
+  return startServer(t, (req, res) => {
+    session.serve(req, res).catch(() => {
+      if (!res.headersSent) res.writeHead(502)
+      res.end()
+    })
+  })
+}
+
 test('createHlsTsSession tails live sliding-window HLS from live edge and polls new segments until ENDLIST', async (t) => {
   let playlistHits = 0
   const requestedSegs = []
@@ -128,78 +149,64 @@ test('createHlsTsSession tails live sliding-window HLS from live edge and polls 
     ['/seg106.ts', makeTsPacket(0x16)]
   ])
 
-  const cdn = http.createServer((req, res) => {
-    if (req.url === '/live.m3u8') {
-      playlistHits += 1
-      const lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:1']
-      if (playlistHits === 1) {
-        lines.push(
-          '#EXT-X-MEDIA-SEQUENCE:100',
-          '#EXTINF:1.0,',
-          '/seg100.ts',
-          '#EXTINF:1.0,',
-          '/seg101.ts',
-          '#EXTINF:1.0,',
-          '/seg102.ts',
-          '#EXTINF:1.0,',
-          '/seg103.ts',
-          '#EXTINF:1.0,',
-          '/seg104.ts'
-        )
-      } else if (playlistHits === 2) {
-        lines.push(
-          '#EXT-X-MEDIA-SEQUENCE:103',
-          '#EXTINF:1.0,',
-          '/seg103.ts',
-          '#EXTINF:1.0,',
-          '/seg104.ts',
-          '#EXTINF:1.0,',
-          '/seg105.ts'
-        )
-      } else {
-        lines.push(
-          '#EXT-X-MEDIA-SEQUENCE:104',
-          '#EXTINF:1.0,',
-          '/seg104.ts',
-          '#EXTINF:1.0,',
-          '/seg105.ts',
-          '#EXTINF:1.0,',
-          '/seg106.ts',
-          '#EXT-X-ENDLIST'
-        )
+  const proxyBase = await startHlsProxy(
+    t,
+    (req, res) => {
+      if (req.url === '/live.m3u8') {
+        playlistHits += 1
+        const lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:1']
+        if (playlistHits === 1) {
+          lines.push(
+            '#EXT-X-MEDIA-SEQUENCE:100',
+            '#EXTINF:1.0,',
+            '/seg100.ts',
+            '#EXTINF:1.0,',
+            '/seg101.ts',
+            '#EXTINF:1.0,',
+            '/seg102.ts',
+            '#EXTINF:1.0,',
+            '/seg103.ts',
+            '#EXTINF:1.0,',
+            '/seg104.ts'
+          )
+        } else if (playlistHits === 2) {
+          lines.push(
+            '#EXT-X-MEDIA-SEQUENCE:103',
+            '#EXTINF:1.0,',
+            '/seg103.ts',
+            '#EXTINF:1.0,',
+            '/seg104.ts',
+            '#EXTINF:1.0,',
+            '/seg105.ts'
+          )
+        } else {
+          lines.push(
+            '#EXT-X-MEDIA-SEQUENCE:104',
+            '#EXTINF:1.0,',
+            '/seg104.ts',
+            '#EXTINF:1.0,',
+            '/seg105.ts',
+            '#EXTINF:1.0,',
+            '/seg106.ts',
+            '#EXT-X-ENDLIST'
+          )
+        }
+        res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' })
+        res.end(lines.join('\n'))
+        return
       }
-      res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' })
-      res.end(lines.join('\n'))
-      return
-    }
-    const payload = segPayloads.get(req.url)
-    if (!payload) {
-      res.writeHead(404)
-      res.end()
-      return
-    }
-    requestedSegs.push(req.url)
-    res.writeHead(200, { 'content-type': 'video/mp2t', 'content-length': String(payload.length) })
-    res.end(payload)
-  })
-  await new Promise((resolve) => cdn.listen(0, '127.0.0.1', resolve))
-  t.after(() => new Promise((resolve) => cdn.close(resolve)))
-  const cdnBase = `http://127.0.0.1:${cdn.address().port}`
-
-  const session = await createHlsTsSession({
-    playlistUrl: `${cdnBase}/live.m3u8`,
-    allowPrivate: true
-  })
-
-  const proxy = http.createServer((req, res) => {
-    session.serve(req, res).catch(() => {
-      if (!res.headersSent) res.writeHead(502)
-      res.end()
-    })
-  })
-  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve))
-  t.after(() => new Promise((resolve) => proxy.close(resolve)))
-  const proxyBase = `http://127.0.0.1:${proxy.address().port}`
+      const payload = segPayloads.get(req.url)
+      if (!payload) {
+        res.writeHead(404)
+        res.end()
+        return
+      }
+      requestedSegs.push(req.url)
+      res.writeHead(200, { 'content-type': 'video/mp2t', 'content-length': String(payload.length) })
+      res.end(payload)
+    },
+    '/live.m3u8'
+  )
 
   const res = await fetch(`${proxyBase}/stream`)
   assert.equal(res.status, 200)
@@ -245,57 +252,43 @@ test('createHlsTsSession rebases 33-bit wrap, unaligned chunks, and EXT-X-DISCON
   })
 
   let playlistHits = 0
-  const cdn = http.createServer((req, res) => {
-    if (req.url === '/wrap.m3u8') {
-      playlistHits += 1
-      const lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:1']
-      if (playlistHits === 1) {
-        lines.push('#EXT-X-MEDIA-SEQUENCE:1', '#EXTINF:1.0,', '/seg0.ts')
-      } else {
-        lines.push(
-          '#EXT-X-MEDIA-SEQUENCE:1',
-          '#EXTINF:1.0,',
-          '/seg0.ts',
-          '#EXT-X-DISCONTINUITY',
-          '#EXTINF:1.0,',
-          '/seg1.ts',
-          '#EXT-X-ENDLIST'
-        )
+  const proxyBase = await startHlsProxy(
+    t,
+    (req, res) => {
+      if (req.url === '/wrap.m3u8') {
+        playlistHits += 1
+        const lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:1']
+        if (playlistHits === 1) {
+          lines.push('#EXT-X-MEDIA-SEQUENCE:1', '#EXTINF:1.0,', '/seg0.ts')
+        } else {
+          lines.push(
+            '#EXT-X-MEDIA-SEQUENCE:1',
+            '#EXTINF:1.0,',
+            '/seg0.ts',
+            '#EXT-X-DISCONTINUITY',
+            '#EXTINF:1.0,',
+            '/seg1.ts',
+            '#EXT-X-ENDLIST'
+          )
+        }
+        res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' })
+        res.end(lines.join('\n'))
+        return
       }
-      res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' })
-      res.end(lines.join('\n'))
-      return
-    }
-    const payload = req.url === '/seg0.ts' ? seg0 : req.url === '/seg1.ts' ? seg1 : null
-    if (!payload) {
-      res.writeHead(404)
+      const payload = req.url === '/seg0.ts' ? seg0 : req.url === '/seg1.ts' ? seg1 : null
+      if (!payload) {
+        res.writeHead(404)
+        res.end()
+        return
+      }
+      res.writeHead(200, { 'content-type': 'video/mp2t' })
+      for (let i = 0; i < payload.length; i += 73) {
+        res.write(payload.subarray(i, Math.min(payload.length, i + 73)))
+      }
       res.end()
-      return
-    }
-    res.writeHead(200, { 'content-type': 'video/mp2t' })
-    for (let i = 0; i < payload.length; i += 73) {
-      res.write(payload.subarray(i, Math.min(payload.length, i + 73)))
-    }
-    res.end()
-  })
-  await new Promise((resolve) => cdn.listen(0, '127.0.0.1', resolve))
-  t.after(() => new Promise((resolve) => cdn.close(resolve)))
-  const cdnBase = `http://127.0.0.1:${cdn.address().port}`
-
-  const session = await createHlsTsSession({
-    playlistUrl: `${cdnBase}/wrap.m3u8`,
-    allowPrivate: true
-  })
-
-  const proxy = http.createServer((req, res) => {
-    session.serve(req, res).catch(() => {
-      if (!res.headersSent) res.writeHead(502)
-      res.end()
-    })
-  })
-  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve))
-  t.after(() => new Promise((resolve) => proxy.close(resolve)))
-  const proxyBase = `http://127.0.0.1:${proxy.address().port}`
+    },
+    '/wrap.m3u8'
+  )
 
   const res = await fetch(`${proxyBase}/stream`)
   assert.equal(res.status, 200)
@@ -330,62 +323,48 @@ test('createHlsTsSession refreshes live edge on reconnect and rebases multi-hour
       makeTsPacket(seq & 0xff)
     ])
 
-  const cdn = http.createServer((req, res) => {
-    if (req.url === '/live.m3u8') {
-      playlistHits += 1
-      const lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:1']
-      if (playlistHits === 1) {
-        lines.push(
-          '#EXT-X-MEDIA-SEQUENCE:200',
-          '#EXTINF:1.0,',
-          '/seg200.ts',
-          '#EXTINF:1.0,',
-          '/seg201.ts'
-        )
-      } else {
-        lines.push(
-          '#EXT-X-MEDIA-SEQUENCE:205',
-          '#EXTINF:1.0,',
-          '/seg205.ts',
-          '#EXTINF:1.0,',
-          '/seg206.ts',
-          '#EXT-X-ENDLIST'
-        )
+  const proxyBase = await startHlsProxy(
+    t,
+    (req, res) => {
+      if (req.url === '/live.m3u8') {
+        playlistHits += 1
+        const lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:1']
+        if (playlistHits === 1) {
+          lines.push(
+            '#EXT-X-MEDIA-SEQUENCE:200',
+            '#EXTINF:1.0,',
+            '/seg200.ts',
+            '#EXTINF:1.0,',
+            '/seg201.ts'
+          )
+        } else {
+          lines.push(
+            '#EXT-X-MEDIA-SEQUENCE:205',
+            '#EXTINF:1.0,',
+            '/seg205.ts',
+            '#EXTINF:1.0,',
+            '/seg206.ts',
+            '#EXT-X-ENDLIST'
+          )
+        }
+        res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' })
+        res.end(lines.join('\n'))
+        return
       }
-      res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' })
-      res.end(lines.join('\n'))
-      return
-    }
-    const m = /^\/seg(\d+)\.ts$/.exec(req.url)
-    if (!m) {
-      res.writeHead(404)
-      res.end()
-      return
-    }
-    const seq = Number(m[1])
-    requestedSegs.push(req.url)
-    const buf = mkSeg(seq, BigInt(seq - 200) * 90_000n)
-    res.writeHead(200, { 'content-type': 'video/mp2t', 'content-length': String(buf.length) })
-    res.end(buf)
-  })
-  await new Promise((resolve) => cdn.listen(0, '127.0.0.1', resolve))
-  t.after(() => new Promise((resolve) => cdn.close(resolve)))
-  const cdnBase = `http://127.0.0.1:${cdn.address().port}`
-
-  const session = await createHlsTsSession({
-    playlistUrl: `${cdnBase}/live.m3u8`,
-    allowPrivate: true
-  })
-
-  const proxy = http.createServer((req, res) => {
-    session.serve(req, res).catch(() => {
-      if (!res.headersSent) res.writeHead(502)
-      res.end()
-    })
-  })
-  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve))
-  t.after(() => new Promise((resolve) => proxy.close(resolve)))
-  const proxyBase = `http://127.0.0.1:${proxy.address().port}`
+      const m = /^\/seg(\d+)\.ts$/.exec(req.url)
+      if (!m) {
+        res.writeHead(404)
+        res.end()
+        return
+      }
+      const seq = Number(m[1])
+      requestedSegs.push(req.url)
+      const buf = mkSeg(seq, BigInt(seq - 200) * 90_000n)
+      res.writeHead(200, { 'content-type': 'video/mp2t', 'content-length': String(buf.length) })
+      res.end(buf)
+    },
+    '/live.m3u8'
+  )
 
   const ac = new AbortController()
   const probeRes = await fetch(`${proxyBase}/stream`, {

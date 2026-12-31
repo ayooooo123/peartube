@@ -217,7 +217,7 @@ export const page = `<!doctype html>
   :root { --card-fill: var(--raised); --card-step: color-mix(in srgb, var(--text) 4%, var(--raised)); --hero-end: var(--raised); --hero-lip: linear-gradient(180deg, transparent 80%, var(--raised) 100%); }
   html[data-theme='light'] { --card-fill: var(--surface); --card-step: var(--raised); --hero-end: rgba(6,7,10,.96); --hero-lip: none; }
   @media (prefers-color-scheme: light) { html[data-theme='system'], html:not([data-theme]) { --card-fill: var(--surface); --card-step: var(--raised); --hero-end: rgba(6,7,10,.96); --hero-lip: none; } }
-  .card, .find-link, .disc-follow-wrap, .person, .disc-bcreator, .tracks-tbl, .guide, .p2p-panel, .net-scene, .liked-pin, .prov-panel, .porch-slot, .yt-pick, #ytSave, dialog.sheet, dialog.menu, #castBar { --surface: var(--card-fill); --raised: var(--card-step); }
+  .card, .find-link, .disc-follow-wrap, .person, .disc-bcreator, .tracks-tbl, .p2p-panel, .net-scene, .liked-pin, .prov-panel, .porch-slot, .yt-pick, #ytSave, dialog.sheet, dialog.menu, #castBar { --surface: var(--card-fill); --raised: var(--card-step); }
   .card { background: var(--card-fill); border: 0; box-shadow: var(--elevation-card, none); border-radius: var(--r-panel); padding: 18px; margin-bottom: 14px; }
   .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   .grow { flex: 1; min-width: 0; }
@@ -350,7 +350,6 @@ export const page = `<!doctype html>
   .cast-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
   .cast-head-meta { display: flex; align-items: center; gap: 8px; min-width: 0; }
   .cast-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex: none; }
-  .cast-dot.handoff { background: var(--brand); }
   .cast-dot.paused { background: var(--dim); }
   .cast-where { font-size: 12px; font-weight: 600; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .cast-stop-ic { width: 30px; height: 30px; padding: 0; border-radius: 50%; border: 0; background: transparent; color: var(--dim); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
@@ -454,8 +453,6 @@ export const page = `<!doctype html>
   .info-row { display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: 12px; }
   .info-row > :first-child { color: var(--dim); }
   .info-row > :last-child { overflow-wrap: anywhere; }
-  .info-peer { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-  .info-peer code { font-family: ui-monospace, Menlo, monospace; font-size: 12px; color: var(--dim); }
   .bar-track { height: 3px; background: var(--raised); border-radius: 2px; margin-top: 10px; overflow: hidden; }
   .bar-track > div { height: 100%; background: var(--brand); border-radius: 2px; transition: width var(--t-base) var(--ease); }
   .tag { font-size: 11.5px; padding: 3px 9px; border-radius: var(--r-pill); background: var(--raised); color: var(--dim); white-space: nowrap; font-weight: 600; letter-spacing: .01em; }
@@ -1160,8 +1157,6 @@ export const page = `<!doctype html>
   .home-hero .btn.primary, .watch-hero .btn.primary, .tonight-card .btn.primary { background: var(--pearl); color: var(--pearl-ink); border-color: transparent; }
   .home-hero .btn.primary:hover:not(:disabled), .watch-hero .btn.primary:hover:not(:disabled), .tonight-card .btn.primary:hover:not(:disabled) { background: #fff; }
   .btn .h-ic { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; flex: none; }
-  .home-collage { position: absolute; z-index: -1; right: 18px; top: 18px; display: grid; grid-template-columns: repeat(2, 84px); gap: 8px; transform: rotate(6deg); opacity: .95; pointer-events: none; }
-  .home-collage .sleeve, .home-collage img { width: 84px; height: 84px; border-radius: 10px; object-fit: cover; box-shadow: 0 8px 22px rgb(0 0 0 / .42); }
   .top-acts { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 10px; }
   .top-acts .btn { min-height: 42px; padding: 0 18px; border-radius: 12px; }
   .listen-row { display: flex; align-items: center; gap: 14px; margin-bottom: 20px; }
@@ -1192,40 +1187,6 @@ export const page = `<!doctype html>
   .t-cell a:hover { color: var(--text); text-decoration: underline; }
   .t-sort-pick { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
   .t-sort-pick select { max-width: 240px; }
-  .tonight-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-bottom: 24px; }
-  .az-bar { display: flex; flex-wrap: wrap; gap: 4px; margin: 18px 0 12px; }
-  .az-bar button { min-width: 36px; min-height: 36px; padding: 0 8px; border: 1px solid transparent; border-radius: 10px; background: transparent; color: var(--dim); font: inherit; font-size: 13.5px; font-weight: 700; cursor: pointer; }
-  .az-bar button:hover { background: var(--raised); color: var(--text); }
-  .az-letter { margin: 16px 0 4px; padding: 0 8px; font-size: 13px; font-weight: 800; color: var(--dim); letter-spacing: .05em; }
-  .az-list { columns: 3 260px; column-gap: 24px; }
-  .az-row { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 4px 8px; border-radius: 10px; break-inside: avoid; color: var(--text); text-decoration: none; }
-  .az-row:hover { background: var(--raised); }
-  .az-swatch { width: 10px; height: 26px; border-radius: 4px; flex: none; background: hsl(var(--h, 258) 60% 48%); }
-  .shelf-row { margin-bottom: 26px; }
-  .shelf-row h2 { margin: 0 0 10px; font-size: 18px; }
-  .shelf-wrap { overflow-x: auto; padding: 14px 14px 12px; border-bottom: 10px solid color-mix(in srgb, var(--text) 13%, var(--bg)); border-radius: 0 0 6px 6px; box-shadow: 0 16px 22px -14px rgb(0 0 0 / .55); }
-  .spine-shelf { display: flex; align-items: flex-end; gap: 5px; min-height: 224px; }
-  .spine { position: relative; flex: none; width: var(--w, 40px); height: calc(196px + var(--tall, 0) * 1px); padding: 10px 4px 8px; border: 0; border-radius: 5px 5px 2px 2px; background: linear-gradient(90deg, hsl(var(--h, 258) 52% 24%), hsl(var(--h, 258) 60% 42%) 22%, hsl(var(--h, 258) 58% 34%) 78%, hsl(var(--h, 258) 50% 20%)); box-shadow: var(--frame-optical); color: #fff; display: flex; flex-direction: column; align-items: center; justify-content: space-between; cursor: pointer; transition: transform var(--t-fast) var(--ease); transform-origin: 50% 100%; }
-  .spine:hover, .spine:focus-visible { transform: translateY(-12px); }
-  .spine.mark::after { content: ''; position: absolute; top: 0; right: 5px; width: 8px; height: 20px; background: var(--brand-hover); clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 72%, 0 100%); }
-  .spine-top { font-size: 10px; font-weight: 800; opacity: .85; }
-  .spine-name { writing-mode: vertical-rl; font-size: 13px; font-weight: 800; letter-spacing: .02em; text-transform: uppercase; max-height: 148px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .spine-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 2px rgb(0 0 0 / .35); }
-  .spine-dot.away { background: transparent; box-shadow: inset 0 0 0 2px rgb(255 255 255 / .65); }
-  .cover-card { display: grid; grid-template-columns: 140px minmax(0, 1fr); gap: 18px; align-items: start; margin-top: 10px; }
-  .onnow-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-bottom: 20px; }
-  .guide { overflow-x: auto; border-radius: var(--r-panel); background: var(--card-fill); box-shadow: var(--elevation-card, none); }
-  .guide-in { position: relative; width: max-content; min-width: 100%; padding-bottom: 6px; }
-  .guide-times, .guide-row { display: flex; align-items: stretch; }
-  .guide-times { border-bottom: 1px solid var(--divider); color: var(--dim); font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums; padding: 8px 0; }
-  .guide-row { border-bottom: 1px solid var(--divider); height: 64px; }
-  .guide-row:last-child { border-bottom: 0; }
-  .guide-ch { position: sticky; left: 0; z-index: 2; flex: none; width: 112px; padding: 6px 12px; background: var(--raised); display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 700; }
-  .guide-block { flex: none; margin: 6px 2px; padding: 0 10px; border: 0; border-radius: 10px; background: linear-gradient(120deg, hsl(var(--h, 258) 52% 32%), hsl(calc(var(--h, 258) + 40) 56% 20%)); color: #fff; text-align: left; cursor: pointer; display: flex; flex-direction: column; justify-content: center; gap: 2px; overflow: hidden; }
-  .guide-block.now { box-shadow: inset 0 0 0 2px #fff; }
-  .guide-block strong, .guide-block small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .guide-block small { opacity: .82; font-size: 11px; }
-  .guide-now { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--bad); pointer-events: none; z-index: 3; }
   .net-wrap { margin-bottom: 24px; }
   .net-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
   .net-head h2 { margin: 0; font-size: 32px; line-height: 1.08; letter-spacing: -.025em; font-weight: 800; }
@@ -1303,16 +1264,13 @@ export const page = `<!doctype html>
     .p2p-band-bar, .p2p-band-bytes { display: none; }
     .p2p-band-rate { grid-column: 2 / -1; text-align: left; }
   }
-  @media (max-width: 900px) { .home-pair, .tonight-grid, .onnow-grid { grid-template-columns: 1fr; } .az-list { columns: 1; } }
+  @media (max-width: 900px) { .home-pair { grid-template-columns: 1fr; } }
   @media (max-width: 700px) {
     .home-hero, .watch-hero { padding: 20px; min-height: 200px; border-radius: 18px; }
     .home-hero::after, .watch-hero::after, .tonight-card::after { background: var(--hero-lip), linear-gradient(90deg, rgba(6,7,10,.82) 0%, rgba(6,7,10,.64) 60%, rgba(6,7,10,.44) 100%), linear-gradient(180deg, rgba(6,7,10,.56) 0%, rgba(6,7,10,.64) 38%, rgba(6,7,10,.78) 68%, rgba(6,7,10,.90) 86%, var(--hero-end) 100%); }
-    .home-collage { grid-template-columns: repeat(2, 58px); gap: 6px; right: 12px; top: 12px; }
-    .home-collage .sleeve, .home-collage img { width: 58px; height: 58px; }
     .tracks-thead { display: none; }
     .tracks-trow { grid-template-columns: minmax(0, 1fr) 36px 44px; padding: 6px 10px; }
     .tracks-trow .c-hide-sm { display: none; }
-    .cover-card { grid-template-columns: 1fr; }
   }
   /* ==== end Sketch sync ==== */
   /* ==== Socratic Craft: Optical Frame (Law 1), Liked Songs & Hearts, Calm Provenance, The Porch, Signal-Weave Scrubber ==== */
@@ -1910,13 +1868,6 @@ export const page = `<!doctype html>
         <div class="msg" id="ccMsg" role="status"></div>
       </form>
     </div>
-  </div>
-</dialog>
-<dialog id="coverDlg" class="sheet" aria-labelledby="coverTitle">
-  <div class="sheet-body">
-    <h3 id="coverTitle" tabindex="-1"></h3>
-    <button class="btn quiet sheet-close" id="coverClose" type="button" data-close>Close</button>
-    <div id="coverBody"></div>
   </div>
 </dialog>
 <dialog id="catTitleDlg" class="sheet wide-sheet" aria-labelledby="catTitleHead">
@@ -3452,16 +3403,6 @@ function resumeTiles (tiles) {
   }
   return out.sort((a, b) => b.w.t - a.w.t).slice(0, 6)
 }
-function artImg (t, kind, cls) {
-  const img = h('img', { class: cls || '', alt: '', loading: 'lazy', decoding: 'async', fetchpriority: 'low' })
-  if (!t.imdb) { img.style.display = 'none'; return img }
-  img.src = '/v1/' + kind + '/' + t.imdb
-  img.onerror = () => {
-    if (kind !== 'poster') { img.onerror = () => { img.style.visibility = 'hidden' }; img.src = '/v1/poster/' + t.imdb }
-    else img.style.visibility = 'hidden'
-  }
-  return img
-}
 // Time left, in words: "1 h 36 min left", "31 min left". A clock reading 1:36:12 is a position, not a length.
 function timeLeft (secs) {
   const m = Math.max(1, Math.round(Math.max(0, secs) / 60))
@@ -3577,21 +3518,6 @@ function homeRow (title, all, href, body) {
   return h('section', { class: 'home-row' },
     h('div', { class: 'row-head' }, h('h2', null, title), all ? h('a', { class: 'row-all', href }, all) : null),
     body)
-}
-function pickSurpriseVideo (videos, excludeKey) {
-  const unwatchedLocal = videos.filter(t => t.key !== excludeKey && t.saved === t.items.length && !t.items.some(i => watchStore[watchId(i.e)]))
-  let pool = unwatchedLocal
-  if (!pool.length) pool = videos.filter(t => t.key !== excludeKey && t.saved > 0)
-  if (!pool.length) pool = videos.filter(t => t.key !== excludeKey)
-  if (!pool.length) pool = videos
-  if (!pool.length) return null
-  return pool[Math.floor(Math.random() * pool.length)]
-}
-function playSurpriseVideo (videos) {
-  const pick = pickSurpriseVideo(videos, '')
-  if (!pick) return
-  const up = nextUp(pick)
-  play(up.i.e)
 }
 function heroIcon (kind) {
   const paths = {
@@ -4537,203 +4463,8 @@ function renderHome (force) {
   renderCuratedShelvesInto($('homeCurated'), '', true)
 }
 
-// ---- Watch: the video room. Four views share one library: Rows (default, with kind chips), Tonight (three picks
-// + A-Z index), Video store (spine shelves) and Channels (pseudo-live 4-hour guide).
-const WATCH_MODES = [['rows', 'Rows', ''], ['tonight', 'Tonight', 'tonight'], ['shelf', 'Store', 'shelf'], ['channels', 'Channels', 'channels']]
-function watchMode () {
-  if (placeArg === 'tonight' || placeArg === 'shelf' || placeArg === 'channels') return placeArg
-  return 'rows'
-}
+// ---- Watch: the video room.
 const libKind = () => (KINDS.find(k => k[2] && k[2] === placeArg) || KINDS[0])[0]
-let tonightPickKey = ''
-function stripArticle (name) {
-  return String(name || '').replace(/^(the|a|an)\\s+/i, '')
-}
-function videoProgressOf (t) {
-  let best = null
-  for (const i of t.items) {
-    const w = watchStore[watchId(i.e)]
-    if (!w || !(w.dur > 0)) continue
-    const pct = w.at / w.dur
-    if (pct < 0.02 || pct > 0.95) continue
-    if (!best || (w.t || 0) > (best.w.t || 0)) best = { i, w, pct }
-  }
-  return best
-}
-function openCoverSheet (opener, t) {
-  const up = nextUp(t)
-  const prog = videoProgressOf(t)
-  const [state] = tileState(t)
-  const totalBytes = t.items.reduce((n, i) => n + (i.e.size || 0), 0)
-  $('coverTitle').textContent = t.title
-  $('coverBody').replaceChildren(h('div', { class: 'cover-card' },
-    posterBox(t.imdb ? '/v1/poster/' + t.imdb : null, t.title, '', t.kind),
-    h('div', { class: 'stack' },
-      h('div', { class: 'meta' }, [tileLine(t), totalBytes ? size(totalBytes) : '', state].filter(Boolean).join(' · ')),
-      prog ? h('div', { class: 'meta' }, timeLeft(prog.w.dur - prog.w.at)) : null,
-      prog ? h('span', { class: 'hero-prog', 'aria-hidden': 'true' }, h('i', { style: 'width:' + Math.max(3, Math.round(prog.pct * 100)) + '%' })) : null,
-      h('div', { class: 'row', style: 'margin-top:8px' },
-        h('button', { class: 'btn primary', type: 'button', onclick: () => { closeOverlay('ui'); play(up.i.e) } }, prog ? 'Continue' : 'Play'),
-        h('button', { class: 'btn', type: 'button', onclick: () => { closeOverlay('ui'); openDetail(t.key) } }, 'Details')))))
-  return openOverlay($('coverDlg'), { opener })
-}
-function renderWatchTonight (all) {
-  const started = resumeTiles(all)
-  const cont = started[0] || null
-  const nextSeries = all.find(t => t.kind === 'show' && (!cont || t.key !== cont.t.key) && nextUp(t).verb === 'Next episode') || null
-  if (!tonightPickKey || !all.some(t => t.key === tonightPickKey)) {
-    const picked = pickSurpriseVideo(all, cont ? cont.t.key : '')
-    tonightPickKey = picked ? picked.key : ''
-  }
-  const surprise = all.find(t => t.key === tonightPickKey) || all[0]
-  const cards = []
-  if (cont) {
-    cards.push(h('div', { class: 'tonight-card', style: '--h:' + hueOf(cont.t.title) },
-      h('span', { class: 'eyebrow' }, 'Continue'),
-      h('h3', null, cont.t.kind === 'show' && cont.i.season ? cont.t.title + ' · ' + epWords(cont.i) : cont.t.title),
-      h('div', { class: 'meta' }, timeLeft(cont.w.dur - cont.w.at)),
-      h('span', { class: 'hero-prog', 'aria-hidden': 'true' }, h('i', { style: 'width:' + Math.max(3, Math.round(cont.pct * 100)) + '%' })),
-      h('div', { class: 'hero-acts' }, h('button', { class: 'btn primary', type: 'button', onclick: () => play(cont.i.e) }, 'Play'))))
-  }
-  if (nextSeries) {
-    const up = nextUp(nextSeries)
-    cards.push(h('div', { class: 'tonight-card', style: '--h:' + hueOf(nextSeries.title) },
-      h('span', { class: 'eyebrow' }, 'Next episode'),
-      h('h3', null, nextSeries.title + ' · ' + epWords(up.i)),
-      h('div', { class: 'meta' }, tileLine(nextSeries)),
-      h('div', { class: 'hero-acts' }, h('button', { class: cont ? 'btn' : 'btn primary', type: 'button', onclick: () => play(up.i.e) }, 'Play'))))
-  }
-  if (surprise) {
-    const up = nextUp(surprise)
-    cards.push(h('div', { class: 'tonight-card', style: '--h:' + hueOf(surprise.title) },
-      h('span', { class: 'eyebrow' }, 'Surprise me'),
-      h('h3', null, surprise.title),
-      h('div', { class: 'meta' }, tileLine(surprise)),
-      h('div', { class: 'hero-acts' },
-        h('button', { class: !cont && !nextSeries ? 'btn primary' : 'btn', type: 'button', onclick: () => play(up.i.e) }, 'Play'),
-        h('button', { class: 'btn quiet', type: 'button', onclick: () => { const nxt = pickSurpriseVideo(all, tonightPickKey); tonightPickKey = nxt ? nxt.key : ''; renderLibrary(true) } }, 'Another'))))
-  }
-  const ordered = all.slice().sort((a, b) => stripArticle(a.title).localeCompare(stripArticle(b.title)))
-  const letters = [...new Set(ordered.map(t => (stripArticle(t.title)[0] || '#').toUpperCase()))].sort((a, b) => a.localeCompare(b))
-  const azJump = h('div', { class: 'az-bar', role: 'group', 'aria-label': 'Jump to a letter' },
-    letters.map(ch => h('button', { type: 'button', onclick: () => { const el = document.getElementById('az-' + ch); if (el) el.scrollIntoView({ block: 'start' }) } }, ch)))
-  const listNodes = []
-  let prevLetter = ''
-  for (const t of ordered) {
-    const letter = (stripArticle(t.title)[0] || '#').toUpperCase()
-    if (letter !== prevLetter) {
-      prevLetter = letter
-      listNodes.push(h('div', { class: 'az-letter', id: 'az-' + letter }, letter))
-    }
-    const prog = videoProgressOf(t)
-    listNodes.push(h('a', { class: 'az-row', href: '#title/' + encodeURIComponent(t.key) },
-      h('span', { class: 'az-swatch', style: '--h:' + hueOf(t.title), 'aria-hidden': 'true' }),
-      h('span', { class: 'grow' }, t.title),
-      h('span', { class: 'meta' }, prog ? timeLeft(prog.w.dur - prog.w.at) : tileLine(t))))
-  }
-  return [h('div', { class: 'tonight-grid' }, ...cards), azJump, h('div', { class: 'az-list' }, ...listNodes)]
-}
-function renderWatchStore (all) {
-  const groups = [
-    ['Series', all.filter(t => t.kind === 'show')],
-    ['Movies', all.filter(t => t.kind === 'movie')],
-    ['Clips', all.filter(t => t.kind === 'video').slice(0, 120)]
-  ].filter(g => g[1].length)
-  return groups.map(([name, list]) => h('section', { class: 'shelf-row', 'aria-label': name },
-    h('h2', null, name),
-    h('div', { class: 'shelf-wrap' },
-      h('div', { class: 'spine-shelf' }, list.map(t => {
-        const prog = videoProgressOf(t)
-        const seasons = t.kind === 'show' ? Math.max(1, new Set(t.items.map(i => i.season || 1)).size) : 1
-        let width = 32
-        if (t.kind === 'show') width = Math.min(84, 42 + seasons * 8)
-        else if (t.kind === 'movie') width = 40
-        const hVal = hueOf(t.title)
-        return h('button', {
-          type: 'button',
-          class: 'spine' + (prog ? ' mark' : ''),
-          style: '--h:' + hVal + ';--w:' + width + 'px;--tall:' + (hVal % 5) * 5,
-          'aria-haspopup': 'dialog',
-          title: t.title,
-          onclick: ev => openCoverSheet(ev.currentTarget, t)
-        },
-          h('span', { class: 'spine-top', 'aria-hidden': 'true' }, t.kind === 'show' ? '×' + t.items.length : ''),
-          h('span', { class: 'spine-name' }, t.title),
-          h('span', { class: 'spine-dot' + (t.saved === t.items.length ? '' : ' away'), 'aria-hidden': 'true' }))
-      })))))
-}
-function entryDurationSecs (e, kind) {
-  const info = infoData.get(e.key)
-  if (info && info.media && info.media.duration > 30) return Math.round(info.media.duration)
-  const w = watchStore[watchId(e)]
-  if (w && w.dur > 30) return Math.round(w.dur)
-  if (kind === 'show') return 42 * 60
-  if (kind === 'movie') return 100 * 60
-  return 20 * 60
-}
-function renderWatchChannels (all) {
-  const MIN_PX = 4
-  const d = new Date()
-  const nowSec = d.getHours() * 3600 + d.getMinutes() * 60
-  const startSec = Math.floor(nowSec / 1800) * 1800
-  const spanSec = 4 * 3600
-  const hhmm = s => {
-    const x = ((s % 86400) + 86400) % 86400
-    return String(Math.floor(x / 3600)).padStart(2, '0') + ':' + String(Math.floor((x % 3600) / 60)).padStart(2, '0')
-  }
-  const makeProg = kind => {
-    if (kind === 'show') {
-      return all.filter(t => t.kind === 'show').flatMap(t => t.items.slice(0, 6).map(i => ({ t, e: i.e, sub: epWords(i), secs: entryDurationSecs(i.e, 'show') })))
-    }
-    return all.filter(t => t.kind === kind).map(t => ({ t, e: t.items[0].e, sub: tileLine(t), secs: entryDurationSecs(t.items[0].e, kind) }))
-  }
-  const chans = [['1', 'Series', makeProg('show')], ['2', 'Movies', makeProg('movie')], ['3', 'Clips', makeProg('video')]].filter(c => c[2].length)
-  if (!chans.length) return [h('div', { class: 'empty' }, 'No video available for channels.')]
-  const laid = chans.map(([no, name, list]) => {
-    const total = Math.max(1, list.reduce((s, x) => s + x.secs, 0))
-    let at = startSec % total
-    let idx = 0
-    while (at >= list[idx].secs) { at -= list[idx].secs; idx = (idx + 1) % list.length }
-    const blocks = []
-    let x = startSec
-    while (x < startSec + spanSec) {
-      const it = list[idx]
-      const from = x
-      const len = Math.max(300, it.secs - at)
-      blocks.push({ it, from, to: Math.min(from + len, startSec + spanSec), into: at, live: nowSec >= from && nowSec < from + len })
-      x = from + len
-      at = 0
-      idx = (idx + 1) % list.length
-    }
-    return { no, name, blocks, live: blocks.find(b => b.live) || blocks[0] }
-  })
-  const onNow = h('div', { class: 'onnow-grid' }, laid.map(c => {
-    const b = c.live
-    const into = Math.max(0, b.into + (nowSec - b.from))
-    const pct = Math.min(100, Math.round((into / Math.max(1, b.it.secs)) * 100))
-    return h('div', { class: 'tonight-card', style: '--h:' + hueOf(b.it.t.title) },
-      h('span', { class: 'eyebrow' }, 'CH ' + c.no + ' · ' + c.name + ' · on now'),
-      h('h3', null, b.it.t.title),
-      h('div', { class: 'meta' }, [b.it.sub, timeLeft(Math.max(60, b.it.secs - into))].filter(Boolean).join(' · ')),
-      h('span', { class: 'hero-prog', 'aria-hidden': 'true' }, h('i', { style: 'width:' + pct + '%' })),
-      h('div', { class: 'hero-acts' }, h('button', { class: 'btn primary', type: 'button', onclick: () => play(b.it.e, into) }, 'Watch')))
-  }))
-  const timesRow = h('div', { class: 'guide-times', 'aria-hidden': 'true' },
-    h('span', { class: 'guide-ch' }, 'Today'),
-    ...Array.from({ length: spanSec / 1800 }, (_, k) => h('span', { style: 'width:' + (30 * MIN_PX) + 'px' }, hhmm(startSec + k * 1800))))
-  const guideRows = laid.map(c => h('div', { class: 'guide-row' },
-    h('span', { class: 'guide-ch' }, h('span', { class: 'meta' }, c.no), h('span', null, c.name)),
-    ...c.blocks.map(b => h('button', {
-      type: 'button',
-      class: 'guide-block' + (b.live ? ' now' : ''),
-      'aria-haspopup': 'dialog',
-      style: '--h:' + hueOf(b.it.t.title) + ';width:' + Math.max(54, Math.round(((b.to - b.from) / 60) * MIN_PX) - 4) + 'px',
-      onclick: ev => openCoverSheet(ev.currentTarget, b.it.t)
-    }, h('strong', null, b.it.t.title), h('small', null, [b.it.sub, hhmm(b.from)].filter(Boolean).join(' · '))))))
-  const nowLeft = 112 + Math.round(((nowSec - startSec) / 60) * MIN_PX)
-  return [onNow, h('div', { class: 'guide', role: 'group', 'aria-label': 'Guide', tabindex: '0' },
-    h('div', { class: 'guide-in' }, timesRow, ...guideRows, h('span', { class: 'guide-now', style: 'left:' + nowLeft + 'px' })))]
-}
 // Selection and queues use held rows. Leave the original tile intact for
 // availability, version counts and the partial-save badge.
 function savedWatchView () {
@@ -4772,12 +4503,11 @@ function renderLibrary (force) {
   const tiles = libraryTiles()
   const every = tiles.filter(t => t.kind !== 'album')
   const all = watchSaved ? every.filter(heldHere) : every
-  const mode = watchMode()
   const kind = libKind()
   const list = all.filter(t => kind === 'all' || t.kind === kind)
-  const keep = mode === 'rows' && kind === 'all' ? resumeTiles(watchSaved ? all.map(watchCandidates) : all) : []
+  const keep = kind === 'all' ? resumeTiles(watchSaved ? all.map(watchCandidates) : all) : []
   // Progress polls arrive every few seconds; redraw only when what the room shows has changed.
-  const signature = [mode, kind, libShown, watchSaved, tonightPickKey, S.offline, S.loaded, needsToken, tiles.length - every.length,
+  const signature = [kind, libShown, watchSaved, S.offline, S.loaded, needsToken, tiles.length - every.length,
     ...keep.map(k => k.i.e.key + Math.round(k.pct * 100)),
     ...list.slice(0, libShown).map(t => t.key + tileState(t)[0] + t.items.length + (watchSaved ? watchCandidates(t).items.map(i => i.e.key).join('/') : ''))].join('|')
   if (!force && signature === libSignature) return

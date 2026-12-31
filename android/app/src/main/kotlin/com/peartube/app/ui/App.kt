@@ -999,8 +999,8 @@ fun App(model: AppModel, player: PlayerHost) {
             LocalMigrationDialog(
                 migration = migration,
                 busy = pairBusy,
-                onImport = { model.resolveLocalMigration(importLocalItems = true, activity = activity) },
-                onReplace = { model.resolveLocalMigration(importLocalItems = false, activity = activity) },
+                onImport = { model.resolveLocalMigration(importLocalItems = true, activity = activity, shown = migration) },
+                onReplace = { model.resolveLocalMigration(importLocalItems = false, activity = activity, shown = migration) },
                 onCancel = model::dismissLocalMigration,
             )
         }

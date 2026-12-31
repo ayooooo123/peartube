@@ -63,6 +63,8 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
@@ -1102,7 +1104,12 @@ class AppModel(private val app: Application) {
     private var backgroundLockJob: Job? = null
     @Volatile private var manualVaultLocked = false
     @Volatile private var promptedForCurrentLock = false
-    @Volatile private var vaultScrubInFlight = false
+    /** Held while the plain files move into the account, and while a link saves its answer. */
+    private val vaultMove = Mutex()
+    /** Held for a whole link, its undo included. [pairBusy] cannot do this: closing the sheet clears it. */
+    private val linkLock = Mutex()
+    /** The newest link attempt; only that one may ask, save, claim or show an error. Read and changed on the main thread. */
+    private var linkAttempt = 0
     /** Plain files move into the account once per unlock; what the account refused waits for the next unlock. */
     private var vaultMoveTried = false
     private val _onboardingPhrase = MutableStateFlow<RecoveryPhraseDraft?>(null)
@@ -1295,6 +1302,7 @@ class AppModel(private val app: Application) {
 
     /** Everything the user asked to keep on this device, with how much of each is held now. */
     val pinnedItems = MutableStateFlow<List<PinnedItem>>(emptyList())
+    private val linkAnswer = LinkAnswer(dataDir)
     private val historyFile = AtomicFile(File(dataDir, "watch-history.json"))
     val watchHistory = MutableStateFlow(loadWatchHistory())
     private val likedSongsStore = SongCollectionFileStore(File(dataDir, "liked-songs.json"))
@@ -6076,7 +6084,7 @@ class AppModel(private val app: Application) {
         scope.launch {
             for (next in starts) {
                 try {
-                    worker.start(next)
+                    startEngine(next)
                     reclaimLegacyStorageOnce()
                     refresh()
                     accountSyncTriggers.trySend(Unit)
@@ -7612,6 +7620,8 @@ class AppModel(private val app: Application) {
                         pendingVaultLock = false
                         manualVaultLocked = false
                         promptedForCurrentLock = false
+                        // First, so that the move of the plain files then sees the right answer.
+                        if (!linkLock.isLocked) runCatching { undoFailedLink(linkAnswer.openLink) }
                         updateVaultStatus(unlocked.status)
                         vaultError.value = null
                         // Unblock the UI immediately; refresh catalog and account sync in the background.
@@ -7769,9 +7779,8 @@ class AppModel(private val app: Application) {
     }
 
     private suspend fun migrateAndScrubPlaintextPersonalFiles() {
-        if (vaultScrubInFlight) return
         if (!vaultStatus.value.configured || vaultStatus.value.locked) return
-        vaultScrubInFlight = true
+        if (!vaultMove.tryLock()) return
         try {
             val diskSettings = withContext(Dispatchers.IO) { Settings.load(dataDir) }
             val diskWatch = withContext(Dispatchers.IO) { readPlainHistory(historyFile) }
@@ -7815,7 +7824,10 @@ class AppModel(private val app: Application) {
             val effectiveBootstrap = settings.value.bootstrap.ifEmpty { diskSettings.bootstrap }
             val effectivePrivate = settings.value.privateRouting || diskSettings.privateRouting
 
-            val moved = migrateLocalStateToAccount(
+            // Never after a "no", and only into the account of this phone's own channel.
+            val vaultChannel = vaultStatus.value.channelKey
+            val mayMove = !linkAnswer.declined && vaultChannel.isNotBlank() && vaultChannel == settings.value.tracker
+            val moved = if (!mayMove) emptySet() else migrateLocalStateToAccount(
                 sources = mergedSources.values.toList(),
                 watch = mergedWatch,
                 creators = effectiveCreators,
@@ -7859,7 +7871,7 @@ class AppModel(private val app: Application) {
                 runCatching { saveSettingsToDisk(unmoved, vaultConfigured = true, moved = moved) }
             }
         } finally {
-            vaultScrubInFlight = false
+            vaultMove.unlock()
         }
     }
 
@@ -10207,11 +10219,26 @@ class AppModel(private val app: Application) {
         showLinkDeviceSheet.value = true
     }
 
+    /** Only the person closes the sheet this way: the close button, a swipe or the back key. */
     fun closeLinkDeviceSheet() {
         showLinkDeviceSheet.value = false
+        giveUpLink()
+    }
+
+    /** The engine cannot take an invite back, so its late approval must find a newer [linkAttempt]. */
+    fun giveUpLink() {
+        linkAttempt++
         pairBusy.value = false
         pairStatus.value = pairStatus.value.copy(joining = null)
         pairError.value = null
+    }
+
+    /** A new attempt also takes away the open question of an older one. */
+    private fun beginLink(): Int {
+        pendingLocalMigration.value = null
+        pairBusy.value = true
+        pairError.value = null
+        return ++linkAttempt
     }
 
     fun openLinkTvSheet() {
@@ -10317,24 +10344,22 @@ class AppModel(private val app: Application) {
     ) {
         val trimmed = uriOrCode.trim()
         if (trimmed.isEmpty() || pairBusy.value) return
-        pairBusy.value = true
-        pairError.value = null
+        val attempt = beginLink()
         scope.launch {
             try {
-                val localOwn = localOwnPublishedEntries()
-                val res = worker.pairJoin(
-                    uriOrCode = trimmed,
-                    deviceName = deviceName,
-                    applyNow = localOwn.isEmpty(),
-                )
+                oneLink { }
+                // The approval can take minutes, so the claim and the question both come after it.
+                val res = worker.pairJoin(uriOrCode = trimmed, deviceName = deviceName, applyNow = false)
+                if (attempt != linkAttempt) return@launch
                 if (!res.paired || !res.hasSecret) {
                     pairError.value = "Pairing did not complete."
                     return@launch
                 }
                 val seed = res.masterSeed
                 val legacyPhrase = if (seed.isBlank()) res.mnemonic else ""
-                val currentChannel = status.value?.channel.orEmpty()
-                if (localOwn.isNotEmpty() && res.channelKey.isNotBlank() && res.channelKey != currentChannel) {
+                val ask = mustAsk(res.channelKey)
+                if (attempt != linkAttempt) return@launch
+                if (ask) {
                     pendingLocalMigration.value = PendingLocalMigration(
                         masterSeed = seed,
                         mnemonic = legacyPhrase,
@@ -10342,8 +10367,8 @@ class AppModel(private val app: Application) {
                         accountKey = res.accountKey,
                         inviterName = res.inviterName,
                         deviceName = deviceName,
-                        localChannelKey = currentChannel,
-                        localEntryCount = localOwn.size,
+                        localChannelKey = status.value?.channel.orEmpty(),
+                        localEntryCount = localOwnPublishedEntries().size,
                     )
                     showLinkDeviceSheet.value = false
                     return@launch
@@ -10355,12 +10380,14 @@ class AppModel(private val app: Application) {
                     deviceName = deviceName,
                     importLocalChannelKey = null,
                     migrateLocalPersonalState = true,
+                    asked = false,
+                    attempt = attempt,
                     activity = activity,
                 )
             } catch (e: Exception) {
-                pairError.value = e.message ?: "Could not link to that device."
+                if (attempt == linkAttempt) pairError.value = e.message ?: "Could not link to that device."
             } finally {
-                pairBusy.value = false
+                if (attempt == linkAttempt) pairBusy.value = false
             }
         }
     }
@@ -10377,23 +10404,24 @@ class AppModel(private val app: Application) {
             return
         }
         if (pairBusy.value) return
-        val localOwn = localOwnPublishedEntries()
-        if (localOwn.isNotEmpty()) {
-            pendingLocalMigration.value = PendingLocalMigration(
-                masterSeed = "",
-                mnemonic = cleaned,
-                channelKey = "",
-                deviceName = deviceName,
-                localChannelKey = status.value?.channel.orEmpty(),
-                localEntryCount = localOwn.size,
-            )
-            showLinkDeviceSheet.value = false
-            return
-        }
-        pairBusy.value = true
-        pairError.value = null
+        val attempt = beginLink()
         scope.launch {
             try {
+                oneLink { }
+                val ask = mustAsk("")
+                if (attempt != linkAttempt) return@launch
+                if (ask) {
+                    pendingLocalMigration.value = PendingLocalMigration(
+                        masterSeed = "",
+                        mnemonic = cleaned,
+                        channelKey = "",
+                        deviceName = deviceName,
+                        localChannelKey = status.value?.channel.orEmpty(),
+                        localEntryCount = localOwnPublishedEntries().size,
+                    )
+                    showLinkDeviceSheet.value = false
+                    return@launch
+                }
                 applyLinkedAccount(
                     masterSeed = "",
                     mnemonic = cleaned,
@@ -10401,21 +10429,26 @@ class AppModel(private val app: Application) {
                     deviceName = deviceName,
                     importLocalChannelKey = null,
                     migrateLocalPersonalState = true,
+                    asked = false,
+                    attempt = attempt,
                     activity = activity,
                 )
             } catch (e: Exception) {
-                pairError.value = e.message ?: "Could not link with that recovery phrase."
+                if (attempt == linkAttempt) pairError.value = e.message ?: "Could not link with that recovery phrase."
             } finally {
-                pairBusy.value = false
+                if (attempt == linkAttempt) pairBusy.value = false
             }
         }
     }
 
-    fun resolveLocalMigration(importLocalItems: Boolean, activity: FragmentActivity? = null) {
-        val pending = pendingLocalMigration.value ?: return
-        pendingLocalMigration.value = null
-        pairBusy.value = true
-        pairError.value = null
+    /** [shown] is the question that the person answered: the answer never counts for another one. */
+    fun resolveLocalMigration(
+        importLocalItems: Boolean,
+        activity: FragmentActivity? = null,
+        shown: PendingLocalMigration? = pendingLocalMigration.value,
+    ) {
+        val pending = shown?.takeIf { it == pendingLocalMigration.value } ?: return
+        val attempt = beginLink()
         scope.launch {
             try {
                 applyLinkedAccount(
@@ -10423,14 +10456,16 @@ class AppModel(private val app: Application) {
                     mnemonic = pending.mnemonic,
                     channelKey = pending.channelKey,
                     deviceName = pending.deviceName.ifBlank { defaultDeviceName() },
-                    importLocalChannelKey = if (importLocalItems) pending.localChannelKey.takeIf { it.isNotBlank() } else null,
+                    importLocalChannelKey = pending.localChannelKey.takeIf { importLocalItems && pending.localEntryCount > 0 && it.isNotBlank() },
                     migrateLocalPersonalState = importLocalItems,
+                    asked = true,
+                    attempt = attempt,
                     activity = activity,
                 )
             } catch (e: Exception) {
-                error.value = e.message ?: "Could not complete device linking."
+                if (attempt == linkAttempt) error.value = e.message ?: "Could not complete device linking."
             } finally {
-                pairBusy.value = false
+                if (attempt == linkAttempt) pairBusy.value = false
             }
         }
     }
@@ -10439,11 +10474,67 @@ class AppModel(private val app: Application) {
         pendingLocalMigration.value = null
     }
 
+    /**
+     * Whether a link must ask first. What is not loaded counts as held: a locked vault, or follows without an answer.
+     * A "no" stays until the person says "yes", so each later link asks again.
+     */
+    private suspend fun holdsLocalItems(): Boolean = vaultStatus.value.locked || linkAnswer.declined || linkAnswer.openLink != null ||
+        settings.value.sources.isNotEmpty() || settings.value.networkItems().isNotEmpty() ||
+        watchHistory.value.isNotEmpty() || visitedShelves.value.isNotEmpty() || musicState.value.hasQueue ||
+        soulseekSettings.value.username.isNotBlank() || discoverCreators.value.isNotEmpty() ||
+        runCatching { loopbackApi.listDiscoverCreators().getOrThrow().isNotEmpty() }.getOrDefault(true)
+
+    /** Only a link back to this phone's own channel, blank when not known, goes on without the question. */
+    private suspend fun mustAsk(channelKey: String): Boolean = (localOwnPublishedEntries().isNotEmpty() || holdsLocalItems()) &&
+        (channelKey.isBlank() || channelKey != status.value?.channel || linkAnswer.declined)
+
     private fun localOwnPublishedEntries(): List<Entry> {
         val ownChannel = status.value?.channel.orEmpty()
         return entries.value.filter { entry ->
             entry.local && (ownChannel.isEmpty() || entry.source == ownChannel || !entry.key.startsWith("channel:"))
         }
+    }
+
+    private suspend fun startEngine(next: Settings, linking: Boolean = linkLock.isLocked) {
+        val link = linkAnswer.openLink.takeIf { !linking }
+        worker.start(next)
+        undoFailedLink(link)
+    }
+
+    /**
+     * When the account of before [link] is still open, the link did not happen: its declined follows and the former
+     * answer come back. Only for an engine that has just started or unlocked: a claim saves the new seed while the old
+     * account stays open, and the status still names the old channel. Without the account of before, the engine's saved
+     * identity must be that of the channel of before.
+     */
+    private suspend fun undoFailedLink(link: JSONObject?) {
+        if (link == null) return
+        val account = link.getString("account")
+        val isBefore = runCatching {
+            if (account.isNotBlank()) worker.accountSyncStatus().accountKey == account
+            else worker.ensureVault().getString("channelKey") == link.getString("tracker")
+        }.getOrDefault(false)
+        if (!isBefore || linkAnswer.openLink !== link) return
+        val follows = link.getJSONArray("follows").let { list -> List(list.length()) { SourceSpec.from(list.getJSONObject(it)) } }
+        fun Settings.undone() =
+            copy(tracker = link.getString("tracker"), sources = (sources + follows).distinctBy { it.key.lowercase(Locale.ROOT) })
+        Settings.load(dataDir).undone().save(dataDir)
+        settings.value = settings.value.undone()
+        linkAnswer.undoLink()
+        startEngine(settings.value, linking = false)
+    }
+
+    /**
+     * Runs [link] after the link that already runs, and undoes it when it fails. The wait has a limit, because an engine
+     * that never answers would hold the lock for ever. The running link is not cut off: its claim may still arrive.
+     */
+    private suspend fun oneLink(link: suspend () -> Unit) {
+        val free = withTimeoutOrNull(60_000L) { linkLock.withLock { } }
+        check(free != null && linkLock.tryLock()) { "Another link is still running. Wait, or restart the app. Then link again." }
+        val result = runCatching { link() }
+        if (result.isFailure && linkAnswer.openLink != null) runCatching { startEngine(settings.value, linking = false) }
+        linkLock.unlock()
+        result.getOrThrow()
     }
 
     private suspend fun applyLinkedAccount(
@@ -10453,13 +10544,37 @@ class AppModel(private val app: Application) {
         deviceName: String,
         importLocalChannelKey: String?,
         migrateLocalPersonalState: Boolean,
+        asked: Boolean,
+        attempt: Int,
         activity: FragmentActivity?,
-    ) {
+    ) = oneLink {
+        // Another link or a new entry can come between the decision not to ask and this lock.
+        check(asked || !mustAsk(channelKey)) { "This phone changed while you were linking. Link again." }
+        if (attempt != linkAttempt) return@oneLink
         val localSourcesSnapshot = settings.value.sources
         val localWatchSnapshot = watchHistory.value
         val localCreatorsSnapshot = discoverCreators.value
         val localShelvesSnapshot = visitedShelves.value
         val localSoulseekSnapshot = soulseekSettings.value
+
+        // Saved before the first account call, so that a start after a kill knows the answer. The engine sends the
+        // follows that it starts with, so declined ones leave the settings and stay in the answer file. A move of the
+        // plain files that already runs ends first: its next writes would go to the new account.
+        vaultMove.withLock {
+            val plain = Settings.load(dataDir)
+            val held = settings.value.networkItems() + musicState.value.queue.map { it.key }
+            val account = runCatching { worker.accountSyncStatus().accountKey }.getOrDefault("")
+            // Without the account of before, a link that fails could not give the follows back.
+            check(migrateLocalPersonalState || account.isNotBlank()) {
+                "Could not read this phone's account. If the vault is locked, unlock it. If not, restart the app. Then link again."
+            }
+            if (attempt != linkAttempt) return@oneLink
+            linkAnswer.save(migrateLocalPersonalState, plain, held, account)
+            if (!migrateLocalPersonalState) {
+                plain.copy(sources = emptyList()).save(dataDir)
+                settings.value = settings.value.copy(sources = emptyList())
+            }
+        }
 
         val initialClaim = runCatching {
             worker.claimDevice(masterSeed = masterSeed, mnemonic = mnemonic, alias = deviceName)
@@ -10479,6 +10594,7 @@ class AppModel(private val app: Application) {
             sources = updatedSources,
         )
 
+        var claim = initialClaim
         val needsReopen = initialClaim == null || initialClaim.reopenNeeded ||
             (resolvedChannel.isNotBlank() && status.value?.channel != resolvedChannel)
         if (needsReopen) {
@@ -10489,7 +10605,7 @@ class AppModel(private val app: Application) {
                     nextSettings = nextSettings.copy(tracker = resolvedChannel)
                     worker.start(nextSettings, masterSeed = masterSeed)
                 }
-                runCatching { worker.claimDevice(masterSeed = masterSeed, alias = deviceName) }
+                runCatching { worker.claimDevice(masterSeed = masterSeed, alias = deviceName) }.onSuccess { claim = it }
             } else {
                 val started = worker.start(nextSettings.copy(mnemonic = mnemonic))
                 if (resolvedChannel.isBlank() && started.channel.isNotBlank()) {
@@ -10497,11 +10613,19 @@ class AppModel(private val app: Application) {
                     nextSettings = nextSettings.copy(tracker = resolvedChannel)
                     worker.start(nextSettings.copy(mnemonic = mnemonic))
                 }
-                runCatching { worker.claimDevice(mnemonic = mnemonic, alias = deviceName) }
+                runCatching { worker.claimDevice(mnemonic = mnemonic, alias = deviceName) }.onSuccess { claim = it }
             }
         }
         saveSettingsToDisk(nextSettings)
         settings.value = nextSettings
+        // A claim names the channel of its words. The engine's saved identity must have that channel, and its account
+        // must be the open one. Anything else keeps the note, and the next start can still undo the link.
+        val identity = runCatching { worker.ensureVault() }.getOrNull()
+        val opened = runCatching { worker.accountSyncStatus().accountKey }.getOrDefault("")
+        check(opened.isNotBlank() && opened == identity?.optString("accountKey") && claim?.channel == identity?.optString("channelKey")) {
+            "Could not confirm the linked account. Restart the app, then link again."
+        }
+        linkAnswer.finishLink()
         markOnboardingCompleted()
 
         if (importLocalChannelKey != null && importLocalChannelKey != resolvedChannel) {
@@ -10683,6 +10807,8 @@ class AppModel(private val app: Application) {
             prev.relayThrough != next.relayThrough ||
             prev.bootstrap != next.bootstrap
         ) {
+            // The record holds every network setting, so also those of before a declined link.
+            if (linkAnswer.holdsBack(next.networkItems())) return
             pushAccountPut(
                 "prefs:network",
                 AccountNetworkPrefs(
@@ -10703,6 +10829,7 @@ class AppModel(private val app: Application) {
         val now = System.currentTimeMillis()
         val trackChanged = currentTrackKey != lastMusicSyncTrackKey
         if (!trackChanged && !snapshot.finished && snapshot.playing && now - lastMusicSyncAt < 10_000L) return
+        if (linkAnswer.holdsBack(snapshot.queue.map { it.key })) return
         lastMusicSyncAt = now
         lastMusicSyncTrackKey = currentTrackKey
         val queueKeys = snapshot.queue.map { it.key }.take(500)

@@ -3,7 +3,7 @@ import { MAX_ART_BYTES } from './meta-wire.js'
 
 const PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
 
-function asBuffer (bytes) {
+export function asBuffer (bytes) {
   if (b4a.isBuffer(bytes)) return bytes
   if (bytes instanceof Uint8Array) return b4a.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
   return null

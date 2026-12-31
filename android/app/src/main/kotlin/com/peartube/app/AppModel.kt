@@ -1294,6 +1294,7 @@ class AppModel(private val app: Application) {
 
     /** Everything the user asked to keep on this device, with how much of each is held now. */
     val pinnedItems = MutableStateFlow<List<PinnedItem>>(emptyList())
+    private val linkAnswer = LinkAnswer(dataDir)
     private val historyFile = AtomicFile(File(dataDir, "watch-history.json"))
     val watchHistory = MutableStateFlow(loadWatchHistory())
     private val likedSongsStore = SongCollectionFileStore(File(dataDir, "liked-songs.json"))
@@ -7781,7 +7782,10 @@ class AppModel(private val app: Application) {
             val effectiveBootstrap = settings.value.bootstrap.ifEmpty { diskSettings.bootstrap }
             val effectivePrivate = settings.value.privateRouting || diskSettings.privateRouting
 
-            val moved = migrateLocalStateToAccount(
+            // Never after a "no", and only into the account of this phone's own channel.
+            val vaultChannel = vaultStatus.value.channelKey
+            val mayMove = !linkAnswer.declined && vaultChannel.isNotBlank() && vaultChannel == settings.value.tracker
+            val moved = if (!mayMove) emptySet() else migrateLocalStateToAccount(
                 sources = mergedSources.values.toList(),
                 watch = mergedWatch,
                 creators = effectiveCreators,
@@ -10288,10 +10292,11 @@ class AppModel(private val app: Application) {
         scope.launch {
             try {
                 val localOwn = localOwnPublishedEntries()
+                val ask = localOwn.isNotEmpty() || holdsLocalItems()
                 val res = worker.pairJoin(
                     uriOrCode = trimmed,
                     deviceName = deviceName,
-                    applyNow = localOwn.isEmpty(),
+                    applyNow = !ask,
                 )
                 if (!res.paired || !res.hasSecret) {
                     pairError.value = "Pairing did not complete."
@@ -10300,7 +10305,7 @@ class AppModel(private val app: Application) {
                 val seed = res.masterSeed
                 val legacyPhrase = if (seed.isBlank()) res.mnemonic else ""
                 val currentChannel = status.value?.channel.orEmpty()
-                if (localOwn.isNotEmpty() && res.channelKey.isNotBlank() && res.channelKey != currentChannel) {
+                if (ask && (res.channelKey.isBlank() || res.channelKey != currentChannel)) {
                     pendingLocalMigration.value = PendingLocalMigration(
                         masterSeed = seed,
                         mnemonic = legacyPhrase,
@@ -10343,23 +10348,23 @@ class AppModel(private val app: Application) {
             return
         }
         if (pairBusy.value) return
-        val localOwn = localOwnPublishedEntries()
-        if (localOwn.isNotEmpty()) {
-            pendingLocalMigration.value = PendingLocalMigration(
-                masterSeed = "",
-                mnemonic = cleaned,
-                channelKey = "",
-                deviceName = deviceName,
-                localChannelKey = status.value?.channel.orEmpty(),
-                localEntryCount = localOwn.size,
-            )
-            showLinkDeviceSheet.value = false
-            return
-        }
         pairBusy.value = true
         pairError.value = null
         scope.launch {
             try {
+                val localOwn = localOwnPublishedEntries()
+                if (localOwn.isNotEmpty() || holdsLocalItems()) {
+                    pendingLocalMigration.value = PendingLocalMigration(
+                        masterSeed = "",
+                        mnemonic = cleaned,
+                        channelKey = "",
+                        deviceName = deviceName,
+                        localChannelKey = status.value?.channel.orEmpty(),
+                        localEntryCount = localOwn.size,
+                    )
+                    showLinkDeviceSheet.value = false
+                    return@launch
+                }
                 applyLinkedAccount(
                     masterSeed = "",
                     mnemonic = cleaned,
@@ -10389,7 +10394,7 @@ class AppModel(private val app: Application) {
                     mnemonic = pending.mnemonic,
                     channelKey = pending.channelKey,
                     deviceName = pending.deviceName.ifBlank { defaultDeviceName() },
-                    importLocalChannelKey = if (importLocalItems) pending.localChannelKey.takeIf { it.isNotBlank() } else null,
+                    importLocalChannelKey = pending.localChannelKey.takeIf { importLocalItems && pending.localEntryCount > 0 && it.isNotBlank() },
                     migrateLocalPersonalState = importLocalItems,
                     activity = activity,
                 )
@@ -10404,6 +10409,13 @@ class AppModel(private val app: Application) {
     fun dismissLocalMigration() {
         pendingLocalMigration.value = null
     }
+
+    /** Whether a link must ask first. What is not loaded counts as held: a locked vault, or follows without an answer. */
+    private suspend fun holdsLocalItems(): Boolean = vaultStatus.value.locked ||
+        settings.value.sources.isNotEmpty() || settings.value.networkItems().isNotEmpty() ||
+        watchHistory.value.isNotEmpty() || visitedShelves.value.isNotEmpty() || musicState.value.hasQueue ||
+        soulseekSettings.value.username.isNotBlank() || discoverCreators.value.isNotEmpty() ||
+        runCatching { loopbackApi.listDiscoverCreators().getOrThrow().isNotEmpty() }.getOrDefault(true)
 
     private fun localOwnPublishedEntries(): List<Entry> {
         val ownChannel = status.value?.channel.orEmpty()
@@ -10426,6 +10438,13 @@ class AppModel(private val app: Application) {
         val localCreatorsSnapshot = discoverCreators.value
         val localShelvesSnapshot = visitedShelves.value
         val localSoulseekSnapshot = soulseekSettings.value
+
+        // Saved before the first account call, so that a start after a kill knows the answer. The engine sends the
+        // follows that it starts with, so declined ones leave the settings and stay in the answer file.
+        val plain = Settings.load(dataDir)
+        val held = settings.value.networkItems() + musicState.value.queue.map { it.key }
+        linkAnswer.save(migrateLocalPersonalState, plain.sources, held)
+        if (!migrateLocalPersonalState) plain.copy(sources = emptyList()).save(dataDir)
 
         val initialClaim = runCatching {
             worker.claimDevice(masterSeed = masterSeed, mnemonic = mnemonic, alias = deviceName)
@@ -10649,6 +10668,8 @@ class AppModel(private val app: Application) {
             prev.relayThrough != next.relayThrough ||
             prev.bootstrap != next.bootstrap
         ) {
+            // The record holds every network setting, so also those of before a declined link.
+            if (linkAnswer.holdsBack(next.networkItems())) return
             pushAccountPut(
                 "prefs:network",
                 AccountNetworkPrefs(
@@ -10669,6 +10690,7 @@ class AppModel(private val app: Application) {
         val now = System.currentTimeMillis()
         val trackChanged = currentTrackKey != lastMusicSyncTrackKey
         if (!trackChanged && !snapshot.finished && snapshot.playing && now - lastMusicSyncAt < 10_000L) return
+        if (linkAnswer.holdsBack(snapshot.queue.map { it.key })) return
         lastMusicSyncAt = now
         lastMusicSyncTrackKey = currentTrackKey
         val queueKeys = snapshot.queue.map { it.key }.take(500)

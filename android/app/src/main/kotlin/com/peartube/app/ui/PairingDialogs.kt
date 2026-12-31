@@ -590,6 +590,7 @@ fun LocalMigrationDialog(
     onCancel: () -> Unit,
 ) {
     val itemWord = if (migration.localEntryCount == 1) "item" else "items"
+    val noTitles = migration.localEntryCount == 0
     AlertDialog(
         onDismissRequest = { if (!busy) onCancel() },
         containerColor = CardBg,
@@ -597,7 +598,7 @@ fun LocalMigrationDialog(
         textContentColor = Dim,
         title = {
             Text(
-                text = "Keep local channel items?",
+                text = if (noTitles) "Add what this phone has?" else "Keep local channel items?",
                 fontWeight = FontWeight.SemiBold,
                 color = Ink,
             )
@@ -605,13 +606,15 @@ fun LocalMigrationDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "This device already has ${migration.localEntryCount} locally published $itemWord in its own channel.",
+                    text = if (noTitles) "This phone may have its own history, follows and settings."
+                    else "This device already has ${migration.localEntryCount} locally published $itemWord in its own channel.",
                     color = Ink,
                     fontSize = 14.sp,
                     lineHeight = 20.sp,
                 )
                 Text(
-                    text = "You can import your local items and personal library state into the linked account, or replace the local channel cleanly.",
+                    text = if (noTitles) "You can add them to the linked account, or link without sending them."
+                    else "You can import your local items and personal library state into the linked account, or replace the local channel cleanly.",
                     color = Dim,
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
@@ -624,13 +627,13 @@ fun LocalMigrationDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 PrimaryBrandButton(
-                    text = if (busy) "Linking…" else "Import into linked channel",
+                    text = if (busy) "Linking…" else if (noTitles) "Add to the account" else "Import into linked channel",
                     enabled = !busy,
                     onClick = onImport,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 QuietActionButton(
-                    text = "Replace local channel",
+                    text = if (noTitles) "Link without adding" else "Replace local channel",
                     enabled = !busy,
                     onClick = onReplace,
                     modifier = Modifier.fillMaxWidth(),

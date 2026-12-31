@@ -1,11 +1,15 @@
 package com.peartube.app
 
 import android.util.AtomicFile
+import androidx.core.util.readText
+import androidx.core.util.writeText
 import com.peartube.shared.PlainRead
 import com.peartube.shared.RecentWatchEntry
 import com.peartube.shared.RecentWatchStoreLogic
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.FileNotFoundException
 import java.util.Locale
 
 const val NETWORK_PREFS_KEY = "prefs:network"
@@ -67,6 +71,46 @@ private fun JSONObject.covers(local: JSONObject): Boolean {
  */
 private fun JSONObject.mayBeNewerThan(local: JSONObject): Boolean = local.timeField() == null &&
     local.keys().asSequence().any { it != "addedAt" && optString(it) !in listOf("", "[]", "false", local.optString(it)) }
+
+/** The network settings of this phone, one text for each. */
+fun Settings.networkItems() = relayThrough + bootstrap + listOfNotNull("privateRouting".takeIf { privateRouting })
+
+/**
+ * The person's answer when this phone was linked: may what it held before go to that account? After a "no" the file
+ * keeps the follows of before, and hashes of the queue and the network settings. A damaged file counts as "no".
+ */
+class LinkAnswer(dir: File) {
+    private val file = AtomicFile(File(dir, "link-answer.json"))
+    @Volatile private var saved: JSONObject? = try {
+        JSONObject(file.readText())
+    } catch (_: FileNotFoundException) {
+        null
+    } catch (_: Exception) {
+        JSONObject()
+    }
+
+    /** False without an answer: a phone that was never linked, or was linked before the app saved one. */
+    val declined get() = saved != null && saved?.optString("answer") != "yes"
+
+    /** True when one of [items] was on this phone before a link that the person declined to import into. */
+    fun holdsBack(items: List<String>): Boolean {
+        val held = (saved ?: return false).optJSONArray("held") ?: return true
+        val hashes = items.mapTo(HashSet()) { it.hashCode() }
+        return (0 until held.length()).any { held.optInt(it) in hashes }
+    }
+
+    fun save(yes: Boolean, follows: List<SourceSpec>, items: List<String>) {
+        val kept = saved?.optJSONArray("follows") ?: JSONArray()
+        val held = if (yes) JSONArray() else saved?.optJSONArray("held") ?: JSONArray()
+        if (!yes) {
+            follows.forEach { kept.put(it.toJson()) }
+            items.forEach { held.put(it.hashCode()) }
+        }
+        val next = JSONObject().put("answer", if (yes) "yes" else "no").put("follows", kept).put("held", held)
+        file.writeText(next.toString())
+        saved = next
+    }
+}
 
 /**
  * The settings file while a vault is set up. The account holds the sources and the network settings, but each stays in

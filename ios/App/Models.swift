@@ -137,6 +137,11 @@ struct Settings: Codable {
     var cacheMaxGb = 10
     var configured = false
     var hasSources: Bool { !tracker.isEmpty || !mnemonic.isEmpty || !sources.isEmpty }
+    mutating func addLists(of other: Settings) {
+        sources += other.sources.filter { spec in !sources.contains { $0.key == spec.key } }
+        relayThrough += other.relayThrough.filter { !relayThrough.contains($0) }
+        bootstrap += other.bootstrap.filter { !bootstrap.contains($0) }
+    }
     mutating func add(_ source: SourceSpec) {
         if tracker == source.key { return }
         sources.removeAll { $0.key == source.key }; sources.append(SourceSpec(key: source.key, kind: "channel", alias: source.alias))
@@ -1031,6 +1036,25 @@ struct AppStorage {
     func setAside(_ name: String) {
         let kept = privateFiles.appendingPathComponent("\(name).\(UUID().uuidString).old")
         try? FileManager.default.moveItem(at: privateFiles.appendingPathComponent(name), to: kept)
+    }
+    /// The name of a file that waits for the account `owner`, which was replaced without its local data.
+    func leftName(_ name: String, owner: String) -> String { "\(name).\(owner).\(UUID().uuidString).left" }
+    func leave(_ name: String, owner: String) throws {
+        guard exists(name) else { return }
+        let left = privateFiles.appendingPathComponent(leftName(name, owner: owner))
+        try FileManager.default.moveItem(at: privateFiles.appendingPathComponent(name), to: left)
+    }
+    /// Without an `owner`: the files that wait for any account.
+    func leftFiles(_ name: String, owner: String = "") -> [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: privateFiles.path)) ?? [])
+            .filter { $0.hasPrefix("\(name).\(owner)") && $0.hasSuffix(".left") }
+    }
+    /// Throws unless the file reads back from disk as it was written. Until then its source must stay.
+    func saveReadingBack<T: Encodable>(_ value: T, name: String) throws {
+        let url = privateFiles.appendingPathComponent(name)
+        let data = try JSONEncoder().encode(value)
+        try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        guard try Data(contentsOf: url) == data else { throw AppFailure("The saved copy does not read back.") }
     }
     /// Copies a file that is about to be written over.
     func keepCopy(_ name: String) throws {

@@ -442,6 +442,8 @@ final class AppModel: ObservableObject {
     private var vaultMigration: Task<Void, Never>?
     /// Set once the account holds the follows and relays of `settings.json`. Until then that file keeps its own.
     private var followsInAccount = false
+    /// From the moment local data is left behind until the new account opens: the lists still come from the old one.
+    private var leavingAccount = false
     /// Changes with each Play of the user or the queue, and when playback closes. The answer of a request counts only
     /// while this is still the identity that `beginPlayRequest` gave it.
     private var playRequest = UUID()
@@ -708,19 +710,18 @@ final class AppModel: ObservableObject {
         try saveSettingsToDisk(settings)
         launchArgumentsApplied = true
     }
-    /// `leavingLocalData`: once the new account is open, drop the history, follows and queue that the user left behind.
-    func start(masterSeed: String? = nil, transientMnemonic: String? = nil, leavingLocalData: Bool = false) async {
+    func start(masterSeed: String? = nil, transientMnemonic: String? = nil) async {
         while case .starting(let current) = node {
             await current.value
             if masterSeed == nil && transientMnemonic == nil { return }
         }
         let task = Task {
-            await runStart(masterSeed: masterSeed, transientMnemonic: transientMnemonic, leavingLocalData: leavingLocalData)
+            await runStart(masterSeed: masterSeed, transientMnemonic: transientMnemonic)
         }
         node = .starting(task)
         await task.value
     }
-    private func runStart(masterSeed: String?, transientMnemonic: String?, leavingLocalData: Bool) async {
+    private func runStart(masterSeed: String?, transientMnemonic: String?) async {
         defer { writeEvidence(force: true) }
         guard let worker, let storage else { node = .idle; return }
         while true {
@@ -737,6 +738,7 @@ final class AppModel: ObservableObject {
                     masterSeed: masterSeed
                 )
                 if let reason = worker.closeReason { throw WorkerError(message: reason) }
+                leavingAccount = false
                 break
             } catch {
                 if worker.isClosed && workerRestartsLeft > 0 { continue }
@@ -756,17 +758,7 @@ final class AppModel: ObservableObject {
         if vault.configured && vault.locked {
             clearInMemoryPersonalState()
         } else {
-            if leavingLocalData {
-                while let current = vaultMigration { await current.value }
-                history = [:]
-                storage.remove("watch-history.json")
-                storage.remove("music-state.json")
-                followsInAccount = vault.configured
-                do { try saveSettingsToDisk() } catch { self.error = error.localizedDescription }
-            }
-            if vault.configured {
-                await migrateLocalStateToAccountStoreIfNeeded()
-            }
+            await migrateLocalStateToAccountStoreIfNeeded()
             await pullAccountSync()
         }
     }
@@ -823,7 +815,7 @@ final class AppModel: ObservableObject {
             Task { await pullAccountSync() }
         case "pair":
             pairStatus = PairStatus(event.object("pair"))
-        case "sources":
+        case "sources" where !leavingAccount:
             settings.sources = event.objects("sources").map(SourceSpec.init)
             do { try saveSettingsToDisk(settings) } catch { self.error = error.localizedDescription }
             Task { await refresh() }
@@ -1969,6 +1961,7 @@ final class AppModel: ObservableObject {
         furthestPositions = [:]
         storage?.remove("furthest-positions.json")
         storage?.remove(SealedFurthest.fileName)
+        for file in storage?.leftFiles("watch-history.json") ?? [] { storage?.remove(file) }
         if vault.configured {
             storage?.remove("watch-history.json")
             storage?.remove("recent-watches.json")
@@ -4745,13 +4738,46 @@ final class AppModel: ObservableObject {
             vaultMigrationCompleted = false
             followsInAccount = false
         }
-        guard running, vault.configured, !vault.locked, !vaultMigrationCompleted else { return }
+        guard running, !vault.locked, !vaultMigrationCompleted else { return }
         let task = Task {
-            await migrateLocalStateToAccountStore()
+            await takeBackLeftData()
+            if vault.configured { await migrateLocalStateToAccountStore() }
             vaultMigration = nil
         }
         vaultMigration = task
         await task.value
+    }
+
+    /// Brings back what the user left behind when this same account was replaced. Files of other accounts stay.
+    private func takeBackLeftData() async {
+        guard let storage, let owner = try? await worker?.accountSyncStatus().accountKey, owner.count == 64, running, !vault.locked else { return }
+        for file in storage.leftFiles("watch-history.json", owner: owner) {
+            guard var merged = storage.read("watch-history.json", empty: [String: WatchProgress]()),
+                  let left = storage.read(file, empty: [String: WatchProgress]()) else { continue }
+            merged.merge(left) { $0.updatedAt >= $1.updatedAt ? $0 : $1 }
+            guard (try? storage.saveReadingBack(merged, name: "watch-history.json")) != nil else { continue }
+            history.merge(merged) { $0.updatedAt >= $1.updatedAt ? $0 : $1 }
+            storage.remove(file)
+        }
+        // Only the newest queue comes back, the others stay aside. An empty queue does not count, however new it is.
+        let queues = storage.leftFiles("music-state.json", owner: owner)
+            .compactMap { file in storage.read(file, empty: PersistedMusicState()).map { (file: file, state: $0) } }
+            .filter { !$0.state.queueKeys.isEmpty }
+        if storage.read("music-state.json", empty: PersistedMusicState())?.queueKeys.isEmpty == true,
+           let (file, left) = queues.max(by: { $0.state.updatedAt < $1.state.updatedAt }),
+           (try? storage.saveReadingBack(left, name: "music-state.json")) != nil {
+            if !music.hasQueue { music.loadPersisted(left); music.restoreIfNeeded(catalog: catalog) }
+            storage.remove(file)
+        }
+        for file in storage.leftFiles("settings.json", owner: owner) {
+            guard let left = storage.read(file, empty: Settings()), var live = storage.read("settings.json", empty: Settings()) else { continue }
+            live.addLists(of: left)
+            guard (try? storage.saveReadingBack(live, name: "settings.json")) != nil else { continue }
+            followsInAccount = false
+            settings.addLists(of: left)
+            for spec in left.sources { _ = try? await worker?.request("addSource", spec.json) }
+            storage.remove(file)
+        }
     }
 
     /// Writes what the account lacks, reads the account back, and only then removes each legacy plaintext file
@@ -5212,7 +5238,7 @@ final class AppModel: ObservableObject {
             discoverCreators = loaded
         }
         let snapshot = buildAccountLocalSnapshot()
-        guard let rawPlan = try? await worker.accountMergePlan(localSnapshot: snapshot) else { return }
+        guard let rawPlan = try? await worker.accountMergePlan(localSnapshot: snapshot), !leavingAccount else { return }
         let plan = AccountMergePlan(rawPlan)
 
         applyingRemoteAccountSync = true
@@ -5571,6 +5597,13 @@ final class AppModel: ObservableObject {
             throw AppFailure("Account linking requires a valid recovery seed.")
         }
 
+        let owner = try await importLocal ? "" : worker?.accountSyncStatus().accountKey ?? ""
+        guard importLocal || owner.count == 64 else { throw AppFailure("Unlock this account before you switch to another one.") }
+        recordProgress(force: true)
+        clearVideoQueueState()
+        clearActiveExternalPlayback()
+        player.close()
+        music.stop(byPerson: false)
         // Snapshot local state before switching channels so we can migrate it into Account Sync if requested.
         let savedSources = settings.sources
         let savedHistory = history
@@ -5584,17 +5617,26 @@ final class AppModel: ObservableObject {
         next.mnemonic = ""
         next.configured = true
         if !importLocal {
-            next.sources = []
+            await refreshAccountSyncStatus() // lets the last position leave for the old account first
+            while let current = vaultMigration { await current.value }
+            guard running, let storage else { throw AppFailure("The P2P worker has not started.") }
+            // From here to the start of the new account nothing waits, so nothing else can save in between.
+            do {
+                try storage.leave("watch-history.json", owner: owner)
+                try storage.leave("music-state.json", owner: owner)
+                var lists = Settings(); lists.addLists(of: storage.load("settings.json", fallback: Settings()))
+                try storage.saveReadingBack(lists, name: storage.leftName("settings.json", owner: owner))
+                (next.sources, next.relayThrough, next.bootstrap) = ([], [], [])
+                followsInAccount = true // else the save keeps the lists on disk
+                try saveSettingsToDisk(next)
+            } catch {
+                await migrateLocalStateToAccountStoreIfNeeded(newAccount: true) // takes everything back
+                throw error
+            }
             history = [:]
-            if !vault.configured { try? storage?.save(history, name: "watch-history.json") }
-        }
-        try saveSettingsToDisk(next)
-        recordProgress(force: true)
-        clearVideoQueueState()
-        clearActiveExternalPlayback()
-        player.close()
-        music.stop(byPerson: false)
-        // The old queue must not come back in the new account. Its file stays until that account is open.
+            (vaultMigrationCompleted, leavingAccount) = (false, true)
+        } else { try saveSettingsToDisk(next) }
+        // The old queue must not come back in the new account.
         musicSyncTask?.cancel()
         music.loadPersisted(PersistedMusicState())
         settings = next
@@ -5607,12 +5649,12 @@ final class AppModel: ObservableObject {
 
         var resolvedChannelKey = channelKey
         if !resolvedChannelKey.isEmpty {
-            await start(masterSeed: resolvedSeed, leavingLocalData: !importLocal)
+            await start(masterSeed: resolvedSeed)
         } else if !mnemonic.isEmpty {
             // Disaster recovery from 12/24-word phrase: open transiently with join semantics
             // (never persisting `mnemonic` to `settings.json`) to resolve the deterministic channel key,
             // then reopen cleanly in the canonical `node/` store with `masterSeed` only.
-            await start(masterSeed: resolvedSeed, transientMnemonic: mnemonic, leavingLocalData: !importLocal)
+            await start(masterSeed: resolvedSeed, transientMnemonic: mnemonic)
             resolvedChannelKey = status.string("channel")
             if !resolvedChannelKey.isEmpty {
                 settings.tracker = resolvedChannelKey
@@ -5621,10 +5663,11 @@ final class AppModel: ObservableObject {
                 await start(masterSeed: resolvedSeed)
             }
         } else {
-            await start(masterSeed: resolvedSeed, leavingLocalData: !importLocal)
+            await start(masterSeed: resolvedSeed)
             resolvedChannelKey = status.string("channel")
         }
 
+        guard running else { throw AppFailure(error ?? "The account did not open.") }
         if let worker, running {
             _ = try? await worker.claimDevice(masterSeed: resolvedSeed, alias: UIDevice.current.name)
             if importLocal {

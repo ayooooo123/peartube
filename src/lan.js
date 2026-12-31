@@ -4,6 +4,9 @@ import { isIPv4 } from 'node:net'
 import HyperDHT from 'hyperdht'
 import { Bonjour } from 'bonjour-service'
 import b4a from 'b4a'
+import { logger } from '#logger'
+
+const logQuiet = (label) => (err) => logger.debug(label, err?.message || err)
 
 const PRIVATE = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/
 const SERVICE_TYPE = 'hyperdht-mdns'
@@ -18,20 +21,14 @@ const SOCKET_BUFS = [8388608, 4194304, 2097152]
 export function tuneUdxSocket(sock) {
   if (!sock || sock._peartubeTuned || sock.closing) return
   sock._peartubeTuned = true
-  for (const sz of SOCKET_BUFS) {
-    try {
-      sock.setRecvBufferSize?.(sz)
-      break
-    } catch (err) {
-      void err
-    }
-  }
-  for (const sz of SOCKET_BUFS) {
-    try {
-      sock.setSendBufferSize?.(sz)
-      break
-    } catch (err) {
-      void err
+  for (const method of ['setRecvBufferSize', 'setSendBufferSize']) {
+    for (const sz of SOCKET_BUFS) {
+      try {
+        sock[method]?.(sz)
+        break
+      } catch (err) {
+        logger.debug(`tuneUdxSocket ${method}(${sz}) skipped:`, err?.message || err)
+      }
     }
   }
 }
@@ -382,7 +379,7 @@ class LanDiscovery extends EventEmitter {
       }
     )
     if (this.destroyed) {
-      await this._browse?.stop?.().catch(() => {})
+      await this._browse?.stop?.().catch(logQuiet('lan browse stop failed:'))
       return
     }
     this._ready = true
@@ -744,11 +741,11 @@ class LanDiscovery extends EventEmitter {
     for (const s of this.connections) s.destroy()
     this.connections.clear()
     this._active.clear()
-    await this._opening.catch(() => {})
+    await this._opening.catch(logQuiet('lan opening teardown error:'))
     await Promise.allSettled([this._browse?.stop?.(), ...this._ads.map((h) => h?.stop?.())])
     this._ads = []
-    await this.server?.close().catch(() => {})
-    await this.dht.destroy({ force: true }).catch(() => {})
+    await this.server?.close().catch(logQuiet('lan server close failed:'))
+    await this.dht.destroy({ force: true }).catch(logQuiet('lan dht destroy failed:'))
   }
 }
 

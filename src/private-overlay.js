@@ -18,6 +18,13 @@ import b4a from 'b4a'
 import { GUARD } from '../spec/protocols.js'
 import { openChannel, serveChannel } from './control-channel.js'
 import { ipv6Groups } from './protocol.js'
+import { logger } from '#logger'
+
+const logQuiet = (label) => (err) => logger.debug(label, err?.message || err)
+function dbg (label, err, ret) {
+  logger.debug(label, err?.message || err)
+  return ret
+}
 
 const CARD_DOMAIN = b4a.from('peartube/private-route-card/v1\0')
 const GUARD_TOPICS = [0, 1, 2, 3].map(i => HyperDHT.hash(b4a.from(`peartube/private-guard/v2/${i}`)))
@@ -47,7 +54,7 @@ const sha256 = (...parts) => {
   for (const p of parts) h.update(typeof p === 'string' ? b4a.from(p) : p)
   return h.digest()
 }
-const rand = n => { const b = b4a.allocUnsafe(n); sodium.randombytes_buf(b); return b }
+const rand = n => { const b = b4a.alloc(n); sodium.randombytes_buf(b); return b }
 const isU32 = n => Number.isInteger(n) && n >= 0 && n <= MAX_U32
 const isCard = b => b4a.isBuffer(b) && b.byteLength >= 1 && b.byteLength <= MAX_CARD_BYTES
 
@@ -73,21 +80,39 @@ const isClosed = rpc => !rpc || rpc.closed || rpc.conn.destroyed
 const ready = rep => isU32(rep.udxId) && rep.status === 1 && rep.udxId > 0
 const notDiverse = rep => isU32(rep.udxId) && rep.status === 2
 
-function signDhtMutable (seq, value, secretKey) {
-  const signable = b4a.allocUnsafe(64)
+function dhtMutableSignable (seq, value) {
+  const signable = b4a.alloc(64)
   signable.set(NS_MUTABLE_PUT, 0)
   sodium.crypto_generichash(signable.subarray(32), c.encode(mutSignEnc, { seq, value }))
-  const sig = b4a.allocUnsafe(64)
-  sodium.crypto_sign_detached(sig, signable, secretKey)
+  return signable
+}
+
+function signDhtMutable (seq, value, secretKey) {
+  const sig = b4a.alloc(64)
+  sodium.crypto_sign_detached(sig, dhtMutableSignable(seq, value), secretKey)
   return sig
 }
 
 function verifyDhtMutable (sig, seq, value, publicKey) {
   if (!b4a.isBuffer(sig) || sig.byteLength !== 64 || !b4a.isBuffer(publicKey) || publicKey.byteLength !== 32) return false
-  const signable = b4a.allocUnsafe(64)
-  signable.set(NS_MUTABLE_PUT, 0)
-  sodium.crypto_generichash(signable.subarray(32), c.encode(mutSignEnc, { seq, value }))
-  return sodium.crypto_sign_verify_detached(sig, signable, publicKey)
+  return sodium.crypto_sign_verify_detached(sig, dhtMutableSignable(seq, value), publicKey)
+}
+
+async function lookupPeers (dht, topic, timeoutMs, onPeer) {
+  const q = dht.lookup(topic)
+  const qt = setTimeout(() => q.destroy(), timeoutMs)
+  qt.unref?.()
+  try {
+    for await (const rep of q) {
+      for (const peer of rep.peers) {
+        if (peer?.publicKey) onPeer(peer.publicKey)
+      }
+    }
+  } catch (err) {
+    logger.debug('private-overlay DHT lookup error:', err?.message || err)
+  } finally {
+    clearTimeout(qt)
+  }
 }
 
 // A peer's diversity bucket: its IPv4 /24 or IPv6 /48. IPv6 is expanded to eight groups first, so every spelling of
@@ -111,7 +136,7 @@ export function diversityBucketForAddress (host, port, allowLoopback = false) {
 
 function sealBox (plain, sealKey) {
   const nonce = rand(sodium.crypto_secretbox_NONCEBYTES)
-  const cipher = b4a.allocUnsafe(plain.byteLength + sodium.crypto_secretbox_MACBYTES)
+  const cipher = b4a.alloc(plain.byteLength + sodium.crypto_secretbox_MACBYTES)
   sodium.crypto_secretbox_easy(cipher, plain, nonce, sealKey)
   return b4a.concat([nonce, cipher])
 }
@@ -119,18 +144,18 @@ function sealBox (plain, sealKey) {
 function openBox (sealed, sealKey) {
   const min = sodium.crypto_secretbox_NONCEBYTES + sodium.crypto_secretbox_MACBYTES
   if (!b4a.isBuffer(sealed) || sealed.byteLength <= min || sealed.byteLength > MAX_CARD_BYTES) return null
-  const plain = b4a.allocUnsafe(sealed.byteLength - min)
+  const plain = b4a.alloc(sealed.byteLength - min)
   return sodium.crypto_secretbox_open_easy(plain, sealed.subarray(sodium.crypto_secretbox_NONCEBYTES), sealed.subarray(0, sodium.crypto_secretbox_NONCEBYTES), sealKey) ? plain : null
 }
 
 function encodeSignedCard ({ innerKeyPair, guardPublicKey, routeToken, seq, expiresAt }) {
-  const body = b4a.allocUnsafe(112)
+  const body = b4a.alloc(112)
   innerKeyPair.publicKey.copy(body, 0)
   guardPublicKey.copy(body, 32)
   routeToken.copy(body, 64)
   body.writeBigUInt64BE(BigInt(seq), 96)
   body.writeBigUInt64BE(BigInt(expiresAt), 104)
-  const sig = b4a.allocUnsafe(64)
+  const sig = b4a.alloc(64)
   sodium.crypto_sign_detached(sig, b4a.concat([CARD_DOMAIN, body]), innerKeyPair.secretKey)
   return b4a.concat([body, sig])
 }
@@ -204,14 +229,13 @@ export async function createPrivateGuard ({
     if (!pubKey || b4a.equals(pubKey, keyPair.publicKey)) return false
     const hex = b4a.toString(pubKey, 'hex')
     if ((verifiedGuardCache.get(hex) || 0) > Date.now()) return true
-    await Promise.allSettled(GUARD_TOPICS.map(async t => {
-      const q = dht.lookup(t), qt = setTimeout(() => q.destroy(), 3500); qt.unref?.()
-      try {
-        for await (const rep of q) for (const peer of rep.peers) {
-          if (peer?.publicKey) verifiedGuardCache.set(b4a.toString(peer.publicKey, 'hex'), Date.now() + 60_000)
-        }
-      } catch {} finally { clearTimeout(qt) }
-    }))
+    await Promise.allSettled(
+      GUARD_TOPICS.map(t =>
+        lookupPeers(dht, t, 3500, pk => {
+          verifiedGuardCache.set(b4a.toString(pk, 'hex'), Date.now() + 60_000)
+        })
+      )
+    )
     return (verifiedGuardCache.get(hex) || 0) > Date.now()
   }
 
@@ -227,19 +251,59 @@ export async function createPrivateGuard ({
   }
   const ensureRvAnnounced = (tHex, entry) => enqueueRvOp(tHex, async () => {
     if (closing || rvTopics.get(tHex) !== entry || !entry.slots.size || Date.now() - entry.lastAnnounceAt < 45_000) return
-    try { await dht.announce(entry.topicBuf, keyPair).finished(); entry.lastAnnounceAt = Date.now() } catch {}
+    try {
+      await dht.announce(entry.topicBuf, keyPair).finished()
+      entry.lastAnnounceAt = Date.now()
+    } catch (err) { dbg('private-overlay rv announce failed:', err) }
   })
+  const unannounceEmptyRv = (tHex, topicBuf) => {
+    rvTopics.delete(tHex)
+    enqueueRvOp(tHex, async () => {
+      if (!closing && !rvTopics.get(tHex)?.slots.size) {
+        await dht.unannounce(topicBuf, keyPair).catch(logQuiet('private-overlay rv unannounce failed:'))
+      }
+    })
+  }
   // Only the session that registered a slot may remove it (unregister or disconnect).
   const removeRvSlot = (tHex, sHex, session) => {
     const e = rvTopics.get(tHex)
     if (!e || e.slots.get(sHex)?.session !== session) return
     e.slots.delete(sHex)
-    if (!e.slots.size) {
-      const topicBuf = e.topicBuf
-      rvTopics.delete(tHex)
-      enqueueRvOp(tHex, async () => {
-        if (!closing && !rvTopics.get(tHex)?.slots.size) await dht.unannounce(topicBuf, keyPair).catch(() => {})
-      })
+    if (!e.slots.size) unannounceEmptyRv(tHex, e.topicBuf)
+  }
+
+  async function spliceCircuit ({ leftConn, leftUdxId, rightConn, openRight, owners, deadRpc, deadUdxId }) {
+    let left = null, right = null
+    try {
+      left = allocRawStream(dht, leftConn, false)
+      right = allocRawStream(dht, rightConn, false)
+      HyperDHT.connectRawStream(leftConn, left, leftUdxId)
+      const rightUdxId = await openRight(right.id)
+      HyperDHT.connectRawStream(rightConn, right, rightUdxId)
+      left.relayTo(right); right.relayTo(left)
+      const l = left, r = right, rec = { left: l, right: r }
+      activeCircuits.add(rec)
+      const drop = () => {
+        if (!activeCircuits.delete(rec)) return
+        l.off('close', drop); r.off('close', drop)
+        for (const o of owners) {
+          o.drops.delete(drop)
+          if (typeof o.circuits === 'number') o.circuits = Math.max(0, o.circuits - 1)
+        }
+        deadRpc?.emit('circuitDead', { udxId: deadUdxId ?? rightUdxId })
+        l.destroy(); r.destroy()
+      }
+      for (const o of owners) {
+        o.drops.add(drop)
+        if (typeof o.circuits === 'number') o.circuits++
+      }
+      l.once('close', drop); r.once('close', drop)
+      left = null; right = null
+      return { status: 1, udxId: l.id }
+    } catch (err) {
+      logger.debug('private-overlay spliceCircuit failed:', err?.message || err)
+      left?.destroy(); right?.destroy()
+      return NOT_READY
     }
   }
 
@@ -337,14 +401,18 @@ export async function createPrivateGuard ({
         if (closing || session.role !== 'endpoint' || !isU32(seq) || !value.byteLength || !allowDhtOp() || !isCard(value)) return ACK_NO
         if (!verifyDhtMutable(signature, seq, value, publicKey)) return ACK_NO
         if (failMutablePutsRemaining > 0) { failMutablePutsRemaining--; return ACK_NO }
-        try { await dht.mutablePut({ publicKey }, value, { seq, signMutable: () => signature }); putMutableCount++; return ACK_OK } catch { return ACK_NO }
+        try {
+          await dht.mutablePut({ publicKey }, value, { seq, signMutable: () => signature })
+          putMutableCount++
+          return ACK_OK
+        } catch (err) { return dbg('private-overlay putMutable failed:', err, ACK_NO) }
       },
       async getMutable ({ key }, control) {
         if (closing || sessionOf.get(control).role !== 'endpoint' || !allowDhtOp()) return { record: null }
         try {
           const r = await dht.mutableGet(key, { latest: true })
           return r?.value && isU32(r.seq) && isCard(r.value) ? { record: { seq: r.seq, signature: r.signature, value: r.value } } : { record: null }
-        } catch { return { record: null } }
+        } catch (err) { return dbg('private-overlay getMutable failed:', err, { record: null }) }
       },
       async rvRegister ({ topic, slotId, ttlMs, sealedCard }, control) {
         const session = sessionOf.get(control)
@@ -378,12 +446,10 @@ export async function createPrivateGuard ({
         if (closing || sessionOf.get(control).role !== 'endpoint' || !allowDhtOp()) return { cards: [] }
         const seen = new Map(), now = Date.now(), local = rvTopics.get(b4a.toString(key, 'hex'))
         if (local) for (const [k, v] of local.slots) { if (v.expiresAt <= now) local.slots.delete(k); else if (seen.size < MAX_CARDS) seen.set(b4a.toString(v.sealedCard, 'hex'), v.sealedCard) }
-        const rGuards = new Map(), q = dht.lookup(key), qt = setTimeout(() => q.destroy(), 4000); qt.unref?.()
-        try {
-          for await (const rep of q) for (const peer of rep.peers) {
-            if (peer?.publicKey && !b4a.equals(peer.publicKey, keyPair.publicKey) && rGuards.size < 8) rGuards.set(b4a.toString(peer.publicKey, 'hex'), peer.publicKey)
-          }
-        } catch {} finally { clearTimeout(qt) }
+        const rGuards = new Map()
+        await lookupPeers(dht, key, 4000, pk => {
+          if (!b4a.equals(pk, keyPair.publicKey) && rGuards.size < 8) rGuards.set(b4a.toString(pk, 'hex'), pk)
+        })
         await Promise.allSettled([...rGuards.values()].map(async gk => {
           const hop = await getHopPeer(gk)
           const { cards } = await hop.rpc.call('rvFetch', { key }, 4000)
@@ -395,38 +461,19 @@ export async function createPrivateGuard ({
         const session = sessionOf.get(control)
         if (closing || session.role !== 'endpoint' || !isU32(callerUdxId)) return NOT_READY
         if (!callerUdxId || b4a.equals(guardKey, keyPair.publicKey) || activeCircuits.size >= MAX_CIRCUITS_TOTAL || session.circuits >= MAX_CIRCUITS_PER_CONN) return NOT_READY
-        let gaLeft = null, gaRight = null
-        try {
-          const hop = await getHopPeer(guardKey)
-          const nextBucket = bucketOfConn(hop.conn)
-          const ownB = ownDiversityBucket()
-          if (!nextBucket || (callerObservedSelfBucket && callerObservedSelfBucket === nextBucket) || (ownB && ownB === nextBucket)) return NOT_DIVERSE
-          gaLeft = allocRawStream(dht, conn, false)
-          gaRight = allocRawStream(dht, hop.conn, false)
-          HyperDHT.connectRawStream(conn, gaLeft, callerUdxId)
-          const rep = await hop.rpc.call('hopOpen', { routeToken, udxId: gaRight.id }, 8000)
-          if (!ready(rep) || control.closed) throw new Error('Hop rejected, or this channel closed')
-          HyperDHT.connectRawStream(hop.conn, gaRight, rep.udxId)
-          gaLeft.relayTo(gaRight); gaRight.relayTo(gaLeft)
-          const left = gaLeft, right = gaRight
-          const rec = { left, right }
-          activeCircuits.add(rec); session.circuits++
-          const drop = () => {
-            if (!activeCircuits.delete(rec)) return
-            session.drops.delete(drop); hop.drops.delete(drop)
-            left.off('close', drop); right.off('close', drop)
-            session.circuits = Math.max(0, session.circuits - 1)
-            session.rpc?.emit('circuitDead', { udxId: callerUdxId })
-            left.destroy(); right.destroy()
+        let hop
+        try { hop = await getHopPeer(guardKey) } catch (err) { logger.debug('private-overlay dialOpen getHopPeer failed:', err?.message || err); return NOT_READY }
+        const nextBucket = bucketOfConn(hop.conn), ownB = ownDiversityBucket()
+        if (!nextBucket || (callerObservedSelfBucket && callerObservedSelfBucket === nextBucket) || (ownB && ownB === nextBucket)) return NOT_DIVERSE
+        return spliceCircuit({
+          leftConn: conn, leftUdxId: callerUdxId, rightConn: hop.conn,
+          owners: [session, hop], deadRpc: session.rpc, deadUdxId: callerUdxId,
+          openRight: async (udxId) => {
+            const rep = await hop.rpc.call('hopOpen', { routeToken, udxId }, 8000)
+            if (!ready(rep) || control.closed) throw new Error('Hop rejected, or this channel closed')
+            return rep.udxId
           }
-          session.drops.add(drop); hop.drops.add(drop)
-          left.once('close', drop); right.once('close', drop)
-          gaLeft = null; gaRight = null
-          return { status: 1, udxId: left.id }
-        } catch {
-          gaLeft?.destroy(); gaRight?.destroy()
-          return NOT_READY
-        }
+        })
       },
       async hopOpen ({ routeToken, udxId: callerUdxId }, control) {
         const session = sessionOf.get(control)
@@ -435,40 +482,17 @@ export async function createPrivateGuard ({
         if (!callerUdxId || !route || route.expiresAt <= Date.now() || route.session.conn === conn || isClosed(route.session.rpc) || activeCircuits.size >= MAX_CIRCUITS_TOTAL || route.session.circuits >= MAX_CIRCUITS_PER_CONN) {
           return NOT_READY
         }
-        let gbLeft = null, gbRight = null
-        try {
-          const hopBucket = bucketOfConn(conn)
-          const ownB = ownDiversityBucket()
-          const endpointBucket = bucketOfConn(route.session.conn)
-          if (!hopBucket || (ownB && hopBucket === ownB) || (!allowLoopback && endpointBucket && hopBucket === endpointBucket)) throw new Error('Non-diverse hop')
-          gbLeft = allocRawStream(dht, conn, false)
-          gbRight = allocRawStream(dht, route.session.conn, false)
-          HyperDHT.connectRawStream(conn, gbLeft, callerUdxId)
-          const rep = await route.session.rpc.call('incOpen', { routeToken, udxId: gbRight.id }, 8000)
-          if (!ready(rep) || control.closed || isClosed(route.session.rpc)) throw new Error('Endpoint rejected, or a channel closed')
-          const bUdx = rep.udxId
-          HyperDHT.connectRawStream(route.session.conn, gbRight, bUdx)
-          gbLeft.relayTo(gbRight); gbRight.relayTo(gbLeft)
-          const left = gbLeft, right = gbRight
-          const rec = { left, right }
-          activeCircuits.add(rec); session.circuits++; route.session.circuits++
-          const drop = () => {
-            if (!activeCircuits.delete(rec)) return
-            session.drops.delete(drop); route.session.drops.delete(drop)
-            left.off('close', drop); right.off('close', drop)
-            session.circuits = Math.max(0, session.circuits - 1)
-            route.session.circuits = Math.max(0, route.session.circuits - 1)
-            route.session.rpc?.emit('circuitDead', { udxId: bUdx })
-            left.destroy(); right.destroy()
+        const hopBucket = bucketOfConn(conn), ownB = ownDiversityBucket(), endpointBucket = bucketOfConn(route.session.conn)
+        if (!hopBucket || (ownB && hopBucket === ownB) || (!allowLoopback && endpointBucket && hopBucket === endpointBucket)) return NOT_READY
+        return spliceCircuit({
+          leftConn: conn, leftUdxId: callerUdxId, rightConn: route.session.conn,
+          owners: [session, route.session], deadRpc: route.session.rpc,
+          openRight: async (udxId) => {
+            const rep = await route.session.rpc.call('incOpen', { routeToken, udxId }, 8000)
+            if (!ready(rep) || control.closed || isClosed(route.session.rpc)) throw new Error('Endpoint rejected, or a channel closed')
+            return rep.udxId
           }
-          session.drops.add(drop); route.session.drops.add(drop)
-          left.once('close', drop); right.once('close', drop)
-          gbLeft = null; gbRight = null
-          return { status: 1, udxId: left.id }
-        } catch {
-          gbLeft?.destroy(); gbRight?.destroy()
-          return NOT_READY
-        }
+        })
       }
     }
     const events = {
@@ -487,18 +511,13 @@ export async function createPrivateGuard ({
 
   const refreshTimer = setInterval(() => {
     if (closing) return
-    announceService().catch(() => {})
+    announceService().catch(logQuiet('private-overlay guard announce failed:'))
     const now = Date.now()
     for (const [k, r] of routes) if (r.expiresAt <= now) { routes.delete(k); r.session.ownedRoutes.delete(k) }
     for (const [tHex, e] of rvTopics) {
       for (const [sHex, s] of e.slots) if (s.expiresAt <= now) { e.slots.delete(sHex); s.session.ownedRvSlots.delete(`${tHex}:${sHex}`) }
-      if (!e.slots.size) {
-        const topicBuf = e.topicBuf
-        rvTopics.delete(tHex)
-        enqueueRvOp(tHex, async () => {
-          if (!closing && !rvTopics.get(tHex)?.slots.size) await dht.unannounce(topicBuf, keyPair).catch(() => {})
-        })
-      } else ensureRvAnnounced(tHex, e)
+      if (!e.slots.size) unannounceEmptyRv(tHex, e.topicBuf)
+      else ensureRvAnnounced(tHex, e)
     }
   }, 60_000)
   refreshTimer.unref?.()
@@ -526,7 +545,7 @@ export async function createPrivateGuard ({
           new Promise(r => { const t = setTimeout(r, 1500); t.unref?.() })
         ])
       }
-      await server.close().catch(() => {})
+      await server.close().catch(logQuiet('private-overlay guard server close failed:'))
       await dht.destroy({ force: true })
     }
   }
@@ -603,6 +622,20 @@ export async function createPrivateSwarm ({
     }).catch(() => enc.destroy())
   }
 
+  function attachInnerStream (guard, stream, { initiator, remotePublicKey = null, topic = null }) {
+    const udxId = stream.id
+    const opts = remotePublicKey ? { keyPair, remotePublicKey, keepAlive: 2500 } : { keyPair, keepAlive: 2500 }
+    const enc = new NoiseSecretStream(initiator, stream, opts)
+    enc.setTimeout(8000)
+    guard.streamsByUdxId.set(udxId, enc)
+    enc.once('close', () => {
+      guard.streamsByUdxId.delete(udxId)
+      if (!stream.destroyed) stream.destroy()
+    })
+    admitInnerStream(enc, remotePublicKey, topic)
+    return udxId
+  }
+
   async function connectCandidateGuard (pubKey) {
     const conn = transportDht.connect(pubKey, { keyPair: transportKeyPair })
     conn.on('error', () => {}); conn.setKeepAlive(5000)
@@ -610,7 +643,6 @@ export async function createPrivateSwarm ({
     const bucket = ok && !conn.destroyed && !closing && !suspended ? bucketOf(conn) : null
     if (!bucket) { conn.destroy(); return null }
     const g = { publicKey: b4a.from(pubKey), hex: b4a.toString(pubKey, 'hex'), bucket, conn, rpc: null, streamsByUdxId: new Map() }
-    // The guard asks this endpoint to take an incoming circuit for its route, and tells it when a circuit dies.
     const handlers = {
       incOpen ({ routeToken: token, udxId: callerUdxId }) {
         if (closing || suspended || !b4a.equals(token, routeToken) || !isU32(callerUdxId) || !callerUdxId) return NOT_READY
@@ -618,48 +650,43 @@ export async function createPrivateSwarm ({
         try {
           rawB = allocRawStream(transportDht, conn, true)
           HyperDHT.connectRawStream(conn, rawB, callerUdxId)
-          const streamB = rawB, udxId = streamB.id
-          const enc = new NoiseSecretStream(false, streamB, { keyPair, keepAlive: 2500 })
-          enc.setTimeout(8000)
-          g.streamsByUdxId.set(udxId, enc)
-          enc.once('close', () => { g.streamsByUdxId.delete(udxId); if (!streamB.destroyed) streamB.destroy() })
-          admitInnerStream(enc, null)
+          const udxId = attachInnerStream(g, rawB, { initiator: false })
           rawB = null
           return { status: 1, udxId }
-        } catch { rawB?.destroy(); return NOT_READY }
+        } catch (err) { rawB?.destroy(); return dbg('private-overlay incOpen failed:', err, NOT_READY) }
       }
     }
     const events = { circuitDead: ({ udxId }) => { if (isU32(udxId)) g.streamsByUdxId.get(udxId)?.destroy() } }
-    // A guard on another version refuses the channel: it is not usable, and this endpoint never goes around it. One
-    // that closes the channel later is not usable either: its connection closes at once, and stops counting.
     try {
       g.rpc = await openGuardChannel(conn, { handlers, events, onClose: () => conn.destroy() })
       if ((await g.rpc.call('hello', { role: 'endpoint' }, 4000)).status !== 1) throw new Error('Guard refused the endpoint')
-    } catch { conn.destroy(); return null }
+    } catch (err) { conn.destroy(); return dbg('private-overlay guard handshake failed:', err, null) }
     conn.once('close', () => {
       for (const s of [...g.streamsByUdxId.values()]) s.destroy()
       g.streamsByUdxId.clear()
       const i = guards.indexOf(g); if (i !== -1) guards.splice(i, 1)
       if (!closing && !suspended) {
         if (usableGuards() < 2) state = 'BOOTSTRAPPING'
-        pollAll().catch(() => {})
+        pollAll().catch(logQuiet('private-overlay guard-close poll failed:'))
       }
     })
     return g
   }
 
-  // Guards this client can use now: in the list, channel open, connection not destroyed. Every "two guards" gate
-  // counts these: a guard whose channel or connection just closed may still be in the list.
   const usableGuards = () => guards.filter(g => !isClosed(g.rpc)).length
 
   async function discoverGuards () {
     for (let i = guards.length - 1; i >= 0; i--) if (isClosed(guards[i].rpc)) guards.splice(i, 1)
     if (usableGuards() >= 2) return true
     const candidates = new Map()
-    await Promise.allSettled(GUARD_TOPICS.map(async t => {
-      const q = transportDht.lookup(t), qt = setTimeout(() => q.destroy(), 4000); qt.unref?.()
-      try { for await (const rep of q) for (const p of rep.peers) if (p?.publicKey && !guards.some(g => g.hex === b4a.toString(p.publicKey, 'hex'))) candidates.set(b4a.toString(p.publicKey, 'hex'), p.publicKey) } catch {} finally { clearTimeout(qt) }
-    }))
+    await Promise.allSettled(
+      GUARD_TOPICS.map(t =>
+        lookupPeers(transportDht, t, 4000, pk => {
+          const hex = b4a.toString(pk, 'hex')
+          if (!guards.some(g => g.hex === hex)) candidates.set(hex, pk)
+        })
+      )
+    )
     const list = [...candidates.values()]
     for (let i = list.length - 1; i > 0; i--) { const j = rand(4).readUInt32BE(0) % (i + 1); [list[i], list[j]] = [list[j], list[i]] }
     const used = new Set(guards.map(g => g.bucket))
@@ -702,37 +729,27 @@ export async function createPrivateSwarm ({
       nextRenewalAt = now + Math.floor(ROUTE_TTL_MS / 2)
     }
 
-    for (const src of [...joinedSources.values()]) {
-      if (!needCardRenewal && src.lastGuard === primary && src.lastEpoch === epoch && src.lastTokenHex === tokHex && now < src.nextRvRenewalAt) continue
-      const rvTopic = sha256('peartube/private-rv/v1/', src.sourceKeyBuf, epoch)
-      const sealedCard = sealBox(cachedCardBytes, sha256('peartube/private-rv-seal/v1/', src.sourceKeyBuf))
-      const ok = await primary.rpc.call('rvRegister', { topic: rvTopic, slotId: src.slotId, ttlMs: ROUTE_TTL_MS, sealedCard }, 6000).then(r => r.status === 1, () => false)
-      if (ok) {
-        if (joinedSources.get(src.id) !== src) {
-          if (!isClosed(primary.rpc)) primary.rpc.emit('rvUnregister', { topic: rvTopic, slotId: src.slotId })
-          continue
-        }
-        src.lastEpoch = epoch; src.lastGuard = primary; src.lastTokenHex = tokHex
-        src.nextRvRenewalAt = now + Math.floor(ROUTE_TTL_MS / 2)
+    const registerRvEntry = async (entry, keyBuf, isStillValid) => {
+      if (!needCardRenewal && entry.lastGuard === primary && entry.lastEpoch === epoch && entry.lastTokenHex === tokHex && now < entry.nextRvRenewalAt) return
+      const rvTopic = sha256('peartube/private-rv/v1/', keyBuf, epoch)
+      const sealedCard = sealBox(cachedCardBytes, sha256('peartube/private-rv-seal/v1/', keyBuf))
+      const ok = await primary.rpc.call('rvRegister', { topic: rvTopic, slotId: entry.slotId, ttlMs: ROUTE_TTL_MS, sealedCard }, 6000).then(r => r.status === 1, () => false)
+      if (!ok) return
+      if (!isStillValid()) {
+        if (!isClosed(primary.rpc)) primary.rpc.emit('rvUnregister', { topic: rvTopic, slotId: entry.slotId })
+        return
       }
+      entry.lastEpoch = epoch; entry.lastGuard = primary; entry.lastTokenHex = tokHex
+      entry.nextRvRenewalAt = now + Math.floor(ROUTE_TTL_MS / 2)
+    }
+
+    for (const src of [...joinedSources.values()]) {
+      await registerRvEntry(src, src.sourceKeyBuf, () => joinedSources.get(src.id) === src)
     }
     for (const entry of [...joinedTopics.values()]) {
       if (entry.serverCount === 0) continue
-      if (!needCardRenewal && entry.lastGuard === primary && entry.lastEpoch === epoch && entry.lastTokenHex === tokHex && now < entry.nextRvRenewalAt) continue
-      const rvTopic = sha256('peartube/private-rv/v1/', entry.topicBuf, epoch)
-      const sealedCard = sealBox(cachedCardBytes, sha256('peartube/private-rv-seal/v1/', entry.topicBuf))
-      const ok = await primary.rpc.call('rvRegister', { topic: rvTopic, slotId: entry.slotId, ttlMs: ROUTE_TTL_MS, sealedCard }, 6000).then(r => r.status === 1, () => false)
-      if (ok) {
-        if (joinedTopics.get(entry.topicHex) !== entry || entry.serverCount === 0) {
-          if (!isClosed(primary.rpc)) primary.rpc.emit('rvUnregister', { topic: rvTopic, slotId: entry.slotId })
-          continue
-        }
-        entry.lastEpoch = epoch; entry.lastGuard = primary; entry.lastTokenHex = tokHex
-        entry.nextRvRenewalAt = now + Math.floor(ROUTE_TTL_MS / 2)
-      }
+      await registerRvEntry(entry, entry.topicBuf, () => joinedTopics.get(entry.topicHex) === entry && entry.serverCount > 0)
     }
-    // A guard may have gone during the awaits above: READY only with two still usable; else the state stays what
-    // that guard's close set.
     if (usableGuards() < 2) return false
     state = 'READY'
     return true
@@ -751,7 +768,7 @@ export async function createPrivateSwarm ({
           ok = await publishPresence()
         } while (ensureDirty && !closing && !suspended)
         return ok
-      } catch { state = 'UNAVAILABLE'; return false } finally { ensuring = null }
+      } catch (err) { state = 'UNAVAILABLE'; return dbg('private-overlay ensureGuardsAndPublish failed:', err, false) } finally { ensuring = null }
     })()
     return ensuring
   }
@@ -776,7 +793,6 @@ export async function createPrivateSwarm ({
     try {
       for (const sourceGuard of candidates) {
         let rawA = null
-        // A guard may have gone while an earlier candidate was asked: no dial with fewer than two usable.
         if (usableGuards() < 2) return
         try {
           rawA = allocRawStream(transportDht, sourceGuard.conn, true)
@@ -787,15 +803,10 @@ export async function createPrivateSwarm ({
             return
           }
           HyperDHT.connectRawStream(sourceGuard.conn, rawA, rep.udxId)
-          const streamA = rawA, udxId = streamA.id
-          const enc = new NoiseSecretStream(true, streamA, { keyPair, remotePublicKey: card.innerPublicKey, keepAlive: 2500 })
-          enc.setTimeout(8000)
-          sourceGuard.streamsByUdxId.set(udxId, enc)
-          enc.once('close', () => { sourceGuard.streamsByUdxId.delete(udxId); if (!streamA.destroyed) streamA.destroy() })
-          admitInnerStream(enc, card.innerPublicKey, topic)
+          attachInnerStream(sourceGuard, rawA, { initiator: true, remotePublicKey: card.innerPublicKey, topic })
           rawA = null
           return
-        } catch { rawA?.destroy() }
+        } catch (err) { dbg('private-overlay dialCard attempt failed:', err); rawA?.destroy() }
       }
     } finally { dialingPeers.delete(hex) }
   }
@@ -809,56 +820,45 @@ export async function createPrivateSwarm ({
       const { record } = await g.rpc.call('getMutable', { key: pk }, 6000)
       if (!record || !isU32(record.seq) || !isCard(record.value)) return
       if (!verifyDhtMutable(record.signature, record.seq, record.value, pk)) return
-      const val = record.value
-      const plain = openBox(val, sha256('peartube/private-peer-seal/v1/', pk))
+      const plain = openBox(record.value, sha256('peartube/private-peer-seal/v1/', pk))
       const card = plain && decodeAndVerifyCard(plain, Date.now(), pk)
       if (card && acceptValidCard(card)) await dialCard(card)
-    } catch {}
+    } catch (err) { dbg('private-overlay lookupAndDialPeer failed:', err) }
   }
 
-  async function refreshSourceDiscovery (src) {
+  async function refreshRvDiscovery (keyBuf, emitTopic) {
     if (closing || suspended || (usableGuards() < 2 && !(await ensureGuardsAndPublish()))) return
     const g = guards[0]; if (!g || isClosed(g.rpc)) return
-    const epNow = Math.floor(Date.now() / RV_EPOCH_MS), sealKey = sha256('peartube/private-rv-seal/v1/', src.sourceKeyBuf)
-    const sourceTopic = hypercoreCrypto.discoveryKey(src.sourceKeyBuf)
+    const epNow = Math.floor(Date.now() / RV_EPOCH_MS)
+    const sealKey = sha256('peartube/private-rv-seal/v1/', keyBuf)
     for (const ep of [String(epNow), String(epNow - 1)]) {
       try {
-        const { cards } = await g.rpc.call('rvLookup', { key: sha256('peartube/private-rv/v1/', src.sourceKeyBuf, ep) }, 6000)
+        const { cards } = await g.rpc.call('rvLookup', { key: sha256('peartube/private-rv/v1/', keyBuf, ep) }, 6000)
         const now = Date.now()
         for (const s of cards) {
-          const plain = openBox(s, sealKey), card = plain && decodeAndVerifyCard(plain, now, null)
-          if (card && acceptValidCard(card)) dialCard(card, sourceTopic).catch(() => {})
+          const plain = openBox(s, sealKey)
+          const card = plain && decodeAndVerifyCard(plain, now, null)
+          if (card && acceptValidCard(card)) dialCard(card, emitTopic).catch(logQuiet('private-overlay dialCard failed:'))
         }
-      } catch {}
+      } catch (err) { dbg('private-overlay rvLookup failed:', err) }
     }
   }
 
-  async function refreshTopicDiscovery (entry) {
-    if (closing || suspended || (usableGuards() < 2 && !(await ensureGuardsAndPublish()))) return
-    const g = guards[0]; if (!g || isClosed(g.rpc)) return
-    const epNow = Math.floor(Date.now() / RV_EPOCH_MS), sealKey = sha256('peartube/private-rv-seal/v1/', entry.topicBuf)
-    for (const ep of [String(epNow), String(epNow - 1)]) {
-      try {
-        const { cards } = await g.rpc.call('rvLookup', { key: sha256('peartube/private-rv/v1/', entry.topicBuf, ep) }, 6000)
-        const now = Date.now()
-        for (const s of cards) {
-          const plain = openBox(s, sealKey), card = plain && decodeAndVerifyCard(plain, now, null)
-          if (card && acceptValidCard(card)) dialCard(card, entry.topicBuf).catch(err => { void err })
-        }
-      } catch (err) {
-        void err
-      }
-    }
-  }
-
-  function unregisterTopicRv (entry) {
+  function unregisterRv (entry, keyBuf) {
     if (entry.lastGuard && !isClosed(entry.lastGuard.rpc) && entry.lastEpoch) {
       entry.lastGuard.rpc.emit('rvUnregister', {
-        topic: sha256('peartube/private-rv/v1/', entry.topicBuf, entry.lastEpoch),
+        topic: sha256('peartube/private-rv/v1/', keyBuf, entry.lastEpoch),
         slotId: entry.slotId
       })
     }
     entry.lastEpoch = null; entry.lastGuard = null; entry.lastTokenHex = null; entry.nextRvRenewalAt = 0
+  }
+
+  function teardownConnectionsAndGuards () {
+    for (const c of [...connections]) c.destroy()
+    connections.clear()
+    activeByPeer.clear()
+    for (const g of guards.splice(0)) g.conn.destroy()
   }
 
   async function pollAll () {
@@ -874,18 +874,21 @@ export async function createPrivateSwarm ({
       uniqueSources.push(s)
     }
     await Promise.allSettled([
-      ...uniqueSources.map(s => refreshSourceDiscovery(s)),
-      ...[...joinedTopics.values()].filter(e => e.clientCount > 0).map(e => refreshTopicDiscovery(e)),
+      ...uniqueSources.map(s => refreshRvDiscovery(s.sourceKeyBuf, hypercoreCrypto.discoveryKey(s.sourceKeyBuf))),
+      ...[...joinedTopics.values()].filter(e => e.clientCount > 0).map(e => refreshRvDiscovery(e.topicBuf, e.topicBuf)),
       ...[...explicitPeers.values()].map(pk => lookupAndDialPeer(pk))
     ])
   }
 
-  const pollTimer = setInterval(() => { pollAll().catch(() => {}) }, 4000); pollTimer.unref?.()
+  const pollTimer = setInterval(() => { pollAll().catch(logQuiet('private-overlay pollAll failed:')) }, 4000); pollTimer.unref?.()
   listeningPromise = ensureGuardsAndPublish()
 
   const dhtFacade = {
     privateRouting: Object.freeze({
-      status: () => closing ? 'DESTROYED' : (suspended ? 'SUSPENDED' : state),
+      status: () => {
+        if (closing) return 'DESTROYED'
+        return suspended ? 'SUSPENDED' : state
+      },
       exposureReport: () => Object.freeze({
         hops: 2,
         directDestinationSends: 0,
@@ -907,15 +910,13 @@ export async function createPrivateSwarm ({
       src.handle = { topic: sha256('peartube/private-rv/v1/', src.sourceKeyBuf, String(Math.floor(Date.now() / RV_EPOCH_MS))), isServer: false, isClient: true, refresh: () => pollAll(), destroy: () => swarm.leaveSource(id) }
       joinedSources.set(id, src)
       swarm.emit('source-join', id, src.sourceKeyBuf)
-      pollAll().catch(() => {})
+      pollAll().catch(logQuiet('private-overlay joinSource poll failed:'))
       return src.handle
     },
     async leaveSource (id) {
       const src = joinedSources.get(id); if (!src) return
       joinedSources.delete(id)
-      if (src.lastGuard && !isClosed(src.lastGuard.rpc) && src.lastEpoch) {
-        src.lastGuard.rpc.emit('rvUnregister', { topic: sha256('peartube/private-rv/v1/', src.sourceKeyBuf, src.lastEpoch), slotId: src.slotId })
-      }
+      unregisterRv(src, src.sourceKeyBuf)
     },
     join (topic, { server = true, client = true } = {}) {
       if (!b4a.isBuffer(topic) || topic.byteLength !== 32) throw new Error('Topic must be a 32-byte Buffer')
@@ -955,14 +956,14 @@ export async function createPrivateSwarm ({
           if (isClient) entry.clientCount = Math.max(0, entry.clientCount - 1)
           if (entry.sessions.size === 0) {
             if (joinedTopics.get(topicHex) === entry) joinedTopics.delete(topicHex)
-            unregisterTopicRv(entry)
+            unregisterRv(entry, entry.topicBuf)
           } else if (entry.serverCount === 0) {
-            unregisterTopicRv(entry)
+            unregisterRv(entry, entry.topicBuf)
           }
         }
       }
       entry.sessions.add(sess)
-      pollAll().catch(err => { void err })
+      pollAll().catch(logQuiet('private-overlay join poll failed:'))
       return sess
     },
     async leave (topic) {
@@ -974,7 +975,7 @@ export async function createPrivateSwarm ({
       entry.sessions.clear()
       entry.serverCount = 0
       entry.clientCount = 0
-      unregisterTopicRv(entry)
+      unregisterRv(entry, entry.topicBuf)
     },
     async flush () { if (!closing && !suspended) await pollAll() },
     supportsTopicDiscovery: () => true,
@@ -983,7 +984,7 @@ export async function createPrivateSwarm ({
       if (tier === 'peer') return [48, 128]
       return [24, 64]
     },
-    joinPeer (pk) { if (b4a.isBuffer(pk) && pk.byteLength === 32 && !b4a.equals(pk, keyPair.publicKey)) { explicitPeers.set(b4a.toString(pk, 'hex'), b4a.from(pk)); lookupAndDialPeer(pk).catch(() => {}) } },
+    joinPeer (pk) { if (b4a.isBuffer(pk) && pk.byteLength === 32 && !b4a.equals(pk, keyPair.publicKey)) { explicitPeers.set(b4a.toString(pk, 'hex'), b4a.from(pk)); lookupAndDialPeer(pk).catch(logQuiet('private-overlay joinPeer failed:')) } },
     leavePeer (pk) { if (b4a.isBuffer(pk)) explicitPeers.delete(b4a.toString(pk, 'hex')) },
     status (topic) {
       for (const s of joinedSources.values()) if (b4a.equals(s.handle.topic, topic)) return s.handle
@@ -995,8 +996,7 @@ export async function createPrivateSwarm ({
       if (suspended || closing) return
       suspended = true; state = 'SUSPENDED'
       lastPublishedGuardHex = null; nextRenewalAt = 0; cachedCardBytes = null
-      for (const c of [...connections]) c.destroy(); connections.clear(); activeByPeer.clear()
-      for (const g of guards.splice(0)) g.conn.destroy()
+      teardownConnectionsAndGuards()
       await transportDht.suspend()
     },
     async resume () {
@@ -1013,8 +1013,7 @@ export async function createPrivateSwarm ({
     async destroy () {
       if (closing) return
       closing = true; clearInterval(pollTimer); state = 'DESTROYED'
-      for (const c of [...connections]) c.destroy(); connections.clear(); activeByPeer.clear()
-      for (const g of guards.splice(0)) g.conn.destroy()
+      teardownConnectionsAndGuards()
       await transportDht.destroy({ force: true })
     }
   })
@@ -1047,7 +1046,11 @@ export async function publishStandaloneRouteCard ({
         enc.opened.then(ok => { if (ok && !enc.destroyed) onInnerConnection?.(enc); else enc.destroy() }).catch(() => enc.destroy())
         raw = null
         return { status: 1, udxId: stream.id }
-      } catch { raw?.destroy(); return NOT_READY }
+      } catch (err) {
+        logger.debug('private-overlay standalone incOpen failed:', err?.message || err)
+        raw?.destroy()
+        return NOT_READY
+      }
     }
   }
   // Each step must be accepted (status 1). On any failure the connection and the DHT close before the error.
@@ -1078,32 +1081,28 @@ export async function attemptDirectHopBypass ({ host = '127.0.0.1', bootstrap, t
     const card = plain && decodeAndVerifyCard(plain, Date.now(), targetPeerPublicKey)
     if (!card) throw new Error('Target card invalid')
 
-    // 1. Endpoint session attempting the forbidden hopOpen directly on the destination guard:
-    let endpointBypassAccepted = false
-    const c1 = dht.connect(card.guardPublicKey, { keyPair: HyperDHT.keyPair(rand(32)) })
-    c1.on('error', () => {}); await c1.opened
-    const rpc1 = await openGuardChannel(c1, {}, 3000)
-    await rpc1.call('hello', { role: 'endpoint' }, 3000)
-    const raw1 = allocRawStream(dht, c1, true)
-    const rep1 = await rpc1.call('hopOpen', { routeToken: card.routeToken, udxId: raw1.id }, 3000)
-    if (rep1.status === 1) endpointBypassAccepted = true
-    raw1.destroy(); c1.destroy()
-
-    // 2. Unadvertised keypair claiming the 'hop' role directly on the destination guard:
-    let spoofedHopAccepted = false
-    const c2 = dht.connect(card.guardPublicKey, { keyPair: HyperDHT.keyPair(rand(32)) })
-    c2.on('error', () => {}); await c2.opened
-    try {
-      const rpc2 = await openGuardChannel(c2, {}, 3000)
-      await rpc2.call('hello', { role: 'hop' }, 3000)
-      const raw2 = allocRawStream(dht, c2, true)
-      const rep2 = await rpc2.call('hopOpen', { routeToken: card.routeToken, udxId: raw2.id }, 3000)
-      if (rep2.status === 1) spoofedHopAccepted = true
-      raw2.destroy()
-    } catch {}
-    c2.destroy()
-
-    return { endpointBypassAccepted, spoofedHopAccepted }
+    const tryDirectHop = async (role) => {
+      const c = dht.connect(card.guardPublicKey, { keyPair: HyperDHT.keyPair(rand(32)) })
+      c.on('error', () => {})
+      let raw = null
+      try {
+        await c.opened
+        const rpc = await openGuardChannel(c, {}, 3000)
+        await rpc.call('hello', { role }, 3000)
+        raw = allocRawStream(dht, c, true)
+        return (await rpc.call('hopOpen', { routeToken: card.routeToken, udxId: raw.id }, 3000)).status === 1
+      } catch (err) {
+        logger.debug(`private-overlay direct hop (${role}) rejected:`, err?.message || err)
+        return false
+      } finally {
+        raw?.destroy()
+        c.destroy()
+      }
+    }
+    return {
+      endpointBypassAccepted: await tryDirectHop('endpoint'),
+      spoofedHopAccepted: await tryDirectHop('hop')
+    }
   } finally {
     await dht.destroy({ force: true })
   }

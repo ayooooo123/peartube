@@ -5,12 +5,33 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createNode } from '../src/index.js'
-import { createEmbeddedTorrentResolver } from '../src/external/embedded-torrent.js'
+import { createExternalStreaming } from '../src/external/manager.js'
 import * as safeDirScan from '../src/node/safe-dir-scan.js'
 import { createNodeMethods } from '../worklet/node-methods.js'
+import { createYoutubePlugin } from '../src/providers/youtube.js'
+import { createRumblePlugin } from '../src/providers/rumble.js'
+import { createSoundcloudPlugin } from '../src/providers/soundcloud.js'
+
+// Clear Cache leaves the work folders alone, so the next start must empty them.
+for (const [name, create] of [
+  ['youtube', createYoutubePlugin],
+  ['rumble', createRumblePlugin],
+  ['soundcloud', createSoundcloudPlugin]
+]) {
+  test(`the ${name} provider removes a half-written save when it starts`, async (t) => {
+    const storage = mkdtempSync(join(tmpdir(), 'pt-work-start-'))
+    t.after(() => rmSync(storage, { recursive: true, force: true }))
+    const job = join(storage, `${name}-work`, 'job-1')
+    mkdirSync(job, { recursive: true })
+    writeFileSync(join(job, 'abandoned.part'), 'x')
+    const plugin = create({ storage, download: async () => {}, info: async () => ({}) })
+    t.after(() => plugin.close?.())
+    assert.equal(existsSync(job), false)
+  })
+}
 
 test(
-  'clearCache reclaims meta disk caches, idle torrent-cache, and idle work dirs without touching staging or symlinks',
+  'clearCache empties the torrent cache and leaves artwork, work folders, staging and symlinks alone',
   { timeout: 60_000 },
   async (t) => {
     const temp = mkdtempSync(join(tmpdir(), 'peartube-clear-aux-'))
@@ -46,52 +67,51 @@ test(
       'art-cache file created'
     )
 
-    // Populate torrent-cache, idle *-work dirs, and staging (which must survive)
+    // A work folder can hold a half-written save.
     const torrentDir = join(storage, 'torrent-cache')
     const ytWork = join(storage, 'youtube-work')
     const rumbleWork = join(storage, 'rumble-work')
+    const soundcloudWork = join(storage, 'soundcloud-work')
     const stagingDir = join(storage, 'staging')
     mkdirSync(torrentDir, { recursive: true })
     mkdirSync(ytWork, { recursive: true })
     mkdirSync(rumbleWork, { recursive: true })
+    mkdirSync(soundcloudWork, { recursive: true })
     mkdirSync(stagingDir, { recursive: true })
     writeFileSync(join(torrentDir, 'piece-0.bin'), randomBytes(64 * 1024))
     symlinkSync(outside, join(torrentDir, 'escape-link'))
     writeFileSync(join(ytWork, 'abandoned.part'), randomBytes(32 * 1024))
     writeFileSync(join(rumbleWork, 'abandoned.ts'), randomBytes(16 * 1024))
+    writeFileSync(join(soundcloudWork, 'abandoned.mp3'), randomBytes(16 * 1024))
     writeFileSync(join(stagingDir, 'user-download.mkv'), randomBytes(24 * 1024))
 
-    // Embedded torrent resolver clears idle torrent-cache without following symlinks
-    const resolver = createEmbeddedTorrentResolver({
+    const external = createExternalStreaming({
       storage,
-      getConfig: () => ({ enabled: true })
+      getNode: () => node,
+      embeddedTorrent: true
     })
-    let activeJobs = [{ jobId: 'j1', status: 'transferring' }]
+    await external.applyNodeState()
+    t.after(() => external.close())
     const methods = createNodeMethods({
       current: async () => node,
       send: () => {},
       update: () => {},
       withDownload: (x) => x,
-      getPeerApi: () => ({
-        storage,
-        state: { mirror: { listProviderJobs: () => activeJobs } },
-        external: { clearCache: () => resolver.clearCache() }
-      }),
+      getPeerApi: () => ({ storage, external, state: {} }),
       ensureCast: async () => null,
       castOnLan: async () => null,
       getStorageContext: () => ({})
     })
 
-    // While a provider save job runs, work dirs stay protected, while torrent-cache and meta caches clear.
     const firstClear = await methods.clearCache({ key: null })
     assert.ok(
       firstClear.reclaimedBytes >= 64 * 1024,
-      `expected torrent+meta bytes reclaimed, got ${firstClear.reclaimedBytes}`
+      `expected torrent bytes reclaimed, got ${firstClear.reclaimedBytes}`
     )
     assert.equal(
       existsSync(join(storage, 'art-cache', `${cached.posterHash}.art`)),
-      false,
-      'art-cache file removed'
+      true,
+      'artwork stays'
     )
     assert.equal(
       existsSync(join(torrentDir, 'piece-0.bin')),
@@ -103,27 +123,10 @@ test(
       true,
       'symlink target outside torrent-cache untouched'
     )
-    assert.equal(
-      existsSync(join(ytWork, 'abandoned.part')),
-      true,
-      'active provider save protects youtube-work'
-    )
+    assert.ok(existsSync(join(ytWork, 'abandoned.part')), 'a half-written save stays')
+    assert.ok(existsSync(join(rumbleWork, 'abandoned.ts')), 'a half-written save stays')
+    assert.ok(existsSync(join(soundcloudWork, 'abandoned.mp3')), 'a half-written save stays')
     assert.equal(existsSync(join(stagingDir, 'user-download.mkv')), true, 'staging file preserved')
-
-    // Once provider save jobs are idle, clearCache reclaims abandoned work dirs too.
-    activeJobs = []
-    const secondClear = await methods.clearCache({ key: null })
-    assert.ok(
-      secondClear.reclaimedBytes >= 48 * 1024,
-      `expected idle work dirs reclaimed, got ${secondClear.reclaimedBytes}`
-    )
-    assert.equal(existsSync(join(ytWork, 'abandoned.part')), false, 'idle youtube-work cleared')
-    assert.equal(existsSync(join(rumbleWork, 'abandoned.ts')), false, 'idle rumble-work cleared')
-    assert.equal(
-      existsSync(join(stagingDir, 'user-download.mkv')),
-      true,
-      'staging file still preserved'
-    )
 
     // purgeDirContentsSafe refuses a symlinked root dir
     assert.equal(

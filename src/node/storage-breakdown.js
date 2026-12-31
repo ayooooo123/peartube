@@ -3,6 +3,7 @@ import hypercoreCrypto from 'hypercore-crypto'
 import { basename } from 'node:path'
 import { logger } from '#logger'
 import { listDirectSubdirs, safeDirStats, scanDbDir } from './safe-dir-scan.js'
+import { createStorageSummary } from './storage-summary.js'
 
 const HEX_ONLY_RE = /^[0-9a-f]{12,}$/i
 
@@ -331,7 +332,7 @@ async function probeCoreLocalBytes(ctx, rec) {
   }
 }
 
-async function inspectCoreBuckets(ctx, knownSystemDiscs, activeCatalogBlobs, buckets, labelState) {
+async function inspectCoreBuckets(ctx, sets, buckets, summary, labelState) {
   const rawCores = []
   for await (const { discoveryKey, core } of ctx.storage.coreStorage.createCoreStream()) {
     rawCores.push({
@@ -361,13 +362,7 @@ async function inspectCoreBuckets(ctx, knownSystemDiscs, activeCatalogBlobs, buc
       const keyHex = info?.auth?.key ? b4a.toString(info.auth.key, 'hex') : null
       const length = Number(info?.head?.length || 0)
       const scopes = ctx.replication?.scopesForDiscovery?.(entry.discHex) || []
-      const kind = classifyCoreKind(
-        ctx,
-        { knownSystemDiscs, activeCatalogBlobs },
-        entry,
-        keyHex,
-        scopes
-      )
+      const kind = classifyCoreKind(ctx, sets, entry, keyHex, scopes)
       const isUnreadable = !info || entry.version < ctx.storage.coreStorage.version
       const { localBytes, signedBytes } = isUnreadable
         ? { localBytes: 0, signedBytes: 0 }
@@ -406,6 +401,7 @@ async function inspectCoreBuckets(ctx, knownSystemDiscs, activeCatalogBlobs, buc
       unavailableCount++
     }
     if (localBytes > 0) bucket.nonEmptyCount++
+    summary.add(rec, localBytes)
     bucket.localBytes += localBytes
     bucket.signedBytes += rec.signedBytes
     if (!bucket.top) continue
@@ -425,6 +421,8 @@ async function inspectCoreBuckets(ctx, knownSystemDiscs, activeCatalogBlobs, buc
 
 export async function inspectStorageBreakdown(ctx, { trackersDir = null, castDir = null } = {}) {
   const storage = ctx.opts.storage
+  // First: this puts the list of saved files together, and the rows below follow it.
+  const reason = await ctx.blobs.cleanupBlock()
   const db = scanDbDir(storage)
   const rocksdb = summarizeRocksdbUsage(
     await ctx.storage.usage().catch((err) => {
@@ -434,8 +432,10 @@ export async function inspectStorageBreakdown(ctx, { trackersDir = null, castDir
   )
 
   const labelState = { storageEntry: 0, trackerDir: 0, alias: 0 }
-  const knownSystemDiscs = collectKnownSystemDiscs(ctx)
-  const activeCatalogBlobs = collectActiveCatalogBlobs(ctx)
+  const sets = {
+    knownSystemDiscs: collectKnownSystemDiscs(ctx),
+    activeCatalogBlobs: collectActiveCatalogBlobs(ctx)
+  }
   const buckets = {
     owned: emptyBucket(false),
     pinned: emptyBucket(false),
@@ -445,17 +445,12 @@ export async function inspectStorageBreakdown(ctx, { trackersDir = null, castDir
     channelOrSystem: emptyBucket(false),
     unclassified: emptyBucket(true)
   }
+  const summary = createStorageSummary(ctx)
 
   let totalCores = 0
   let unavailableCount = 0
   if (!ctx.life.closing && !ctx.storage.coreStorage.closed && ctx.storage.coreStorage.version > 0) {
-    const stats = await inspectCoreBuckets(
-      ctx,
-      knownSystemDiscs,
-      activeCatalogBlobs,
-      buckets,
-      labelState
-    )
+    const stats = await inspectCoreBuckets(ctx, sets, buckets, summary, labelState)
     totalCores = stats.totalCores
     unavailableCount = stats.unavailableCount
   }
@@ -482,6 +477,7 @@ export async function inspectStorageBreakdown(ctx, { trackersDir = null, castDir
     db,
     rocksdb,
     summary: {
+      ...summary.result(reason),
       corestoreDiskBytes,
       blobFileBytes,
       rocksdbLiveBytes,

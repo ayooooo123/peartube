@@ -333,6 +333,45 @@ test('receiverStart applies settings when !node and dispatches receiverCommand +
 })
 
 // prettier-ignore
+test('a receiverStart on an open node changes the cap that it names, and no other', { timeout: 60_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'peartube-rec-cap-'))
+  const worker = await spawnBareWorker()
+  t.after(async () => {
+    await worker.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  await worker.call('init', { castStorage: join(dir, 'cast') })
+  const start = (settings) =>
+    worker.call('receiverStart', {
+      peerStorage: join(dir, 'peer'),
+      settings: { bootstrap: [], lanDiscovery: false, ...settings }
+    })
+  const cap = async () => (await worker.call('status')).cacheMaxBytes
+  const { apiUrl } = await start({ cacheMaxGb: 20 })
+  const torrent = { cacheMaxMb: 8192 }
+  const put = await reqJson(apiUrl, '/v1/external/config', { method: 'PUT', body: { torrent } })
+  assert.equal(put.status, 200)
+  const engineMb = async () =>
+    (await reqJson(apiUrl, '/v1/external/config')).json.capabilities.torrent.cacheMaxBytes / 1024 ** 2
+
+  await t.test('settings without a cap keep 20 GB', async () => {
+    await start({})
+    assert.equal(await cap(), 20 * 1e9)
+  })
+  await t.test('settings without a cap keep Unlimited', async () => {
+    await worker.call('setCacheMax', { maxBytes: 0 })
+    await start({})
+    assert.equal(await cap(), 0)
+  })
+  await t.test('the cap reaches the torrent engine', async () => {
+    assert.equal(await engineMb(), 8192)
+    await start({ cacheMaxGb: 6 })
+    assert.equal(await cap(), 6 * 1e9)
+    assert.equal(await engineMb(), Math.floor(3e9 / 1024 ** 2))
+  })
+})
+
+// prettier-ignore
 test('start({ useReceiverKey: true }) followed by receiverStart preserves receiverKeyPair, node, and apiUrl', { timeout: 60_000 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-rec-reopen-'))
   const castStorage = join(dir, 'cast')

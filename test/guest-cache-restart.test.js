@@ -1,5 +1,5 @@
-// A guest store has no channel log, so its list of saved copies is the only evidence of what it keeps. A list that
-// reads as empty is a known answer there; an empty list beside a backup that names a copy is not.
+// A lost list of saved copies stays unknown in a guest store. A list that reads as empty is a known answer there, once
+// the logs of this device name no more; an empty list beside a backup that names a copy is not.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -7,6 +7,8 @@ import { randomBytes } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
+import Autobee from 'autobee'
+import Hyperbee from 'hyperbee2'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { createMirrorHost } from '../src/mirror.js'
@@ -128,6 +130,121 @@ test('a guest that only streams can free its cache after a restart', async (t) =
   const unknown = {
     'names a copy': (dir) => writeFileSync(join(dir, `${LIST}.bak`), JSON.stringify([blobs])),
     'cannot be read': (dir) => writeFileSync(join(dir, `${LIST}.bak`), '{')
+  }
+
+  // Autobee names no channel on a log that it opened without a key, and both lists read as empty.
+  const saved = { type: 'announce', id: 'imdb:tt0000003', title: 'Saved', ...shared }
+  const oldLog = async (node, space, ops = () => [saved], channel = null) => {
+    const log = new Autobee(node.store.namespace(space), null, {
+      apply: async () => {}
+    })
+    await log.ready()
+    for (const op of ops(log.local.key.toString('hex')))
+      await log.append(Buffer.from(typeof op === 'string' ? op : JSON.stringify(op)))
+    if (channel) await log.local.setUserData('referrer', channel)
+    await log.close()
+  }
+  // 0.4.42 had no rule for `epoch`, `claim` and `wrappedKey`. Today's decoder refuses these values.
+  const refused = { ...saved, epoch: 0 }
+  const remove = (writer, id = saved.id) => ({
+    type: 'remove',
+    key: `${id}/${writer}/${saved.blobs}:${saved.blob.blockOffset}`
+  })
+  // What a relay writes when it mirrors metadata by itself: a channel of its own with binary entries.
+  const metadata = async (node) => {
+    const { key } = await node.meta.createChannel({ alias: 'Local Relay' })
+    await node.meta.putDetail(key, { id: 'imdb:tt0000001', synopsis: 'Streamed' })
+    const art = await node.meta.putArt(key, randomBytes(64), { width: 2, height: 3 })
+    assert.ok(art.hash)
+  }
+  const written = {
+    'a metadata channel': metadata,
+    'a guest log beside a metadata channel': async (node) => {
+      await metadata(node)
+      await node.append(saved)
+    },
+    'a guest log': (node) => node.append(saved),
+    'the log of 0.4.42': (node) => oldLog(node, 'tracker'),
+    'the log and the views of 0.4.37': async (node) => {
+      await oldLog(node, 'tracker')
+      for (const view of ['view', 'system']) {
+        const core = node.store.get({ name: `autobee/${'a'.repeat(52)}/${view}` })
+        await core.append(Buffer.from('x'))
+        await core.close()
+      }
+    },
+    'the old library beside a remove of its entry in a log': async (node) => {
+      const options = { writable: true, autoUpdate: false }
+      const bee = new Hyperbee(node.store.namespace('channel'), options)
+      await bee.ready()
+      const write = bee.write()
+      const key = `entry/${saved.id}/${saved.blobs}:${saved.blob.blockOffset}`
+      write.tryPut(Buffer.from(key), Buffer.from(JSON.stringify(saved)))
+      await write.flush()
+      await bee.close()
+      await oldLog(node, 'tracker', () => [{ type: 'remove', key: `bee/${saved.blobs}` }])
+    },
+    'an unknown log': (node) => oldLog(node, 'other'),
+    'an old log with epoch 0': (node) => oldLog(node, 'tracker', () => [refused]),
+    'an old log with an odd claim and key': (node) =>
+      oldLog(node, 'tracker', () => [{ ...saved, claim: 'x', wrappedKey: 'x' }]),
+    'a channel log with epoch 0': (node) =>
+      oldLog(node, 'former', () => [refused], Buffer.alloc(32, 9)),
+    'an old log with a remove that no channel applies': (node) =>
+      oldLog(node, 'tracker', (writer) => [saved, { ...remove(writer), claim: 'x' }]),
+    'an old log with an id that is no text': (node) =>
+      oldLog(node, 'tracker', (writer) => [{ ...saved, id: 1 }, remove(writer, 1)]),
+    'an old log with epoch 0 and a later remove': (node) =>
+      oldLog(node, 'tracker', (writer) => [refused, remove(writer)]),
+    'an announcement without a file name': (node) =>
+      oldLog(node, 'tracker', () => [{ ...saved, blobs: saved.blobs.slice(1) }]),
+    'an announcement with a list as file name': (node) =>
+      oldLog(node, 'tracker', () => [{ ...saved, blobs: [saved.blobs] }]),
+    'a log value that cannot be read': (node) => oldLog(node, 'tracker', () => ['{']),
+    'a log value that is neither JSON nor metadata': (node) =>
+      oldLog(node, 'tracker', () => ['\u0002\u0001'])
+  }
+  const stops = new Set([
+    'an unknown log',
+    'an announcement without a file name',
+    'an announcement with a list as file name',
+    'a log value that cannot be read',
+    'a log value that is neither JSON nor metadata'
+  ])
+  for (const [log, write] of Object.entries(written)) {
+    const folderOf = folder()
+    cpSync(original, folderOf, { recursive: true })
+    const before = await start({ ...guest, storage: folderOf, bootstrap: [] })
+    await write(before)
+    await stop(before)
+    for (const name of [LIST, `${LIST}.bak`]) writeFileSync(join(folderOf, name), '[]')
+    for (const [who, opts] of [
+      ['a guest', guest],
+      ['an account', { worklet: true, sources }]
+    ]) {
+      for (const [what, run] of Object.entries(clean)) {
+        const unknownLog = stops.has(log)
+        const gone = log === 'a metadata channel' || log.endsWith('a later remove')
+        const does = unknownLog
+          ? 'deletes nothing beside'
+          : gone
+            ? 'frees both films beside'
+            : 'keeps the copy named in'
+        await t.test(`${what} of ${who} ${does} ${log}`, async () => {
+          const storage = folder()
+          cpSync(folderOf, storage, { recursive: true })
+          const node = await start({ ...opts, storage, bootstrap: [] })
+          const said = await Promise.resolve(run(node)).then(
+            () => '',
+            (err) => err.message
+          )
+          assert.equal(await heldBlocks(node, shared.blobs), gone ? 0 : BLOCKS, 'the saved copy')
+          assert.equal(await heldBlocks(node, blobs), unknownLog ? BLOCKS : 0, 'the streamed film')
+          if (what === 'Clear Cache') assert.equal(/deleted nothing/.test(said), unknownLog)
+          await stop(node)
+        })
+      }
+    }
   }
 
   for (const [what, run] of Object.entries(clean)) {

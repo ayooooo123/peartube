@@ -189,6 +189,36 @@ function loadWorkerSandbox({ fetchImpl, xhrFactory } = {}) {
   }
 }
 
+test('the page marks its own reads of a file, only for its own origin', async () => {
+  const script = getMainScript()
+  const src = [
+    sliceBetween(script, 'async function flacPicture (', '// The album'),
+    sliceBetween(script, 'const NO_RELAY =', 'function setMediaSession ('),
+    sliceBetween(script, 'function resolveStreamUrl (', '// GPU BT.709')
+  ].join('\n')
+  const reads = []
+  const ctx = vm.createContext({
+    URL,
+    location: { origin: 'http://127.0.0.1:8080', href: 'http://127.0.0.1:8080/' },
+    fetch: async (_url, { headers }) => {
+      reads.push([headers.range, headers['x-peartube-probe']])
+      return { ok: false, status: 503 }
+    }
+  })
+  vm.runInContext(src, ctx)
+  for (const [url, mark] of [
+    ['http://127.0.0.1:9000/?key=a&blob=b', 'index'], // the page asks its own origin for a blob
+    ['https://films.example/a.flac', undefined]
+  ]) {
+    ctx.url = url
+    await vm.runInContext('flacPicture({ streamUrl: url })', ctx).catch(() => {})
+    await vm.runInContext('whyUnplayable({ code: 4 }, resolveStreamUrl(url))', ctx)
+    assert.deepEqual(reads.splice(0, 1), [['bytes=0-16383', mark]], `the cover in ${url}`)
+    assert.deepEqual(reads.splice(-1), [['bytes=0-0', mark]], `the check of ${url}`)
+    assert.ok(reads.splice(0).every((r) => r[1] === mark))
+  }
+})
+
 test('pointerSeekTime quantizes to 1000 range steps, prewarmSeek throttles at 60 ms, and pointerup/cancel clear seeking', () => {
   const script = getMainScript()
   const src = sliceBetween(script, 'function prewarmSeek (', 'function closePlayer (')

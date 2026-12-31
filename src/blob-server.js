@@ -8,32 +8,12 @@ import HypercoreId from 'hypercore-id-encoding'
 import hypercoreCrypto from 'hypercore-crypto'
 import ByteStream from 'hypercore-byte-stream'
 import b4a from 'b4a'
+import { blobSpecEncoding } from './media-session.js'
 import { BLOB_BLOCK_SIZE, isUniform512 } from './protocol.js'
+import { requestPlays } from './stream-trim.js'
 
 const noop = () => {}
-
-const blobId = {
-  preencode(state, b) {
-    c.uint.preencode(state, b.blockOffset)
-    c.uint.preencode(state, b.blockLength)
-    c.uint.preencode(state, b.byteOffset)
-    c.uint.preencode(state, b.byteLength)
-  },
-  encode(state, b) {
-    c.uint.encode(state, b.blockOffset)
-    c.uint.encode(state, b.blockLength)
-    c.uint.encode(state, b.byteOffset)
-    c.uint.encode(state, b.byteLength)
-  },
-  decode(state) {
-    return {
-      blockOffset: c.uint.decode(state),
-      blockLength: c.uint.decode(state),
-      byteOffset: c.uint.decode(state),
-      byteLength: c.uint.decode(state)
-    }
-  }
-}
+const IDLE_LOOK_MS = 30_000
 
 function parseRange(raw) {
   if (!raw || !raw.startsWith('bytes=')) return null
@@ -56,6 +36,7 @@ function decodeRequest(req) {
     const info = {
       head: req.method === 'HEAD',
       probe: req.headers['x-peartube-probe'] === '1',
+      index: req.headers['x-peartube-probe'] === 'index', // the web player reads away from the viewer, as for the index
       range: parseRange(req.headers.range),
       token: null,
       key: null,
@@ -67,7 +48,8 @@ function decodeRequest(req) {
     for (const part of req.url.slice(qAt + 1).split('&')) {
       if (part.startsWith('token=')) info.token = part.slice(6)
       else if (part.startsWith('key=')) info.key = HypercoreId.decode(part.slice(4))
-      else if (part.startsWith('blob=')) info.blob = c.decode(blobId, z32.decode(part.slice(5)))
+      else if (part.startsWith('blob='))
+        info.blob = c.decode(blobSpecEncoding, z32.decode(part.slice(5)))
       else if (part.startsWith('type=')) info.type = decodeURIComponent(part.slice(5))
     }
     if (!info.key || !info.blob) return null
@@ -105,7 +87,10 @@ export function createBlobRangeServer(store, opts = {}) {
   const connections = new Set()
   const busySockets = new Set()
   const activeStreams = new Set()
+  const opening = new Set() // requests whose film is not open yet: { hex, position }
   const progress = new Map() // hex -> farthest byte read
+  const stoppedAt = new Map() // hex -> where the last player of a film stopped: { start, position, turn }
+  let turns = 0 // orders the requests by their arrival, or by the last data they gave
   let listeningPromise = null
   let closingPromise = null
   let suspended = false
@@ -123,12 +108,34 @@ export function createBlobRangeServer(store, opts = {}) {
     // one, or a playing film would be truncated mid-request.
     streamingHexes() {
       const hexes = new Set()
-      for (const rec of activeStreams) if (rec?.hex) hexes.add(rec.hex)
+      for (const rec of [...activeStreams, ...opening]) if (rec?.hex) hexes.add(rec.hex)
       return hexes
     },
-    // Farthest byte served per film, for the sliding-window trim.
+    // Farthest byte served per film.
     streamProgress() {
       return progress
+    },
+    // Where each live reader of a film is now, for the trim behind it. A probe plays nothing. A request counts from
+    // its arrival: opening the film waits for a trim that runs, which must not clear what the request asks for.
+    // One that does not play (a hover, a look at the end) counts until it had no data for a while: it may wait for good.
+    // A reader that takes no data now is not one that waits for it.
+    readPositions(hex) {
+      const idle = (rec) => rec.plays === false && Date.now() - rec.dataAt > IDLE_LOOK_MS
+      return [...activeStreams, ...opening]
+        .filter((rec) => rec.hex === hex && rec.position !== undefined && !idle(rec))
+        .map((rec) => rec.position)
+    },
+    // Where a trim may start: the earliest player or, between two requests of one player, where the last one stopped.
+    // A request without data yet may wait for good: it can only hold the trim back. Without a player: null.
+    trimPosition(hex) {
+      const last = stoppedAt.get(hex)
+      const live = [...activeStreams].some((rec) => rec.hex === hex && rec.plays && rec.fed)
+      if (!live && !last) return null
+      const stopped = live ? Infinity : last.position
+      return { position: Math.min(stopped, ...server.readPositions(hex)), live }
+    },
+    forgetPosition(hex) {
+      stoppedAt.delete(hex)
     },
     listen() {
       if (listeningPromise) return listeningPromise
@@ -163,7 +170,7 @@ export function createBlobRangeServer(store, opts = {}) {
           ? ''
           : `:${linkPort}`
       const k = typeof key === 'string' ? key : HypercoreId.encode(key)
-      const b = z32.encode(c.encode(blobId, blob))
+      const b = z32.encode(c.encode(blobSpecEncoding, blob))
       const t = encodeURIComponent(mime)
       const tok = token ? `&token=${token}` : ''
       return `${protocol}://${linkHost}${portPart}/?key=${k}&blob=${b}&type=${t}${tok}`
@@ -246,9 +253,20 @@ export function createBlobRangeServer(store, opts = {}) {
       res.end()
       return
     }
-    serveBlob(info, req, res).catch(() => {
-      if (!res.destroyed) res.destroy()
-    })
+    const { range, blob } = info
+    const from = range?.suffix > 0 ? blob.byteLength - range.suffix : range?.start
+    const request = {
+      hex: b4a.toString(info.key, 'hex'),
+      position: info.probe || info.head ? undefined : Math.max(0, from || 0),
+      turn: ++turns
+    }
+    opening.add(request)
+    info.request = request
+    serveBlob(info, req, res)
+      .catch(() => {
+        if (!res.destroyed) res.destroy()
+      })
+      .finally(() => opening.delete(request))
   })
 
   httpServer.on('connection', (sock) => {
@@ -265,6 +283,7 @@ export function createBlobRangeServer(store, opts = {}) {
     let resolved = null
     let core = null
     let onEarlyClose = null
+    let refused = false // there was no room for a block that this request needs
     try {
       resolved = await resolve(info.key, info.probe ? { ...info, head: true } : info)
       if (!resolved) {
@@ -276,8 +295,20 @@ export function createBlobRangeServer(store, opts = {}) {
       }
       if (res.destroyed) return
       const { blob: copyBlob, ...open } = resolved
-      if (copyBlob) info = { ...info, key: open.key, blob: copyBlob }
-      if (open.active && opts.onwait) open.onwait = opts.onwait
+      if (copyBlob) {
+        info = { ...info, key: open.key, blob: copyBlob }
+        info.request.hex = b4a.toString(open.key, 'hex')
+      }
+      if (open.active && opts.onwait) {
+        open.onwait = (...args) => {
+          try {
+            opts.onwait(...args)
+          } catch (err) {
+            refused = err.status === 507
+            throw err
+          }
+        }
+      }
       core = store.get(open)
       onEarlyClose = () => core.close().catch(noop)
       res.once('close', onEarlyClose)
@@ -436,7 +467,7 @@ export function createBlobRangeServer(store, opts = {}) {
     const cleanup = (abortRes) => {
       if (!done) {
         done = true
-        activeStreams.delete(streamRec)
+        leave()
         if (dlRange) {
           dlRange.destroy()
           dlRange = null
@@ -448,22 +479,53 @@ export function createBlobRangeServer(store, opts = {}) {
       return closeDone
     }
 
-    const streamRec = { hex, abort: () => cleanup(true) }
+    const plays = () =>
+      requestPlays(info, { total, start, length }, server.trimPosition(hex)?.position)
+    const streamRec = {
+      hex,
+      plays: plays(),
+      // Also of a look at the end: it can only hold a trim back.
+      position: info.probe ? undefined : start,
+      turn: info.request.turn,
+      fed: false,
+      dataAt: Date.now(),
+      abort: () => cleanup(true)
+    }
     activeStreams.add(streamRec)
     let served = 0
+    // A refused request counts too: only a trim behind the place it asked for makes room for the next try. Asked again
+    // here: a player with several requests open has reached this one only now.
+    // The place is that of the request that gave data last. An older one that ends later moves it back, but forward
+    // only when it went on exactly from there: where that is wrong, the trim only keeps more.
+    const leave = () => {
+      if (!activeStreams.delete(streamRec) || !(served > 0 || refused)) return
+      const { position, turn } = streamRec
+      const last = stoppedAt.get(hex)
+      const goesOn = last?.position === start && last.start < start
+      if (turn < last?.turn && position > last.position && !goesOn) return
+      if (!streamRec.plays && !plays()) return
+      stoppedAt.delete(hex) // the newest film goes last
+      stoppedAt.set(hex, { start, position, turn: Math.max(turn, last?.turn || 0) })
+      if (stoppedAt.size > 500) stoppedAt.delete(stoppedAt.keys().next().value)
+    }
     advanceWindow()
 
     rs.on('data', (chunk) => {
       chunksRead++
       served += chunk.byteLength
-      // Where the viewer's playhead is: the ceiling keeps a window around this
-      // and trims behind it when one film alone exceeds the budget.
-      if (!info.probe) progress.set(hex, Math.max(progress.get(hex) || 0, start + served))
+      streamRec.turn = ++turns
+      streamRec.fed = true
+      // The ceiling keeps a window around `position` and trims behind it when one film alone exceeds the budget.
+      if (!info.probe) streamRec.position = start + served
+      if (streamRec.plays) progress.set(hex, Math.max(progress.get(hex) || 0, streamRec.position))
       advanceWindow()
-      if (!res.write(chunk)) rs.pause()
+      streamRec.dataAt = res.write(chunk) ? Date.now() : Infinity
+      if (streamRec.dataAt === Infinity) rs.pause()
     })
     res.on('drain', () => {
-      if (!done && !ended) rs.resume()
+      if (done || ended) return
+      streamRec.dataAt = Date.now()
+      rs.resume()
     })
     rs.once('end', () => {
       ended = true
@@ -471,7 +533,7 @@ export function createBlobRangeServer(store, opts = {}) {
         dlRange.destroy()
         dlRange = null
       }
-      activeStreams.delete(streamRec)
+      leave()
       res.end()
     })
     rs.once('error', () => cleanup(true))

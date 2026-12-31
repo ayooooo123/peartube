@@ -801,3 +801,40 @@ test('blob-server: suspend() drops idle sockets and returns 503 while suspended;
   assert.equal(await reqOnce(), 404, 'resumed server answers normally again')
   agent.destroy()
 })
+
+test('blob-server: remembers where the last player stopped for the 500 newest films only', async (t) => {
+  const dir = makeTmpDir('pt-blob-srv-places-', t)
+  const store = new Corestore(new CoreStorage(join(dir, 'corestore')))
+  await store.ready()
+  const srv = createBlobRangeServer(store, { port: 0, token: null })
+  await srv.listen()
+  t.after(() => srv.close().catch(() => {}))
+
+  const blob = { blockOffset: 0, blockLength: 1, byteOffset: 0, byteLength: 1024 }
+  const keys = []
+  for (let i = 0; i < 501; i++) {
+    const core = store.get({ name: `film-${i}` })
+    await core.ready()
+    await core.append(b4a.alloc(1024, 1))
+    keys.push(core.key)
+    await core.close()
+  }
+  const play = (i) =>
+    new Promise((resolve, reject) => {
+      http
+        .get(srv.getLink(keys[i], { host: '127.0.0.1', blob }), { agent: false }, (res) => {
+          res.resume()
+          res.once('end', resolve)
+        })
+        .once('error', reject)
+    })
+  const place = (i) => srv.trimPosition?.(b4a.toString(keys[i], 'hex'))?.position
+
+  for (let i = 0; i < 500; i++) await play(i)
+  assert.equal(place(1), 1024, '500 films are remembered')
+  await play(0) // played again: now the newest
+  await play(500)
+  assert.equal(place(1), undefined, 'the oldest film is forgotten')
+  assert.equal(place(0), 1024, 'a film that was played again stays')
+  assert.equal(place(500), 1024, 'the newest film is remembered')
+})

@@ -104,6 +104,14 @@ export function createExternalStreaming({
     const priv = isPrivateRouting()
     const node = getNode?.()
     node?.serveMagnetIndex?.(Boolean(cfg.shareMagnetIndex !== false && !priv))
+    node?.registerTorrentCache?.({
+      bytes: torrent.cacheBytes,
+      inUse: torrent.inUse,
+      clear: async () => {
+        sessions.clearPrewarm()
+        return Number((await torrent.clearCache()).reclaimedBytes) || 0
+      }
+    })
     const maxBytes = Number(node?.status?.()?.cacheMaxBytes) || 0
     await torrent.updateConfig?.(cfg.torrent, {
       privateRouting: priv,
@@ -515,10 +523,6 @@ export function createExternalStreaming({
     openAcquireStream,
     proxyStream,
     close,
-    clearCache: async () => {
-      sessions.clearPrewarm()
-      return (await torrent.clearCache?.()) || { reclaimedBytes: 0 }
-    },
     browseCatalog: catalog.browse,
     titleDetail: catalog.titleDetail,
     similarCatalog: catalog.similar

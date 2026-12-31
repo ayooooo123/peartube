@@ -231,9 +231,15 @@ async function openNodePeerApi(storage) {
 
 // A receiver's own node, when no start opened one. Runs inside serial, so it never races a start.
 async function openReceiverNode(receiverOpts = null) {
+  const { settings, normalizedSettings, vaultKey, masterSeed, guest } = receiverOpts || {}
   if (node) {
     try {
       await openNodePeerApi(await resolvePeerStorage(castPeerStorage, castStorage))
+      // Settings that name no cap leave the present one, also when it is unlimited.
+      if ((settings?.cacheMaxGb ?? '') !== '') {
+        node.setCacheMaxBytes(normalizedSettings.cacheMaxGb * 1e9)
+        peerApi.external?.applyNodeState?.().catch(() => {})
+      }
       return node
     } catch (err) {
       await close().catch(() => {})
@@ -242,13 +248,6 @@ async function openReceiverNode(receiverOpts = null) {
   }
   const peerDir = await resolvePeerStorage(castPeerStorage, castStorage)
   openReceiverStorage(peerDir)
-  const {
-    settings = null,
-    normalizedSettings = null,
-    vaultKey = null,
-    masterSeed = null,
-    guest = false
-  } = receiverOpts || {}
   let opts = null
   const cleanSettings = normalizedSettings || (settings ? normalizeAppSettings(settings) : null)
   if (cleanSettings) {

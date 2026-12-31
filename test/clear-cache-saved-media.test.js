@@ -287,7 +287,8 @@ test('cleanup keeps saved copies when their list is lost', async (t) => {
           {
             keepCopy(hex, on) {
               const result = phone.keepCopy(hex, on)
-              if (on === false) released = result
+              // An earlier job of this folder can fail first and release another film.
+              if (on === false && hex === copied.blobs) released = result
               return result
             },
             async warm() {

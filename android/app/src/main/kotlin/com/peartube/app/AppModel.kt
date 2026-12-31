@@ -1107,6 +1107,8 @@ class AppModel(private val app: Application) {
     private val vaultMove = Mutex()
     /** Held for a whole link, its undo included. [pairBusy] cannot do this: closing the sheet clears it. */
     private val linkLock = Mutex()
+    /** The newest link attempt; only that one may ask, save, claim or show an error. Read and changed on the main thread. */
+    private var linkAttempt = 0
     /** Plain files move into the account once per unlock; what the account refused waits for the next unlock. */
     private var vaultMoveTried = false
     private val _onboardingPhrase = MutableStateFlow<RecoveryPhraseDraft?>(null)
@@ -10183,11 +10185,26 @@ class AppModel(private val app: Application) {
         showLinkDeviceSheet.value = true
     }
 
+    /** Only the person closes the sheet this way: the close button, a swipe or the back key. */
     fun closeLinkDeviceSheet() {
         showLinkDeviceSheet.value = false
+        giveUpLink()
+    }
+
+    /** The engine cannot take an invite back, so its late approval must find a newer [linkAttempt]. */
+    fun giveUpLink() {
+        linkAttempt++
         pairBusy.value = false
         pairStatus.value = pairStatus.value.copy(joining = null)
         pairError.value = null
+    }
+
+    /** A new attempt also takes away the open question of an older one. */
+    private fun beginLink(): Int {
+        pendingLocalMigration.value = null
+        pairBusy.value = true
+        pairError.value = null
+        return ++linkAttempt
     }
 
     fun openLinkTvSheet() {
@@ -10293,20 +10310,22 @@ class AppModel(private val app: Application) {
     ) {
         val trimmed = uriOrCode.trim()
         if (trimmed.isEmpty() || pairBusy.value) return
-        pairBusy.value = true
-        pairError.value = null
+        val attempt = beginLink()
         scope.launch {
             try {
                 oneLink { }
                 // The approval can take minutes, so the claim and the question both come after it.
                 val res = worker.pairJoin(uriOrCode = trimmed, deviceName = deviceName, applyNow = false)
+                if (attempt != linkAttempt) return@launch
                 if (!res.paired || !res.hasSecret) {
                     pairError.value = "Pairing did not complete."
                     return@launch
                 }
                 val seed = res.masterSeed
                 val legacyPhrase = if (seed.isBlank()) res.mnemonic else ""
-                if (mustAsk(res.channelKey)) {
+                val ask = mustAsk(res.channelKey)
+                if (attempt != linkAttempt) return@launch
+                if (ask) {
                     pendingLocalMigration.value = PendingLocalMigration(
                         masterSeed = seed,
                         mnemonic = legacyPhrase,
@@ -10328,12 +10347,13 @@ class AppModel(private val app: Application) {
                     importLocalChannelKey = null,
                     migrateLocalPersonalState = true,
                     asked = false,
+                    attempt = attempt,
                     activity = activity,
                 )
             } catch (e: Exception) {
-                pairError.value = e.message ?: "Could not link to that device."
+                if (attempt == linkAttempt) pairError.value = e.message ?: "Could not link to that device."
             } finally {
-                pairBusy.value = false
+                if (attempt == linkAttempt) pairBusy.value = false
             }
         }
     }
@@ -10350,12 +10370,13 @@ class AppModel(private val app: Application) {
             return
         }
         if (pairBusy.value) return
-        pairBusy.value = true
-        pairError.value = null
+        val attempt = beginLink()
         scope.launch {
             try {
                 oneLink { }
-                if (mustAsk("")) {
+                val ask = mustAsk("")
+                if (attempt != linkAttempt) return@launch
+                if (ask) {
                     pendingLocalMigration.value = PendingLocalMigration(
                         masterSeed = "",
                         mnemonic = cleaned,
@@ -10375,21 +10396,25 @@ class AppModel(private val app: Application) {
                     importLocalChannelKey = null,
                     migrateLocalPersonalState = true,
                     asked = false,
+                    attempt = attempt,
                     activity = activity,
                 )
             } catch (e: Exception) {
-                pairError.value = e.message ?: "Could not link with that recovery phrase."
+                if (attempt == linkAttempt) pairError.value = e.message ?: "Could not link with that recovery phrase."
             } finally {
-                pairBusy.value = false
+                if (attempt == linkAttempt) pairBusy.value = false
             }
         }
     }
 
-    fun resolveLocalMigration(importLocalItems: Boolean, activity: FragmentActivity? = null) {
-        val pending = pendingLocalMigration.value ?: return
-        pendingLocalMigration.value = null
-        pairBusy.value = true
-        pairError.value = null
+    /** [shown] is the question that the person answered: the answer never counts for another one. */
+    fun resolveLocalMigration(
+        importLocalItems: Boolean,
+        activity: FragmentActivity? = null,
+        shown: PendingLocalMigration? = pendingLocalMigration.value,
+    ) {
+        val pending = shown?.takeIf { it == pendingLocalMigration.value } ?: return
+        val attempt = beginLink()
         scope.launch {
             try {
                 applyLinkedAccount(
@@ -10400,12 +10425,13 @@ class AppModel(private val app: Application) {
                     importLocalChannelKey = pending.localChannelKey.takeIf { importLocalItems && pending.localEntryCount > 0 && it.isNotBlank() },
                     migrateLocalPersonalState = importLocalItems,
                     asked = true,
+                    attempt = attempt,
                     activity = activity,
                 )
             } catch (e: Exception) {
-                error.value = e.message ?: "Could not complete device linking."
+                if (attempt == linkAttempt) error.value = e.message ?: "Could not complete device linking."
             } finally {
-                pairBusy.value = false
+                if (attempt == linkAttempt) pairBusy.value = false
             }
         }
     }
@@ -10485,10 +10511,12 @@ class AppModel(private val app: Application) {
         importLocalChannelKey: String?,
         migrateLocalPersonalState: Boolean,
         asked: Boolean,
+        attempt: Int,
         activity: FragmentActivity?,
     ) = oneLink {
         // Another link or a new entry can come between the decision not to ask and this lock.
         check(asked || !mustAsk(channelKey)) { "This phone changed while you were linking. Link again." }
+        if (attempt != linkAttempt) return@oneLink
         val localSourcesSnapshot = settings.value.sources
         val localWatchSnapshot = watchHistory.value
         val localCreatorsSnapshot = discoverCreators.value

@@ -98,6 +98,8 @@ class VaultStateKeptTest {
             @Volatile var release: (() -> Unit)? = null
             /** An engine that starts with the words of another account, but opens the old one. */
             @Volatile var keepsAccount = false
+            /** The channel that an invite links to. */
+            @Volatile var invitedChannel = LINKED
             /** The channel of the words that a claim gets. */
             @Volatile var claimedChannel = LINKED
             /** How many engine starts fail from now on. */
@@ -131,7 +133,7 @@ class VaultStateKeptTest {
             "pairJoin" -> {
                 if (params.getBoolean("applyNow")) claims.incrementAndGet()
                 val reply = JSONObject().put("paired", true).put("masterSeed", "5e".repeat(32))
-                    .put("channelKey", LINKED).put("accountKey", LINKED_ACCOUNT)
+                    .put("channelKey", invitedChannel).put("accountKey", LINKED_ACCOUNT)
                 answer(method, reply, continuation)
             }
             "claimDevice" -> {
@@ -217,6 +219,7 @@ class VaultStateKeptTest {
         Engine.release = null
         Engine.keepsAccount = false
         Engine.claimedChannel = LINKED
+        Engine.invitedChannel = LINKED
         Engine.startsToFail.set(0)
         Engine.statusChannel = null
         Engine.starts.clear()
@@ -897,7 +900,7 @@ class VaultStateKeptTest {
     }
 
     @Test
-    fun anInviteThatIsApprovedAfterANoAsksAgain() = replying(JSONObject().put("creators", JSONArray())) { url ->
+    fun aCancelledInviteThatIsApprovedAfterANoChangesNothing() = replying(JSONObject().put("creators", JSONArray())) { url ->
         val model = unlocked()
         model.status.value = Status.from(JSONObject().put("apiUrl", url))
         Engine.hold = "pairJoin"
@@ -916,8 +919,75 @@ class VaultStateKeptTest {
         Engine.release!!.invoke()
         settle()
         assertNothingSent()
-        assertTrue("the person is asked again", model.pendingLocalMigration.value != null)
+        assertEquals("the cancelled invite asks nothing", null, model.pendingLocalMigration.value)
         assertEquals("the approval alone changes no account", 0, claimsOfTheInvite)
+    }
+
+    /** A phone with something to ask about, whose invite waits for the approval on the other device. */
+    private fun waitingInvite(): AppModel {
+        val model = enterWords()
+        model.dismissLocalMigration()
+        Engine.hold = "pairJoin"
+        model.joinDeviceWithInvite("PT-synthetic", "Phone")
+        until("the invite waits for its approval") { Engine.release != null }
+        return model
+    }
+
+    @Test
+    fun aCancelledInviteDoesNotReplaceTheQuestionOfTheWords() {
+        Engine.invitedChannel = "cd".repeat(32)
+        val model = waitingInvite()
+        model.closeLinkDeviceSheet()
+        model.linkWithRecoveryPhrase(List(12) { "abandon" }.joinToString(" "), "Phone")
+        until("the words ask") { model.pendingLocalMigration.value != null }
+        val question = model.pendingLocalMigration.value
+        Engine.release!!.invoke()
+        settle()
+        assertEquals("the question is still the one of the words", question, model.pendingLocalMigration.value)
+        model.resolveLocalMigration(importLocalItems = true)
+        until("the link ends") { !model.pairBusy.value }
+        settle()
+        assertEquals("the words' account is linked", LINKED, model.settings.value.tracker)
+    }
+
+    @Test
+    fun aCancelledInviteThatIsApprovedLateShowsNothing() {
+        val model = waitingInvite()
+        model.closeLinkDeviceSheet()
+        Engine.release!!.invoke()
+        settle()
+        assertEquals("no question", null, model.pendingLocalMigration.value)
+        assertEquals("no error", null, model.pairError.value)
+        assertEquals("no claim", 0, Engine.claims.get())
+        assertEquals("the phone stays on its channel", OWN, model.settings.value.tracker)
+    }
+
+    @Test
+    fun anInviteThatIsApprovedInTheBackgroundStillLinks() {
+        val model = waitingInvite()
+        model.onBackground()
+        Engine.release!!.invoke()
+        until("the invite asks") { model.pendingLocalMigration.value != null }
+        model.resolveLocalMigration(importLocalItems = false)
+        until("the link ends") { !model.pairBusy.value }
+        settle()
+        assertEquals("the phone is linked", LINKED, model.settings.value.tracker)
+    }
+
+    @Test
+    fun anAnswerCountsOnlyForTheQuestionThatWasShown() {
+        val model = enterWords()
+        val shown = model.pendingLocalMigration.value!!
+        model.joinDeviceWithInvite("PT-synthetic", "Phone")
+        until("the invite asks") { model.pendingLocalMigration.value.let { it != null && it != shown } }
+        Engine.claims.set(0)
+        // An app that cannot tell the questions apart takes the answer for the newer one.
+        val answer = AppModel::class.java.declaredMethods.first { it.name == "resolveLocalMigration" }
+        if (answer.parameterCount == 3) answer.invoke(model, true, null, shown) else model.resolveLocalMigration(importLocalItems = true)
+        settle()
+        assertEquals("the invite is not linked", 0, Engine.claims.get())
+        assertTrue("the newer question stays", model.pendingLocalMigration.value != null)
+        assertNothingSent()
     }
 
     /** Each new entry of a phone that is on its own account, or that declined an import, still reaches the account. */

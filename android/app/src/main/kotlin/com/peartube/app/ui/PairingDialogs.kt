@@ -417,11 +417,7 @@ fun LinkDeviceSheet(
                         QuietActionButton(
                             text = "Cancel & go back",
                             containerColor = CardBg,
-                            onClick = {
-                                model.pairBusy.value = false
-                                model.pairStatus.value = model.pairStatus.value.copy(joining = null)
-                                model.pairError.value = null
-                            },
+                            onClick = model::giveUpLink,
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }

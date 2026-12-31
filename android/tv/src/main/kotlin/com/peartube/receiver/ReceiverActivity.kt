@@ -101,8 +101,8 @@ import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerHost
 import com.peartube.app.player.PlayerState
 import com.peartube.app.player.Track
-import com.peartube.app.player.endedByError
 import com.peartube.app.player.lostVideo
+import com.peartube.app.player.orStoppedAt
 import com.peartube.app.plural
 import com.peartube.player.tv.MiniPlayer
 import com.peartube.player.tv.TvPlaybackHUD
@@ -729,6 +729,11 @@ private fun TvAppRoot(
     val latestHolder = remember { object { var snap: PlayerState? = null; var reportedTracksSig: String = "" } }
     val activeControllerHolder = remember { object { var controller: TvRemoteVideoController? = null } }
 
+    /** The open player, with the position that may be saved and reported. */
+    fun readPlayer(h: Long): PlayerState = PlayerState.parse(NativePlayer.state(h)).orStoppedAt(
+        latestHolder.snap?.positionMs?.takeIf { it > 0L } ?: loadedPlayback?.startPositionMs ?: 0L,
+    )
+
     fun syncStateSoon() {
         val h = handle
         val curPlay = loadedPlayback
@@ -736,7 +741,7 @@ private fun TvAppRoot(
         scope.launch {
             delay(80)
             if (handle == h) {
-                runCatching { PlayerState.parse(NativePlayer.state(h)) }.getOrNull()?.let { snap ->
+                runCatching { readPlayer(h) }.getOrNull()?.let { snap ->
                     state = snap
                     if (curPlay != null) {
                         ChosenAudio.playing(h, curPlay.audioFile, snap.audio)
@@ -898,7 +903,7 @@ private fun TvAppRoot(
     fun closeStream(clearModelPlayback: Boolean = true, reportCastIdle: Boolean = true) {
         val h = handle
         val closingPlay = loadedPlayback
-        val lastSnap = latestHolder.snap
+        val lastSnap = latestHolder.snap?.takeUnless { it.lostVideo && it.positionMs == 0L }
         clearQuickSeekUi()
         latestHolder.snap = null
         latestHolder.reportedTracksSig = ""
@@ -1306,7 +1311,7 @@ private fun TvAppRoot(
 
     LaunchedEffect(minimized, hudVisible, overlaySheet, handle) {
         if (!minimized && (hudVisible || overlaySheet != null) && handle != 0L) {
-            val snap = runCatching { PlayerState.parse(NativePlayer.state(handle)) }.getOrNull() ?: latestHolder.snap
+            val snap = runCatching { readPlayer(handle) }.getOrNull() ?: latestHolder.snap
             if (snap != null) {
                 latestHolder.snap = snap
                 state = snap
@@ -1335,7 +1340,7 @@ private fun TvAppRoot(
                 !promptReadiness.hasPresentedFrame ||
                 state.buffering
             if (fast || ticks % 4 == 0) {
-                val snap = runCatching { PlayerState.parse(NativePlayer.state(h)) }.getOrNull()
+                val snap = runCatching { readPlayer(h) }.getOrNull()
                 if (snap != null) {
                     ChosenAudio.playing(h, curPlay.audioFile, snap.audio)
                     latestHolder.snap = snap
@@ -1448,20 +1453,20 @@ private fun TvAppRoot(
                     // The furthest position for chapter watched marks: every tick, library and Discover alike,
                     // apart from the timed resume writes below.
                     TvStateLogic.chapterFurthestKey(curPlay.entry?.key, curPlay.external?.discoverUrl)?.let { key ->
-                        if (promptReadiness.pendingSeekMs == null && quickSeekTargetMs == null && snap.positionMs > 0L && !snap.endedByError) {
+                        if (promptReadiness.pendingSeekMs == null && quickSeekTargetMs == null && snap.positionMs > 0L) {
                             model.recordChapterFurthest(key, snap.positionMs)
                         }
                         if (ticks % 20 == 0) model.persistChapterFurthest()
                     }
-                    if (curPlay.entry != null && curPlay.kind == TvPlaybackKind.Local && ticks % 20 == 0 && snap.positionMs > 0L && !snap.endedByError) {
+                    if (curPlay.entry != null && curPlay.kind == TvPlaybackKind.Local && ticks % 20 == 0 && snap.positionMs > 0L) {
                         model.recordWatchProgress(curPlay.entry, snap.positionMs, snap.durationMs ?: 0L)
                     }
-                    if (ticks % 24 == 0 && snap.positionMs > 0L && !snap.endedByError) {
+                    if (ticks % 24 == 0 && snap.positionMs > 0L) {
                         model.recordRecentPlaybackProgress(curPlay, snap.positionMs, snap.durationMs ?: 0L)
                     }
                     val sig = tracksSignature(snap)
                     val includeTracks = sig != latestHolder.reportedTracksSig
-                    if (snap.ended && !snap.endedByError) {
+                    if (snap.ended) {
                         if (TvStateLogic.shouldReportCastState(curPlay.kind)) {
                             latestHolder.reportedTracksSig = sig
                             scope.launch {
@@ -1674,7 +1679,7 @@ private fun TvAppRoot(
             val expectedSessionId = currentPlay?.sessionId
             val expectedNextKey = videoQueue.nextItem?.prewarmDedupeKey
             val freshSnap = if (expectedHandle != 0L) {
-                runCatching { PlayerState.parse(NativePlayer.state(expectedHandle)) }.getOrNull()
+                runCatching { readPlayer(expectedHandle) }.getOrNull()
             } else {
                 null
             }

@@ -125,9 +125,15 @@ impl Drop for PlayScreen {
 }
 
 impl PlayScreen {
-    /// The end came from the error, not from the film: the video was lost and there was no sound to play on.
-    fn ended_by_error(&self) -> bool {
-        self.state.ended && self.state.error.is_some() && self.state.video.is_none() && self.state.audio.is_none()
+    /// The player's state, with the position that may be saved. With the video lost and no sound, nothing plays:
+    /// the clock and the end are not the film's, which stays where it last played.
+    fn read_state(&self) -> State {
+        let mut st = self.player.as_ref().map_or_else(|| self.state.clone(), |p| p.state());
+        if st.error.is_some() && st.video.is_none() && st.audio.is_none() {
+            st.ended = false;
+            st.position = self.state.position.max(Duration::from_millis(self.pending_seek_ms.unwrap_or(0)));
+        }
+        st
     }
 
     pub fn has_picture(&self) -> bool {
@@ -141,14 +147,11 @@ impl PlayScreen {
     }
 
     pub fn current_position_ms(&self) -> u64 {
-        self.player
-            .as_ref()
-            .map(|p| p.state().position.as_millis() as u64)
-            .unwrap_or(self.state.position.as_millis() as u64)
+        self.read_state().position.as_millis() as u64
     }
 
     pub fn progress_snapshot(&self) -> (String, String, u64, u64) {
-        let st = self.player.as_ref().map(|p| p.state()).unwrap_or_else(|| self.state.clone());
+        let st = self.read_state();
         let pos = st.position.as_millis() as u64;
         let dur = st.duration.map(|d| d.as_millis() as u64).unwrap_or(0);
         (self.entry.id.clone(), self.entry.key.clone(), pos, dur)
@@ -503,9 +506,9 @@ impl PlayScreen {
             if self.info_open { self.state.dropped_frames } else { 0 },
             self.state.tracks.len(),
         );
-        self.state = player.state();
+        self.state = self.read_state();
         // A seek may have started the film again since the event.
-        if ended && self.state.ended && !self.ended_emitted && !self.ended_by_error() {
+        if ended && self.state.ended && !self.ended_emitted {
             self.ended_emitted = true;
             if let Some(dur) = self.state.duration {
                 cx.emit(PlayEvent::Progress(self.entry.id.clone(), self.entry.key.clone(), dur.as_millis() as u64, dur.as_millis() as u64));
@@ -530,8 +533,7 @@ impl PlayScreen {
         if shown && !self.minimized {
             self.sync_seek(window, cx);
         }
-        if !self.ended_by_error()
-            && self.last_progress_saved.elapsed() >= Duration::from_secs(15)
+        if self.last_progress_saved.elapsed() >= Duration::from_secs(15)
             && let Some(dur) = self.state.duration
         {
             self.last_progress_saved = Instant::now();
@@ -729,7 +731,7 @@ impl PlayScreen {
     }
 
     fn leave(&mut self, cx: &mut Context<Self>) {
-        if !self.ended_by_error() && let Some(dur) = self.state.duration {
+        if let Some(dur) = self.state.duration {
             cx.emit(PlayEvent::Progress(
                 self.entry.id.clone(),
                 self.entry.key.clone(),

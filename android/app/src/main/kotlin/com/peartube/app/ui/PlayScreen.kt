@@ -189,8 +189,8 @@ import com.peartube.app.player.PlayerHost
 import com.peartube.app.player.PlayerState
 import com.peartube.app.player.Track
 import com.peartube.app.player.coversVideo
-import com.peartube.app.player.endedByError
 import com.peartube.app.player.hasFirstFrame
+import com.peartube.app.player.orStoppedAt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -441,6 +441,9 @@ fun VideoSessionHost(
     }
 
     var handledEnded by remember { mutableStateOf(false) }
+    /** The open player, with the position that may be saved. */
+    fun readPlayer(h: Long): PlayerState = PlayerState.parse(NativePlayer.state(h)).orStoppedAt(lastGoodPositionMs)
+
     /** The film plays, also again after its end: nothing goes on to the next film, and the next end counts. */
     fun onFilmPlays() {
         handledEnded = false
@@ -477,7 +480,7 @@ fun VideoSessionHost(
                         } else {
                             runCatching { NativePlayer.play(h) }.onFailure { Log.w("PearTubePlayer", "play failed", it) }
                         }
-                        val st = runCatching { PlayerState.parse(NativePlayer.state(h)) }.getOrNull()
+                        val st = runCatching { readPlayer(h) }.getOrNull()
                         if (st != null) {
                             state = st
                             model.updateVideoPlaybackState(
@@ -493,7 +496,7 @@ fun VideoSessionHost(
                     override fun pause() {
                         if (handle != h) return
                         runCatching { NativePlayer.pause(h) }
-                        val st = runCatching { PlayerState.parse(NativePlayer.state(h)) }.getOrNull()
+                        val st = runCatching { readPlayer(h) }.getOrNull()
                         if (st != null) {
                             state = st
                             model.updateVideoPlaybackState(
@@ -515,7 +518,7 @@ fun VideoSessionHost(
                     // These controls also run while the app is stopped, when nothing recomposes and latestState keeps
                     // its old value: read the player. null when this player is not open or does not answer.
                     private fun live(): PlayerState? =
-                        if (handle != h) null else runCatching { PlayerState.parse(NativePlayer.state(h)) }.getOrNull()
+                        if (handle != h) null else runCatching { readPlayer(h) }.getOrNull()
 
                     private fun current(): PlayerState = live() ?: state
 
@@ -610,7 +613,7 @@ fun VideoSessionHost(
         var stallRecoveryTriggered = false
         // Nothing may wait between the handle check and the read: a closed film must not be read.
         while (handle == h) {
-            val st = PlayerState.parse(NativePlayer.state(h))
+            val st = readPlayer(h)
             ChosenAudio.playing(h, liveEntry.audioFile(extSession), st.audio)
             st.displayAspect?.let { host.fit(it) }
             st.videoFps?.let { host.matchFrameRate(it) }
@@ -687,14 +690,14 @@ fun VideoSessionHost(
                     )
                 }
             }
-            if ((ticks++ % 16 == 0 || st.ended) && !st.endedByError && !resumeController.shouldPreserveResumeProgress) {
+            if ((ticks++ % 16 == 0 || st.ended) && !resumeController.shouldPreserveResumeProgress) {
                 model.recordWatchProgress(entry, st.positionMs, st.durationMs, forceSync = st.ended)
             }
             target?.let {
                 val timeoutMs = if (st.buffering) 12_000L else 2_500L
                 if (!scrubbing && ((!st.buffering && abs(st.positionMs - it) < 1_500) || SystemClock.uptimeMillis() - seekedAt > timeoutMs)) target = null
             }
-            if (st.ended && !st.endedByError) {
+            if (st.ended) {
                 if (!handledEnded) {
                     handledEnded = true
                     val nextQueued = model.videoQueue.value.nextItem

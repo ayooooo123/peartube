@@ -36,6 +36,7 @@ import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.MediaAction
 import com.peartube.app.Room
 import com.peartube.app.SourceSpec
+import com.peartube.app.VideoControlBridge
 import com.peartube.app.VideoQualityOption
 import com.peartube.app.VideoQueueItem
 import com.peartube.app.VideoQueueState
@@ -55,7 +56,6 @@ import kotlinx.coroutines.launch
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -400,8 +400,18 @@ class VideoPageTest {
     @Test fun aRefusedFilmWithoutSoundStaysWithItsError() {
         refuseTheVideo(silent = true)
         assertEquals("A refused film must not go on to the next one", 0, model.videoQueue.value.currentIndex)
-        assertNotEquals("A refused film must not count as watched", 120_000L, model.watchHistory.value[video.entry.key]?.positionMs)
         rule.onNode(hasText("unsupported video")).assertExists()
+        action("Close").performSemanticsAction(SemanticsActions.OnClick)
+        settle(600)
+        assertEquals("Close must keep the last position that played", 5_000L, model.watchHistory.value[video.entry.key]?.positionMs)
+    }
+
+    @Test fun stopKeepsTheLastPositionOfARefusedFilm() {
+        refuseTheVideo(silent = true)
+        val controls = ReflectionHelpers.getField<VideoControlBridge>(model, "videoControlBridge")
+        rule.runOnUiThread { controls.stop() }
+        settle(600)
+        assertEquals("Stop must keep the last position that played", 5_000L, model.watchHistory.value[video.entry.key]?.positionMs)
     }
 
     @Test fun aRefusedFilmWithSoundGoesOnAtItsEnd() {

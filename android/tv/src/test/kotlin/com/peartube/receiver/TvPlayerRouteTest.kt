@@ -37,7 +37,6 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -395,10 +394,14 @@ class TvPlayerRouteTest {
     fun aRefusedFilmWithoutSoundStaysWithItsError() {
         refuseTheVideo(silent = true)
         assertEquals("A refused film must not go on to the next one", 0, app.model.videoQueue.value.currentIndex)
-        assertNotEquals("A refused film must not count as watched", 3_600_000L, app.model.watchHistory.value["coast"]?.positionMs)
+        val reported = ReflectionHelpers.getField<TvRemoteVideoSnapshot>(app.model, "remoteVideoSnapshot")
+        assertEquals("The TV must report the last position that played", 935_000L, reported.positionMs)
         recovery().value = TvPlaybackRecoveryState(exhausted = true)
         settle()
         rule.onNode(hasText("unsupported video")).assertExists()
+        rule.onNode(hasText("Close") and hasClickAction()).performSemanticsAction(SemanticsActions.OnClick)
+        settle()
+        assertEquals("Close must keep the last position that played", 935_000L, app.model.watchHistory.value["coast"]?.positionMs)
     }
 
     @Test

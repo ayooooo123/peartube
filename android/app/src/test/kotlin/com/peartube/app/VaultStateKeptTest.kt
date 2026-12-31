@@ -47,11 +47,16 @@ import java.util.Enumeration
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.spec.SecretKeySpec
 import kotlin.concurrent.thread
 import kotlin.coroutines.Continuation
 
 private const val FOLLOWED_AT = 1_700_000_000_000L
+
+/** The channel of this phone, and the one of the account that it links to. */
+private const val OWN = "9999999999999999999999999999999999999999999999999999999999999999"
+private const val LINKED = "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef"
 
 /**
  * What this phone holds is never lost because the account refused a write, a file is damaged, or the key store
@@ -78,6 +83,13 @@ class VaultStateKeptTest {
             @Volatile var queue = false
             @Volatile var during: (key: String) -> Unit = {}
             @Volatile var accountKey = "a1".repeat(32)
+            /** The vault is open after a link, so the link itself also moves the plain files. */
+            @Volatile var openAfterLink = false
+            /** Runs inside the first account call of a link. */
+            @Volatile var onClaim: () -> Unit = {}
+            val claims = AtomicInteger()
+            /** The settings of each engine start. */
+            val starts = CopyOnWriteArrayList<String>()
             val account = ConcurrentHashMap<String, JSONObject>()
             val writes = CopyOnWriteArrayList<String>()
 
@@ -98,6 +110,17 @@ class VaultStateKeptTest {
                 if (refused) throw WorkerException("Timed out waiting for account write to index")
                 writes += key
                 JSONObject().put("key", key).apply { if (queue) put("queued", true).put("pendingCount", 1) }
+            }
+            "claimDevice" -> {
+                claims.incrementAndGet()
+                onClaim()
+                JSONObject().put("claimed", true).put("channel", LINKED)
+            }
+            "start" -> JSONObject().also { starts += params.getJSONObject("settings").toString() }
+            "vaultStatus" -> if (openAfterLink) {
+                JSONObject().put("configured", true).put("locked", false).put("channelKey", LINKED)
+            } else {
+                throw WorkerException("not in this test: $method")
             }
             "accountSyncStatus" -> JSONObject().put("open", true).put("accountKey", accountKey)
             "accountState" -> JSONObject().put("raw", JSONObject(account as Map<*, *>)).put("tombstones", JSONObject())
@@ -146,8 +169,13 @@ class VaultStateKeptTest {
         Engine.queue = false
         Engine.during = {}
         Engine.accountKey = "a1".repeat(32)
+        Engine.openAfterLink = false
+        Engine.onClaim = {}
+        Engine.claims.set(0)
+        Engine.starts.clear()
         Engine.account.clear()
         Engine.writes.clear()
+        file("settings.json").writeText("""{"tracker":"$OWN"}""")
         FakeKeyStore.down = false
         Security.addProvider(FakeKeyStoreProvider())
         File(app.noBackupFilesDir, "node").mkdirs()
@@ -226,7 +254,7 @@ class VaultStateKeptTest {
     private fun plainShelvesAndSettings() {
         file("visited-shelves.json").writeText("""[{"peer":"anna","folderCount":3,"visitedAt":1000}]""")
         file("settings.json").writeText(
-            """{"tracker":"","sources":[{"key":"$channel","kind":"channel","alias":"A"}],"relayThrough":["$relay"],"bootstrap":[]}""",
+            """{"tracker":"$OWN","sources":[{"key":"$channel","kind":"channel","alias":"A"}],"relayThrough":["$relay"],"bootstrap":[]}""",
         )
     }
 
@@ -437,6 +465,184 @@ class VaultStateKeptTest {
         assertEquals("nothing is set aside", emptyList<String>(), dir.list()!!.filter { "corrupt" in it })
     }
 
+    // Linking this phone to the account of another channel.
+
+    private val movedKeys = listOf("source:$channel", "shelf:anna", "watch:old", "discover:youtube:UC1", "soulseek:config")
+
+    /** Enters 12 words on a phone with a shelf, a watched title, follows, a queue, Soulseek and network settings. */
+    private fun enterWords(titles: Boolean = true): AppModel {
+        plainShelvesAndSettings()
+        file("watch-history.json").writeText(history)
+        musicStore().save(queue(1, 1_000L))
+        val model = AppModel(app).also { models += it }
+        if (titles) model.entries.value = listOf(entry("mine"))
+        model.soulseekSettings.value = SoulseekPeerSettings(username = "anna", passwordSet = true)
+        model.discoverCreators.value = listOf(DiscoverCreator.from(creator))
+        model.vaultStatus.value = VaultStatus(configured = true, locked = false, channelKey = OWN)
+        model.linkWithRecoveryPhrase(List(12) { "abandon" }.joinToString(" "), "Phone")
+        settle()
+        return model
+    }
+
+    private fun link(yes: Boolean): AppModel {
+        val model = enterWords()
+        model.resolveLocalMigration(importLocalItems = yes)
+        until("the link ends") { !model.pairBusy.value && Engine.claims.get() > 0 }
+        settle()
+        assertEquals(LINKED, model.settings.value.tracker)
+        return model
+    }
+
+    private fun assertNothingSent() = assertEquals("nothing is sent", emptyList<String>(), Engine.writes.toList())
+
+    private fun assertStillOnThePhone(model: AppModel) {
+        assertTrue("the shelf", "anna" in file("visited-shelves.json").readText())
+        assertTrue("the watched title", "old" in model.watchHistory.value)
+        assertTrue("the network settings", relay in file("settings.json").readText())
+        assertTrue("the follow", dir.listFiles()!!.any { it.isFile && channel in it.readText() })
+    }
+
+    @Test
+    fun aDeclinedImportSendsNothingWithAnOpenVault() {
+        Engine.openAfterLink = true
+        val model = link(yes = false)
+        assertNothingSent()
+        assertStillOnThePhone(model)
+        assertTrue("the engine starts without the declined follows", Engine.starts.isNotEmpty() && Engine.starts.none { channel in it })
+    }
+
+    @Test
+    fun aDeclinedImportSendsNothingAfterARestart() {
+        shutDown(link(yes = false))
+        val again = unlocked()
+        settle()
+        relock(again)
+        assertNothingSent()
+        assertStillOnThePhone(again)
+        assertFalse("the engine is not given the declined follows", again.settings.value.sources.any { it.key == channel })
+    }
+
+    @Test
+    fun aKillBeforeTheAnswerSendsNothing() {
+        val model = enterWords(titles = false)
+        assertTrue("a phone without its own titles is asked too", model.pendingLocalMigration.value != null)
+        shutDown(model)
+        assertEquals(0, Engine.claims.get())
+        assertNothingSent()
+    }
+
+    /** The engine sends the follows that it starts with, so a start after this kill must not have them. */
+    @Test
+    fun aKillDuringADeclinedLinkSendsNothing() {
+        val atClaim = CopyOnWriteArrayList<String>()
+        Engine.onClaim = { atClaim += file("settings.json").readText() }
+        shutDown(link(yes = false))
+        file("settings.json").writeText(atClaim.first())
+        val again = AppModel(app).also { models += it }
+        assertFalse("the next start has no declined follows", again.settings.value.sources.any { it.key == channel })
+        call(again, "updateVaultStatus", VaultStatus(configured = true, locked = false, channelKey = LINKED), false, -1L)
+        settle()
+        assertNothingSent()
+        assertStillOnThePhone(again)
+    }
+
+    @Test
+    fun aLaterNetworkChangeDoesNotSendTheDeclinedOnes() {
+        val model = link(yes = false)
+        val now = model.settings.value
+        call(model, "syncSettingsDiffToAccount", now, now.copy(bootstrap = listOf("192.0.2.1:49737")))
+        settle()
+        assertFalse("the old relay is not sent", "prefs:network" in Engine.writes)
+        call(model, "syncSettingsDiffToAccount", now, now.copy(relayThrough = listOf("ee".repeat(32))))
+        until("settings without the old ones are sent") { "prefs:network" in Engine.writes }
+    }
+
+    @Test
+    fun aDeclinedQueueIsNotSentButANewOneIs() {
+        val model = link(yes = false)
+        call(model, "syncMusicStateToAccount", queue(1, 2_000L))
+        settle()
+        assertFalse("the old queue is not sent", "music:state" in Engine.writes)
+        call(model, "syncMusicStateToAccount", queue(2, 3_000L))
+        until("a new queue is sent") { "music:state" in Engine.writes }
+    }
+
+    @Test
+    fun anAcceptedImportSendsEverything() {
+        Engine.openAfterLink = true
+        val model = link(yes = true)
+        until("the account holds each item") { (movedKeys + "prefs:network").all(Engine.account::containsKey) }
+        call(model, "syncMusicStateToAccount", queue(1, 2_000L))
+        until("the queue is sent") { "music:state" in Engine.writes }
+    }
+
+    @Test
+    fun aPhoneThatHoldsNothingIsNotAsked() = replying(JSONObject().put("creators", JSONArray())) { url ->
+        val model = unlocked()
+        model.status.value = Status.from(JSONObject().put("apiUrl", url))
+        model.linkWithRecoveryPhrase(List(12) { "abandon" }.joinToString(" "), "Phone")
+        until("the link ends") { !model.pairBusy.value && Engine.claims.get() > 0 }
+        assertEquals(null, model.pendingLocalMigration.value)
+    }
+
+    /** Each new entry of a phone that is on its own account, or that declined an import, still reaches the account. */
+    private fun assertNewEntriesAreSent(model: AppModel) {
+        val now = model.settings.value
+        val follow = "77".repeat(32)
+        watch(model, "new")
+        call(model, "recordVisitedShelf", "bob", 2, true)
+        call(model, "syncSettingsDiffToAccount", now, now.copy(sources = now.sources + SourceSpec(key = follow)))
+        until("the new entries arrive") { listOf("watch:new", "shelf:bob", "source:$follow").all(Engine.account::containsKey) }
+    }
+
+    @Test
+    fun aPhoneLinkedByAnOlderVersionStillSendsNewEntries() {
+        file("settings.json").writeText("""{"tracker":"$LINKED"}""")
+        val model = unlocked()
+        settle()
+        assertNewEntriesAreSent(model)
+        val now = model.settings.value
+        call(model, "syncSettingsDiffToAccount", now, now.copy(relayThrough = listOf(relay)))
+        until("a network change arrives") { "prefs:network" in Engine.writes }
+    }
+
+    @Test
+    fun aPhoneThatDeclinedStillSendsNewEntries() {
+        val model = link(yes = false)
+        assertNewEntriesAreSent(model)
+        assertEquals("nothing old goes with them", emptyList<String>(), Engine.writes.filter { it in movedKeys })
+    }
+
+    @Test
+    fun aPhoneThatWasNeverLinkedMovesIntoItsOwnVault() {
+        plainShelvesAndSettings()
+        file("watch-history.json").writeText(history)
+        unlocked()
+        assertInAccount()
+        until("the plain copies go") {
+            !file("visited-shelves.json").exists() && !file("watch-history.json").exists() && channel !in file("settings.json").readText()
+        }
+        assertTrue("watch:old" in Engine.account)
+    }
+
+    private fun movesNothing(vaultChannel: String, prepare: () -> Unit = {}) {
+        plainShelvesAndSettings()
+        file("watch-history.json").writeText(history)
+        prepare()
+        val model = AppModel(app).also { models += it }
+        call(model, "updateVaultStatus", VaultStatus(configured = true, locked = false, channelKey = vaultChannel), false, -1L)
+        settle()
+        assertNothingSent()
+        assertStillOnThePhone(model)
+    }
+
+    @Test fun aVaultOfAnotherChannelGetsNothing() = movesNothing(LINKED)
+    @Test fun aVaultWithoutAChannelGetsNothing() = movesNothing("")
+    @Test fun noSavedChannelSendsNothing() = movesNothing("") {
+        file("settings.json").writeText(file("settings.json").readText().replace(OWN, ""))
+    }
+    @Test fun aCutAnswerFileSendsNothing() = movesNothing(OWN) { file("link-answer.json").writeText("""{"answer":"yes","fol""") }
+
     private fun historyJson(vararg items: Pair<String, Long>) = JSONObject().apply {
         for ((key, ms) in items) put(key, WatchProgress(key, "id:$key", ms, 600_000L, 1_000L, ms).json())
     }
@@ -641,7 +847,7 @@ class VaultStateKeptTest {
     }
 
     private fun setLocked(model: AppModel, locked: Boolean) =
-        call(model, "updateVaultStatus", VaultStatus(configured = true, locked = locked), false, -1L)
+        call(model, "updateVaultStatus", VaultStatus(configured = true, locked = locked, channelKey = model.settings.value.tracker), false, -1L)
 
     private fun settle(ms: Long = 1_500L) {
         repeat(15) {

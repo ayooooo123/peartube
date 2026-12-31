@@ -2236,68 +2236,20 @@ private fun TvAppRoot(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(if (skipPillPrimaryFocused) TvPearl else TvPearl.copy(alpha = 0.92f))
-                                .border(
-                                    width = if (skipPillPrimaryFocused) 2.5.dp else 1.5.dp,
-                                    color = if (skipPillPrimaryFocused) TvWhite else TvPearl.copy(alpha = 0.85f),
-                                    shape = CircleShape,
-                                )
-                                .focusRequester(skipPillFocus)
-                                .tvClickable(
-                                    onFocusChange = { skipPillPrimaryFocused = it },
-                                    onClick = { triggerSkipPrompt(prompt) },
-                                )
-                                .padding(horizontal = 22.dp, vertical = 11.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            if (skipPillPrimaryFocused) {
-                                Text(
-                                    text = "OK",
-                                    color = TvPearl,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(TvPearlInk)
-                                        .padding(horizontal = 7.dp, vertical = 2.dp),
-                                )
-                            }
-                            Text(
-                                text = "Play Now",
-                                color = TvPearlInk,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(if (skipPillDismissFocused) TvPearl else TvCard.copy(alpha = 0.86f))
-                                .border(
-                                    width = if (skipPillDismissFocused) TvStrokeFocus else TvStrokeHairline,
-                                    color = if (skipPillDismissFocused) TvWhite else TvOverVideoEdge,
-                                    shape = CircleShape,
-                                )
-                                .tvClickable(
-                                    onFocusChange = { skipPillDismissFocused = it },
-                                    onClick = { dismissSkipPrompt(prompt) },
-                                )
-                                .padding(horizontal = 16.dp, vertical = 11.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = "Dismiss",
-                                color = if (skipPillDismissFocused) TvPearlInk else TvDim,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                            )
-                        }
+                        TvSkipPromptPrimaryPill(
+                            label = "Play Now",
+                            focused = skipPillPrimaryFocused,
+                            focusRequester = skipPillFocus,
+                            upNext = true,
+                            onFocusChange = { skipPillPrimaryFocused = it },
+                            onClick = { triggerSkipPrompt(prompt) },
+                        )
+                        TvSkipPromptDismissPill(
+                            focused = skipPillDismissFocused,
+                            upNext = true,
+                            onFocusChange = { skipPillDismissFocused = it },
+                            onClick = { dismissSkipPrompt(prompt) },
+                        )
                     }
                 }
             } else {
@@ -2311,70 +2263,21 @@ private fun TvAppRoot(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .widthIn(max = 520.dp)
-                            .clip(CircleShape)
-                            .background(if (skipPillPrimaryFocused) TvPearl else TvCard.copy(alpha = 0.92f))
-                            .border(
-                                width = if (skipPillPrimaryFocused) 2.5.dp else 1.5.dp,
-                                color = if (skipPillPrimaryFocused) TvWhite else TvPearl.copy(alpha = 0.85f),
-                                shape = CircleShape,
-                            )
-                            .focusRequester(skipPillFocus)
-                            .tvClickable(
-                                onFocusChange = { skipPillPrimaryFocused = it },
-                                onClick = { triggerSkipPrompt(prompt) },
-                            )
-                            .padding(horizontal = 24.dp, vertical = 13.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        if (skipPillPrimaryFocused) {
-                            Text(
-                                text = "OK",
-                                color = TvPearl,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(TvPearlInk)
-                                    .padding(horizontal = 7.dp, vertical = 2.dp),
-                            )
-                        }
-                        Text(
-                            text = prompt.label,
-                            color = if (skipPillPrimaryFocused) TvPearlInk else TvWhite,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(if (skipPillDismissFocused) TvPearl else TvCard.copy(alpha = 0.86f))
-                            .border(
-                                width = if (skipPillDismissFocused) TvStrokeFocus else TvStrokeHairline,
-                                color = if (skipPillDismissFocused) TvWhite else TvOverVideoEdge,
-                                shape = CircleShape,
-                            )
-                            .tvClickable(
-                                onFocusChange = { skipPillDismissFocused = it },
-                                onClick = { dismissSkipPrompt(prompt) },
-                            )
-                            .padding(horizontal = 16.dp, vertical = 13.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = "Dismiss",
-                            color = if (skipPillDismissFocused) TvPearlInk else TvDim,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                        )
-                    }
+                    TvSkipPromptPrimaryPill(
+                        label = prompt.label,
+                        focused = skipPillPrimaryFocused,
+                        focusRequester = skipPillFocus,
+                        upNext = false,
+                        modifier = Modifier.widthIn(max = 520.dp),
+                        onFocusChange = { skipPillPrimaryFocused = it },
+                        onClick = { triggerSkipPrompt(prompt) },
+                    )
+                    TvSkipPromptDismissPill(
+                        focused = skipPillDismissFocused,
+                        upNext = false,
+                        onFocusChange = { skipPillDismissFocused = it },
+                        onClick = { dismissSkipPrompt(prompt) },
+                    )
                 }
             }
         }
@@ -2764,6 +2667,92 @@ private fun TvAppRoot(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun TvSkipPromptPrimaryPill(
+    label: String,
+    focused: Boolean,
+    focusRequester: FocusRequester,
+    upNext: Boolean,
+    modifier: Modifier = Modifier,
+    onFocusChange: (Boolean) -> Unit,
+    onClick: () -> Unit,
+) {
+    val bg = when {
+        focused -> TvPearl
+        upNext -> TvPearl.copy(alpha = 0.92f)
+        else -> TvCard.copy(alpha = 0.92f)
+    }
+    Row(
+        modifier = modifier
+            .clip(CircleShape)
+            .background(bg)
+            .border(
+                width = if (focused) 2.5.dp else 1.5.dp,
+                color = if (focused) TvWhite else TvPearl.copy(alpha = 0.85f),
+                shape = CircleShape,
+            )
+            .focusRequester(focusRequester)
+            .tvClickable(onFocusChange = onFocusChange, onClick = onClick)
+            .padding(
+                horizontal = if (upNext) 22.dp else 24.dp,
+                vertical = if (upNext) 11.dp else 13.dp,
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(if (upNext) 8.dp else 10.dp),
+    ) {
+        if (focused) {
+            Text(
+                text = "OK",
+                color = TvPearl,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.ExtraBold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(TvPearlInk)
+                    .padding(horizontal = 7.dp, vertical = 2.dp),
+            )
+        }
+        Text(
+            text = label,
+            color = if (focused || upNext) TvPearlInk else TvWhite,
+            fontSize = if (upNext) 15.sp else 16.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun TvSkipPromptDismissPill(
+    focused: Boolean,
+    upNext: Boolean,
+    onFocusChange: (Boolean) -> Unit,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(if (focused) TvPearl else TvCard.copy(alpha = 0.86f))
+            .border(
+                width = if (focused) TvStrokeFocus else TvStrokeHairline,
+                color = if (focused) TvWhite else TvOverVideoEdge,
+                shape = CircleShape,
+            )
+            .tvClickable(onFocusChange = onFocusChange, onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = if (upNext) 11.dp else 13.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = "Dismiss",
+            color = if (focused) TvPearlInk else TvDim,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+        )
     }
 }
 

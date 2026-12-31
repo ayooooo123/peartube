@@ -328,28 +328,7 @@ fun TvDiscoverVideosContent(model: TvModel) {
                     }
 
                     itemsIndexed(rows, key = { idx, row -> "vid_${idx}_${row.firstOrNull()?.id}_${row.firstOrNull()?.url}" }) { _, row ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(16.dp),
-                        ) {
-                            row.forEach { item ->
-                                TvExternalVideoCard(
-                                    item = item,
-                                    apiUrl = apiUrl,
-                                    modifier = Modifier.weight(1f),
-                                    onClick = {
-                                        model.openExternalVideo(
-                                            url = item.url,
-                                            source = item.source,
-                                            fallbackTitle = item.title,
-                                        )
-                                    },
-                                )
-                            }
-                            repeat(3 - row.size) {
-                                Spacer(Modifier.weight(1f))
-                            }
-                        }
+                        TvExternalVideoGridRow(row = row, apiUrl = apiUrl, model = model)
                     }
                 }
             }
@@ -403,39 +382,15 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         // Top header strip: Back + source badge + Reload
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            TvFocusButton(
-                label = "Back",
-                onClick = { model.navigateBack() },
-                modifier = Modifier.focusRequester(backFocus),
-            )
-            if (effectiveSource.isNotBlank()) {
-                TvBadge(
-                    text = tvSourceDisplayLabel(effectiveSource).uppercase(Locale.ROOT),
-                    color = accent,
-                    background = accent.copy(alpha = 0.16f),
-                )
-            }
-            Text(
-                text = watch?.title?.ifBlank { route.fallbackTitle }?.ifBlank { "External Video" }
-                    ?: route.fallbackTitle.ifBlank { "External Video" },
-                color = TvInk,
-                fontSize = 18.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            TvFocusButton(
-                label = "Reload",
-                busy = loading,
-                onClick = { model.loadExternalVideo(url = route.url, source = route.source) },
-            )
-        }
+        TvExternalHeaderBar(
+            source = effectiveSource,
+            title = watch?.title?.ifBlank { route.fallbackTitle }?.ifBlank { "External Video" }
+                ?: route.fallbackTitle.ifBlank { "External Video" },
+            loading = loading,
+            backFocus = backFocus,
+            onBack = { model.navigateBack() },
+            onReload = { model.loadExternalVideo(url = route.url, source = route.source) },
+        )
 
         when {
             loading && watch == null -> {
@@ -1001,45 +956,21 @@ fun TvCreatorChannelScreen(model: TvModel, route: TvRoute.CreatorChannel) {
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         // Top header bar
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            TvFocusButton(
-                label = "Back",
-                onClick = { model.navigateBack() },
-                modifier = Modifier.focusRequester(backFocus),
-            )
-            if (effectiveSource.isNotBlank()) {
-                TvBadge(
-                    text = tvSourceDisplayLabel(effectiveSource).uppercase(Locale.ROOT),
-                    color = accent,
-                    background = accent.copy(alpha = 0.16f),
+        TvExternalHeaderBar(
+            source = effectiveSource,
+            title = channel?.creator?.displayName?.ifBlank { route.fallbackName }?.ifBlank { "Creator Channel" }
+                ?: route.fallbackName.ifBlank { "Creator Channel" },
+            loading = loading,
+            backFocus = backFocus,
+            onBack = { model.navigateBack() },
+            onReload = {
+                model.loadCreatorChannel(
+                    url = route.url,
+                    source = route.source,
+                    creatorId = route.creatorId,
                 )
-            }
-            Text(
-                text = channel?.creator?.displayName?.ifBlank { route.fallbackName }?.ifBlank { "Creator Channel" }
-                    ?: route.fallbackName.ifBlank { "Creator Channel" },
-                color = TvInk,
-                fontSize = 18.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            TvFocusButton(
-                label = "Reload",
-                busy = loading,
-                onClick = {
-                    model.loadCreatorChannel(
-                        url = route.url,
-                        source = route.source,
-                        creatorId = route.creatorId,
-                    )
-                },
-            )
-        }
+            },
+        )
 
         when {
             loading && channel == null -> {
@@ -1237,28 +1168,12 @@ fun TvCreatorChannelScreen(model: TvModel, route: TvRoute.CreatorChannel) {
                             rows,
                             key = { idx, row -> "chu_${idx}_${row.firstOrNull()?.id}_${row.firstOrNull()?.url}" },
                         ) { _, row ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(16.dp),
-                            ) {
-                                row.forEach { item ->
-                                    TvExternalVideoCard(
-                                        item = item,
-                                        apiUrl = apiUrl,
-                                        modifier = Modifier.weight(1f),
-                                        onClick = {
-                                            model.openExternalVideo(
-                                                url = item.url,
-                                                source = item.source.ifBlank { profileSource },
-                                                fallbackTitle = item.title,
-                                            )
-                                        },
-                                    )
-                                }
-                                repeat(3 - row.size) {
-                                    Spacer(Modifier.weight(1f))
-                                }
-                            }
+                            TvExternalVideoGridRow(
+                                row = row,
+                                apiUrl = apiUrl,
+                                model = model,
+                                fallbackSource = profileSource,
+                            )
                         }
                     }
                 }
@@ -1597,6 +1512,73 @@ private fun TvCreatorChip(
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
         )
+    }
+}
+
+@Composable
+private fun TvExternalHeaderBar(
+    source: String,
+    title: String,
+    loading: Boolean,
+    backFocus: FocusRequester,
+    onBack: () -> Unit,
+    onReload: () -> Unit,
+) {
+    val accent = tvSourceAccentColor(source)
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        TvFocusButton(label = "Back", onClick = onBack, modifier = Modifier.focusRequester(backFocus))
+        if (source.isNotBlank()) {
+            TvBadge(
+                text = tvSourceDisplayLabel(source).uppercase(Locale.ROOT),
+                color = accent,
+                background = accent.copy(alpha = 0.16f),
+            )
+        }
+        Text(
+            text = title,
+            color = TvInk,
+            fontSize = 18.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        TvFocusButton(label = "Reload", busy = loading, onClick = onReload)
+    }
+}
+
+@Composable
+private fun TvExternalVideoGridRow(
+    row: List<DiscoverItem>,
+    apiUrl: String?,
+    model: TvModel,
+    fallbackSource: String = "",
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        row.forEach { item ->
+            TvExternalVideoCard(
+                item = item,
+                apiUrl = apiUrl,
+                modifier = Modifier.weight(1f),
+                onClick = {
+                    model.openExternalVideo(
+                        url = item.url,
+                        source = if (fallbackSource.isNotEmpty()) item.source.ifBlank { fallbackSource } else item.source,
+                        fallbackTitle = item.title,
+                    )
+                },
+            )
+        }
+        repeat(3 - row.size) {
+            Spacer(Modifier.weight(1f))
+        }
     }
 }
 

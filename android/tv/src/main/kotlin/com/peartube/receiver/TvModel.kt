@@ -3406,53 +3406,19 @@ class TvModel(
                 }
             }
 
-            // Load first 4 Home shelves immediately for instant first paint, then pace remaining shelves in waves of 3
-            val firstWave = TvShelfLogic.HOME_SHELF_SPECS.take(4)
-            val remainingWaves = TvShelfLogic.HOME_SHELF_SPECS.drop(4).chunked(3)
-            val waves = buildList {
-                if (firstWave.isNotEmpty()) add(firstWave)
-                addAll(remainingWaves)
-            }
-            for ((waveIdx, wave) in waves.withIndex()) {
-                if (waveIdx > 0) {
-                    delay(180L)
-                }
-                coroutineScope {
-                    val fetched = wave.map { spec ->
-                        async {
-                            spec to loopbackApi.browseCatalog(
-                                type = spec.type,
-                                list = spec.list,
-                                genre = spec.genre,
-                            ).getOrNull()?.items.orEmpty()
-                        }
-                    }.map { it.await() }
-                    for ((spec, items) in fetched) {
-                        if (items.isNotEmpty()) {
-                            val shuffled = TvShelfLogic.shuffleForSession(items, sessionShuffleSeed, spec.id)
-                            rawById[spec.id] = TvCatalogShelf(
-                                id = spec.id,
-                                title = spec.title,
-                                type = spec.type,
-                                list = spec.list,
-                                genre = spec.genre,
-                                items = shuffled,
-                                hasMore = items.size >= 15,
-                                nextSkip = items.size,
-                            )
-                            if (spec.id == "home_trending_movies" && _discoverItems.value.isEmpty()) {
-                                _discoverItems.value = shuffled
-                            } else if (spec.id == "home_trending_series" && _discoverTrendingSeries.value.isEmpty()) {
-                                _discoverTrendingSeries.value = shuffled
-                            }
-                        }
+            fetchShelfWaves(
+                specs = TvShelfLogic.HOME_SHELF_SPECS,
+                rawById = rawById,
+                waveDelayMs = 180L,
+                onFetched = { spec, shuffled ->
+                    if (spec.id == "home_trending_movies" && _discoverItems.value.isEmpty()) {
+                        _discoverItems.value = shuffled
+                    } else if (spec.id == "home_trending_series" && _discoverTrendingSeries.value.isEmpty()) {
+                        _discoverTrendingSeries.value = shuffled
                     }
-                }
-                val waveSnapshot = TvShelfLogic.HOME_SHELF_SPECS.mapNotNull { rawById[it.id] }
-                _homeShelves.value = withContext(Dispatchers.Default) {
-                    TvShelfLogic.deduplicateShelves(waveSnapshot)
-                }
-            }
+                },
+                onSnapshot = { _homeShelves.value = it },
+            )
         }
     }
 
@@ -3468,48 +3434,59 @@ class TvModel(
         discoverShelvesJob?.cancel()
         discoverShelvesJobType = normalizedType
         discoverShelvesJob = scope.launch {
-            val rawById = LinkedHashMap<String, TvCatalogShelf>()
-            val firstWave = specs.take(4)
-            val remainingWaves = specs.drop(4).chunked(3)
-            val waves = buildList {
-                if (firstWave.isNotEmpty()) add(firstWave)
-                addAll(remainingWaves)
-            }
-            for ((waveIdx, wave) in waves.withIndex()) {
-                if (waveIdx > 0) {
-                    delay(140L)
-                }
-                coroutineScope {
-                    val fetched = wave.map { spec ->
-                        async {
-                            spec to loopbackApi.browseCatalog(
-                                type = spec.type,
-                                list = spec.list,
-                                genre = spec.genre,
-                            ).getOrNull()?.items.orEmpty()
-                        }
-                    }.map { it.await() }
-                    for ((spec, items) in fetched) {
-                        if (items.isNotEmpty()) {
-                            val shuffled = TvShelfLogic.shuffleForSession(items, sessionShuffleSeed, spec.id)
-                            rawById[spec.id] = TvCatalogShelf(
-                                id = spec.id,
-                                title = spec.title,
-                                type = spec.type,
-                                list = spec.list,
-                                genre = spec.genre,
-                                items = shuffled,
-                                hasMore = items.size >= 15,
-                                nextSkip = items.size,
-                            )
-                        }
+            fetchShelfWaves(
+                specs = specs,
+                rawById = LinkedHashMap(),
+                waveDelayMs = 140L,
+                onSnapshot = { target.value = it },
+            )
+        }
+    }
+
+    private suspend fun fetchShelfWaves(
+        specs: List<TvShelfSpec>,
+        rawById: LinkedHashMap<String, TvCatalogShelf>,
+        waveDelayMs: Long,
+        onFetched: (TvShelfSpec, List<CatalogBrowseItem>) -> Unit = { _, _ -> },
+        onSnapshot: (List<TvCatalogShelf>) -> Unit,
+    ) {
+        val firstWave = specs.take(4)
+        val remainingWaves = specs.drop(4).chunked(3)
+        val waves = buildList {
+            if (firstWave.isNotEmpty()) add(firstWave)
+            addAll(remainingWaves)
+        }
+        for ((waveIdx, wave) in waves.withIndex()) {
+            if (waveIdx > 0) delay(waveDelayMs)
+            coroutineScope {
+                val fetched = wave.map { spec ->
+                    async {
+                        spec to loopbackApi.browseCatalog(
+                            type = spec.type,
+                            list = spec.list,
+                            genre = spec.genre,
+                        ).getOrNull()?.items.orEmpty()
+                    }
+                }.map { it.await() }
+                for ((spec, items) in fetched) {
+                    if (items.isNotEmpty()) {
+                        val shuffled = TvShelfLogic.shuffleForSession(items, sessionShuffleSeed, spec.id)
+                        rawById[spec.id] = TvCatalogShelf(
+                            id = spec.id,
+                            title = spec.title,
+                            type = spec.type,
+                            list = spec.list,
+                            genre = spec.genre,
+                            items = shuffled,
+                            hasMore = items.size >= 15,
+                            nextSkip = items.size,
+                        )
+                        onFetched(spec, shuffled)
                     }
                 }
-                val waveSnapshot = specs.mapNotNull { rawById[it.id] }
-                target.value = withContext(Dispatchers.Default) {
-                    TvShelfLogic.deduplicateShelves(waveSnapshot)
-                }
             }
+            val waveSnapshot = specs.mapNotNull { rawById[it.id] }
+            onSnapshot(withContext(Dispatchers.Default) { TvShelfLogic.deduplicateShelves(waveSnapshot) })
         }
     }
 
@@ -5933,40 +5910,35 @@ class TvModel(
                         }
                     }
                 }
-                if (_activePlayback.value?.sessionId == sessionId) {
-                    val exhaustedMessage = streamRecoveryExhaustedMessage(
-                        error = effectiveError,
-                        isExternal = isExternal,
-                        fallbackAttempt = currentExt?.fallbackAttempt ?: 0,
-                        isBufferingStall = isBufferingStall,
-                    )
-                    _playbackRecovery.value = TvPlaybackRecoveryState(
-                        active = false,
-                        statusText = "",
-                        exhausted = true,
-                        exhaustedMessage = exhaustedMessage,
-                    )
-                    _notice.value = exhaustedMessage
-                }
+                reportExhaustedPlayback(sessionId, effectiveError, isExternal, currentExt?.fallbackAttempt ?: 0, isBufferingStall)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                if (_activePlayback.value?.sessionId == sessionId) {
-                    val exhaustedMessage = streamRecoveryExhaustedMessage(
-                        error = effectiveError,
-                        isExternal = isExternal,
-                        fallbackAttempt = currentExt?.fallbackAttempt ?: 0,
-                        isBufferingStall = isBufferingStall,
-                    )
-                    _playbackRecovery.value = TvPlaybackRecoveryState(
-                        active = false,
-                        statusText = "",
-                        exhausted = true,
-                        exhaustedMessage = exhaustedMessage,
-                    )
-                    _notice.value = exhaustedMessage
-                }
+                reportExhaustedPlayback(sessionId, effectiveError, isExternal, currentExt?.fallbackAttempt ?: 0, isBufferingStall)
             }
         }
+    }
+
+    private fun reportExhaustedPlayback(
+        sessionId: Long,
+        effectiveError: String,
+        isExternal: Boolean,
+        fallbackAttempt: Int,
+        isBufferingStall: Boolean,
+    ) {
+        if (_activePlayback.value?.sessionId != sessionId) return
+        val exhaustedMessage = streamRecoveryExhaustedMessage(
+            error = effectiveError,
+            isExternal = isExternal,
+            fallbackAttempt = fallbackAttempt,
+            isBufferingStall = isBufferingStall,
+        )
+        _playbackRecovery.value = TvPlaybackRecoveryState(
+            active = false,
+            statusText = "",
+            exhausted = true,
+            exhaustedMessage = exhaustedMessage,
+        )
+        _notice.value = exhaustedMessage
     }
 
     private fun launchExternalPlayResult(

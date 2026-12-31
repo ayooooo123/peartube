@@ -349,11 +349,15 @@ function open({
     near: (boxes) => {
       for (const o of observers) o.seen(boxes.map((target) => ({ target, isIntersecting: true })))
     },
-    press: (id, label) =>
-      $(id)
+    press(id, label) {
+      const button = $(id)
         .all()
         .find((n) => n.attrs.onclick && n.textContent === label)
-        .attrs.onclick({ currentTarget: null, stopPropagation() {} }),
+      assert.ok(button, `the page has a "${label}" button`)
+      return button.attrs.onclick({ currentTarget: null, stopPropagation() {} })
+    },
+    // A page without this part fails the test here, by assertion.
+    has: (name) => assert.notEqual(run(`typeof ${name}`), 'undefined', `the page has ${name}`),
     comeBack: () => listeners.visibilitychange?.(),
     poll: () => listeners.poll(),
     async go(place) {
@@ -814,6 +818,7 @@ for (const [what, ms, shown] of [
     const p = open({ clock })
     p.relay.trickle = ms
     // Only the vault is slow: the list was read before.
+    p.has('readVault')
     p.run("discState.loaded = true; tab = 'watch'; readVault()")
     await clock.until(3 * ms + 1_000)
     assert.equal(p.run('Boolean(S.vault)'), shown)
@@ -831,6 +836,7 @@ test('a relay that has no vault route keeps its films on the page when a later r
   await p.start()
   assertShown(p)
   p.relay.fails = (path) => path === STATUS
+  p.has('readVault')
   await p.run('readVault()')
   p.run('render()')
   assertShown(p)
@@ -1204,6 +1210,7 @@ test('a 401 whose body never comes asks for the sign-in at once', async () => {
   p.relay.stuck = (path) => path === STATUS
   await p.start()
   assert.equal(p.run('needsToken'), true)
+  p.has('vaultRead')
   assert.equal(p.run('vaultRead'), null, 'the read is over')
 })
 
@@ -1368,6 +1375,7 @@ for (const path of [STATUS, CREATORS]) {
     await tick()
     assertSignedIn(p)
     p.relay.fails = (asked) => asked === path && 401
+    p.has(path === STATUS ? 'readVault' : 'reloadDiscover')
     await p.run(path === STATUS ? 'readVault()' : 'reloadDiscover()')
     await tick()
     assert.equal(p.node('authForm').hidden, false)

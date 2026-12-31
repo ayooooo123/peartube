@@ -273,27 +273,12 @@ pub trait Platform: 'static {
     /// Desktop platforms never invoke this.
     fn on_app_lifecycle(&self, _callback: Box<dyn FnMut(AppLifecyclePhase)>) {}
 
-    /// Registers a callback invoked when the OS signals memory pressure
-    /// (iOS `didReceiveMemoryWarning`, Android `onTrimMemory`).
-    ///
-    /// Desktop platforms never invoke this.
-    fn on_memory_warning(&self, _callback: Box<dyn FnMut()>) {}
-
     fn set_menus(&self, menus: Vec<Menu>, keymap: &Keymap);
     fn get_menus(&self) -> Option<Vec<OwnedMenu>> {
         None
     }
 
     fn set_dock_menu(&self, menu: Vec<MenuItem>, keymap: &Keymap);
-    fn perform_dock_menu_action(&self, _action: usize) {}
-    fn add_recent_document(&self, _path: &Path) {}
-    fn update_jump_list(
-        &self,
-        _menus: Vec<MenuItem>,
-        _entries: Vec<SmallVec<[PathBuf; 2]>>,
-    ) -> Task<Vec<SmallVec<[PathBuf; 2]>>> {
-        Task::ready(Vec::new())
-    }
     fn on_app_menu_action(&self, callback: Box<dyn FnMut(&dyn Action)>);
     fn on_will_open_app_menu(&self, callback: Box<dyn FnMut()>);
     fn on_validate_app_menu_command(&self, callback: Box<dyn FnMut(&dyn Action) -> bool>);
@@ -312,9 +297,6 @@ pub trait Platform: 'static {
         _ = (identifier, name);
     }
 
-    fn compositor_name(&self) -> &'static str {
-        ""
-    }
     /// The environment of the display server a platform that can switch windowing modes is
     /// connected to. See [`App::graphical_environment`].
     fn graphical_environment(&self) -> Option<GraphicalEnvironment> {
@@ -336,17 +318,6 @@ pub trait Platform: 'static {
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem>;
     fn write_to_clipboard(&self, item: ClipboardItem);
-
-    /// Reads the clipboard, resolving once its contents are available.
-    ///
-    /// Most platforms read synchronously and return a ready task. Platforms
-    /// whose clipboard access is inherently asynchronous and permission-gated
-    /// (e.g. the browser's async clipboard API) override this method; on those
-    /// platforms [`Platform::read_from_clipboard`] cannot return the clipboard
-    /// contents, so callers that can await should prefer this method.
-    fn read_from_clipboard_async(&self) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
-        Task::ready(Ok(self.read_from_clipboard()))
-    }
 
     fn read_from_find_pasteboard(&self) -> Option<ClipboardItem>;
     fn write_to_find_pasteboard(&self, item: ClipboardItem);
@@ -655,30 +626,17 @@ impl PlatformFrameSignal {
         }
     }
 
-    /// Captures a platform request timestamp only when profiling is enabled.
-    ///
-    /// The closure is not invoked in profiler-disabled builds.
     #[inline]
-    pub fn capture(capture: impl FnOnce() -> Instant) -> Option<Instant> {
-        if cfg!(feature = "profiler") {
-            Some(capture())
-        } else {
-            None
-        }
+    pub fn capture(_capture: impl FnOnce() -> Instant) -> Option<Instant> {
+        None
     }
 
-    /// Records a platform frame request, retaining the first undrained timestamp.
     #[inline]
-    #[cfg_attr(not(feature = "profiler"), expect(unused_variables))]
-    pub fn record(&self, at: Instant, source: FrameRequestSource) {
-    }
+    pub fn record(&self, _at: Instant, _source: FrameRequestSource) {}
 
-    /// Drains the first platform frame request time and source, leaving the accumulator empty.
     #[inline]
     pub fn take(&self) -> Option<(Instant, FrameRequestSource)> {
-        {
-            None
-        }
+        None
     }
 }
 
@@ -2370,21 +2328,10 @@ pub struct ClipboardItem {
     pub entries: Vec<ClipboardEntry>,
 }
 
-/// An error produced by [`Platform::read_from_clipboard_async`].
-///
-/// Callers surface these failures to users, so the variants distinguish
-/// conditions that call for different user-facing guidance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClipboardReadError {
-    /// The platform clipboard is not available in this context, e.g. the
-    /// browser does not expose the async clipboard API or the page is not a
-    /// secure context.
     Unavailable,
-    /// The platform refused access, e.g. the user declined the browser's
-    /// clipboard permission prompt or paste confirmation.
     Denied(String),
-    /// The clipboard contents could not be converted into a
-    /// [`ClipboardItem`].
     UnsupportedContent,
 }
 
@@ -2392,12 +2339,8 @@ impl std::fmt::Display for ClipboardReadError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unavailable => formatter.write_str("the clipboard is unavailable"),
-            Self::Denied(message) => {
-                write!(formatter, "clipboard access was denied: {message}")
-            }
-            Self::UnsupportedContent => {
-                formatter.write_str("the clipboard contents are unsupported")
-            }
+            Self::Denied(message) => write!(formatter, "clipboard access was denied: {message}"),
+            Self::UnsupportedContent => formatter.write_str("the clipboard contents are unsupported"),
         }
     }
 }

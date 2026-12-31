@@ -7595,6 +7595,7 @@ class AppModel(private val app: Application) {
                         manualVaultLocked = false
                         promptedForCurrentLock = false
                         updateVaultStatus(unlocked.status)
+                        if (!inForeground) scheduleVaultGraceLock()
                         vaultError.value = null
                         // Unblock the UI immediately; refresh catalog and account sync in the background.
                         vaultBusy.value = false

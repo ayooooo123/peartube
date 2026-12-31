@@ -405,7 +405,9 @@ final class AppModel: ObservableObject {
     private var backgroundTimeExpired = false
     private static let vaultAutoLockGraceSeconds: TimeInterval = 600
     private var backgroundedAt: Date?
-    private var pendingVaultLock = false
+    private var pendingVaultLock = false { didSet { if pendingVaultLock { vaultLocks += 1 } } }
+    /// Counts the locks that the app started by itself. An unlock compares it before and after.
+    private var vaultLocks = 0
     private var vaultGraceTask: Task<Void, Never>?
     private final class ObserverBag {
         var tokens: [NSObjectProtocol] = []
@@ -4608,8 +4610,11 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func unlockVaultWithBiometrics() async {
+    func unlockVaultWithBiometrics(
+        loadKey: @MainActor (String) async throws -> Data = { try await VaultKeychain.loadKey(prompt: $0) }
+    ) async {
         guard !vaultBusy else { return }
+        let locks = vaultLocks
         vaultBusy = true
         vaultError = nil
         defer { vaultBusy = false }
@@ -4617,8 +4622,10 @@ final class AppModel: ObservableObject {
             guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
             if !running { await start() }
             guard running else { throw AppFailure("The P2P worker has not started.") }
-            var vmkData = try await VaultKeychain.loadKey(prompt: "Unlock your PearTube recovery vault")
+            var vmkData = try await loadKey("Unlock your PearTube recovery vault")
             defer { VaultKeychain.zeroize(&vmkData) }
+            // The phone locked while the Keychain asked: the engine never gets the key.
+            guard vaultLocks == locks else { return }
             guard let rawHex = String(data: vmkData, encoding: .utf8) else {
                 throw AppFailure("Stored vault key could not be decoded.")
             }
@@ -4627,6 +4634,8 @@ final class AppModel: ObservableObject {
                 throw AppFailure("Stored vault key has an invalid length.")
             }
             let res = try await worker.vaultUnlock(["vmkHex": vmkHex])
+            // A lock that came meanwhile wins, also when the engine got it before the key.
+            guard vaultLocks == locks else { return handleDeviceLockOrTermination() }
             pendingVaultLock = false
             vault = VaultStatus(res.object("status"))
             furthestSealKey = SealedFurthest.key(vmkHex: vmkHex)

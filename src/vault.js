@@ -184,6 +184,16 @@ function buildSlotRecord(vmkBuf, opts) {
   return { id, kind, label, createdAt, kdf: 'raw', ...(wrappedVmk ? { wrappedVmk } : {}) }
 }
 
+// Puts `record` in `slots`, and says which slot is there for it. A slot without a wrapped key only names the holder
+// of the vault key: it takes no other slot's place, and a retry does not name it twice.
+function placeSlot(slots, record) {
+  if (record.wrappedVmk) {
+    return { slots: [...slots.filter((s) => s.id !== record.id), record], slot: record }
+  }
+  const kept = slots.find((s) => s.id === record.id || (s.kind === record.kind && !s.wrappedVmk))
+  return kept ? { slots, slot: kept } : { slots: [...slots, record], slot: record }
+}
+
 function unwrapFromSlot(slot, creds) {
   if (!slot) return null
   if (slot.kdf === 'pbkdf2-sha256') {
@@ -361,11 +371,7 @@ export function createVaultManager(storage) {
         throw new Error('A vault needs a key or an unlock slot that can open it')
       }
       let slots = before?.slots || []
-      // A slot without a wrapped key only names the holder of the vault key: it takes no other slot's place, and a
-      // retry does not name it twice.
-      const named = (s) => s.id === record.id || (s.kind === record.kind && !s.wrappedVmk)
-      if (record?.wrappedVmk) slots = [...slots.filter((s) => s.id !== record.id), record]
-      else if (record && !slots.some(named)) slots = [...slots, record]
+      if (record) slots = placeSlot(slots, record).slots
       const next = {
         ...before,
         v: VAULT_VERSION,
@@ -453,9 +459,9 @@ export function createVaultManager(storage) {
   function addSlot(slotOpts) {
     if (!envelope || !vmk) throw new Error('Vault is locked')
     const record = vmk.read((keyBuf) => buildSlotRecord(keyBuf, slotOpts))
-    const slots = [...(envelope.slots || []).filter((s) => s.id !== record.id), record]
+    const { slots, slot } = placeSlot(envelope.slots || [], record)
     saveEnvelope({ ...envelope, slots })
-    return publicSlotView(record)
+    return publicSlotView(slot)
   }
 
   function removeSlot(slotId, { force = false } = {}) {

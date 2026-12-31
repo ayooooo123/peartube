@@ -5,18 +5,25 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeSet, HashMap};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::future::poll_fn;
+use std::path::Path;
+use std::pin::{Pin, pin};
+use std::rc::Rc;
+use std::task::Poll;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use futures_util::future::select;
 use gpui_kit::{ImageFormat, SharedString};
 use peartube::external_api::{
     CatalogTitleDetail, ExternalCandidate, ExternalSaveRequest, ExternalSearchResult,
     PlayTargetMeta,
 };
+use peartube::personal_files::{AccountCopy, load_file, normalize_ts_ms, remove_sealed, save_file, unchanged};
 use peartube::settings::Settings;
 pub use peartube::tv_music::{TvMusicPlayer, TvTrackItem};
-use peartube::worker::{AccountStorage, DATA_DIR, Entry, IdentityInfo};
+use peartube::worker::{AccountMergePlan, AccountState, AccountStorage, Entry, IdentityInfo, VaultStatus};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 pub const KEEP_SECRET: &str = "__KEEP__";
 
@@ -339,6 +346,12 @@ impl TvLink {
                 "The account data on this Mac can't be read. PearTube changes nothing until it can be read again.",
             )),
         }
+    }
+
+    /// The same, with the other account that is on this Mac (`other_account_note`) if this one cannot be read.
+    pub fn notice_with(self, other_account: Option<&'static str>) -> Option<(&'static str, &'static str)> {
+        let (headline, detail) = self.notice()?;
+        Some((headline, other_account.filter(|_| self == TvLink::Unreadable).unwrap_or(detail)))
     }
 
     /// Linking writes an account, so it is off while an unreadable one may be there.
@@ -673,22 +686,202 @@ pub struct TvWatchProgress {
     pub updated_at: u64,
 }
 
-pub fn load_watch_history() -> HashMap<String, TvWatchProgress> {
-    std::fs::read(DATA_DIR.join("watch-history.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+pub fn load_watch_history(dir: &Path) -> HashMap<String, TvWatchProgress> {
+    let mut history: HashMap<String, TvWatchProgress> = load_file(&dir.join("watch-history.json")).unwrap_or_default();
+    // Older versions wrote seconds.
+    history.values_mut().for_each(|w| w.updated_at = normalize_ts_ms(w.updated_at));
+    history
 }
 
-pub fn save_watch_history(map: &HashMap<String, TvWatchProgress>) {
-    let file = DATA_DIR.join("watch-history.json");
-    let tmp = file.with_extension("json.tmp");
-    let _ = std::fs::create_dir_all(&*DATA_DIR);
-    if let Ok(bytes) = serde_json::to_vec(map)
-        && std::fs::write(&tmp, bytes).is_ok()
-    {
-        let _ = std::fs::rename(&tmp, &file);
+/// Takes out the rows that the merge plan removes. `sent` is the history that the plan was made for.
+pub fn remove_watched(history: &mut HashMap<String, TvWatchProgress>, removed: &[String], sent: &Value) -> bool {
+    let before = history.len();
+    history.retain(|_, w| !removed.contains(&w.entry_key) || !unchanged(sent, &w.entry_key, w.updated_at));
+    history.len() != before
+}
+
+/// The history row of a film that plays now. One that is not in the library has its id as the key: the account refuses
+/// an empty key, and `ext:` keys hold the token of one stream.
+pub fn watch_row(entry: &Entry, position_ms: u64, duration_ms: u64, updated_at: u64) -> TvWatchProgress {
+    let in_library = !entry.key.is_empty() && !entry.key.starts_with("ext:");
+    TvWatchProgress {
+        entry_key: if in_library { entry.key.clone() } else { entry.id.clone() },
+        id: if entry.id.is_empty() { entry.key.clone() } else { entry.id.clone() },
+        position_ms,
+        duration_ms,
+        updated_at,
     }
+}
+
+/// The time of the history row of `entry`.
+pub fn row_time(history: &HashMap<String, TvWatchProgress>, entry: &Entry) -> Option<u64> {
+    history.get(&watch_row(entry, 0, 0, 0).id).map(|w| w.updated_at)
+}
+
+/// The time for a new row: later than the one that it replaces, and than the newest Clear History. The clock of
+/// another device can be ahead.
+pub fn next_row_time(now: u64, cleared_at: u64, row: Option<u64>) -> u64 {
+    now.max(cleared_at.max(row.unwrap_or(0)) + 1)
+}
+
+/// Adds the rows of the account that are newer. Returns whether there were any.
+pub fn add_account_history(history: &mut HashMap<String, TvWatchProgress>, rows: &HashMap<String, Value>) -> bool {
+    let mut changed = false;
+    for (id_key, val) in rows {
+        let key = val.get("key").and_then(Value::as_str).unwrap_or(id_key.as_str()).to_string();
+        let id = val.get("id").and_then(Value::as_str).unwrap_or(key.as_str()).to_string();
+        let pos = val.get("positionMs").and_then(Value::as_u64).unwrap_or(0);
+        let dur = val.get("durationMs").and_then(Value::as_u64).unwrap_or(0);
+        let upd = val.get("updatedAt").and_then(Value::as_u64).unwrap_or(0);
+        if dur > 0 && upd > history.get(&id).map_or(0, |w| w.updated_at) {
+            history.insert(id.clone(), TvWatchProgress { entry_key: key, id, position_ms: pos, duration_ms: dur, updated_at: upd });
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Writes the plain file. With a vault the history lives in memory and in the account, and what the file still holds
+/// from before stays until `remove_sealed_history`.
+pub fn save_watch_history(dir: &Path, map: &HashMap<String, TvWatchProgress>, vault: &VaultStatus) {
+    if !vault.configured {
+        let _ = save_file(&dir.join("watch-history.json"), map);
+    }
+}
+
+/// The vault to assume until the engine answers: a vault on the disk is locked at first.
+pub fn vault_at_start(storage: AccountStorage) -> VaultStatus {
+    let on_disk = storage != AccountStorage::Absent;
+    VaultStatus { configured: on_disk, locked: on_disk, ..Default::default() }
+}
+
+/// Whether a position that was watched here is sent to the account. With a vault the account is its only home: while
+/// the vault is locked, the engine seals the row and adds it after the unlock.
+pub fn sends_history(link: TvLink, vault: &VaultStatus) -> bool {
+    vault.configured || link == TvLink::Linked
+}
+
+/// How often a position is saved. The account gets one every 10 seconds, as in the desktop app.
+pub fn save_every(link: TvLink, vault: &VaultStatus) -> Duration {
+    Duration::from_secs(if sends_history(link, vault) { 10 } else { 5 })
+}
+
+/// The position of the last save, the place where the film resumes, and where the player was when it was sent there.
+#[derive(Default)]
+pub struct FilmSaves {
+    saved: u64,
+    resume: u64,
+    sent_from: u64,
+}
+
+impl FilmSaves {
+    pub fn start(at: u64) -> Self {
+        FilmSaves { saved: at, resume: at, sent_from: 0 }
+    }
+
+    pub fn person_seeked(&mut self) {
+        self.resume = 0;
+    }
+
+    /// The player was at `position` when it was told to go where the film resumes.
+    pub fn seek_sent(&mut self, position: u64) {
+        self.sent_from = position;
+    }
+
+    /// The account was read: the row of the film had the time `before`, and has the time `now`. If another device
+    /// changed it, `position` is older than that change, and only a move from there is saved. The engine can't tell:
+    /// it lets the last write win, whatever time the row has.
+    pub fn account_read(&mut self, before: Option<u64>, now: Option<u64>, position: u64) {
+        if before != now {
+            self.saved = if self.arrived(position) { position } else { self.resume };
+        }
+    }
+
+    /// Whether to save `position`: the film moved, and it is where it resumes.
+    pub fn is_new(&mut self, position: u64) -> bool {
+        self.arrived(position) && position != std::mem::replace(&mut self.saved, position)
+    }
+
+    /// Whether the film is where it resumes, and not still where the seek was sent from. If that seek failed, the
+    /// film plays on from there, and counts as arrived after 10 seconds of it.
+    fn arrived(&self, position: u64) -> bool {
+        let near = position + 2_000 >= self.resume && position != self.sent_from;
+        self.resume == 0 || near || position >= self.sent_from + 10_000
+    }
+}
+
+/// Runs `open`, which opens another account, once every save for this one has an answer. A save does not say which
+/// account it is for, so one that still waits at the `limit` could reach the other account. Then `open` does not run,
+/// and the saves that wait come back.
+pub async fn open_after_saves<S: Future<Output = ()> + Unpin>(
+    mut saves: Vec<S>,
+    limit: impl Future<Output = ()>,
+    open: impl AsyncFnOnce(),
+) -> Vec<S> {
+    let answered = poll_fn(|cx| {
+        saves.retain_mut(|save| Pin::new(save).poll(cx).is_pending());
+        if saves.is_empty() { Poll::Ready(()) } else { Poll::Pending }
+    });
+    select(answered, pin!(limit)).await;
+    if saves.is_empty() {
+        open().await;
+    }
+    saves
+}
+
+/// The account rows, by `entry_key`, whose newest position is not in the account, with its time. Clips can share an id.
+#[derive(Default)]
+pub struct Unsaved(HashMap<String, u64>);
+
+impl Unsaved {
+    pub fn sent(&mut self, row: &TvWatchProgress) {
+        self.0.insert(row.entry_key.clone(), row.updated_at);
+    }
+
+    /// The answers can come in another order than the saves, so one for an older position changes nothing.
+    pub fn saved(&mut self, row: &TvWatchProgress) {
+        self.0.retain(|key, newest| *key != row.entry_key || *newest != row.updated_at);
+    }
+
+    /// Whether another account may open, now that every save has an answer. What is left here failed. That refuses
+    /// once: the person then knows, and the next try goes on without it.
+    pub fn may_switch(&mut self) -> bool {
+        std::mem::take(&mut self.0).is_empty()
+    }
+}
+
+/// Whether another account opens now: as long as a clone of the inner value is held.
+#[derive(Default)]
+pub struct AccountSwitch(pub Rc<()>);
+
+impl AccountSwitch {
+    pub fn begin(&self) -> Option<Rc<()>> {
+        (!self.running()).then(|| self.0.clone())
+    }
+
+    pub fn running(&self) -> bool {
+        Rc::strong_count(&self.0) > 1
+    }
+}
+
+/// The history to go on with when the vault is gone: only what the plain file holds. The next save would write the
+/// rows of the vault there.
+pub fn without_vault(dir: &Path, before: &VaultStatus, now: &VaultStatus) -> Option<HashMap<String, TvWatchProgress>> {
+    (before.configured && !now.configured).then(|| load_watch_history(dir))
+}
+
+/// Starts a film in the player: `stop` ends the film before, and `name` says which film plays now. In this order,
+/// because the stop also forgets which film played.
+pub fn switch_film<T>(player: &mut T, stop: impl FnOnce(&mut T), name: impl FnOnce(&mut T)) {
+    stop(player);
+    name(player);
+}
+
+/// Takes the rows that the account was read to hold, or to have removed, out of the plain file. `sent` is the history
+/// that the plan was made for.
+pub fn remove_sealed_history(dir: &Path, state: Option<&AccountState>, plan: &AccountMergePlan, sent: &Value) {
+    let state = AccountState { raw: state.map(|s| s.raw.clone()).unwrap_or_default(), ..Default::default() };
+    remove_sealed(dir, &AccountCopy::read(state, plan, &json!({ "watchHistory": sent })));
 }
 
 pub fn now_epoch_ms() -> u64 {
@@ -777,7 +970,428 @@ pub fn matches_query_words(haystack: &str, query: &str) -> bool {
 mod tests {
     use super::*;
     use peartube::worker::ReceiverInfo;
-    use serde_json::json;
+
+    #[test]
+    fn a_removal_takes_out_only_the_rows_that_the_plan_knew() {
+        let v050 = include_bytes!("../tests/fixtures/v0.5.0/watch-history.json");
+        let dir = crate::test_files::TestDir::with("watch-history.json", v050);
+        let mut history = load_watch_history(&dir.0);
+        let sent: Value = history
+            .values()
+            .map(|w| (w.entry_key.clone(), json!({ "updatedAt": w.updated_at })))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+        let removed: Vec<String> = history.values().map(|w| w.entry_key.clone()).collect();
+        history.get_mut("old-film").expect("row").updated_at += 1;
+
+        assert!(remove_watched(&mut history, &removed, &sent));
+        save_watch_history(&dir.0, &history, &VaultStatus::default());
+
+        assert_eq!(load_watch_history(&dir.0).into_keys().collect::<Vec<_>>(), ["old-film"]);
+    }
+
+    fn vault(locked: bool) -> VaultStatus {
+        VaultStatus { configured: true, locked, ..Default::default() }
+    }
+
+    fn account_row(key: &str, updated_at: u64) -> Value {
+        json!({ "key": key, "id": key, "positionMs": 5000, "durationMs": 60000, "updatedAt": updated_at })
+    }
+
+    fn account_with(rows: &[(&str, u64)]) -> AccountState {
+        AccountState {
+            watch_history: rows.iter().map(|(key, at)| (key.to_string(), account_row(key, *at))).collect(),
+            raw: rows
+                .iter()
+                .map(|(key, at)| (format!("watch:{key}"), json!({ "value": account_row(key, *at) })))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// A plain file from before the vault, with the rows `one` and `two`.
+    fn old_file() -> crate::test_files::TestDir {
+        let row = |key: &str| {
+            json!({ "entryKey": key, "id": key, "positionMs": 5000, "durationMs": 60000, "updatedAt": 1_760_000_000_000u64 })
+        };
+        let rows = json!({ "one": row("one"), "two": row("two") }).to_string();
+        crate::test_files::TestDir::with("watch-history.json", rows.as_bytes())
+    }
+
+    fn plain_rows(dir: &Path) -> Vec<String> {
+        let mut rows: Vec<String> = load_watch_history(dir).into_keys().collect();
+        rows.sort();
+        rows
+    }
+
+    #[test]
+    fn account_history_is_written_only_without_a_vault() {
+        for (vault, plain) in [(vault(false), false), (VaultStatus::default(), true)] {
+            let dir = crate::test_files::TestDir::new();
+            let mut history = HashMap::new();
+            assert!(add_account_history(&mut history, &account_with(&[("one", 1_760_000_000_000)]).watch_history));
+            save_watch_history(&dir.0, &history, &vault);
+
+            assert!(history.contains_key("one"), "the row is shown");
+            assert_eq!(dir.0.join("watch-history.json").exists(), plain, "vault: {}", vault.configured);
+        }
+    }
+
+    #[test]
+    fn a_position_is_written_only_without_a_vault() {
+        let entry = Entry { key: "one".into(), id: "one".into(), ..Default::default() };
+        for (vault, plain) in [(vault(false), false), (vault(true), false), (VaultStatus::default(), true)] {
+            let dir = crate::test_files::TestDir::new();
+            let row = watch_row(&entry, 5000, 60000, 1_760_000_000_000);
+            save_watch_history(&dir.0, &HashMap::from([(row.id.clone(), row)]), &vault);
+
+            let case = (vault.configured, vault.locked);
+            assert_eq!(dir.0.join("watch-history.json").exists(), plain, "configured, locked: {case:?}");
+        }
+    }
+
+    #[test]
+    fn a_vault_on_the_disk_counts_before_the_engine_answers() {
+        for storage in [AccountStorage::Present, AccountStorage::Unreadable] {
+            let dir = old_file();
+            save_watch_history(&dir.0, &HashMap::new(), &vault_at_start(storage));
+            assert_eq!(plain_rows(&dir.0), ["one", "two"], "{storage:?}");
+        }
+        assert!(!vault_at_start(AccountStorage::Absent).configured);
+    }
+
+    #[test]
+    fn with_a_vault_every_position_goes_to_the_account() {
+        for link in [TvLink::Linked, TvLink::Unlinked] {
+            assert!(sends_history(link, &vault(false)), "unlocked, {link:?}");
+            assert!(sends_history(link, &vault(true)), "the engine seals it until the unlock, {link:?}");
+        }
+        assert!(sends_history(TvLink::Linked, &VaultStatus::default()));
+        assert!(!sends_history(TvLink::Unlinked, &VaultStatus::default()));
+    }
+
+    #[test]
+    fn a_film_without_a_library_key_has_a_key_for_the_account() {
+        // The key of a film from the network is the token of one stream.
+        for key in ["", "ext:token-1"] {
+            let entry = Entry { key: key.into(), id: "imdb:tt0000001".into(), ..Default::default() };
+            let row = watch_row(&entry, 5000, 60000, 1);
+            assert_eq!((row.entry_key.as_str(), row.id.as_str()), ("imdb:tt0000001", "imdb:tt0000001"), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn the_film_that_starts_is_named_and_the_one_before_is_not() {
+        // What the player knows of its film: the library entry, and the title of a cast.
+        type Named = (Option<&'static str>, Option<&'static str>);
+        let mut player: Named = (None, None);
+        for film in [(Some("one"), None), (Some("two"), None), (None, Some("cast")), (None, None), (Some("three"), None)] {
+            switch_film(&mut player, |p| *p = (None, None), |p| *p = film);
+            assert_eq!(player, film);
+        }
+    }
+
+    #[test]
+    fn the_account_gets_at_most_one_position_every_10_seconds() {
+        for (link, vault, seconds) in [
+            (TvLink::Linked, VaultStatus::default(), 10),
+            (TvLink::Unlinked, vault(false), 10),
+            (TvLink::Linked, vault(true), 10),
+            (TvLink::Unlinked, VaultStatus::default(), 5),
+        ] {
+            assert_eq!(save_every(link, &vault).as_secs(), seconds, "{link:?}, vault: {}", vault.configured);
+        }
+    }
+
+    #[test]
+    fn a_film_that_does_not_move_is_not_saved_again() {
+        let mut film = FilmSaves::start(0);
+        let ticks = [0, 5_000, 10_000, 12_000, 12_000, 12_000, 8_000, 8_000];
+        let saved: Vec<u64> = ticks.into_iter().filter(|at| film.is_new(*at)).collect();
+        assert_eq!(saved, [5_000, 10_000, 12_000, 8_000], "a seek while paused counts");
+    }
+
+    #[test]
+    fn the_place_where_a_film_resumes_is_not_replaced_before_the_player_gets_there() {
+        let saved = |ticks: &[u64]| -> Vec<u64> {
+            let mut film = FilmSaves::start(600_000);
+            ticks.iter().copied().filter(|at| film.is_new(*at)).collect()
+        };
+        assert_eq!(saved(&[0, 0, 0, 0, 0, 0]), [0u64; 0], "the player still says 0");
+        assert_eq!(saved(&[0, 0, 603_000, 608_000]), [603_000, 608_000], "it got there");
+        assert_eq!(saved(&[600_000, 0, 603_000]), [603_000], "it says the place before it gets there");
+        assert_eq!(saved(&[0, 5_000, 10_000, 15_000]), [10_000, 15_000], "the seek failed, and the film plays on");
+
+        let mut film = FilmSaves::start(600_000);
+        assert!(!film.is_new(0));
+        film.person_seeked();
+        assert!(film.is_new(3_000), "the person chose another place");
+    }
+
+    #[test]
+    fn the_position_from_before_the_resume_seek_is_not_saved() {
+        let mut film = FilmSaves::start(600_000);
+        film.seek_sent(10_000);
+        assert!(!film.is_new(10_000), "the save of the same tick");
+        assert!(!film.is_new(19_000), "the player did not get there yet");
+        assert!(film.is_new(20_000), "the seek failed, and the film plays on");
+    }
+
+    #[test]
+    fn a_paused_film_does_not_replace_what_another_device_did_later() {
+        let entry = Entry { key: "one".into(), id: "one".into(), ..Default::default() };
+        let start = || {
+            let mut film = FilmSaves::start(0);
+            assert!(film.is_new(20_000));
+            (film, HashMap::from([("one".to_string(), watch_row(&entry, 20_000, 60_000, 1_000))]))
+        };
+
+        let (mut film, mut history) = start();
+        let before = row_time(&history, &entry);
+        assert!(add_account_history(&mut history, &account_with(&[("one", 9_000)]).watch_history));
+        film.account_read(before, row_time(&history, &entry), 21_000);
+        assert!(!film.is_new(21_000), "it was paused before the other device went on");
+        assert!(film.is_new(22_000), "it plays on here");
+
+        let (mut film, mut history) = start();
+        let before = row_time(&history, &entry);
+        history.clear();
+        film.account_read(before, row_time(&history, &entry), 21_000);
+        assert!(!film.is_new(21_000), "another device removed it");
+
+        let (mut film, mut history) = start();
+        let before = row_time(&history, &entry);
+        add_account_history(&mut history, &account_with(&[("two", 9_000)]).watch_history);
+        film.account_read(before, row_time(&history, &entry), 21_000);
+        assert!(film.is_new(21_000), "only another film changed");
+
+        let mut film = FilmSaves::start(600_000);
+        film.account_read(None, Some(9_000), 0);
+        assert!(!film.is_new(600_000), "it only got to where it resumes");
+    }
+
+    #[test]
+    fn a_film_paused_after_a_failed_resume_does_not_replace_what_another_device_did_later() {
+        let mut film = FilmSaves::start(600_000);
+        film.seek_sent(0);
+        assert!(film.is_new(20_000), "the seek failed, and the film plays on");
+        film.account_read(Some(1_000), Some(9_000), 20_000);
+        assert!(!film.is_new(20_000), "it was paused before the other device went on");
+        assert!(film.is_new(21_000), "it plays on here");
+    }
+
+    #[test]
+    fn the_tick_that_sends_the_resume_seek_saves_nothing() {
+        let mut film = FilmSaves::start(6_000);
+        film.seek_sent(5_000);
+        assert!(!film.is_new(5_000), "it is near the place, but from before the seek");
+        assert!(film.is_new(7_000), "it got there");
+        film.person_seeked();
+        assert!(film.is_new(5_000), "the person went back");
+    }
+
+    #[test]
+    fn a_new_row_is_later_than_the_one_it_replaces() {
+        assert_eq!(next_row_time(5_000, 0, None), 5_000);
+        assert_eq!(next_row_time(5_000, 7_000, Some(1_000)), 7_001);
+        assert_eq!(next_row_time(5_000, 0, Some(9_000)), 9_001, "the clock of the other device is ahead");
+    }
+
+    #[test]
+    fn the_saves_for_the_old_account_end_before_the_next_one_opens() {
+        let log = std::cell::RefCell::new(Vec::new());
+        let save = |name: &'static str, mut turns: u32| {
+            let log = &log;
+            Box::pin(async move {
+                std::future::poll_fn(|cx| {
+                    if turns == 0 {
+                        return std::task::Poll::Ready(());
+                    }
+                    turns -= 1;
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                })
+                .await;
+                log.borrow_mut().push(name);
+            })
+        };
+        let saves = vec![save("slow", 3), save("quick", 1)];
+        let open = async || log.borrow_mut().push("next account");
+        assert!(futures_executor::block_on(open_after_saves(saves, std::future::pending(), open)).is_empty());
+        assert_eq!(*log.borrow(), ["quick", "slow", "next account"]);
+    }
+
+    #[test]
+    fn a_save_without_an_answer_keeps_the_account_open_and_a_second_try_links() {
+        let settings = std::cell::RefCell::new(Settings { tracker: "channel-a".into(), ..Default::default() });
+        let steps = std::cell::RefCell::new(Vec::new());
+        // What a link does, in its order: an invite code works once.
+        let link = async || {
+            steps.borrow_mut().push("code used");
+            let next = prepare_post_pair_settings(&settings.borrow(), "channel-b");
+            *settings.borrow_mut() = next;
+            steps.borrow_mut().push("account opened");
+        };
+        let (answer, answered) = futures_channel::oneshot::channel::<()>();
+        let save = Box::pin(async move {
+            let _ = answered.await;
+        });
+
+        let limit = std::future::ready(());
+        let left = futures_executor::block_on(open_after_saves(vec![save], limit, async || link().await));
+        assert_eq!((steps.borrow().len(), settings.borrow().tracker.as_str()), (0, "channel-a"), "nothing of the link is done");
+        assert_eq!(left.len(), 1, "the next try waits for the same save");
+
+        answer.send(()).expect("the save still waits for its answer");
+        let left = futures_executor::block_on(open_after_saves(left, std::future::pending(), async || link().await));
+        assert!(left.is_empty());
+        assert_eq!(*steps.borrow(), ["code used", "account opened"]);
+        assert_eq!(settings.borrow().tracker, "channel-b");
+    }
+
+    fn position(key: &str, id: &str, at: u64) -> TvWatchProgress {
+        watch_row(&Entry { key: key.into(), id: id.into(), ..Default::default() }, 5_000, 60_000, at)
+    }
+
+    // A save that fails is one that was sent and is never reported as saved.
+    #[test]
+    fn a_failed_save_refuses_the_other_account_once() {
+        let mut unsaved = Unsaved::default();
+        assert!(unsaved.may_switch(), "nothing was sent");
+        unsaved.sent(&position("one", "one", 1_000));
+        assert!(!unsaved.may_switch(), "it failed");
+        assert!(unsaved.may_switch(), "the person goes on without it");
+    }
+
+    #[test]
+    fn only_the_newest_save_of_a_film_counts() {
+        let mut unsaved = Unsaved::default();
+        unsaved.sent(&position("one", "one", 1_000));
+        unsaved.sent(&position("one", "one", 2_000));
+        unsaved.saved(&position("one", "one", 1_000));
+        assert!(!unsaved.may_switch(), "the older one was saved, the newest failed");
+
+        unsaved.sent(&position("one", "one", 3_000));
+        unsaved.sent(&position("one", "one", 4_000));
+        unsaved.saved(&position("one", "one", 4_000));
+        assert!(unsaved.may_switch(), "the older one failed, the newest was saved");
+    }
+
+    #[test]
+    fn the_save_of_another_film_does_not_make_up_for_a_failed_one() {
+        let mut unsaved = Unsaved::default();
+        unsaved.sent(&position("one", "one", 1_000));
+        unsaved.sent(&position("two", "two", 1_000));
+        unsaved.saved(&position("two", "two", 1_000));
+        assert!(!unsaved.may_switch());
+    }
+
+    #[test]
+    fn two_clips_with_one_id_are_saved_apart() {
+        let mut unsaved = Unsaved::default();
+        unsaved.sent(&position("clip-a", "film", 1_000));
+        unsaved.sent(&position("clip-b", "film", 2_000));
+        unsaved.saved(&position("clip-b", "film", 2_000));
+        assert!(!unsaved.may_switch(), "clip-a has its own row in the account, and that save failed");
+
+        unsaved.sent(&position("clip-a", "film", 3_000));
+        unsaved.sent(&position("clip-b", "film", 4_000));
+        unsaved.saved(&position("clip-a", "film", 3_000));
+        unsaved.saved(&position("clip-b", "film", 4_000));
+        assert!(unsaved.may_switch(), "both were saved");
+    }
+
+    #[test]
+    fn no_film_starts_until_the_other_account_is_open() {
+        let switch = AccountSwitch::default();
+        assert!(!switch.running());
+        let waits = switch.begin().expect("no other switch runs");
+        assert!(switch.running(), "it waits for the saves");
+        assert!(switch.begin().is_none(), "one at a time");
+        let opens = switch.0.clone();
+        drop(waits);
+        assert!(switch.running(), "the account opens");
+        drop(opens);
+        assert!(!switch.running(), "it ended or failed");
+        assert!(switch.begin().is_some());
+    }
+
+    #[test]
+    fn the_history_of_a_vault_stays_out_of_the_plain_file_of_the_next_account() {
+        let dir = old_file();
+        let mut history = load_watch_history(&dir.0);
+        add_account_history(&mut history, &account_with(&[("three", 1_760_000_000_500)]).watch_history);
+
+        let none = VaultStatus::default();
+        assert!(without_vault(&dir.0, &vault(false), &vault(true)).is_none(), "a lock is no other account");
+        assert!(without_vault(&dir.0, &none, &vault(false)).is_none(), "a new vault has the same history");
+        if let Some(left) = without_vault(&dir.0, &vault(false), &none) {
+            history = left;
+        }
+        add_account_history(&mut history, &account_with(&[("four", 1_760_000_000_600)]).watch_history);
+        save_watch_history(&dir.0, &history, &none);
+        assert_eq!(plain_rows(&dir.0), ["four", "one", "two"]);
+    }
+
+    #[test]
+    fn old_plain_rows_that_the_account_does_not_hold_survive() {
+        let dir = old_file();
+        let before = std::fs::read(dir.0.join("watch-history.json")).expect("read");
+        let mut history = load_watch_history(&dir.0);
+        let sent = json!({ "one": { "updatedAt": 1_760_000_000_000u64 }, "two": { "updatedAt": 1_760_000_000_000u64 } });
+        // The account holds another film, and an older position of `one`.
+        let state = account_with(&[("three", 1_760_000_000_500), ("one", 1_750_000_000_000)]);
+
+        assert!(add_account_history(&mut history, &state.watch_history));
+        save_watch_history(&dir.0, &history, &vault(false));
+        remove_sealed_history(&dir.0, Some(&state), &AccountMergePlan::default(), &sent);
+        // An account that could not be read shows nothing.
+        remove_sealed_history(&dir.0, None, &AccountMergePlan::default(), &sent);
+
+        assert_eq!(plain_rows(&dir.0), ["one", "two"]);
+        assert_eq!(std::fs::read(dir.0.join("watch-history.json")).expect("read"), before, "the file is untouched");
+    }
+
+    #[test]
+    fn an_old_plain_row_survives_an_account_row_that_is_not_shown() {
+        const AT: u64 = 1_760_000_000_000;
+        let row = json!({ "entryKey": "one", "id": "one", "positionMs": 20_000, "durationMs": 60_000, "updatedAt": AT });
+        let dir = crate::test_files::TestDir::with("watch-history.json", json!({ "one": row }).to_string().as_bytes());
+        let empty = json!({ "key": "one", "id": "one", "positionMs": 0, "durationMs": 0, "updatedAt": AT });
+        let mut state = AccountState::default();
+        state.watch_history.insert("one".into(), empty.clone());
+        state.raw.insert("watch:one".into(), json!({ "value": empty }));
+
+        assert!(!add_account_history(&mut load_watch_history(&dir.0), &state.watch_history), "not shown");
+        let sent = json!({ "one": { "updatedAt": AT } });
+        remove_sealed_history(&dir.0, Some(&state), &AccountMergePlan::default(), &sent);
+
+        assert_eq!(load_watch_history(&dir.0).get("one").map(|w| w.position_ms), Some(20_000));
+    }
+
+    #[test]
+    fn an_old_plain_row_leaves_once_the_account_holds_it_or_removed_it() {
+        let sent = json!({ "one": { "updatedAt": 1_760_000_000_000u64 }, "two": { "updatedAt": 1_760_000_000_000u64 } });
+
+        let dir = old_file();
+        let state = account_with(&[("one", 1_760_000_000_000)]);
+        remove_sealed_history(&dir.0, Some(&state), &AccountMergePlan::default(), &sent);
+        assert_eq!(plain_rows(&dir.0), ["two"], "held");
+
+        let dir = old_file();
+        let mut plan = AccountMergePlan::default();
+        plan.watch_history.remove = vec!["one".into()];
+        remove_sealed_history(&dir.0, Some(&AccountState::default()), &plan, &sent);
+        assert_eq!(plain_rows(&dir.0), ["two"], "removed on another device");
+    }
+
+    #[test]
+    fn a_history_file_that_fails_to_load_is_kept() {
+        let v050 = include_bytes!("../tests/fixtures/v0.5.0/watch-history.json");
+        crate::test_files::check_failed_loads("watch-history.json", v050, |dir| {
+            save_watch_history(dir, &load_watch_history(dir), &VaultStatus::default());
+        });
+    }
 
     #[test]
     fn receiver_info_deserializes_with_and_without_api_url() {
@@ -1003,7 +1617,12 @@ mod tests {
         for (link, says) in [(TvLink::Lost, "must be linked again"), (TvLink::Unreadable, "can't be read")] {
             let (headline, detail) = link.notice().expect("a notice");
             assert!(headline.contains(says) && detail.contains(says), "{link:?}: {headline} / {detail}");
+            let shown = link.notice_with(Some("both folders"));
+            let expected = if link == TvLink::Unreadable { "both folders" } else { detail };
+            assert_eq!(shown, Some((headline, expected)), "{link:?}");
+            assert_eq!(link.notice_with(None), link.notice(), "{link:?}");
         }
+        assert_eq!(TvLink::Linked.notice_with(Some("both folders")), None);
     }
 
     #[test]

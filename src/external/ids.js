@@ -58,9 +58,15 @@ export function parseCanonicalId(req) {
     id: str(lower, ID) ? lower : '',
     imdbId: '',
     type: req.type === 'series' ? 'series' : 'movie',
-    season: Number.isInteger(Number(req.season)) ? Number(req.season) : null,
-    episode: Number.isInteger(Number(req.episode)) ? Number(req.episode) : null
+    season: intField(req.season),
+    episode: intField(req.episode)
   }
+}
+
+// JSON `null` / `''` mean "not given", not 0.
+function intField(v) {
+  if (v === null || v === undefined || v === '') return null
+  return Number.isInteger(Number(v)) ? Number(v) : null
 }
 
 export function formatAcquireTitle(req, parsed) {

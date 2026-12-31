@@ -12,14 +12,15 @@ import { SEARCH } from '../spec/protocols.js'
 import { openChannel, serveChannel } from './control-channel.js'
 import { describeEntry, formatWatchUri } from './protocol.js'
 import { diversityBucketForAddress } from './private-overlay.js'
-import { MAX_URI, checkHit, fold, holdersIn, newRun, validId, words } from './search-query.js'
+import { MAX_URI, answerOrder, checkHit, holdersIn, newRun, validId } from './search-query.js'
+import { fold, rankTitle, words } from './search-rank.js'
 
 export const SEARCH_TOPIC = hypercoreCrypto.hash(b4a.from('peartube/search/v2/0'))
 const MAX_HITS = 20
 const ASK_CONNECTED = 16 // peers already connected that one search asks
 const ASK_TOPIC = 4 // relays from the topic that one search asks
 const PER_BUCKET = 2 // of those, at most this many from one /24 (IPv6 /48)
-const COLLECT_MS = 2000 // a search returns once asks answer, and no later than this; later answers push an update
+const COLLECT_MS = 2000 // a search returns at the first hits, or once asks answer, and no later than this
 const ASK_TIMEOUT_MS = 3000
 const IDLE_MS = 60_000 // after the last search the lookup ends and search-only connections close
 const KEEP_RUNS = 8
@@ -153,9 +154,7 @@ export function createGlobalSearch({
     if (!ws.length && !mid) throw new Error('bad query')
     const limit = Math.min(MAX_HITS, Math.max(1, Number(msg.limit) || MAX_HITS))
     const hits = []
-    for (const { entry, text } of await offered()) {
-      if (mid && entry.id !== mid && !entry.id.startsWith(mid + ':')) continue
-      if (!ws.every((w) => text.includes(w))) continue
+    for (const entry of answerOrder(await offered(), ws, mid)) {
       const uri = formatWatchUri(entry)
       if (b4a.byteLength(uri) <= MAX_URI) {
         allowCoreOnConn?.(control.conn, entry.blobs)
@@ -229,10 +228,13 @@ export function createGlobalSearch({
 
   // ---- asking (any node) ----
 
+  // The id asked for first, then the title that answers the words best (src/search-rank.js rankTitle), then the
+  // most relays.
   function rows(run, limit) {
     const out = [...run.rows.values()].sort(
       (a, b) =>
         b.exact - a.exact ||
+        b.rank - a.rank ||
         b.relays.size - a.relays.size ||
         (a.entry.title > b.entry.title) - (a.entry.title < b.entry.title)
     )
@@ -292,7 +294,7 @@ export function createGlobalSearch({
     if (!hex || conn.destroyed || run.asked.has(hex) || isRefused(conn)) return null
     let bucket = ''
     if (fromTopic) {
-      if (run.topicAsked >= run.topicBudget) return null
+      if (run.topicAsked >= run.topicBudget + (run.late ? ASK_TOPIC : 0)) return null
       const raw = conn.rawStream
       bucket = diversityBucketForAddress(raw?.remoteHost, raw?.remotePort, true) || hex
       if ((run.buckets.get(bucket) || 0) >= PER_BUCKET) return null
@@ -317,7 +319,8 @@ export function createGlobalSearch({
       const key = `search/${entry.blobs}:${b.blockOffset}:${b.blockLength}:${b.byteOffset}:${b.byteLength}`
       let row = run.rows.get(key)
       if (!row) {
-        row = { key, entry, relays: new Set(), exact: run.mid && entry.id === run.mid ? 1 : 0 }
+        const exact = run.mid && entry.id === run.mid ? 1 : 0
+        row = { key, entry, relays: new Set(), exact, rank: rankTitle(entry.title, run.ws) }
         run.rows.set(key, row)
       }
       // Newest last: a cast link names the relays that answered most recently.
@@ -417,14 +420,16 @@ export function createGlobalSearch({
     if (prev) wake(prev)
   }
 
-  // Waits until every in-flight ask finishes and at least one relay answered, capped at COLLECT_MS.
+  // Waits until a relay answers with hits, or every in-flight ask finishes and at least one relay answered (with hits
+  // when `waitForHits`), capped at COLLECT_MS. The first hits return at once: a slow relay's answer arrives after as an
+  // update (onUpdate) instead of holding back the fast one's.
   // The timer stays ref'd while searchGlobal() is awaited so Node does not exit mid-wait; close() wakes all runs.
   async function waitForAsks(run, waitForHits = false) {
     const deadline = Date.now() + COLLECT_MS
     while (
       !closed &&
       session &&
-      !(run.pending === 0 && run.answered > 0 && (!waitForHits || run.rows.size > 0))
+      !(run.rows.size > 0 || (run.pending === 0 && run.answered > 0 && !waitForHits))
     ) {
       const left = deadline - Date.now()
       if (left <= 0) return
@@ -442,15 +447,18 @@ export function createGlobalSearch({
     }
   }
 
+  // Asks the connected relays that `run` has not asked yet, and with `look` finds more of them.
+  function askMore(run, look = true) {
+    if (look) refreshSession()
+    askCurrentPeers(run, eligibleTopicConns())
+  }
+
   async function fallbackRefresh(run) {
-    const now = Date.now()
-    const canRefresh =
-      !closed && Boolean(session) && (!lastRefresh || now - lastRefresh >= refreshCooldownMs)
-    if (!canRefresh) return !closed && Boolean(session)
-    lastRefresh = now
+    if (closed || !session) return false
+    if (lastRefresh && Date.now() - lastRefresh < refreshCooldownMs) return true
+    lastRefresh = Date.now()
     run.topicBudget += ASK_TOPIC
-    refreshSession()
-    askCurrentPeers(run, eligibleTopicConns(now))
+    askMore(run)
     if (run.rows.size === 0) await waitForAsks(run, true)
     if (closed) throw new Error('Node is closing')
     return Boolean(session)
@@ -476,7 +484,7 @@ export function createGlobalSearch({
     runs.delete(runKey)
     // Asked again once no call waits on it, after FRESH_MS or an empty answer: a new run, which asks every peer again.
     if (!run || (!run.busy && (Date.now() - run.at > FRESH_MS || (!run.rows.size && !run.pending))))
-      run = newRun(run, { q, mid, gen, topicBudget: ASK_TOPIC })
+      run = newRun(run, { q, ws, mid, gen, topicBudget: ASK_TOPIC })
     runs.set(runKey, run)
     while (runs.size > KEEP_RUNS) runs.delete(runs.keys().next().value)
     if (!background || same(current)) current = run
@@ -543,6 +551,8 @@ export function createGlobalSearch({
 
   return {
     searchGlobal,
+    // `current`: the user's newest search. Null once its lookup ended, also when a later search goes on with that run.
+    searchRun: { current: () => (current?.gen === gen ? current : null), askMore },
     holdersOf,
     askFile,
     serve,

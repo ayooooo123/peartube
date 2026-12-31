@@ -28,11 +28,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -167,10 +169,22 @@ fun TvSourcesPickerOverlay(model: TvModel) {
     val playable = remember(result) { result?.candidates.orEmpty().filterNot { it.rejected } }
     val rejected = remember(result) { result?.candidates.orEmpty().filter { it.rejected } }
     var showRejected by remember(target) { mutableStateOf(false) }
+    val nothingFound = !searchState.busy && result != null && result.peartube.isEmpty && playable.isEmpty()
+    val lateHit = result?.peartube?.global?.firstOrNull()?.takeIf { !searchState.busy }
+    val refreshFocus = remember { FocusRequester() }
+    val lateHitFocus = remember { FocusRequester() }
+    // The empty view takes its focused button with it when it leaves: hand the focus on, or the remote loses it.
+    var emptyViewFocused by remember { mutableStateOf(false) }
+    val focusLost = !nothingFound && emptyViewFocused
+    LaunchedEffect(nothingFound) {
+        if (!focusLost) return@LaunchedEffect
+        withFrameNanos {}
+        runCatching { (if (lateHit != null) lateHitFocus else refreshFocus).requestFocus() }
+    }
 
     TvModalOverlay(
         title = "Sources · ${target.displayTitle}",
-        subtitle = "Pick a PearTube P2P copy or an external stream release.",
+        subtitle = "Choose a copy by its quality, language and where it comes from.",
         onDismiss = model::closeSourcesPicker,
         maxWidth = 920.dp,
         headerAction = {
@@ -178,6 +192,7 @@ fun TvSourcesPickerOverlay(model: TvModel) {
                 label = "Refresh",
                 busy = searchState.busy,
                 onClick = model::refreshSourcesPicker,
+                modifier = Modifier.focusRequester(refreshFocus),
             )
         },
     ) {
@@ -192,7 +207,7 @@ fun TvSourcesPickerOverlay(model: TvModel) {
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 CircularProgressIndicator(color = TvAccent, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                Text("Searching PearTube P2P & configured indexers…", color = TvInk, fontSize = 14.sp)
+                Text("Looking for copies…", color = TvInk, fontSize = 14.sp)
             }
         }
 
@@ -211,7 +226,7 @@ fun TvSourcesPickerOverlay(model: TvModel) {
         ) {
             if (result != null && !result.peartube.isEmpty) {
                 item {
-                    Text("PearTube P2P", color = TvAccent, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    Text("On PearTube", color = TvAccent, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                 }
                 items(result.peartube.library, key = { "lib_${it.key}" }) { entry ->
                     Row(
@@ -224,11 +239,7 @@ fun TvSourcesPickerOverlay(model: TvModel) {
                     ) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             Text(entry.title, color = TvInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(
-                                "${if (entry.local) "In Library" else "Peer Channel"} · ${formatBytes(entry.size)}",
-                                color = TvDim,
-                                fontSize = 13.sp,
-                            )
+                            Text(tvCopyLine(entry), color = TvDim, fontSize = 13.sp)
                         }
                         TvFocusButton("Play", primary = true, onClick = {
                             model.playPickerLibraryEntry(entry)
@@ -247,26 +258,21 @@ fun TvSourcesPickerOverlay(model: TvModel) {
                     ) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             Text(hit.title, color = TvInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("Global Relay · ${formatBytes(hit.size)}", color = TvDim, fontSize = 13.sp)
+                            Text(tvSharedLine(hit.title, hit.size, hit.relays), color = TvDim, fontSize = 13.sp)
                         }
-                        TvFocusButton("Play P2P", primary = true, onClick = { model.playExternalGlobalHit(hit) })
+                        TvFocusButton(
+                            "Play",
+                            primary = true,
+                            onClick = { model.playExternalGlobalHit(hit) },
+                            modifier = if (hit == lateHit) Modifier.focusRequester(lateHitFocus) else Modifier,
+                        )
                     }
                 }
             }
 
             if (playable.isNotEmpty()) {
                 item {
-                    val counts = result?.counts
-                    val summary = listOfNotNull(
-                        counts?.p2pMagnets?.takeIf { it > 0 }?.let { "$it P2P magnet${if (it == 1) "" else "s"}" },
-                        counts?.externalIndexers?.takeIf { it > 0 }?.let { "$it indexer" },
-                    ).joinToString(" · ")
-                    val headerText = if (summary.isNotBlank()) {
-                        "Streams & Magnets (${playable.size}) · $summary"
-                    } else {
-                        "Streams & Magnets (${playable.size})"
-                    }
-                    Text(headerText, color = TvInk, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    Text("Other versions online (${playable.size})", color = TvInk, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                 }
                 if (isGuest) {
                     item {
@@ -297,25 +303,40 @@ fun TvSourcesPickerOverlay(model: TvModel) {
                         containerColor = TvSurface,
                     )
                 }
-            } else if (!searchState.busy && result != null && result.peartube.isEmpty) {
+            } else if (nothingFound) {
                 item {
                     Column(
                         Modifier
+                            .onFocusChanged { emptyViewFocused = it.hasFocus }
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(14.dp))
                             .background(TvSurface)
                             .padding(18.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text("No playable releases found", color = TvInk, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        val looking = searchState.stillLooking
                         Text(
-                            "Embedded BitTorrent and PearTube's P2P magnet index work out of the box. Configure a Debrid provider, Indexer, or Usenet bridge in Providers for additional releases.",
+                            if (looking) "Still looking for copies…" else "No playable releases found",
+                            color = TvInk,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            if (looking) {
+                                "PearTube is still connecting to relays. This can take a few seconds after the app starts."
+                            } else {
+                                "Embedded BitTorrent and PearTube's P2P magnet index work out of the box. Configure a Debrid provider, Indexer, or Usenet bridge in Providers for additional releases."
+                            },
                             color = TvDim,
                             fontSize = 13.sp,
                         )
-                        TvFocusButton("Configure Providers", primary = true, onClick = {
-                            model.openTabFromOverlay(TvTab.Providers)
-                        })
+                        // The same buttons in both states: a swapped button drops the focus of the remote.
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            TvFocusButton("Retry", primary = true, onClick = model::refreshSourcesPicker)
+                            TvFocusButton("Configure Providers", onClick = {
+                                model.openTabFromOverlay(TvTab.Providers)
+                            })
+                        }
                     }
                 }
             }
@@ -377,9 +398,8 @@ fun TvExternalCandidateRow(
     onSaveRelay: (() -> Unit)?,
     containerColor: Color = TvCardElevated,
 ) {
-    val qualityTag = candidate.resolution.ifBlank { candidate.quality }.ifBlank {
-        if (candidate.isP2pMagnet) "P2P" else "HD"
-    }
+    val given = candidate.resolution.ifBlank { candidate.quality }
+    val qualityTag = tvReleaseQuality(given).ifEmpty { given }.ifBlank { "Video" }
     val innerTone = if (containerColor == TvSurface) TvBg.copy(alpha = 0.55f) else TvSurface
     Row(
         Modifier
@@ -389,17 +409,15 @@ fun TvExternalCandidateRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        // Stremio TV / Wholphin quality column
-        Column(
+        Box(
             modifier = Modifier
                 .width(74.dp)
                 .tvPanel(
                     RoundedCornerShape(10.dp),
                     if (candidate.cached) TvBrandSoft.copy(alpha = 0.90f) else innerTone,
                 )
-                .padding(horizontal = 8.dp, vertical = 10.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(3.dp),
+                .padding(horizontal = 8.dp, vertical = 14.dp),
+            contentAlignment = Alignment.Center,
         ) {
             Text(
                 text = qualityTag,
@@ -409,18 +427,6 @@ fun TvExternalCandidateRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                text = when {
-                    candidate.cached -> "Cached"
-                    candidate.isP2pMagnet -> "P2P"
-                    candidate.kind == "nzb" -> "Usenet"
-                    else -> "Stream"
-                },
-                color = if (candidate.cached) TvAccent else TvDim,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-            )
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Text(
@@ -429,6 +435,13 @@ fun TvExternalCandidateRow(
                 fontSize = 15.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = tvCandidateLine(candidate),
+                color = if (candidate.cached) TvAccent else TvInk,
+                fontSize = 14.sp,
+                maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -452,8 +465,6 @@ fun TvExternalCandidateRow(
             }
             val meta = listOfNotNull(
                 candidate.sizeBytes.takeIf { it > 0L }?.let(::formatBytes),
-                candidate.seeders.takeIf { it > 0 }?.let { "▲ $it seeders" },
-                candidate.relays.takeIf { it > 0 }?.let { "$it relay${if (it == 1) "" else "s"}" },
                 displayIndexers.takeIf { it.isNotEmpty() }?.joinToString(", "),
             ).joinToString(" · ")
             if (meta.isNotBlank()) {

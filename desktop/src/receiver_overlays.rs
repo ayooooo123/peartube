@@ -503,7 +503,7 @@ impl TvReceiverApp {
     pub fn render_account_tab(&self, cx: &mut Context<Self>) -> Div {
         let sub_focused = self.nav.zone == TvFocusZone::SubBar && self.overlay.is_none();
         let content_focused = self.nav.zone == TvFocusZone::Content && self.overlay.is_none();
-        let notice = self.link.notice();
+        let notice = self.account_notice();
         let sync_line = if let Some((_, detail)) = notice {
             detail.to_string()
         } else if self.vault.configured && self.vault.locked {
@@ -580,7 +580,7 @@ impl TvReceiverApp {
                                     .child(div().text_xs().text_color(rgb(DIM)).child(format!("{} · {}", w.role, w.key))),
                             )
                             .when(can_revoke && !w.self_device, |row| {
-                                row.child(Button::new(SharedString::from(format!("acct-rev-{i}"))).ghost().small().label("Revoke").on_click(cx.listener(move |this, _, _, cx| {
+                                row.child(Button::new(SharedString::from(format!("acct-rev-{i}"))).ghost().small().label("Remove").on_click(cx.listener(move |this, _, _, cx| {
                                     this.revoke_writer(wkey.clone(), cx);
                                 })))
                             })

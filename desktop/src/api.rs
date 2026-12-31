@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -2891,22 +2891,12 @@ pub struct VisitedShelf {
     pub visited_at: u64,
 }
 
-pub fn load_visited_shelves() -> Vec<VisitedShelf> {
-    std::fs::read(DATA_DIR.join("visited-shelves.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Vec<VisitedShelf>>(&bytes).ok())
-        .unwrap_or_default()
+pub fn load_visited_shelves(dir: &Path) -> Vec<VisitedShelf> {
+    crate::personal_files::load_file(&dir.join("visited-shelves.json")).unwrap_or_default()
 }
 
-pub fn save_visited_shelves(list: &[VisitedShelf]) {
-    let file = DATA_DIR.join("visited-shelves.json");
-    let tmp = file.with_extension("json.tmp");
-    let _ = std::fs::create_dir_all(&*DATA_DIR);
-    if let Ok(bytes) = serde_json::to_vec_pretty(list)
-        && std::fs::write(&tmp, bytes).is_ok()
-    {
-        let _ = std::fs::rename(&tmp, &file);
-    }
+pub fn save_visited_shelves(dir: &Path, list: &[VisitedShelf]) {
+    let _ = crate::personal_files::save_file(&dir.join("visited-shelves.json"), &list);
 }
 
 pub fn record_visited_shelf(list: &mut Vec<VisitedShelf>, peer: &str, tracks: usize, size: u64, persist_plaintext: bool) {
@@ -2930,7 +2920,7 @@ pub fn record_visited_shelf(list: &mut Vec<VisitedShelf>, peer: &str, tracks: us
     );
     list.truncate(24);
     if persist_plaintext {
-        save_visited_shelves(list);
+        save_visited_shelves(&DATA_DIR, list);
     }
 }
 
@@ -5867,6 +5857,14 @@ impl PreviewPlayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shelves_file_that_fails_to_load_is_kept() {
+        let v050 = include_bytes!("../tests/fixtures/v0.5.0/visited-shelves.json");
+        crate::test_files::check_failed_loads("visited-shelves.json", v050, |dir| {
+            save_visited_shelves(dir, &load_visited_shelves(dir));
+        });
+    }
 
     #[test]
     fn extract_shared_url_handles_all_supported_forms() {

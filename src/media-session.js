@@ -178,7 +178,7 @@ export function createMediaSessionManager(opts = {}) {
   let suspended = false
   const stallGuard = createStallGuard({ stallMs })
   const sessions = new Map() // handle -> session record
-  const progress = new Map() // hex -> farthest byte served
+  let closed = new Set() // hexes whose player closed since the last takeClosed()
 
   function streamingHexes() {
     const out = new Set()
@@ -188,8 +188,23 @@ export function createMediaSessionManager(opts = {}) {
     return out
   }
 
+  // The open P2P players: each one's blob, when it opened or resumed, and the byte it last read.
+  function films() {
+    return [...sessions.values()].filter((s) => s.hex)
+  }
+
   function streamProgress() {
-    return progress
+    const out = new Map()
+    for (const { hex, position } of films()) {
+      if (position !== undefined) out.set(hex, Math.max(out.get(hex) || 0, position))
+    }
+    return out
+  }
+
+  function takeClosed() {
+    const out = closed
+    closed = new Set()
+    return out
   }
 
   async function openP2p(req) {
@@ -238,7 +253,13 @@ export function createMediaSessionManager(opts = {}) {
       store,
       core,
       blob: activeBlob,
-      active: resolved.active !== false,
+      since: Date.now(),
+      lastByte: undefined,
+      // The first byte the player still needs: a seek can overlap the read before it.
+      get position() {
+        if (this.lastByte === undefined) return undefined
+        return Math.min(this.lastByte, ...[...activeReads].map((read) => read.at))
+      },
       probe,
       activeReads
     })
@@ -284,7 +305,7 @@ export function createMediaSessionManager(opts = {}) {
   }
 
   async function readP2p(session, range, emit, signal) {
-    const { core, blob, hex, active, probe, activeReads } = session
+    const { core, blob, hex, probe, activeReads } = session
     const total = blob.byteLength
     const start = Math.max(0, Number(range.offset) || 0)
     if (start >= total) return
@@ -292,7 +313,7 @@ export function createMediaSessionManager(opts = {}) {
     const length = reqLen > 0 ? Math.min(reqLen, total - start) : total - start
     if (length <= 0) return
 
-    const prevPos = progress.get(hex) || 0
+    const prevPos = session.lastByte || 0
     const tailZone = Math.min(16 * 1024 * 1024, Math.floor(total * 0.1))
     const isTailProbe =
       total >= 4 * 1024 * 1024 &&
@@ -304,9 +325,9 @@ export function createMediaSessionManager(opts = {}) {
 
     const chunkBytes = Math.max(4096, Number(range.chunkBytes) || MEDIA_CHUNK_BYTES)
     const blobEnd = blob.blockOffset + blob.blockLength
+    // Asked on every read: a film that was whole when it opened may have been trimmed since.
     const localBlob =
       core.writable ||
-      !active ||
       (blob.blockLength > 0 &&
         core.length >= blobEnd &&
         (await core.has(blob.blockOffset, blobEnd).catch(() => false)))
@@ -359,6 +380,7 @@ export function createMediaSessionManager(opts = {}) {
     // Registered before the first network wait: an abort or suspend during a seek ends the read and its stall watch at
     // once, and the seek may finish later on its own.
     const onSignalAbort = () => abortRead()
+    abortRead.at = start
     activeReads.add(abortRead)
     if (signal) signal.addEventListener('abort', onSignalAbort, { once: true })
     if (suspended) abortRead(suspendedError())
@@ -391,7 +413,8 @@ export function createMediaSessionManager(opts = {}) {
             if (stopped || signal?.aborted) break
             chunksRead++
             served += rawChunk.byteLength
-            if (trackPlayhead) progress.set(hex, start + served)
+            abortRead.at = start + served
+            if (trackPlayhead) session.lastByte = abortRead.at
             advanceWindow()
             // A player that holds the read back is no network stall (src/media-stall.js).
             stallWatch?.pause()
@@ -433,6 +456,7 @@ export function createMediaSessionManager(opts = {}) {
     const session = sessions.get(Number(handle))
     if (!session) return { ok: false }
     sessions.delete(session.handle)
+    if (session.hex && !session.probe) closed.add(session.hex)
     for (const abortRead of [...session.activeReads]) abortRead()
     session.activeReads.clear()
     if (session.core)
@@ -475,6 +499,7 @@ export function createMediaSessionManager(opts = {}) {
 
   function resume() {
     suspended = false
+    for (const session of sessions.values()) session.since = Date.now()
   }
 
   return {
@@ -491,6 +516,8 @@ export function createMediaSessionManager(opts = {}) {
     suspend,
     resume,
     streamingHexes,
-    streamProgress
+    films,
+    streamProgress,
+    takeClosed
   }
 }

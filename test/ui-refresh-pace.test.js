@@ -81,11 +81,13 @@ function openPage({ took = 100, vault = null } = {}) {
   const src = [
     'let pressing = false, refreshQueued = false, needsToken = false, extCfg = null, extCfgLoaded = false',
     "let token = '', emptyAsked = false",
-    "const tab = 'home', videoQueue = [], document = { visibilityState: 'visible' }, discState = {}",
+    "const tab = 'home', videoQueue = [], discState = {}",
+    "let comeBack = null; const document = { visibilityState: 'visible', addEventListener: (_, run) => { comeBack = run } }",
     'let blocked = false',
     'const playerBlocking = () => blocked, plugin = () => ({}), srcActive = () => false, noop = () => {}',
     'const updateVideoQueueControls = noop, recordNetSample = noop, noticeJobs = noop, restoreMusic = noop',
     'const pollMirrors = noop, render = noop, refreshSettingsView = noop, paintExternalSettings = noop',
+    "const renderDiscoverV2 = noop, DISC_UNKNOWN = ''",
     'const paintBoot = noop, discVaultTurned = noop, reloadDiscover = noop, askEmptyAgain = () => false',
     'const authHeaders = () => ({}), signInFirst = () => new Error("sign in"), $ = () => null',
     'const loadCast = noop, loadChromecast = noop, askGlobal = async () => {}, events = {}',
@@ -100,6 +102,9 @@ function openPage({ took = 100, vault = null } = {}) {
     fn('noteRelayFailure'),
     line('let vaultAsked = 0'),
     line('let vaultNews = 0'),
+    line('let vaultError = '),
+    line('const vaultKnown = '),
+    line('const vaultClear = '),
     line('const vaultLocked = '),
     fn('askVault'),
     line('const VAULT_PAUSE_MS'),
@@ -107,15 +112,12 @@ function openPage({ took = 100, vault = null } = {}) {
     fn('readVault'),
     fn('setVault'),
     fn('vaultCheck'),
-    fn('pollStatus'),
-    fn('refreshTick'),
-    piece(/\nevents\.onmessage = /) &&
-      script.slice(
-        script.indexOf('\nevents.onmessage = '),
-        script.indexOf('\n}\n', script.indexOf('\nevents.onmessage = ')) + 2
-      ),
-    'setInterval(refreshTick, 4000)',
-    'return { refresh, block: (on) => { blocked = on }, event: () => events.onmessage({ data: \'{"event":"update"}\' }) }'
+    // What an event, a return to the front and the 4 s tick do.
+    script.slice(
+      script.indexOf('\nevents.onmessage = '),
+      script.indexOf('\nsetInterval(() => { if (tvsOpen()')
+    ),
+    'return { refresh, comeBack, block: (on) => { blocked = on }, event: () => events.onmessage({ data: \'{"event":"update"}\' }) }'
   ].join('\n')
   const setInterval = (run, ms) => {
     const again = () => {
@@ -255,6 +257,19 @@ test('the vault check does not wait for the pace', async () => {
     'the event asks for the vault at once'
   )
   assert.equal(p.reads().length, 1, 'the library still waits')
+})
+
+test('a page that comes back to the front checks the vault at once and refreshes at the pace', async () => {
+  const p = openPage({ vault: { configured: true, locked: false } })
+  const began = p.now()
+  p.refresh()
+  assert.deepEqual(p.reads('/v1/vault/status'), [began], 'a refresh reads the vault too')
+  await p.pass(1500)
+  const t = p.now()
+  p.comeBack()
+  await p.pass(3000)
+  assert.equal(p.reads('/v1/vault/status')[1], t)
+  assert.deepEqual(p.reads(), [began, began + 4000])
 })
 
 test('a refresh that fails or hangs does not block the next one for good', async () => {

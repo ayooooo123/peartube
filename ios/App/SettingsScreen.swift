@@ -379,7 +379,7 @@ struct SettingsScreen: View {
                                 .background(PTColor.raised, in: Capsule())
                                 .accessibilityIdentifier("settings.device.rename.\(key)")
                                 if canRevoke {
-                                    Button("Revoke") {
+                                    Button("Remove") {
                                         Task { await model.revokeLinkedWriter(key) }
                                     }
                                     .font(.system(size: 11.5, weight: .semibold))

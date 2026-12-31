@@ -622,7 +622,7 @@ fun SettingsScreen(model: AppModel) {
                                                             .padding(horizontal = 10.dp, vertical = 6.dp),
                                                     ) {
                                                         Text(
-                                                            text = if (isRevoking) "Revoking…" else "Revoke",
+                                                            text = if (isRevoking) "Removing…" else "Remove",
                                                             color = Danger,
                                                             fontSize = 11.5.sp,
                                                             fontWeight = FontWeight.SemiBold,

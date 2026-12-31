@@ -43,6 +43,12 @@ import kotlin.math.roundToLong
 /** The longest surfaceDestroyed waits for the native side to let go of its Surface. */
 private const val RELEASE_WAIT_MS = 1_000L
 
+/**
+ * How long the next film waits for the last one's decoder to let go of its Surface. It must end
+ * well before the engine gives up on a film that has no Surface, which is after 5 s.
+ */
+private const val REPLACE_WAIT_MS = 2_000L
+
 /** Read-backs of the shown frame are this many pixels square: bars are found to 1/256th. */
 private const val SAMPLE = 256
 
@@ -69,7 +75,6 @@ class PlayerHost(private val activity: Activity) {
     private var frameRate = 0f
     private var appliedModeId = 0
     private var closeStarted = 0L
-    private var closeReported = false
     private val retirementPoll = Runnable { advance() }
     private val vsyncCallback = Choreographer.FrameCallback { frameTimeNanos -> onVsyncSample(frameTimeNanos) }
     private val vsyncPoll = Runnable { requestVsyncSample() }
@@ -371,7 +376,7 @@ class PlayerHost(private val activity: Activity) {
         handler.removeCallbacks(retirementPoll)
         // Framework destruction cannot wait for a stalled native call. Publish
         // invalidation and report pending cleanup; do not invent a receipt.
-        views?.destroyWithActivity()
+        views?.abandon()
         views = null
     }
 
@@ -384,7 +389,6 @@ class PlayerHost(private val activity: Activity) {
         val current = views ?: return
         if (!current.closing) {
             closeStarted = SystemClock.uptimeMillis()
-            closeReported = false
             current.beginRetirement()
         }
     }
@@ -395,17 +399,19 @@ class PlayerHost(private val activity: Activity) {
         val current = views
         if (current != null && current.closing) {
             val status = current.retirementStatus()
-            if (status != 1) {
-                val overdue = SystemClock.uptimeMillis() - closeStarted >= 5_000L
-                if (!closeReported && (status == 2 || overdue)) {
-                    closeReported = true
-                    failure("Player Surface cleanup is ${if (status == 2) "unproved" else "still pending"}; replacement is held.")
-                }
+            if (status == 0 && SystemClock.uptimeMillis() - closeStarted < REPLACE_WAIT_MS) {
                 // One coalesced observation, never another native owner.
-                handler.postDelayed(retirementPoll, if (closeReported) 1_000L else 50L)
+                handler.postDelayed(retirementPoll, 50L)
                 return
             }
-            current.removeRetired()
+            if (status == 1) {
+                current.removeRetired()
+            } else {
+                // The native side keeps what it could not prove released, and counts it against its
+                // fixed limits. The next film draws on a Surface of its own, so it need not wait.
+                Log.e("PearTubePlayer", "Player Surface cleanup is ${if (status == 2) "unproved" else "still pending"}; replacing it.")
+                current.abandon()
+            }
             views = null
         }
         if (views == null && wanted) {
@@ -721,7 +727,8 @@ private class PlayerViews(private val activity: Activity, host: PlayerHost, priv
         (root.parent as? ViewGroup)?.removeView(root)
     }
 
-    fun destroyWithActivity() {
+    /** Lets go of the views without a receipt for the native cleanup. */
+    fun abandon() {
         closing = true
         videoCallback.close(abandonReceipt = true)
         subtitleCallback.close(abandonReceipt = true)

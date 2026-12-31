@@ -22,6 +22,28 @@ const STABLE_MS = 30_000 // a connection that lasted this long starts the backof
 
 export const homeRelayAuth = (token) => (token ? { authorization: `Bearer ${token}` } : {})
 
+// Starts a save on the home relay: POST /v1/acquire with [body].
+export async function homeRelayAcquire(relay, body, allowPrivate) {
+  if (!relay.enabled || !relay.url) {
+    throw Object.assign(new Error('Home relay is not enabled or configured'), { status: 400 })
+  }
+  const res = await httpJson(`${relay.url.replace(/\/+$/, '')}/v1/acquire`, {
+    method: 'POST',
+    headers: homeRelayAuth(relay.apiToken),
+    body,
+    timeoutMs: 15_000,
+    allowPrivate,
+    allowLan: true
+  })
+  if (res.status < 200 || res.status >= 300) {
+    throw Object.assign(
+      new Error(res.data?.error || `Home relay refused acquire (HTTP ${res.status})`),
+      { status: 502 }
+    )
+  }
+  return { target: 'relay', job: res.data, id: body.id, title: body.title }
+}
+
 function addressesOf(host) {
   if (isIPv4(host)) return Promise.resolve([host])
   return new Promise((resolve, reject) => {

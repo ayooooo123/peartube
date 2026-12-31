@@ -140,7 +140,7 @@ export function createDiscover({
   }
 
   // Adds the follows saved in a pre-unification store folder to this list; on the same creator this list wins.
-  // True only once every one of them is durably saved here, so the caller may delete that folder.
+  // True only once every one of them is durably saved here, so the caller need not import them again.
   function importLegacyFollows(dir) {
     const legacy = store.loadFrom(dir)
     if (!legacy) return false

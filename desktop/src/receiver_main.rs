@@ -11,6 +11,8 @@ mod qr;
 mod receiver_overlays;
 mod receiver_screens;
 mod receiver_state;
+#[cfg(test)]
+mod test_files;
 mod theme;
 mod video;
 
@@ -43,6 +45,7 @@ use peartube::playback_continuity::{
     ERROR_AUTO_DISMISS_MS, NOTICE_AUTO_DISMISS_MS, SkipPrompt, detect_skip_credits_or_next_prompt,
     detect_skip_intro_prompt, is_persistent_notice, normalize_chapters,
 };
+use peartube::personal_files;
 use peartube::settings::{Settings, SourceSpec};
 use peartube::soundfont;
 use peartube::video_queue::{
@@ -50,9 +53,9 @@ use peartube::video_queue::{
     build_library_series_queue, extract_imdb_id, fisher_yates_shuffle, random_seed,
 };
 use peartube::worker::{
-    AccountState, AccountSyncStatus, CastEntryMeta, Entry, Event as WorkerEvent, GlobalHit,
+    AccountState, AccountSyncStatus, CastEntryMeta, DATA_DIR, Entry, Event as WorkerEvent, GlobalHit,
     IdentityInfo, PairStatus, ReceiverCommand, ReceiverInfo, Status, VaultStatus,
-    account_storage, node_storage_dir, set_app_dir_name, worker,
+    engine_account, node_storage_dir, other_account_note, set_app_dir_name, vault_storage, worker,
 };
 use player::{AudioOutputMode, Event, FrameRateMode, Player, PlayerOptions, State, Track, TrackKind};
 use serde_json::{Value, json};
@@ -60,22 +63,25 @@ use serde_json::{Value, json};
 use crate::receiver_overlays::{serialize_debrid, serialize_indexer, serialize_usenet_server};
 use crate::receiver_screens::{DISCOVER_LISTS, HomeCardItem};
 use crate::receiver_state::{
-    ACCOUNT_CONTENT_LEN, DpadDir, DpadNavState, EscapeAction, KEEP_SECRET, LibraryFilter,
-    PROVIDERS_CONTENT_LEN, PlaybackOrigin, SearchContentSlot, SourcesOverlayAction, StartMode, TvFocusZone,
+    ACCOUNT_CONTENT_LEN, AccountSwitch, DpadDir, DpadNavState, EscapeAction, FilmSaves, KEEP_SECRET, LibraryFilter,
+    PROVIDERS_CONTENT_LEN, PlaybackOrigin, SearchContentSlot, SourcesOverlayAction, StartMode, TvFocusZone, Unsaved,
     TvLink, TvMusicPlayer, TvOverlay, TvSourcesPickerState, TvTab, TvTitleDetailState, TvTrackItem,
-    TvWatchProgress, build_home_relay_test_config, build_save_request,
+    TvWatchProgress, add_account_history, build_home_relay_test_config, build_save_request,
     build_sources_overlay_actions, canonical_media_id, detect_image_format, discover_browse_args,
-    first_episode_for_season, guest_settings, imdb_from_entry, load_watch_history,
-    network_apply_notice, now_epoch_ms, player_hud_should_show, prepare_post_pair_settings,
-    resolve_escape_action, resolve_search_content_slot, save_watch_history, search_content_len,
-    seasons_for_episodes, should_report_cast_state, should_reopen_after_pair, start_mode, step_overlay_index,
-    tv_link,
+    first_episode_for_season, guest_settings, imdb_from_entry, load_watch_history, remove_watched,
+    network_apply_notice, next_row_time, now_epoch_ms, open_after_saves, player_hud_should_show, prepare_post_pair_settings, remove_sealed_history,
+    resolve_escape_action, resolve_search_content_slot, row_time, save_every, save_watch_history, search_content_len,
+    seasons_for_episodes, sends_history, should_report_cast_state, should_reopen_after_pair, start_mode,
+    step_overlay_index, switch_film, tv_link, vault_at_start, watch_row, without_vault,
 };
 use crate::theme::{ACCENT, BG, DANGER, INK};
 use crate::video::VideoView;
 
 const PLAYER_CONTEXT: &str = "TvPlayer";
 const SHOW_HUD: Duration = Duration::from_secs(4);
+const SWITCHING: &str = "This TV is being linked or restarted. Try again when that is done.";
+const LINK_AGAIN: &str = "The last position of a film could not be saved. Link again to go on without it.";
+const APPLY_AGAIN: &str = "The last position of a film could not be saved. Apply the settings again to go on without it.";
 
 struct VideoOpenArgs {
     url: String,
@@ -83,6 +89,8 @@ struct VideoOpenArgs {
     mode: String,
     start_ms: u64,
     ext_ctx: Option<ExternalPlayContext>,
+    entry: Option<Entry>,
+    cast_entry: Option<CastEntryMeta>,
 }
 
 struct JoinedPairCreds {
@@ -130,6 +138,10 @@ pub(crate) struct TvReceiverApp {
     pub(crate) vault: VaultStatus,
     pub(crate) account_sync: AccountSyncStatus,
     pub(crate) account_syncing: bool,
+    /// Goes up when the account changes. An answer that was asked before that does not count.
+    accounts_left: u64,
+    /// The newest Clear History, as the engine gives it for this device. A new watch entry gets a later time.
+    watch_cleared_at: u64,
     pub(crate) pair_status: PairStatus,
     pub(crate) pair_busy: bool,
     pub(crate) pair_error: Option<SharedString>,
@@ -228,6 +240,13 @@ pub(crate) struct TvReceiverApp {
     pub(crate) transparent_applied: bool,
     pub(crate) last_reported: Instant,
     pub(crate) last_watch_saved: Instant,
+    pub(crate) film_saves: FilmSaves,
+    /// The positions on their way to the account.
+    saves: Vec<Task<()>>,
+    unsaved: Unsaved,
+    switch: AccountSwitch,
+    /// The film that is looked up, to play it.
+    opening: Task<()>,
     pub(crate) music: TvMusicPlayer,
     pub(crate) focus: FocusHandle,
     pub(crate) _subs: Vec<Subscription>,
@@ -252,7 +271,7 @@ impl Drop for TvReceiverApp {
 impl TvReceiverApp {
     fn new(name: String, open_auth: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = Settings::load();
-        let watch_history = load_watch_history();
+        let watch_history = load_watch_history(&DATA_DIR);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
 
@@ -300,7 +319,7 @@ impl TvReceiverApp {
         Self {
             receiver_name: name,
             open_auth,
-            link: tv_link(&settings, account_storage(&node_storage_dir())),
+            link: tv_link(&settings, engine_account()),
             net_lan: settings.lan_discovery,
             net_private: settings.private_routing,
             net_p2p_meta: settings.p2p_only_metadata,
@@ -313,9 +332,11 @@ impl TvReceiverApp {
             catalog: Catalog::default(),
             watch_history,
             identity: None,
-            vault: VaultStatus::default(),
+            vault: vault_at_start(vault_storage(&node_storage_dir())),
             account_sync: AccountSyncStatus::default(),
             account_syncing: false,
+            accounts_left: 0,
+            watch_cleared_at: 0,
             pair_status: PairStatus::default(),
             pair_busy: false,
             pair_error: None,
@@ -410,6 +431,11 @@ impl TvReceiverApp {
             transparent_applied: false,
             last_reported: Instant::now(),
             last_watch_saved: Instant::now(),
+            film_saves: FilmSaves::default(),
+            saves: Vec::new(),
+            unsaved: Unsaved::default(),
+            switch: AccountSwitch::default(),
+            opening: Task::ready(()),
             music: TvMusicPlayer::default(),
             focus,
             _subs: vec![sub_search, sub_pair, sub_vault],
@@ -435,7 +461,7 @@ impl TvReceiverApp {
             }
         };
         let mut events = w.subscribe();
-        let link = tv_link(&settings, account_storage(&node_storage_dir()));
+        let link = tv_link(&settings, engine_account());
         let started = match start_mode(&settings, link) {
             StartMode::Account => match w.start_with_options(&settings, None, None, true).await {
                 Ok(st) => {
@@ -476,8 +502,47 @@ impl TvReceiverApp {
         }
     }
 
+    fn set_vault(&mut self, vault: VaultStatus) {
+        if let Some(history) = without_vault(&DATA_DIR, &self.vault, &vault) {
+            self.leave_account(history);
+        }
+        self.vault = vault;
+    }
+
+    fn leave_account(&mut self, history: HashMap<String, TvWatchProgress>) {
+        self.watch_history = history;
+        self.drop_lookup();
+        self.reset_video_queue_state();
+        self.accounts_left += 1;
+        self.account_syncing = false;
+    }
+
+    /// The film that is looked up does not start any more.
+    fn drop_lookup(&mut self) {
+        self.opening = Task::ready(());
+        self.play_busy = false;
+        if let Some(TvOverlay::SourcesPicker(p)) = &mut self.overlay {
+            p.resolving_id = None;
+        }
+    }
+
+    /// Whether a film of this TV may be looked up, queued or start: not while another account may open, it would be
+    /// saved there. Ask before the queue changes: a switch that is refused keeps it.
+    fn may_start_film(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.switch.running() {
+            self.set_notice(SWITCHING, cx);
+            return false;
+        }
+        true
+    }
+
     fn link_on_disk(&self) -> TvLink {
-        tv_link(&self.settings, account_storage(&node_storage_dir()))
+        tv_link(&self.settings, engine_account())
+    }
+
+    /// The headline and the explanation, if the account of this TV is not usable.
+    pub(crate) fn account_notice(&self) -> Option<(&'static str, &'static str)> {
+        self.link.notice_with(other_account_note())
     }
 
     /// The account is on the disk, but the engine cannot open it.
@@ -492,7 +557,7 @@ impl TvReceiverApp {
         if !self.link_on_disk().can_link() {
             self.link = TvLink::Unreadable;
         }
-        self.link.notice().filter(|_| !self.link.can_link()).map(|(_, detail)| detail)
+        self.account_notice().filter(|_| !self.link.can_link()).map(|(_, detail)| detail)
     }
 
     /// Whether a pairing may start. If not, it says why.
@@ -530,7 +595,7 @@ impl TvReceiverApp {
                 }
             }
             WorkerEvent::Vault(vs) => {
-                self.vault = vs;
+                self.set_vault(vs);
             }
             WorkerEvent::Account => {
                 self.sync_from_account(window, cx);
@@ -761,14 +826,15 @@ impl TvReceiverApp {
         cx.spawn(async move |this, cx| {
             let Ok(w) = worker() else { return };
             let id = w.identity(false).await.ok();
-            let vault = w.vault_status().await.ok();
             let sync = w.account_sync_status().await.ok();
+            // Last, so that it is not from before another account opened.
+            let vault = w.vault_status().await.ok();
             let _ = this.update(cx, |this, cx| {
                 if let Some(i) = id {
                     this.identity = Some(i);
                 }
                 if let Some(v) = vault {
-                    this.vault = v;
+                    this.set_vault(v);
                 }
                 if let Some(s) = sync {
                     this.account_sync = s;
@@ -907,10 +973,13 @@ impl TvReceiverApp {
     }
 
     pub(crate) fn open_global_uri(&mut self, uri: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.may_start_film(cx) {
+            return;
+        }
         self.play_busy = true;
         self.error = None;
         cx.notify();
-        cx.spawn_in(window, async move |this, cx| {
+        self.opening = cx.spawn_in(window, async move |this, cx| {
             let res = match worker() {
                 Ok(w) => w.open_uri(&uri).await,
                 Err(err) => Err(err),
@@ -930,8 +999,7 @@ impl TvReceiverApp {
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        });
     }
 
     pub(crate) fn play_external_target(
@@ -941,6 +1009,9 @@ impl TvReceiverApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.may_start_film(cx) {
+            return;
+        }
         self.set_standalone_single_video_queue(VideoQueueItem::from_external(req.clone(), meta.clone(), None));
         let ep_expand = meta.season.zip(meta.episode).and_then(|(s, e)| {
             req.imdb_id
@@ -987,7 +1058,7 @@ impl TvReceiverApp {
         self.play_busy = true;
         self.clear_error(cx);
 
-        cx.spawn_in(window, async move |this, cx| {
+        self.opening = cx.spawn_in(window, async move |this, cx| {
             let res = run_blocking(move || client.external_play(&req)?.into_playable(&meta, &client)).await;
             let outcome = res.and_then(|r| r);
             let _ = this.update_in(cx, |this, window, cx| {
@@ -1006,8 +1077,7 @@ impl TvReceiverApp {
                     }
                 }
             });
-        })
-        .detach();
+        });
     }
 
     pub(crate) fn resolve_and_play_candidate(
@@ -1017,6 +1087,9 @@ impl TvReceiverApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.may_start_film(cx) {
+            return;
+        }
         let Some(client) = self.api_client() else { return };
         if let Some(TvOverlay::SourcesPicker(p)) = &mut self.overlay {
             p.resolving_id = Some(candidate_id.clone());
@@ -1025,7 +1098,7 @@ impl TvReceiverApp {
         self.play_busy = true;
         cx.notify();
 
-        cx.spawn_in(window, async move |this, cx| {
+        self.opening = cx.spawn_in(window, async move |this, cx| {
             let res = run_blocking(move || client.external_resolve(&candidate_id)?.into_playable(&meta, &client)).await;
             let outcome = res.and_then(|r| r);
             let _ = this.update_in(cx, |this, window, cx| {
@@ -1046,8 +1119,7 @@ impl TvReceiverApp {
                     }
                 }
             });
-        })
-        .detach();
+        });
     }
 
     pub(crate) fn open_sources_picker(&mut self, req: ExternalSearchRequest, meta: PlayTargetMeta, cx: &mut Context<Self>) {
@@ -1192,8 +1264,6 @@ impl TvReceiverApp {
             "p2p".into()
         };
         let url = entry.stream_url.clone();
-        self.active_entry = Some(entry);
-        self.cast_entry = None;
         self.open_video_player(
             VideoOpenArgs {
                 url,
@@ -1201,6 +1271,8 @@ impl TvReceiverApp {
                 mode,
                 start_ms,
                 ext_ctx,
+                entry: Some(entry),
+                cast_entry: None,
             },
             window,
             cx,
@@ -1301,6 +1373,9 @@ impl TvReceiverApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.may_start_film(cx) {
+            return;
+        }
         self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
         let seq = self.video_queue_play_seq;
         let ep_pos = entry
@@ -1356,7 +1431,7 @@ impl TvReceiverApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if items.is_empty() {
+        if items.is_empty() || !self.may_start_film(cx) {
             return;
         }
         let idx = if shuffle {
@@ -1378,6 +1453,9 @@ impl TvReceiverApp {
         play_next: bool,
         cx: &mut Context<Self>,
     ) {
+        if !self.may_start_film(cx) {
+            return;
+        }
         if self.video_queue.is_empty()
             && self.playback_origin == PlaybackOrigin::LocalOrExternal
             && let Some(cur) = self.active_entry.clone()
@@ -1435,6 +1513,9 @@ impl TvReceiverApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.may_start_film(cx) {
+            return;
+        }
         let Some(item) = self.video_queue.get(idx).cloned() else {
             return;
         };
@@ -1493,14 +1574,26 @@ impl TvReceiverApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if args.origin == PlaybackOrigin::LocalOrExternal && !self.may_start_film(cx) {
+            return;
+        }
         self.music.pause_for_video();
-        self.stop_playback(window);
+        switch_film(
+            self,
+            |app| app.stop_playback(window),
+            |app| {
+                app.active_entry = args.entry;
+                app.cast_entry = args.cast_entry;
+            },
+        );
         self.playback_origin = args.origin;
         self.play_mode = args.mode;
         self.external_ctx = args.ext_ctx;
         self.dismissed_skip_keys.clear();
         self.clear_error(cx);
         self.hud_until = Instant::now() + SHOW_HUD;
+        self.last_watch_saved = Instant::now();
+        self.film_saves = FilmSaves::start(args.start_ms);
         self.pending_seek_ms = (args.start_ms > 0).then_some(args.start_ms);
 
         let (tx, mut events) = unbounded::<Event>();
@@ -1539,7 +1632,8 @@ impl TvReceiverApp {
                         if this
                             .update_in(cx, |this, window, cx| {
                                 this.report_now(cx);
-                                if ended {
+                                // A seek may have started the film again since the event.
+                                if ended && this.player.as_ref().is_some_and(|p| p.state().ended) {
                                     this.finish_ended(window, cx);
                                 }
                             })
@@ -1562,7 +1656,7 @@ impl TvReceiverApp {
             cx.spawn(async move |this, cx| {
                 while let Some(ev) = events.next().await {
                     if matches!(ev, Event::Ended) {
-                        let _ = this.update(cx, |this, cx| this.music_step(1, cx));
+                        let _ = this.update(cx, |this, cx| this.music_ended(cx));
                     }
                 }
             })
@@ -1571,12 +1665,20 @@ impl TvReceiverApp {
         }
     }
 
+    /// Goes to the next song, unless a seek has started this one again since
+    /// its `Ended` event.
+    fn music_ended(&mut self, cx: &mut Context<Self>) {
+        if self.music.player.as_ref().is_some_and(|p| p.state().ended) {
+            self.music_step(1, cx);
+        }
+    }
+
     pub(crate) fn music_step(&mut self, delta: isize, cx: &mut Context<Self>) {
         if let Some(mut events) = self.music.advance(delta) {
             cx.spawn(async move |this, cx| {
                 while let Some(ev) = events.next().await {
                     if matches!(ev, Event::Ended) {
-                        let _ = this.update(cx, |this, cx| this.music_step(1, cx));
+                        let _ = this.update(cx, |this, cx| this.music_ended(cx));
                     }
                 }
             })
@@ -1591,8 +1693,6 @@ impl TvReceiverApp {
             let Some(url) = cmd.stream_url.or(cmd.http_stream_url) else { return };
             self.overlay = None;
             self.reset_video_queue_state();
-            self.active_entry = None;
-            self.cast_entry = cmd.entry;
             window.focus(&self.focus, cx);
             let mode = cmd.mode.unwrap_or_else(|| "http".into());
             self.open_video_player(
@@ -1602,6 +1702,8 @@ impl TvReceiverApp {
                     mode,
                     start_ms: cmd.start_position_ms,
                     ext_ctx: None,
+                    entry: None,
+                    cast_entry: cmd.entry,
                 },
                 window,
                 cx,
@@ -1702,6 +1804,7 @@ impl TvReceiverApp {
         self.state = player.state();
         if let (Some(ms), Some(_)) = (self.pending_seek_ms, self.state.duration) {
             self.pending_seek_ms = None;
+            self.film_saves.seek_sent(self.state.position.as_millis() as u64);
             player.seek(Duration::from_millis(ms));
         }
         if let (None, Some(duration)) = (&self.seek, self.state.duration) {
@@ -1722,7 +1825,7 @@ impl TvReceiverApp {
             self.report_now(cx);
         }
         if self.playback_origin == PlaybackOrigin::LocalOrExternal
-            && self.last_watch_saved.elapsed() >= Duration::from_secs(5)
+            && self.last_watch_saved.elapsed() >= save_every(self.link, &self.vault)
         {
             self.last_watch_saved = Instant::now();
             self.record_local_watch_progress(cx);
@@ -1735,37 +1838,33 @@ impl TvReceiverApp {
         let Some(dur) = self.state.duration else { return };
         let dur_ms = dur.as_millis() as u64;
         let pos_ms = self.state.position.as_millis() as u64;
-        if dur_ms == 0 {
+        if dur_ms == 0 || !self.film_saves.is_new(pos_ms) {
             return;
         }
-        let now_ms = now_epoch_ms();
-        let id = if entry.id.is_empty() { entry.key.clone() } else { entry.id.clone() };
-        self.watch_history.insert(
-            id.clone(),
-            TvWatchProgress {
-                entry_key: entry.key.clone(),
-                id: id.clone(),
-                position_ms: pos_ms,
-                duration_ms: dur_ms,
-                updated_at: now_ms / 1000,
-            },
-        );
-        save_watch_history(&self.watch_history);
-        if self.link == TvLink::Linked && (!self.vault.configured || !self.vault.locked) {
-            let key = entry.key.clone();
-            cx.background_executor()
-                .spawn(async move {
-                    if let Ok(w) = worker() {
-                        let _ = w
-                            .account_put(
-                                &format!("watch:{key}"),
-                                json!({ "key": key, "id": id, "positionMs": pos_ms, "durationMs": dur_ms, "updatedAt": now_ms }),
-                            )
-                            .await;
-                    }
-                })
-                .detach();
+        let now_ms = next_row_time(now_epoch_ms(), self.watch_cleared_at, row_time(&self.watch_history, entry));
+        let row = watch_row(entry, pos_ms, dur_ms, now_ms);
+        if row.entry_key.is_empty() {
+            return;
         }
+        self.watch_history.insert(row.id.clone(), row.clone());
+        save_watch_history(&DATA_DIR, &self.watch_history, &self.vault);
+        if sends_history(self.link, &self.vault) {
+            self.unsaved.sent(&row);
+            self.saves.retain(|save| !save.is_ready());
+            self.saves.push(cx.spawn(async move |this, cx| {
+                let key = &row.entry_key;
+                let value = json!({ "key": key, "id": row.id, "positionMs": pos_ms, "durationMs": dur_ms, "updatedAt": now_ms });
+                if let Ok(w) = worker()
+                    && w.account_put(&format!("watch:{key}"), value).await.is_ok()
+                {
+                    let _ = this.update(cx, |this, _| this.unsaved.saved(&row));
+                }
+            }));
+        }
+    }
+
+    fn film_row_time(&self) -> Option<u64> {
+        row_time(&self.watch_history, self.active_entry.as_ref()?)
     }
 
     fn report_now(&self, cx: &Context<Self>) {
@@ -1809,16 +1908,22 @@ impl TvReceiverApp {
         }
     }
 
+    /// Goes to the place that the person chose.
+    fn seek_to(&mut self, to: Duration, cx: &Context<Self>) {
+        if let Some(player) = &self.player {
+            player.seek(to);
+            self.film_saves.person_seeked();
+            self.report_now(cx);
+        }
+    }
+
     fn on_seek(&mut self, _: &Entity<SliderState>, event: &SliderEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.hud_until = Instant::now() + SHOW_HUD;
         match event {
             SliderEvent::Change(at) => self.dragging = Some(at.start()),
             SliderEvent::Release(at) => {
                 self.dragging = None;
-                if let Some(player) = &self.player {
-                    player.seek(Duration::from_secs_f32(at.start().max(0.)));
-                    self.report_now(cx);
-                }
+                self.seek_to(Duration::from_secs_f32(at.start().max(0.)), cx);
             }
         }
         cx.notify();
@@ -2037,7 +2142,7 @@ impl TvReceiverApp {
     // ---- Account Pairing, Vault & Sync Handlers ----
 
     pub(crate) fn start_add_device(&mut self, cx: &mut Context<Self>) {
-        if let Some((_, detail)) = self.link.notice() {
+        if let Some((_, detail)) = self.account_notice() {
             self.set_error(detail, cx);
             return;
         }
@@ -2124,15 +2229,12 @@ impl TvReceiverApp {
         if !self.may_link(cx) {
             return;
         }
-        self.pair_busy = true;
-        self.pair_error = None;
         let need_node = self.status.is_none();
         let linked = self.link_on_disk() == TvLink::Linked;
         let boot = if linked { self.settings.clone() } else { guest_settings(&self.settings) };
         let dev_name = self.receiver_name.clone();
-        cx.notify();
 
-        cx.spawn_in(window, async move |this, cx| {
+        self.switch_after_saves(LINK_AGAIN, window, cx, async move |this, cx| {
             let Ok(w) = worker() else { return };
             let started = if !need_node {
                 Ok(())
@@ -2178,8 +2280,7 @@ impl TvReceiverApp {
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        });
     }
 
     pub(crate) fn submit_pair_join_phrase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2192,10 +2293,7 @@ impl TvReceiverApp {
         if !self.may_link(cx) {
             return;
         }
-        self.pair_busy = true;
-        self.pair_error = None;
-        cx.notify();
-        cx.spawn_in(window, async move |this, cx| {
+        self.switch_after_saves(LINK_AGAIN, window, cx, async move |this, cx| {
             let res = match worker() {
                 Ok(w) => w.normalize_settings(json!({ "mnemonic": raw }), false).await,
                 Err(e) => Err(e),
@@ -2226,6 +2324,49 @@ impl TvReceiverApp {
                 }
                 cx.notify();
             });
+        });
+    }
+
+    /// Runs `open`, which can open another account, once the account of now has answered every save. If it does not in
+    /// 15 seconds, as long as the engine waits for one save, it stays open and nothing of `open` is done: an invite
+    /// code works once. The same if a save failed, but only once: `again` says so. No film of this TV plays until
+    /// `open` ends. A cast can, it is never saved. Every start of an engine that runs already goes through here.
+    fn switch_after_saves(
+        &mut self,
+        again: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        open: impl AsyncFnOnce(WeakEntity<Self>, &mut AsyncWindowContext) + 'static,
+    ) {
+        let Some(switch) = self.switch.begin() else { return self.set_notice(SWITCHING, cx) };
+        self.drop_lookup();
+        self.pair_busy = true;
+        self.pair_error = None;
+        if self.active_entry.is_some() {
+            self.stop_playback(window);
+        }
+        let saves = std::mem::take(&mut self.saves);
+        let limit = cx.background_executor().timer(Duration::from_secs(15));
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let mut refused = Some("The last position of a film is not saved yet, so nothing was changed. Try again.");
+            let left = open_after_saves(saves, limit, async || {
+                let opens = this.update(cx, |this, _| this.unsaved.may_switch()).unwrap_or(false);
+                refused = (!opens).then_some(again);
+                if opens {
+                    open(this.clone(), cx).await;
+                }
+            })
+            .await;
+            if let Some(text) = refused {
+                let _ = this.update(cx, |this, cx| {
+                    this.saves = left;
+                    this.pair_busy = false;
+                    this.pair_error = Some(text.into());
+                    this.set_error(text, cx);
+                });
+            }
+            drop(switch);
         })
         .detach();
     }
@@ -2247,6 +2388,7 @@ impl TvReceiverApp {
         let dev_name = self.receiver_name.clone();
         let open_auth = self.open_auth;
         let vault_key = self.cached_vault_key.clone();
+        let switch = self.switch.0.clone();
 
         cx.spawn_in(window, async move |this, cx| {
             let Ok(w) = worker() else { return };
@@ -2264,6 +2406,7 @@ impl TvReceiverApp {
                     });
                     return;
                 }
+                let _ = this.update(cx, |this, _| this.leave_account(load_watch_history(&DATA_DIR)));
                 let _ = w.claim_device(&creds.master_seed, &creds.mnemonic, &dev_name).await;
                 if let Ok(rec) = w.receiver_start(&dev_name, open_auth).await {
                     let _ = this.update_in(cx, |this, window, cx| this.on_receiver_started(rec, window, cx));
@@ -2279,6 +2422,7 @@ impl TvReceiverApp {
                 this.sync_from_account(window, cx);
                 cx.notify();
             });
+            drop(switch);
         })
         .detach();
     }
@@ -2290,7 +2434,7 @@ impl TvReceiverApp {
             cx.notify();
             return;
         }
-        if let Some((_, detail)) = self.link.notice() {
+        if let Some((_, detail)) = self.account_notice() {
             self.vault_error = Some(detail.into());
             cx.notify();
             return;
@@ -2318,7 +2462,7 @@ impl TvReceiverApp {
                             this.cached_vault_key = Some(vmk);
                         }
                         this.cached_vault_passphrase = Some(pass);
-                        this.vault = vs;
+                        this.set_vault(vs);
                         this.overlay = None;
                         this.sync_from_account(window, cx);
                     }
@@ -2342,7 +2486,7 @@ impl TvReceiverApp {
                 && let Ok(vs) = w.vault_lock().await
             {
                 let _ = this.update(cx, |this, cx| {
-                    this.vault = vs;
+                    this.set_vault(vs);
                     cx.notify();
                 });
             }
@@ -2355,22 +2499,47 @@ impl TvReceiverApp {
             return;
         }
         self.account_syncing = true;
+        let asked = self.accounts_left;
         let locked = self.vault.configured && self.vault.locked;
+        let sent: Value = self
+            .watch_history
+            .values()
+            .map(|w| (w.entry_key.clone(), json!({ "entryKey": w.entry_key, "updatedAt": w.updated_at })))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
         cx.spawn_in(window, async move |this, cx| {
             let Ok(w) = worker() else { return };
             let status = w.account_sync_status().await.ok();
-            let state = if !locked && status.as_ref().is_some_and(|s| s.open && !s.blind_mirror) {
-                w.account_state().await.ok()
-            } else {
-                None
-            };
+            let open = !locked && status.as_ref().is_some_and(|s| s.open && !s.blind_mirror);
+            let state = if open { w.account_state().await.ok() } else { None };
+            // Only the engine says which rows another device removed or cleared.
+            let plan =
+                if open { w.account_merge_plan(json!({ "watchHistory": &sent })).await.ok() } else { None };
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.accounts_left != asked {
+                    return;
+                }
                 this.account_syncing = false;
+                let row_before = this.film_row_time();
                 if let Some(st) = status {
                     this.account_sync = st;
                 }
+                if let Some(plan) = plan {
+                    if remove_watched(&mut this.watch_history, &plan.watch_history.remove, &sent) {
+                        save_watch_history(&DATA_DIR, &this.watch_history, &this.vault);
+                    }
+                    if this.vault.configured {
+                        remove_sealed_history(&DATA_DIR, state.as_ref(), &plan, &sent);
+                    }
+                    this.watch_cleared_at = plan.watch_cleared_at;
+                    personal_files::delete_cleared_copies(&DATA_DIR, plan.watch_cleared_at);
+                }
                 if let Some(acc) = state {
                     this.apply_account_state(acc, window, cx);
+                }
+                if let Some(player) = &this.player {
+                    let at = player.state().position.as_millis() as u64;
+                    this.film_saves.account_read(row_before, this.film_row_time(), at);
                 }
                 cx.notify();
             });
@@ -2390,16 +2559,8 @@ impl TvReceiverApp {
                 changed = true;
             }
         }
-        for (id_key, val) in &acc.watch_history {
-            let key = val.get("key").and_then(Value::as_str).unwrap_or(id_key.as_str()).to_string();
-            let id = val.get("id").and_then(Value::as_str).unwrap_or(key.as_str()).to_string();
-            let pos = val.get("positionMs").and_then(Value::as_u64).unwrap_or(0);
-            let dur = val.get("durationMs").and_then(Value::as_u64).unwrap_or(0);
-            let upd = val.get("updatedAt").and_then(Value::as_u64).unwrap_or(0);
-            if dur > 0 && upd > self.watch_history.get(&id).map_or(0, |w| w.updated_at * 1000) {
-                self.watch_history.insert(id.clone(), TvWatchProgress { entry_key: key, id, position_ms: pos, duration_ms: dur, updated_at: upd / 1000 });
-                save_watch_history(&self.watch_history);
-            }
+        if add_account_history(&mut self.watch_history, &acc.watch_history) {
+            save_watch_history(&DATA_DIR, &self.watch_history, &self.vault);
         }
         if changed {
             let _ = self.settings.save_for_vault(self.vault.configured);
@@ -2425,7 +2586,10 @@ impl TvReceiverApp {
             if let Ok(w) = worker()
                 && w.revoke_writer(&writer, false).await.is_ok()
             {
-                let _ = this.update(cx, |this, cx| this.refresh_account_meta(cx));
+                let _ = this.update(cx, |this, cx| {
+                    this.set_notice("Removed. If someone else has this device, they may still get back in.", cx);
+                    this.refresh_account_meta(cx);
+                });
             }
         })
         .detach();
@@ -2436,6 +2600,16 @@ impl TvReceiverApp {
             self.set_error(detail, cx);
             return;
         }
+        self.clear_error(cx);
+        self.clear_notice(cx);
+        self.switch_after_saves(APPLY_AGAIN, window, cx, async move |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| this.restart_engine(window, cx));
+        });
+    }
+
+    /// The other folder opens if this TV follows its first channel since the engine started.
+    fn restart_engine(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pair_busy = false;
         let prev_settings = self.settings.clone();
         let mut next = self.settings.clone();
         next.lan_discovery = self.net_lan;
@@ -2447,6 +2621,7 @@ impl TvReceiverApp {
             return;
         }
         self.settings = next.clone();
+        self.reset_video_queue_state();
         let name = self.receiver_name.clone();
         let open_auth = self.open_auth;
         self.link = self.link_on_disk();
@@ -2457,8 +2632,7 @@ impl TvReceiverApp {
             .api_url
             .clone()
             .or_else(|| self.info.as_ref().and_then(|i| i.api_url.clone()));
-        self.clear_error(cx);
-        self.clear_notice(cx);
+        let switch = self.switch.0.clone();
 
         cx.spawn_in(window, async move |this, cx| {
             let Ok(w) = worker() else { return };
@@ -2478,7 +2652,7 @@ impl TvReceiverApp {
                             }
                             this.status = Some(st);
                             if let Some(v) = vault_after {
-                                this.vault = v;
+                                this.set_vault(v);
                             }
                             match rec_res {
                                 Ok(rec) => {
@@ -2551,6 +2725,7 @@ impl TvReceiverApp {
                     }
                 }
             }
+            drop(switch);
         })
         .detach();
     }
@@ -3232,9 +3407,8 @@ impl TvReceiverApp {
                         this.dismissed_skip_keys.insert(action_key.clone());
                         if action_is_next {
                             this.play_next_in_video_queue(window, cx);
-                        } else if let (Some(p), Some(ms)) = (&this.player, target_ms) {
-                            p.seek(Duration::from_millis(ms));
-                            this.report_now(cx);
+                        } else if let Some(ms) = target_ms {
+                            this.seek_to(Duration::from_millis(ms), cx);
                         }
                         cx.notify();
                     })),
@@ -3293,25 +3467,22 @@ impl TvReceiverApp {
                         this.dismissed_skip_keys.insert(prompt.key);
                         if prompt.action_is_next {
                             this.play_next_in_video_queue(window, cx);
-                        } else if let (Some(p), Some(ms)) = (&this.player, prompt.target_ms) {
-                            p.seek(Duration::from_millis(ms));
-                            this.report_now(cx);
+                        } else if let Some(ms) = prompt.target_ms {
+                            this.seek_to(Duration::from_millis(ms), cx);
                         }
                         cx.notify();
                     }))
                     .on_action(cx.listener(|this, _: &SkipBack, _, cx| {
                         this.hud_until = Instant::now() + SHOW_HUD;
                         if let Some(p) = &this.player {
-                            p.seek(p.state().position.saturating_sub(SKIP));
-                            this.report_now(cx);
+                            this.seek_to(p.state().position.saturating_sub(SKIP), cx);
                         }
                         cx.notify();
                     }))
                     .on_action(cx.listener(|this, _: &SkipForward, _, cx| {
                         this.hud_until = Instant::now() + SHOW_HUD;
                         if let (Some(p), Some(dur)) = (&this.player, this.state.duration) {
-                            p.seek((p.state().position + SKIP).min(dur));
-                            this.report_now(cx);
+                            this.seek_to((p.state().position + SKIP).min(dur), cx);
                         }
                         cx.notify();
                     }))
@@ -3431,12 +3602,12 @@ impl TvReceiverApp {
                                     })))
                                     .child(Button::new("tv-back-10").ghost().small().label("-10s").on_click(cx.listener(|this, _, _, cx| {
                                         this.hud_until = Instant::now() + SHOW_HUD;
-                                        if let Some(p) = &this.player { p.seek(p.state().position.saturating_sub(SKIP)); this.report_now(cx); }
+                                        if let Some(p) = &this.player { this.seek_to(p.state().position.saturating_sub(SKIP), cx); }
                                         cx.notify();
                                     })))
                                     .child(Button::new("tv-fwd-10").ghost().small().label("+10s").on_click(cx.listener(|this, _, _, cx| {
                                         this.hud_until = Instant::now() + SHOW_HUD;
-                                        if let (Some(p), Some(dur)) = (&this.player, this.state.duration) { p.seek((p.state().position + SKIP).min(dur)); this.report_now(cx); }
+                                        if let (Some(p), Some(dur)) = (&this.player, this.state.duration) { this.seek_to((p.state().position + SKIP).min(dur), cx); }
                                         cx.notify();
                                     })))
                                     .child(div().ml_2().text_sm().child(time_txt)),
@@ -3674,6 +3845,9 @@ fn main() {
         Some(lock) => lock,
         None => return,
     };
+    if !peartube::worker::prepare_engine_folders() {
+        return;
+    }
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut name = std::env::var("PEARTUBE_RECEIVER_NAME").unwrap_or_else(|_| "PearTube Mac TV".into());

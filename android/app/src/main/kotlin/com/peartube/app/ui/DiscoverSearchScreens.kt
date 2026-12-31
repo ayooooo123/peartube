@@ -99,6 +99,7 @@ import com.peartube.app.CinemaDiscoverItem
 import com.peartube.app.CinemaTitleMeta
 import com.peartube.app.LibraryKind
 import com.peartube.app.SearchRanking
+import com.peartube.app.WatchSearchHit
 import com.peartube.app.TopSectionKind
 import com.peartube.app.UnifiedTopResult
 import com.peartube.app.YtmAlbumSummary
@@ -3941,6 +3942,9 @@ fun SearchScreen(
         else emptyList()
     }
     val catalogBusy = catalogMatch && catalogSearch.busy
+    val watchHits = remember(activeQuery, matchedFilms, rankedCatalogItems) {
+        SearchRanking.watchSearchHits(activeQuery, matchedFilms, rankedCatalogItems)
+    }
     val topResult = remember(
         searchScope,
         activeQuery,
@@ -5170,51 +5174,67 @@ fun SearchScreen(
                     }
 
                     SearchScope.MoviesTv -> {
+                        // A query the catalog was not asked about (a link, a creator handle) has no catalog state.
+                        val catalogStatus = if (!catalogMatch && !searchDispatchPending) null else SearchRanking.catalogSearchStatus(
+                            query = activeQuery,
+                            busy = catalogBusy || searchDispatchPending,
+                            error = catalogSearch.error.takeIf { catalogMatch },
+                            note = catalogSearch.note.takeIf { catalogMatch },
+                            hasCatalogTitles = rankedCatalogItems.isNotEmpty(),
+                            hasAnyTitles = watchHits.isNotEmpty(),
+                        )
                         LazyColumn(
                             modifier = Modifier.weight(1f).fillMaxWidth(),
                             contentPadding = PaddingValues(top = 8.dp, bottom = bottomPadding),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            if (matchedFilms.isNotEmpty() || rankedCatalogItems.isNotEmpty()) {
+                            if (watchHits.isNotEmpty()) {
                                 item("watch-heading") { SearchSection("Movies and shows") }
                             }
-                            items(matchedFilms, key = { "watch-library-${it.key}" }) { tile ->
-                                SearchFilmCard(tile, model) {
-                                    focusManager.clearFocus()
-                                    onOpenTitle(tile.key)
-                                }
-                            }
-                            if ((catalogBusy || searchDispatchPending) && rankedCatalogItems.isEmpty() && matchedFilms.isEmpty()) {
-                                item(key = "movietv-loading") {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                    ) {
-                                        CircularProgressIndicator(color = Brand, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
-                                        Text("Searching movies & TV…", color = Dim, fontSize = 13.sp)
+                            // The catalog's state shows above library matches too, so a library hit never hides it.
+                            catalogStatus?.let { status ->
+                                item(key = "movietv-status") {
+                                    if (status.loading) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        ) {
+                                            CircularProgressIndicator(color = Brand, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                                            Text(status.text, color = Dim, fontSize = 13.sp)
+                                        }
+                                    } else if (status.failed) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        ) {
+                                            Text(status.text, color = Danger, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                                            QuietActionButton(text = "Retry", onClick = { model.searchExternalCatalog(activeQuery) })
+                                        }
+                                    } else {
+                                        Text(
+                                            text = status.text,
+                                            color = Dim,
+                                            fontSize = 13.sp,
+                                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                                        )
                                     }
                                 }
-                            } else if (rankedCatalogItems.isEmpty() && matchedFilms.isEmpty()) {
-                                val catalogMessage = when {
-                                    !catalogMatch -> null
-                                    catalogSearch.error != null -> catalogSearch.error
-                                    catalogSearch.note == "Clearnet metadata disabled" ->
-                                        "Movies and shows search is off while 2-Hop Private routing or P2P-only metadata is on."
-                                    catalogSearch.note != null -> catalogSearch.note
-                                    else -> null
+                            }
+                            items(watchHits, key = { hit ->
+                                when (hit) {
+                                    is WatchSearchHit.Library -> "watch-library-${hit.tile.key}"
+                                    is WatchSearchHit.Catalog -> "movietv-${hit.item.id}"
                                 }
-                                item(key = "movietv-empty") {
-                                    Text(
-                                        text = catalogMessage ?: "No movies or shows match \"$activeQuery\".",
-                                        color = if (catalogSearch.error != null && catalogMatch) Danger else Dim,
-                                        fontSize = 13.sp,
-                                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-                                    )
-                                }
-                            } else {
-                                items(rankedCatalogItems, key = { "movietv-${it.id}" }) { catItem ->
-                                    Box(Modifier.padding(horizontal = 20.dp)) {
+                            }) { hit ->
+                                when (hit) {
+                                    is WatchSearchHit.Library -> SearchFilmCard(hit.tile, model) {
+                                        focusManager.clearFocus()
+                                        onOpenTitle(hit.tile.key)
+                                    }
+                                    is WatchSearchHit.Catalog -> Box(Modifier.padding(horizontal = 20.dp)) {
+                                        val catItem = hit.item
                                         SearchCatalogTitleRow(
                                             item = catItem,
                                             onOpen = {

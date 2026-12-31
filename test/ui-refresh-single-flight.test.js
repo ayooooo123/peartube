@@ -87,6 +87,7 @@ function harness({ jobs = [], loaded = true, hold = '' } = {}) {
       : '',
     'let refreshTimer = 0, refreshBegan = -Infinity, eventOwed = false',
     'const READ_SILENCE_MS = 120000',
+    "const vaultKnown = () => Boolean(S.vault), readVault = () => api('/v1/vault/status').catch(noop)",
     block('soon'),
     block('refresh'),
     block('refreshNow'),

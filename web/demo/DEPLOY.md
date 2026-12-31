@@ -22,6 +22,10 @@ cp web/demo/index.html web/demo/demo.css web/demo/demo.js \
 
 cp web/assets/player-worker.js \
    web/assets/peartube_web_lite.wasm web/assets/peartube_web_lite.wasm.gz web/assets/peartube_web_lite.wasm.br \
+   web/assets/peartube_web_h264.wasm web/assets/peartube_web_h264.wasm.gz web/assets/peartube_web_h264.wasm.br \
+   web/assets/peartube_web_h265.wasm web/assets/peartube_web_h265.wasm.gz web/assets/peartube_web_h265.wasm.br \
+   web/assets/peartube_web_vp9.wasm web/assets/peartube_web_vp9.wasm.gz web/assets/peartube_web_vp9.wasm.br \
+   web/assets/peartube_web_av1.wasm web/assets/peartube_web_av1.wasm.gz web/assets/peartube_web_av1.wasm.br \
    web/assets/peartube_web.wasm web/assets/peartube_web.wasm.gz web/assets/peartube_web.wasm.br \
    dist-wasm-demo/assets/
 
@@ -102,7 +106,7 @@ rm -f /tmp/lite.wasm.br /tmp/full.wasm.br
 - [ ] Open `https://<your-domain>/demo/` in Chrome, Safari, and Firefox with DevTools Network tab open (Disable cache checked).
 - [ ] Confirm `peartube_web_lite.wasm` shows `Content-Encoding: br`, `200`, an encoded payload the size of `web/assets/peartube_web_lite.wasm.br`, and `peartube_web.wasm` is **NOT** fetched on page load.
 - [ ] Drop a local `.mkv` (H.264/HEVC + AC-3/DTS/TrueHD + SRT/PGS + chapters): verify instant playback, the `lite · … br` pill stays green, HUD preserves `0 SW video decoders`, shows MSE HW + Rust/WASM audio + open/seek timing, and zero network requests leave the browser for the local file.
-- [ ] Drop a local `.avi` or Vorbis clip: verify live `lite -> full` lazy upgrade (`peartube_web.wasm` fetched on demand, HUD updates to `full · … br / … raw (lazy)`).
+- [ ] Drop a local `.avi` or Vorbis clip: verify live `lite -> full` lazy upgrade (`peartube_web.wasm` fetched on demand, HUD updates to `full · … br / … raw (lazy)`), and a software-only H.264 clip: verify upgrade to `peartube_web_h264.wasm` instead.
 - [ ] Verify mobile Safari / iOS Safari inline playback (`playsinline`, `muted` video + Web Audio unlock button).
 
 ## Optional: Externally Hosted Sample Clips

@@ -713,7 +713,8 @@ export function createApi(state) {
       if (req.method === 'POST' && path === '/v1/external/refresh')
         return state.external.refreshStream((await body(req)).token)
       if (req.method === 'POST' && path === '/v1/external/play') {
-        const res = await state.external.resolvePlay(await body(req))
+        const cancelled = () => req.socket?.destroyed === true
+        const res = await state.external.resolvePlay(await body(req), { cancelled })
         if ((res?.mode === 'peartube' || res?.kind === 'peartube') && res.entry) {
           const entry = viaApi(req, res.entry)
           return { ...res, entry, streamUrl: entry.streamUrl }
@@ -1184,6 +1185,14 @@ export function createApi(state) {
         url.pathname === '/web/peartube_web.wasm.gz' ||
         url.pathname === '/web/peartube_web_lite.wasm' ||
         url.pathname === '/web/peartube_web_lite.wasm.gz' ||
+        url.pathname === '/web/peartube_web_h264.wasm' ||
+        url.pathname === '/web/peartube_web_h264.wasm.gz' ||
+        url.pathname === '/web/peartube_web_h265.wasm' ||
+        url.pathname === '/web/peartube_web_h265.wasm.gz' ||
+        url.pathname === '/web/peartube_web_vp9.wasm' ||
+        url.pathname === '/web/peartube_web_vp9.wasm.gz' ||
+        url.pathname === '/web/peartube_web_av1.wasm' ||
+        url.pathname === '/web/peartube_web_av1.wasm.gz' ||
         url.pathname === '/web/player-worker.js')
     ) {
       const name = url.pathname.slice(5)

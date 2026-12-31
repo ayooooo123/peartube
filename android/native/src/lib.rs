@@ -319,8 +319,21 @@ fn parse_player_options(
         frame_rate_mode,
         prefer_fel_12bit: prefer_fel_12bit != 0,
         steep_dsd_filter: true,
+        audio_languages: device_languages(env).unwrap_or_else(|_| {
+            // A Java exception left pending aborts the app at the next JNI call.
+            let _ = env.exception_clear();
+            Vec::new()
+        }),
         ..PlayerOptions::default()
     }
+}
+
+/// The languages set on the device, best first: `en-US`, `hi-IN`.
+fn device_languages(env: &mut JNIEnv) -> jni::errors::Result<Vec<String>> {
+    let locales = env.call_static_method("android/os/LocaleList", "getDefault", "()Landroid/os/LocaleList;", &[])?.l()?;
+    let tags = env.call_method(&locales, "toLanguageTags", "()Ljava/lang/String;", &[])?.l()?;
+    let tags = String::from(env.get_string(&JString::from(tags))?);
+    Ok(tags.split(',').map(str::to_owned).collect())
 }
 
 struct JniByteSource {

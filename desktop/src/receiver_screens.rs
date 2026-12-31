@@ -351,7 +351,7 @@ impl TvReceiverApp {
                         .rounded(px(16.))
                         .bg(rgb(CARD_ELEVATED))
                         .child(div().text_lg().font_weight(FontWeight::BOLD).child(self.link.notice().map_or("Your TV is ready", |(headline, _)| headline)))
-                        .child(div().text_sm().text_color(rgb(DIM)).child(self.link.notice().map_or(
+                        .child(div().text_sm().text_color(rgb(DIM)).child(self.account_notice().map_or(
                             "Cast from any phone or Mac, browse Discover, or link your PearTube account under Account.",
                             |(_, detail)| detail,
                         )))

@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs'
+import { rankKit } from './search-rank.js'
 
 const ASSET_VER = (() => {
   try {
@@ -6,7 +7,14 @@ const ASSET_VER = (() => {
     const wrk = readFileSync(new URL('../web/assets/player-worker.js', import.meta.url))
     let h = 0x811c9dc5
     for (let i = 0; i < wrk.length; i++) h = Math.imul(h ^ wrk[i], 0x01000193) >>> 0
-    for (const rel of ['../web/assets/peartube_web.wasm', '../web/assets/peartube_web_lite.wasm']) {
+    for (const rel of [
+    '../web/assets/peartube_web.wasm',
+    '../web/assets/peartube_web_lite.wasm',
+    '../web/assets/peartube_web_h264.wasm',
+    '../web/assets/peartube_web_h265.wasm',
+    '../web/assets/peartube_web_vp9.wasm',
+    '../web/assets/peartube_web_av1.wasm'
+  ]) {
       try {
         const b = readFileSync(new URL(rel, import.meta.url))
         h = Math.imul(h ^ (b.length >>> 0), 0x01000193) >>> 0
@@ -2074,23 +2082,25 @@ function authHeaders (json) {
   if (token) headers.authorization = 'Bearer ' + token
   return headers
 }
-function signInFirst () {
-  needsToken = true
-  $('authForm').hidden = false
+// sent: the token of the refused request. The answer to an older token says nothing about the one in use now.
+function signInFirst (sent) {
+  if (sent === token) needsToken = true
+  if (needsToken) $('authForm').hidden = false
   return new Error('Sign in with the access token first.')
 }
 // Every call goes through here: the token rides along, a 401 asks for it, errors come back as messages.
 // silence: give up after this many milliseconds without a new byte, for a read that others wait for. A slow one goes on.
 async function api (path, { method, body, silence } = {}) {
-  const cut = silence ? new AbortController() : null
+  const cut = silence ? new AbortController() : null, sent = token
   let timer = 0
   const heard = () => { clearTimeout(timer); timer = setTimeout(() => cut.abort(), silence) }
   if (cut) heard()
   try {
     const res = await fetch(path, { method: method || (body !== undefined ? 'POST' : 'GET'), headers: authHeaders(body !== undefined), body: body !== undefined ? JSON.stringify(body) : undefined, signal: cut ? cut.signal : undefined })
+    if (cut && res.status === 401) throw signInFirst(sent)
     let data = null
     try { data = cut ? await readJson(res, heard) : await res.json() } catch (err) { if (cut && cut.signal.aborted) throw err }
-    if (res.status === 401) throw signInFirst()
+    if (res.status === 401) throw signInFirst(sent)
     if (!res.ok) throw Object.assign(new Error((data && data.error) || 'The relay answered ' + res.status), { status: res.status, data })
     return data
   } finally { if (cut) clearTimeout(timer) }
@@ -2350,6 +2360,7 @@ function showTab () {
   if (tab === 'similar') showSimilarPage(place.arg)
   else stopSimilarPage()
   if (tab !== 'sharing' && typeof stopNetScene === 'function') stopNetScene()
+  if (tab === 'discover' && cameFrom !== tab) discoverOpened()
   render()
   paintBar()
   scrollBack(top)
@@ -2585,13 +2596,13 @@ async function refreshNow () {
     // Before the first library lands, the header shows the relay's real peers instead of "0 peers".
     const first = !S.loaded
     if (first) status.then(st => { S.status = st; recordNetSample(st) }, () => {})
-    const [st, src, ent, jb, pl, set, ident, vlt, pr, ext] = await Promise.all([
+    const [st, src, ent, jb, pl, set, ident, , pr, ext] = await Promise.all([
       status, read('/v1/sources'), read('/v1/entries'), read('/v1/jobs'),
       read('/v1/plugins').catch(() => ({ plugins: [] })),
       // Another tab, a reopen or the relay itself can change settings; reload them once this page may see them.
       S.settings ? read('/v1/settings').catch(() => S.settings) : null,
       S.settings ? read('/v1/identity').catch(() => S.identity) : null,
-      S.settings ? read('/v1/vault/status').catch(() => S.vault) : null,
+      S.settings ? readVault() : null,
       S.settings ? read('/v1/pair/status').catch(() => S.pair) : null,
       S.settings && !needsToken ? read('/v1/external/config').catch(() => extCfg) : null
     ])
@@ -2600,7 +2611,6 @@ async function refreshNow () {
     if (!first && typeof recordNetSample === 'function') recordNetSample(st)
     if (set) S.settings = set
     if (ident) S.identity = ident
-    if (vlt) S.vault = vlt
     if (pr) S.pair = pr
     if (ext) {
       extCfg = ext
@@ -2646,11 +2656,79 @@ function refreshSettingsView () {
   if (shown === settingsShown || $('settingsBody').contains(document.activeElement)) return
   renderSettings()
 }
+// ---- The vault's state. Several requests can answer with it at once (the 4-second poll, a relay event, a button);
+// the one asked last wins, so a slow old answer cannot undo a lock. Discover is told of every lock and unlock.
+let vaultAsked = 0, vaultTold = 0
+// Counts the reasons to look at the vault, and the first word on it: see askEmptyAgain.
+let vaultNews = 0
+// Counts the locks: what was asked for before one must not name anyone after it.
+let vaultLocks = 0
+// Why the last read failed. Until the first clear answer on the vault nobody knows if the follow list may be shown.
+// Only an old relay without the route (404) has nothing to hide; a refusal or a broken answer says nothing.
+let vaultError = null
+const vaultKnown = () => Boolean(S.vault || (vaultError && vaultError.status === 404))
+const vaultClear = v => Boolean(v) && typeof v.configured === 'boolean' && typeof v.locked === 'boolean'
+const vaultLocked = () => Boolean(S.vault && S.vault.configured && S.vault.locked)
+async function askVault (path, opts, key) {
+  const asked = ++vaultAsked
+  const r = await api(path, opts)
+  setVault(key ? r[key] : r, asked)
+  return r
+}
+// All readers share the read on its way. After its answer comes a pause: vaultCheck() then waits for the end of it.
+const VAULT_PAUSE_MS = 1000
+let vaultRead = null, vaultPause = 0, vaultOwed = false
+function readVault () {
+  if (vaultRead) return vaultRead
+  clearTimeout(vaultPause)
+  vaultPause = 0
+  vaultOwed = false
+  const read = vaultRead = askVault('/v1/vault/status', { silence: READ_SILENCE_MS }).then(r => {
+    if (!vaultClear(r)) throw new Error(DISC_UNKNOWN)
+  }).catch(err => {
+    if (read !== vaultRead) return
+    if (!vaultKnown()) vaultError = err
+    if (!S.vault && tab === 'discover') renderDiscoverV2(false)
+  }).then(() => {
+    if (read !== vaultRead) return
+    vaultRead = null
+    vaultPause = setTimeout(() => { vaultPause = 0; if (vaultOwed) readVault() }, VAULT_PAUSE_MS)
+  })
+  return vaultRead
+}
+function setVault (vault, asked) {
+  if (!vaultClear(vault) || asked < vaultTold) return
+  vaultTold = asked
+  const was = vaultLocked()
+  const first = !S.vault
+  S.vault = vault
+  if (first) vaultNews++
+  if (vaultLocked() !== was) {
+    emptyAsked = false
+    discVaultTurned()
+  } else if (first && discState.loaded && !discState.creators.length && askEmptyAgain(0)) reloadDiscover()
+  else if (first && tab === 'discover') renderDiscoverV2(false)
+}
+// An empty Discover answer can come from a lock this page never saw, already over. True when there was a reason to
+// look at the vault since the count news was taken, and only once until the vault turns: a busy relay sends many events.
+let emptyAsked = false
+function askEmptyAgain (news) {
+  if (emptyAsked || news === vaultNews || !S.vault || !S.vault.configured || S.vault.locked) return false
+  return (emptyAsked = true)
+}
+// Looks for a lock on its own when a full refresh() waits or did not run: at a relay event, behind the player, and
+// when a hidden tab comes back.
+function vaultCheck () {
+  if (!S.vault || !S.vault.configured) return
+  vaultNews++
+  if (vaultRead || vaultPause) vaultOwed = true
+  else readVault()
+}
 let settingsLoaded = false
 async function loadSettings () {
   try { S.settings = await api('/v1/settings') } catch (err) { void err; S.settings = null }
   try { S.identity = S.settings ? await api('/v1/identity') : null } catch (err) { void err; S.identity = null }
-  try { S.vault = S.settings ? await api('/v1/vault/status') : null } catch (err) { void err; S.vault = null }
+  if (S.settings && !S.vault) await readVault()
   // The page no longer re-reads everything every few seconds, so a pairing already under way shows from the start.
   try { S.pair = S.settings ? await api('/v1/pair/status') : null } catch (err) { void err; S.pair = null }
   if (S.settings && !needsToken) loadExternalConfig()
@@ -5145,6 +5223,9 @@ function renderAdd () {
 // (or Search) also asks outside the library: the sources that are on, and other relays. The words are part of the
 // address (#search/blue train), so Back returns to them and a reload keeps them.
 const FIND_SHOWN = 12
+// library-rank:begin  src/search-rank.js, so the library ranks as global search does
+const { rankedFirst, catalogRanked } = (${rankKit})()
+// library-rank:end
 const LINK_WORDS = /^(https?|peartube|magnet):[^ ]+$/i
 const findWords = () => $('srcInput').value.trim()
 function showFindWords (words) {
@@ -5174,11 +5255,12 @@ function findIn (words) {
   has.track = (name, of) => { const n = fold(name); return need.some(w => n.includes(w)) && has(name + ' ' + of) }
   return has
 }
-function findGroup (title, n, body) {
+function findGroup (title, { shown, total }, body) {
+  const more = total > shown.length
   return h('section', { class: 'find-group' },
-    h('div', { class: 'row-head' }, h('h3', null, title), h('span', { class: 'count' }, n > FIND_SHOWN ? FIND_SHOWN + ' of ' + n : String(n))),
+    h('div', { class: 'row-head' }, h('h3', null, title), h('span', { class: 'count' }, more ? shown.length + ' of ' + total : String(total))),
     body,
-    n > FIND_SHOWN ? h('div', { class: 'hint' }, 'Type more words to narrow these.') : null)
+    more ? h('div', { class: 'hint' }, 'Type more words to narrow these.') : null)
 }
 function findTrack ({ t, e }) {
   return h('button', { class: 'find-track', 'data-find-track': e.key, onclick: () => openDetail(t.key) },
@@ -5198,14 +5280,16 @@ function renderFind (force) {
   }
   const tiles = libraryTiles()
   const has = findIn(words)
-  const albums = tiles.filter(t => t.kind === 'album' && has(t.title))
-  const tracks = tiles.filter(t => t.kind === 'album').flatMap(t => t.items.filter(i => has.track(trackName(i.e), t.title)).map(i => ({ t, e: i.e })))
-  const films = tiles.filter(t => (t.kind === 'movie' || t.kind === 'show') && has(t.title))
-  const clips = tiles.filter(t => t.kind === 'video' && has(t.title))
+  // Best match first, so the cap cuts noise and never the title asked for: the series Weeds before "In the Weeds".
+  const top = (list, titleOf) => rankedFirst(list, words, titleOf, FIND_SHOWN)
+  const albums = top(tiles.filter(t => t.kind === 'album' && has(t.title)), t => t.title)
+  const tracks = top(tiles.filter(t => t.kind === 'album').flatMap(t => t.items.filter(i => has.track(trackName(i.e), t.title)).map(i => ({ t, e: i.e }))), r => trackName(r.e))
+  const films = top(tiles.filter(t => (t.kind === 'movie' || t.kind === 'show') && has(t.title)), t => t.title)
+  const clips = top(tiles.filter(t => t.kind === 'video' && has(t.title)), t => t.title)
   const link = LINK_WORDS.test(words)
-  const shown = [...albums.slice(0, FIND_SHOWN), ...films.slice(0, FIND_SHOWN), ...clips.slice(0, FIND_SHOWN)]
-  const signature = [words, S.offline, S.loaded, needsToken, albums.length, tracks.length, films.length, clips.length,
-    ...shown.map(t => t.key + tileState(t)[0] + t.items.length + '/' + (t.keys || []).length), ...tracks.slice(0, FIND_SHOWN).map(r => r.e.key)].join('|')
+  const shown = [...albums.shown, ...films.shown, ...clips.shown]
+  const signature = [words, S.offline, S.loaded, needsToken, albums.total, tracks.total, films.total, clips.total,
+    ...shown.map(t => t.key + tileState(t)[0] + t.items.length + '/' + (t.keys || []).length), ...tracks.shown.map(r => r.e.key)].join('|')
   if (!force && signature === findSignature) return
   findSignature = signature
   const parts = [h('h2', null, 'In your library')]
@@ -5215,11 +5299,11 @@ function renderFind (force) {
       $('addInput').focus()
     }) }, 'Add to library')))
   }
-  if (albums.length) parts.push(findGroup('Albums', albums.length, h('div', { class: 'album-grid' }, albums.slice(0, FIND_SHOWN).map(albumCard))))
-  if (tracks.length) parts.push(findGroup('Tracks', tracks.length, h('div', { class: 'find-tracks' }, tracks.slice(0, FIND_SHOWN).map(findTrack))))
-  if (films.length) parts.push(findGroup('Movies and series', films.length, h('div', { class: 'grid' }, films.slice(0, FIND_SHOWN).map(videoTile))))
-  if (clips.length) parts.push(findGroup('Clips', clips.length, h('div', { class: 'grid wide-grid' }, clips.slice(0, FIND_SHOWN).map(t => wideTile(t, tileLine(t), 0, () => openDetail(t.key))))))
-  if (!link && !albums.length && !tracks.length && !films.length && !clips.length) {
+  if (albums.total) parts.push(findGroup('Albums', albums, h('div', { class: 'album-grid' }, albums.shown.map(albumCard))))
+  if (tracks.total) parts.push(findGroup('Tracks', tracks, h('div', { class: 'find-tracks' }, tracks.shown.map(findTrack))))
+  if (films.total) parts.push(findGroup('Movies and series', films, h('div', { class: 'grid' }, films.shown.map(videoTile))))
+  if (clips.total) parts.push(findGroup('Clips', clips, h('div', { class: 'grid wide-grid' }, clips.shown.map(t => wideTile(t, tileLine(t), 0, () => openDetail(t.key))))))
+  if (!link && !albums.total && !tracks.total && !films.total && !clips.total) {
     parts.push(h('div', { class: 'empty' }, S.offline ? 'Cannot reach the relay.' : !S.loaded && !needsToken ? 'Loading the library…' : 'Nothing in your library matches “' + words + '”.'))
   }
   box.replaceChildren(...parts)
@@ -5546,8 +5630,9 @@ async function searchSources (query, names) {
     srcRedraw([part.source], [run, srcArrival(part.source, g)])
   }
   try {
+    const sent = token
     const res = await fetch('/v1/search/sources', { method: 'POST', headers: authHeaders(true), body: JSON.stringify({ query, sources: list, stream: true }), signal: ctrl.signal })
-    if (res.status === 401) throw signInFirst()
+    if (res.status === 401) throw signInFirst(sent)
     if (!res.ok) {
       let data = null
       try { data = await res.json() } catch {}
@@ -6519,6 +6604,7 @@ const discState = {
   browseLoading: false,
   browseSeq: 0,
   feedSeq: 0,
+  turn: 0, // counts the reloads and vault turns: an answer to a request from before one is dropped
   feedDirty: false,
   pendingAcquire: new Set()
 }
@@ -6531,7 +6617,7 @@ const discThumbIO = 'IntersectionObserver' in window ? new IntersectionObserver(
   for (const x of entries) {
     if (x.isIntersecting) {
       discThumbIO.unobserve(x.target)
-      discThumbAsk(x.target.dataset.dthumb)
+      if (x.target.isConnected) discThumbAsk(x.target.dataset.dthumb)
     }
   }
 }, { rootMargin: '300px' }) : null
@@ -6559,11 +6645,16 @@ function discThumbApply (path, url) {
 function discThumbPump () {
   while (discThumbBusy < 4 && discThumbWait.length) {
     const path = discThumbWait.shift()
+    const turn = discState.turn
     discThumbBusy++
     fetch(path, { headers: authHeaders() })
       .then(res => res.status === 200 ? res.blob().then(b => URL.createObjectURL(b)) : null)
       .catch(() => null)
       .then(url => {
+        if (turn !== discState.turn) {
+          if (url) URL.revokeObjectURL(url)
+          return
+        }
         discThumbs.set(path, url)
         while (discThumbs.size > DISC_THUMBS_MAX) {
           const oldest = discThumbs.keys().next().value
@@ -6629,6 +6720,68 @@ function discErrorText (err) {
   return who ? who + ' (' + msg + ')' : msg
 }
 
+// Forgets the followed creators, their feed and every picture, and drops the requests on their way.
+function dropDiscover () {
+  discState.turn++
+  discState.feedSeq++
+  Object.assign(discState, { loaded: false, loadingCreators: false, creators: [], feedItems: [], feedErrors: [], feedLoading: false, feedDirty: false })
+  discThumbWait.length = 0
+  for (const url of discThumbs.values()) if (url) URL.revokeObjectURL(url)
+  discThumbs.clear()
+}
+function reloadDiscover () {
+  dropDiscover()
+  return loadDiscoverInitial()
+}
+// Everything on the page that can name a followed creator goes at a lock: topic results too, as they mark who is
+// followed, and the last toast, also a dismissed one (one with a button is never from Discover). Drawn also when
+// another place is open, or the names would stay in the hidden page. A film that plays goes on.
+function clearDiscoverAtLock () {
+  vaultLocks++
+  dropDiscover()
+  discState.browseSeq++
+  Object.assign(discState, { filterCreator: '', mode: 'feed', browseQuery: '', browseCreators: [], browseItems: [], browseErrors: [], browseLoading: false })
+  say('discFollowMsg', '')
+  $('discFollowInput').value = ''
+  if (!$('toast').classList.contains('has-act')) {
+    dismissToast()
+    $('toast').replaceChildren()
+  }
+  renderDiscoverV2(true)
+}
+function discVaultTurned () {
+  if (vaultLocked()) return clearDiscoverAtLock()
+  dropDiscover()
+  if (tab === 'discover') loadDiscoverInitial()
+  else renderDiscoverV2(true)
+}
+const DISC_LOCKED = 'The vault is locked. Unlock it in Channels to see and follow creators.'
+const DISC_UNKNOWN = 'The relay has not said yet if the vault is locked. The page asks again every few seconds.'
+const discUnknown = () => needsToken ? 'Sign in with the access token to see and follow creators.' : DISC_UNKNOWN
+const discIds = list => JSON.stringify((list || []).map(c => c.id))
+// Follows or unfollows. Null when the vault turned meanwhile: the answer is then not to be painted.
+async function changeFollows (path, opts) {
+  const locks = vaultLocks
+  if (!vaultKnown()) await readVault()
+  if (!vaultKnown()) throw !needsToken && vaultError && vaultError.status === 403 ? vaultError : new Error(discUnknown())
+  if (vaultLocked()) throw new Error(DISC_LOCKED)
+  if (locks !== vaultLocks) return null
+  const turn = discState.turn
+  let res = null
+  try { res = await api(path, opts) } catch (err) {
+    if (err.status === 503 && S.vault && S.vault.configured) {
+      // A read already on its way may be older than the lock.
+      await vaultRead
+      await readVault()
+    }
+    throw vaultLocked() ? new Error(DISC_LOCKED) : err
+  }
+  if (turn === discState.turn) return res
+  // The load after the unlock may hold this change already.
+  if (!vaultLocked() && !(discState.loaded && discIds(res.creators) === discIds(discState.creators))) reloadDiscover()
+  return null
+}
+
 async function loadDiscoverFeed (forceRefresh) {
   if (discState.unavailable) return
   if (!discState.creators.length) {
@@ -6639,6 +6792,7 @@ async function loadDiscoverFeed (forceRefresh) {
     return
   }
   const seq = ++discState.feedSeq
+  const news = vaultNews
   discState.feedLoading = true
   renderDiscoverV2(true)
   const qs = new URLSearchParams()
@@ -6653,6 +6807,7 @@ async function loadDiscoverFeed (forceRefresh) {
     discState.feedItems = Array.isArray(res.items) ? res.items : []
     discState.feedErrors = Array.isArray(res.errors) ? res.errors : []
     discState.updatedAt = Number(res.updatedAt) || Date.now()
+    if (!discState.feedItems.length && !discState.feedErrors.length && askEmptyAgain(news)) reloadDiscover()
   } catch (err) {
     if (seq !== discState.feedSeq) return
     if (err.status === 404) {
@@ -6669,18 +6824,23 @@ async function loadDiscoverFeed (forceRefresh) {
 }
 
 async function loadDiscoverInitial () {
-  if (discState.loaded || discState.loadingCreators || discState.unavailable) return
+  if (discState.loaded || discState.loadingCreators || discState.unavailable || vaultLocked()) return
   if (needsToken && !token) return
+  const turn = discState.turn
+  const news = vaultNews
   discState.loadingCreators = true
   renderDiscoverV2(true)
   try {
     const res = await api('/v1/discover/creators')
+    if (turn !== discState.turn) return
     discState.creators = Array.isArray(res.creators) ? res.creators : []
+    if (!discState.creators.length && askEmptyAgain(news)) return reloadDiscover()
     discState.loaded = true
     discState.loadingCreators = false
-    renderDiscoverV2(true)
-    if (discState.creators.length) await loadDiscoverFeed(false)
+    // Draws the creators too: drawn before it, the page would say for a moment that there are no films.
+    await loadDiscoverFeed(false)
   } catch (err) {
+    if (turn !== discState.turn) return
     discState.loadingCreators = false
     if (err.status === 404) {
       discState.unavailable = true
@@ -6731,7 +6891,8 @@ async function browseDiscoverTopic (topic) {
 
 async function followDiscoverCreator (payload, btn, msgId) {
   return act(btn, async () => {
-    const res = await api('/v1/discover/creators', { body: payload })
+    const res = await changeFollows('/v1/discover/creators', { body: payload })
+    if (!res) return
     discState.creators = Array.isArray(res.creators) ? res.creators : discState.creators
     discState.loaded = true
     const who = (res.creator && res.creator.name) || payload.name || 'Creator'
@@ -6756,7 +6917,8 @@ async function followDiscoverCreator (payload, btn, msgId) {
 
 async function unfollowDiscoverCreator (creator, btn) {
   return act(btn, async () => {
-    const res = await api('/v1/discover/creators/' + encodeURIComponent(creator.id), { method: 'DELETE' })
+    const res = await changeFollows('/v1/discover/creators/' + encodeURIComponent(creator.id), { method: 'DELETE' })
+    if (!res) return
     discState.creators = Array.isArray(res.creators) ? res.creators : discState.creators.filter(c => c.id !== creator.id)
     if (discState.filterCreator === creator.id) discState.filterCreator = ''
     toast('Unfollowed ' + (creator.name || creator.id))
@@ -6782,14 +6944,18 @@ async function acquireDiscoverItem (item, audioOnly, btn) {
   } else if (item.music) {
     payload.music = item.music
   }
+  const locks = vaultLocks
   discState.pendingAcquire.add(item.acquireId)
   renderDiscoverV2(true)
   try {
     await act(btn, async () => {
-      const job = await api('/v1/acquire', { body: payload })
+      let job = null
+      try { job = await api('/v1/acquire', { body: payload }) } catch (err) {
+        throw locks === vaultLocks ? err : new Error('A video could not be added.')
+      }
       if (!useAudio && item.source === 'youtube') rememberEntrySource(item.acquireId, item.url)
       if (job && job.jobId && !S.jobs.some(j => j.jobId === job.jobId)) S.jobs.unshift(job)
-      toast('Adding “' + item.title + '” to PearTube')
+      if (locks === vaultLocks) toast('Adding “' + item.title + '” to PearTube')
       refresh()
     })
   } finally {
@@ -6804,19 +6970,22 @@ async function openDiscoverWatch (url, meta = {}, startAt = 0, qualityId = '', o
   if (!targetUrl) return
   if (!opts.fromQueue) primeAudioGesture()
   const reqSeq = ++discoverWatchSeq
+  const locks = vaultLocks
+  // A newer press, or a lock since: the answer opens nothing. The film or queue that already plays goes on.
+  const late = () => reqSeq !== discoverWatchSeq || (locks !== vaultLocks && !opts.fromQueue && !opts.keepQueue)
   if (player) showStatus('Loading video…')
   else toast('Loading video…')
   let w
   try {
     w = await api('/v1/discover/watch', { body: { url: targetUrl, ...(qualityId ? { quality: qualityId } : {}) } })
   } catch (err) {
-    if (reqSeq !== discoverWatchSeq) return
+    if (late()) return
     const msg = (err && err.message) || 'Could not load video.'
     if (player) showStatus(msg, true)
     toast(msg)
     return
   }
-  if (reqSeq !== discoverWatchSeq) return
+  if (late()) return
   if (!w || !w.streamUrl) {
     const msg = 'No playable stream found.'
     if (player) showStatus(msg, true)
@@ -6948,21 +7117,27 @@ function discItemState (it) {
 }
 
 let discoverV2Shown = ''
+let discWaitShown = ''
 function renderDiscoverV2 (force) {
   const isBrowse = discState.mode === 'browse'
+  // The follow list, and the marks of it in topic results, stay off the page until the first word on the vault.
+  const known = vaultKnown()
+  const marked = c => Boolean(known && c.followed)
+  const creators = known ? discState.creators : []
   const rawItems = isBrowse ? discState.browseItems : discState.feedItems
   const visibleItems = rawItems.filter(item => {
     if (discState.filterSource && item.source !== discState.filterSource) return false
     if (!isBrowse && discState.filterCreator && item.creatorId !== discState.filterCreator) return false
     return true
   })
-  const errors = isBrowse ? discState.browseErrors : discState.feedErrors
+  const errors = isBrowse ? discState.browseErrors : known ? discState.feedErrors : []
   const itemStates = visibleItems.map(it => it.id + ':' + discItemState(it))
   const sig = JSON.stringify([
+    known, Boolean(vaultError), needsToken,
     discState.loaded, discState.loadingCreators, discState.unavailable,
     discState.mode, discState.browseQuery, discState.browseLoading, discState.feedLoading,
     discState.filterSource, discState.filterCreator,
-    discState.creators.map(c => c.id + ':' + c.name),
+    creators.map(c => c.id + ':' + c.name),
     discState.browseCreators.map(c => c.id + ':' + (c.followed ? '1' : '0')),
     errors.map(discErrorText),
     itemStates
@@ -6989,7 +7164,7 @@ function renderDiscoverV2 (force) {
   const creatorRow = $('discCreators')
   discThumbsLetGo(creatorRow)
   const creatorEls = []
-  if (discState.creators.length) {
+  if (creators.length) {
     creatorEls.push(h('button', {
       class: 'chip',
       type: 'button',
@@ -7002,7 +7177,7 @@ function renderDiscoverV2 (force) {
         loadDiscoverFeed(false)
       }
     }, 'All creators'))
-    for (const c of discState.creators) {
+    for (const c of creators) {
       const active = !isBrowse && discState.filterCreator === c.id
       const selectBtn = h('button', {
         class: 'disc-creator-btn',
@@ -7046,7 +7221,7 @@ function renderDiscoverV2 (force) {
   redrawKeepingFocus(creatorRow, creatorEls)
 
   const srcRow = $('discSources')
-  const showFilterSources = !discState.unavailable && (discState.creators.length > 0 || isBrowse)
+  const showFilterSources = !discState.unavailable && (creators.length > 0 || isBrowse)
   const showSources = !discState.unavailable
   srcRow.hidden = !showSources
   if (showSources) {
@@ -7075,7 +7250,7 @@ function renderDiscoverV2 (force) {
 
   const browseBar = $('discBrowseBar')
   browseBar.hidden = !isBrowse
-  if (isBrowse) $('discBrowseTitle').textContent = 'Topic: ' + discState.browseQuery
+  $('discBrowseTitle').textContent = isBrowse ? 'Topic: ' + discState.browseQuery : ''
 
   const bcBox = $('discBrowseCreators')
   discThumbsLetGo(bcBox)
@@ -7088,12 +7263,12 @@ function renderDiscoverV2 (force) {
         h('div', { class: 'name', title: c.name }, c.name),
         h('div', { class: 'meta' }, discSourceName(c.source))),
       h('button', {
-        class: c.followed ? 'btn quiet' : 'btn',
+        class: marked(c) ? 'btn quiet' : 'btn',
         type: 'button',
-        disabled: Boolean(c.followed),
+        disabled: !known || marked(c),
         'data-fk': 'disc-bfollow-' + c.id,
         onclick: e => followDiscoverCreator({ source: c.source, url: c.url, name: c.name, channelId: c.channelId, handle: c.handle }, e.currentTarget)
-      }, c.followed ? 'Following' : 'Follow'))))
+      }, marked(c) ? 'Following' : 'Follow'))))
   } else {
     bcBox.replaceChildren()
   }
@@ -7104,17 +7279,29 @@ function renderDiscoverV2 (force) {
   errBox.textContent = errLines.length ? 'Some sources could not be reached: ' + errLines.join(' · ') : ''
 
   const gridWrap = $('discFeedGrid')
+  const loading = isBrowse ? discState.browseLoading : known ? discState.feedLoading || discState.loadingCreators : !vaultError && !needsToken
+  const wait = discState.unavailable || !loading ? '' : isBrowse ? 'Browsing ' + discState.browseQuery + '…' : 'Loading creator drops…'
+  if (wait && wait === discWaitShown) return
+  discWaitShown = wait
   discThumbsLetGo(gridWrap)
   if (discState.unavailable) {
     gridWrap.replaceChildren(h('p', { class: 'disc-empty' }, 'Creator discovery is not available on this peer.'))
     return
   }
-  if ((isBrowse && discState.browseLoading) || (!isBrowse && (discState.feedLoading || discState.loadingCreators))) {
-    const label = isBrowse ? 'Browsing ' + discState.browseQuery + '…' : 'Loading creator drops…'
-    gridWrap.replaceChildren(h('div', { class: 'slsk-wait' }, h('span', { class: 'slsk-spin', 'aria-hidden': 'true' }), label))
+  if (wait) {
+    gridWrap.replaceChildren(h('div', { class: 'slsk-wait' }, h('span', { class: 'slsk-spin', 'aria-hidden': 'true' }), wait))
     return
   }
-  if (!isBrowse && !discState.creators.length) {
+  if (!isBrowse && !known) {
+    gridWrap.replaceChildren(h('p', { class: 'disc-empty' }, discUnknown()))
+    return
+  }
+  if (!isBrowse && vaultLocked()) {
+    gridWrap.replaceChildren(h('p', { class: 'disc-empty' }, DISC_LOCKED), h('div', { class: 'row', style: 'margin-top:12px' },
+      h('button', { class: 'btn', type: 'button', onclick: () => goPlace('#channels', () => $('vaultCard').scrollIntoView({ block: 'center' })) }, 'Open Channels')))
+    return
+  }
+  if (!isBrowse && !creators.length) {
     gridWrap.replaceChildren(h('p', { class: 'disc-empty' }, 'Pick a topic above or use Follow creator.'))
     return
   }
@@ -7168,8 +7355,15 @@ $('discBackFeed').onclick = () => {
   }
 }
 
+// Discover may have stayed empty after a lock this page never saw (see askEmptyAgain): opening it again asks again.
+function discoverOpened () {
+  if (!S.vault || !S.vault.configured || vaultLocked() || !discState.loaded || discState.feedLoading) return
+  if (!discState.feedItems.length && !discState.feedErrors.length) reloadDiscover()
+}
 let discoverShown = ''
 function renderDiscover () {
+  // Beside the list, not after it: the first drawing waits for both.
+  if (!vaultKnown() && !needsToken && !vaultRead && !vaultPause) readVault()
   if (!discState.loaded && !discState.loadingCreators && !discState.unavailable) loadDiscoverInitial()
   renderDiscoverV2(false)
   const shelves = visitedShelves()
@@ -7765,7 +7959,20 @@ function albumAlso (t) {
   if (only) lines.push(plural(only, 'track', 'tracks') + ' only from ' + YT_LABEL + '.')
   return lines.join(' ')
 }
-// Headers land one by one after the page opens; each redraws the lines that depend on them, never the rows.
+// Headers land one by one after the page opens; each redraws the lines that depend on them, never the rows. Those that
+// land in one frame share one repaint. A page redrawn before that frame was built from the same headers, so the old
+// page's repaint is dropped.
+let albumPaint = null
+function queueAlbumPaint (am, t) {
+  if (!albumPaint) {
+    requestAnimationFrame(() => {
+      const p = albumPaint
+      albumPaint = null
+      if (p.am.isConnected) paintAlbumPage(p.t)
+    })
+  }
+  albumPaint = { am, t }
+}
 function paintAlbumPage (t) {
   const box = $('detailBody')
   const common = commonQuality(t)
@@ -7777,20 +7984,24 @@ function paintAlbumPage (t) {
   if (ay) { ay.textContent = albumAlso(t); ay.hidden = !ay.textContent }
   const pv = box.querySelector('[data-prov]')
   if (pv && pv.dataset.prov === t.key) paintProvenanceBlock(pv, t)
-  for (const i of t.items) {
+  const byKey = new Map(t.items.map(i => [i.e.key, i]))
+  for (const line of box.querySelectorAll('[data-q]')) {
+    const i = byKey.get(line.dataset.q)
+    if (!i) continue
     const d = infoData.get(i.e.key)
-    for (const line of box.querySelectorAll('[data-q]')) {
-      if (line.dataset.q !== i.e.key) continue
-      line.textContent = trackMeta(i, d, t.artist, common)
-      line.title = qualityOf(i.e, d)
-    }
-    for (const cell of box.querySelectorAll('[data-dur]')) if (cell.dataset.dur === i.e.key) cell.textContent = duration(trackSecs(d))
-    for (const b of box.querySelectorAll('[data-del]')) {
-      if (b.dataset.del !== i.e.key) continue
-      const [title, label] = trackDeleteLabel(i)
-      b.title = title
-      b.setAttribute('aria-label', label)
-    }
+    musicText(line, trackMeta(i, d, t.artist, common))
+    line.title = qualityOf(i.e, d)
+  }
+  for (const cell of box.querySelectorAll('[data-dur]')) {
+    const i = byKey.get(cell.dataset.dur)
+    if (i) musicText(cell, duration(trackSecs(infoData.get(i.e.key))))
+  }
+  for (const b of box.querySelectorAll('[data-del]')) {
+    const i = byKey.get(b.dataset.del)
+    if (!i) continue
+    const [title, label] = trackDeleteLabel(i)
+    b.title = title
+    b.setAttribute('aria-label', label)
   }
 }
 
@@ -8707,7 +8918,7 @@ async function readInfo (key, read) {
   // are a film's version labels.
   const am = $('detailBody').querySelector('[data-am]')
   const at = am && libraryTiles().find(x => x.key === am.dataset.am)
-  if (at && at.items.some(i => i.e.key === key)) paintAlbumPage(at)
+  if (at && at.items.some(i => i.e.key === key)) queueAlbumPaint(am, at)
   for (const lab of $('detailBody').querySelectorAll('[data-vlabel]')) {
     if (lab.dataset.vlabel === key) lab.textContent = versionLabel(e, Number(lab.dataset.vnum) || 1)
   }
@@ -9337,11 +9548,9 @@ $('vaultPasskeyBtn').onclick = ev => act(ev.currentTarget, async () => {
   const credentialId = bytesToB64Url(cred.rawId)
   const payload = { kind: 'passkey', label: 'Passkey (' + rpId + ')', credentialId, rpId, saltHex, prfOutputHex }
   if (S.vault && S.vault.configured) {
-    const r = await api('/v1/vault/slots', { body: payload })
-    S.vault = r.vault
+    await askVault('/v1/vault/slots', { body: payload }, 'vault')
   } else {
-    const r = await api('/v1/vault/setup', { body: payload })
-    S.vault = r.status
+    await askVault('/v1/vault/setup', { body: payload }, 'status')
   }
   say('vaultMsg', 'Passkey added to vault.')
   refresh()
@@ -9350,12 +9559,10 @@ $('vaultPassBtn').onclick = ev => act(ev.currentTarget, async () => {
   const passphrase = $('vaultPassInput').value
   if (!passphrase || passphrase.length < 4) throw new Error('Enter a passphrase of at least 4 characters.')
   if (S.vault && S.vault.configured) {
-    const r = await api('/v1/vault/slots', { body: { kind: 'passphrase', label: 'Passphrase', passphrase } })
-    S.vault = r.vault
+    await askVault('/v1/vault/slots', { body: { kind: 'passphrase', label: 'Passphrase', passphrase } }, 'vault')
     say('vaultMsg', 'Passphrase slot added.')
   } else {
-    const r = await api('/v1/vault/setup', { body: { passphrase, slotLabel: 'Passphrase' } })
-    S.vault = r.status
+    await askVault('/v1/vault/setup', { body: { passphrase, slotLabel: 'Passphrase' } }, 'status')
     say('vaultMsg', 'Vault encrypted with passphrase.')
   }
   $('vaultPassInput').value = ''
@@ -9379,22 +9586,20 @@ $('vaultUnlockPasskeyBtn').onclick = ev => act(ev.currentTarget, async () => {
   const ext = assertion && assertion.getClientExtensionResults ? assertion.getClientExtensionResults() : {}
   const first = ext && ext.prf && ext.prf.results && ext.prf.results.first
   if (!first) throw new Error('Passkey did not return PRF output.')
-  const r = await api('/v1/vault/unlock', { body: { slotId: slot.id, prfOutputHex: bytesToHex(first) } })
-  S.vault = r.status
+  await askVault('/v1/vault/unlock', { body: { slotId: slot.id, prfOutputHex: bytesToHex(first) } }, 'status')
   say('vaultMsg', 'Vault unlocked with Passkey.')
   refresh()
 }, 'vaultMsg')
 $('vaultUnlockPassBtn').onclick = ev => act(ev.currentTarget, async () => {
   const passphrase = $('vaultPassInput').value
   if (!passphrase) throw new Error('Enter your vault passphrase.')
-  const r = await api('/v1/vault/unlock', { body: { passphrase } })
-  S.vault = r.status
+  await askVault('/v1/vault/unlock', { body: { passphrase } }, 'status')
   $('vaultPassInput').value = ''
   say('vaultMsg', 'Vault unlocked.')
   refresh()
 }, 'vaultMsg')
 $('vaultLockBtn').onclick = ev => act(ev.currentTarget, async () => {
-  S.vault = await api('/v1/vault/lock', { body: {} })
+  await askVault('/v1/vault/lock', { body: {} })
   say('vaultMsg', 'Vault locked and keys cleared from memory.')
   refresh()
 }, 'vaultMsg')
@@ -9535,7 +9740,7 @@ function renderChannels () {
         h('div', { class: 'acts' },
           vlt.locked || (vlt.slots || []).length <= 1
             ? null
-            : h('button', { class: 'btn quiet', onclick: e => act(e.currentTarget, async () => { const r = await api('/v1/vault/slots/' + encodeURIComponent(sl.id), { method: 'DELETE' }); S.vault = r.vault; render() }) }, 'Remove'))))))
+            : h('button', { class: 'btn quiet', onclick: e => act(e.currentTarget, async () => { await askVault('/v1/vault/slots/' + encodeURIComponent(sl.id), { method: 'DELETE' }, 'vault'); render() }) }, 'Remove'))))))
     }
     const pr = S.pair
     if (pr) {
@@ -10126,7 +10331,7 @@ function renderSharing () {
   if (S.settings) lines.push(switchRow('Find HiveRelays automatically', sval('hiverelayDiscover'), on => saveSettings({ hiverelayDiscover: on }), { note: envNote('hiverelayDiscover'), fk: 'hiverelayDiscover' }))
   if (hr.enabled) {
     lines.push(h('div', { class: 'stats' },
-      stat(String((hr.p2pAcceptedRelays || []).length + (hr.configuredRelays || []).filter(r => r.pubkey).length), 'HiveRelays seeding'),
+      stat(String((hr.p2pAcceptedRelays || []).length + (hr.configuredRelays || []).filter(r => r.pubkey && !r.refused).length), 'HiveRelays seeding'),
       stat(String(hr.httpPinnedCores || 0), 'videos pinned'),
       stat(String(hr.bulkPeers || 0), 'relays copying from you')))
     if (hr.servingViewers) lines.push(h('div', { class: 'msg' }, h('span', { class: 'tag ok' }, 'Serving viewers first')))
@@ -10138,7 +10343,9 @@ function renderSharing () {
     const running = new Map((hr.configuredRelays || []).map(r => [r.url.replace(/^https?:[/][/]/, '').replace(/[/]+$/, ''), r]))
     const later = S.settings.restartNeeded.includes('hiverelays')
     lines.push(h('div', { class: 'listedit', style: 'margin-top:10px' }, relays.map(r => h('div', { class: 'entry' }, h('span', null, r.label, ' ',
-      h('span', { class: 'tag' + (running.get(r.label)?.pubkey ? ' ok' : '') }, later && !running.has(r.label) ? 'Not applied yet' : running.get(r.label)?.pubkey ? 'Seeding' : 'Not reached yet')),
+      later && !running.has(r.label) ? h('span', { class: 'tag' }, 'Not applied yet')
+        : running.get(r.label)?.refused ? h('span', { class: 'tag warn' }, 'Key refused')
+          : h('span', { class: 'tag' + (running.get(r.label)?.pubkey ? ' ok' : '') }, running.get(r.label)?.pubkey ? 'Seeding' : 'Not reached yet')),
       h('button', { class: 'btn quiet', 'data-fk': 'hive-' + r.ref, onclick: e => act(e.currentTarget, () => saveSettings({ hiverelays: relays.filter(x => x !== r).map(x => x.ref) })) }, 'Remove')))))
   }
   redrawKeepingFocus($('hiveStatus'), lines)
@@ -11004,43 +11211,58 @@ function pearTubeSourceRow ({ entry: e, isGlobal }, msgId, onPlayResolve) {
       } }, 'Play')))
 }
 
+// Release search that shows each source's results as it answers: onUpdate(r) for every merged
+// answer until every source is done or isCurrent() turns false. Resolves with the last answer.
+async function streamExternalSearch (body, onUpdate, isCurrent) {
+  let r = await api('/v1/external/search', { body: { ...body, partial: true } })
+  for (;;) {
+    if (!isCurrent()) return null
+    onUpdate(r)
+    if (!r || !r.searchId || r.complete !== false) return r
+    r = await api('/v1/external/search', { body: { ...body, partial: true, searchId: r.searchId, version: r.version } })
+  }
+}
+
+let extSourcesSeq = 0
 async function openExternalSources (item, trigger) {
   const dlg = $('extSourcesDlg')
   if (!dlg) return
+  const seq = ++extSourcesSeq
   $('extSourcesTitle').textContent = (item.title || item.imdbId || 'Title') + ' — Sources'
   say('extSourcesMsg', 'Searching PearTube and configured indexers…')
   $('extSourcesList').replaceChildren()
   openOverlay(dlg, trigger)
+  const body = {
+    id: item.id,
+    imdbId: item.imdbId,
+    type: item.type || 'movie',
+    title: item.title,
+    year: item.year || null,
+    season: item.season ?? null,
+    episode: item.episode ?? null
+  }
   try {
-    const r = await api('/v1/external/search', {
-      body: {
-        id: item.id,
-        imdbId: item.imdbId,
-        type: item.type || 'movie',
-        title: item.title,
-        year: item.year || null,
-        season: item.season ?? null,
-        episode: item.episode ?? null
+    await streamExternalSearch(body, r => {
+      const rows = []
+      for (const hit of collectPearTubeSourceRows(r)) {
+        rows.push(pearTubeSourceRow(hit, 'extSourcesMsg', () => closeOverlay('ui')))
       }
-    })
-    const rows = []
-    for (const hit of collectPearTubeSourceRows(r)) {
-      rows.push(pearTubeSourceRow(hit, 'extSourcesMsg', () => closeOverlay('ui')))
-    }
-    for (const c of r.candidates || []) {
-      rows.push(externalCandidateRow(c, item, r.homeRelayConfigured, 'extSourcesMsg', () => closeOverlay('ui')))
-    }
-    if (!rows.length) {
-      let emptyMsg = 'No sources found. Configure indexers in Settings.'
-      if (r.errors && r.errors.length) emptyMsg = r.errors.map(x => x.indexer + ': ' + x.error).join('; ')
-      else if (r.warnings && r.warnings.length) emptyMsg = r.warnings.join('; ')
-      say('extSourcesMsg', emptyMsg)
-      return
-    }
-    say('extSourcesMsg', plural(rows.length, 'source', 'sources') + ' found.')
-    $('extSourcesList').replaceChildren(...rows)
+      for (const c of r.candidates || []) {
+        rows.push(externalCandidateRow(c, item, r.homeRelayConfigured, 'extSourcesMsg', () => closeOverlay('ui')))
+      }
+      const more = r.complete === false ? ' Still asking ' + (r.pending || []).join(', ') + '…' : ''
+      if (!rows.length) {
+        let emptyMsg = 'No sources found. Configure indexers in Settings.'
+        if (r.errors && r.errors.length) emptyMsg = r.errors.map(x => x.indexer + ': ' + x.error).join('; ')
+        else if (r.warnings && r.warnings.length) emptyMsg = r.warnings.join('; ')
+        say('extSourcesMsg', more ? 'Searching…' + more : emptyMsg)
+        return
+      }
+      say('extSourcesMsg', plural(rows.length, 'source', 'sources') + ' found.' + more)
+      $('extSourcesList').replaceChildren(...rows)
+    }, () => seq === extSourcesSeq && dlg.open)
   } catch (err) {
-    say('extSourcesMsg', err.message, true)
+    if (seq === extSourcesSeq) say('extSourcesMsg', err.message, true)
   }
 }
 
@@ -11458,22 +11680,24 @@ async function searchUnifiedStreams (words) {
   say('extUnifiedMsg', 'Searching streams and magnets…')
   list.replaceChildren()
   try {
-    const r = await api('/v1/external/search', { body: parsed })
-    if (seq !== unifiedSearchSeq) return
-    const rows = []
-    for (const hit of collectPearTubeSourceRows(r)) {
-      rows.push(pearTubeSourceRow(hit, 'extUnifiedMsg', null))
-    }
-    for (const c of r.candidates || []) {
-      rows.push(externalCandidateRow(c, parsed, r.homeRelayConfigured, 'extUnifiedMsg', null))
-    }
-    if (!rows.length) {
-      wrap.hidden = true
-      list.replaceChildren()
-      return
-    }
-    say('extUnifiedMsg', plural(rows.length, 'stream', 'streams') + ' found.')
-    list.replaceChildren(...rows.slice(0, 24))
+    await streamExternalSearch(parsed, r => {
+      const rows = []
+      for (const hit of collectPearTubeSourceRows(r)) {
+        rows.push(pearTubeSourceRow(hit, 'extUnifiedMsg', null))
+      }
+      for (const c of r.candidates || []) {
+        rows.push(externalCandidateRow(c, parsed, r.homeRelayConfigured, 'extUnifiedMsg', null))
+      }
+      const more = r.complete === false ? ' Still asking ' + (r.pending || []).join(', ') + '…' : ''
+      if (!rows.length) {
+        if (more) return say('extUnifiedMsg', 'Searching…' + more)
+        wrap.hidden = true
+        list.replaceChildren()
+        return
+      }
+      say('extUnifiedMsg', plural(rows.length, 'stream', 'streams') + ' found.' + more)
+      list.replaceChildren(...rows.slice(0, 24))
+    }, () => seq === unifiedSearchSeq)
   } catch (err) {
     if (seq !== unifiedSearchSeq) return
     say('extUnifiedMsg', err.message, true)
@@ -11503,7 +11727,7 @@ async function searchExternalCatalog (words) {
       api('/v1/catalog/browse?type=series&q=' + encodeURIComponent(words)).catch(() => ({ items: [] })),
       parsed.imdbId ? api('/v1/catalog/title/' + encodeURIComponent(parsed.imdbId) + '?optional=1').catch(() => null) : Promise.resolve(null)
     ])
-    const items = [...(m.items || []).slice(0, 6), ...(s.items || []).slice(0, 6)]
+    const items = catalogRanked(m.items || [], s.items || [], words, 12)
     if (detail && detail.imdbId && !items.some(i => i.imdbId === detail.imdbId)) {
       items.unshift(detail)
     }
@@ -11806,6 +12030,9 @@ $('authForm').onsubmit = async ev => {
     S.settings = await api('/v1/settings')
     localStorage.setItem('peartube.token', token)
     needsToken = false
+    // A vault read from before the sign-in changes nothing when it ends; refresh() asks at once with the new token.
+    vaultRead = null
+    vaultTold = ++vaultAsked
     $('authForm').hidden = true
     $('tokenInput').value = ''
     say('authMsg', '')
@@ -11843,19 +12070,21 @@ addEventListener('pagehide', () => events.close())
 // The stream tells this page when anything changes, but not what changed while it was down or the page was asleep.
 let eventsOpened = false
 events.onopen = () => { if (eventsOpened) soon(); eventsOpened = true }
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') soon() })
 events.onmessage = ev => {
   let event = 'update'
   try { event = JSON.parse(ev.data).event } catch {}
   if (event === 'cast') loadCast()
   else if (event === 'chromecast') loadChromecast()
   else {
+    vaultCheck()
     soon()
     askGlobal().catch(() => {})
   }
 }
-// Idle, the page reads only /v1/status (peers and traffic for the header and Sharing); /v1/events says when the
-// library, sources, jobs or settings change. While work runs, the whole state is read every tick.
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { vaultCheck(); soon() } })
+// Idle, the page reads only /v1/status (peers and traffic for the header and Sharing) and, with a vault, its state:
+// /v1/events says when the library, sources, jobs or settings change, but a missed lock must not leave names on screen.
+// While work runs, the whole state is read every tick.
 async function pollStatus () {
   if (!S.loaded || refreshing) return
   let answered = false
@@ -11872,8 +12101,11 @@ async function pollStatus () {
 }
 function refreshTick () {
   const busy = S.jobs.some(j => j.status === 'running' || j.status === 'queued' || j.status === 'copying' || j.status === 'transferring' || j.status === 'announcing') || plugin('p2p-replicate').replicating || plugin('blob-rechunk').running
+  if (playerBlocking()) vaultCheck()
   if (busy) return refresh()
-  if (document.visibilityState === 'visible') return pollStatus()
+  if (document.visibilityState !== 'visible') return
+  if (!playerBlocking() && S.settings && (S.vault ? S.vault.configured : !vaultKnown())) readVault()
+  return pollStatus()
 }
 setInterval(refreshTick, 4000)
 setInterval(() => { if (tvsOpen()) loadCast() }, 2000)
@@ -12552,6 +12784,10 @@ function showStatus (text, isErr = false, persistent = false) {
       }
     }, 4500)
   }
+}
+// Stage texts that only describe a wait; the first frame or the 'playing' event after it clears them.
+function isResumeClearedStatus (text) {
+  return text === 'Buffering…' || text === 'Loading full codec pack…'
 }
 function hideStatus () {
   clearTimeout(pStatusTimer)
@@ -13611,6 +13847,7 @@ function pointerSeekTime (el, ev) {
 }
 
 const MAX_SUB_CUES = 16
+const MSE_RECOVER_MAX = 3
 const MAX_SUB_CANVAS_W = 1920
 const MAX_SUB_CANVAS_H = 1080
 
@@ -14160,6 +14397,9 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     mseQuotaBackpressure: false,
     mseLazyClear: true,
     mseReusedSb: false,
+    mseKeyframes: [],
+    mseRecoverTries: 0,
+    mseRecoverAt: 0,
     mseInitSentStream: -1,
     staleMseRange: null,
     pendingClearAll: false,
@@ -14811,6 +15051,7 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     if (!vReady || !aReady) return
     if (p.mseDecodeReadyTimer) { clearTimeout(p.mseDecodeReadyTimer); p.mseDecodeReadyTimer = 0 }
     p.primed = true
+    p.trackRevert = null
     p.primedAt = performance.now()
     hideStatus()
     p.freeBasePerf = p.primedAt
@@ -15335,7 +15576,7 @@ function openPlayer (entry, at = 0, savedOnly = false) {
           }
         }
       } catch {
-        fallbackSw(currentMediaTime())
+        recoverMse(currentMediaTime())
       }
     }
     if (p.preOpenedMs && p.ms && p.msUrl && (p.ms.readyState === 'open' || p.ms.readyState === 'closed')) {
@@ -15538,7 +15779,7 @@ function openPlayer (entry, at = 0, savedOnly = false) {
             return
           }
         }
-        fallbackSw(currentMediaTime())
+        recoverMse(currentMediaTime())
       }
       return
     }
@@ -15722,7 +15963,69 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     resetMediaOutputs(atSecs)
     p.worker.postMessage({ cmd: 'seek', seq: p.seq, time: atSecs, videoStream: p.videoStream, audioStream: p.audioStream, subStream: p.subStream, useMse: false, useMseAudio: false, allowWebCodecs: p.allowWebCodecs })
   }
-  video.onerror = () => { if (player === p && p.useMse) fallbackSw(currentMediaTime()) }
+  // An MSE decode or append failure never switches engines: the full codec pack is chosen at open only. Hardware
+  // WebCodecs downloads nothing, so it may take over; otherwise rebuild the SourceBuffer and resume at the next
+  // keyframe, at most MSE_RECOVER_MAX times per 30 s of playback, then stop with a clear error.
+  function recoverMse (atSecs) {
+    if (player !== p || !p.useMse) return
+    if (p.videoStream >= 0 && p.manifest?.webCodecs && p.webCodecsSupported) {
+      fallbackSw(atSecs)
+      return
+    }
+    if (p.mseRecoverTries > 0 && Math.abs(atSecs - p.mseRecoverAt) > 30) p.mseRecoverTries = 0
+    if (p.mseRecoverTries >= MSE_RECOVER_MAX) {
+      p.useMse = false
+      p.paused = true
+      p.playbackFailed = true
+      $('pPlayBtn').textContent = 'Play'
+      $('pMiniPlay').textContent = 'Play'
+      teardownMse()
+      syncWorkerClock(atSecs, false)
+      rampAndSuspendAudio(p)
+      showStatus('Playback error: this video keeps failing to decode in this browser', true)
+      $('pBadge').textContent = 'Can’t play this file'
+      return
+    }
+    // A repeat failure at or past the last resume point skips that keyframe; one before it (after a seek back) does not.
+    const from = p.mseRecoverTries > 0 && atSecs >= p.mseRecoverAt - 0.05 ? Math.max(atSecs, p.mseRecoverAt + 0.05) : atSecs
+    p.mseRecoverTries++
+    const kf = p.mseKeyframes.find(k => k >= from - 0.001)
+    const target = kf ?? from
+    p.mseRecoverAt = target
+    teardownMse()
+    seekTo(target, { forceFull: true, snapKeyframe: true })
+  }
+  p.recoverMse = recoverMse
+
+  // Keyframe times of appended segments, ascending, so MSE recovery can resume at the next IDR.
+  function noteMseKeyframe (pts) {
+    const kfs = p.mseKeyframes
+    const last = kfs.length > 0 ? kfs[kfs.length - 1] : -1
+    if (Math.abs(pts - last) < 0.001) return
+    if (pts > last) kfs.push(pts)
+    else {
+      const at = kfs.findIndex(k => k >= pts)
+      if (Math.abs(kfs[at] - pts) >= 0.001) kfs.splice(at, 0, pts)
+    }
+    if (kfs.length > 512) kfs.shift()
+  }
+
+  function teardownMse () {
+    p.sb = null
+    p.audioSb = null
+    p.ms = null
+    p.preOpenedMs = false
+    p.mseQueue.length = 0
+    if (p.mseAudioQueue) p.mseAudioQueue.length = 0
+    p.mseInFlightItem = null
+    p.mseAudioInFlightItem = null
+    video.pause()
+    video.removeAttribute('src')
+    video.load()
+    if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch {} p.msUrl = '' }
+  }
+
+  video.onerror = () => { if (player === p && p.useMse) recoverMse(currentMediaTime()) }
 
   function updateBadge () {
     if (!p.manifest) return
@@ -15868,6 +16171,7 @@ function openPlayer (entry, at = 0, savedOnly = false) {
         p.lastReadBlock = 1
         if (!p.workerPrefetch) pumpPrefetch(p)
       }
+      const fullPack = startNeedsFullPack(mf, p)
       const autoMatched = Boolean(
         m.autoStarted &&
         Math.abs((m.autoStarted.time || 0) - (p.startAt || 0)) < 0.01 &&
@@ -15876,9 +16180,9 @@ function openPlayer (entry, at = 0, savedOnly = false) {
         m.autoStarted.subStream === p.subStream &&
         Boolean(m.autoStarted.useMse) === Boolean(p.useMse) &&
         Boolean(m.autoStarted.useMseAudio) === Boolean(p.useMseAudio)
-      )
+      ) && !fullPack
       if (!autoMatched) {
-        worker.postMessage({ cmd: 'start', seq: p.seq, time: p.startAt, videoStream: p.videoStream, audioStream: p.audioStream, subStream: p.subStream, useMse: p.useMse, useMseAudio: p.useMseAudio, allowWebCodecs: p.allowWebCodecs })
+        worker.postMessage({ cmd: 'start', seq: p.seq, time: p.startAt, videoStream: p.videoStream, audioStream: p.audioStream, subStream: p.subStream, useMse: p.useMse, useMseAudio: p.useMseAudio, allowWebCodecs: p.allowWebCodecs, ...(fullPack ? { fullPack: true } : {}) })
       }
     } else if (m.type === 'webCodecsError') {
       p.webCodecsSupported = false
@@ -15910,6 +16214,7 @@ function openPlayer (entry, at = 0, savedOnly = false) {
         stopDoviP5(p)
       }
       if (m.type === 'mseSeg') {
+        if (typeof m.keyPts === 'number' && Number.isFinite(m.keyPts)) noteMseKeyframe(m.keyPts)
         if (typeof m.maxEvictCap === 'number' && m.maxEvictCap > 0) p.rustMaxEvictCap = m.maxEvictCap
         if (typeof m.netBps === 'number' && m.netBps > 0) p.measuredNetBps = m.netBps
         if (typeof m.srttMs === 'number' && m.srttMs > 0) p.measuredSrttMs = m.srttMs
@@ -16064,8 +16369,26 @@ function openPlayer (entry, at = 0, savedOnly = false) {
       p.subCues.push(cue)
       pruneExpiredSubCues(p, now)
     } else if (m.type === 'subNeedsFull') {
-      if (player === p) {
+      // The engine is fixed at open; this subtitle codec is not in it, so keep playing without subtitles.
+      p.subStream = -1
+      $('pSubSel').value = '-1'
+      showStatus('These subtitles cannot play here')
+    } else if (m.type === 'trackNeedsFull') {
+      // A track picked mid-stream needs a codec the engine chosen at open lacks: go back to the tracks that played.
+      const back = p.trackRevert
+      p.trackRevert = null
+      if (back && (back.audioStream !== p.audioStream || back.subStream !== p.subStream)) {
+        const audioChanged = back.audioStream !== p.audioStream
+        p.audioStream = back.audioStream
+        p.subStream = back.subStream
+        p.useMseAudio = Boolean(p.useMse && p.mseAudioSupported && p.audioStream >= 0)
+        $('pAudioSel').value = String(p.audioStream)
+        $('pSubSel').value = String(p.subStream)
         seekTo(currentMediaTime(), { forceFull: true })
+        showStatus(audioChanged ? 'This audio track can’t play here' : 'These subtitles cannot play here')
+      } else {
+        showStatus('Playback error: this video needs a codec the player did not load', true)
+        $('pBadge').textContent = 'Can’t play this file'
       }
     } else if (m.type === 'subReady') {
       p.lastSubReadyAt = performance.now()
@@ -16149,7 +16472,7 @@ function openPlayer (entry, at = 0, savedOnly = false) {
 
   function drawSwFrame (f) {
     p.lastDrawWall = performance.now()
-    if ($('pStatus').textContent === 'Buffering…') hideStatus()
+    if (isResumeClearedStatus($('pStatus').textContent)) hideStatus()
     const r = (f.yuv || f.hwFrame) ? getYuvGl() : false
     if (f.hwFrame) {
       const fw = f.w || f.hwFrame.displayWidth || f.hwFrame.codedWidth || 0
@@ -16514,14 +16837,20 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     }, { signal: p.domAbort.signal })
     vid.addEventListener('playing', () => {
       if (p.rebufferDebounceTimer) { clearTimeout(p.rebufferDebounceTimer); p.rebufferDebounceTimer = 0 }
-      if (player === p && !p.rebuffering && $('pStatus').textContent === 'Buffering…') hideStatus()
+      if (player === p && !p.rebuffering && isResumeClearedStatus($('pStatus').textContent)) hideStatus()
     }, { signal: p.domAbort.signal })
   }
   return p
 }
 
+// The worker checked the MSE type against a codec list; the page's exact isTypeSupported can still reject it. A lite
+// engine left with no hardware path for the video loads the full pack on its first start, before any frame.
+function startNeedsFullPack (mf, p) {
+  return Boolean(mf.tier === 'lite' && p.videoStream >= 0 && !p.useMse && !p.allowWebCodecs)
+}
+
 function togglePlay () {
-  if (!player) return
+  if (!player || player.playbackFailed) return
   if (player.ended) {
     cancelVideoAutoAdvance()
     player.ended = false
@@ -16560,7 +16889,8 @@ function togglePlay () {
 }
 
 function seekTo (targetSecs, opts = {}) {
-  if (!player) return
+  // After the MSE recovery bound the player stays stopped with its error showing; reopen the video to retry.
+  if (!player || player.playbackFailed) return
   ensureAudioRunning(player)
   if (player.ended) {
     cancelVideoAutoAdvance()
@@ -16577,6 +16907,8 @@ function seekTo (targetSecs, opts = {}) {
     showStatus('Seeking…')
     return
   }
+  // A user seek starts a fresh MSE recovery budget; recovery and engine restarts seek with forceFull.
+  if (!opts.forceFull) player.mseRecoverTries = 0
   if (!opts.forceFull && !opts.skipInBuffer && player.tryInstantInBufferSeek?.(clamped)) return
   const curTime = player.currentMediaTime ? player.currentMediaTime() : (player.freeBaseMedia || 0)
   const snapKeyframe = opts.snapKeyframe ?? (!opts.forceFull && (player.duration || 0) >= 600 && Math.abs(clamped - curTime) >= 10)
@@ -16763,6 +17095,7 @@ if ($('pQualSel')) {
 }
 $('pAudioSel').onchange = () => {
   if (!player) return
+  player.trackRevert = player.trackRevert || { audioStream: player.audioStream, subStream: player.subStream }
   player.audioStream = Number($('pAudioSel').value)
   player.useMseAudio = Boolean(player.useMse && player.mseAudioSupported && player.audioStream >= 0)
   seekTo(player.currentMediaTime ? player.currentMediaTime() : (player.freeBaseMedia || 0), { forceFull: true })
@@ -16770,6 +17103,7 @@ $('pAudioSel').onchange = () => {
 $('pSubSel').onchange = () => {
   if (!player) return
   player.subBackfillPending = false
+  const prevSub = player.subStream
   player.subStream = Number($('pSubSel').value)
   for (const c of player.subCues) { c.closed = true; try { c.bitmap?.close?.() } catch {} }
   player.subCues.length = 0
@@ -16788,6 +17122,7 @@ $('pSubSel').onchange = () => {
     player.worker.postMessage({ cmd: 'setSub', seq: player.seq, subStream: player.subStream, time: now })
     return
   }
+  player.trackRevert = player.trackRevert || { audioStream: player.audioStream, subStream: prevSub }
   seekTo(now, { forceFull: true })
 }
 $('pMuteBtn').onclick = () => {

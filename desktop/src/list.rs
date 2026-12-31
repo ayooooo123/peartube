@@ -44,6 +44,18 @@ pub fn format_rate(bps: u64) -> String {
     }
 }
 
+fn channel_rail(id: &'static str, title: &'static str, wrap_grid: bool, cards: Vec<AnyElement>) -> Div {
+    let rail = if wrap_grid {
+        h_flex().gap_4().flex_wrap().children(cards).into_any_element()
+    } else {
+        h_flex().id(id).w_full().overflow_x_scroll().gap_4().pb_2().children(cards).into_any_element()
+    };
+    v_flex()
+        .gap_3()
+        .child(div().text_lg().font_weight(FontWeight::BOLD).text_color(rgb(PEARL)).child(title))
+        .child(rail)
+}
+
 pub fn total_peers(status: &Status) -> u64 {
     let routed = status.routes.lan.peers
         + status.routes.public_route.peers
@@ -1576,17 +1588,7 @@ impl PearTube {
                                     .into_any_element()
                             })
                             .collect();
-                        let rail = if wrap_grid {
-                            h_flex().gap_4().flex_wrap().children(cards).into_any_element()
-                        } else {
-                            h_flex().id("ch-mov-rail").w_full().overflow_x_scroll().gap_4().pb_2().children(cards).into_any_element()
-                        };
-                        col.child(
-                            v_flex()
-                                .gap_3()
-                                .child(div().text_lg().font_weight(FontWeight::BOLD).text_color(rgb(PEARL)).child("Movies"))
-                                .child(rail),
-                        )
+                        col.child(channel_rail("ch-mov-rail", "Movies", wrap_grid, cards))
                     })
                     // TV Shows
                     .when(show_series, |col| {
@@ -1620,17 +1622,7 @@ impl PearTube {
                                     .into_any_element()
                             })
                             .collect();
-                        let rail = if wrap_grid {
-                            h_flex().gap_4().flex_wrap().children(cards).into_any_element()
-                        } else {
-                            h_flex().id("ch-ser-rail").w_full().overflow_x_scroll().gap_4().pb_2().children(cards).into_any_element()
-                        };
-                        col.child(
-                            v_flex()
-                                .gap_3()
-                                .child(div().text_lg().font_weight(FontWeight::BOLD).text_color(rgb(PEARL)).child("TV Shows"))
-                                .child(rail),
-                        )
+                        col.child(channel_rail("ch-ser-rail", "TV Shows", wrap_grid, cards))
                     })
                     // Videos / Clips
                     .when(show_clips, |col| {
@@ -1658,17 +1650,7 @@ impl PearTube {
                                     .into_any_element()
                             })
                             .collect();
-                        let rail = if wrap_grid {
-                            h_flex().gap_4().flex_wrap().children(cards).into_any_element()
-                        } else {
-                            h_flex().id("ch-clip-rail").w_full().overflow_x_scroll().gap_4().pb_2().children(cards).into_any_element()
-                        };
-                        col.child(
-                            v_flex()
-                                .gap_3()
-                                .child(div().text_lg().font_weight(FontWeight::BOLD).text_color(rgb(PEARL)).child("Videos"))
-                                .child(rail),
-                        )
+                        col.child(channel_rail("ch-clip-rail", "Videos", wrap_grid, cards))
                     })
                     // Music Albums
                     .when(show_music, |col| {
@@ -1703,17 +1685,7 @@ impl PearTube {
                                     .into_any_element()
                             })
                             .collect();
-                        let rail = if wrap_grid {
-                            h_flex().gap_4().flex_wrap().children(cards).into_any_element()
-                        } else {
-                            h_flex().id("ch-alb-rail").w_full().overflow_x_scroll().gap_4().pb_2().children(cards).into_any_element()
-                        };
-                        col.child(
-                            v_flex()
-                                .gap_3()
-                                .child(div().text_lg().font_weight(FontWeight::BOLD).text_color(rgb(PEARL)).child("Music & Albums"))
-                                .child(rail),
-                        )
+                        col.child(channel_rail("ch-alb-rail", "Music & Albums", wrap_grid, cards))
                     }),
             )
     }

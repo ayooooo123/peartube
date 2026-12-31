@@ -129,6 +129,28 @@ fn shuffle_pool<'a>(tracks: &'a [TrackRow], listed: &'a [usize]) -> impl Iterato
 impl PearTube {
     /// Symmetrical Listen scope pill strip (`For You · Liked · Albums · Artists · Tracks`),
     /// mirroring Watch's top scope strip.
+    fn render_listen_header(&self, active_tab: &ListenTab, cx: &mut Context<Self>) -> Div {
+        v_flex()
+            .gap_3()
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_size(px(30.))
+                            .font_weight(FontWeight::EXTRA_BOLD)
+                            .text_color(rgb(PEARL))
+                            .child("Listen"),
+                    )
+                    .when(!self.is_p2p_only_metadata(), |row| {
+                        row.child(self.render_listen_mode_switch(false, cx))
+                    }),
+            )
+            .child(self.render_listen_scope_strip(active_tab, cx))
+    }
+
     fn render_listen_scope_strip(&self, active_tab: &ListenTab, cx: &mut Context<Self>) -> Div {
         let liked_count = self.liked_songs.len();
         let tabs: [(ListenTab, &'static str, String); 5] = [
@@ -248,27 +270,7 @@ impl PearTube {
                 .pt(px(62.))
                 .pb_24()
                 .gap_6()
-                .child(
-                    v_flex()
-                        .gap_3()
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_4()
-                                .child(
-                                    div()
-                                        .text_size(px(30.))
-                                        .font_weight(FontWeight::EXTRA_BOLD)
-                                        .text_color(rgb(PEARL))
-                                        .child("Listen"),
-                                )
-                                .when(!self.is_p2p_only_metadata(), |row| {
-                                    row.child(self.render_listen_mode_switch(false, cx))
-                                }),
-                        )
-                        .child(self.render_listen_scope_strip(&tab, cx)),
-                )
+                .child(self.render_listen_header(&tab, cx))
                 .child(self.render_liked_songs_view(cx))
                 .into_any_element();
         }
@@ -283,27 +285,7 @@ impl PearTube {
                 .pt(px(62.))
                 .pb_6()
                 .gap_5()
-                .child(
-                    v_flex()
-                        .gap_3()
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_4()
-                                .child(
-                                    div()
-                                        .text_size(px(30.))
-                                        .font_weight(FontWeight::EXTRA_BOLD)
-                                        .text_color(rgb(PEARL))
-                                        .child("Listen"),
-                                )
-                                .when(!self.is_p2p_only_metadata(), |row| {
-                                    row.child(self.render_listen_mode_switch(false, cx))
-                                }),
-                        )
-                        .child(self.render_listen_scope_strip(&tab, cx)),
-                )
+                .child(self.render_listen_header(&tab, cx))
                 .when(is_read_only, |col| {
                     col.child(
                         v_flex()
@@ -572,25 +554,7 @@ impl PearTube {
             .pb_24()
             .gap_7()
             .child(
-                v_flex()
-                    .gap_3()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_4()
-                            .child(
-                                div()
-                                    .text_size(px(30.))
-                                    .font_weight(FontWeight::EXTRA_BOLD)
-                                    .text_color(rgb(PEARL))
-                                    .child("Listen"),
-                            )
-                            .when(!self.is_p2p_only_metadata(), |row| {
-                                row.child(self.render_listen_mode_switch(false, cx))
-                            }),
-                    )
-                    .child(self.render_listen_scope_strip(&ListenTab::ForYou, cx))
+                self.render_listen_header(&ListenTab::ForYou, cx)
                     .when(has_any_music, |col| {
                         let listed = self.listed_track_indices(&ListenTab::ForYou, cx);
                         col.child(h_flex().child(self.render_shuffle_all(&ListenTab::ForYou, &listed, cx)))

@@ -4091,6 +4091,37 @@ impl PearTube {
         .detach();
     }
 
+    fn spawn_mirror_job<F>(
+        &mut self,
+        notice: String,
+        label: String,
+        work: F,
+        cx: &mut Context<Self>,
+    ) where
+        F: FnOnce(ApiClient) -> Result<Value, String> + Send + 'static,
+    {
+        let Some(client) = self.api_client() else {
+            self.fail("Local engine is not ready yet.".into(), cx);
+            return;
+        };
+        self.show_notice(notice.into(), cx);
+        cx.spawn(async move |this, cx| {
+            let res = run_blocking(move || work(client)).await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(err) => Err(err),
+            };
+            let _ = this.update(cx, |this, cx| match outcome {
+                Ok(reply) => this.on_mirror_queued(&label, reply, cx),
+                Err(err) => {
+                    this.clear_saving_notice();
+                    this.fail(err, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn mirror_soulseek_files(
         &mut self,
         peer: String,
@@ -4098,103 +4129,31 @@ impl PearTube {
         title: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(client) = self.api_client() else {
-            self.fail("Local engine is not ready yet.".into(), cx);
-            return;
-        };
         let label = title.clone().unwrap_or_else(|| format!("files from {peer}"));
-        self.show_notice(format!("Queuing “{label}” from {peer}…").into(), cx);
-        cx.spawn(async move |this, cx| {
-            let res = run_blocking(move || client.mirror_soulseek(&peer, &files, title.as_deref())).await;
-            let outcome = match res {
-                Ok(inner) => inner,
-                Err(err) => Err(err),
-            };
-            let _ = this.update(cx, |this, cx| match outcome {
-                Ok(reply) => this.on_mirror_queued(&label, reply, cx),
-                Err(err) => {
-                    this.clear_saving_notice();
-                    this.fail(err, cx);
-                }
-            });
-        })
-        .detach();
+        let notice = format!("Queuing “{label}” from {peer}…");
+        self.spawn_mirror_job(notice, label, move |client| client.mirror_soulseek(&peer, &files, title.as_deref()), cx);
     }
 
     pub fn mirror_youtube_candidate(&mut self, cand: YoutubeCandidate, cx: &mut Context<Self>) {
-        let Some(client) = self.api_client() else {
-            self.fail("Local engine is not ready yet.".into(), cx);
-            return;
-        };
         let fallback_artist = self.source_search.query.clone();
         let label = cand.title.clone();
-        self.show_notice(format!("Saving “{label}” from YouTube…").into(), cx);
-        cx.spawn(async move |this, cx| {
-            let res = run_blocking(move || client.mirror_youtube(&cand, &fallback_artist)).await;
-            let outcome = match res {
-                Ok(inner) => inner,
-                Err(err) => Err(err),
-            };
-            let _ = this.update(cx, |this, cx| match outcome {
-                Ok(reply) => this.on_mirror_queued(&label, reply, cx),
-                Err(err) => {
-                    this.clear_saving_notice();
-                    this.fail(err, cx);
-                }
-            });
-        })
-        .detach();
+        let notice = format!("Saving “{label}” from YouTube…");
+        self.spawn_mirror_job(notice, label, move |client| client.mirror_youtube(&cand, &fallback_artist), cx);
     }
 
     pub fn mirror_soundcloud_candidate(&mut self, cand: SoundcloudCandidate, cx: &mut Context<Self>) {
-        let Some(client) = self.api_client() else {
-            self.fail("Local engine is not ready yet.".into(), cx);
-            return;
-        };
         let fallback_artist = self.source_search.query.clone();
         let label = cand.title.clone();
-        self.show_notice(format!("Saving “{label}” from SoundCloud…").into(), cx);
-        cx.spawn(async move |this, cx| {
-            let res = run_blocking(move || client.mirror_soundcloud(&cand, &fallback_artist)).await;
-            let outcome = match res {
-                Ok(inner) => inner,
-                Err(err) => Err(err),
-            };
-            let _ = this.update(cx, |this, cx| match outcome {
-                Ok(reply) => this.on_mirror_queued(&label, reply, cx),
-                Err(err) => {
-                    this.clear_saving_notice();
-                    this.fail(err, cx);
-                }
-            });
-        })
-        .detach();
+        let notice = format!("Saving “{label}” from SoundCloud…");
+        self.spawn_mirror_job(notice, label, move |client| client.mirror_soundcloud(&cand, &fallback_artist), cx);
     }
 
     pub fn mirror_rumble_candidate(&mut self, cand: RumbleCandidate, audio_only: bool, cx: &mut Context<Self>) {
-        let Some(client) = self.api_client() else {
-            self.fail("Local engine is not ready yet.".into(), cx);
-            return;
-        };
         let fallback_artist = self.source_search.query.clone();
         let label = cand.title.clone();
         let kind = if audio_only { "audio" } else { "video" };
-        self.show_notice(format!("Saving {kind} “{label}” from Rumble…").into(), cx);
-        cx.spawn(async move |this, cx| {
-            let res = run_blocking(move || client.mirror_rumble(&cand, audio_only, &fallback_artist)).await;
-            let outcome = match res {
-                Ok(inner) => inner,
-                Err(err) => Err(err),
-            };
-            let _ = this.update(cx, |this, cx| match outcome {
-                Ok(reply) => this.on_mirror_queued(&label, reply, cx),
-                Err(err) => {
-                    this.clear_saving_notice();
-                    this.fail(err, cx);
-                }
-            });
-        })
-        .detach();
+        let notice = format!("Saving {kind} “{label}” from Rumble…");
+        self.spawn_mirror_job(notice, label, move |client| client.mirror_rumble(&cand, audio_only, &fallback_artist), cx);
     }
 
     pub fn open_shelf(&mut self, peer: String, refresh_remote: bool, cx: &mut Context<Self>) {

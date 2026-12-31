@@ -3711,41 +3711,58 @@ fn pick_best_itunes_song_art(val: &Value, artist: &str, album_or_track: &str) ->
         if upsized.is_empty() || !is_allowed_image_url(&upsized) {
             continue;
         }
-        let f_track = fold_art_text(track);
-        let f_col = fold_art_text(col);
-        let f_art = fold_art_text(art);
-        let mut score = 0i32;
-        if !target_title.is_empty() {
-            if f_col == target_title || f_track == target_title {
-                score += 75;
-            } else if f_col.contains(&target_title)
-                || target_title.contains(&f_col)
-                || f_track.contains(&target_title)
-                || target_title.contains(&f_track)
-            {
-                score += 45;
-            } else {
-                score -= 50;
-            }
-        }
-        if !target_artist.is_empty() {
-            if f_art == target_artist {
-                score += 60;
-            } else if f_art.contains(&target_artist) || target_artist.contains(&f_art) {
-                score += 35;
-            } else {
-                score -= 60;
-            }
-        }
-        if f_col.contains("karaoke") || f_col.contains("tribute") || f_track.contains("karaoke") {
-            score -= 70;
-        }
+        let score = score_track_art_match(track, col, art, &target_title, &target_artist, -70, false);
         if score > best_score && score >= 50 {
             best_score = score;
             best_url = Some(upsized);
         }
     }
     best_url
+}
+
+fn score_track_art_match(
+    track: &str,
+    col: &str,
+    art: &str,
+    target_title: &str,
+    target_artist: &str,
+    junk_penalty: i32,
+    strict_junk: bool,
+) -> i32 {
+    let f_track = fold_art_text(track);
+    let f_col = fold_art_text(col);
+    let f_art = fold_art_text(art);
+    let mut score = 0i32;
+    if !target_title.is_empty() {
+        if f_col == target_title || f_track == target_title {
+            score += 75;
+        } else if f_col.contains(target_title)
+            || target_title.contains(&f_col)
+            || f_track.contains(target_title)
+            || target_title.contains(&f_track)
+        {
+            score += 45;
+        } else {
+            score -= 50;
+        }
+    }
+    if !target_artist.is_empty() {
+        if f_art == target_artist {
+            score += 60;
+        } else if f_art.contains(target_artist) || target_artist.contains(&f_art) {
+            score += 35;
+        } else {
+            score -= 60;
+        }
+    }
+    let is_junk = f_col.contains("karaoke")
+        || f_col.contains("tribute")
+        || f_track.contains("karaoke")
+        || (strict_junk && (f_col.contains("lullaby") || f_art.contains("karaoke")));
+    if is_junk {
+        score += junk_penalty;
+    }
+    score
 }
 
 pub fn pick_best_deezer_album_art(val: &Value, artist: &str, album: &str) -> Option<String> {
@@ -3847,40 +3864,7 @@ pub fn pick_best_deezer_track_art(val: &Value, artist: &str, album_or_track: &st
         if cover.is_empty() || !is_allowed_image_url(&cover) {
             continue;
         }
-        let f_track = fold_art_text(track);
-        let f_col = fold_art_text(col);
-        let f_art = fold_art_text(art);
-        let mut score = 0i32;
-        if !target_title.is_empty() {
-            if f_col == target_title || f_track == target_title {
-                score += 75;
-            } else if f_col.contains(&target_title)
-                || target_title.contains(&f_col)
-                || f_track.contains(&target_title)
-                || target_title.contains(&f_track)
-            {
-                score += 45;
-            } else {
-                score -= 50;
-            }
-        }
-        if !target_artist.is_empty() {
-            if f_art == target_artist {
-                score += 60;
-            } else if f_art.contains(&target_artist) || target_artist.contains(&f_art) {
-                score += 35;
-            } else {
-                score -= 60;
-            }
-        }
-        if f_col.contains("karaoke")
-            || f_col.contains("tribute")
-            || f_col.contains("lullaby")
-            || f_track.contains("karaoke")
-            || f_art.contains("karaoke")
-        {
-            score -= 80;
-        }
+        let score = score_track_art_match(track, col, art, &target_title, &target_artist, -80, true);
         if score > best_score && score >= 50 {
             best_score = score;
             best_url = Some(cover);

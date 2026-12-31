@@ -3100,6 +3100,38 @@ impl PearTube {
             .child(Icon::new(Lucide::ChevronRight).small().text_color(rgb(BRAND)))
     }
 
+    fn open_top_result(&mut self, result: &DesktopTopResult, window: &mut Window, cx: &mut Context<Self>) {
+        match result {
+            DesktopTopResult::LibraryVideo(tile) => {
+                self.open_detail(DetailView::Title(tile.key.clone()), cx);
+            }
+            DesktopTopResult::LibraryAlbum(alb) => {
+                self.open_detail(DetailView::Album(alb.key.clone()), cx);
+            }
+            DesktopTopResult::Catalog(cat) => {
+                self.open_catalog_title(cat.imdb_id.clone(), cat.media_type.clone(), cx);
+            }
+            DesktopTopResult::Creator(creator) => {
+                self.open_creator_channel(
+                    creator.source.clone(),
+                    creator.url.clone(),
+                    creator.display_name().to_string(),
+                    (!creator.id.is_empty()).then(|| creator.id.clone()),
+                    cx,
+                );
+            }
+            DesktopTopResult::Video(vid) => {
+                self.open_external_video(
+                    vid.url.clone(),
+                    Some(vid.source.clone()),
+                    false,
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+
     fn render_search_top_result(&self, hero: DesktopTopResult, cx: &mut Context<Self>) -> Div {
         let (badge, title, subtitle, action_label) = match &hero {
             DesktopTopResult::LibraryVideo(tile) => {
@@ -3216,34 +3248,8 @@ impl PearTube {
                     .border_1()
                     .border_color(rgb(BRAND))
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| match &hero_click {
-                        DesktopTopResult::LibraryVideo(tile) => {
-                            this.open_detail(DetailView::Title(tile.key.clone()), cx);
-                        }
-                        DesktopTopResult::LibraryAlbum(alb) => {
-                            this.open_detail(DetailView::Album(alb.key.clone()), cx);
-                        }
-                        DesktopTopResult::Catalog(cat) => {
-                            this.open_catalog_title(cat.imdb_id.clone(), cat.media_type.clone(), cx);
-                        }
-                        DesktopTopResult::Creator(creator) => {
-                            this.open_creator_channel(
-                                creator.source.clone(),
-                                creator.url.clone(),
-                                creator.display_name().to_string(),
-                                (!creator.id.is_empty()).then(|| creator.id.clone()),
-                                cx,
-                            );
-                        }
-                        DesktopTopResult::Video(vid) => {
-                            this.open_external_video(
-                                vid.url.clone(),
-                                Some(vid.source.clone()),
-                                false,
-                                window,
-                                cx,
-                            );
-                        }
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_top_result(&hero_click, window, cx);
                     }))
                     .when_some(hero_avatar, |row, av| row.child(av))
                     .child(
@@ -3274,34 +3280,8 @@ impl PearTube {
                             .primary()
                             .small()
                             .label(action_label)
-                            .on_click(cx.listener(move |this, _, window, cx| match &hero {
-                                DesktopTopResult::LibraryVideo(tile) => {
-                                    this.open_detail(DetailView::Title(tile.key.clone()), cx);
-                                }
-                                DesktopTopResult::LibraryAlbum(alb) => {
-                                    this.open_detail(DetailView::Album(alb.key.clone()), cx);
-                                }
-                                DesktopTopResult::Catalog(cat) => {
-                                    this.open_catalog_title(cat.imdb_id.clone(), cat.media_type.clone(), cx);
-                                }
-                                DesktopTopResult::Creator(creator) => {
-                                    this.open_creator_channel(
-                                        creator.source.clone(),
-                                        creator.url.clone(),
-                                        creator.display_name().to_string(),
-                                        (!creator.id.is_empty()).then(|| creator.id.clone()),
-                                        cx,
-                                    );
-                                }
-                                DesktopTopResult::Video(vid) => {
-                                    this.open_external_video(
-                                        vid.url.clone(),
-                                        Some(vid.source.clone()),
-                                        false,
-                                        window,
-                                        cx,
-                                    );
-                                }
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_top_result(&hero, window, cx);
                             })),
                     ),
             )

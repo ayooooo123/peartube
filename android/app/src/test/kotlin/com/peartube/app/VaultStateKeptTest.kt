@@ -832,20 +832,25 @@ class VaultStateKeptTest {
         // Killed after the new seed was saved, and before the new channel was.
         Engine.accountKey = LINKED_ACCOUNT
         shutDown(link(yes = false, again = true))
-        assertFalse("the link is finished", "\"before\"" in file("link-answer.json").readText())
+        assertFalse("the link is finished", "\"before\"" in savedAnswer())
         val again = AppModel(app).also { models += it }
         settle()
         assertEquals("the next start does not undo it", LINKED, again.settings.value.tracker)
     }
 
+    private fun savedAnswer(): String {
+        assertTrue("the answer is on disk", file("link-answer.json").exists())
+        return file("link-answer.json").readText()
+    }
+
     @Test
     fun aSecondNoThatFailsLeavesTheFirstAnswerAsItWas() {
         shutDown(link(yes = false))
-        val first = file("link-answer.json").readText()
+        val first = savedAnswer()
         val again = enterWords(again = true)
         Engine.startsToFail.set(1)
         answerAndFail(again, yes = false)
-        assertEquals(first, file("link-answer.json").readText())
+        assertEquals(first, savedAnswer())
     }
 
     @Test

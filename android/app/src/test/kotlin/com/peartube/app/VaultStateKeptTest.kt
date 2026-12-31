@@ -93,8 +93,8 @@ class VaultStateKeptTest {
             /** Runs inside the first account call of a link. */
             @Volatile var onClaim: () -> Unit = {}
             val claims = AtomicInteger()
-            /** The next account write gives its answer only when [release] runs. */
-            @Volatile var hold = false
+            /** The next call of this method gives its answer only when [release] runs. */
+            @Volatile var hold: String? = null
             @Volatile var release: (() -> Unit)? = null
             /** An engine that starts with the words of another account, but opens the old one. */
             @Volatile var keepsAccount = false
@@ -126,24 +126,19 @@ class VaultStateKeptTest {
                 if (refused) throw WorkerException("Timed out waiting for account write to index")
                 writes += key
                 val reply = JSONObject().put("key", key).apply { if (queue) put("queued", true).put("pendingCount", 1) }
-                if (hold) {
-                    hold = false
-                    release = { continuation.resume(reply) }
-                    COROUTINE_SUSPENDED
-                } else {
-                    reply
-                }
+                answer(method, reply, continuation)
             }
             "pairJoin" -> JSONObject().put("paired", true).put("masterSeed", "5e".repeat(32))
                 .put("channelKey", LINKED).put("accountKey", LINKED_ACCOUNT)
             "claimDevice" -> {
                 claims.incrementAndGet()
                 onClaim()
-                JSONObject().put("claimed", true).put("channel", claimedChannel)
+                answer(method, JSONObject().put("claimed", true).put("channel", claimedChannel), continuation)
             }
             "ensureVault" -> {
                 if (accountKey.isEmpty()) throw WorkerException("vault_locked")
-                JSONObject().put("accountKey", accountKey).put("channelKey", if (accountKey == LINKED_ACCOUNT) LINKED else OWN)
+                val named = if (accountKey == LINKED_ACCOUNT) LINKED else OWN
+                answer(method, JSONObject().put("accountKey", accountKey).put("channelKey", named), continuation)
             }
             "start" -> {
                 if (startsToFail.get() > 0 && startsToFail.getAndDecrement() > 0) throw WorkerException("no network")
@@ -160,6 +155,13 @@ class VaultStateKeptTest {
             "accountSyncStatus" -> JSONObject().put("open", true).put("accountKey", accountKey)
             "accountState" -> JSONObject().put("raw", JSONObject(account as Map<*, *>)).put("tombstones", JSONObject())
             else -> throw WorkerException("not in this test: $method")
+        }
+
+        private fun answer(method: String, reply: JSONObject, continuation: Continuation<Any?>): Any {
+            if (hold != method) return reply
+            hold = null
+            release = { continuation.resume(reply) }
+            return COROUTINE_SUSPENDED
         }
     }
 
@@ -207,7 +209,7 @@ class VaultStateKeptTest {
         Engine.openAfterLink = false
         Engine.onClaim = {}
         Engine.claims.set(0)
-        Engine.hold = false
+        Engine.hold = null
         Engine.release = null
         Engine.keepsAccount = false
         Engine.claimedChannel = LINKED
@@ -712,7 +714,7 @@ class VaultStateKeptTest {
     fun aMoveThatRunsWhenTheLinkStartsSendsNothingToTheNewAccount() {
         val model = enterWords()
         Engine.claims.set(0)
-        Engine.hold = true
+        Engine.hold = "accountPut"
         setLocked(model, false)
         until("the first write waits") { Engine.release != null }
         // From the first claim on, each write is one that reaches the new account.
@@ -793,6 +795,36 @@ class VaultStateKeptTest {
 
     @Test
     fun aYesThatDoesNotOpenItsAccountKeepsTheNo() = aFailedYesKeepsTheNo { Engine.keepsAccount = true }
+
+    /** The sheet can be closed while a link runs, and then a second link can start. */
+    @Test
+    fun aLinkThatEndsDuringAnotherOneKeepsTheNo() {
+        val model = enterWords()
+        val question = model.pendingLocalMigration.value!!
+        Engine.hold = "ensureVault"
+        model.resolveLocalMigration(importLocalItems = false)
+        until("the first link waits for the engine") { Engine.release != null }
+        val endFirst = Engine.release!!
+        Engine.release = null
+        model.closeLinkDeviceSheet()
+        Engine.claimedChannel = "cd".repeat(32)
+        Engine.hold = "claimDevice"
+        model.pendingLocalMigration.value = question
+        model.resolveLocalMigration(importLocalItems = true)
+        settle()
+        endFirst()
+        until("the second link waits for the engine") { Engine.release != null }
+        settle()
+        Engine.startsToFail.set(1)
+        Engine.release!!.invoke()
+        until("the second link fails") { !model.pairBusy.value && Engine.startsToFail.get() == 0 }
+        settle()
+        assertEquals("the phone stays with the first account", LINKED, model.settings.value.tracker)
+        relock(model)
+        call(model, "syncMusicStateToAccount", queue(1, 2_000L))
+        settle()
+        assertNothingSent()
+    }
 
     @Test
     fun theWordsEnteredAgainAfterAKillFinishTheLink() {

@@ -1105,6 +1105,8 @@ class AppModel(private val app: Application) {
     @Volatile private var promptedForCurrentLock = false
     /** Held while the plain files move into the account, and while a link saves its answer. */
     private val vaultMove = Mutex()
+    /** Held for a whole link, its undo included. [pairBusy] cannot do this: closing the sheet clears it. */
+    private val linkLock = Mutex()
     /** Plain files move into the account once per unlock; what the account refused waits for the next unlock. */
     private var vaultMoveTried = false
     private val _onboardingPhrase = MutableStateFlow<RecoveryPhraseDraft?>(null)
@@ -7583,7 +7585,7 @@ class AppModel(private val app: Application) {
                         manualVaultLocked = false
                         promptedForCurrentLock = false
                         // First, so that the move of the plain files then sees the right answer.
-                        if (!pairBusy.value) runCatching { undoFailedLink(linkAnswer.openLink) }
+                        if (!linkLock.isLocked) runCatching { undoFailedLink(linkAnswer.openLink) }
                         updateVaultStatus(unlocked.status)
                         vaultError.value = null
                         // Unblock the UI immediately; refresh catalog and account sync in the background.
@@ -10295,6 +10297,7 @@ class AppModel(private val app: Application) {
         pairError.value = null
         scope.launch {
             try {
+                oneLink { }
                 val localOwn = localOwnPublishedEntries()
                 val ask = localOwn.isNotEmpty() || holdsLocalItems()
                 val res = worker.pairJoin(
@@ -10356,6 +10359,7 @@ class AppModel(private val app: Application) {
         pairError.value = null
         scope.launch {
             try {
+                oneLink { }
                 val localOwn = localOwnPublishedEntries()
                 if (localOwn.isNotEmpty() || holdsLocalItems()) {
                     pendingLocalMigration.value = PendingLocalMigration(
@@ -10404,7 +10408,6 @@ class AppModel(private val app: Application) {
                 )
             } catch (e: Exception) {
                 error.value = e.message ?: "Could not complete device linking."
-                if (linkAnswer.openLink != null) runCatching { startEngine(settings.value, linking = false) }
             } finally {
                 pairBusy.value = false
             }
@@ -10432,7 +10435,7 @@ class AppModel(private val app: Application) {
         }
     }
 
-    private suspend fun startEngine(next: Settings, linking: Boolean = pairBusy.value) {
+    private suspend fun startEngine(next: Settings, linking: Boolean = linkLock.isLocked) {
         val link = linkAnswer.openLink.takeIf { !linking }
         worker.start(next)
         undoFailedLink(link)
@@ -10461,6 +10464,19 @@ class AppModel(private val app: Application) {
         startEngine(settings.value, linking = false)
     }
 
+    /**
+     * Runs [link] after the link that already runs, and undoes it when it fails. The wait has a limit, because an engine
+     * that never answers would hold the lock for ever. The running link is not cut off: its claim may still arrive.
+     */
+    private suspend fun oneLink(link: suspend () -> Unit) {
+        val free = withTimeoutOrNull(60_000L) { linkLock.withLock { } }
+        check(free != null && linkLock.tryLock()) { "Another link is still running. Wait, or restart the app. Then link again." }
+        val result = runCatching { link() }
+        if (result.isFailure && linkAnswer.openLink != null) runCatching { startEngine(settings.value, linking = false) }
+        linkLock.unlock()
+        result.getOrThrow()
+    }
+
     private suspend fun applyLinkedAccount(
         masterSeed: String,
         mnemonic: String,
@@ -10469,7 +10485,7 @@ class AppModel(private val app: Application) {
         importLocalChannelKey: String?,
         migrateLocalPersonalState: Boolean,
         activity: FragmentActivity?,
-    ) {
+    ) = oneLink {
         val localSourcesSnapshot = settings.value.sources
         val localWatchSnapshot = watchHistory.value
         val localCreatorsSnapshot = discoverCreators.value

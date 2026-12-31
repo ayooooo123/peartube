@@ -585,6 +585,16 @@ async function waitingDevice(t, listed) {
   const creator = await createNode({ storage, ...net, ...opts })
   t.after(() => creator.close().catch(() => {}))
   await creator.append(listed)
+
+  let here = false
+  let arrives
+  const arrived = new Promise((resolve) => (arrives = resolve))
+  const admit = () => {
+    here = true
+    arrives()
+  }
+  // A close waits for a copy that still reads the record, so this comes before the close of the device.
+  t.after(admit)
   const linked = device(t, { storage: tmp(t, 'linked'), ...opts })
   await linked.start(net)
   await until('the listed title arrives', async () => {
@@ -596,27 +606,17 @@ async function waitingDevice(t, listed) {
   const { channel: own } = await linked.start()
   assert.equal(own.writable, false, 'control: nobody admitted this device')
 
-  let admit
-  const admitted = new Promise((resolve) => (admit = resolve))
-  let here = false
   const { view } = own
   const { get } = view
   view.get = async function (key, opts) {
     if (!here && b4a.toString(key) === 'meta/owner') {
       if (opts)
         throw Object.assign(new Error('Block not available'), { code: 'BLOCK_NOT_AVAILABLE' })
-      await admitted
+      await arrived
     }
     return get.call(this, key, opts)
   }
-  return {
-    channel,
-    linked,
-    admit: () => {
-      here = true
-      admit()
-    }
-  }
+  return { channel, linked, admit }
 }
 
 test(
@@ -1012,10 +1012,9 @@ const openOldStore = async (dir) => {
 // the writer's own log for the update.
 async function loseBlock(dir, step) {
   let store = await openOldStore(dir)
-  const { founded } = migrateHelpers.readLegacyIdentity(dir)
-  const found = await migrateHelpers.discoverCandidateChannels(store, [founded], '')
-  assert.equal(found.length, 1, 'control: the folder holds one channel')
-  const [{ nsName, keyHex }] = found
+  // The copy opens the channel that the folder's account made in this namespace.
+  const nsName = 'tracker'
+  const { founded: keyHex } = migrateHelpers.readLegacyIdentity(dir)
   const channelIn = (ns) =>
     new Autobee(ns, b4a.from(keyHex, 'hex'), {
       apply: makeApply(() => keyHex),
@@ -1026,6 +1025,7 @@ async function loseBlock(dir, step) {
   const bee = channelIn(ns)
   await bee.ready()
   const { key, length } = step === 'open' ? bee.system.bee.core : bee.local
+  assert.ok(length > 0, 'control: the folder holds the channel')
   await bee.close()
   await ns.close()
   const core = store.get({ key, active: false })

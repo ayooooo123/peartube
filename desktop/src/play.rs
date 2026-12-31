@@ -125,6 +125,11 @@ impl Drop for PlayScreen {
 }
 
 impl PlayScreen {
+    /// The end came from the error, not from the film: the video was lost and there was no sound to play on.
+    fn ended_by_error(&self) -> bool {
+        self.state.ended && self.state.error.is_some() && self.state.video.is_none() && self.state.audio.is_none()
+    }
+
     pub fn has_picture(&self) -> bool {
         self.state.video_size.is_some() && (!self.state.buffering || !self.state.position.is_zero())
     }
@@ -500,7 +505,7 @@ impl PlayScreen {
         );
         self.state = player.state();
         // A seek may have started the film again since the event.
-        if ended && self.state.ended && !self.ended_emitted {
+        if ended && self.state.ended && !self.ended_emitted && !self.ended_by_error() {
             self.ended_emitted = true;
             if let Some(dur) = self.state.duration {
                 cx.emit(PlayEvent::Progress(self.entry.id.clone(), self.entry.key.clone(), dur.as_millis() as u64, dur.as_millis() as u64));
@@ -525,7 +530,8 @@ impl PlayScreen {
         if shown && !self.minimized {
             self.sync_seek(window, cx);
         }
-        if self.last_progress_saved.elapsed() >= Duration::from_secs(15)
+        if !self.ended_by_error()
+            && self.last_progress_saved.elapsed() >= Duration::from_secs(15)
             && let Some(dur) = self.state.duration
         {
             self.last_progress_saved = Instant::now();
@@ -723,7 +729,7 @@ impl PlayScreen {
     }
 
     fn leave(&mut self, cx: &mut Context<Self>) {
-        if let Some(dur) = self.state.duration {
+        if !self.ended_by_error() && let Some(dur) = self.state.duration {
             cx.emit(PlayEvent::Progress(
                 self.entry.id.clone(),
                 self.entry.key.clone(),

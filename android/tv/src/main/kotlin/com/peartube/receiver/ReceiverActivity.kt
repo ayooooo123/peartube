@@ -101,6 +101,7 @@ import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerHost
 import com.peartube.app.player.PlayerState
 import com.peartube.app.player.Track
+import com.peartube.app.player.endedByError
 import com.peartube.app.player.lostVideo
 import com.peartube.app.plural
 import com.peartube.player.tv.MiniPlayer
@@ -1447,20 +1448,20 @@ private fun TvAppRoot(
                     // The furthest position for chapter watched marks: every tick, library and Discover alike,
                     // apart from the timed resume writes below.
                     TvStateLogic.chapterFurthestKey(curPlay.entry?.key, curPlay.external?.discoverUrl)?.let { key ->
-                        if (promptReadiness.pendingSeekMs == null && quickSeekTargetMs == null && snap.positionMs > 0L) {
+                        if (promptReadiness.pendingSeekMs == null && quickSeekTargetMs == null && snap.positionMs > 0L && !snap.endedByError) {
                             model.recordChapterFurthest(key, snap.positionMs)
                         }
                         if (ticks % 20 == 0) model.persistChapterFurthest()
                     }
-                    if (curPlay.entry != null && curPlay.kind == TvPlaybackKind.Local && ticks % 20 == 0 && snap.positionMs > 0L) {
+                    if (curPlay.entry != null && curPlay.kind == TvPlaybackKind.Local && ticks % 20 == 0 && snap.positionMs > 0L && !snap.endedByError) {
                         model.recordWatchProgress(curPlay.entry, snap.positionMs, snap.durationMs ?: 0L)
                     }
-                    if (ticks % 24 == 0 && snap.positionMs > 0L) {
+                    if (ticks % 24 == 0 && snap.positionMs > 0L && !snap.endedByError) {
                         model.recordRecentPlaybackProgress(curPlay, snap.positionMs, snap.durationMs ?: 0L)
                     }
                     val sig = tracksSignature(snap)
                     val includeTracks = sig != latestHolder.reportedTracksSig
-                    if (snap.ended) {
+                    if (snap.ended && !snap.endedByError) {
                         if (TvStateLogic.shouldReportCastState(curPlay.kind)) {
                             latestHolder.reportedTracksSig = sig
                             scope.launch {

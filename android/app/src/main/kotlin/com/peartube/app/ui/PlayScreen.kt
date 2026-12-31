@@ -189,6 +189,7 @@ import com.peartube.app.player.PlayerHost
 import com.peartube.app.player.PlayerState
 import com.peartube.app.player.Track
 import com.peartube.app.player.coversVideo
+import com.peartube.app.player.endedByError
 import com.peartube.app.player.hasFirstFrame
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
@@ -686,14 +687,14 @@ fun VideoSessionHost(
                     )
                 }
             }
-            if ((ticks++ % 16 == 0 || st.ended) && !resumeController.shouldPreserveResumeProgress) {
+            if ((ticks++ % 16 == 0 || st.ended) && !st.endedByError && !resumeController.shouldPreserveResumeProgress) {
                 model.recordWatchProgress(entry, st.positionMs, st.durationMs, forceSync = st.ended)
             }
             target?.let {
                 val timeoutMs = if (st.buffering) 12_000L else 2_500L
                 if (!scrubbing && ((!st.buffering && abs(st.positionMs - it) < 1_500) || SystemClock.uptimeMillis() - seekedAt > timeoutMs)) target = null
             }
-            if (st.ended) {
+            if (st.ended && !st.endedByError) {
                 if (!handledEnded) {
                     handledEnded = true
                     val nextQueued = model.videoQueue.value.nextItem

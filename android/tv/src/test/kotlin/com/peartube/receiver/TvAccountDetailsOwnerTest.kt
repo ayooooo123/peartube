@@ -648,6 +648,26 @@ class TvAccountDetailsOwnerTest {
         assertEquals(setOf("film-of-a", "film-2"), model.watchHistory.value.keys)
     }
 
+    private fun assertPlainFilesAreRemoved() {
+        waitFor("the history file is gone") { !historyFile.exists() }
+        waitFor("the relay is gone from the settings file") { Settings.load(castDir).relayThrough.isEmpty() }
+    }
+
+    @Test
+    fun theOwnVaultStillRemovesThePlainFilesAfterARestart() {
+        restart { vaults += CHANNEL_A }
+        engine.update()
+        assertPlainFilesAreRemoved()
+    }
+
+    @Test
+    fun theVaultEventOfAStartStillRemovesThePlainFiles() {
+        restart { vaults += CHANNEL_A }
+        // As at a start of the engine: the event comes before the TV knows any status, and no update follows.
+        engine.vaultEvent()
+        assertPlainFilesAreRemoved()
+    }
+
     @Test
     fun aVaultReadBeforeALinkPermitsNothingAfterIt() {
         aVaultOnA()
@@ -708,6 +728,10 @@ class TvAccountDetailsOwnerTest {
         engine.update()
         settle()
         assertEquals(listOf("d".repeat(64)), savedSources())
+        engine.calls.clear()
+        engine.update()
+        settle()
+        assertEquals("only the refresh itself reads the status", 1, engine.calls.count { it == "status" })
     }
 
     @Test

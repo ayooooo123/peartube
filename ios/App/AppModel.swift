@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import LocalAuthentication
 import Network
+import os
 import SwiftUI
 import UIKit
 
@@ -997,6 +998,24 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private nonisolated static let log = Logger(subsystem: "com.peartube.app", category: "AppModel")
+    private var activeSoundfontPath: String? { soundfontPresent ? storage?.soundfont.path : nil }
+
+    private func warmEntry(_ key: String) {
+        Task {
+            do { _ = try await self.worker?.request("warm", ["key": key]) }
+            catch { Self.log.debug("warmEntry(\(key, privacy: .public)) failed: \(error.localizedDescription, privacy: .public)") }
+        }
+    }
+
+    func playTile(_ tile: LibraryTile, entry: MediaEntry) {
+        if tile.kind == .show {
+            startShowQueue(for: tile, startingAt: entry, shuffle: false)
+        } else {
+            play(entry)
+        }
+    }
+
     func play(_ entry: MediaEntry, at position: Double? = nil, localOnly: Bool = false) {
         playEntryInternal(entry, at: position, localOnly: localOnly, preserveQueue: false)
     }
@@ -1100,16 +1119,13 @@ final class AppModel: ObservableObject {
                 return
             }
         }
-        // Rule 3: Music waits for a video. Pause music, keep its track/position/queue, and mark `Paused for a video`.
         music.pauseForVideo()
         showMusicPlayer = false
         clearActiveExternalPlayback()
         recordProgress(force: true)
         beginRecentWatchForLibraryEntry(entry, startMs: Int64(max(0, start)))
-        let warmKey = entry.key
-        Task { _ = try? await self.worker?.request("warm", ["key": warmKey]) }
-        let sf2 = soundfontPresent ? storage?.soundfont.path : nil
-        player.open(entry, at: start, soundfont: sf2)
+        warmEntry(entry.key)
+        player.open(entry, at: start, soundfont: activeSoundfontPath)
         showSettings = false
         prewarmNextQueuedVideo()
         if let imdb = shouldHydrateImdb, let s = entrySeason, let e = entryEpisode {
@@ -1131,9 +1147,8 @@ final class AppModel: ObservableObject {
         let paused = !player.state.playing
         clearActiveExternalPlayback()
         recordProgress(force: true)
-        let warmKey = entry.key
-        Task { _ = try? await self.worker?.request("warm", ["key": warmKey]) }
-        player.open(entry, at: position, paused: paused, soundfont: soundfontPresent ? storage?.soundfont.path : nil)
+        warmEntry(entry.key)
+        player.open(entry, at: position, paused: paused, soundfont: activeSoundfontPath)
     }
 
     func closePlayback() {
@@ -2300,17 +2315,23 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func mirrorSoulseekAlbum(stateKey: String, peer: String, files: [[String: Any]], title: String) async {
+    private func runSaveJob(stateKey: String, savedLabel: String, noticeText: String, run: (LoopbackApi) async throws -> AcquireJob) async {
         saveStates[stateKey] = .saving
         do {
             let api = try await ensureLoopback()
-            let job = try await api.mirrorSoulseek(peer: peer, files: files, title: title)
+            let job = try await run(api)
             upsertJob(job)
-            saveStates[stateKey] = .saved("Queued")
+            saveStates[stateKey] = .saved(savedLabel)
             await refreshJobs(silent: true)
-            notice = "Saving \(title) from \(peer)"
+            notice = noticeText
         } catch {
             saveStates[stateKey] = .failed(error.localizedDescription)
+        }
+    }
+
+    func mirrorSoulseekAlbum(stateKey: String, peer: String, files: [[String: Any]], title: String) async {
+        await runSaveJob(stateKey: stateKey, savedLabel: "Queued", noticeText: "Saving \(title) from \(peer)") {
+            try await $0.mirrorSoulseek(peer: peer, files: files, title: title)
         }
     }
 
@@ -2319,41 +2340,21 @@ final class AppModel: ObservableObject {
             saveStates[candidate.id] = .failed("Missing video ID.")
             return
         }
-        saveStates[candidate.id] = .saving
         let (artist, trackTitle) = splitArtistAndTitle(candidate.title, fallbackAuthor: candidate.displayAuthor, defaultArtist: "YouTube")
         let album = candidate.album.flatMap { $0.isEmpty ? nil : $0 } ?? trackTitle
-        do {
-            let api = try await ensureLoopback()
-            let job = try await api.mirrorYouTube(
-                artist: artist,
-                album: album,
-                tracks: [["videoId": videoId, "title": trackTitle, "track": 1, "disc": 1]]
-            )
-            upsertJob(job)
-            saveStates[candidate.id] = .saved("Queued")
-            await refreshJobs(silent: true)
-            notice = "Saving track: \(trackTitle)"
-        } catch {
-            saveStates[candidate.id] = .failed(error.localizedDescription)
+        await runSaveJob(stateKey: candidate.id, savedLabel: "Queued", noticeText: "Saving track: \(trackTitle)") {
+            try await $0.mirrorYouTube(artist: artist, album: album, tracks: [["videoId": videoId, "title": trackTitle, "track": 1, "disc": 1]])
         }
     }
 
     func mirrorSoundCloudTrack(_ candidate: SourceCandidate) async {
-        saveStates[candidate.id] = .saving
         let (artist, trackTitle) = splitArtistAndTitle(candidate.title, fallbackAuthor: candidate.displayAuthor, defaultArtist: "SoundCloud")
         let album = candidate.album.flatMap { $0.isEmpty ? nil : $0 } ?? trackTitle
         var track: [String: Any] = ["title": trackTitle, "track": 1, "disc": 1]
         if let tid = candidate.trackId, !tid.isEmpty { track["trackId"] = tid }
         if let u = candidate.url, !u.isEmpty { track["url"] = u }
-        do {
-            let api = try await ensureLoopback()
-            let job = try await api.mirrorSoundCloud(artist: artist, album: album, tracks: [track])
-            upsertJob(job)
-            saveStates[candidate.id] = .saved("Queued")
-            await refreshJobs(silent: true)
-            notice = "Saving track: \(trackTitle)"
-        } catch {
-            saveStates[candidate.id] = .failed(error.localizedDescription)
+        await runSaveJob(stateKey: candidate.id, savedLabel: "Queued", noticeText: "Saving track: \(trackTitle)") {
+            try await $0.mirrorSoundCloud(artist: artist, album: album, tracks: [track])
         }
     }
 
@@ -2363,16 +2364,8 @@ final class AppModel: ObservableObject {
             saveStates[stateKey] = .failed("Missing Rumble URL.")
             return
         }
-        saveStates[stateKey] = .saving
-        do {
-            let api = try await ensureLoopback()
-            let job = try await api.mirrorRumble(title: candidate.title, url: url, rumbleId: candidate.rumbleId, audio: audio)
-            upsertJob(job)
-            saveStates[stateKey] = .saved(audio ? "Audio queued" : "Video queued")
-            await refreshJobs(silent: true)
-            notice = "Saving \(audio ? "audio" : "video"): \(candidate.title)"
-        } catch {
-            saveStates[stateKey] = .failed(error.localizedDescription)
+        await runSaveJob(stateKey: stateKey, savedLabel: audio ? "Audio queued" : "Video queued", noticeText: "Saving \(audio ? "audio" : "video"): \(candidate.title)") {
+            try await $0.mirrorRumble(title: candidate.title, url: url, rumbleId: candidate.rumbleId, audio: audio)
         }
     }
 
@@ -2598,13 +2591,13 @@ final class AppModel: ObservableObject {
             )
             activeRecentWatchContext = recentItem
             upsertRecentWatch(recentItem, forcePersist: true)
-            let sf2 = soundfontPresent ? storage?.soundfont.path : nil
-            player.open(entry, at: Double(resumeMs), soundfont: sf2)
+            player.open(entry, at: Double(resumeMs), soundfont: activeSoundfontPath)
             if resolved.storyboard == nil, sourceName.lowercased() == "youtube", !webpageUrl.isEmpty {
                 let key = entry.key
                 Task { [weak self] in
-                    guard let found = try? await api.discoverStoryboard(url: webpageUrl) else { return }
-                    guard let self, self.player.entry?.key == key, self.activeDiscoverStoryboard == nil else { return }
+                    let found: DiscoverStoryboard?
+                    do { found = try await api.discoverStoryboard(url: webpageUrl) } catch { found = nil }
+                    guard let found, let self, self.player.entry?.key == key, self.activeDiscoverStoryboard == nil else { return }
                     self.activeDiscoverStoryboard = found
                 }
             }
@@ -2983,39 +2976,17 @@ final class AppModel: ObservableObject {
     }
 
     func addDiscoverItem(_ item: DiscoverItem, audioOverride: Bool = false) async {
-        let stateKey = discoverStateKey(for: item, audioOverride: audioOverride)
-        saveStates[stateKey] = .saving
-        let finalId = item.acquireId.isEmpty
-            ? "clip:\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased())"
-            : item.acquireId
+        let finalId = item.acquireId.isEmpty ? "clip:\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased())" : item.acquireId
         let audio = audioOverride ? true : item.audioOnly
-        let music: MusicMeta? = audioOverride
-            ? MusicMeta(title: item.title, artist: item.creatorName.isEmpty ? nil : item.creatorName)
-            : item.music
-        do {
-            let api = try await ensureLoopback()
-            let job = try await api.acquire(
-                id: finalId,
-                title: item.title,
-                url: item.url,
-                page: true,
-                audio: audio,
-                music: music
-            )
-            upsertJob(job)
-            saveStates[stateKey] = .saved(audioOverride ? "Adding audio…" : "Adding…")
-            await refreshJobs(silent: true)
-            notice = "Added to PearTube: \(item.title)"
-        } catch {
-            saveStates[stateKey] = .failed(error.localizedDescription)
+        let music: MusicMeta? = audioOverride ? MusicMeta(title: item.title, artist: item.creatorName.isEmpty ? nil : item.creatorName) : item.music
+        await runSaveJob(stateKey: discoverStateKey(for: item, audioOverride: audioOverride), savedLabel: audioOverride ? "Adding audio…" : "Adding…", noticeText: "Added to PearTube: \(item.title)") {
+            try await $0.acquire(id: finalId, title: item.title, url: item.url, page: true, audio: audio, music: music)
         }
     }
 
     func loadSoulseekSettings() async {
         guard let api = loopback else { return }
-        if let loaded = try? await api.getSettings() {
-            soulseekSettings = loaded
-        }
+        do { soulseekSettings = try await api.getSettings() } catch { /* non-fatal on initial settings refresh */ }
     }
 
     func saveSoulseekSettings(user: String, password: String, share: Bool) async {
@@ -3083,11 +3054,9 @@ final class AppModel: ObservableObject {
 
     private func waveBatches<T>(for specs: [T], firstWave: Int = 4, nextWave: Int = 3) -> [[T]] {
         guard !specs.isEmpty else { return [] }
-        var batches: [[T]] = []
-        var idx = 0
         let firstEnd = min(firstWave, specs.count)
-        batches.append(Array(specs[0..<firstEnd]))
-        idx = firstEnd
+        var batches = [Array(specs[0..<firstEnd])]
+        var idx = firstEnd
         let step = max(1, nextWave)
         while idx < specs.count {
             let end = min(idx + step, specs.count)
@@ -3095,6 +3064,60 @@ final class AppModel: ObservableObject {
             idx = end
         }
         return batches
+    }
+
+    private func buildDedupedShelves(from specs: [CatalogShelfSpec], collected: [String: [CatalogItem]], excludedIds: Set<String> = []) -> [CatalogShelf] {
+        let raw = specs.compactMap { spec -> CatalogShelf? in
+            guard let items = collected[spec.id], !items.isEmpty else { return nil }
+            return CatalogShelf(id: spec.id, title: spec.title, type: spec.type, list: spec.list, genre: spec.genre, items: items, hasMore: items.count >= 20, nextSkip: items.count, seedImdb: spec.seedImdb)
+        }
+        return CatalogShelfLogic.deduplicateShelves(raw, excludedIds: excludedIds).filter { !$0.items.isEmpty }
+    }
+
+    private func runShelfWaveFetch(
+        specs: [CatalogShelfSpec],
+        waves: [[CatalogShelfSpec]],
+        excludedIds: Set<String> = [],
+        useSeededFetch: Bool = false,
+        onWave: @escaping ([CatalogShelf]) -> Void
+    ) async throws -> (error: String?, note: String?) {
+        let api = try await ensureLoopback()
+        var collected: [String: [CatalogItem]] = [:]
+        var firstError: String?
+        var firstNote: String?
+        let seed = catalogSessionSeed
+
+        for wave in waves {
+            if Task.isCancelled { return (firstError, firstNote) }
+            let results = await withTaskGroup(of: (CatalogShelfSpec, CatalogBrowseResult?).self) { group in
+                for spec in wave {
+                    group.addTask {
+                        do {
+                            let res = useSeededFetch
+                                ? try await Self.fetchShelfPage(api: api, type: spec.type, list: spec.list, genre: spec.genre, seedImdb: spec.seedImdb, skip: 0)
+                                : try await api.browseCatalog(type: spec.type, list: spec.list, genre: spec.genre.isEmpty ? nil : spec.genre, skip: 0)
+                            return (spec, res)
+                        } catch {
+                            return (spec, nil)
+                        }
+                    }
+                }
+                var batch: [(CatalogShelfSpec, CatalogBrowseResult?)] = []
+                for await pair in group { batch.append(pair) }
+                return batch
+            }
+            if Task.isCancelled { return (firstError, firstNote) }
+            for (spec, res) in results {
+                guard let res else { continue }
+                collected[spec.id] = (useSeededFetch && !spec.seedImdb.isEmpty)
+                    ? res.items
+                    : CatalogShelfLogic.shuffleForSession(res.items, sessionSeed: seed, scopeKey: "\(spec.id):p0")
+                if firstError == nil, let err = res.error, !err.isEmpty { firstError = err }
+                if firstNote == nil, let note = res.note, !note.isEmpty { firstNote = note }
+            }
+            onWave(buildDedupedShelves(from: specs, collected: collected, excludedIds: excludedIds))
+        }
+        return (firstError, firstNote)
     }
 
     func loadCatalogShelves(force: Bool = false) async {
@@ -3106,85 +3129,19 @@ final class AppModel: ObservableObject {
         catalogBusy = homeCatalogShelves.isEmpty
         catalogError = nil
         let specs = CatalogShelfLogic.homeShelfSpecs
-        let waves = waveBatches(for: specs, firstWave: 4, nextWave: 3)
-
         let task = Task { [weak self] in
             guard let self else { return }
             defer { self.catalogBusy = false }
             do {
-                let api = try await self.ensureLoopback()
-                var collected: [String: [CatalogItem]] = [:]
-                var firstError: String?
-                var firstNote: String?
-
-                for wave in waves {
-                    if Task.isCancelled { return }
-                    let results = await withTaskGroup(of: (String, CatalogBrowseResult?).self) { group in
-                        for spec in wave {
-                            group.addTask {
-                                let res = try? await api.browseCatalog(
-                                    type: spec.type,
-                                    list: spec.list,
-                                    genre: spec.genre.isEmpty ? nil : spec.genre,
-                                    skip: 0
-                                )
-                                return (spec.id, res)
-                            }
-                        }
-                        var batch: [(String, CatalogBrowseResult?)] = []
-                        for await pair in group {
-                            batch.append(pair)
-                        }
-                        return batch
-                    }
-                    if Task.isCancelled { return }
-                    for (id, res) in results {
-                        if let res {
-                            collected[id] = CatalogShelfLogic.shuffleForSession(
-                                res.items,
-                                sessionSeed: self.catalogSessionSeed,
-                                scopeKey: "\(id):p0"
-                            )
-                            if firstError == nil, let err = res.error, !err.isEmpty {
-                                firstError = err
-                            }
-                            if firstNote == nil, let note = res.note, !note.isEmpty {
-                                firstNote = note
-                            }
-                        }
-                    }
-
-                    let rawShelves = specs.compactMap { spec -> CatalogShelf? in
-                        guard let items = collected[spec.id], !items.isEmpty else { return nil }
-                        return CatalogShelf(
-                            id: spec.id,
-                            title: spec.title,
-                            type: spec.type,
-                            list: spec.list,
-                            genre: spec.genre,
-                            items: items,
-                            hasMore: items.count >= 20,
-                            nextSkip: items.count
-                        )
-                    }
-                    let deduped = CatalogShelfLogic.deduplicateShelves(rawShelves).filter { !$0.items.isEmpty }
+                let outcome = try await self.runShelfWaveFetch(specs: specs, waves: self.waveBatches(for: specs)) { deduped in
                     self.homeCatalogShelves = deduped
-                    if let firstMovies = deduped.first(where: { $0.type == "movie" }) {
-                        self.catalogMovies = firstMovies.items
-                    }
-                    if let firstSeries = deduped.first(where: { $0.type == "series" }) {
-                        self.catalogSeries = firstSeries.items
-                    }
+                    if let firstMovies = deduped.first(where: { $0.type == "movie" }) { self.catalogMovies = firstMovies.items }
+                    if let firstSeries = deduped.first(where: { $0.type == "series" }) { self.catalogSeries = firstSeries.items }
                     self.catalogBusy = false
                 }
-
-                if self.homeCatalogShelves.isEmpty {
-                    self.catalogError = firstError ?? firstNote
-                }
+                if self.homeCatalogShelves.isEmpty { self.catalogError = outcome.error ?? outcome.note }
             } catch {
-                if !Task.isCancelled {
-                    self.catalogError = error.localizedDescription
-                }
+                if !Task.isCancelled { self.catalogError = error.localizedDescription }
             }
         }
         homeCatalogLoadTask = task
@@ -3194,114 +3151,39 @@ final class AppModel: ObservableObject {
 
     func loadWatchCatalogShelves(type: String, force: Bool = false) async {
         let isSeries = type.lowercased() == "series"
-        let existing = isSeries ? watchSeriesShelves : watchMovieShelves
-        if !force && !existing.isEmpty { return }
-
-        if isSeries {
-            watchSeriesShelvesTask?.cancel()
-        } else {
-            watchMovieShelvesTask?.cancel()
-        }
-
+        if !force && !(isSeries ? watchSeriesShelves : watchMovieShelves).isEmpty { return }
+        if isSeries { watchSeriesShelvesTask?.cancel() } else { watchMovieShelvesTask?.cancel() }
         let specs = isSeries ? CatalogShelfLogic.discoverSeriesShelfSpecs : CatalogShelfLogic.discoverMovieShelfSpecs
-        let waves = waveBatches(for: specs, firstWave: 4, nextWave: 3)
 
         let task = Task { [weak self] in
             guard let self else { return }
             do {
-                let api = try await self.ensureLoopback()
-                var collected: [String: [CatalogItem]] = [:]
-
-                for wave in waves {
-                    if Task.isCancelled { return }
-                    let results = await withTaskGroup(of: (String, [CatalogItem]).self) { group in
-                        for spec in wave {
-                            group.addTask {
-                                let res = try? await api.browseCatalog(
-                                    type: spec.type,
-                                    list: spec.list,
-                                    genre: spec.genre.isEmpty ? nil : spec.genre,
-                                    skip: 0
-                                )
-                                return (spec.id, res?.items ?? [])
-                            }
-                        }
-                        var batch: [(String, [CatalogItem])] = []
-                        for await pair in group {
-                            batch.append(pair)
-                        }
-                        return batch
-                    }
-                    if Task.isCancelled { return }
-                    for (id, items) in results {
-                        collected[id] = CatalogShelfLogic.shuffleForSession(
-                            items,
-                            sessionSeed: self.catalogSessionSeed,
-                            scopeKey: "\(id):p0"
-                        )
-                    }
-
-                    let rawShelves = specs.compactMap { spec -> CatalogShelf? in
-                        guard let items = collected[spec.id], !items.isEmpty else { return nil }
-                        return CatalogShelf(
-                            id: spec.id,
-                            title: spec.title,
-                            type: spec.type,
-                            list: spec.list,
-                            genre: spec.genre,
-                            items: items,
-                            hasMore: items.count >= 20,
-                            nextSkip: items.count
-                        )
-                    }
-                    let deduped = CatalogShelfLogic.deduplicateShelves(rawShelves).filter { !$0.items.isEmpty }
+                _ = try await self.runShelfWaveFetch(specs: specs, waves: self.waveBatches(for: specs)) { deduped in
                     if isSeries {
                         self.watchSeriesShelves = deduped
-                        if self.catalogSeries.isEmpty, let first = deduped.first {
-                            self.catalogSeries = first.items
-                        }
+                        if self.catalogSeries.isEmpty, let first = deduped.first { self.catalogSeries = first.items }
                     } else {
                         self.watchMovieShelves = deduped
-                        if self.catalogMovies.isEmpty, let first = deduped.first {
-                            self.catalogMovies = first.items
-                        }
+                        if self.catalogMovies.isEmpty, let first = deduped.first { self.catalogMovies = first.items }
                     }
                 }
             } catch {
-                if !Task.isCancelled && self.catalogError == nil {
-                    self.catalogError = error.localizedDescription
-                }
+                if !Task.isCancelled && self.catalogError == nil { self.catalogError = error.localizedDescription }
             }
         }
-        if isSeries {
-            watchSeriesShelvesTask = task
-        } else {
-            watchMovieShelvesTask = task
-        }
+        if isSeries { watchSeriesShelvesTask = task } else { watchMovieShelvesTask = task }
         await task.value
     }
 
-    private static func fetchShelfPage(
-        api: LoopbackApi,
-        type: String,
-        list: String,
-        genre: String,
-        seedImdb: String,
-        skip: Int
-    ) async throws -> CatalogBrowseResult {
+    private static func fetchShelfPage(api: LoopbackApi, type: String, list: String, genre: String, seedImdb: String, skip: Int) async throws -> CatalogBrowseResult {
         let cleanSeed = seedImdb.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanSeed.isEmpty {
-            if let sim = try? await api.similarCatalog(imdbId: cleanSeed, type: type, skip: skip),
-               !sim.items.isEmpty || skip > 0 || genre.isEmpty {
-                return sim
-            }
+            do {
+                let sim = try await api.similarCatalog(imdbId: cleanSeed, type: type, skip: skip)
+                if !sim.items.isEmpty || skip > 0 || genre.isEmpty { return sim }
+            } catch { /* fall back to genre catalog browse */ }
         }
-        return try await api.browseCatalog(
-            type: type,
-            list: list,
-            genre: genre.isEmpty ? nil : genre,
-            skip: skip
-        )
+        return try await api.browseCatalog(type: type, list: list, genre: genre.isEmpty ? nil : genre, skip: skip)
     }
 
     func refreshBecauseYouWatchedShelves(force: Bool = false) async {
@@ -3311,408 +3193,208 @@ final class AppModel: ObservableObject {
             becauseYouWatchedShelves = []
             return
         }
-        if !force && !becauseYouWatchedShelves.isEmpty && becauseYouWatchedShelves.map(\.id) == specs.map(\.id) {
-            return
-        }
+        if !force && !becauseYouWatchedShelves.isEmpty && becauseYouWatchedShelves.map(\.id) == specs.map(\.id) { return }
         becauseYouWatchedTask?.cancel()
         let watchedIds = BecauseYouWatchedLogic.watchedImdbIds(recent: recentWatches)
 
         let task = Task { [weak self] in
             guard let self else { return }
             do {
-                let api = try await self.ensureLoopback()
-                let results = await withTaskGroup(of: (String, [CatalogItem]).self) { group in
-                    for spec in specs {
-                        group.addTask {
-                            let res = try? await Self.fetchShelfPage(
-                                api: api,
-                                type: spec.type,
-                                list: spec.list,
-                                genre: spec.genre,
-                                seedImdb: spec.seedImdb,
-                                skip: 0
-                            )
-                            return (spec.id, res?.items ?? [])
-                        }
-                    }
-                    var batch: [(String, [CatalogItem])] = []
-                    for await pair in group {
-                        batch.append(pair)
-                    }
-                    return batch
+                _ = try await self.runShelfWaveFetch(specs: specs, waves: [specs], excludedIds: watchedIds, useSeededFetch: true) { deduped in
+                    self.becauseYouWatchedShelves = deduped
                 }
-                if Task.isCancelled { return }
-                let specById = Dictionary(uniqueKeysWithValues: specs.map { ($0.id, $0) })
-                let byId: [String: [CatalogItem]] = Dictionary(uniqueKeysWithValues: results.map { id, items in
-                    let hasSeed = !(specById[id]?.seedImdb.isEmpty ?? true)
-                    let ordered = hasSeed ? items : CatalogShelfLogic.shuffleForSession(
-                        items,
-                        sessionSeed: self.catalogSessionSeed,
-                        scopeKey: "\(id):p0"
-                    )
-                    return (id, ordered)
-                })
-                let raw = specs.compactMap { spec -> CatalogShelf? in
-                    guard let items = byId[spec.id], !items.isEmpty else { return nil }
-                    return CatalogShelf(
-                        id: spec.id,
-                        title: spec.title,
-                        type: spec.type,
-                        list: spec.list,
-                        genre: spec.genre,
-                        items: items,
-                        hasMore: items.count >= 20,
-                        nextSkip: items.count,
-                        seedImdb: spec.seedImdb
-                    )
-                }
-                let deduped = CatalogShelfLogic.deduplicateShelves(raw, excludedIds: watchedIds).filter { !$0.items.isEmpty }
-                self.becauseYouWatchedShelves = deduped
-            } catch {
-                // Non-fatal: personalized shelves stay empty when loopback is unavailable.
-            }
+            } catch { /* Non-fatal: personalized shelves stay empty when loopback is unavailable. */ }
         }
         becauseYouWatchedTask = task
         await task.value
     }
 
-    func loadMoreHomeCatalogShelf(_ shelfId: String) {
-        guard !loadingHomeCatalogShelfIds.contains(shelfId),
-              let idx = homeCatalogShelves.firstIndex(where: { $0.id == shelfId }) else { return }
-        let shelf = homeCatalogShelves[idx]
+    private func loadMoreInShelf(
+        shelfId: String,
+        useSeededFetch: Bool = false,
+        extraExcluded: @escaping () -> Set<String> = { [] },
+        isLocked: @escaping () -> Bool,
+        setLocked: @escaping (Bool) -> Void,
+        getShelves: @escaping () -> [CatalogShelf],
+        setShelves: @escaping ([CatalogShelf]) -> Void
+    ) {
+        var initial = getShelves()
+        guard !isLocked(), let idx = initial.firstIndex(where: { $0.id == shelfId }) else { return }
+        let shelf = initial[idx]
         guard shelf.hasMore && !shelf.loadingMore else { return }
-        loadingHomeCatalogShelfIds.insert(shelfId)
-        homeCatalogShelves[idx].loadingMore = true
+        setLocked(true)
+        initial[idx].loadingMore = true
+        setShelves(initial)
 
         Task { [weak self] in
             guard let self else { return }
-            defer { self.loadingHomeCatalogShelfIds.remove(shelfId) }
+            defer { setLocked(false) }
             do {
                 let api = try await self.ensureLoopback()
-                let res = try await api.browseCatalog(
-                    type: shelf.type,
-                    list: shelf.list,
-                    genre: shelf.genre.isEmpty ? nil : shelf.genre,
-                    skip: shelf.nextSkip
-                )
-                guard let curIdx = self.homeCatalogShelves.firstIndex(where: { $0.id == shelfId }) else { return }
-                let otherIds = Set(
-                    self.homeCatalogShelves
-                        .filter { $0.id != shelfId }
-                        .flatMap { $0.items.map(CatalogShelfLogic.normalizedKey) }
-                )
-                let shuffledIncoming = CatalogShelfLogic.shuffleForSession(
-                    res.items,
-                    sessionSeed: self.catalogSessionSeed,
-                    scopeKey: "\(shelfId):skip:\(shelf.nextSkip)"
-                )
-                let merged = CatalogShelfLogic.mergePageItems(
-                    existing: self.homeCatalogShelves[curIdx].items,
-                    incoming: shuffledIncoming,
-                    globalExcludedIds: otherIds
-                )
-                let previousCount = self.homeCatalogShelves[curIdx].items.count
-                self.homeCatalogShelves[curIdx].items = merged
-                self.homeCatalogShelves[curIdx].loadingMore = false
-                self.homeCatalogShelves[curIdx].hasMore = !res.items.isEmpty && merged.count > previousCount
-                self.homeCatalogShelves[curIdx].nextSkip = shelf.nextSkip + res.items.count
+                let res = useSeededFetch
+                    ? try await Self.fetchShelfPage(api: api, type: shelf.type, list: shelf.list, genre: shelf.genre, seedImdb: shelf.seedImdb, skip: shelf.nextSkip)
+                    : try await api.browseCatalog(type: shelf.type, list: shelf.list, genre: shelf.genre.isEmpty ? nil : shelf.genre, skip: shelf.nextSkip)
+                var current = getShelves()
+                guard let curIdx = current.firstIndex(where: { $0.id == shelfId }) else { return }
+                var excluded = extraExcluded()
+                for other in current where other.id != shelfId {
+                    for item in other.items { excluded.insert(CatalogShelfLogic.normalizedKey(item)) }
+                }
+                let previousCount = current[curIdx].items.count
+                let incoming = (useSeededFetch && !shelf.seedImdb.isEmpty)
+                    ? res.items
+                    : CatalogShelfLogic.shuffleForSession(res.items, sessionSeed: self.catalogSessionSeed, scopeKey: "\(shelfId):skip:\(shelf.nextSkip)")
+                let merged = CatalogShelfLogic.mergePageItems(existing: current[curIdx].items, incoming: incoming, globalExcludedIds: excluded)
+                current[curIdx].items = merged
+                current[curIdx].loadingMore = false
+                current[curIdx].hasMore = !res.items.isEmpty && merged.count > previousCount
+                current[curIdx].nextSkip = shelf.nextSkip + res.items.count
+                setShelves(current)
             } catch {
-                if let curIdx = self.homeCatalogShelves.firstIndex(where: { $0.id == shelfId }) {
-                    self.homeCatalogShelves[curIdx].loadingMore = false
+                var current = getShelves()
+                if let curIdx = current.firstIndex(where: { $0.id == shelfId }) {
+                    current[curIdx].loadingMore = false
+                    setShelves(current)
                 }
             }
         }
+    }
+
+    func loadMoreHomeCatalogShelf(_ shelfId: String) {
+        loadMoreInShelf(
+            shelfId: shelfId,
+            isLocked: { self.loadingHomeCatalogShelfIds.contains(shelfId) },
+            setLocked: { if $0 { self.loadingHomeCatalogShelfIds.insert(shelfId) } else { self.loadingHomeCatalogShelfIds.remove(shelfId) } },
+            getShelves: { self.homeCatalogShelves },
+            setShelves: { self.homeCatalogShelves = $0 }
+        )
     }
 
     func loadMoreWatchCatalogShelf(type: String, shelfId: String) {
         let isSeries = type.lowercased() == "series"
         let lockKey = "\(isSeries ? "series" : "movie"):\(shelfId)"
-        guard !loadingWatchCatalogShelfIds.contains(lockKey) else { return }
-        let shelves = isSeries ? watchSeriesShelves : watchMovieShelves
-        guard let idx = shelves.firstIndex(where: { $0.id == shelfId }) else { return }
-        let shelf = shelves[idx]
-        guard shelf.hasMore && !shelf.loadingMore else { return }
-        loadingWatchCatalogShelfIds.insert(lockKey)
-        if isSeries {
-            watchSeriesShelves[idx].loadingMore = true
-        } else {
-            watchMovieShelves[idx].loadingMore = true
-        }
-
-        Task { [weak self] in
-            guard let self else { return }
-            defer { self.loadingWatchCatalogShelfIds.remove(lockKey) }
-            do {
-                let api = try await self.ensureLoopback()
-                let res = try await api.browseCatalog(
-                    type: shelf.type,
-                    list: shelf.list,
-                    genre: shelf.genre.isEmpty ? nil : shelf.genre,
-                    skip: shelf.nextSkip
-                )
-                var current = isSeries ? self.watchSeriesShelves : self.watchMovieShelves
-                guard let curIdx = current.firstIndex(where: { $0.id == shelfId }) else { return }
-                let otherIds = Set(
-                    current
-                        .filter { $0.id != shelfId }
-                        .flatMap { $0.items.map(CatalogShelfLogic.normalizedKey) }
-                )
-                let previousCount = current[curIdx].items.count
-                let shuffledIncoming = CatalogShelfLogic.shuffleForSession(
-                    res.items,
-                    sessionSeed: self.catalogSessionSeed,
-                    scopeKey: "\(shelfId):skip:\(shelf.nextSkip)"
-                )
-                let merged = CatalogShelfLogic.mergePageItems(
-                    existing: current[curIdx].items,
-                    incoming: shuffledIncoming,
-                    globalExcludedIds: otherIds
-                )
-                current[curIdx].items = merged
-                current[curIdx].loadingMore = false
-                current[curIdx].hasMore = !res.items.isEmpty && merged.count > previousCount
-                current[curIdx].nextSkip = shelf.nextSkip + res.items.count
-                if isSeries {
-                    self.watchSeriesShelves = current
-                } else {
-                    self.watchMovieShelves = current
-                }
-            } catch {
-                if isSeries, let curIdx = self.watchSeriesShelves.firstIndex(where: { $0.id == shelfId }) {
-                    self.watchSeriesShelves[curIdx].loadingMore = false
-                } else if !isSeries, let curIdx = self.watchMovieShelves.firstIndex(where: { $0.id == shelfId }) {
-                    self.watchMovieShelves[curIdx].loadingMore = false
-                }
-            }
-        }
+        loadMoreInShelf(
+            shelfId: shelfId,
+            isLocked: { self.loadingWatchCatalogShelfIds.contains(lockKey) },
+            setLocked: { if $0 { self.loadingWatchCatalogShelfIds.insert(lockKey) } else { self.loadingWatchCatalogShelfIds.remove(lockKey) } },
+            getShelves: { isSeries ? self.watchSeriesShelves : self.watchMovieShelves },
+            setShelves: { if isSeries { self.watchSeriesShelves = $0 } else { self.watchMovieShelves = $0 } }
+        )
     }
 
     func loadMoreBecauseYouWatchedShelf(_ shelfId: String) {
-        guard !loadingBywShelfIds.contains(shelfId),
-              let idx = becauseYouWatchedShelves.firstIndex(where: { $0.id == shelfId }) else { return }
-        let shelf = becauseYouWatchedShelves[idx]
-        guard shelf.hasMore && !shelf.loadingMore else { return }
-        loadingBywShelfIds.insert(shelfId)
-        becauseYouWatchedShelves[idx].loadingMore = true
-
-        Task { [weak self] in
-            guard let self else { return }
-            defer { self.loadingBywShelfIds.remove(shelfId) }
-            do {
-                let api = try await self.ensureLoopback()
-                let res = try await Self.fetchShelfPage(
-                    api: api,
-                    type: shelf.type,
-                    list: shelf.list,
-                    genre: shelf.genre,
-                    seedImdb: shelf.seedImdb,
-                    skip: shelf.nextSkip
-                )
-                guard let curIdx = self.becauseYouWatchedShelves.firstIndex(where: { $0.id == shelfId }) else { return }
-                var excluded = BecauseYouWatchedLogic.watchedImdbIds(recent: self.recentWatches)
-                for other in self.becauseYouWatchedShelves where other.id != shelfId {
-                    for item in other.items {
-                        excluded.insert(CatalogShelfLogic.normalizedKey(item))
-                    }
-                }
-                let previousCount = self.becauseYouWatchedShelves[curIdx].items.count
-                let incoming = !shelf.seedImdb.isEmpty ? res.items : CatalogShelfLogic.shuffleForSession(
-                    res.items,
-                    sessionSeed: self.catalogSessionSeed,
-                    scopeKey: "\(shelfId):skip:\(shelf.nextSkip)"
-                )
-                let merged = CatalogShelfLogic.mergePageItems(
-                    existing: self.becauseYouWatchedShelves[curIdx].items,
-                    incoming: incoming,
-                    globalExcludedIds: excluded
-                )
-                self.becauseYouWatchedShelves[curIdx].items = merged
-                self.becauseYouWatchedShelves[curIdx].loadingMore = false
-                self.becauseYouWatchedShelves[curIdx].hasMore = !res.items.isEmpty && merged.count > previousCount
-                self.becauseYouWatchedShelves[curIdx].nextSkip = shelf.nextSkip + res.items.count
-            } catch {
-                if let curIdx = self.becauseYouWatchedShelves.firstIndex(where: { $0.id == shelfId }) {
-                    self.becauseYouWatchedShelves[curIdx].loadingMore = false
-                }
-            }
-        }
+        loadMoreInShelf(
+            shelfId: shelfId,
+            useSeededFetch: true,
+            extraExcluded: { BecauseYouWatchedLogic.watchedImdbIds(recent: self.recentWatches) },
+            isLocked: { self.loadingBywShelfIds.contains(shelfId) },
+            setLocked: { if $0 { self.loadingBywShelfIds.insert(shelfId) } else { self.loadingBywShelfIds.remove(shelfId) } },
+            getShelves: { self.becauseYouWatchedShelves },
+            setShelves: { self.becauseYouWatchedShelves = $0 }
+        )
     }
 
     func setWatchCatalogGenre(type: String, genre: String) {
         let cleanType = type.lowercased() == "series" ? "series" : "movie"
         let cleanGenre = genre.trimmingCharacters(in: .whitespacesAndNewlines)
-        watchCatalogGenre = cleanGenre
-        watchCatalogGridType = cleanType
-        watchCatalogGridTask?.cancel()
-        watchCatalogGridGeneration += 1
+        watchCatalogGenre = cleanGenre; watchCatalogGridType = cleanType
+        watchCatalogGridTask?.cancel(); watchCatalogGridGeneration += 1
         let gen = watchCatalogGridGeneration
+        watchCatalogGridItems = []; watchCatalogGridLoadingMore = false; watchCatalogGridHasMore = true; watchCatalogGridSkip = 0
 
         if cleanGenre.isEmpty {
-            watchCatalogGridItems = []
             watchCatalogGridBusy = false
-            watchCatalogGridLoadingMore = false
-            watchCatalogGridHasMore = true
-            watchCatalogGridSkip = 0
             Task { await loadWatchCatalogShelves(type: cleanType, force: false) }
             return
         }
-
-        watchCatalogGridItems = []
         watchCatalogGridBusy = true
-        watchCatalogGridLoadingMore = false
-        watchCatalogGridHasMore = true
-        watchCatalogGridSkip = 0
-
         watchCatalogGridTask = Task { [weak self] in
             guard let self else { return }
             do {
                 let api = try await self.ensureLoopback()
                 let res = try await api.browseCatalog(type: cleanType, list: "top", genre: cleanGenre, skip: 0)
                 guard !Task.isCancelled, self.watchCatalogGridGeneration == gen else { return }
-                let shuffledIncoming = CatalogShelfLogic.shuffleForSession(
-                    res.items,
-                    sessionSeed: self.catalogSessionSeed,
-                    scopeKey: "grid:\(cleanType):\(cleanGenre):skip:0"
-                )
-                let merged = CatalogShelfLogic.mergePageItems(existing: [], incoming: shuffledIncoming)
-                self.watchCatalogGridItems = merged
+                let shuffled = CatalogShelfLogic.shuffleForSession(res.items, sessionSeed: self.catalogSessionSeed, scopeKey: "grid:\(cleanType):\(cleanGenre):skip:0")
+                self.watchCatalogGridItems = CatalogShelfLogic.mergePageItems(existing: [], incoming: shuffled)
                 self.watchCatalogGridSkip = res.items.count
                 self.watchCatalogGridHasMore = res.items.count >= 20
                 self.watchCatalogGridBusy = false
             } catch {
                 guard !Task.isCancelled, self.watchCatalogGridGeneration == gen else { return }
-                self.watchCatalogGridBusy = false
-                self.watchCatalogGridHasMore = false
+                self.watchCatalogGridBusy = false; self.watchCatalogGridHasMore = false
             }
         }
     }
 
     func loadMoreWatchCatalogGrid(type: String) {
         let cleanType = type.lowercased() == "series" ? "series" : "movie"
-        guard !watchCatalogGenre.isEmpty,
-              !watchCatalogGridBusy,
-              !watchCatalogGridLoadingMore,
-              watchCatalogGridHasMore else { return }
-        let genre = watchCatalogGenre
-        let skip = watchCatalogGridSkip
-        let gen = watchCatalogGridGeneration
+        guard !watchCatalogGenre.isEmpty, !watchCatalogGridBusy, !watchCatalogGridLoadingMore, watchCatalogGridHasMore else { return }
+        let genre = watchCatalogGenre, skip = watchCatalogGridSkip, gen = watchCatalogGridGeneration
         watchCatalogGridLoadingMore = true
-
         Task { [weak self] in
             guard let self else { return }
             do {
                 let api = try await self.ensureLoopback()
                 let res = try await api.browseCatalog(type: cleanType, list: "top", genre: genre, skip: skip)
                 guard self.watchCatalogGridGeneration == gen else { return }
-                let previousCount = self.watchCatalogGridItems.count
-                let shuffledIncoming = CatalogShelfLogic.shuffleForSession(
-                    res.items,
-                    sessionSeed: self.catalogSessionSeed,
-                    scopeKey: "grid:\(cleanType):\(genre):skip:\(skip)"
-                )
-                let merged = CatalogShelfLogic.mergePageItems(existing: self.watchCatalogGridItems, incoming: shuffledIncoming)
-                self.watchCatalogGridItems = merged
-                self.watchCatalogGridSkip = skip + res.items.count
-                self.watchCatalogGridHasMore = !res.items.isEmpty && merged.count > previousCount
-                self.watchCatalogGridLoadingMore = false
+                let prev = self.watchCatalogGridItems.count
+                let shuffled = CatalogShelfLogic.shuffleForSession(res.items, sessionSeed: self.catalogSessionSeed, scopeKey: "grid:\(cleanType):\(genre):skip:\(skip)")
+                let merged = CatalogShelfLogic.mergePageItems(existing: self.watchCatalogGridItems, incoming: shuffled)
+                self.watchCatalogGridItems = merged; self.watchCatalogGridSkip = skip + res.items.count
+                self.watchCatalogGridHasMore = !res.items.isEmpty && merged.count > prev; self.watchCatalogGridLoadingMore = false
             } catch {
-                if self.watchCatalogGridGeneration == gen {
-                    self.watchCatalogGridLoadingMore = false
-                }
+                if self.watchCatalogGridGeneration == gen { self.watchCatalogGridLoadingMore = false }
             }
         }
     }
 
     func openCatalogShelfBrowse(_ shelf: CatalogShelf) {
-        shelfBrowseTask?.cancel()
-        shelfBrowseGeneration += 1
+        shelfBrowseTask?.cancel(); shelfBrowseGeneration += 1
         let sortList = shelf.list.isEmpty ? "top" : shelf.list
-        shelfBrowseTitle = shelf.title
-        shelfBrowseSortList = sortList
-        shelfBrowseItems = shelf.items
-        shelfBrowseBusy = shelf.items.isEmpty
-        shelfBrowseLoadingMore = false
-        shelfBrowseHasMore = true
+        shelfBrowseTitle = shelf.title; shelfBrowseSortList = sortList; shelfBrowseItems = shelf.items
+        shelfBrowseBusy = shelf.items.isEmpty; shelfBrowseLoadingMore = false; shelfBrowseHasMore = true
         shelfBrowseMeta = (shelf.id, shelf.type, sortList, shelf.genre, shelf.seedImdb, shelf.nextSkip)
-        if shelf.items.count < 40 {
-            loadMoreCatalogShelfBrowse()
-        }
+        if shelf.items.count < 40 { loadMoreCatalogShelfBrowse() }
     }
 
     func ensureCatalogShelfBrowseLoaded(id: String, title: String, type: String, list: String, genre: String) {
-        if shelfBrowseMeta.id == id && (!shelfBrowseItems.isEmpty || shelfBrowseBusy || shelfBrowseLoadingMore) {
-            return
-        }
-        let existingShelf = (homeCatalogShelves + watchMovieShelves + watchSeriesShelves + becauseYouWatchedShelves)
-            .first(where: { $0.id == id })
-        if let existingShelf {
-            openCatalogShelfBrowse(existingShelf)
+        if shelfBrowseMeta.id == id && (!shelfBrowseItems.isEmpty || shelfBrowseBusy || shelfBrowseLoadingMore) { return }
+        if let existing = (homeCatalogShelves + watchMovieShelves + watchSeriesShelves + becauseYouWatchedShelves).first(where: { $0.id == id }) {
+            openCatalogShelfBrowse(existing)
         } else {
-            openCatalogShelfBrowse(
-                CatalogShelf(
-                    id: id,
-                    title: title,
-                    type: type,
-                    list: list.isEmpty ? "top" : list,
-                    genre: genre,
-                    items: [],
-                    hasMore: true,
-                    nextSkip: 0
-                )
-            )
+            openCatalogShelfBrowse(CatalogShelf(id: id, title: title, type: type, list: list.isEmpty ? "top" : list, genre: genre, items: [], hasMore: true, nextSkip: 0))
         }
     }
 
     func setCatalogShelfBrowseSort(_ list: String) {
         let normalized = list == "imdbRating" ? "imdbRating" : "top"
         guard normalized != shelfBrowseSortList else { return }
-        shelfBrowseTask?.cancel()
-        shelfBrowseGeneration += 1
-        shelfBrowseSortList = normalized
-        shelfBrowseItems = []
-        shelfBrowseBusy = true
-        shelfBrowseLoadingMore = false
-        shelfBrowseHasMore = true
-        shelfBrowseMeta.list = normalized
-        shelfBrowseMeta.nextSkip = 0
+        shelfBrowseTask?.cancel(); shelfBrowseGeneration += 1
+        shelfBrowseSortList = normalized; shelfBrowseItems = []; shelfBrowseBusy = true
+        shelfBrowseLoadingMore = false; shelfBrowseHasMore = true
+        shelfBrowseMeta.list = normalized; shelfBrowseMeta.nextSkip = 0
         loadMoreCatalogShelfBrowse()
     }
 
     func loadMoreCatalogShelfBrowse() {
         guard !shelfBrowseLoadingMore, shelfBrowseHasMore else { return }
         shelfBrowseLoadingMore = true
-        let meta = shelfBrowseMeta
-        let gen = shelfBrowseGeneration
-
+        let meta = shelfBrowseMeta, gen = shelfBrowseGeneration
         shelfBrowseTask = Task { [weak self] in
             guard let self else { return }
             do {
                 let api = try await self.ensureLoopback()
-                let res = try await Self.fetchShelfPage(
-                    api: api,
-                    type: meta.type,
-                    list: meta.list,
-                    genre: meta.genre,
-                    seedImdb: meta.seedImdb,
-                    skip: meta.nextSkip
-                )
+                let res = try await Self.fetchShelfPage(api: api, type: meta.type, list: meta.list, genre: meta.genre, seedImdb: meta.seedImdb, skip: meta.nextSkip)
                 guard !Task.isCancelled, self.shelfBrowseGeneration == gen else { return }
-                let previousCount = self.shelfBrowseItems.count
-                let incoming = !meta.seedImdb.isEmpty ? res.items : CatalogShelfLogic.shuffleForSession(
-                    res.items,
-                    sessionSeed: self.catalogSessionSeed,
-                    scopeKey: "browse:\(meta.id):\(meta.list):skip:\(meta.nextSkip)"
-                )
+                let prev = self.shelfBrowseItems.count
+                let incoming = !meta.seedImdb.isEmpty ? res.items : CatalogShelfLogic.shuffleForSession(res.items, sessionSeed: self.catalogSessionSeed, scopeKey: "browse:\(meta.id):\(meta.list):skip:\(meta.nextSkip)")
                 let merged = CatalogShelfLogic.mergePageItems(existing: self.shelfBrowseItems, incoming: incoming)
-                self.shelfBrowseItems = merged
-                self.shelfBrowseMeta.nextSkip = meta.nextSkip + res.items.count
-                self.shelfBrowseHasMore = !res.items.isEmpty && merged.count > previousCount
-                self.shelfBrowseBusy = false
-                self.shelfBrowseLoadingMore = false
+                self.shelfBrowseItems = merged; self.shelfBrowseMeta.nextSkip = meta.nextSkip + res.items.count
+                self.shelfBrowseHasMore = !res.items.isEmpty && merged.count > prev
+                self.shelfBrowseBusy = false; self.shelfBrowseLoadingMore = false
             } catch {
                 guard !Task.isCancelled, self.shelfBrowseGeneration == gen else { return }
-                self.shelfBrowseBusy = false
-                self.shelfBrowseLoadingMore = false
+                self.shelfBrowseBusy = false; self.shelfBrowseLoadingMore = false
             }
         }
     }
@@ -4209,6 +3891,19 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func finishExternalSave(_ res: ExternalSaveResult, fallbackTitle: String, stateKey: String? = nil) async {
+        let labelTitle = res.title.isEmpty ? fallbackTitle : res.title
+        if res.target == "relay" {
+            if let stateKey { saveStates[stateKey] = .saved("On relay") }
+            notice = "Queued on home relay: \(labelTitle)"
+        } else {
+            if let job = res.job { upsertJob(job) }
+            await refreshJobs(silent: true)
+            if let stateKey { saveStates[stateKey] = .saved("Saving") }
+            notice = "Saving to PearTube: \(labelTitle)"
+        }
+    }
+
     func saveActiveExternalStream(target: String? = nil) async {
         guard let active = activeExternalPlayback, active.canSaveToPearTube, !activeExternalSaveBusy else { return }
         activeExternalSaveBusy = true
@@ -4216,21 +3911,9 @@ final class AppModel: ObservableObject {
         let effectiveTarget = (target == nil && active.isLocalTorrent) ? "local" : target
         do {
             let api = try await ensureLoopback()
-            let res = try await api.saveExternalStream(
-                token: active.token,
-                id: active.id.isEmpty ? nil : active.id,
-                title: active.title,
-                year: active.year,
-                target: effectiveTarget
-            )
+            let res = try await api.saveExternalStream(token: active.token, id: active.id.isEmpty ? nil : active.id, title: active.title, year: active.year, target: effectiveTarget)
             activeExternalSaved = true
-            if res.target == "relay" {
-                notice = "Queued on home relay: \(res.title.isEmpty ? active.title : res.title)"
-            } else {
-                if let job = res.job { upsertJob(job) }
-                await refreshJobs(silent: true)
-                notice = "Saving to PearTube: \(res.title.isEmpty ? active.title : res.title)"
-            }
+            await finishExternalSave(res, fallbackTitle: active.title)
         } catch {
             self.error = error.localizedDescription
         }
@@ -4242,22 +3925,8 @@ final class AppModel: ObservableObject {
         let canonical = canonicalMediaId(id: meta.mediaId, imdbId: meta.imdbId, season: meta.season, episode: meta.episode)
         do {
             let api = try await ensureLoopback()
-            let res = try await api.saveExternalStream(
-                candidateId: candidate.id,
-                id: canonical.isEmpty ? nil : canonical,
-                title: meta.title,
-                year: meta.year,
-                target: target
-            )
-            if res.target == "relay" {
-                saveStates[stateKey] = .saved("On relay")
-                notice = "Queued on home relay: \(res.title.isEmpty ? meta.title : res.title)"
-            } else {
-                if let job = res.job { upsertJob(job) }
-                await refreshJobs(silent: true)
-                saveStates[stateKey] = .saved("Saving")
-                notice = "Saving to PearTube: \(res.title.isEmpty ? meta.title : res.title)"
-            }
+            let res = try await api.saveExternalStream(candidateId: candidate.id, id: canonical.isEmpty ? nil : canonical, title: meta.title, year: meta.year, target: target)
+            await finishExternalSave(res, fallbackTitle: meta.title, stateKey: stateKey)
         } catch {
             saveStates[stateKey] = .failed(error.localizedDescription)
         }
@@ -4532,15 +4201,27 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func enableBiometricVault() async {
+    private func runVaultAction(autoStart: Bool = true, _ body: (Worker) async throws -> Void) async {
         guard !vaultBusy else { return }
         vaultBusy = true
         vaultError = nil
         defer { vaultBusy = false }
         do {
             guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
-            if !running { await start() }
-            guard running else { throw AppFailure("The P2P worker has not started.") }
+            if autoStart {
+                if !running { await start() }
+                guard running else { throw AppFailure("The P2P worker has not started.") }
+            } else if !running {
+                return
+            }
+            try await body(worker)
+        } catch {
+            vaultError = error.localizedDescription
+        }
+    }
+
+    func enableBiometricVault() async {
+        await runVaultAction { worker in
             var vmkData = try VaultKeychain.generateVmkHexData()
             defer { VaultKeychain.zeroize(&vmkData) }
             guard let vmkHex = String(data: vmkData, encoding: .utf8), vmkHex.count == 64 else {
@@ -4565,29 +4246,18 @@ final class AppModel: ObservableObject {
             await migrateLocalStateToAccountStoreIfNeeded()
             notice = "Vault encrypted and protected with \(VaultKeychain.biometryLabel)"
             await refresh()
-        } catch {
-            vaultError = error.localizedDescription
         }
     }
 
     func unlockVaultWithBiometrics() async {
-        guard !vaultBusy else { return }
-        vaultBusy = true
-        vaultError = nil
-        defer { vaultBusy = false }
-        do {
-            guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
-            if !running { await start() }
-            guard running else { throw AppFailure("The P2P worker has not started.") }
+        await runVaultAction { worker in
             var vmkData = try await VaultKeychain.loadKey(prompt: "Unlock your PearTube recovery vault")
             defer { VaultKeychain.zeroize(&vmkData) }
             guard let rawHex = String(data: vmkData, encoding: .utf8) else {
                 throw AppFailure("Stored vault key could not be decoded.")
             }
             let vmkHex = rawHex.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard vmkHex.count == 64 else {
-                throw AppFailure("Stored vault key has an invalid length.")
-            }
+            guard vmkHex.count == 64 else { throw AppFailure("Stored vault key has an invalid length.") }
             let res = try await worker.vaultUnlock(["vmkHex": vmkHex])
             pendingVaultLock = false
             vault = VaultStatus(res.object("status"))
@@ -4597,59 +4267,48 @@ final class AppModel: ObservableObject {
             let pendingCount = res.objects("pending").count
             await migrateLocalStateToAccountStoreIfNeeded()
             await pullAccountSync()
-            if discoverCreators.isEmpty {
-                await loadDiscoverCreators()
-            }
+            if discoverCreators.isEmpty { await loadDiscoverCreators() }
             await refresh()
             notice = pendingCount > 0 ? "Vault unlocked (\(pendingCount) sealed updates applied)" : "Vault unlocked"
-        } catch {
-            vaultError = error.localizedDescription
         }
     }
 
     func lockVaultNow() async {
-        guard !vaultBusy else { return }
-        vaultBusy = true
-        vaultError = nil
         vaultGraceTask?.cancel()
         vaultGraceTask = nil
         pendingVaultLock = false
-        defer { vaultBusy = false }
-        do {
-            guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
-            guard running else { return }
+        await runVaultAction(autoStart: false) { worker in
             recordProgress(force: true)
-            let st = try await worker.vaultLock()
-            vault = VaultStatus(st)
-            if vault.configured && vault.locked {
-                applyVaultLockLocally()
-            }
+            vault = VaultStatus(try await worker.vaultLock())
+            if vault.configured && vault.locked { applyVaultLockLocally() }
             notice = "Vault locked — keys cleared from memory"
             await refresh()
-        } catch {
-            vaultError = error.localizedDescription
         }
     }
 
-    /// Migrates local plaintext personal state into encrypted `account-store/`, deletes legacy
-    /// plaintext JSON files (`watch-history.json`, `visited-shelves.json`, `music-state.json`),
-    /// and rewrites stripped `settings.json` once the vault is configured and unlocked.
-    private func migrateLocalStateToAccountStoreIfNeeded() async {
-        guard running, vault.configured, !vault.locked, !vaultMigrationCompleted else { return }
-        guard let storage else { return }
+    private func syncWatchHistoryEntries(_ entries: [String: WatchProgress]) async {
+        for (entryKey, progress) in entries where progress.positionMs > 0 {
+            await syncAccountPut(key: "watch:\(entryKey)", value: [
+                "key": entryKey,
+                "id": entryKey,
+                "positionMs": progress.positionMs,
+                "durationMs": progress.durationMs,
+                "updatedAt": progress.updatedAt
+            ])
+        }
+    }
 
+    private func migrateLocalStateToAccountStoreIfNeeded() async {
+        guard running, vault.configured, !vault.locked, !vaultMigrationCompleted, let storage else { return }
         let ownChannel = status.string("channel").lowercased()
         let trackerKey = settings.tracker.lowercased()
-
         for spec in settings.sources {
             let key = spec.key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard key.count == 64, key != ownChannel, key != trackerKey else { continue }
             await syncSourcePut(spec)
         }
-
         var mergedHistory = history
-        let diskHistory = storage.load("watch-history.json", fallback: [String: WatchProgress]())
-        for (k, v) in diskHistory {
+        for (k, v) in storage.load("watch-history.json", fallback: [String: WatchProgress]()) {
             if let existing = mergedHistory[k] {
                 if v.updatedAt > existing.updatedAt { mergedHistory[k] = v }
             } else {
@@ -4657,51 +4316,31 @@ final class AppModel: ObservableObject {
             }
         }
         history = mergedHistory
-        for (entryKey, progress) in mergedHistory where progress.positionMs > 0 {
-            let payload: [String: Any] = [
-                "key": entryKey,
-                "id": entryKey,
-                "positionMs": progress.positionMs,
-                "durationMs": progress.durationMs,
-                "updatedAt": progress.updatedAt
-            ]
-            await syncAccountPut(key: "watch:\(entryKey)", value: payload)
-        }
+        await syncWatchHistoryEntries(mergedHistory)
 
         var mergedShelves = visitedShelves
-        let diskShelves = storage.load("visited-shelves.json", fallback: [VisitedShelf]())
-        for shelf in diskShelves {
-            if !mergedShelves.contains(where: { $0.peer.caseInsensitiveCompare(shelf.peer) == .orderedSame }) {
-                mergedShelves.append(shelf)
-            }
+        for shelf in storage.load("visited-shelves.json", fallback: [VisitedShelf]())
+            where !mergedShelves.contains(where: { $0.peer.caseInsensitiveCompare(shelf.peer) == .orderedSame }) {
+            mergedShelves.append(shelf)
         }
         visitedShelves = mergedShelves
-        for shelf in mergedShelves {
-            await syncVisitedShelfPut(shelf)
-        }
+        for shelf in mergedShelves { await syncVisitedShelfPut(shelf) }
 
         let diskMusic = storage.load("music-state.json", fallback: PersistedMusicState())
-        if !diskMusic.queueKeys.isEmpty {
-            scheduleMusicStateSync(diskMusic)
-        }
-
-        for creator in discoverCreators {
-            await syncDiscoverCreatorPut(creator)
-        }
-
+        if !diskMusic.queueKeys.isEmpty { scheduleMusicStateSync(diskMusic) }
+        for creator in discoverCreators { await syncDiscoverCreatorPut(creator) }
         if settings.privateRouting || !settings.relayThrough.isEmpty || !settings.bootstrap.isEmpty {
             await syncNetworkPrefs(settings)
         }
 
         storage.remove("watch-history.json")
         storage.remove("recent-watches.json")
-        // Furthest positions never sync, so the account store has no record for them; they stay on this device,
-        // sealed under the vault-derived key.
         sealPlaintextFurthestIfNeeded()
         storage.remove("visited-shelves.json")
         storage.remove("music-state.json")
         settings.mnemonic = ""
-        try? saveSettingsToDisk(settings)
+        do { try saveSettingsToDisk(settings) }
+        catch { Self.log.error("saveSettingsToDisk after vault migration failed: \(error.localizedDescription, privacy: .public)") }
         vaultMigrationCompleted = true
     }
 
@@ -5491,25 +5130,10 @@ final class AppModel: ObservableObject {
             && spec.key.lowercased() != previousChannelKey.lowercased() {
             await syncSourcePut(spec)
         }
-        for (entryKey, progress) in localHistory where progress.positionMs > 0 {
-            let payload: [String: Any] = [
-                "key": entryKey,
-                "id": entryKey,
-                "positionMs": progress.positionMs,
-                "durationMs": progress.durationMs,
-                "updatedAt": progress.updatedAt
-            ]
-            await syncAccountPut(key: "watch:\(entryKey)", value: payload)
-        }
-        if let musicState, !musicState.queueKeys.isEmpty {
-            scheduleMusicStateSync(musicState)
-        }
-        for creator in creators {
-            await syncDiscoverCreatorPut(creator)
-        }
-        for shelf in shelves {
-            await syncVisitedShelfPut(shelf)
-        }
+        await syncWatchHistoryEntries(localHistory)
+        if let musicState, !musicState.queueKeys.isEmpty { scheduleMusicStateSync(musicState) }
+        for creator in creators { await syncDiscoverCreatorPut(creator) }
+        for shelf in shelves { await syncVisitedShelfPut(shelf) }
         if !soulseek.user.isEmpty {
             await syncSoulseekPut(user: soulseek.user, password: nil, share: soulseek.share)
         }
@@ -5894,44 +5518,34 @@ final class AppModel: ObservableObject {
                 return
             }
             music.pauseForVideo()
-            player.open(entry, at: position, paused: paused, soundfont: soundfontPresent ? storage?.soundfont.path : nil)
+            player.open(entry, at: position, paused: paused, soundfont: activeSoundfontPath)
         } catch { self.error = error.localizedDescription }
     }
     private func registerVaultLifecycleObservers() {
-        let center = NotificationCenter.default
-        let lockToken = center.addObserver(
-            forName: UIApplication.protectedDataWillBecomeUnavailableNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.handleDeviceLockOrTermination()
+        let names: [Notification.Name] = [
+            UIApplication.protectedDataWillBecomeUnavailableNotification,
+            UIApplication.willTerminateNotification
+        ]
+        lifecycleObservers.tokens = names.map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.handleDeviceLockOrTermination() }
             }
         }
-        let terminateToken = center.addObserver(
-            forName: UIApplication.willTerminateNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.handleDeviceLockOrTermination()
-            }
+    }
+    private func lockVaultSilently(_ activeWorker: Worker, clearPendingIfUnlocked: Bool = false) async {
+        do {
+            vault = VaultStatus(try await activeWorker.vaultLock())
+            if clearPendingIfUnlocked || vault.locked { pendingVaultLock = false }
+        } catch {
+            Self.log.debug("lockVaultSilently failed: \(error.localizedDescription, privacy: .public)")
         }
-        lifecycleObservers.tokens = [lockToken, terminateToken]
     }
     private func handleDeviceLockOrTermination() {
         guard running, vault.configured else { return }
         vault.locked = true
         pendingVaultLock = true
         guard !workerSuspendedInModel, let activeWorker = worker else { return }
-        Task { @MainActor [weak self] in
-            if let st = try? await activeWorker.vaultLock() {
-                self?.vault = VaultStatus(st)
-                if self?.vault.locked == true {
-                    self?.pendingVaultLock = false
-                }
-            }
-        }
+        Task { @MainActor [weak self] in await self?.lockVaultSilently(activeWorker) }
     }
     private func scheduleVaultGraceLockIfNeeded() {
         vaultGraceTask?.cancel()
@@ -5940,19 +5554,12 @@ final class AppModel: ObservableObject {
         let elapsed = backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
         let remaining = max(0, Self.vaultAutoLockGraceSeconds - elapsed)
         vaultGraceTask = Task { @MainActor [weak self] in
-            if remaining > 0 {
-                try? await Task.sleep(for: .seconds(remaining))
-            }
+            if remaining > 0 { try? await Task.sleep(for: .seconds(remaining)) }
             guard !Task.isCancelled, let self, self.background, self.running, self.vault.configured else { return }
             self.vault.locked = true
             self.pendingVaultLock = true
             if !self.workerSuspendedInModel, let activeWorker = self.worker {
-                if let st = try? await activeWorker.vaultLock() {
-                    self.vault = VaultStatus(st)
-                    if self.vault.locked {
-                        self.pendingVaultLock = false
-                    }
-                }
+                await self.lockVaultSilently(activeWorker)
             }
         }
     }
@@ -5960,9 +5567,7 @@ final class AppModel: ObservableObject {
         startPathMonitorIfNeeded()
         if phase == .background {
             background = true
-            if backgroundedAt == nil {
-                backgroundedAt = Date()
-            }
+            if backgroundedAt == nil { backgroundedAt = Date() }
             scheduleVaultGraceLockIfNeeded()
             recordProgress(force: true); player.suspend(); reconcileBackground(); writeEvidence(force: true)
         } else if phase == .active {
@@ -5990,17 +5595,13 @@ final class AppModel: ObservableObject {
                     if onboardingCompleted { await start() }
                 }
                 if shouldLockVault && running && vault.configured, let activeWorker = worker {
-                    if let st = try? await activeWorker.vaultLock() {
-                        vault = VaultStatus(st)
-                        pendingVaultLock = false
-                    }
+                    await lockVaultSilently(activeWorker, clearPendingIfUnlocked: true)
                 }
                 await refresh()
-                if !(vault.configured && vault.locked) {
-                    await pullAccountSync()
-                }
+                if !(vault.configured && vault.locked) { await pullAccountSync() }
                 if let api = loopback {
-                    _ = try? await api.resumeJobs()
+                    do { _ = try await api.resumeJobs() }
+                    catch { Self.log.debug("resumeJobs failed: \(error.localizedDescription, privacy: .public)") }
                 }
                 await refreshJobs(silent: true)
             }
@@ -6110,6 +5711,59 @@ final class AppModel: ObservableObject {
     private static let browserUserAgent =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
+    nonisolated private static func sanitizeDownloadName(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "[/\\\\:*?\"<>|\\x00-\\x1f]+", with: " ", options: .regularExpression)
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    nonisolated private static func writeDownloadedFile(
+        rawName: String,
+        expectedSize: Int64,
+        requireExactSize: Bool,
+        onError: @Sendable () async -> Void = {},
+        writeChunks: @Sendable (FileHandle) async throws -> Int64
+    ) async throws -> String {
+        guard let docDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            throw AppFailure("Documents directory unavailable")
+        }
+        let fm = FileManager.default
+        let docs = docDir.appendingPathComponent("Downloads", isDirectory: true)
+        try fm.createDirectory(at: docs, withIntermediateDirectories: true)
+        let fileName = DownloadNames.shared.reserve(sanitizeDownloadName(rawName), in: docs)
+        defer { DownloadNames.shared.release(fileName) }
+        let finalURL = docs.appendingPathComponent(fileName)
+        let partURL = docs.appendingPathComponent(".\(fileName).part")
+        do {
+            if fm.fileExists(atPath: partURL.path) { try fm.removeItem(at: partURL) }
+            guard fm.createFile(atPath: partURL.path, contents: nil) else { throw AppFailure("Cannot create the download file") }
+            let handle = try FileHandle(forWritingTo: partURL)
+            var closed = false
+            defer {
+                if !closed {
+                    do { try handle.close() }
+                    catch { Self.log.debug("download handle close failed: \(error.localizedDescription, privacy: .public)") }
+                }
+            }
+            let written = try await writeChunks(handle)
+            try handle.synchronize()
+            try handle.close()
+            closed = true
+            if (requireExactSize || expectedSize > 0) && written != expectedSize {
+                throw AppFailure("Incomplete download (\(written) of \(expectedSize) bytes)")
+            }
+            if fm.fileExists(atPath: finalURL.path) { try fm.removeItem(at: finalURL) }
+            try fm.moveItem(at: partURL, to: finalURL)
+            return fileName
+        } catch {
+            await onError()
+            if fm.fileExists(atPath: partURL.path) {
+                do { try fm.removeItem(at: partURL) }
+                catch { Self.log.debug("cleanup partial download failed: \(error.localizedDescription, privacy: .public)") }
+            }
+            throw error
+        }
+    }
+
     nonisolated private static func streamToDocuments(url: URL, fallbackTitle: String, expectedSize: Int64, onProgress: @Sendable @escaping (Int64) async -> Void) async throws -> String {
         // Without an explicit user agent CFNetwork sends the bundle name; send a normal browser one.
         var uaRequest = URLRequest(url: url)
@@ -6118,30 +5772,12 @@ final class AppModel: ObservableObject {
         if let http = response as? HTTPURLResponse, http.statusCode != 200 && http.statusCode != 206 {
             throw AppFailure("Stream answered HTTP \(http.statusCode)")
         }
-        let clean = fallbackTitle.replacingOccurrences(of: "[/\\\\:*?\"<>|\\x00-\\x1f]+", with: " ", options: .regularExpression)
-            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let clean = sanitizeDownloadName(fallbackTitle)
         let fallback = clean.isEmpty ? "PearTube Video.mkv" : (clean.hasSuffix(".mkv") ? clean : "\(clean).mkv")
-        let disposition = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition")
-        let rawName = filenameFromDisposition(disposition) ?? fallback
-        let cleanName = rawName.replacingOccurrences(of: "[/\\\\:*?\"<>|\\x00-\\x1f]+", with: " ", options: .regularExpression)
-            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        guard let docDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
-            throw AppFailure("Documents directory unavailable")
-        }
-        let docs = docDir.appendingPathComponent("Downloads", isDirectory: true)
-        try FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
-        let fileName = DownloadNames.shared.reserve(cleanName, in: docs)
-        defer { DownloadNames.shared.release(fileName) }
-        let finalURL = docs.appendingPathComponent(fileName)
-        let partURL = docs.appendingPathComponent(".\(fileName).part")
-        var written: Int64 = 0
-        do {
-            try? FileManager.default.removeItem(at: partURL)
-            guard FileManager.default.createFile(atPath: partURL.path, contents: nil) else { throw AppFailure("Cannot create the download file") }
-            let handle = try FileHandle(forWritingTo: partURL)
-            defer { try? handle.close() }
-            var buf = Data()
-            buf.reserveCapacity(262_144)
+        let rawName = filenameFromDisposition((response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition")) ?? fallback
+        return try await writeDownloadedFile(rawName: rawName, expectedSize: expectedSize, requireExactSize: false) { handle in
+            var written: Int64 = 0
+            var buf = Data(); buf.reserveCapacity(262_144)
             var lastUpdate = Date.distantPast
             for try await b in bytes {
                 buf.append(b)
@@ -6150,10 +5786,7 @@ final class AppModel: ObservableObject {
                     try handle.write(contentsOf: buf)
                     written += Int64(buf.count)
                     buf.removeAll(keepingCapacity: true)
-                    if Date().timeIntervalSince(lastUpdate) >= 0.2 {
-                        lastUpdate = Date()
-                        await onProgress(written)
-                    }
+                    if Date().timeIntervalSince(lastUpdate) >= 0.2 { lastUpdate = Date(); await onProgress(written) }
                 }
             }
             if !buf.isEmpty {
@@ -6161,25 +5794,17 @@ final class AppModel: ObservableObject {
                 try handle.write(contentsOf: buf)
                 written += Int64(buf.count)
             }
-            try handle.synchronize()
-            try handle.close()
-            if expectedSize > 0 && written != expectedSize {
-                throw AppFailure("Incomplete download (\(written) of \(expectedSize) bytes)")
-            }
-            if FileManager.default.fileExists(atPath: finalURL.path) { try FileManager.default.removeItem(at: finalURL) }
-            try FileManager.default.moveItem(at: partURL, to: finalURL)
-            return fileName
-        } catch {
-            try? FileManager.default.removeItem(at: partURL)
-            throw error
+            return written
         }
     }
+
     /// The bytes a P2P download must have: the engine's size, or else the size in the list.
     nonisolated static func downloadSize(opened: Int, expected: Int64) throws -> Int64 {
         let size = opened > 0 ? Int64(opened) : expected
         guard size > 0 else { throw AppFailure("This title has no size, so it cannot be downloaded") }
         return size
     }
+
     nonisolated private static func streamIpcToDocuments(
         transport: WorkerRPCTransport,
         entryKey: String,
@@ -6190,60 +5815,28 @@ final class AppModel: ObservableObject {
         let opened = try await transport.mediaOpen(kind: "p2p", key: entryKey, purpose: "download")
         defer {
             Task.detached(priority: .utility) {
-                try? await transport.mediaClose(handle: opened.handle)
+                do { try await transport.mediaClose(handle: opened.handle) }
+                catch { AppModel.log.debug("mediaClose failed: \(error.localizedDescription, privacy: .public)") }
             }
         }
         let targetSize = try downloadSize(opened: opened.size, expected: expectedSize)
-        let cleanFallback = fallbackTitle.replacingOccurrences(of: "[/\\\\:*?\"<>|\\x00-\\x1f]+", with: " ", options: .regularExpression)
-            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let cleanFallback = sanitizeDownloadName(fallbackTitle)
         let ext = opened.ext.isEmpty ? "mkv" : opened.ext
         let fallback = cleanFallback.isEmpty ? "PearTube Video.\(ext)" : (cleanFallback.contains(".") ? cleanFallback : "\(cleanFallback).\(ext)")
         let rawName = opened.suggestedFilename.isEmpty ? fallback : opened.suggestedFilename
-        let cleanName = rawName.replacingOccurrences(of: "[/\\\\:*?\"<>|\\x00-\\x1f]+", with: " ", options: .regularExpression)
-            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        guard let docDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
-            throw AppFailure("Documents directory unavailable")
-        }
-        let docs = docDir.appendingPathComponent("Downloads", isDirectory: true)
-        try FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
-        let fileName = DownloadNames.shared.reserve(cleanName, in: docs)
-        defer { DownloadNames.shared.release(fileName) }
-        let finalURL = docs.appendingPathComponent(fileName)
-        let partURL = docs.appendingPathComponent(".\(fileName).part")
-        var written: Int64 = 0
         let stream = try await transport.mediaRead(handle: opened.handle, offset: 0, length: UInt(targetSize))
-        do {
-            try? FileManager.default.removeItem(at: partURL)
-            guard FileManager.default.createFile(atPath: partURL.path, contents: nil) else { throw AppFailure("Cannot create the download file") }
-            let handle = try FileHandle(forWritingTo: partURL)
-            defer { try? handle.close() }
+        return try await writeDownloadedFile(rawName: rawName, expectedSize: targetSize, requireExactSize: true, onError: { await stream.destroy() }) { handle in
+            var written: Int64 = 0
             var lastUpdate = Date.distantPast
             for try await chunk in stream {
-                if Task.isCancelled {
-                    await stream.destroy()
-                    throw CancellationError()
-                }
+                if Task.isCancelled { await stream.destroy(); throw CancellationError() }
                 if !chunk.isEmpty {
                     try handle.write(contentsOf: chunk)
                     written += Int64(chunk.count)
-                    if Date().timeIntervalSince(lastUpdate) >= 0.2 {
-                        lastUpdate = Date()
-                        await onProgress(written)
-                    }
+                    if Date().timeIntervalSince(lastUpdate) >= 0.2 { lastUpdate = Date(); await onProgress(written) }
                 }
             }
-            try handle.synchronize()
-            try handle.close()
-            if written != targetSize {
-                throw AppFailure("Incomplete download (\(written) of \(targetSize) bytes)")
-            }
-            if FileManager.default.fileExists(atPath: finalURL.path) { try FileManager.default.removeItem(at: finalURL) }
-            try FileManager.default.moveItem(at: partURL, to: finalURL)
-            return fileName
-        } catch {
-            await stream.destroy()
-            try? FileManager.default.removeItem(at: partURL)
-            throw error
+            return written
         }
     }
     func importSoundfont(_ url: URL) async {

@@ -1,11 +1,7 @@
 import SwiftUI
 
 private enum HomeScope: String, CaseIterable, Identifiable {
-    case all = "All"
-    case music = "Music"
-    case liked = "Liked"
-    case watch = "Watch"
-
+    case all = "All", music = "Music", liked = "Liked", watch = "Watch"
     var id: String { rawValue }
 }
 
@@ -28,6 +24,79 @@ private struct PorchChannelDrop: Identifiable {
     let summary: String
     let latestTitle: String
     let tile: LibraryTile
+}
+
+@MainActor
+struct PTScopePillStrip<Scope: CaseIterable & Identifiable & Equatable & RawRepresentable>: View where Scope.RawValue == String {
+    let selected: Scope
+    let likedScope: Scope
+    let likedCount: Int
+    let spacing: CGFloat
+    let itemHorizontalPadding: CGFloat
+    let stripHorizontalPadding: CGFloat
+    let fontSize: CGFloat?
+    let heartSize: CGFloat
+    let identifierFor: (Scope) -> String
+    let onSelect: (Scope) -> Void
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: spacing) {
+                ForEach(Array(Scope.allCases)) { item in
+                    let active = selected == item
+                    let isLiked = item == likedScope
+                    let label = (isLiked && likedCount > 0) ? "Liked · \(likedCount)" : item.rawValue
+                    Button { onSelect(item) } label: {
+                        HStack(spacing: spacing < 8 ? 4 : 5) {
+                            if isLiked {
+                                Image(systemName: (active || likedCount > 0) ? "heart.fill" : "heart")
+                                    .font(.system(size: heartSize, weight: .semibold))
+                                    .foregroundStyle(active ? PTColor.pearlInk : (likedCount > 0 ? PTColor.brandHover : PTColor.dim))
+                            }
+                            Text(label)
+                                .font(fontSize.map { .system(size: $0, weight: active ? .semibold : .medium) } ?? .subheadline.weight(active ? .semibold : .medium))
+                                .foregroundStyle(active ? PTColor.pearlInk : PTColor.ink.opacity(0.84))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, itemHorizontalPadding)
+                        .frame(height: 32)
+                        .background(active ? PTColor.pearl : PTColor.raised, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(active ? .isSelected : [])
+                    .accessibilityIdentifier(identifierFor(item))
+                }
+            }
+            .padding(.horizontal, stripHorizontalPadding)
+        }
+    }
+}
+
+@MainActor
+struct PTHorizontalRail<Content: View>: View {
+    let title: String
+    var actionTitle: String? = nil
+    var actionIdentifier: String? = nil
+    var horizontalPadding: CGFloat = 16
+    var onAction: (() -> Void)? = nil
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            PTSectionHeader(
+                title: title,
+                actionTitle: actionTitle,
+                actionIdentifier: actionIdentifier,
+                onAction: onAction
+            )
+            .padding(.horizontal, horizontalPadding)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 14, content: content)
+                    .padding(.horizontal, horizontalPadding)
+            }
+        }
+    }
 }
 
 @MainActor
@@ -63,97 +132,65 @@ struct HomeScreen: View {
     }
 
     private var quickGridTiles: [HomeQuickTile] {
-        var tiles: [HomeQuickTile] = []
-        var seen = Set<String>()
-
-        // Slot 1: Liked Songs pinned first
-        tiles.append(
+        var tiles: [HomeQuickTile] = [
             HomeQuickTile(
                 id: "quick.liked",
                 title: "Liked Songs",
                 subtitle: model.likedSongs.isEmpty ? "Favorites" : plural(model.likedSongs.count, "song", "songs"),
                 isLikedCollection: true,
                 isPlaying: false,
-                hue: 258,
-                seed: 0,
-                monogram: "",
-                artUrl: "",
+                hue: 258, seed: 0, monogram: "", artUrl: "",
                 action: { onNavigate(.likedSongs) }
             )
-        )
+        ]
+        var seen = Set<String>()
 
-        // Recent songs / albums next
         for song in model.recentSongs {
             if tiles.count >= 6 { break }
             let dedupe = !song.albumKey.isEmpty ? "alb:\(song.albumKey)" : "song:\(song.id)"
             guard seen.insert(dedupe).inserted else { continue }
             let playing = song.id == activeTrackId && music.isPlaying
             if !song.albumKey.isEmpty, let album = model.catalog.tile(forKey: song.albumKey) {
-                tiles.append(
-                    HomeQuickTile(
-                        id: "quick.recAlb.\(album.key)",
-                        title: album.displayName,
-                        subtitle: album.artist.isEmpty ? "Album" : album.artist,
-                        isLikedCollection: false,
-                        isPlaying: playing,
-                        hue: album.hue,
-                        seed: album.seed,
-                        monogram: album.monogramText,
-                        artUrl: song.artUrl,
-                        action: { onNavigate(.album(album.key)) }
-                    )
-                )
+                tiles.append(HomeQuickTile(
+                    id: "quick.recAlb.\(album.key)",
+                    title: album.displayName,
+                    subtitle: album.artist.isEmpty ? "Album" : album.artist,
+                    isLikedCollection: false, isPlaying: playing,
+                    hue: album.hue, seed: album.seed, monogram: album.monogramText, artUrl: song.artUrl,
+                    action: { onNavigate(.album(album.key)) }
+                ))
             } else {
-                tiles.append(
-                    HomeQuickTile(
-                        id: "quick.recSong.\(song.id)",
-                        title: song.title,
-                        subtitle: song.artist.isEmpty ? "Recent" : song.artist,
-                        isLikedCollection: false,
-                        isPlaying: playing,
-                        hue: song.hue,
-                        seed: song.seed,
-                        monogram: song.monogramText,
-                        artUrl: song.artUrl,
-                        action: {
-                            model.playSavedSongs([song], startIndex: 0, sourceLabel: "Quick Access", shuffle: false)
-                        }
-                    )
-                )
+                tiles.append(HomeQuickTile(
+                    id: "quick.recSong.\(song.id)",
+                    title: song.title,
+                    subtitle: song.artist.isEmpty ? "Recent" : song.artist,
+                    isLikedCollection: false, isPlaying: playing,
+                    hue: song.hue, seed: song.seed, monogram: song.monogramText, artUrl: song.artUrl,
+                    action: { model.playSavedSongs([song], startIndex: 0, sourceLabel: "Quick Access", shuffle: false) }
+                ))
             }
         }
 
-        // Fill remaining slots with library albums
         for album in model.catalog.albums {
             if tiles.count >= 6 { break }
             guard seen.insert("alb:\(album.key)").inserted else { continue }
             let playing = music.currentTrack?.albumKey == album.key && music.isPlaying
-            tiles.append(
-                HomeQuickTile(
-                    id: "quick.alb.\(album.key)",
-                    title: album.displayName,
-                    subtitle: album.artist.isEmpty ? "Album" : album.artist,
-                    isLikedCollection: false,
-                    isPlaying: playing,
-                    hue: album.hue,
-                    seed: album.seed,
-                    monogram: album.monogramText,
-                    artUrl: "",
-                    action: { onNavigate(.album(album.key)) }
-                )
-            )
+            tiles.append(HomeQuickTile(
+                id: "quick.alb.\(album.key)",
+                title: album.displayName,
+                subtitle: album.artist.isEmpty ? "Album" : album.artist,
+                isLikedCollection: false, isPlaying: playing,
+                hue: album.hue, seed: album.seed, monogram: album.monogramText, artUrl: "",
+                action: { onNavigate(.album(album.key)) }
+            ))
         }
-
         return tiles
     }
 
-    /// Wave 2 #4: The Porch — exactly one equal slot per followed channel with media in the catalog.
-    /// Zero background per-file probes; painted strictly from local synced metadata.
     private var porchDrops: [PorchChannelDrop] {
         var bySource: [String: [LibraryTile]] = [:]
         for tile in model.catalog.tiles {
-            let sourceKey = tile.firstEntry?.source ?? ""
-            guard !sourceKey.isEmpty else { continue }
+            guard let sourceKey = tile.firstEntry?.source, !sourceKey.isEmpty else { continue }
             bySource[sourceKey, default: []].append(tile)
         }
         guard bySource.count >= 2 else { return [] }
@@ -179,33 +216,19 @@ struct HomeScreen: View {
     }
 
     private var hasAnyContent: Bool {
-        !model.catalog.tiles.isEmpty
-            || !model.likedSongs.isEmpty
-            || !model.recentSongs.isEmpty
-            || music.currentTrack != nil
-            || !model.listenDiscoverTracks.isEmpty
-            || !model.recentWatches.isEmpty
-            || !model.becauseYouWatchedShelves.isEmpty
-            || !model.homeCatalogShelves.isEmpty
-            || !model.catalogMovies.isEmpty
-            || !model.catalogSeries.isEmpty
+        !model.catalog.tiles.isEmpty || !model.likedSongs.isEmpty || !model.recentSongs.isEmpty
+            || music.currentTrack != nil || !model.listenDiscoverTracks.isEmpty || !model.recentWatches.isEmpty
+            || !model.becauseYouWatchedShelves.isEmpty || !model.homeCatalogShelves.isEmpty
+            || !model.catalogMovies.isEmpty || !model.catalogSeries.isEmpty
     }
 
     private var hasVideoSections: Bool {
-        showWatch && (
-            !model.recentWatches.isEmpty
-                || !model.catalog.allVideos.isEmpty
-                || !model.becauseYouWatchedShelves.isEmpty
-                || !model.homeCatalogShelves.isEmpty
-                || !model.catalogMovies.isEmpty
-                || !model.catalogSeries.isEmpty
-        )
+        showWatch && (!model.recentWatches.isEmpty || !model.catalog.allVideos.isEmpty
+            || !model.becauseYouWatchedShelves.isEmpty || !model.homeCatalogShelves.isEmpty
+            || !model.catalogMovies.isEmpty || !model.catalogSeries.isEmpty)
     }
 
-    private let quickGridColumns = [
-        GridItem(.flexible(), spacing: 10),
-        GridItem(.flexible(), spacing: 10)
-    ]
+    private let quickGridColumns = [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
 
     var body: some View {
         Group {
@@ -226,8 +249,7 @@ struct HomeScreen: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
                         homeScopeStrip
-                        emptyLibrary
-                            .padding(.horizontal, 16)
+                        emptyLibrary.padding(.horizontal, 16)
                     }
                     .padding(.top, 56)
                     .padding(.bottom, 120)
@@ -255,37 +277,26 @@ struct HomeScreen: View {
         let continueVideos = showWatch ? model.continueVideos : []
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 24) {
-                // Band 1: Crisp All · Music · Liked · Watch scope pills
                 homeScopeStrip
 
-                // Band 2: Resume Music banner only when paused for video (never duplicates active dock)
                 if showMusic, let curTrack = music.currentTrack, music.pausedForVideo {
-                    resumeMusicBanner(track: curTrack)
-                        .padding(.horizontal, 16)
+                    resumeMusicBanner(track: curTrack).padding(.horizontal, 16)
                 }
 
-                // Band 3: 2-Column Quick Access Grid (Liked Songs pinned first + recent/albums)
                 if showMusic && !quickGridTiles.isEmpty {
                     LazyVGrid(columns: quickGridColumns, spacing: 10) {
-                        ForEach(quickGridTiles) { tile in
-                            quickGridTileView(tile)
-                        }
+                        ForEach(quickGridTiles) { quickGridTileView($0) }
                     }
                     .padding(.horizontal, 16)
                 }
 
-                // Band 4: Wave 2 #3 — The Night Table (calm Cinema Seat; collapses cleanly when empty)
                 if let seat = continueVideos.first {
                     nightTableCinemaSeat(tile: seat.tile, entry: seat.entry, progress: seat.progress)
                         .padding(.horizontal, 16)
                 }
 
-                // Band 5: Wave 2 #4 — The Porch (From People You Follow — 1 equal slot per followed channel)
-                if !porchDrops.isEmpty {
-                    thePorchSection
-                }
+                if !porchDrops.isEmpty { thePorchSection }
 
-                // Band 6: Listen Again (from real listening history)
                 if showMusic && !model.recentSongs.isEmpty {
                     ListenAgainShelf(
                         title: "Listen Again",
@@ -296,17 +307,11 @@ struct HomeScreen: View {
                         actionTitle: model.likedSongs.isEmpty ? nil : "Liked (\(model.likedSongs.count))",
                         onAction: model.likedSongs.isEmpty ? nil : { onNavigate(.likedSongs) },
                         onPlayIndex: { idx in
-                            model.playSavedSongs(
-                                Array(model.recentSongs.prefix(12)),
-                                startIndex: idx,
-                                sourceLabel: "Listen Again",
-                                shuffle: false
-                            )
+                            model.playSavedSongs(Array(model.recentSongs.prefix(12)), startIndex: idx, sourceLabel: "Listen Again", shuffle: false)
                         }
                     )
                 }
 
-                // Band 7: Compact Quick Picks with Listen CTA (NO duplicate mood pills on Home)
                 if showMusic && (!quickPickItems.isEmpty || (!model.settings.privateRouting && model.listenDiscoverBusy)) {
                     QuickPicksSection(
                         title: "Quick Picks",
@@ -322,26 +327,15 @@ struct HomeScreen: View {
                         onAction: { model.room = .listen },
                         onSelectMood: { _ in },
                         onPlayIndex: { idx in
-                            model.playSavedSongs(
-                                quickPickItems.map(\.record),
-                                startIndex: idx,
-                                sourceLabel: "Quick Picks",
-                                shuffle: false
-                            )
+                            model.playSavedSongs(quickPickItems.map(\.record), startIndex: idx, sourceLabel: "Quick Picks", shuffle: false)
                         },
                         onPlayAll: {
-                            model.playSavedSongs(
-                                quickPickItems.map(\.record),
-                                startIndex: 0,
-                                sourceLabel: "Quick Picks",
-                                shuffle: false
-                            )
+                            model.playSavedSongs(quickPickItems.map(\.record), startIndex: 0, sourceLabel: "Quick Picks", shuffle: false)
                         },
                         onToggleLike: { model.toggleLike(record: $0) }
                     )
                 }
 
-                // Band 8: Circular Artists Shelf
                 if showMusic && !model.catalog.artists.isEmpty {
                     ArtistsShelf(
                         title: "Artists",
@@ -352,81 +346,65 @@ struct HomeScreen: View {
                     )
                 }
 
-                // Band 9: Library Albums Rail
                 if showMusic && !model.catalog.albums.isEmpty {
-                    albumsRail
+                    PTHorizontalRail(title: "Albums", actionTitle: "See all", actionIdentifier: "home.allAlbums", onAction: { model.room = .listen }) {
+                        ForEach(model.catalog.albums.prefix(12)) { album in
+                            AlbumTileCard(album: album, model: model, music: music, width: 138, onNavigate: onNavigate)
+                        }
+                    }
                 }
 
-                // Clean 1px modality hairline crossing from Music to Cinema
-                if showMusic && hasVideoSections {
-                    PTDivider()
-                        .padding(.horizontal, 16)
-                }
+                if showMusic && hasVideoSections { PTDivider().padding(.horizontal, 16) }
 
-                // Additional Continue Watching items (beyond The Night Table's primary Cinema Seat)
                 if continueVideos.count > 1 {
                     additionalContinueWatchingRail(continueVideos.dropFirst().prefix(8))
                 }
 
-                // Compact Cinema Spotlight when Night Table is empty or user is in Watch scope
                 if showWatch && (continueVideos.isEmpty || scope == .watch) {
                     if let spotlight = spotlightLibraryVideo {
-                        compactCinemaSpotlight(tile: spotlight)
-                            .padding(.horizontal, 16)
+                        compactCinemaSpotlight(tile: spotlight).padding(.horizontal, 16)
                     } else if let discoverSpot = model.catalogMovies.first ?? model.catalogSeries.first {
-                        compactDiscoverSpotlight(item: discoverSpot)
-                            .padding(.horizontal, 16)
+                        compactDiscoverSpotlight(item: discoverSpot).padding(.horizontal, 16)
                     }
                 }
 
-                // Recently Watched rail (catalog, library, and external videos)
                 if showWatch && !model.recentWatches.isEmpty {
-                    RecentWatchesRailView(
-                        items: model.recentWatches,
-                        model: model,
-                        horizontalPadding: 16,
-                        onNavigate: onNavigate
-                    )
+                    RecentWatchesRailView(items: model.recentWatches, model: model, horizontalPadding: 16, onNavigate: onNavigate)
                 }
 
-                // Library Movies & TV (2:3 optical posters) or Clips
                 if showWatch && !model.catalog.moviesAndSeries.isEmpty {
-                    moviesAndSeriesRail
+                    PTHorizontalRail(title: "Movies & TV", actionTitle: "See all", actionIdentifier: "home.allVideo", onAction: { model.room = .watch }) {
+                        ForEach(model.catalog.moviesAndSeries.prefix(14)) { tile in
+                            VideoPosterCard(tile: tile, model: model, width: 128, onNavigate: onNavigate)
+                        }
+                    }
                 } else if showWatch && !model.catalog.clips.isEmpty {
-                    clipsRail
+                    PTHorizontalRail(title: "Videos", actionTitle: "See all", actionIdentifier: "home.allClips", onAction: { model.room = .watch }) {
+                        ForEach(model.catalog.clips.prefix(12)) { tile in
+                            ClipWideCard(tile: tile, model: model, width: 224, onNavigate: onNavigate)
+                        }
+                    }
                 }
 
-                // Personalized "Because you watched" + 20 curated zero-duplicate cinema shelves
                 if showWatch && !model.settings.privateRouting {
                     ForEach(model.becauseYouWatchedShelves) { shelf in
                         CatalogShelfRowView(
-                            shelf: shelf,
-                            model: model,
-                            horizontalPadding: 16,
-                            posterWidth: 126,
+                            shelf: shelf, model: model, horizontalPadding: 16, posterWidth: 126,
                             onLoadMore: { model.loadMoreBecauseYouWatchedShelf(shelf.id) },
                             onNavigate: onNavigate
                         )
                     }
-
                     if !model.homeCatalogShelves.isEmpty {
                         ForEach(model.homeCatalogShelves) { shelf in
                             CatalogShelfRowView(
-                                shelf: shelf,
-                                model: model,
-                                horizontalPadding: 16,
-                                posterWidth: 126,
+                                shelf: shelf, model: model, horizontalPadding: 16, posterWidth: 126,
                                 onLoadMore: { model.loadMoreHomeCatalogShelf(shelf.id) },
                                 onNavigate: onNavigate
                             )
                         }
                     } else {
-                        if !model.catalogMovies.isEmpty {
-                            discoverCatalogRail(title: "Trending Movies", items: model.catalogMovies)
-                        }
-                        if !model.catalogSeries.isEmpty {
-                            discoverCatalogRail(title: "Popular TV Shows", items: model.catalogSeries)
-                        }
+                        if !model.catalogMovies.isEmpty { discoverCatalogRail(title: "Trending Movies", items: model.catalogMovies) }
+                        if !model.catalogSeries.isEmpty { discoverCatalogRail(title: "Popular TV Shows", items: model.catalogSeries) }
                     }
                 }
             }
@@ -435,77 +413,41 @@ struct HomeScreen: View {
         }
     }
 
-    // MARK: - Band 1: Home Scope Strip
-
     private var homeScopeStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(HomeScope.allCases) { item in
-                    let active = scope == item
-                    let likedCount = model.likedSongs.count
-                    let label = (item == .liked && likedCount > 0) ? "Liked · \(likedCount)" : item.rawValue
-                    Button {
-                        scope = item
-                    } label: {
-                        HStack(spacing: 5) {
-                            if item == .liked {
-                                Image(systemName: (active || likedCount > 0) ? "heart.fill" : "heart")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .foregroundStyle(active ? PTColor.pearlInk : (likedCount > 0 ? PTColor.brandHover : PTColor.dim))
-                            }
-                            Text(label)
-                                .font(.subheadline.weight(active ? .semibold : .medium))
-                                .foregroundStyle(active ? PTColor.pearlInk : PTColor.ink.opacity(0.84))
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, 14)
-                        .frame(height: 32)
-                        .background(active ? PTColor.pearl : PTColor.raised, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(active ? .isSelected : [])
-                    .accessibilityIdentifier("home.scope.\(item.rawValue.lowercased())")
-                }
-            }
-            .padding(.horizontal, 16)
-        }
+        PTScopePillStrip(
+            selected: scope,
+            likedScope: .liked,
+            likedCount: model.likedSongs.count,
+            spacing: 8,
+            itemHorizontalPadding: 14,
+            stripHorizontalPadding: 16,
+            fontSize: nil,
+            heartSize: 11.5,
+            identifierFor: { "home.scope.\($0.rawValue.lowercased())" },
+            onSelect: { scope = $0 }
+        )
     }
-
-    // MARK: - Band 2: Paused-for-Video Resume Banner
 
     private func resumeMusicBanner(track: TrackRow) -> some View {
         let remaining = max(0, music.order.count - music.index - 1)
-        let sub = [
-            track.displayArtist,
-            remaining > 0 ? "\(remaining) left in queue" : track.albumTitle
-        ].filter { !$0.isEmpty }.joined(separator: " · ")
+        let sub = [track.displayArtist, remaining > 0 ? "\(remaining) left in queue" : track.albumTitle]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
 
         return VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Button { model.showMusicPlayer = true } label: {
                     HStack(spacing: 12) {
                         SongArtworkThumbnail(
-                            hue: track.hue,
-                            seed: track.seed,
-                            monogram: track.monogramText,
-                            artURL: model.discoverImageURL(track.artURL),
-                            cornerRadius: 8
+                            hue: track.hue, seed: track.seed, monogram: track.monogramText,
+                            artURL: model.discoverImageURL(track.artURL), cornerRadius: 8
                         )
                         .frame(width: 52, height: 52)
-
                         VStack(alignment: .leading, spacing: 2) {
                             Text("PAUSED FOR A VIDEO")
-                                .font(.system(size: 10, weight: .semibold))
-                                .tracking(1.1)
-                                .foregroundStyle(PTColor.warn)
+                                .font(.system(size: 10, weight: .semibold)).tracking(1.1).foregroundStyle(PTColor.warn)
                             Text(track.title)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(PTColor.ink)
-                                .lineLimit(1)
-                            Text(sub)
-                                .font(.caption)
-                                .foregroundStyle(PTColor.dim)
-                                .lineLimit(1)
+                                .font(.subheadline.weight(.semibold)).foregroundStyle(PTColor.ink).lineLimit(1)
+                            Text(sub).font(.caption).foregroundStyle(PTColor.dim).lineLimit(1)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -513,19 +455,14 @@ struct HomeScreen: View {
                 }
                 .buttonStyle(.plain)
 
-                LikeSongButton(
-                    liked: model.isLiked(track: track),
-                    touchSize: 40,
-                    iconSize: 18,
-                    onToggle: { _ = model.toggleLike(track: track) }
-                )
+                LikeSongButton(liked: model.isLiked(track: track), touchSize: 40, iconSize: 18) {
+                    _ = model.toggleLike(track: track)
+                }
 
                 Button { music.togglePlayPause() } label: {
                     Image(systemName: music.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(PTColor.pearlInk)
-                        .frame(width: 38, height: 38)
-                        .background(PTColor.pearl, in: Circle())
+                        .font(.subheadline.weight(.bold)).foregroundStyle(PTColor.pearlInk)
+                        .frame(width: 38, height: 38).background(PTColor.pearl, in: Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(music.isPlaying ? "Pause" : "Resume")
@@ -536,9 +473,7 @@ struct HomeScreen: View {
                 GeometryReader { geo in
                     ZStack(alignment: .leading) {
                         Rectangle().fill(PTColor.divider)
-                        Rectangle()
-                            .fill(PTColor.pearl)
-                            .frame(width: geo.size.width * music.progressFraction)
+                        Rectangle().fill(PTColor.pearl).frame(width: geo.size.width * music.progressFraction)
                     }
                 }
                 .frame(height: 2)
@@ -548,8 +483,6 @@ struct HomeScreen: View {
         .accessibilityIdentifier("home.continue.music")
     }
 
-    // MARK: - Band 3: 2-Column Quick Access Tile
-
     private func quickGridTileView(_ tile: HomeQuickTile) -> some View {
         Button(action: tile.action) {
             HStack(spacing: 10) {
@@ -557,12 +490,8 @@ struct HomeScreen: View {
                     LikedSongsEmblem(size: 54, cornerRadius: 8, iconSize: 21)
                 } else {
                     SongArtworkThumbnail(
-                        hue: tile.hue,
-                        seed: tile.seed,
-                        monogram: tile.monogram,
-                        artURL: model.discoverImageURL(tile.artUrl),
-                        cornerRadius: 8,
-                        isActive: tile.isPlaying
+                        hue: tile.hue, seed: tile.seed, monogram: tile.monogram,
+                        artURL: model.discoverImageURL(tile.artUrl), cornerRadius: 8, isActive: tile.isPlaying
                     )
                     .frame(width: 54, height: 54)
                 }
@@ -570,12 +499,8 @@ struct HomeScreen: View {
                     Text(tile.title)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(tile.isPlaying ? PTColor.brandHover : PTColor.ink)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                    Text(tile.subtitle)
-                        .font(.caption2)
-                        .foregroundStyle(PTColor.dim)
-                        .lineLimit(1)
+                        .lineLimit(2).multilineTextAlignment(.leading)
+                    Text(tile.subtitle).font(.caption2).foregroundStyle(PTColor.dim).lineLimit(1)
                 }
                 Spacer(minLength: 2)
             }
@@ -591,140 +516,105 @@ struct HomeScreen: View {
         .accessibilityIdentifier(tile.id)
     }
 
-    // MARK: - Band 4: Wave 2 #3 — The Night Table (Calm Cinema Seat)
-
-    private func nightTableCinemaSeat(tile: LibraryTile, entry: MediaEntry, progress: WatchProgress) -> some View {
-        let epPrefix = entry.episode.map { "\($0) · " } ?? ""
-        let remaining = progress.durationMs > 0
-            ? timeLeftText(seconds: progress.remainingSeconds)
-            : "Resume at \(clock(progress.positionMs))"
-        let fallbackHue = Double(CatalogText.sleeveHash(tile.title) % 360)
-
+    private func cinemaSpotlightCard<Actions: View>(
+        eyebrow: String,
+        title: String,
+        subtitle: String,
+        monospacedSubtitle: Bool = false,
+        backdropURL: URL?,
+        progressFraction: Double? = nil,
+        @ViewBuilder actions: () -> Actions
+    ) -> some View {
+        let fallbackHue = Double(CatalogText.sleeveHash(title) % 360)
         return ZStack(alignment: .bottomLeading) {
-            // Backdrop melted cleanly via cubic scrim
             ZStack {
                 PTHeroBackground(hue: fallbackHue, showOrb: false)
-                if let url = model.backdropURL(imdb: tile.imdb) ?? model.posterURL(imdb: tile.imdb) {
+                if let url = backdropURL {
                     AsyncImage(url: url) { phase in
-                        if case .success(let image) = phase {
-                            image.resizable().scaledToFill()
-                        }
+                        if case .success(let image) = phase { image.resizable().scaledToFill() }
                     }
                 }
             }
             .frame(height: 196)
             .clipped()
 
-            CinemaHeroScrim()
-                .frame(height: 160)
+            CinemaHeroScrim().frame(height: 160)
 
             VStack(alignment: .leading, spacing: 8) {
-                Text("THE NIGHT TABLE · CONTINUE WATCHING")
-                    .font(.system(size: 10, weight: .bold))
-                    .tracking(1.3)
-                    .foregroundStyle(PTColor.pearl.opacity(0.82))
-
-                Text(tile.title)
-                    .font(.title3.weight(.bold))
-                    .foregroundStyle(PTColor.ink)
+                Text(eyebrow)
+                    .font(.system(size: 10, weight: .bold)).tracking(1.3).foregroundStyle(PTColor.pearl.opacity(0.82))
+                Text(title).font(.title3.weight(.bold)).foregroundStyle(PTColor.ink).lineLimit(1)
+                Text(subtitle)
+                    .font(monospacedSubtitle ? .caption.monospacedDigit() : .caption)
+                    .foregroundStyle(PTColor.ink.opacity(monospacedSubtitle ? 0.82 : 0.80))
                     .lineLimit(1)
-
-                Text(epPrefix + remaining)
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(PTColor.ink.opacity(0.82))
-                    .lineLimit(1)
-
-                HStack(spacing: 10) {
-                    Button {
-                        if tile.kind == .show {
-                            model.startShowQueue(for: tile, startingAt: entry, shuffle: false)
-                        } else {
-                            model.play(entry)
-                        }
-                    } label: {
-                        Label("Resume", systemImage: "play.fill")
-                    }
-                    .buttonStyle(PTHeroPrimaryButtonStyle(compact: true))
-                    .accessibilityIdentifier("home.nightTable.resume")
-
-                    Button {
-                        onNavigate(.title(tile.key))
-                    } label: {
-                        Label("Details", systemImage: "info.circle")
-                    }
-                    .buttonStyle(PTHeroSecondaryButtonStyle(compact: true))
-                    .accessibilityIdentifier("home.nightTable.details")
-                }
-                .padding(.top, 2)
+                HStack(spacing: 10, content: actions).padding(.top, 2)
             }
             .padding(16)
-            .padding(.bottom, 4)
+            .padding(.bottom, progressFraction == nil ? 0 : 4)
 
-            // 2pt Pearl progress wire
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Rectangle().fill(Color.white.opacity(0.18))
-                    Rectangle()
-                        .fill(PTColor.pearl)
-                        .frame(width: geo.size.width * max(0.02, min(1, progress.fraction)))
+            if let fraction = progressFraction {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Rectangle().fill(Color.white.opacity(0.18))
+                        Rectangle().fill(PTColor.pearl).frame(width: geo.size.width * max(0.02, min(1, fraction)))
+                    }
+                    .frame(height: 2)
+                    .frame(maxHeight: .infinity, alignment: .bottom)
                 }
-                .frame(height: 2)
-                .frame(maxHeight: .infinity, alignment: .bottom)
             }
         }
         .frame(maxWidth: .infinity)
         .frame(height: 196)
         .opticalFrame(cornerRadius: 16)
+    }
+
+    private func nightTableCinemaSeat(tile: LibraryTile, entry: MediaEntry, progress: WatchProgress) -> some View {
+        let epPrefix = entry.episode.map { "\($0) · " } ?? ""
+        let remaining = progress.durationMs > 0
+            ? timeLeftText(seconds: progress.remainingSeconds)
+            : "Resume at \(clock(progress.positionMs))"
+        return cinemaSpotlightCard(
+            eyebrow: "THE NIGHT TABLE · CONTINUE WATCHING",
+            title: tile.title,
+            subtitle: epPrefix + remaining,
+            monospacedSubtitle: true,
+            backdropURL: model.backdropURL(imdb: tile.imdb) ?? model.posterURL(imdb: tile.imdb),
+            progressFraction: progress.fraction
+        ) {
+            Button { model.playTile(tile, entry: entry) } label: { Label("Resume", systemImage: "play.fill") }
+                .buttonStyle(PTHeroPrimaryButtonStyle(compact: true))
+                .accessibilityIdentifier("home.nightTable.resume")
+            Button { onNavigate(.title(tile.key)) } label: { Label("Details", systemImage: "info.circle") }
+                .buttonStyle(PTHeroSecondaryButtonStyle(compact: true))
+                .accessibilityIdentifier("home.nightTable.details")
+        }
         .accessibilityIdentifier("library.continue.\(entry.key)")
     }
 
-    // MARK: - Band 5: Wave 2 #4 — The Porch (From People You Follow)
-
     private var thePorchSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            PTSectionHeader(title: "From People You Follow")
-                .padding(.horizontal, 16)
-
+            PTSectionHeader(title: "From People You Follow").padding(.horizontal, 16)
             VStack(spacing: 0) {
                 ForEach(Array(porchDrops.enumerated()), id: \.element.id) { idx, drop in
                     Button {
-                        if drop.tile.kind == .album {
-                            onNavigate(.album(drop.tile.key))
-                        } else {
-                            onNavigate(.title(drop.tile.key))
-                        }
+                        onNavigate(drop.tile.kind == .album ? .album(drop.tile.key) : .title(drop.tile.key))
                     } label: {
                         HStack(spacing: 14) {
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(drop.channelName)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(PTColor.ink)
-                                    .lineLimit(1)
-                                Text(drop.summary)
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(PTColor.brandRing)
-                                    .lineLimit(1)
-                                Text(drop.latestTitle)
-                                    .font(.caption)
-                                    .foregroundStyle(PTColor.dim)
-                                    .lineLimit(1)
+                                Text(drop.channelName).font(.subheadline.weight(.semibold)).foregroundStyle(PTColor.ink).lineLimit(1)
+                                Text(drop.summary).font(.caption.monospacedDigit()).foregroundStyle(PTColor.brandRing).lineLimit(1)
+                                Text(drop.latestTitle).font(.caption).foregroundStyle(PTColor.dim).lineLimit(1)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
-
-                            // Constant 96x84 optical artwork slot so 1:1, 2:3, and 16:9 never collide
                             porchOpticalArtworkSlot(for: drop.tile)
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                        .contentShape(Rectangle())
+                        .padding(.horizontal, 16).padding(.vertical, 10).contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("home.porch.\(drop.id)")
 
-                    if idx < porchDrops.count - 1 {
-                        PTDivider()
-                            .padding(.horizontal, 16)
-                    }
+                    if idx < porchDrops.count - 1 { PTDivider().padding(.horizontal, 16) }
                 }
             }
         }
@@ -747,67 +637,29 @@ struct HomeScreen: View {
         .frame(width: 96, height: 84, alignment: .trailing)
     }
 
-    // MARK: - Library & Cinema Rails
-
-    private var albumsRail: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            PTSectionHeader(title: "Albums", actionTitle: "See all", actionIdentifier: "home.allAlbums") {
-                model.room = .listen
-            }
-            .padding(.horizontal, 16)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 14) {
-                    ForEach(model.catalog.albums.prefix(12)) { album in
-                        AlbumTileCard(album: album, model: model, music: music, width: 138, onNavigate: onNavigate)
-                    }
-                }
-                .padding(.horizontal, 16)
-            }
-        }
-    }
-
     private func additionalContinueWatchingRail(
         _ items: ArraySlice<(tile: LibraryTile, entry: MediaEntry, progress: WatchProgress)>
     ) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            PTSectionHeader(title: "Continue Watching")
-                .padding(.horizontal, 16)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 14) {
-                    ForEach(items, id: \.entry.key) { item in
-                        Button {
-                            if item.tile.kind == .show {
-                                model.startShowQueue(for: item.tile, startingAt: item.entry, shuffle: false)
-                            } else {
-                                model.play(item.entry)
-                            }
-                        } label: {
-                            VStack(alignment: .leading, spacing: 7) {
-                                WideArtView(
-                                    title: item.tile.title,
-                                    kind: item.tile.kind,
-                                    backdropURL: model.backdropURL(imdb: item.tile.imdb),
-                                    posterURL: model.posterURL(imdb: item.tile.imdb),
-                                    progress: item.progress.fraction
-                                )
-                                .frame(width: 232)
-                                Text(item.entry.episode.map { "\(item.tile.title) · \($0)" } ?? item.tile.title)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(PTColor.ink)
-                                    .lineLimit(1)
-                                Text(item.progress.durationMs > 0 ? timeLeftText(seconds: item.progress.remainingSeconds) : "Resume at \(clock(item.progress.positionMs))")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(PTColor.dim)
-                            }
-                            .frame(width: 232, alignment: .leading)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("library.continue.\(item.entry.key)")
+        PTHorizontalRail(title: "Continue Watching") {
+            ForEach(items, id: \.entry.key) { item in
+                Button { model.playTile(item.tile, entry: item.entry) } label: {
+                    VStack(alignment: .leading, spacing: 7) {
+                        WideArtView(
+                            title: item.tile.title, kind: item.tile.kind,
+                            backdropURL: model.backdropURL(imdb: item.tile.imdb),
+                            posterURL: model.posterURL(imdb: item.tile.imdb),
+                            progress: item.progress.fraction
+                        )
+                        .frame(width: 232)
+                        Text(item.entry.episode.map { "\(item.tile.title) · \($0)" } ?? item.tile.title)
+                            .font(.subheadline.weight(.semibold)).foregroundStyle(PTColor.ink).lineLimit(1)
+                        Text(item.progress.durationMs > 0 ? timeLeftText(seconds: item.progress.remainingSeconds) : "Resume at \(clock(item.progress.positionMs))")
+                            .font(.caption.monospacedDigit()).foregroundStyle(PTColor.dim)
                     }
+                    .frame(width: 232, alignment: .leading)
                 }
-                .padding(.horizontal, 16)
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("library.continue.\(item.entry.key)")
             }
         }
     }
@@ -820,245 +672,86 @@ struct HomeScreen: View {
 
     private func compactCinemaSpotlight(tile: LibraryTile) -> some View {
         let entry = model.primaryEntry(for: tile)
-        let fallbackHue = Double(CatalogText.sleeveHash(tile.title) % 360)
-        return ZStack(alignment: .bottomLeading) {
-            ZStack {
-                PTHeroBackground(hue: fallbackHue, showOrb: false)
-                if let url = model.backdropURL(imdb: tile.imdb) ?? model.posterURL(imdb: tile.imdb) {
-                    AsyncImage(url: url) { phase in
-                        if case .success(let image) = phase {
-                            image.resizable().scaledToFill()
-                        }
-                    }
-                }
+        return cinemaSpotlightCard(
+            eyebrow: tile.kind == .show ? "SERIES IN LIBRARY" : (tile.kind == .clip ? "CLIP" : "FILM IN LIBRARY"),
+            title: tile.title,
+            subtitle: tile.lineText,
+            backdropURL: model.backdropURL(imdb: tile.imdb) ?? model.posterURL(imdb: tile.imdb)
+        ) {
+            if let entry, !entry.locked {
+                Button { model.playTile(tile, entry: entry) } label: { Label("Play", systemImage: "play.fill") }
+                    .buttonStyle(PTHeroPrimaryButtonStyle(compact: true))
+                    .accessibilityIdentifier("home.hero.watch.continue")
             }
-            .frame(height: 196)
-            .clipped()
-
-            CinemaHeroScrim()
-                .frame(height: 160)
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text(tile.kind == .show ? "SERIES IN LIBRARY" : (tile.kind == .clip ? "CLIP" : "FILM IN LIBRARY"))
-                    .font(.system(size: 10, weight: .bold))
-                    .tracking(1.3)
-                    .foregroundStyle(PTColor.pearl.opacity(0.82))
-                Text(tile.title)
-                    .font(.title3.weight(.bold))
-                    .foregroundStyle(PTColor.ink)
-                    .lineLimit(1)
-                Text(tile.lineText)
-                    .font(.caption)
-                    .foregroundStyle(PTColor.ink.opacity(0.80))
-                    .lineLimit(1)
-
-                HStack(spacing: 10) {
-                    if let entry, !entry.locked {
-                        Button {
-                            if tile.kind == .show {
-                                model.startShowQueue(for: tile, startingAt: entry, shuffle: false)
-                            } else {
-                                model.play(entry)
-                            }
-                        } label: {
-                            Label("Play", systemImage: "play.fill")
-                        }
-                        .buttonStyle(PTHeroPrimaryButtonStyle(compact: true))
-                        .accessibilityIdentifier("home.hero.watch.continue")
-                    }
-                    Button {
-                        onNavigate(.title(tile.key))
-                    } label: {
-                        Label("Details", systemImage: "info.circle")
-                    }
-                    .buttonStyle(PTHeroSecondaryButtonStyle(compact: true))
-                    .accessibilityIdentifier("home.hero.watch.details")
-                }
-                .padding(.top, 2)
-            }
-            .padding(16)
+            Button { onNavigate(.title(tile.key)) } label: { Label("Details", systemImage: "info.circle") }
+                .buttonStyle(PTHeroSecondaryButtonStyle(compact: true))
+                .accessibilityIdentifier("home.hero.watch.details")
         }
-        .frame(maxWidth: .infinity)
-        .frame(height: 196)
-        .opticalFrame(cornerRadius: 16)
     }
 
     private func compactDiscoverSpotlight(item: CatalogItem) -> some View {
-        let fallbackHue = Double(CatalogText.sleeveHash(item.title) % 360)
-        return ZStack(alignment: .bottomLeading) {
-            ZStack {
-                PTHeroBackground(hue: fallbackHue, showOrb: false)
-                if let url = model.backdropURL(imdb: item.imdbId) ?? model.discoverImageURL(item.backdrop) ?? model.discoverImageURL(item.poster) {
-                    AsyncImage(url: url) { phase in
-                        if case .success(let image) = phase {
-                            image.resizable().scaledToFill()
-                        }
-                    }
+        cinemaSpotlightCard(
+            eyebrow: item.isSeries ? "TRENDING SERIES" : "FEATURED FILM",
+            title: item.title,
+            subtitle: item.subtitleText.isEmpty ? "Ready to stream" : item.subtitleText,
+            backdropURL: model.backdropURL(imdb: item.imdbId) ?? model.discoverImageURL(item.backdrop) ?? model.discoverImageURL(item.poster)
+        ) {
+            Button {
+                if item.isSeries {
+                    onNavigate(.catalogTitle(item.imdbId, item.type))
+                } else {
+                    Task { await model.playAnyTitle(id: item.id, imdbId: item.imdbId, type: item.type, title: item.title, year: item.year) }
                 }
+            } label: {
+                Label(item.isSeries ? "Episodes" : "Play", systemImage: item.isSeries ? "tv" : "play.fill")
             }
-            .frame(height: 196)
-            .clipped()
+            .buttonStyle(PTHeroPrimaryButtonStyle(compact: true))
+            .accessibilityIdentifier("home.hero.discover.play")
 
-            CinemaHeroScrim()
-                .frame(height: 160)
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text(item.isSeries ? "TRENDING SERIES" : "FEATURED FILM")
-                    .font(.system(size: 10, weight: .bold))
-                    .tracking(1.3)
-                    .foregroundStyle(PTColor.pearl.opacity(0.82))
-                Text(item.title)
-                    .font(.title3.weight(.bold))
-                    .foregroundStyle(PTColor.ink)
-                    .lineLimit(1)
-                Text(item.subtitleText.isEmpty ? "Ready to stream" : item.subtitleText)
-                    .font(.caption)
-                    .foregroundStyle(PTColor.ink.opacity(0.80))
-                    .lineLimit(1)
-
-                HStack(spacing: 10) {
-                    Button {
-                        if item.isSeries {
-                            onNavigate(.catalogTitle(item.imdbId, item.type))
-                        } else {
-                            Task {
-                                await model.playAnyTitle(
-                                    id: item.id,
-                                    imdbId: item.imdbId,
-                                    type: item.type,
-                                    title: item.title,
-                                    year: item.year
-                                )
-                            }
-                        }
-                    } label: {
-                        Label(item.isSeries ? "Episodes" : "Play", systemImage: item.isSeries ? "tv" : "play.fill")
-                    }
-                    .buttonStyle(PTHeroPrimaryButtonStyle(compact: true))
-                    .accessibilityIdentifier("home.hero.discover.play")
-
-                    Button {
-                        onNavigate(.catalogTitle(item.imdbId, item.type))
-                    } label: {
-                        Label("Details", systemImage: "info.circle")
-                    }
-                    .buttonStyle(PTHeroSecondaryButtonStyle(compact: true))
-                    .accessibilityIdentifier("home.hero.discover.details")
-                }
-                .padding(.top, 2)
-            }
-            .padding(16)
-        }
-        .frame(maxWidth: .infinity)
-        .frame(height: 196)
-        .opticalFrame(cornerRadius: 16)
-    }
-
-    private var moviesAndSeriesRail: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            PTSectionHeader(title: "Movies & TV", actionTitle: "See all", actionIdentifier: "home.allVideo") {
-                model.room = .watch
-            }
-            .padding(.horizontal, 16)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 14) {
-                    ForEach(model.catalog.moviesAndSeries.prefix(14)) { tile in
-                        VideoPosterCard(tile: tile, model: model, width: 128, onNavigate: onNavigate)
-                    }
-                }
-                .padding(.horizontal, 16)
-            }
-        }
-    }
-
-    private var clipsRail: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            PTSectionHeader(title: "Videos", actionTitle: "See all", actionIdentifier: "home.allClips") {
-                model.room = .watch
-            }
-            .padding(.horizontal, 16)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 14) {
-                    ForEach(model.catalog.clips.prefix(12)) { tile in
-                        ClipWideCard(tile: tile, model: model, width: 224, onNavigate: onNavigate)
-                    }
-                }
-                .padding(.horizontal, 16)
-            }
+            Button { onNavigate(.catalogTitle(item.imdbId, item.type)) } label: { Label("Details", systemImage: "info.circle") }
+                .buttonStyle(PTHeroSecondaryButtonStyle(compact: true))
+                .accessibilityIdentifier("home.hero.discover.details")
         }
     }
 
     private func discoverCatalogRail(title: String, items: [CatalogItem]) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            PTSectionHeader(title: title, actionTitle: "Browse all") {
-                model.room = .watch
-            }
-            .padding(.horizontal, 16)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 14) {
-                    ForEach(items.prefix(16)) { item in
-                        Button {
-                            onNavigate(.catalogTitle(item.imdbId, item.type))
-                        } label: {
-                            VStack(alignment: .leading, spacing: 6) {
-                                PosterView(
-                                    title: item.title,
-                                    year: item.year.map(String.init),
-                                    kind: item.isSeries ? .show : .movie,
-                                    url: model.discoverImageURL(item.poster),
-                                    cornerRadius: 10
-                                )
-                                .frame(width: 126)
-                                Text(item.title)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(PTColor.ink)
-                                    .lineLimit(1)
-                                if !item.subtitleText.isEmpty {
-                                    Text(item.subtitleText)
-                                        .font(.caption2)
-                                        .foregroundStyle(PTColor.dim)
-                                        .lineLimit(1)
-                                }
-                            }
-                            .frame(width: 126, alignment: .leading)
+        PTHorizontalRail(title: title, actionTitle: "Browse all", onAction: { model.room = .watch }) {
+            ForEach(items.prefix(16)) { item in
+                Button { onNavigate(.catalogTitle(item.imdbId, item.type)) } label: {
+                    VStack(alignment: .leading, spacing: 6) {
+                        PosterView(
+                            title: item.title,
+                            year: item.year.map(String.init),
+                            kind: item.isSeries ? .show : .movie,
+                            url: model.discoverImageURL(item.poster),
+                            cornerRadius: 10
+                        )
+                        .frame(width: 126)
+                        Text(item.title).font(.caption.weight(.semibold)).foregroundStyle(PTColor.ink).lineLimit(1)
+                        if !item.subtitleText.isEmpty {
+                            Text(item.subtitleText).font(.caption2).foregroundStyle(PTColor.dim).lineLimit(1)
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("home.discover.\(item.imdbId)")
                     }
+                    .frame(width: 126, alignment: .leading)
                 }
-                .padding(.horizontal, 16)
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("home.discover.\(item.imdbId)")
             }
         }
     }
 
     private var emptyLibrary: some View {
         VStack(alignment: .leading, spacing: 14) {
-            if model.busy {
-                HStack(spacing: 10) {
-                    ProgressView().tint(PTColor.brand)
-                    Text("Connecting to your channels…")
-                        .font(.subheadline)
-                        .foregroundStyle(PTColor.dim)
-                }
-            }
-            Text("Nothing in your library yet.")
-                .font(.title2.weight(.bold))
-                .foregroundStyle(PTColor.ink)
+            if model.busy { PTInlineLoadingRow(text: "Connecting to your channels…") }
+            Text("Nothing in your library yet.").font(.title2.weight(.bold)).foregroundStyle(PTColor.ink)
             Text(model.settings.hasSources
                  ? "Your followed channels share their catalog once peers connect. You can also search other relays."
                  : "Explore Watch, Listen, or Find, or paste a link to add to your library.")
-                .font(.subheadline)
-                .foregroundStyle(PTColor.dim)
+                .font(.subheadline).foregroundStyle(PTColor.dim)
             PTWrapLayout(spacing: 10, rowSpacing: 10) {
-                Button { model.openSearch() } label: {
-                    Label("Find media", systemImage: "magnifyingglass")
-                }
-                .buttonStyle(PTHeroPrimaryButtonStyle(compact: false))
-                .accessibilityIdentifier("home.searchRelays")
-
+                Button { model.openSearch() } label: { Label("Find media", systemImage: "magnifyingglass") }
+                    .buttonStyle(PTHeroPrimaryButtonStyle(compact: false))
+                    .accessibilityIdentifier("home.searchRelays")
                 Button("Add to library") { model.showAdd = true }
                     .buttonStyle(PTQuietButtonStyle())
                     .accessibilityIdentifier("library.addSource")

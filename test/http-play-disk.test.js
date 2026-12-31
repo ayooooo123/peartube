@@ -29,6 +29,30 @@ const MiB = 1024 * 1024
 const block = randomBytes(BLOB_BLOCK_SIZE)
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
+// Block `i` of each film: the number, then the same random bytes.
+function filmBlock(i) {
+  const out = Buffer.from(block)
+  out.writeUInt32LE(i)
+  return out
+}
+
+// Counts the bytes of a response that starts at block `from`, and compares them with the film.
+function readFilm(res, from) {
+  const seen = { bytes: 0, same: true }
+  let film = null
+  res.on('data', (chunk) => {
+    for (let i = 0; i < chunk.length;) {
+      const at = seen.bytes % BLOB_BLOCK_SIZE
+      const part = chunk.subarray(i, i + BLOB_BLOCK_SIZE - at)
+      if (at === 0) film = filmBlock(from + seen.bytes / BLOB_BLOCK_SIZE)
+      seen.same &&= part.equals(film.subarray(at, at + part.length))
+      seen.bytes += part.length
+      i += part.length
+    }
+  })
+  return seen
+}
+
 // Waits for `done`. The limit does not use Date, which some tests stop.
 async function until(done, what, step = 10) {
   const end = performance.now() + 20_000
@@ -108,7 +132,9 @@ async function makeStores(films) {
     const core = writer.get({ name })
     await core.ready()
     for (let i = 0; i < blocks; i += 16) {
-      await core.append(Array(Math.min(16, blocks - i)).fill(block))
+      await core.append(
+        Array.from({ length: Math.min(16, blocks - i) }, (_, j) => filmBlock(i + j))
+      )
     }
     const byteLength = blocks * BLOB_BLOCK_SIZE
     const blob = { blockOffset: 0, blockLength: blocks, byteOffset: 0, byteLength }
@@ -205,6 +231,33 @@ async function held(node, { blobs, blob }, start = 0) {
   return blocks
 }
 
+// The first block that a trim must keep: 16 before the server's place. A paused player has taken less than the server
+// has sent. How much less depends on the buffers of the kernel, so a test cannot name the block itself.
+function firstKept(node, { blobs }) {
+  const { position } = node.blobServer.trimPosition(blobs)
+  return Math.max(0, Math.floor(position / BLOB_BLOCK_SIZE) - 16)
+}
+
+// Runs the cleanup. The place is read at each clear, before it: from there on no block may go.
+async function trimBehindPlace(node, film) {
+  const core = await node.blobCore(film.blobs)
+  const { clear } = core
+  const kept = []
+  core.clear = async (...args) => {
+    const first = firstKept(node, film)
+    kept.push([first, await core.count(first, 512)])
+    return clear.apply(core, args)
+  }
+  try {
+    await node.enforceCacheCeiling({ keepHex: film.blobs })
+  } finally {
+    core.clear = clear
+  }
+  for (const [first, blocks] of kept) {
+    assert.equal(await held(node, film, first), blocks, `whole from block ${first} on`)
+  }
+}
+
 // A player that reads the film over HTTP from block `from`, and waits once it has `blocks` blocks. Below 0: a suffix.
 async function readHttp(node, ref, from, blocks) {
   const headers = { range: `bytes=${from * BLOB_BLOCK_SIZE}${from < 0 ? '' : '-'}` }
@@ -213,18 +266,28 @@ async function readHttp(node, ref, from, blocks) {
   })
   assert.equal(res.statusCode, 206)
   res.on('error', () => {})
-  let got = 0
-  res.on('data', (chunk) => {
-    got += chunk.length
-    if (got >= blocks * BLOB_BLOCK_SIZE) res.pause()
-  })
-  await until(() => got >= blocks * BLOB_BLOCK_SIZE || res.destroyed, 'the player gets data')
-  assert.ok(got >= blocks * BLOB_BLOCK_SIZE, 'the player gets all it asks for')
-  return async () => {
+  const seen = readFilm(res, from < 0 ? ref.blob.blockLength + from : from)
+  const pause = () => {
+    if (seen.bytes >= blocks * BLOB_BLOCK_SIZE) res.pause()
+  }
+  res.on('data', pause)
+  await until(() => seen.bytes >= blocks * BLOB_BLOCK_SIZE || res.destroyed, 'the player gets data')
+  assert.ok(seen.bytes >= blocks * BLOB_BLOCK_SIZE, 'the player gets all it asks for')
+  const close = async () => {
     const open = node.blobServer.activeStreams
     res.destroy()
     await until(() => node.blobServer.activeStreams < open, 'its request ends')
   }
+  // The paused player goes on to the end.
+  close.rest = async () => {
+    const all = Number(res.headers['content-length'])
+    res.off('data', pause)
+    res.resume()
+    await until(() => seen.bytes >= all || res.destroyed, 'the player gets every byte')
+    assert.equal(seen.bytes, all, 'the player gets every byte')
+    assert.ok(seen.same, 'the bytes are those of the film')
+  }
+  return close
 }
 
 // The bytes that a request for `range` gets before it ends. `relay`: the web server to ask instead of the blob server.
@@ -364,7 +427,7 @@ const httpPlays = {
     return { needed: 100, trimmed: true }
   },
   'a request without room gives back nothing that another player needs': async (tv) => {
-    await tv.read(100, 1)
+    const paused = await tv.read(100, 1)
     await withoutBlock(tv, async (range) => {
       tv.disk.free = 900 * MiB
       // Without a peer it waits for its place in the film, and never asks for room.
@@ -372,7 +435,7 @@ const httpPlays = {
       await askWithoutRoom(tv.node, tv.film, range)
       cut()
     })
-    return { needed: 100, trimmed: true }
+    return { paused, trimmed: true }
   },
   'a stopped player does not count once a cast reads the film': async ({ node, film, read }) => {
     const close = await read(0, 400)
@@ -480,20 +543,24 @@ for (const [what, run] of Object.entries(httpPlays)) {
       }
     }
     const tv = { node, film, disk, connect, read, onClear, refuse }
-    const { needed, trimmed, missing = 0, after } = await run(tv)
+    const { needed, trimmed, missing = 0, after, paused } = await run(tv)
     disk.free = 900 * MiB
-    await node.enforceCacheCeiling({ keepHex: film.blobs })
-    assert.equal(
-      await held(node, film, needed),
-      512 - needed - missing,
-      'what a player still needs'
-    )
+    if (paused) await trimBehindPlace(node, film)
+    else {
+      await node.enforceCacheCeiling({ keepHex: film.blobs })
+      assert.equal(
+        await held(node, film, needed),
+        512 - needed - missing,
+        'what a player still needs'
+      )
+    }
     assert.equal(
       (await held(node, film)) < 512 - missing,
       trimmed,
       'what is behind the player goes'
     )
     await after?.()
+    await paused?.rest()
   })
 }
 
@@ -536,7 +603,7 @@ for (const [what, marks, frees] of [
   test(`over HTTP on a full disk, ${what}`, { timeout: 180_000 }, async (t) => {
     const { node, refs, disk, connect } = await openTv(t, { film: 512 }, { streamServer: true })
     const { film } = refs
-    await readHttp(node, film, 320, 1)
+    const viewer = await readHttp(node, film, 320, 1)
     const core = await dropBlock({ node, film }, 20)
     await openWithoutData({ node, film }, `${20 * BLOB_BLOCK_SIZE}-`, marks)
     const start = Date.now()
@@ -544,8 +611,7 @@ for (const [what, marks, frees] of [
     t.mock.method(Date, 'now', () => start + skew)
     disk.free = 900 * MiB
     const trim = async () => {
-      await node.enforceCacheCeiling({ keepHex: film.blobs })
-      assert.equal(await held(node, film, 320), 192, 'what the viewer still needs')
+      await trimBehindPlace(node, film)
       return held(node, film)
     }
     assert.equal(await trim(), 511, 'it holds the trim')
@@ -553,38 +619,45 @@ for (const [what, marks, frees] of [
     assert.equal(await trim(), 511, 'it still holds the trim')
     skew = 31_000
     const left = await trim()
-    if (!frees) return assert.equal(left, 511, 'a player holds the trim for good')
+    if (!frees) {
+      assert.equal(left, 511, 'a player holds the trim for good')
+      return viewer.rest()
+    }
     assert.ok(left < 511, 'the watched part makes room')
     disk.free = Infinity
     const cut = connect()
     await untilFull(`bytes=${20 * BLOB_BLOCK_SIZE}-`, () =>
-      core.download({ start: 0, end: 320 }).done()
+      core.download({ start: 0, end: 512 }).done()
     )
     cut()
     assert.equal(node.blobServer.activeStreams, 2, 'the hover is still open')
     disk.free = 900 * MiB
     await trim()
-    assert.equal(await held(node, film, 20), 492, 'with new data it holds the trim again')
+    const first = firstKept(node, film)
+    assert.ok(first < 304, 'with new data its place counts again')
+    assert.equal(await held(node, film, first), 512 - first, 'and it holds the trim')
+    await viewer.rest()
   })
 }
 
 // A reader from block `from` to the end that pauses at its first data. `blocks(n)` waits up to 10 s for `n` blocks.
 async function openPaused(node, ref, from, marks = {}) {
   const range = `bytes=${from * BLOB_BLOCK_SIZE}-`
-  let got = 0
+  let seen
   const res = await untilFull(range, async () => {
     const res = await new Promise((resolve, reject) => {
       const headers = { range, ...marks }
       http.get(node.streamUrl(ref), { headers, agent: false }, resolve).once('error', reject)
     })
     res.on('error', () => {})
-    res.on('data', (chunk) => (got += chunk.length))
+    seen = readFilm(res, from)
     res.once('data', () => res.pause())
     return res
   })
   const blocks = async (n) => {
-    for (let i = 0; i < 100 && got < n * BLOB_BLOCK_SIZE; i++) await sleep(100)
-    return got / BLOB_BLOCK_SIZE
+    for (let i = 0; i < 100 && seen.bytes < n * BLOB_BLOCK_SIZE; i++) await sleep(100)
+    assert.ok(seen.same, 'the bytes are those of the film')
+    return seen.bytes / BLOB_BLOCK_SIZE
   }
   return { res, blocks }
 }
@@ -615,7 +688,7 @@ test(
   async (t) => {
     const { node, refs, disk } = await openTv(t, { film: 512 }, { streamServer: true })
     const { film } = refs
-    await readHttp(node, film, 320, 1)
+    const viewer = await readHttp(node, film, 320, 1)
     await dropBlock({ node, film }, 60)
     const hover = await openPaused(node, film, 20, { 'x-peartube-probe': 'index' })
     const start = Date.now()
@@ -623,11 +696,12 @@ test(
     t.mock.method(Date, 'now', () => start + skew)
     disk.free = 900 * MiB
     const trim = async (from) => {
-      await node.enforceCacheCeiling({ keepHex: film.blobs })
-      assert.equal(await held(node, film, 320), 192, 'what the viewer still needs')
+      await trimBehindPlace(node, film)
       return held(node, film, from)
     }
-    assert.equal(await trim(20), 491, 'a paused hover holds the trim')
+    const first = firstKept(node, film)
+    assert.ok(first < 44, 'the place is the one of the hover')
+    assert.equal(await trim(first), 511 - first, 'a paused hover holds the trim')
     disk.free = Infinity // on a full disk the missing block is refused at once
     hover.res.resume()
     assert.equal(await hover.blocks(40), 40, 'it goes on to the missing block')
@@ -637,6 +711,7 @@ test(
     assert.equal(await trim(44), 467, 'it holds the trim 25 s after the pause')
     skew += 6_000
     assert.ok((await trim(44)) < 467, 'it waited 30 s for data: the watched part makes room')
+    await viewer.rest()
   }
 )
 

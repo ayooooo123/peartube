@@ -61,11 +61,23 @@ async function readOldLibrary(store, key, listed) {
 const NOT_A_LOG = [
   /^blobs(-[1-9]\d*)?$/, // media
   /^video:[^/]+$/,
-  /^autobee\/[a-z0-9]{52}\/view\/(system|view)$/,
+  /^autobee\/[a-z0-9]{52}\/(view\/)?(system|view)$/, // without `view/` up to 0.4.37
   /^hiverelay-beacon-(blobs|[0-9a-f]{16})$/, // announcements for seeding relays (src/hiverelay.js)
   /^(shard-\d+-\d+|search-snap-\d+)$/ // artwork and search data (meta-shards.js, meta-helpers.js)
 ]
 const isNoLog = (name) => typeof name === 'string' && NOT_A_LOG.some((re) => re.test(name))
+
+// Autobee names no channel on a log that it opened without a key: the log of a guest, and the one 0.4.42 and older
+// made. That this store derives the signer proves that this device wrote it.
+async function signersWithoutChannel(store) {
+  const signers = []
+  for (const name of ['channel:guest', 'tracker']) {
+    const space = store.namespace(name)
+    signers.push((await space.createKeyPair('local')).publicKey)
+    await space.close()
+  }
+  return signers
+}
 
 // The files of other devices that this device listed in a channel and did not remove. They come from the logs this
 // device wrote, one per channel it ever used. Those are whole on disk, so the answer needs no peer and no vault key,
@@ -79,6 +91,7 @@ export async function listedByThisDevice(ctx) {
   for await (const { discoveryKey } of coreStorage.createCoreStream()) discs.push(discoveryKey)
   const listed = new Map() // entry -> blobsHex
   const removed = new Set()
+  const signers = await signersWithoutChannel(store)
   let complete = true
   for (let i = 0; i < discs.length; i += 256) {
     const batch = discs.slice(i, i + 256)
@@ -101,11 +114,10 @@ export async function listedByThisDevice(ctx) {
         // Autobee names the channel on each log this device writes; a media file and a view have no such name. What
         // a core without that name lists is never used: an unrelated core could inject a remove and authorise the
         // very delete this guard exists to prevent. A log that lost its name leaves the answer incomplete.
-        if (await core.getUserData('referrer')) {
-          complete = (await readOwnLog(core, listed, removed)) && complete
-        } else if (!ctx.channel?.isGuest || !b4a.equals(core.key, ctx.channel.channel.local.key)) {
-          complete = false
-        }
+        const own =
+          (await core.getUserData('referrer')) ||
+          signers.some((signer) => b4a.equals(signer, info.auth.keyPair.publicKey))
+        complete = Boolean(own) && (await readOwnLog(core, listed, removed)) && complete
       } finally {
         // A close that failed may not have flushed what this core wrote, so nothing about it is provable.
         await core.close().catch(() => {

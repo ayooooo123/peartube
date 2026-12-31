@@ -160,7 +160,7 @@ export function createEmbeddedTorrentResolver({ storage, getConfig = null, getNo
       if (!engine || closed || !sessionId) return
       await engine.releaseSession(sessionId).catch(() => {})
       getNode?.()
-        ?.enforceCacheCeiling?.({ fresh: true })
+        ?.enforceCacheCeiling?.()
         .catch(() => {})
     },
     cacheBytes() {

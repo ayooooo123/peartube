@@ -901,6 +901,8 @@ export async function createBlobs(ctx) {
   let cacheMaxBytes = 0
   let cacheGrowth = 0
   let ceilingPass = null
+  let nextPass = null // the one pass for all calls that came while a pass ran
+  const nextKeep = new Set() // the films that those calls want kept
   let ceilingTimer = null
   let cacheBootTimer = null
   let closingPromise = null
@@ -2159,9 +2161,25 @@ export async function createBlobs(ctx) {
     ceilingTimer.unref?.()
   }
 
-  // A film in `closed` was read recently, but its player is gone. `fresh`: a pass that already runs is not enough.
-  async function enforceCacheCeiling({ keepHex = null, closed = null, fresh = false } = {}) {
-    if (ceilingPass) return fresh ? ceilingPass.then(() => enforceCacheCeiling()) : ceilingPass
+  // A film in `closed` was read recently, but its player is gone. A pass that already runs may have counted before the
+  // caller's bytes came, or have stopped for a player that is gone now: its result is not enough for a new call.
+  async function enforceCacheCeiling({
+    keepHex = null,
+    closed = null,
+    keep = new Set(keepHex ? [keepHex] : [])
+  } = {}) {
+    if (ceilingPass) {
+      for (const hex of keep) nextKeep.add(hex)
+      nextPass ||= ceilingPass
+        .catch(() => {})
+        .then(() => {
+          const named = new Set(nextKeep)
+          nextKeep.clear()
+          nextPass = null
+          return enforceCacheCeiling({ keep: named })
+        })
+      return nextPass
+    }
     if (ctx.life.closing) return { evicted: 0, cachedBytes: cachedTotalBytes() }
     ceilingPass = (async () => {
       await hydrateCachedLru().catch((err) => {
@@ -2211,11 +2229,16 @@ export async function createBlobs(ctx) {
       // so a growth pass mid-playback cannot clear it while cold-boot idle cores
       // remain eligible for ceiling eviction.
       const recent = freshest && Date.now() - (lastUsedAt.get(freshest) || 0) < RECENT_MS
-      const playing = keepHex || (recent ? freshest : null)
+      const playing = [...keep].at(-1) || (recent ? freshest : null)
       const victims = [...new Set([...blobCores.keys(), ...cachedBlobs.keys()])]
         .filter(
           (hex) =>
-            hex && !isOwnedBlob(hex) && !isHeld(hex) && hex !== playing && !streaming.has(hex)
+            hex &&
+            !isOwnedBlob(hex) &&
+            !isHeld(hex) &&
+            hex !== playing &&
+            !keep.has(hex) &&
+            !streaming.has(hex)
         )
         .filter((hex) => {
           for (const tag of warmRanges.keys()) if (tag.startsWith(`${hex}:`)) return false
@@ -2230,6 +2253,8 @@ export async function createBlobs(ctx) {
       const evictedHexes = []
       for (const hex of victims) {
         if (total <= target || ctx.life.closing) break
+        // Named by a call that still waits: another pass can start before the one that takes its names.
+        if (nextKeep.has(hex)) continue
         const freed = await clearBlobHex(hex, {
           checkActive: true,
           keepBlobsHex: playing,

@@ -435,7 +435,7 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
     const gate = Promise.withResolvers()
     const held = Promise.withResolvers()
     t.mock.method(Hypercore.prototype, 'clear', async function (...args) {
-      held.resolve()
+      held.resolve(this.key.toString('hex'))
       await gate.promise
       return clear.apply(this, args)
     })
@@ -452,7 +452,7 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
       const running = node.enforceCacheCeiling()
       await remove.held
       await torrents.releaseSession('session')
-      const waiting = node.enforceCacheCeiling({ fresh: true })
+      const waiting = node.enforceCacheCeiling()
       const closed = node.close()
       remove.open()
       await Promise.all([running, waiting, closed])
@@ -461,15 +461,16 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
     }
   )
 
-  const openMedia = (node) =>
-    node.registerMediaSessions(
-      createMediaSessionManager({
-        getStore: () => node.openStoreSession(),
-        resolveBlob: node.resolveBlob,
-        findEntry: node.findEntry,
-        windowBytes: node.blobWindowBytes
-      })
-    )
+  const openMedia = (node) => {
+    const media = createMediaSessionManager({
+      getStore: () => node.openStoreSession(),
+      resolveBlob: node.resolveBlob,
+      findEntry: node.findEntry,
+      windowBytes: node.blobWindowBytes
+    })
+    node.registerMediaSessions(media)
+    return media
+  }
 
   await t.test('a torrent that grows during a pass gets one more pass', async (t) => {
     const { node, torrents, pieces } = await openTorrents(copy())
@@ -491,15 +492,74 @@ test('cleanup frees streamed films and never a saved or own file', async (t) => 
     const running = node.enforceCacheCeiling()
     await remove.held
     pieces.bytes = 1e9
-    // Longer than each timer that could start a pass by itself: the running pass takes all their calls.
+    // Longer than each timer that could start a pass by itself: all their calls wait for one more pass.
     await new Promise((r) => setTimeout(r, 8000))
     remove.open()
-    await running
-    assert.equal(await left(), 1, 'the pass counted the old size')
+    const { evicted } = await running
+    assert.equal(Math.round(evicted / BYTES), 1, 'the pass counted the old size')
     for (let i = 0; i < 50 && (await left()) > 0; i++) await new Promise((r) => setTimeout(r, 100))
     assert.equal(await left(), 0, 'one more pass counted the new size')
     assert.ok(torrentLeft(), 'the torrent plays')
     await close()
+  })
+
+  // A pass is held while it deletes one of the two films. The cap then has room for none, and `ask` makes its calls.
+  // Resolves to the blocks that the other film has once these calls ended.
+  const leftAfter = async (t, ask) => {
+    const node = await open(copy())
+    node.setCacheMaxBytes(1.6 * BYTES)
+    const remove = holdDelete(t)
+    const running = node.enforceCacheCeiling()
+    const gone = await remove.held
+    const other = Object.values(cached).find((hex) => hex !== gone)
+    node.setCacheMaxBytes(1)
+    let calls
+    try {
+      calls = await ask({ node, gone, other })
+    } finally {
+      remove.open()
+    }
+    await Promise.all([running, ...calls])
+    t.mock.restoreAll()
+    const film = node.store.get({ key: Buffer.from(other, 'hex'), active: false })
+    await film.ready()
+    const left = await film.count(0, film.length)
+    await film.close()
+    await close()
+    return left
+  }
+
+  await t.test('the pass after a running one keeps every film that a caller named', async (t) => {
+    const named = await leftAfter(t, ({ node, gone, other }) =>
+      [other, gone].map((keepHex) => node.enforceCacheCeiling({ keepHex }))
+    )
+    assert.equal(named, 3, 'the film that a call named stays')
+    const unnamed = await leftAfter(t, ({ node, gone }) => [
+      node.enforceCacheCeiling({ keepHex: gone })
+    ])
+    assert.equal(unnamed, 0, 'the pass after the running one frees the film that no call named')
+  })
+
+  await t.test('a pass that starts before a waiting call keeps the film it named', async (t) => {
+    const left = await leftAfter(t, async ({ node, gone, other }) => {
+      // The check of the closed films, once a second, starts a pass 40 s after a close. It waits for the running pass
+      // too, and wakes first.
+      const { now } = Date
+      let late = 0
+      t.mock.method(Date, 'now', () => now() + late)
+      const waits = Promise.withResolvers()
+      let checks = 0
+      const media = openMedia(node)
+      t.mock.method(media, 'takeClosed', () => {
+        if (++checks === 1) return [gone]
+        late = 60_000
+        waits.resolve()
+        return []
+      })
+      await waits.promise
+      return [node.enforceCacheCeiling({ keepHex: other })]
+    })
+    assert.equal(left, 3, 'the film that a waiting call named stays')
   })
 
   await t.test('a torrent that grows starts the cap', async () => {

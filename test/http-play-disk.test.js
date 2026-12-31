@@ -1172,3 +1172,57 @@ test(
     await play
   }
 )
+
+// The cap pass begins while a request plays and is held before its first delete. It stops, because the request ends.
+test(
+  'a cap pass that is asked for while another one runs makes room itself',
+  { timeout: 60_000 },
+  async (t) => {
+    const { get } = Hypercore.prototype
+    const inTrim = Promise.withResolvers()
+    const ended = Promise.withResolvers()
+    let core = null
+    // Before the node closes, which waits for the pass: also after a failure or a time-out.
+    t.after(() => {
+      Hypercore.prototype.get = get
+      if (core) delete core.count // the prototype's again
+      inTrim.resolve()
+      ended.resolve()
+    })
+    const { node, refs, connect } = await openTv(t, { film: 64 }, { streamServer: true })
+    const { film } = refs
+    await node.clearCache(null)
+    node.setCacheMaxBytes(24 * MiB)
+    t.after(connect())
+    const last = 22 * MiB
+    assert.equal(await ask(node, film, `0-${last - 1}`), last)
+    core = await node.blobCore(film.blobs)
+    const { count } = core
+    // The last block of the request waits until the pass has read the place of the player, and the pass for its end.
+    Hypercore.prototype.get = async function (index, ...rest) {
+      const block = await get.call(this, index, ...rest)
+      if (index === 47) await inTrim.promise
+      return block
+    }
+    core.count = async (...args) => {
+      inTrim.resolve()
+      await ended.promise
+      return count.apply(core, args)
+    }
+    let seen = 0
+    let pass = null
+    core.on('download', () => {
+      if (++seen === 4) pass = node.enforceCacheCeiling()
+    })
+    assert.equal(await ask(node, film, `${last}-${24 * MiB - 1}`), 2 * MiB)
+    assert.ok(pass, 'the cap pass began before the request ended')
+    const second = node.enforceCacheCeiling()
+    ended.resolve()
+    await Promise.all([pass, second])
+    assert.equal(
+      await ask(node, film, `${24 * MiB}-${26 * MiB - 1}`),
+      2 * MiB,
+      'the next request is answered whole'
+    )
+  }
+)

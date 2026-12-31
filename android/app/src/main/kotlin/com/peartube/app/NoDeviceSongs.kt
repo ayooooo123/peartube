@@ -1,8 +1,5 @@
 package com.peartube.app
 
-/** True when a lookup of [e] ended well and found no device that has it, and this phone has no whole copy. */
-fun noDeviceHasIt(e: Entry): Boolean = e.swarmState.equals("settled", ignoreCase = true) && e.playable == false
-
 /**
  * Remembers the songs that a finished lookup found on no device. The engine keeps only its last few lookups and then
  * reports such a song as never looked up, so its list alone would forget. Kept in memory only: a restart checks anew.

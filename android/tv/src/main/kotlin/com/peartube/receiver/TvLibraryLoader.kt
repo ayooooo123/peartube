@@ -4,6 +4,8 @@ import com.peartube.app.Entry
 import com.peartube.app.LibraryCatalog
 import com.peartube.app.Settings
 import com.peartube.app.Status
+import com.peartube.app.isMusicEntry
+import com.peartube.app.noDeviceHasIt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -92,7 +94,7 @@ class TvLibraryLoader(
         try {
             val list = search()
             currentCoroutineContext().ensureActive()
-            val built = withContext(buildDispatcher) { LibraryCatalog.build(list) }
+            val built = build(list)
             if (mine != generation) return
             if (switching) {
                 withheld = Withheld(mine, list, built)
@@ -169,7 +171,7 @@ class TvLibraryLoader(
      */
     suspend fun apply(list: List<Entry>, since: Long) {
         currentCoroutineContext().ensureActive()
-        val built = withContext(buildDispatcher) { LibraryCatalog.build(list) }
+        val built = build(list)
         val newer = withheld?.takeIf { it.number > since }
         if (!switching && published > since) return
         // The link is verified and saved: the account change ends here.
@@ -183,6 +185,11 @@ class TvLibraryLoader(
         } else {
             show(since, list, built, refreshing = newerRuns)
         }
+    }
+
+    /** The catalog without the songs that no device has: the TV does not mark them, and its queue would stop there. */
+    private suspend fun build(list: List<Entry>): LibraryCatalog = withContext(buildDispatcher) {
+        LibraryCatalog.build(list.filterNot { isMusicEntry(it) && noDeviceHasIt(it) })
     }
 
     private fun show(number: Long, list: List<Entry>, built: LibraryCatalog, refreshing: Boolean) {

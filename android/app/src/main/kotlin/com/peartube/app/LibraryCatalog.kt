@@ -269,6 +269,9 @@ fun isSc(e: Entry): Boolean = e.id.startsWith("sc:")
 /** Saved on device (Tier 1): owned, or downloaded whole by the user. A fully cached stream is volunteer cache, not saved. */
 fun isSaved(e: Entry): Boolean = e.local
 
+/** True when a lookup of [e] ended well and found no device that has it, and this device has no whole copy. */
+fun noDeviceHasIt(e: Entry): Boolean = e.swarmState.equals("settled", ignoreCase = true) && e.playable == false
+
 /**
  * True when [e] carries a structurally streamable target (local/remote P2P blob or valid external
  * stream). Does not require `local` or `cachedBytes >= size` so genuine remote uncached P2P swarm

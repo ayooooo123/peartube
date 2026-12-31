@@ -181,7 +181,8 @@ impl TvReceiverApp {
                         v_flex()
                             .gap_1()
                             .child(div().text_2xl().font_weight(FontWeight::BOLD).child("Streaming Providers"))
-                            .child(div().text_xs().text_color(rgb(BRAND_HOVER)).child(summary)),
+                            .child(div().text_xs().text_color(rgb(BRAND_HOVER)).child(summary))
+                            .child(div().text_xs().text_color(rgb(DIM)).child("Provider settings stay on this device.")),
                     )
                     .child(dpad_wrap(
                         sub_focused && self.nav.sub_idx == 0,

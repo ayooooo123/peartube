@@ -6,7 +6,7 @@
 //   - Usenet NZB -> pure-socket NNTP -> yEnc decode -> HTTP Range streaming
 //   - Directed Save to PearTube (local Hypercore ingest -> subsequent Play hits PearTube first!)
 //   - Directed Save to paired Home Relay (Bearer auth handoff to /v1/acquire)
-//   - Encrypted Account Sync (`external:config` round-trip)
+//   - Provider settings stay on this device
 //   - Private Routing fail-closed guard (403 unless allowExternalOverClearnet is enabled)
 import assert from 'node:assert/strict'
 import { createServer as createHttpServer } from 'node:http'
@@ -26,7 +26,7 @@ const HASH_CAM = 'cccccccccccccccccccccccccccccccccccccccc'
 const HASH_ZILEAN = 'dddddddddddddddddddddddddddddddddddddddd'
 const HASH_NYAA = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'
 
-function encodeYenc (buf, name = 'clip.mkv') {
+function encodeYenc(buf, name = 'clip.mkv') {
   let body = ''
   for (let i = 0; i < buf.length; i++) {
     const b = (buf[i] + 42) & 0xff
@@ -39,26 +39,30 @@ function encodeYenc (buf, name = 'clip.mkv') {
   return `=ybegin line=128 size=${buf.length} name=${name}\r\n=ypart begin=1 end=${buf.length}\r\n${body}\r\n=yend size=${buf.length}\r\n`
 }
 
-function listenHttp (handler) {
+function listenHttp(handler) {
   return new Promise((resolve, reject) => {
     const srv = createHttpServer(handler)
     srv.once('error', reject)
     srv.listen(0, '127.0.0.1', () => {
       const { port } = srv.address()
-      resolve({ srv, url: `http://127.0.0.1:${port}`, close: () => new Promise(r => srv.close(() => r())) })
+      resolve({
+        srv,
+        url: `http://127.0.0.1:${port}`,
+        close: () => new Promise((r) => srv.close(() => r()))
+      })
     })
   })
 }
 
-function readReqBody (req) {
-  return new Promise(resolve => {
+function readReqBody(req) {
+  return new Promise((resolve) => {
     const chunks = []
-    req.on('data', c => chunks.push(c))
+    req.on('data', (c) => chunks.push(c))
     req.on('end', () => resolve(b4a.toString(b4a.concat(chunks), 'utf8')))
   })
 }
 
-async function apiJson (baseUrl, path, { method = 'GET', body = null } = {}) {
+async function apiJson(baseUrl, path, { method = 'GET', body = null } = {}) {
   const res = await fetch(`${baseUrl}${path}`, {
     method,
     headers: body ? { 'content-type': 'application/json' } : {},
@@ -66,16 +70,20 @@ async function apiJson (baseUrl, path, { method = 'GET', body = null } = {}) {
   })
   const text = await res.text()
   let data = null
-  try { data = JSON.parse(text) } catch (err) { void err }
+  try {
+    data = JSON.parse(text)
+  } catch (err) {
+    void err
+  }
   return { status: res.status, data, text }
 }
 
-async function waitFor (fn, { timeoutMs = 15_000, intervalMs = 100, label = 'condition' } = {}) {
+async function waitFor(fn, { timeoutMs = 15_000, intervalMs = 100, label = 'condition' } = {}) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     const v = await fn()
     if (v) return v
-    await new Promise(r => setTimeout(r, intervalMs))
+    await new Promise((r) => setTimeout(r, intervalMs))
   }
   throw new Error(`Timed out waiting for ${label}`)
 }
@@ -118,12 +126,14 @@ test('embedded MediaStorm external streaming, play cascade, NNTP, directed save,
     cleanup.push(cdn.close)
 
     // 2. Mock NNTP server (yEnc-encoded payload)
-    const nntpPayload = b4a.from('PEARTUBE-NNTP-USENET-STREAM-PAYLOAD-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ')
+    const nntpPayload = b4a.from(
+      'PEARTUBE-NNTP-USENET-STREAM-PAYLOAD-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+    )
     const yencBody = encodeYenc(nntpPayload, 'The.Matrix.1999.1080p.mkv')
-    const nntpSrv = createTcpServer(sock => {
+    const nntpSrv = createTcpServer((sock) => {
       sock.write('200 Mock NNTP Ready\r\n')
       let buf = ''
-      sock.on('data', chunk => {
+      sock.on('data', (chunk) => {
         buf += chunk.toString('latin1')
         let idx
         while ((idx = buf.indexOf('\r\n')) !== -1) {
@@ -132,8 +142,10 @@ test('embedded MediaStorm external streaming, play cascade, NNTP, directed save,
           if (line.startsWith('AUTHINFO USER ')) sock.write('381 Pass required\r\n')
           else if (line.startsWith('AUTHINFO PASS ')) sock.write('281 Auth ok\r\n')
           else if (line.startsWith('BODY ')) sock.write(`222 Body follows\r\n${yencBody}.\r\n`)
-          else if (line === 'QUIT') { sock.write('205 Bye\r\n'); sock.end() }
-          else sock.write('500 Unknown\r\n')
+          else if (line === 'QUIT') {
+            sock.write('205 Bye\r\n')
+            sock.end()
+          } else sock.write('500 Unknown\r\n')
         }
       })
     })
@@ -141,7 +153,7 @@ test('embedded MediaStorm external streaming, play cascade, NNTP, directed save,
       nntpSrv.once('error', reject)
       nntpSrv.listen(0, '127.0.0.1', () => resolve(nntpSrv.address().port))
     })
-    cleanup.push(() => new Promise(r => nntpSrv.close(() => r())))
+    cleanup.push(() => new Promise((r) => nntpSrv.close(() => r())))
 
     // 3. Mock External Ecosystem server (Cinemeta + Real-Debrid + TorBox + Stremio + Torznab + Newznab + Zilean + Nyaa + Home Relay)
     let debridCalls = 0
@@ -162,18 +174,35 @@ test('embedded MediaStorm external streaming, play cascade, NNTP, directed save,
       // Cinemeta mock
       if (p.startsWith('/cinemeta/catalog/movie/')) {
         return sendJson(200, {
-          metas: [{ id: 'tt0133093', type: 'movie', name: 'The Matrix', releaseInfo: '1999', imdbRating: '8.7', genres: ['Sci-Fi', 'Action'] }]
+          metas: [
+            {
+              id: 'tt0133093',
+              type: 'movie',
+              name: 'The Matrix',
+              releaseInfo: '1999',
+              imdbRating: '8.7',
+              genres: ['Sci-Fi', 'Action']
+            }
+          ]
         })
       }
       if (p === '/cinemeta/meta/movie/tt0133093.json') {
         return sendJson(200, {
-          meta: { id: 'tt0133093', type: 'movie', name: 'The Matrix', releaseInfo: '1999', imdbRating: '8.7', description: 'Follow the white rabbit.' }
+          meta: {
+            id: 'tt0133093',
+            type: 'movie',
+            name: 'The Matrix',
+            releaseInfo: '1999',
+            imdbRating: '8.7',
+            description: 'Follow the white rabbit.'
+          }
         })
       }
 
       // Real-Debrid mock
       if (p.startsWith('/rd/')) {
-        if (req.headers.authorization !== 'Bearer rd-secret-token-999') return sendJson(401, { error: 'bad_token' })
+        if (req.headers.authorization !== 'Bearer rd-secret-token-999')
+          return sendJson(401, { error: 'bad_token' })
         if (p === '/rd/user') return sendJson(200, { username: 'rd-tester', type: 'premium' })
         if (p === '/rd/torrents/addMagnet') {
           debridCalls += 1
@@ -185,12 +214,20 @@ test('embedded MediaStorm external streaming, play cascade, NNTP, directed save,
             status: 'downloaded',
             files: [
               { id: 1, path: '/sample.mkv', bytes: 500000 },
-              { id: 2, path: '/The.Matrix.1999.2160p.DV.BluRay.HEVC.Atmos.mkv', bytes: mediaPayload.length }
+              {
+                id: 2,
+                path: '/The.Matrix.1999.2160p.DV.BluRay.HEVC.Atmos.mkv',
+                bytes: mediaPayload.length
+              }
             ],
             links: ['https://real-debrid.example/d/LINK1']
           })
         }
-        if (p === '/rd/torrents/selectFiles/rd-job-1') { res.writeHead(204); res.end(); return }
+        if (p === '/rd/torrents/selectFiles/rd-job-1') {
+          res.writeHead(204)
+          res.end()
+          return
+        }
         if (p === '/rd/unrestrict/link') {
           return sendJson(200, {
             download: `${cdn.url}/matrix-2160p.mkv`,
@@ -202,8 +239,10 @@ test('embedded MediaStorm external streaming, play cascade, NNTP, directed save,
 
       // TorBox mock
       if (p.startsWith('/tb/')) {
-        if (req.headers.authorization !== 'Bearer tb-secret-token-888') return sendJson(401, { detail: 'bad_token' })
-        if (p === '/tb/user/me') return sendJson(200, { success: true, data: { email: 'tb@example.com' } })
+        if (req.headers.authorization !== 'Bearer tb-secret-token-888')
+          return sendJson(401, { detail: 'bad_token' })
+        if (p === '/tb/user/me')
+          return sendJson(200, { success: true, data: { email: 'tb@example.com' } })
         if (p === '/tb/torrents/checkcached') {
           return sendJson(200, { success: true, data: { [HASH_CACHED]: { name: 'cached' } } })
         }
@@ -214,7 +253,12 @@ test('embedded MediaStorm external streaming, play cascade, NNTP, directed save,
         if (p === '/tb/torrents/mylist') {
           return sendJson(200, {
             success: true,
-            data: { id: 42, download_state: 'cached', download_present: true, files: [{ id: 7, name: 'The.Matrix.1999.2160p.mkv', size: mediaPayload.length }] }
+            data: {
+              id: 42,
+              download_state: 'cached',
+              download_present: true,
+              files: [{ id: 7, name: 'The.Matrix.1999.2160p.mkv', size: mediaPayload.length }]
+            }
           })
         }
         if (p === '/tb/torrents/requestdl') {
@@ -223,7 +267,8 @@ test('embedded MediaStorm external streaming, play cascade, NNTP, directed save,
       }
 
       // Stremio addon mock (Torrentio-style)
-      if (p === '/stremio/manifest.json') return sendJson(200, { id: 'mock.torrentio', name: 'MockTorrentio', version: '1.0.0' })
+      if (p === '/stremio/manifest.json')
+        return sendJson(200, { id: 'mock.torrentio', name: 'MockTorrentio', version: '1.0.0' })
       if (p === '/stremio/stream/movie/tt0133093.json') {
         return sendJson(200, {
           streams: [
@@ -232,7 +277,10 @@ test('embedded MediaStorm external streaming, play cascade, NNTP, directed save,
               title: 'The.Matrix.1999.2160p.DV.BluRay.HEVC.Atmos-GROUP\n👤 140 💾 18.4 GB',
               infoHash: HASH_CACHED,
               fileIdx: 1,
-              behaviorHints: { filename: 'The.Matrix.1999.2160p.DV.BluRay.HEVC.Atmos-GROUP.mkv', videoSize: mediaPayload.length }
+              behaviorHints: {
+                filename: 'The.Matrix.1999.2160p.DV.BluRay.HEVC.Atmos-GROUP.mkv',
+                videoSize: mediaPayload.length
+              }
             },
             {
               name: 'Torrentio\nCAM',
@@ -245,61 +293,91 @@ test('embedded MediaStorm external streaming, play cascade, NNTP, directed save,
 
       // Torznab mock (Prowlarr/Jackett)
       if (p === '/torznab') {
-        if (u.searchParams.get('t') === 'caps') return sendXml(200, '<caps><searching><movie-search available="yes"/></searching></caps>')
-        return sendXml(200, `<rss><channel>
+        if (u.searchParams.get('t') === 'caps')
+          return sendXml(200, '<caps><searching><movie-search available="yes"/></searching></caps>')
+        return sendXml(
+          200,
+          `<rss><channel>
           <item>
             <title>The.Matrix.1999.1080p.WEB-DL.H264-ALT</title>
             <torznab:attr name="infohash" value="${HASH_UNCACHED}"/>
             <torznab:attr name="seeders" value="25"/>
             <torznab:attr name="size" value="4200000000"/>
           </item>
-        </channel></rss>`)
+        </channel></rss>`
+        )
       }
 
       // Newznab mock + NZB download
       if (p === '/newznab') {
-        if (u.searchParams.get('t') === 'caps') return sendXml(200, '<caps><searching><movie-search available="yes"/></searching></caps>')
-        return sendXml(200, `<rss><channel>
+        if (u.searchParams.get('t') === 'caps')
+          return sendXml(200, '<caps><searching><movie-search available="yes"/></searching></caps>')
+        return sendXml(
+          200,
+          `<rss><channel>
           <item>
             <title>The.Matrix.1999.1080p.BluRay.x265-USENET</title>
             <enclosure url="${ecoUrl}/nzb/matrix.nzb" length="${nntpPayload.length}" type="application/x-nzb"/>
             <newznab:attr name="size" value="${nntpPayload.length}"/>
             <newznab:attr name="grabs" value="80"/>
           </item>
-        </channel></rss>`)
+        </channel></rss>`
+        )
       }
       if (p === '/nzb/matrix.nzb') {
-        return sendXml(200, `<?xml version="1.0" encoding="UTF-8"?>
+        return sendXml(
+          200,
+          `<?xml version="1.0" encoding="UTF-8"?>
           <nzb>
             <file subject='The Matrix "The.Matrix.1999.1080p.mkv" yEnc (1/1)'>
               <segments><segment bytes="${nntpPayload.length}" number="1">seg1@mock.nntp</segment></segments>
             </file>
-          </nzb>`)
+          </nzb>`
+        )
       }
 
       // Zilean mock
-      if (p === '/zilean/healthchecks/ping') { res.writeHead(200); res.end('Healthy'); return }
+      if (p === '/zilean/healthchecks/ping') {
+        res.writeHead(200)
+        res.end('Healthy')
+        return
+      }
       if (p === '/zilean/dmm/filtered') {
-        return sendJson(200, [{ info_hash: HASH_ZILEAN, raw_title: 'The.Matrix.1999.1080p.BluRay.HEVC-ZIL', size: 8000000000 }])
+        return sendJson(200, [
+          {
+            info_hash: HASH_ZILEAN,
+            raw_title: 'The.Matrix.1999.1080p.BluRay.HEVC-ZIL',
+            size: 8000000000
+          }
+        ])
       }
 
       // Nyaa mock
       if (p === '/nyaa/') {
-        return sendXml(200, `<rss><channel><item>
+        return sendXml(
+          200,
+          `<rss><channel><item>
           <title>[SubsPlease] The Matrix - 01 (1080p)</title>
           <nyaa:infoHash>${HASH_NYAA}</nyaa:infoHash>
           <nyaa:seeders>12</nyaa:seeders>
           <nyaa:size>1.4 GiB</nyaa:size>
-        </item></channel></rss>`)
+        </item></channel></rss>`
+        )
       }
 
       // Home Relay mock
       if (p === '/relay/v1/status') return sendJson(200, { tracker: '1'.repeat(64) })
       if (p === '/relay/v1/acquire') {
-        if (req.headers.authorization !== 'Bearer home-relay-token-777') return sendJson(401, { error: 'Unauthorized' })
+        if (req.headers.authorization !== 'Bearer home-relay-token-777')
+          return sendJson(401, { error: 'Unauthorized' })
         const body = JSON.parse(await readReqBody(req))
         relayAcquired.push(body)
-        return sendJson(200, { jobId: 'relay-job-1', status: 'queued', id: body.id, title: body.title })
+        return sendJson(200, {
+          jobId: 'relay-job-1',
+          status: 'queued',
+          id: body.id,
+          title: body.title
+        })
       }
 
       res.writeHead(404)
@@ -326,18 +404,54 @@ test('embedded MediaStorm external streaming, play cascade, NNTP, directed save,
       method: 'PUT',
       body: {
         debrid: [
-          { id: 'tb1', type: 'torbox', name: 'TorBox', apiKey: 'tb-secret-token-888', baseUrl: `${ecoUrl}/tb`, priority: 0 },
-          { id: 'rd1', type: 'realdebrid', name: 'Real-Debrid', apiKey: 'rd-secret-token-999', baseUrl: `${ecoUrl}/rd`, priority: 1 }
+          {
+            id: 'tb1',
+            type: 'torbox',
+            name: 'TorBox',
+            apiKey: 'tb-secret-token-888',
+            baseUrl: `${ecoUrl}/tb`,
+            priority: 0
+          },
+          {
+            id: 'rd1',
+            type: 'realdebrid',
+            name: 'Real-Debrid',
+            apiKey: 'rd-secret-token-999',
+            baseUrl: `${ecoUrl}/rd`,
+            priority: 1
+          }
         ],
         indexers: [
           { id: 'ix-stremio', type: 'stremio', name: 'MockTorrentio', url: `${ecoUrl}/stremio` },
-          { id: 'ix-torz', type: 'torznab', name: 'MockProwlarr', url: `${ecoUrl}/torznab`, apiKey: 'nab-key-1' },
-          { id: 'ix-newz', type: 'newznab', name: 'MockUsenetIdx', url: `${ecoUrl}/newznab`, apiKey: 'nab-key-2' },
+          {
+            id: 'ix-torz',
+            type: 'torznab',
+            name: 'MockProwlarr',
+            url: `${ecoUrl}/torznab`,
+            apiKey: 'nab-key-1'
+          },
+          {
+            id: 'ix-newz',
+            type: 'newznab',
+            name: 'MockUsenetIdx',
+            url: `${ecoUrl}/newznab`,
+            apiKey: 'nab-key-2'
+          },
           { id: 'ix-zil', type: 'zilean', name: 'MockZilean', url: `${ecoUrl}/zilean` },
           { id: 'ix-nyaa', type: 'nyaa', name: 'MockNyaa', url: `${ecoUrl}/nyaa` }
         ],
         usenet: {
-          servers: [{ id: 'nntp1', name: 'MockNNTP', host: '127.0.0.1', port: nntpPort, tls: false, username: 'u', password: 'p' }]
+          servers: [
+            {
+              id: 'nntp1',
+              name: 'MockNNTP',
+              host: '127.0.0.1',
+              port: nntpPort,
+              tls: false,
+              username: 'u',
+              password: 'p'
+            }
+          ]
         },
         homeRelay: { enabled: true, url: `${ecoUrl}/relay`, apiToken: 'home-relay-token-777' }
       }
@@ -396,7 +510,7 @@ test('embedded MediaStorm external streaming, play cascade, NNTP, directed save,
     assert.equal(top.cached, true)
     assert.ok(top.badges.includes('2160p'))
     assert.ok(top.badges.includes('DV'))
-    const camRow = searchRes.data.candidates.find(c => c.title.includes('HDCAM'))
+    const camRow = searchRes.data.candidates.find((c) => c.title.includes('HDCAM'))
     assert.equal(camRow.rejected, true)
     metrics.checks.searchAndRank = true
 
@@ -414,7 +528,9 @@ test('embedded MediaStorm external streaming, play cascade, NNTP, directed save,
     assert.equal(headRes.status, 200)
     assert.equal(Number(headRes.headers.get('content-length')), mediaPayload.length)
 
-    const rangeRes = await fetch(`${peerApi.url}${playExt.data.streamUrl}`, { headers: { range: 'bytes=1024-2047' } })
+    const rangeRes = await fetch(`${peerApi.url}${playExt.data.streamUrl}`, {
+      headers: { range: 'bytes=1024-2047' }
+    })
     assert.equal(rangeRes.status, 206)
     const rangeBuf = b4a.from(await rangeRes.arrayBuffer())
     assert.equal(b4a.compare(rangeBuf, mediaPayload.subarray(1024, 2048)), 0)
@@ -442,14 +558,16 @@ test('embedded MediaStorm external streaming, play cascade, NNTP, directed save,
     metrics.checks.prewarmCacheHit = true
 
     // Case 5: Usenet NZB -> NNTP -> yEnc -> Range stream
-    const nzbCandidate = searchRes.data.candidates.find(c => c.kind === 'nzb')
+    const nzbCandidate = searchRes.data.candidates.find((c) => c.kind === 'nzb')
     assert.ok(nzbCandidate, 'expected Newznab NZB candidate')
     const nzbPlay = await apiJson(peerApi.url, '/v1/external/resolve', {
       method: 'POST',
       body: { candidateId: nzbCandidate.id }
     })
     assert.equal(nzbPlay.status, 200)
-    const nzbRange = await fetch(`${peerApi.url}${nzbPlay.data.streamUrl}`, { headers: { range: 'bytes=9-28' } })
+    const nzbRange = await fetch(`${peerApi.url}${nzbPlay.data.streamUrl}`, {
+      headers: { range: 'bytes=9-28' }
+    })
     assert.equal(nzbRange.status, 206)
     const nzbText = await nzbRange.text()
     assert.equal(nzbText, b4a.toString(nntpPayload.subarray(9, 29), 'utf8'))
@@ -458,15 +576,24 @@ test('embedded MediaStorm external streaming, play cascade, NNTP, directed save,
     // Case 6: Directed Save to PearTube (local) -> becomes PearTube-first on next Play!
     const saveLocal = await apiJson(peerApi.url, '/v1/external/save', {
       method: 'POST',
-      body: { token: playExt.data.token, id: 'imdb:tt0133093', title: 'The Matrix', year: 1999, target: 'local' }
+      body: {
+        token: playExt.data.token,
+        id: 'imdb:tt0133093',
+        title: 'The Matrix',
+        year: 1999,
+        target: 'local'
+      }
     })
     assert.equal(saveLocal.status, 200)
     assert.equal(saveLocal.data.target, 'local')
 
-    const ingested = await waitFor(async () => {
-      const hits = await node.search('imdb:tt0133093')
-      return hits.find(e => e.local || (e.size > 0 && e.cachedBytes >= e.size)) || null
-    }, { label: 'local Hypercore ingest of imdb:tt0133093' })
+    const ingested = await waitFor(
+      async () => {
+        const hits = await node.search('imdb:tt0133093')
+        return hits.find((e) => e.local || (e.size > 0 && e.cachedBytes >= e.size)) || null
+      },
+      { label: 'local Hypercore ingest of imdb:tt0133093' }
+    )
     assert.ok(ingested.streamUrl)
 
     const callsBeforePt = debridCalls
@@ -483,7 +610,13 @@ test('embedded MediaStorm external streaming, play cascade, NNTP, directed save,
     // Case 7: Directed Save to paired Home Relay
     const saveRelay = await apiJson(peerApi.url, '/v1/external/save', {
       method: 'POST',
-      body: { token: playExt.data.token, id: 'imdb:tt0133093', title: 'The Matrix', year: 1999, target: 'relay' }
+      body: {
+        token: playExt.data.token,
+        id: 'imdb:tt0133093',
+        title: 'The Matrix',
+        year: 1999,
+        target: 'relay'
+      }
     })
     assert.equal(saveRelay.status, 200)
     assert.equal(saveRelay.data.target, 'relay')
@@ -491,7 +624,7 @@ test('embedded MediaStorm external streaming, play cascade, NNTP, directed save,
     assert.equal(relayAcquired[0].id, 'imdb:tt0133093')
     metrics.checks.homeRelayHandoff = true
 
-    // Case 8: Encrypted Account Sync (`external:config` round-trip)
+    // Case 8: Provider settings stay on this device
     node.setupVault({ passphrase: 'test-passphrase-1234' })
     assert.equal(node.vaultStatus().configured, true)
     assert.equal(node.vaultStatus().locked, false)
@@ -500,15 +633,24 @@ test('embedded MediaStorm external streaming, play cascade, NNTP, directed save,
       body: { ranking: { maxResolution: '1080p', preferHdr: false } }
     })
     const accState = await node.accountState()
-    assert.equal(accState.externalConfig.ranking.maxResolution, '1080p')
-    assert.equal(accState.externalConfig.debrid.length, 2)
-    metrics.checks.encryptedAccountSync = true
+    assert.equal(accState.externalConfig, null)
+    metrics.checks.providerSettingsStayLocal = true
 
     // Case 9: Private Routing fail-closed guard
     const privDir = join(tmp, 'peer-priv')
-    const privNode = await createNode({ storage: privDir, join: false, worklet: true, privateRouting: true })
+    const privNode = await createNode({
+      storage: privDir,
+      join: false,
+      worklet: true,
+      privateRouting: true
+    })
     cleanup.push(() => privNode.close())
-    const privApi = await openPeerApi({ node: privNode, storage: privDir, preferredPort: 0, allowPrivateUrls: true })
+    const privApi = await openPeerApi({
+      node: privNode,
+      storage: privDir,
+      preferredPort: 0,
+      allowPrivateUrls: true
+    })
     cleanup.push(() => privApi.close())
     const blocked = await apiJson(privApi.url, '/v1/external/play', {
       method: 'POST',
@@ -519,9 +661,12 @@ test('embedded MediaStorm external streaming, play cascade, NNTP, directed save,
 
     metrics.passed = true
   } finally {
-    await Promise.allSettled(cleanup.reverse().map(async fn => fn()))
+    await Promise.allSettled(cleanup.reverse().map(async (fn) => fn()))
     rmSync(tmp, { recursive: true, force: true })
     mkdirSync(join(process.cwd(), 'desktop/target/e2e'), { recursive: true })
-    writeFileSync(RESULT_FILE, JSON.stringify({ ...metrics, at: new Date().toISOString() }, null, 2) + '\n')
+    writeFileSync(
+      RESULT_FILE,
+      JSON.stringify({ ...metrics, at: new Date().toISOString() }, null, 2) + '\n'
+    )
   }
 })

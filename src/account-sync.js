@@ -5,6 +5,7 @@ import {
   planSoulseek,
   planVisitedShelves
 } from './account-discover.js'
+import { isDeviceOnly } from './device-only.js'
 import { formatAccessUri } from './mnemonic.js'
 import { HEX64, cleanText } from './protocol.js'
 
@@ -309,6 +310,7 @@ export function groupAccountRecords(decrypted, tombstones = null) {
   const entries = decrypted instanceof Map ? decrypted.entries() : Object.entries(decrypted || {})
 
   for (const [rawKey, item] of entries) {
+    if (isDeviceOnly(rawKey)) continue
     let canon
     try {
       canon = canonicalizeAccountWrite(rawKey, item?.value, item?.ts || 0)
@@ -323,10 +325,8 @@ export function groupAccountRecords(decrypted, tombstones = null) {
     else if (key === 'music:state') out.musicState = value
     else if (key.startsWith('discover:')) out.discoverCreators.push(value)
     else if (key.startsWith('access:')) out.accessKeys[key.slice(7)] = value
-    else if (key === 'soulseek:config') out.soulseek = value
     else if (key.startsWith('shelf:')) out.visitedShelves.push(value)
     else if (key === 'prefs:network') out.networkPrefs = value
-    else if (key === 'external:config') out.externalConfig = value
     else if (key.startsWith('art:')) out.albumArt[key.slice(4)] = value
     else if (key.startsWith('device:')) out.devices[key.slice(7)] = value
   }

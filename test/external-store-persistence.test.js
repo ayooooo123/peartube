@@ -247,279 +247,62 @@ test('switching peer storage dir preserves TorBox and indexer keys in stable con
   assert.equal(raw.indexers[0].apiKey, 'ix-keep-across-switch')
 })
 
-test('real save/export/import round-trip syncs explicit last-provider removal and resists unconfigured peer clobber', (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'peartube-ext-sync-roundtrip-'))
+test('lists that a person cleared stay cleared over a restart and are not refilled from an old USB drive', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'peartube-ext-clear-retain-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
-
-  const dirA = join(root, 'device-a')
-  const dirB = join(root, 'device-b')
-  const dirFresh = join(root, 'device-fresh')
-  mkdirSync(dirA, { recursive: true })
-  mkdirSync(dirB, { recursive: true })
-  mkdirSync(dirFresh, { recursive: true })
-
-  // Device A configures TorBox + Indexer and syncs to Device B.
-  const storeA = createExternalStore(dirA)
-  storeA.update({
-    debrid: [{ id: 'tb-1', type: 'torbox', name: 'TorBox', apiKey: 'tb-local-key-123' }],
+  const dir = join(root, 'device')
+  const freshDir = join(root, 'device-fresh')
+  const usbDir = join(root, 'usb-peer-seed')
+  for (const d of [dir, freshDir, usbDir]) mkdirSync(d, { recursive: true })
+  const providers = {
+    debrid: [{ id: 'tb-1', type: 'torbox', name: 'TorBox', apiKey: 'tb-old-usb-key' }],
     indexers: [
       {
         id: 'ix-1',
         type: 'torznab',
         name: 'Indexer',
         url: 'https://indexer.example/api',
-        apiKey: 'ix-local-key-456'
+        apiKey: 'ix-old-usb-key'
       }
-    ],
-    ranking: { maxResolution: '2160p', preferHdr: true },
-    updatedAt: 1_000
-  })
-  const storeB = createExternalStore(dirB)
-  assert.equal(storeB.importFromSync(storeA.exportForSync()), true)
-  assert.equal(storeB.get().debrid[0].apiKey, 'tb-local-key-123')
-  assert.equal(storeB.get().indexers[0].apiKey, 'ix-local-key-456')
+    ]
+  }
+  createExternalStore(usbDir).update({ ...providers, updatedAt: 1_000 })
 
-  // Unconfigured Device Fresh toggles ranking with a newer timestamp and exports via real exportForSync().
-  const storeFresh = createExternalStore(dirFresh)
-  storeFresh.update({ ranking: { maxResolution: '1080p', preferHdr: false }, updatedAt: 2_000 })
-  const freshExport = storeFresh.exportForSync()
-  assert.equal(freshExport.debridCleared, false)
-  assert.equal(freshExport.indexersCleared, false)
+  const store = createExternalStore(dir)
+  store.update({ ...providers, updatedAt: 2_000 })
+  assert.equal(store.get().debridCleared, false)
+  assert.equal(store.get().indexersCleared, false)
+  // Clears both lists, then saves an unrelated setting.
+  store.update({ debrid: [], updatedAt: 3_000 })
+  store.update({ indexers: [], updatedAt: 3_100 })
+  store.update({ ranking: { maxResolution: '1080p' }, updatedAt: 3_200 })
 
-  // Device B imports Fresh's export: ranking updates, local TorBox & Indexer keys are preserved!
-  assert.equal(storeB.importFromSync(freshExport), true)
-  assert.equal(storeB.get().ranking.maxResolution, '1080p')
-  assert.equal(storeB.get().debrid[0].apiKey, 'tb-local-key-123')
-  assert.equal(storeB.get().indexers[0].apiKey, 'ix-local-key-456')
+  const reopened = createExternalStore(dir)
+  assert.equal(reopened.get().debridCleared, true)
+  assert.equal(reopened.get().indexersCleared, true)
+  assert.equal(reopened.recoverLegacyStorage([usbDir]), false)
+  assert.equal(reopened.get().debrid.length, 0)
+  assert.equal(reopened.get().indexers.length, 0)
+  assert.equal(reopened.get().ranking.maxResolution, '1080p')
 
-  // Device A explicitly removes its last debrid and indexer providers (UI sends `[]`), then saves an unrelated ranking edit.
-  storeA.update({ debrid: [], updatedAt: 3_000 })
-  storeA.update({ indexers: [], updatedAt: 3_100 })
-  storeA.update({ ranking: { excludeCam: false }, updatedAt: 3_200 })
-
-  // Persisted disk reload retains debridCleared & indexersCleared across restarts and unrelated saves.
-  const storeAReopened = createExternalStore(dirA)
-  assert.equal(storeAReopened.get().debridCleared, true)
-  assert.equal(storeAReopened.get().indexersCleared, true)
-
-  // Real exportForSync() carries deletion intent to Device B, which clears both lists and persists clear intent.
-  const clearExport = storeAReopened.exportForSync()
-  assert.equal(clearExport.debridCleared, true)
-  assert.equal(clearExport.indexersCleared, true)
-  assert.equal(storeB.importFromSync(clearExport), true)
-  assert.equal(storeB.get().debrid.length, 0)
-  assert.equal(storeB.get().debridCleared, true)
-  assert.equal(storeB.get().indexers.length, 0)
-  assert.equal(storeB.get().indexersCleared, true)
-
-  // Device B then makes an unrelated save and exports: providers stay cleared and never resurrect.
-  storeB.update({ ranking: { preferHdr: true }, updatedAt: 4_000 })
-  const bReopened = createExternalStore(dirB)
-  assert.equal(bReopened.get().debridCleared, true)
-  assert.equal(bReopened.get().indexersCleared, true)
-  assert.equal(storeAReopened.importFromSync(bReopened.exportForSync()), true)
-  assert.equal(storeAReopened.get().debrid.length, 0)
-  assert.equal(storeAReopened.get().indexers.length, 0)
-
-  // Adding a provider back resets the clear flag to false.
-  storeAReopened.update({
+  // A provider that is added again ends the clear of its own list only.
+  reopened.update({
     debrid: [{ id: 'tb-2', type: 'torbox', name: 'TorBox 2', apiKey: 'tb-restored-789' }],
     updatedAt: 5_000
   })
-  assert.equal(storeAReopened.get().debridCleared, false)
-  assert.equal(bReopened.importFromSync(storeAReopened.exportForSync()), true)
-  assert.equal(bReopened.get().debrid.length, 1)
-  assert.equal(bReopened.get().debrid[0].apiKey, 'tb-restored-789')
-  assert.equal(bReopened.get().debridCleared, false)
-})
+  const again = createExternalStore(dir)
+  assert.equal(again.get().debridCleared, false)
+  assert.equal(again.get().debrid[0].apiKey, 'tb-restored-789')
+  assert.equal(again.get().indexersCleared, true)
 
-test('importing newer never-configured peer preserves local deletion markers against USB resurrection', (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'peartube-ext-clear-retain-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
-
-  const dirA = join(root, 'device-a')
-  const dirFresh = join(root, 'device-fresh')
-  const usbDir = join(root, 'usb-peer-seed')
-  mkdirSync(dirA, { recursive: true })
-  mkdirSync(dirFresh, { recursive: true })
-  mkdirSync(usbDir, { recursive: true })
-
-  // Old USB drive still holds the deleted TorBox + indexer keys.
-  createExternalStore(usbDir).update({
-    debrid: [{ id: 'tb-1', type: 'torbox', name: 'TorBox', apiKey: 'tb-old-usb-key' }],
-    indexers: [
-      {
-        id: 'ix-1',
-        type: 'torznab',
-        name: 'Indexer',
-        url: 'https://indexer.example/api',
-        apiKey: 'ix-old-usb-key'
-      }
-    ],
-    updatedAt: 1_000
-  })
-
-  // Device A had providers, then explicitly deleted both lists.
-  const storeA = createExternalStore(dirA)
-  storeA.update({
-    debrid: [{ id: 'tb-1', type: 'torbox', name: 'TorBox', apiKey: 'tb-old-usb-key' }],
-    indexers: [
-      {
-        id: 'ix-1',
-        type: 'torznab',
-        name: 'Indexer',
-        url: 'https://indexer.example/api',
-        apiKey: 'ix-old-usb-key'
-      }
-    ],
-    updatedAt: 2_000
-  })
-  storeA.update({ debrid: [], indexers: [], updatedAt: 3_000 })
-  assert.equal(storeA.get().debridCleared, true)
-  assert.equal(storeA.get().indexersCleared, true)
-
-  // Never-configured Device Fresh saves a newer ranking preference and exports normally (clear flags false).
-  const storeFresh = createExternalStore(dirFresh)
-  storeFresh.update({ ranking: { maxResolution: '1080p', preferHdr: false }, updatedAt: 5_000 })
-  const freshExport = storeFresh.exportForSync()
-  assert.equal(freshExport.debridCleared, false)
-  assert.equal(freshExport.indexersCleared, false)
-
-  // Device A imports Fresh's newer export: ranking updates, but local deletion markers MUST be retained.
-  assert.equal(storeA.importFromSync(freshExport), true)
-  assert.equal(storeA.get().ranking.maxResolution, '1080p')
-  assert.equal(storeA.get().debridCleared, true)
-  assert.equal(storeA.get().indexersCleared, true)
-
-  // Reopen from disk and attempt legacy USB recovery: deleted keys MUST stay deleted.
-  const reopenedA = createExternalStore(dirA)
-  assert.equal(reopenedA.get().debridCleared, true)
-  assert.equal(reopenedA.get().indexersCleared, true)
-  assert.equal(reopenedA.recoverLegacyStorage([usbDir]), false)
-  assert.equal(reopenedA.get().debrid.length, 0)
-  assert.equal(reopenedA.get().indexers.length, 0)
-})
-
-test('importFromSync rejects missing or zero updatedAt clears while keeping non-destructive legacy imports', (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'peartube-ext-ts-clear-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
-
-  const dirPop = join(root, 'populated')
-  const dirEmpty = join(root, 'empty')
-  const dirLegacy = join(root, 'legacy-import')
-  const usbDir = join(root, 'usb-peer-seed')
-  mkdirSync(dirPop, { recursive: true })
-  mkdirSync(dirEmpty, { recursive: true })
-  mkdirSync(dirLegacy, { recursive: true })
-  mkdirSync(usbDir, { recursive: true })
-
-  createExternalStore(usbDir).update({
-    debrid: [{ id: 'tb-u', type: 'torbox', name: 'TorBox', apiKey: 'tb-usb-recovery-key' }],
-    updatedAt: 500
-  })
-
-  const populated = createExternalStore(dirPop)
-  populated.update({
-    debrid: [{ id: 'tb-1', type: 'torbox', name: 'TorBox', apiKey: 'tb-keep-me' }],
-    indexers: [
-      {
-        id: 'ix-1',
-        type: 'torznab',
-        name: 'Indexer',
-        url: 'https://indexer.example/api',
-        apiKey: 'ix-keep-me'
-      }
-    ],
-    updatedAt: 1_000
-  })
-
-  // Missing or zero updatedAt MUST NOT delete populated providers.
-  assert.equal(
-    populated.importFromSync({
-      debrid: [],
-      debridCleared: true,
-      indexers: [],
-      indexersCleared: true
-    }),
-    false
-  )
-  assert.equal(
-    populated.importFromSync({
-      debrid: [],
-      debridCleared: true,
-      indexers: [],
-      indexersCleared: true,
-      updatedAt: 0
-    }),
-    false
-  )
-  assert.equal(populated.get().debrid[0].apiKey, 'tb-keep-me')
-  assert.equal(populated.get().debridCleared, false)
-  assert.equal(populated.get().indexers[0].apiKey, 'ix-keep-me')
-  assert.equal(populated.get().indexersCleared, false)
-  assert.equal(populated.get().updatedAt, 1_000)
-
-  // Mixed timestamp-less payload: ignore ONLY the unauthorized clear while reconciling unrelated settings.
-  assert.equal(
-    populated.importFromSync({
-      allowExternalOverClearnet: true,
-      debrid: [],
-      debridCleared: true,
-      updatedAt: 0
-    }),
-    true
-  )
-  assert.equal(populated.get().allowExternalOverClearnet, true)
-  assert.equal(populated.get().debrid[0].apiKey, 'tb-keep-me')
-  assert.equal(populated.get().debridCleared, false)
-  assert.equal(populated.get().indexers[0].apiKey, 'ix-keep-me')
-  assert.equal(populated.get().indexersCleared, false)
-  assert.equal(populated.get().updatedAt, 1_000)
-
-  // Re-importing the exact same mixed payload is a no-op and returns false.
-  assert.equal(
-    populated.importFromSync({
-      allowExternalOverClearnet: true,
-      debrid: [],
-      debridCleared: true,
-      updatedAt: 0
-    }),
-    false
-  )
-
-  // Missing or zero updatedAt MUST NOT persist clear markers on an empty store.
-  const empty = createExternalStore(dirEmpty)
-  assert.equal(
-    empty.importFromSync({ debrid: [], debridCleared: true, indexers: [], indexersCleared: true }),
-    false
-  )
-  assert.equal(
-    empty.importFromSync({
-      debrid: [],
-      debridCleared: true,
-      indexers: [],
-      indexersCleared: true,
-      updatedAt: 0
-    }),
-    false
-  )
-  assert.equal(empty.get().debridCleared, false)
-  assert.equal(empty.get().indexersCleared, false)
-  assert.equal(empty.recoverLegacyStorage([usbDir]), true)
-  assert.equal(empty.get().debrid[0].apiKey, 'tb-usb-recovery-key')
-
-  // Non-destructive legacy import without updatedAt still works and never sets clear markers.
-  const legacyTarget = createExternalStore(dirLegacy)
-  assert.equal(
-    legacyTarget.importFromSync({
-      debrid: [{ id: 'tb-leg', type: 'torbox', name: 'TorBox', apiKey: 'tb-legacy-ok' }],
-      indexers: [],
-      indexersCleared: true
-    }),
-    true
-  )
-  assert.equal(legacyTarget.get().debrid[0].apiKey, 'tb-legacy-ok')
-  assert.equal(legacyTarget.get().indexersCleared, false)
+  // A device that never had providers has cleared nothing, so the USB drive still fills it.
+  const fresh = createExternalStore(freshDir)
+  fresh.update({ ranking: { maxResolution: '1080p' }, updatedAt: 4_000 })
+  assert.equal(fresh.get().debridCleared, false)
+  assert.equal(fresh.get().indexersCleared, false)
+  assert.equal(fresh.recoverLegacyStorage([usbDir]), true)
+  assert.equal(fresh.get().debrid[0].apiKey, 'tb-old-usb-key')
+  assert.equal(fresh.get().indexers[0].apiKey, 'ix-old-usb-key')
 })
 
 test('malformed nonempty primary config is kept intact and surfaces error instead of being overwritten', (t) => {
@@ -560,10 +343,8 @@ test('late legacy recovery produces strictly newer updatedAt even when primary t
 
   const stableDir = join(root, 'cast')
   const usbDir = join(root, 'usb-peer-seed')
-  const peerDir = join(root, 'linked-peer')
   mkdirSync(stableDir, { recursive: true })
   mkdirSync(usbDir, { recursive: true })
-  mkdirSync(peerDir, { recursive: true })
 
   createExternalStore(usbDir).update({
     debrid: [{ id: 'tb-1', type: 'torbox', name: 'TorBox', apiKey: 'tb-future-clock-key' }],
@@ -574,17 +355,10 @@ test('late legacy recovery produces strictly newer updatedAt even when primary t
   const store = createExternalStore(stableDir)
   store.update({ ranking: { maxResolution: '1080p' }, updatedAt: futureAt })
 
-  const peerStore = createExternalStore(peerDir)
-  assert.equal(peerStore.importFromSync(store.exportForSync()), true)
-  assert.equal(peerStore.get().updatedAt, futureAt)
-
   assert.equal(typeof store.recoverLegacyStorage, 'function')
   assert.equal(store.recoverLegacyStorage([usbDir]), true)
   assert.equal(store.get().debrid[0].apiKey, 'tb-future-clock-key')
   assert.ok(store.get().updatedAt > futureAt)
-
-  assert.equal(peerStore.importFromSync(store.exportForSync()), true)
-  assert.equal(peerStore.get().debrid[0].apiKey, 'tb-future-clock-key')
 })
 
 test('recoverExternalLegacyDirs recovers late USB keys without closing peerApi and survives write errors', async (t) => {

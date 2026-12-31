@@ -147,6 +147,96 @@ final class LocalStateSafetyTests: XCTestCase {
         XCTAssertEqual(controller.updatedAt, 1_750_000_000_000, "The app restarts its engine")
     }
 
+    // MARK: The app restarts its engine
+
+    func testAutomaticRestartKeepsTheSavedQueue() async throws {
+        let model = try await startWithSeededFiles(account: .stores, vault: false)
+        await model.save(model.settings)
+        XCTAssertFalse(model.status.isEmpty, "The node runs again")
+        XCTAssertEqual(savedQueue, ["song-1", "song-2"], "Nobody emptied the queue")
+    }
+
+    func testQueueComesBackAfterAnAutomaticRestart() {
+        let controller = restoredMusic(updatedAt: 1_700_000_000_000)
+        var saves = 0
+        controller.onSaveState = { _ in saves += 1 }
+        controller.stop(byPerson: false)
+        controller.restoreIfNeeded(catalog: demoCatalog)
+        XCTAssertEqual(saves, 0)
+        XCTAssertEqual(controller.queue.map(\.entry.key), ["t1", "t2", "t3"])
+    }
+
+    // MARK: Another account replaces this one, without the local data
+
+    func testFailedReplacementKeepsTheOldData() async throws {
+        let model = try await startWithSeededFiles(account: .refuses)
+        await replaceAccount(of: model, seed: Self.failingSeed)
+        XCTAssertTrue(model.status.isEmpty, "The test needs a new account that does not open")
+        XCTAssertTrue(exists(history), "The history is nowhere else")
+        XCTAssertEqual(savedFollows, [String(repeating: "c", count: 64)])
+        XCTAssertEqual(savedQueue, ["song-1", "song-2"])
+    }
+
+    func testFailedReplacementWithoutAVaultKeepsTheQueue() async throws {
+        let model = try await startWithSeededFiles(account: .stores, vault: false)
+        await replaceAccount(of: model, seed: Self.failingSeed)
+        XCTAssertTrue(model.status.isEmpty, "The test needs a new account that does not open")
+        XCTAssertEqual(savedQueue, ["song-1", "song-2"])
+    }
+
+    func testReplacementSendsNoOldHistoryFollowsOrQueue() async throws {
+        let model = try await startWithSeededFiles(account: .refuses)
+        await replaceAccount(of: model, seed: vmkHex)
+        await model.refresh()
+        let sent = try XCTUnwrap(model.status["accountKeys"] as? [String])
+        XCTAssertEqual(sent.filter { $0.hasPrefix("watch:") || $0.hasPrefix("source:") || $0 == "music:state" }, [])
+        XCTAssertFalse(exists(history))
+        XCTAssertFalse(exists(music))
+        XCTAssertEqual(savedFollows, [])
+    }
+
+    func testReplacementWithoutAVaultLeavesTheOldQueueBehind() async throws {
+        let model = try await startWithSeededFiles(account: .stores, vault: false)
+        await replaceAccount(of: model, seed: vmkHex)
+        XCTAssertFalse(model.status.isEmpty, "The new account is open")
+        XCTAssertEqual(savedQueue, [], "The next start would load it into the new account")
+    }
+
+    // MARK: The settings do not read
+
+    func testUnreadableSettingsKeepACopyAndCanBeSaved() async throws {
+        let model = try await startWithSeededFiles(account: .stores)
+        let damaged = Data(#"{"sources":[{"key":"cc"#.utf8)
+        try damaged.write(to: file("settings.json"))
+        await model.save(model.settings)
+        let copies = try setAsideFiles().filter { $0.lastPathComponent.hasPrefix("settings.json.") }
+        XCTAssertEqual(try copies.map { try Data(contentsOf: $0) }, [damaged])
+        XCTAssertNotNil(try AppStorage().read("settings.json", empty: Settings()), "A damaged file must not block later saves")
+    }
+
+    private static let failingSeed = String(repeating: "de", count: 32)
+
+    /// The person links another account and answers "do not bring the local data along".
+    private func replaceAccount(of model: AppModel, seed: String) async {
+        model.pendingLocalMigration = PendingLocalMigration(
+            masterSeed: seed, channelKey: String(repeating: "b", count: 64), accountKey: "", inviterName: "Demo",
+            localItemCount: 1, previousChannelKey: String(repeating: "a", count: 64)
+        )
+        await model.resolveLocalMigration(importLocal: false)
+    }
+
+    private var savedQueue: [String]? {
+        try? AppStorage().load(music, fallback: PersistedMusicState()).queueKeys
+    }
+
+    private var savedFollows: [String]? {
+        try? AppStorage().load("settings.json", fallback: Settings()).sources.map(\.key)
+    }
+
+    private func setAsideFiles() throws -> [URL] {
+        try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).filter { $0.pathExtension == "old" }
+    }
+
     private var demoCatalog: LibraryCatalog {
         LibraryCatalog.build(entries: (1 ... 3).map { (track: Int) in
             MediaEntry(
@@ -252,6 +342,7 @@ final class LocalStateSafetyTests: XCTestCase {
     private func startWithSeededFiles(
         account: Account,
         locked: Bool = false,
+        vault: Bool = true,
         alter: () throws -> Void = {}
     ) async throws -> AppModel {
         let storage = try AppStorage()
@@ -273,7 +364,7 @@ final class LocalStateSafetyTests: XCTestCase {
         settings.sources = [SourceSpec(key: String(repeating: "c", count: 64))]
         try alter()
 
-        hooks = try RuntimeHooks(script: Self.script(account, locked: locked))
+        hooks = try RuntimeHooks(script: Self.script(account, locked: locked, vault: vault))
         let model = AppModel()
         self.model = model
         hooks.model = model
@@ -281,14 +372,15 @@ final class LocalStateSafetyTests: XCTestCase {
         try storage.save(settings, name: "settings.json")
         model.settings = settings
         await model.start()
-        XCTAssertTrue(model.vault.configured, "The test needs a running node with a vault")
+        XCTAssertFalse(model.status.isEmpty, "The test needs a running node")
+        XCTAssertEqual(model.vault.configured, vault)
         return model
     }
 
-    private static func script(_ account: Account, locked: Bool) -> String {
+    private static func script(_ account: Account, locked: Bool, vault: Bool) -> String {
         FakeWorker.healthy
             .replacingOccurrences(of: "const results = {", with: #"""
-            const mode = '\#(account.rawValue)'
+            let mode = '\#(account.rawValue)'
             const raw = {}
             if (mode === 'hasNewerHistory') raw['watch:a'] = { value: { key: 'a', positionMs: 1, updatedAt: 1800000000000 } }
             if (mode === 'hasNewerQueue') raw['music:state'] = { value: { queueKeys: ['other'], updatedAt: 1750000000000 } }
@@ -307,11 +399,17 @@ final class LocalStateSafetyTests: XCTestCase {
               return { key }
             }
             const results = {
-              vaultStatus: () => ({ configured: true, locked: \#(locked) }),
+              // A start with a seed opens another account: it takes every write, or it does not open.
+              start: ({ masterSeed }) => {
+                if (masterSeed === '\#(failingSeed)') throw new Error('The new account did not open')
+                if (masterSeed) mode = 'stores'
+                return {}
+              },
+              vaultStatus: () => ({ configured: \#(vault), locked: \#(locked) }),
               accountState: () => ({ raw, tombstones: {} }),
               accountPut: put,
             """#)
-            .replacingOccurrences(of: "status: () => ({", with: "status: () => ({ historyWrites, storedTwice, accountQueue: raw['music:state']?.value.queueKeys,")
+            .replacingOccurrences(of: "status: () => ({", with: "status: () => ({ historyWrites, storedTwice, accountKeys: Object.keys(raw), accountQueue: raw['music:state']?.value.queueKeys,")
     }
 
     private func recent(_ id: String) -> RecentWatchItem {
@@ -330,5 +428,6 @@ final class LocalStateSafetyTests: XCTestCase {
         for name in [history, recents, shelves, music, "settings.json", SealedFurthest.fileName, sealedRecents, "furthest-positions.json"] {
             try? FileManager.default.removeItem(at: file(name))
         }
+        for copy in (try? setAsideFiles()) ?? [] { try? FileManager.default.removeItem(at: copy) }
     }
 }

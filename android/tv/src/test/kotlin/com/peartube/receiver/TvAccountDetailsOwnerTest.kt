@@ -6,7 +6,6 @@ import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import com.peartube.app.Entry
 import com.peartube.app.Settings
-import com.peartube.app.SourceSpec
 import com.peartube.app.Status
 import com.peartube.app.VaultStatus
 import com.peartube.shared.EngineTransport
@@ -208,9 +207,10 @@ class TvAccountDetailsOwnerTest {
         throw AssertionError("not reached: $what")
     }
 
-    /** Lets everything end that can end without another act of the test. */
+    /** Lets everything end that can end without another act of the test, also file writes on a slow disk. */
     private fun settle() = repeat(40) {
         main(1)
+        model.drainChapterFurthestIoForTest()
         Thread.sleep(10)
     }
 
@@ -742,8 +742,8 @@ class TvAccountDetailsOwnerTest {
         assertPlainFilesOfA()
     }
 
-    private fun anAccountWithoutASavedChannel(sources: List<SourceSpec> = emptyList()) {
-        Settings(tracker = "", relayThrough = listOf("relay-of-a"), sources = sources).save(castDir)
+    private fun anAccountWithoutASavedChannel() {
+        Settings(tracker = "", relayThrough = listOf("relay-of-a")).save(castDir)
         TvPersistedAccountChoice.save(castDir, TvPersistedAccountChoice(TvAccountMode.Standalone))
     }
 
@@ -793,15 +793,23 @@ class TvAccountDetailsOwnerTest {
 
     @Test
     fun aStatusOfAnEngineWithoutANodeRemovesNoFollows() {
-        anAccountWithoutASavedChannel(listOf(SourceSpec("d".repeat(64))))
-        restart {
-            open = ""
-            failStatus = 2
-        }
+        engine.sourcesEvent("d".repeat(64))
+        settle()
+        assertEquals("saved before", listOf("d".repeat(64)), savedSources())
+        forgetStatus()
+        engine.failStatus = 2
         engine.sourcesEvent("e".repeat(64))
         settle()
+        assertEquals("both status calls failed", 0, engine.failStatus)
+        // The node closes after the refresh found account A, and before it reads the followed channels.
+        engine.hold = "pairStatus"
         engine.update()
+        waitFor("the details of A") { engine.heldCount > 0 }
+        engine.open = ""
+        engine.calls.clear()
+        engine.release()
         settle()
+        assertTrue("the followed channels were read", "status" in engine.calls)
         assertEquals(listOf("d".repeat(64)), savedSources())
     }
 

@@ -55,6 +55,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.runningFold
@@ -167,7 +168,7 @@ internal fun resolveStreamSaveState(
     val keys = streamSaveLookupKeys(track.key, track.externalVideoId, track.artist, track.title)
     if (keys.any { it in savedKeys }) return StreamSaveState.Saved
     val sig = "${fold(track.artist)}|${fold(track.title)}"
-    if (sig != "|" && catalog.allTracks.any { "${fold(it.artist)}|${fold(it.name)}" == sig }) {
+    if (sig != "|" && catalog.reachableTracks.any { "${fold(it.artist)}|${fold(it.name)}" == sig }) {
         return StreamSaveState.Saved
     }
     val jobsById = jobs.associateBy { it.jobId }
@@ -1611,6 +1612,9 @@ class AppModel(private val app: Application) {
         onTrackFeedback = { track, kind ->
             handleMusicTrackFeedback(track, kind)
         },
+        online = ::isOnline,
+        refreshLibrary = { refreshes.trySend(Unit) },
+        onNotice = { if (it != null) notice.value = it else dismissNotice(expected = NONE_LEFT) },
     )
     val musicState: StateFlow<MusicState> = music.state
 
@@ -1860,7 +1864,7 @@ class AppModel(private val app: Application) {
         val label = if (saved.isNotEmpty()) "Saved on Device" else "Library Music"
         music.playTrackList(
             items = pool.map { it.toTrackItem() },
-            startIndex = if (shuffle) -1 else 0,
+            startIndex = -1,
             sourceLabel = label,
             shuffleOn = shuffle,
         )
@@ -2178,11 +2182,15 @@ class AppModel(private val app: Application) {
         recentSearches.value = emptyList()
     }
 
-    fun openSearchFor(term: String, askRelays: Boolean = false) {
+    /** Searches for the song [track] by its artist and title. It only searches: the user picks what to play or save. */
+    fun findAnotherCopy(track: TrackItem) =
+        openSearchFor("${track.artist} ${track.title}".trim(), askRelays = true, scope = SearchScope.Music)
+
+    fun openSearchFor(term: String, askRelays: Boolean = false, scope: SearchScope? = null) {
         previewPlayer.stop()
         query.value = term
         recordRecentSearch(term)
-        searchScope.value = if (term.trim().startsWith("@")) SearchScope.Creators else scopeForSearchEntry()
+        searchScope.value = scope ?: if (term.trim().startsWith("@")) SearchScope.Creators else scopeForSearchEntry()
         currentRoom.value = Room.Search
         showMusicPlayer.value = false
         cinemaDetailItem.value = null
@@ -2780,11 +2788,11 @@ class AppModel(private val app: Application) {
         }.getOrNull()
         if (current != null) {
             if (current.key != entry.key) {
-                entries.value = entries.value.map {
-                    if (it.id == current.id && it.sha256 == current.sha256) current else it
-                }
+                entries.value = noDevice.shown(
+                    entries.value.map { if (it.id == current.id && it.sha256 == current.sha256) current else it },
+                )
             }
-            return current
+            return noDevice.shown(listOf(current)).single()
         }
         // Never hand a stale loopback URL from a previous app session to NativePlayer.
         return if (isLoopbackStreamUrl(entry.streamUrl) && status.value == null) {
@@ -3502,7 +3510,7 @@ class AppModel(private val app: Application) {
                     recordGlobalRadioPlayed(batch.first())
                     music.playTrackList(
                         items = batch,
-                        startIndex = 0,
+                        startIndex = -1,
                         sourceLabel = GLOBAL_RADIO_SOURCE_LABEL,
                         shuffleOn = false,
                     )
@@ -3844,7 +3852,7 @@ class AppModel(private val app: Application) {
         val out = radioTrackItemsFromSuggestions(radioPicks, streamSource = "Autoplay · Radio")
         // Offline fallback: continue seamlessly from unqueued tracks in the local library.
         if (out.isEmpty()) {
-            val libraryTracks = catalog.value.allTracks
+            val libraryTracks = catalog.value.reachableTracks
             if (libraryTracks.isNotEmpty()) {
                 val seedKey = seed.artist.takeIf { it.isNotBlank() }?.let(::libraryArtistKey)
                 val sameArtist = libraryTracks.filter { seedKey != null && libraryArtistKey(it.artist) == seedKey }
@@ -3981,7 +3989,7 @@ class AppModel(private val app: Application) {
                 var stationItems = radioTrackItemsFromSuggestions(picks, streamSource = label)
                 if (stationItems.isEmpty()) {
                     val topSeed = songsPool.firstOrNull { it.videoId.length == 11 }
-                    val localSeed = artistKey?.let { key -> catalog.value.allTracks.firstOrNull { libraryArtistKey(it.artist) == key } }
+                    val localSeed = artistKey?.let { key -> catalog.value.reachableTracks.firstOrNull { libraryArtistKey(it.artist) == key } }
                     val seedItem = topSeed?.let {
                         SavedSongRecord.fromYtmSong(it, fallbackArtist = cleanName)?.toPlayableTrackItem(catalog.value)
                     } ?: localSeed?.let { trackItemFromRow(it) }
@@ -3998,14 +4006,14 @@ class AppModel(private val app: Application) {
                     }
                 }
                 if (stationItems.isEmpty()) {
-                    val localArtistTracks = catalog.value.allTracks
+                    val localArtistTracks = catalog.value.reachableTracks
                         .filter { artistKey != null && libraryArtistKey(it.artist) == artistKey }
                         .shuffled()
                         .map { trackItemFromRow(it) }
                     stationItems = localArtistTracks
                 }
                 if (stationItems.isNotEmpty()) {
-                    music.playTrackList(stationItems, 0, label, shuffleOn = false)
+                    music.playTrackList(stationItems, -1, label, shuffleOn = false)
                     music.ensureAutoplayEnabled(refillNow = false)
                     notice.value = "Playing $label"
                 } else {
@@ -5952,6 +5960,11 @@ class AppModel(private val app: Application) {
     private val starts = Channel<Settings>(Channel.UNLIMITED)
     private val refreshes = Channel<Unit>(Channel.CONFLATED)
     private val lookups = RunningLookups()
+    private val noDevice = NoDeviceSongs()
+
+    /** Lists of the engine are numbered when they are asked for. One older than [newestList] that comes late is dropped. */
+    private var listsAsked = 0
+    private var newestList = 0
     private var lookupEnds: Job? = null
 
     init {
@@ -6192,14 +6205,35 @@ class AppModel(private val app: Application) {
         starts.trySend(settings.value)
         registerNetworkRecoveryCallback()
         registerScreenOffReceiver()
+        scope.launch {
+            combine(identity, accountSyncStatus, vaultStatus) { id, account, vault ->
+                Triple(id?.channel, account.accountKey, vault.locked)
+            }.distinctUntilChanged().drop(1).collect { clearNoDevice() }
+        }
+    }
+
+    private fun isOnline(): Boolean =
+        runCatching { app.getSystemService(ConnectivityManager::class.java)?.activeNetwork != null }.getOrDefault(true)
+
+    /** What a lookup found before the network, the account or the vault lock changed says nothing now. */
+    private fun clearNoDevice() {
+        newestList = listsAsked
+        refreshes.trySend(Unit)
+        music.clearNoDevice()
+        if (noDevice.clear()) publish(noDevice.shown(entries.value))
     }
 
     private fun registerNetworkRecoveryCallback() {
         runCatching {
             val cm = app.getSystemService(ConnectivityManager::class.java) ?: return
             cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onLost(network: Network) {
+                    scope.launch { clearNoDevice() }
+                }
+
                 override fun onAvailable(network: Network) {
                     scope.launch {
+                        clearNoDevice()
                         if (!status.value?.apiUrl.isNullOrBlank()) {
                             loopbackApi.resumeJobs()
                             refreshAcquireJobs()
@@ -6297,7 +6331,7 @@ class AppModel(private val app: Application) {
             resetCatalogShelvesForPrivacy()
         }
         syncLocalMetaConfig()
-        entries.value = emptyList()
+        publish(emptyList())
         navStack.value = listOf(Screen.Main)
         starts.trySend(clean)
     }
@@ -6641,7 +6675,7 @@ class AppModel(private val app: Application) {
                     // The worklet only parsed the link: no node is running, so start one, whatever was followed before.
                     if (status.value == null) starts.trySend(next)
                 }
-                res.entry?.let { entry ->
+                res.entry?.let { noDevice.shown(listOf(it)).single() }?.let { entry ->
                     val isAudioTrack = !entry.id.startsWith("imdb:") && (
                         entry.season != null ||
                             entry.music != null ||
@@ -13227,19 +13261,20 @@ class AppModel(private val app: Application) {
     /** Puts a list from the engine on screen. When a lookup in it is overdue, ends it and asks the engine again. */
     private fun showEntries(loaded: List<Entry>) {
         fun now() = android.os.SystemClock.elapsedRealtime()
-        fun publish(list: List<Entry>) {
-            entries.value = list
-            music.refreshEntries(list)
-        }
-        publish(lookups.read(loaded, now()))
+        publish(noDevice.read(lookups.read(loaded, now()), isOnline()))
         lookupEnds?.cancel()
         lookupEnds = scope.launch {
             while (true) {
                 delay(lookups.nextEndIn(now()) ?: break)
-                publish(lookups.ended(entries.value, now()))
+                publish(noDevice.shown(lookups.ended(entries.value, now())))
                 refreshes.trySend(Unit)
             }
         }
+    }
+
+    private fun publish(list: List<Entry>) {
+        entries.value = list
+        music.refreshEntries(list)
     }
 
     private suspend fun refresh() {
@@ -13251,6 +13286,7 @@ class AppModel(private val app: Application) {
             } else {
                 coroutineScope {
                     val epochBefore = vaultEpoch.get()
+                    val number = ++listsAsked
                     val st = async { worker.status() }
                     val en = async { worker.search() }
                     val id = async { runCatching { worker.identity(false) }.getOrNull() }
@@ -13258,7 +13294,10 @@ class AppModel(private val app: Application) {
                     val ac = async { runCatching { worker.accountSyncStatus() }.getOrNull() }
                     recordStatus(st.await())
                     val loaded = en.await()
-                    showEntries(loaded)
+                    if (number > newestList) {
+                        newestList = number
+                        showEntries(loaded)
+                    }
                     id.await()?.let { identity.value = it }
                     vt.await()?.let {
                         val effective = if (pendingVaultLock && !it.locked) it.copy(locked = true) else it

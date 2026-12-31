@@ -277,10 +277,10 @@ fun LikedSongsContent(
     }
 
     val libraryKeys = remember(catalog.allTracks) {
-        catalog.allTracks.map { it.entry.key }.toHashSet()
+        catalog.reachableTracks.map { it.entry.key }.toHashSet()
     }
     val librarySigs = remember(catalog.allTracks) {
-        catalog.allTracks.map { "${fold(it.artist)}|${fold(it.name)}" }.toHashSet()
+        catalog.reachableTracks.map { "${fold(it.artist)}|${fold(it.name)}" }.toHashSet()
     }
     fun isInLibrary(song: SavedSongRecord): Boolean {
         if (song.entryKey.isNotBlank() && song.entryKey in libraryKeys) return true
@@ -444,7 +444,7 @@ fun LikedSongsContent(
                                     onClick = {
                                         model.playSavedSongsList(
                                             songs = visibleSongs,
-                                            startIndex = 0,
+                                            startIndex = -1,
                                             sourceLabel = "Liked Songs",
                                             shuffleOn = false,
                                         )

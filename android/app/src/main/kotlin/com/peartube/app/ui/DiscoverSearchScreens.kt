@@ -3903,7 +3903,7 @@ fun SearchScreen(
     val hasLocalMusic = matchedArtist != null || matchedAlbums.isNotEmpty() || matchedTracks.isNotEmpty()
     val hasLibraryHits = hasLocalMusic || matchedFilms.isNotEmpty() || matchedClips.isNotEmpty()
     val ownedTrackSignatures = remember(catalog.allTracks) {
-        catalog.allTracks.map { "${fold(it.artist)}|${fold(it.name)}" }.toHashSet()
+        catalog.reachableTracks.map { "${fold(it.artist)}|${fold(it.name)}" }.toHashSet()
     }
     val musicCatalogMatch = rawYtmSearch.query.equals(activeQuery, ignoreCase = true)
     val musicResult = remember(rawYtmSearch, musicCatalogMatch, activeQuery) {
@@ -4991,7 +4991,7 @@ fun SearchScreen(
                                                                         if (list.isNotEmpty()) {
                                                                             model.music.playTrackList(
                                                                                 list,
-                                                                                0,
+                                                                                -1,
                                                                                 album.album.ifBlank { album.title },
                                                                                 shuffleOn = false,
                                                                             )
@@ -5757,7 +5757,7 @@ fun SearchScreen(
                                                             if (list.isNotEmpty()) {
                                                                 model.music.playTrackList(
                                                                     list,
-                                                                    0,
+                                                                    -1,
                                                                     album.album.ifBlank { album.title },
                                                                     shuffleOn = false,
                                                                 )

@@ -98,7 +98,17 @@ data class SavedSongRecord(
         } else {
             null
         }
-        val localMatch = byKey ?: bySig
+        val isLibraryRecord = entryKey.isNotBlank() &&
+            !entryKey.startsWith("ext:", ignoreCase = true) &&
+            !entryKey.startsWith("discover:", ignoreCase = true) &&
+            externalVideoId.isBlank() &&
+            externalStreamSource.isNullOrBlank()
+        // A song with no other source stays the library's own, so that Shuffle knows when no device has it.
+        val localMatch = byKey ?: bySig ?: if (isLibraryRecord) {
+            catalog.allTracks.firstOrNull { isListedSong(it.entry) && it.item.matches(entryKey) }
+        } else {
+            null
+        }
         if (localMatch != null) {
             return localMatch.toTrackItem().let { item ->
                 if (item.artUrl.isBlank() && artUrl.isNotBlank()) item.copy(artUrl = artUrl) else item
@@ -113,11 +123,6 @@ data class SavedSongRecord(
         val resolvedHue = if (seed != 0L) hue else (((resolvedSeed % 360L).toInt()) + 360) % 360
         // Preserve library-backed tracks when catalog hasn't hydrated yet instead of misrouting them
         // to an external YouTube search.
-        val isLibraryRecord = entryKey.isNotBlank() &&
-            !entryKey.startsWith("ext:", ignoreCase = true) &&
-            !entryKey.startsWith("discover:", ignoreCase = true) &&
-            externalVideoId.isBlank() &&
-            externalStreamSource.isNullOrBlank()
         val entry = Entry(
             key = resolvedKey,
             id = if (isLibraryRecord) "" else resolvedKey,

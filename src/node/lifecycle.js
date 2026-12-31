@@ -54,7 +54,11 @@ export function createLifecycle(ctx) {
       ctx.magnetIndex.suspend()
       await ctx.account.suspend()
       await ctx.blobs.suspend?.()
-      await ctx.net.swarm.suspend()
+      const { swarm } = ctx.net
+      await swarm.suspend()
+      // Hyperswarm ends its suspend with an empty queue, but the peers of the old one stay marked as queued. It would
+      // never dial or forget them again. A private swarm has no `peers`.
+      for (const info of swarm.peers?.values() ?? []) info.queued = false
     })
 
   const resume = () =>

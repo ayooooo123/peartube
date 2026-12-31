@@ -81,10 +81,10 @@ internal fun buildQuickPickTracks(
 ): List<QuickPickTrack> {
     val result = mutableListOf<QuickPickTrack>()
     val seen = HashSet<String>()
-    val librarySigs = catalog.allTracks.map { "${fold(it.artist)}|${fold(it.name)}" }.toHashSet()
+    val librarySigs = catalog.reachableTracks.map { "${fold(it.artist)}|${fold(it.name)}" }.toHashSet()
 
-    if (selectedMood == "featured" && catalog.allTracks.isNotEmpty()) {
-        for (row in catalog.allTracks.take(4)) {
+    if (selectedMood == "featured") {
+        for (row in catalog.reachableTracks.take(4)) {
             val rec = SavedSongRecord.fromTrackRow(row) ?: continue
             if (seen.add(rec.id)) {
                 result.add(QuickPickTrack(record = rec, sourceLabel = "Library", inLibrary = true))
@@ -100,8 +100,8 @@ internal fun buildQuickPickTracks(
         result.add(QuickPickTrack(record = rec, sourceLabel = "Discover", inLibrary = inLib))
     }
 
-    if (result.size < 8 && catalog.allTracks.isNotEmpty()) {
-        for (row in catalog.allTracks) {
+    if (result.size < 8) {
+        for (row in catalog.reachableTracks) {
             if (result.size >= 12) break
             val rec = SavedSongRecord.fromTrackRow(row) ?: continue
             if (seen.add(rec.id)) {

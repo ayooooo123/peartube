@@ -25,11 +25,16 @@ fun listenTrackRows(
     return if (savedOnly) rows.filter { isSaved(it.entry) } else rows
 }
 
+/** False when no device has any song of this album. */
+fun LibraryTile.isReachable(): Boolean = items.any { !noDeviceHasIt(it.entry) }
+
 /**
  * What Shuffle all plays from the [listed] rows: every track that can play, whether it is on this phone or
- * streams from a peer. Locked and unavailable tracks drop out.
+ * streams from a peer. Locked and unavailable tracks drop out. When no device has any of them, the pool keeps
+ * them, so that the player can say so.
  */
-fun shuffleAllPool(listed: List<TrackRow>): List<TrackRow> = listed.filter { isPlayableMusicEntry(it.entry) }
+fun shuffleAllPool(listed: List<TrackRow>): List<TrackRow> =
+    listed.filter { isPlayableMusicEntry(it.entry) }.ifEmpty { listed.filter { isListedSong(it.entry) } }
 
 /**
  * The Albums and Artists grids with Saved on device on: every album that has at least one saved track. Each tile
@@ -45,7 +50,7 @@ fun suggestedAlbumsNotOwned(
     suggestions: List<SuggestedAlbum>,
     limit: Int = 12,
 ): List<SuggestedAlbum> {
-    val ownedSigs = owned.mapTo(HashSet()) { "${fold(it.artist)}|${fold(it.album.ifBlank { it.title })}" }
+    val ownedSigs = owned.filter { it.isReachable() }.mapTo(HashSet()) { "${fold(it.artist)}|${fold(it.album.ifBlank { it.title })}" }
     return suggestions.filter { "${fold(it.artist)}|${fold(it.title)}" !in ownedSigs }.take(limit)
 }
 

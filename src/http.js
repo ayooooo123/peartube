@@ -359,7 +359,10 @@ export function createApi(state) {
   }
   // Every stream URL the API hands out goes through /v1/blob on the address the client reached: one port for
   // the relay, and clients that admit private addresses only for their configured add-on (MediaStorm) can play.
-  const viaApi = (req, e) =>
+  const viaApi = (req, e) => withStream(req, unstamped(e))
+  // When this device last looked a file up stays on it, like the live stream health.
+  const unstamped = ({ lookedUpAt: _lookedUpAt, ...e }) => e
+  const withStream = (req, e) =>
     req.headers.host && state.node?.blobServer && e.streamUrl
       ? {
           ...e,
@@ -867,7 +870,8 @@ export function createApi(state) {
       return {
         media,
         mediaDeferred: !readable,
-        ...(trusted ? { health: n.entryHealth(entry) } : {})
+        // `lookupStartedAt` stays on the device, as `lookedUpAt` does; JSON leaves an undefined field out.
+        ...(trusted ? { health: { ...n.entryHealth(entry), lookupStartedAt: undefined } } : {})
       }
     }
     // One entry by `key`, every track of an album by `seriesKey`, or a list of `ids`, in one request (owner only:
@@ -945,7 +949,7 @@ export function createApi(state) {
         await state.onMetaSourcesChanged?.(n.meta?.listSources?.() || [])
         srv.notify('update')
       }
-      return res
+      return res.entry ? { ...res, entry: unstamped(res.entry) } : res
     }
     if (req.method === 'POST' && path === '/v1/cache/clear') {
       const n = requireNode(node)

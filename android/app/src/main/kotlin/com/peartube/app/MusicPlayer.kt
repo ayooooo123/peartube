@@ -282,6 +282,8 @@ data class QueueStep(
     val openTrack: TrackItem? = null,
     val seekToMs: Long? = null,
     val reachedEnd: Boolean = false,
+    /** There were songs to choose from, and no device has any of them. */
+    val noneLeft: Boolean = false,
 )
 
 /**
@@ -307,6 +309,28 @@ object MusicQueue {
             externalStreamSource = resolved.externalStreamSource ?: existing.externalStreamSource,
         )
 
+    /**
+     * Opens the first song at [places] that a device may have. Every start goes through here, except a tap on a
+     * song: that is [jumpTo], and it opens its song in any case.
+     */
+    private fun openFirst(state: MusicState, places: Iterable<Int>, nowMs: Long): QueueStep {
+        val place = places.firstOrNull { !noDeviceHasIt(state.queue[state.order[it]].entry) }
+        if (place != null) return jumpTo(state, place, nowMs)
+        val noneLeft = places.any()
+        return QueueStep(
+            state = state.copy(
+                playing = false,
+                buffering = false,
+                finished = true,
+                error = if (noneLeft) NONE_LEFT else state.error,
+                updatedAt = nowMs,
+            ),
+            reachedEnd = true,
+            noneLeft = noneLeft,
+        )
+    }
+
+    /** [startIndex] is the song that the user tapped, or -1 when the user started the whole list. */
     fun playList(
         state: MusicState,
         items: List<TrackItem>,
@@ -320,55 +344,24 @@ object MusicQueue {
         if (items.isEmpty()) {
             return QueueStep(state.copy(shuffle = nextShuffle))
         }
-        val order: List<Int>
-        val index: Int
-        if (nextShuffle && startIndex < 0) {
-            order = items.indices.toList().shuffled(random)
-            index = 0
-        } else {
-            val clamped = startIndex.coerceIn(0, items.lastIndex)
-            if (nextShuffle) {
-                val head = (0..clamped).toList()
-                val tail = ((clamped + 1)..items.lastIndex).toList().shuffled(random)
-                order = head + tail
-                index = clamped
-            } else {
-                order = items.indices.toList()
-                index = clamped
-            }
-        }
-        val track = items[order[index]]
-        val nextState = state.copy(
+        val tapped = startIndex.coerceAtMost(items.lastIndex)
+        val inOrder = items.indices.toList()
+        val listed = state.copy(
             queue = items,
-            order = order,
-            index = index,
+            order = if (nextShuffle) inOrder.take(tapped + 1) + inOrder.drop(tapped + 1).shuffled(random) else inOrder,
             sourceLabel = sourceLabel,
             shuffle = nextShuffle,
-            pausedForVideo = false,
-            finished = false,
-            positionMs = 0L,
-            durationMs = null,
-            playing = true,
-            buffering = true,
-            error = null,
             audioCodec = null,
             audioOutput = null,
-            updatedAt = nowMs,
         )
-        return QueueStep(state = nextState, openTrack = track)
+        return if (tapped < 0) openFirst(listed, inOrder, nowMs) else jumpTo(listed, tapped, nowMs)
     }
 
     fun playNext(
         state: MusicState,
         items: List<TrackItem>,
-        sourceLabel: String = state.sourceLabel,
         nowMs: Long = System.currentTimeMillis(),
-        random: Random = Random.Default,
     ): QueueStep {
-        if (items.isEmpty()) return QueueStep(state)
-        if (!state.hasQueue) {
-            return playList(state, items, 0, sourceLabel.ifBlank { items.first().album }, state.shuffle, nowMs, random)
-        }
         val base = state.queue.size
         val nextQueue = state.queue + items
         val addedIndices = (base until base + items.size).toList()
@@ -380,14 +373,8 @@ object MusicQueue {
     fun playLast(
         state: MusicState,
         items: List<TrackItem>,
-        sourceLabel: String = state.sourceLabel,
         nowMs: Long = System.currentTimeMillis(),
-        random: Random = Random.Default,
     ): QueueStep {
-        if (items.isEmpty()) return QueueStep(state)
-        if (!state.hasQueue) {
-            return playList(state, items, 0, sourceLabel.ifBlank { items.first().album }, state.shuffle, nowMs, random)
-        }
         val base = state.queue.size
         val nextQueue = state.queue + items
         val addedIndices = (base until base + items.size).toList()
@@ -508,51 +495,16 @@ object MusicQueue {
         nowMs: Long = System.currentTimeMillis(),
     ): QueueStep {
         if (!state.hasQueue) return QueueStep(state)
-        if (!userTriggered && state.repeat == RepeatMode.One) {
-            return QueueStep(
-                state = state.copy(pausedForVideo = false, finished = false, positionMs = 0L, playing = true, error = null, updatedAt = nowMs),
-                openTrack = state.currentTrack,
-            )
+        val ahead = state.index + 1..state.order.lastIndex
+        val places: Iterable<Int> = when {
+            // A song that repeats gives way to the songs after it once no device has it.
+            !userTriggered && state.repeat == RepeatMode.One -> listOf(state.index) + ahead
+            state.repeat != RepeatMode.All -> ahead
+            // Next never comes back to the song that plays, unless it is the only one.
+            userTriggered && state.order.size > 1 -> ahead + (0 until state.index)
+            else -> ahead + (0..state.index)
         }
-        val nextIndex = state.index + 1
-        if (nextIndex < state.order.size) {
-            val track = state.queue[state.order[nextIndex]]
-            return QueueStep(
-                state = state.copy(
-                    index = nextIndex,
-                    pausedForVideo = false,
-                    finished = false,
-                    positionMs = 0L,
-                    durationMs = null,
-                    playing = true,
-                    buffering = true,
-                    error = null,
-                    updatedAt = nowMs,
-                ),
-                openTrack = track,
-            )
-        }
-        if (state.repeat == RepeatMode.All) {
-            val track = state.queue[state.order[0]]
-            return QueueStep(
-                state = state.copy(
-                    index = 0,
-                    pausedForVideo = false,
-                    finished = false,
-                    positionMs = 0L,
-                    durationMs = null,
-                    playing = true,
-                    buffering = true,
-                    error = null,
-                    updatedAt = nowMs,
-                ),
-                openTrack = track,
-            )
-        }
-        return QueueStep(
-            state = state.copy(playing = false, buffering = false, finished = true, updatedAt = nowMs),
-            reachedEnd = true,
-        )
+        return openFirst(state, places, nowMs)
     }
 
     fun previous(
@@ -560,35 +512,15 @@ object MusicQueue {
         nowMs: Long = System.currentTimeMillis(),
     ): QueueStep {
         if (!state.hasQueue) return QueueStep(state)
-        if (state.positionMs > 3_000L) {
+        val before = state.index - 1 downTo 0
+        val places = if (state.repeat == RepeatMode.All) before + (state.order.lastIndex downTo state.index + 1) else before
+        if (state.positionMs > 3_000L || places.none()) {
             return QueueStep(
                 state = state.copy(positionMs = 0L, pausedForVideo = false, finished = false, updatedAt = nowMs),
                 seekToMs = 0L,
             )
         }
-        val prevIndex = when {
-            state.index > 0 -> state.index - 1
-            state.repeat == RepeatMode.All -> state.order.lastIndex
-            else -> return QueueStep(
-                state = state.copy(positionMs = 0L, pausedForVideo = false, finished = false, updatedAt = nowMs),
-                seekToMs = 0L,
-            )
-        }
-        val track = state.queue[state.order[prevIndex]]
-        return QueueStep(
-            state = state.copy(
-                index = prevIndex,
-                pausedForVideo = false,
-                finished = false,
-                positionMs = 0L,
-                durationMs = null,
-                playing = true,
-                buffering = true,
-                error = null,
-                updatedAt = nowMs,
-            ),
-            openTrack = track,
-        )
+        return openFirst(state, places, nowMs)
     }
 
     fun jumpTo(
@@ -649,20 +581,17 @@ object MusicQueue {
             )
             else -> {
                 val nextIdx = orderIndex.coerceAtMost(nextOrder.lastIndex)
-                val nextTrack = state.queue[nextOrder[nextIdx]]
-                QueueStep(
-                    state = state.copy(
-                        order = nextOrder,
-                        index = nextIdx,
-                        finished = false,
-                        positionMs = 0L,
-                        durationMs = null,
-                        buffering = state.playing,
-                        error = null,
-                        updatedAt = nowMs,
-                    ),
-                    openTrack = if (state.playing) nextTrack else null,
+                val moved = state.copy(
+                    order = nextOrder,
+                    index = nextIdx,
+                    finished = false,
+                    positionMs = 0L,
+                    durationMs = null,
+                    buffering = false,
+                    error = null,
+                    updatedAt = nowMs,
                 )
+                if (state.playing) openFirst(moved, nextIdx..nextOrder.lastIndex, nowMs) else QueueStep(moved)
             }
         }
     }
@@ -751,7 +680,7 @@ object MusicQueue {
         var idx = state.index + 1
         while (idx < state.order.size && out.size < count) {
             val item = state.queue.getOrNull(state.order[idx])
-            if (item != null && seen.add(item.key)) {
+            if (item != null && !noDeviceHasIt(item.entry) && seen.add(item.key)) {
                 out.add(item)
             }
             idx++
@@ -760,7 +689,7 @@ object MusicQueue {
             var wrap = 0
             while (wrap < state.index && out.size < count) {
                 val item = state.queue.getOrNull(state.order[wrap])
-                if (item != null && seen.add(item.key)) {
+                if (item != null && !noDeviceHasIt(item.entry) && seen.add(item.key)) {
                     out.add(item)
                 }
                 wrap++
@@ -1098,11 +1027,29 @@ internal class MusicStateStore @JvmOverloads constructor(file: File, private val
     }
 }
 
-/** Why the library song [entry] stopped, in words for the screen. */
-internal fun songFailureText(failure: IpcByteSource.Failure, entry: Entry): String = when {
+internal const val NONE_LEFT = "No device has the songs left in this queue right now"
+internal const val NONE_HERE = "No device has these songs right now"
+
+/** The songs in the engine's newest list. */
+private class NewestList(entries: List<Entry>) {
+    private val byKey = entries.associateBy { it.key }
+
+    /** By id and content: the engine lists each file once, under the key of the copy it prefers now. */
+    private val byFile by lazy {
+        entries.filter { it.id.isNotBlank() && it.sha256.isNotBlank() }.associateBy { "${it.id}|${it.sha256}" }
+    }
+
+    /** [song] as the list has it now, also when it is under another key. */
+    fun find(song: Entry): Entry? = byKey[song.key] ?: byFile["${song.id}|${song.sha256}"]
+}
+
+/** Why the library song [entry] stopped, in words for the screen. Only a finished lookup reads as "nobody has it". */
+internal fun songFailureText(failure: IpcByteSource.Failure, entry: Entry, online: Boolean): String = when {
     !failure.timedOut -> "Could not read this song: ${failure.reason.ifBlank { "unknown error" }}"
     entry.local || (entry.size > 0L && entry.cachedBytes >= entry.size) ->
         "This phone has the song but could not read it in time"
+    !online -> "You are offline. Could not check which device has this song"
+    !noDeviceHasIt(entry) -> "Could not read this song in time"
     isDownloading(entry) -> "Still downloading, and no device that has it answered"
     entry.cachedBytes > 0L -> "Only partly on this phone, and no device that has the rest answered"
     else -> "Not on this phone, and no device that has it answered"
@@ -1127,6 +1074,11 @@ class MusicPlayerController(
     private val audioCache: AudioStreamCache = AudioStreamCache(File(context.cacheDir, "music-queue-cache")),
     private val vaultConfigured: () -> Boolean = { false },
     private val vaultLocked: () -> Boolean = { false },
+    private val online: () -> Boolean = { true },
+    /** Asks the engine for its list again, when it can know more about the song on screen than the app. */
+    private val refreshLibrary: () -> Unit = {},
+    /** Shows a message; null takes [NONE_LEFT] away again. */
+    private val onNotice: (String?) -> Unit = {},
 ) {
     private val stateStore = MusicStateStore(File(dataDir, "music-state.json"), vaultConfigured)
     private val _state = MutableStateFlow(stateStore.load())
@@ -1137,9 +1089,18 @@ class MusicPlayerController(
 
     /** Where the open library track's bytes come from, and its catalog entry; null for a URL or no track. */
     private var openedSource: Pair<IpcByteSource, Entry>? = null
+
+    /** The library on screen. A screen can hand over songs as they were when it opened. */
+    private var library = NewestList(emptyList())
+
+    /** Says why the read of the current song failed, from what the engine's list says about the song. */
+    private var whyItFailed: ((Entry) -> String)? = null
     private var openJob: Job? = null
     private var pollJob: Job? = null
     private var autoplayJob: Job? = null
+
+    /** The next song opens once [autoplayJob] has found more. Pause, or any song that opens first, ends this. */
+    private var goOnAfterRefill = false
     private var prefetchJob: Job? = null
     private var lastPrefetchSignature: String = ""
     private var pinnedCacheKeys: Set<String> = emptySet()
@@ -1193,23 +1154,36 @@ class MusicPlayerController(
         persist(restored, notifyRemote = false)
     }
 
+    private fun asInLibrary(items: List<TrackItem>): List<TrackItem> =
+        items.map { item -> if (item.isExternalStream) item else library.find(item.entry)?.let { item.copy(entry = it) } ?: item }
+
+    /**
+     * [startIndex] is the song that the user tapped, or -1 when the user started the whole list. Without [isTap] it is
+     * only the song to start at.
+     */
     fun playTrackList(
         items: List<TrackItem>,
         startIndex: Int = 0,
         sourceLabel: String = "",
         shuffleOn: Boolean? = null,
+        isTap: Boolean = startIndex >= 0,
     ) {
         if (items.isEmpty()) return
+        val step = MusicQueue.playList(_state.value, asInLibrary(items), startIndex, sourceLabel, shuffleOn, random = shuffleRandom)
+        // A list that can play nothing leaves the music and the queue as they are.
+        if (step.noneLeft) {
+            onNotice(NONE_HERE)
+            return
+        }
         pendingRemoteState = null
         autoplayJob?.cancel()
         lastAutoplaySeedKey = null
         onStartingMusic()
         failedInARow = 0
-        val step = MusicQueue.playList(_state.value, items, startIndex, sourceLabel, shuffleOn, random = shuffleRandom)
         _state.value = step.state.copy(autoplayLoading = false)
         persist(step.state)
         if (step.openTrack != null) {
-            val isExplicitTrackPick = sourceLabel != GLOBAL_RADIO_SOURCE_LABEL && startIndex >= 0
+            val isExplicitTrackPick = sourceLabel != GLOBAL_RADIO_SOURCE_LABEL && isTap
             openAndPlay(
                 track = step.openTrack,
                 seekMs = 0L,
@@ -1222,26 +1196,76 @@ class MusicPlayerController(
         maybeRefillAutoplay()
     }
 
-    fun playNext(items: List<TrackItem>, sourceLabel: String = "") {
-        if (items.isEmpty()) return
-        val wasEmpty = !_state.value.hasQueue
-        if (wasEmpty) onStartingMusic()
-        val step = MusicQueue.playNext(_state.value, items, sourceLabel)
-        _state.value = step.state
-        persist(step.state)
-        step.openTrack?.let { openAndPlay(it, seekMs = 0L) }
+    /** False, with a notice, when no device has any of the [items]. */
+    fun playNext(items: List<TrackItem>, sourceLabel: String = ""): Boolean =
+        enqueue(items, sourceLabel) { state, songs -> MusicQueue.playNext(state, songs) }
+
+    fun playLast(items: List<TrackItem>, sourceLabel: String = "") =
+        enqueue(items, sourceLabel) { state, songs -> MusicQueue.playLast(state, songs) }
+
+    private fun enqueue(
+        items: List<TrackItem>,
+        sourceLabel: String,
+        add: (MusicState, List<TrackItem>) -> QueueStep,
+    ): Boolean {
+        if (items.isEmpty()) return false
+        val songs = asInLibrary(items)
+        if (!_state.value.hasQueue) {
+            // Shuffle mixes only the songs after the first one that a device may have.
+            val first = songs.indexOfFirst { !noDeviceHasIt(it.entry) }
+            playTrackList(songs, first, sourceLabel.ifBlank { items.first().album }, isTap = false)
+            return _state.value.hasQueue
+        }
+        showAdded(add(_state.value, songs).state)
+        val canPlay = songs.any { !noDeviceHasIt(it.entry) }
+        if (!canPlay) onNotice(NONE_HERE)
+        return canPlay
+    }
+
+    /** Shows the queue of [after]. The message that no song is left ends when a device may have an added one. */
+    private fun showAdded(after: MusicState) {
+        val before = _state.value
+        val anyLeft = after.queue.drop(before.queue.size).any { !noDeviceHasIt(it.entry) }
+        if (anyLeft) onNotice(null)
+        val next = if (anyLeft && after.error == NONE_LEFT) after.copy(error = null) else after
+        _state.value = next
+        persist(next)
         schedulePrefetchUpcoming()
     }
 
-    fun playLast(items: List<TrackItem>, sourceLabel: String = "") {
-        if (items.isEmpty()) return
-        val wasEmpty = !_state.value.hasQueue
-        if (wasEmpty) onStartingMusic()
-        val step = MusicQueue.playLast(_state.value, items, sourceLabel)
+    /**
+     * Goes on with [step]. When the user asked for it and no device has any song to go on with, the open song stays
+     * as it is; a queue that has nothing open stops and says why.
+     */
+    private fun advance(step: QueueStep, byUser: Boolean) {
+        if (byUser && step.noneLeft && isSongOpen() && _state.value.error == null) {
+            onNotice(NONE_LEFT)
+            return
+        }
         _state.value = step.state
         persist(step.state)
-        step.openTrack?.let { openAndPlay(it, seekMs = 0L) }
-        schedulePrefetchUpcoming()
+        if (step.openTrack != null) {
+            if (byUser) onStartingMusic()
+            openAndPlay(step.openTrack, seekMs = 0L)
+            schedulePrefetchUpcoming()
+            maybeRefillAutoplay()
+        } else if (step.reachedEnd) {
+            closeHandle()
+            onPlaybackActiveChanged(false)
+        }
+    }
+
+    /** A song that ended keeps its handle, but nothing polls it any more. */
+    private fun isSongOpen() = pollJob?.isActive == true || openJob?.isActive == true
+
+    /**
+     * The search for more songs was called off. When a song had ended and the player waited for the search, the queue
+     * now ends as it does without autoplay.
+     */
+    private fun endRefillWait() {
+        val waited = goOnAfterRefill && _state.value.playing && !isSongOpen()
+        goOnAfterRefill = false
+        if (waited) advance(MusicQueue.next(_state.value, userTriggered = false), byUser = false)
     }
 
     fun togglePlayPause() {
@@ -1250,6 +1274,7 @@ class MusicPlayerController(
     }
 
     fun pause() {
+        goOnAfterRefill = false
         val cur = _state.value
         if (!cur.hasQueue || !cur.playing) return
         val h = handle
@@ -1297,56 +1322,30 @@ class MusicPlayerController(
                 onTrackFeedback(curTrack, TrackFeedbackKind.Completed)
             }
         }
-        val step = MusicQueue.next(_state.value, userTriggered = true)
-        if (step.openTrack != null) {
-            _state.value = step.state
-            persist(step.state)
-            onStartingMusic()
-            openAndPlay(step.openTrack, seekMs = 0L)
-            schedulePrefetchUpcoming()
-            maybeRefillAutoplay()
-        } else if (step.reachedEnd) {
-            if (_state.value.autoplay && _state.value.hasQueue) {
-                maybeRefillAutoplay(advanceWhenReady = true, force = true)
-            } else {
-                _state.value = step.state
-                persist(step.state)
-                closeHandle()
-                onPlaybackActiveChanged(false)
-            }
+        // The feedback above can take songs out of the queue.
+        val cur = _state.value
+        val step = MusicQueue.next(cur, userTriggered = true)
+        if (step.reachedEnd && cur.autoplay && cur.repeat != RepeatMode.All) {
+            maybeRefillAutoplay(advanceWhenReady = true, force = true, byUser = true)
+        } else {
+            advance(step, byUser = true)
         }
     }
 
     fun previous() {
         val step = MusicQueue.previous(_state.value)
-        _state.value = step.state
-        persist(step.state)
-        when {
-            step.openTrack != null -> {
-                onStartingMusic()
-                openAndPlay(step.openTrack, seekMs = 0L)
-                schedulePrefetchUpcoming()
-            }
-            step.seekToMs != null -> seekTo(step.seekToMs)
-        }
+        advance(step, byUser = true)
+        step.seekToMs?.let(::seekTo)
     }
 
-    fun jumpTo(orderIndex: Int) {
-        val step = MusicQueue.jumpTo(_state.value, orderIndex)
-        _state.value = step.state
-        persist(step.state)
-        step.openTrack?.let {
-            onStartingMusic()
-            openAndPlay(it, seekMs = 0L)
-            schedulePrefetchUpcoming()
-            maybeRefillAutoplay()
-        }
-    }
+    /** The user tapped the song at [orderIndex] in the queue. */
+    fun jumpTo(orderIndex: Int) = advance(MusicQueue.jumpTo(_state.value, orderIndex), byUser = true)
 
     /** Moves to the track at [orderIndex] and [ms] in it without playing: the next play starts there. */
     fun placeAt(orderIndex: Int, ms: Long) {
         val step = MusicQueue.jumpTo(_state.value, orderIndex)
         if (step.openTrack == null) return
+        goOnAfterRefill = false
         closeHandle()
         val placed = step.state.copy(positionMs = ms.coerceAtLeast(0L), playing = false, buffering = false)
         _state.value = placed
@@ -1395,6 +1394,7 @@ class MusicPlayerController(
         } else {
             autoplayJob?.cancel()
             autoplayJob = null
+            endRefillWait()
         }
     }
 
@@ -1448,6 +1448,7 @@ class MusicPlayerController(
         val next = MusicQueue.clearUpNext(_state.value).copy(autoplayLoading = false)
         _state.value = next
         persist(next)
+        endRefillWait()
     }
 
     /**
@@ -1484,10 +1485,7 @@ class MusicPlayerController(
         val cur = _state.value
         if (!cur.hasQueue || cur.sourceLabel != expectedSourceLabel) return
         val merged = MusicQueue.mergeIntoUpNext(cur, tracks)
-        if (merged == cur) return
-        _state.value = merged
-        persist(merged)
-        schedulePrefetchUpcoming()
+        if (merged != cur) showAdded(merged)
     }
 
     /**
@@ -1549,6 +1547,7 @@ class MusicPlayerController(
 
     /** Rule 3: Music waits for a video. Pauses audio, retains track, position, and queue. */
     fun pauseForVideo() {
+        goOnAfterRefill = false
         val cur = _state.value
         if (!cur.hasQueue) return
         val wasActive = cur.playing || handle != 0L || openJob?.isActive == true
@@ -1581,6 +1580,7 @@ class MusicPlayerController(
     }
 
     private fun parkForVault() {
+        goOnAfterRefill = false
         val cur = _state.value
         if (!cur.playing && !cur.buffering && handle == 0L) return
         openJob?.cancel()
@@ -1624,6 +1624,7 @@ class MusicPlayerController(
     }
 
     fun stopMusic() {
+        goOnAfterRefill = false
         pendingRemoteState = null
         openJob?.cancel()
         openJob = null
@@ -1643,6 +1644,7 @@ class MusicPlayerController(
 
     /** Updates entry metadata/streamUrls when fresh catalog entries arrive from the worker. */
     fun refreshEntries(entries: List<Entry>) {
+        library = NewestList(entries)
         val pending = pendingRemoteState
         if (pending != null && entries.isNotEmpty()) {
             if (_state.value.playing || pending.updatedAt <= _state.value.updatedAt) {
@@ -1653,19 +1655,10 @@ class MusicPlayerController(
         }
         val cur = _state.value
         if (cur.queue.isEmpty() || entries.isEmpty()) return
-        val byKey = entries.associateBy { it.key }
-        val byIdHash = entries
-            .filter { it.id.isNotBlank() && it.sha256.isNotBlank() }
-            .associateBy { "${it.id}|${it.sha256}" }
         var changed = false
         val updatedQueue = cur.queue.map { item ->
             if (item.isExternalStream) return@map item
-            val fresh = byKey[item.key]
-                ?: if (item.entry.id.isNotBlank() && item.entry.sha256.isNotBlank()) {
-                    byIdHash["${item.entry.id}|${item.entry.sha256}"]
-                } else {
-                    null
-                }
+            val fresh = library.find(item.entry)
             if (fresh != null && fresh != item.entry) {
                 changed = true
                 item.copy(entry = fresh)
@@ -1673,7 +1666,7 @@ class MusicPlayerController(
                 item
             }
         }
-        val updated = if (changed) cur.copy(queue = updatedQueue) else cur
+        val updated = if (changed) withFreshReason(cur, cur.copy(queue = updatedQueue)) else cur
         // A locked vault's list proves nothing about what was deleted.
         val reconciled = if (vaultLocked()) {
             updated
@@ -1690,6 +1683,26 @@ class MusicPlayerController(
                 onPlaybackActiveChanged(false)
             }
         }
+    }
+
+    /** What earlier lookups found no longer counts, also for queued songs that the newest list does not hold. */
+    fun clearNoDevice() {
+        val cur = _state.value
+        if (cur.queue.none { noDeviceHasIt(it.entry) }) return
+        val queue = cur.queue.map { if (noDeviceHasIt(it.entry)) it.copy(entry = it.entry.copy(swarmState = "idle")) else it }
+        _state.value = withFreshReason(cur, cur.copy(queue = queue))
+    }
+
+    /** [after], where the text on screen says what the fresh entries say. */
+    private fun withFreshReason(before: MusicState, after: MusicState): MusicState {
+        if (before.queue.indices.any { noDeviceHasIt(before.queue[it].entry) && !noDeviceHasIt(after.queue[it].entry) }) {
+            onNotice(null)
+            if (before.error == NONE_LEFT) return after.copy(error = null)
+        }
+        val why = whyItFailed ?: return after
+        val old = before.currentTrack?.entry ?: return after
+        val fresh = after.currentTrack?.entry ?: return after
+        return if (before.error == why(old)) after.copy(error = why(fresh)) else after
     }
 
     /** Enriches a queued streaming track with resolved album, artist, artUrl, or track number. */
@@ -1748,6 +1761,7 @@ class MusicPlayerController(
     private fun maybeRefillAutoplay(
         advanceWhenReady: Boolean = false,
         force: Boolean = false,
+        byUser: Boolean = false,
     ) {
         val cur = _state.value
         if (!cur.autoplay || !cur.hasQueue) return
@@ -1762,38 +1776,25 @@ class MusicPlayerController(
         autoplayJob?.cancel()
         lastAutoplaySeedKey = seed.key
         val existingIds = cur.queue.mapNotNull { it.externalVideoId.takeIf { id -> id.isNotBlank() } }.toSet()
+        goOnAfterRefill = advanceWhenReady
         _state.value = _state.value.copy(autoplayLoading = true)
         autoplayJob = scope.launch {
             val fetched = try {
                 fetchAutoplayTracks(seed, existingIds)
             } catch (e: Exception) {
-                if (e is CancellationException) throw e
+                // A search that gave up by itself, such as at a time limit, found nothing.
+                ensureActive()
                 emptyList()
             }
             withContext(Dispatchers.Main.immediate + NonCancellable) {
                 val latest = _state.value
                 if (!latest.hasQueue || !latest.autoplay) {
                     _state.value = latest.copy(autoplayLoading = false)
+                    endRefillWait()
                     return@withContext
                 }
-                val appended = MusicQueue.appendAutoplay(latest, fetched).copy(autoplayLoading = false)
-                _state.value = appended
-                persist(appended)
-                schedulePrefetchUpcoming()
-                if (advanceWhenReady) {
-                    val step = MusicQueue.next(appended, userTriggered = false)
-                    _state.value = step.state
-                    persist(step.state)
-                    if (step.openTrack != null) {
-                        onStartingMusic()
-                        openAndPlay(step.openTrack, seekMs = 0L)
-                        schedulePrefetchUpcoming()
-                        maybeRefillAutoplay()
-                    } else {
-                        closeHandle()
-                        onPlaybackActiveChanged(false)
-                    }
-                }
+                showAdded(MusicQueue.appendAutoplay(latest, asInLibrary(fetched)).copy(autoplayLoading = false))
+                if (goOnAfterRefill) advance(MusicQueue.next(_state.value, userTriggered = byUser), byUser)
             }
         }
     }
@@ -1833,9 +1834,9 @@ class MusicPlayerController(
             delay(PREFETCH_DELAY_MS)
             for (nextTrack in upcoming) {
                 if (!nextTrack.isExternalStream) {
-                    if (!isSaved(nextTrack.entry)) {
-                        runCatching { prefetchLibraryTrack(nextTrack.entry) }
-                    }
+                    // The list can say more about the song than when this was planned.
+                    val entry = _state.value.queue.firstOrNull { it.key == nextTrack.key }?.entry ?: continue
+                    if (!isSaved(entry) && !noDeviceHasIt(entry)) runCatching { prefetchLibraryTrack(entry) }
                     continue
                 }
                 val cacheKey = AudioStreamCache.cacheKeyFor(nextTrack)
@@ -1926,7 +1927,7 @@ class MusicPlayerController(
         }
         // As a user's Next: Repeat one must not open the failed track again.
         val step = MusicQueue.next(cur, userTriggered = true)
-        val track = step.openTrack ?: return false
+        val track = step.openTrack?.takeIf { it.key != cur.currentTrack?.key } ?: return false
         failedInARow++
         _state.value = step.state
         persist(step.state)
@@ -1942,9 +1943,11 @@ class MusicPlayerController(
         isInitialStart: Boolean = false,
         isUserSelectedTrack: Boolean = false,
     ) {
+        goOnAfterRefill = false
         openJob?.cancel()
         pollJob?.cancel()
         closeHandle()
+        whyItFailed = null
         pendingSeekMs = seekMs.takeIf { it > 0L }
         if (track.needsVault && vaultLocked()) {
             parkForVault()
@@ -2320,23 +2323,14 @@ class MusicPlayerController(
                     if (ps.ended) {
                         cur.currentTrack?.let { onTrackFeedback(it, TrackFeedbackKind.Completed) }
                         val step = MusicQueue.next(cur, userTriggered = false)
-                        if (step.openTrack != null) {
-                            // Transition directly into playing+buffering for the next track so the
-                            // foreground service wake lock and worklet stay continuously held across
-                            // screen-locked track changes.
-                            _state.value = step.state
-                            persist(step.state)
-                            openAndPlay(step.openTrack, seekMs = 0L)
-                            schedulePrefetchUpcoming()
-                            maybeRefillAutoplay()
-                        } else if (cur.autoplay && cur.hasQueue) {
+                        if (step.reachedEnd && cur.autoplay && cur.repeat != RepeatMode.One) {
                             _state.value = cur.copy(buffering = true, updatedAt = System.currentTimeMillis())
                             maybeRefillAutoplay(advanceWhenReady = true, force = true)
                         } else {
-                            _state.value = step.state
-                            persist(step.state)
-                            closeHandle()
-                            onPlaybackActiveChanged(false)
+                            // Transition directly into playing+buffering for the next track so the
+                            // foreground service wake lock and worklet stay continuously held across
+                            // screen-locked track changes.
+                            advance(step, byUser = false)
                         }
                         break
                     }
@@ -2345,11 +2339,24 @@ class MusicPlayerController(
                     val gaveUp = ps.error == null && ps.playing && ps.buffering &&
                         readFailure != null && readFailure.waitedMs() >= SONG_WAIT_MS
                     if (ps.error == null && !gaveUp) {
-                        if (ps.positionMs > 0L) failedInARow = 0
-                    } else if (cur.error == null && skipFailedTrack(isUserSelectedTrack)) {
-                        break
+                        if (ps.positionMs > 0L) {
+                            failedInARow = 0
+                            // A song that is partly here can start with no device at all: only the engine's list shows
+                            // whether bytes arrive. Ask at the start and every 5 s while the song has its mark.
+                            if (ps.playing && (cur.positionMs == 0L || persistCounter % 20 == 0) &&
+                                cur.currentTrack?.let { !it.isExternalStream && noDeviceHasIt(it.entry) } == true
+                            ) {
+                                refreshLibrary()
+                            }
+                        }
+                    } else {
+                        // The lookup of this try can have its answer by now, and the engine does not announce it.
+                        if (cur.error == null && readFailure?.timedOut == true) refreshLibrary()
+                        if (cur.error == null && skipFailedTrack(isUserSelectedTrack)) break
                     }
-                    val updated = cur.copy(
+                    // A list that was asked for above can be in the queue already.
+                    val latest = _state.value
+                    val updated = latest.copy(
                         positionMs = ps.positionMs,
                         durationMs = ps.durationMs ?: cur.durationMs,
                         playing = ps.playing && !gaveUp,
@@ -2358,7 +2365,13 @@ class MusicPlayerController(
                         // screen's text for the track that failed.
                         error = when {
                             readFailure != null && (gaveUp || ps.error != null) ->
-                                openedSource?.let { (_, entry) -> songFailureText(readFailure, entry) }
+                                openedSource?.let { (_, entry) ->
+                                    val wasOnline = online()
+                                    val why = { e: Entry -> songFailureText(readFailure, e, wasOnline) }
+                                    whyItFailed = why
+                                    // The queue holds what the engine's last list said about the song.
+                                    why(latest.queue.firstOrNull { it.key == entry.key }?.entry ?: entry)
+                                }
                             ps.error != null ->
                                 ps.error?.let(LocalStreamProxy::playbackError)
                                     ?.let { reason -> cur.currentTrack?.let { openFailure(it, reason) } ?: reason }

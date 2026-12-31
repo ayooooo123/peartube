@@ -24,9 +24,10 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.Entry
-import com.peartube.app.isPlayableMusicEntry
+import com.peartube.app.isListedSong
 import com.peartube.app.isSaved
 import com.peartube.app.lookupRuns
+import com.peartube.app.noDeviceHasIt
 
 /**
  * How ripe a title is: how many whole copies the swarm has to play from (design B · Ripeness).
@@ -74,6 +75,12 @@ sealed interface Ripeness {
         override val word = "None seen"
         override val spoken = "No copies seen right now."
     }
+
+    /** The swarm settled, nobody has the song, and this phone has no whole copy: it cannot play now. */
+    data object NoDevice : Ripeness {
+        override val word = "No device right now"
+        override val spoken = "No device has it right now."
+    }
 }
 
 private fun Entry.settled() = swarmState.equals("settled", ignoreCase = true)
@@ -88,20 +95,25 @@ private fun hereRipeness(others: Int) = if (others == 0) Ripeness.HereNoneSeen e
  */
 fun ripenessOf(entry: Entry): Ripeness? = when {
     isSaved(entry) -> if (entry.settled()) hereRipeness(entry.peers()) else Ripeness.Here
+    noDeviceHasIt(entry) -> Ripeness.NoDevice
     entry.settled() -> settledRipeness(entry.peers())
     entry.lookupRuns() -> Ripeness.Checking
     else -> null
 }
 
 // A yt: release can be a channel blob. Direct streams are identified by sourceKind, not release id.
-internal fun isSwarmSong(entry: Entry): Boolean = isPlayableMusicEntry(entry) &&
+internal fun isSwarmSong(entry: Entry): Boolean = isListedSong(entry) &&
     !entry.sourceKind.equals("external", ignoreCase = true) && !entry.sourceKind.equals("discover", ignoreCase = true)
 
 /**
  * An album as ripe as its weakest playable swarm song. A fully saved album takes its weakest Here state; otherwise
  * every song must settle before a count is shown, and it is checking only while a lookup of one of its songs runs.
+ * Songs that no device has do not speak for the rest of the album.
  */
-fun ripenessOf(entries: List<Entry>): Ripeness? = weakestRipeness(entries.filter(::isSwarmSong))
+fun ripenessOf(entries: List<Entry>): Ripeness? {
+    val (none, rest) = entries.filter(::isSwarmSong).partition(::noDeviceHasIt)
+    return if (rest.isEmpty() && none.isNotEmpty()) Ripeness.NoDevice else weakestRipeness(rest)
+}
 
 /** One required file per song or episode. Alternate versions are not additional copies. */
 internal fun weakestRipeness(files: List<Entry>): Ripeness? {
@@ -126,7 +138,7 @@ private val pearLeaf by lazy { PathParser().parsePathString("M12.2 4.6c.9-1.3 2.
 private fun pearColor(ripeness: Ripeness): Color = when (ripeness) {
     is Ripeness.Ripe -> Warn
     Ripeness.Here, Ripeness.HereNoneSeen, is Ripeness.HereRipe -> BrandHover
-    Ripeness.NoneSeen -> Dim
+    Ripeness.NoneSeen, Ripeness.NoDevice -> Dim
     Ripeness.Checking -> Ink
 }
 
@@ -135,7 +147,7 @@ private fun pearColor(ripeness: Ripeness): Color = when (ripeness) {
 fun PearGlyph(ripeness: Ripeness, size: Dp = 14.dp, modifier: Modifier = Modifier) {
     val color = pearColor(ripeness)
     val checking = ripeness == Ripeness.Checking
-    val filled = !checking && ripeness != Ripeness.NoneSeen
+    val filled = !checking && ripeness != Ripeness.NoneSeen && ripeness != Ripeness.NoDevice
     Canvas(modifier.size(size)) {
         val unit = this.size.minDimension / 24f
         scale(unit, unit, pivot = Offset.Zero) {

@@ -232,7 +232,7 @@ fun ExternalArtistDetailScreen(
         if (displayName.isBlank()) emptyList() else catalog.albumsByArtist(displayName)
     }
     val ownedTrackSignatures = remember(catalog.allTracks) {
-        catalog.allTracks.map { "${fold(it.artist)}|${fold(it.name)}" }.toHashSet()
+        catalog.reachableTracks.map { "${fold(it.artist)}|${fold(it.name)}" }.toHashSet()
     }
     val filteredSongs = remember(allSongs, songFilter) {
         val needle = fold(songFilter)
@@ -767,7 +767,7 @@ fun ExternalAlbumDetailScreen(
     val hue = remember(seed) { (((seed % 360L).toInt()) + 360) % 360 }
     val topGlow = Color.hsl(hue.toFloat(), 0.54f, 0.24f, alpha = 0.36f)
     val ownedTrackSignatures = remember(catalog.allTracks) {
-        catalog.allTracks.map { "${fold(it.artist)}|${fold(it.name)}" }.toHashSet()
+        catalog.reachableTracks.map { "${fold(it.artist)}|${fold(it.name)}" }.toHashSet()
     }
     val allTracks = page?.tracks.orEmpty()
     val ownedCount = remember(allTracks, ownedTrackSignatures) {
@@ -1495,7 +1495,7 @@ fun TrackDetailActionSheet(
         }
     }
 
-    fun toPlayableTrack() = target.localTrack
+    fun toPlayableTrack() = target.localTrack?.let { catalog.asListed(listOf(it)).single() }
         ?: target.savedRecord?.toPlayableTrackItem(catalog)
         ?: target.ytmSong?.let { SavedSongRecord.fromYtmSong(it, fallbackArtist = effectiveArtist)?.toPlayableTrackItem(catalog) }
         ?: SavedSongRecord(

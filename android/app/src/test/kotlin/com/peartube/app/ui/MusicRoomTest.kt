@@ -261,7 +261,8 @@ class MusicRoomTest {
         model.openMusicLibrary(ListenTab.Tracks)
         rule.waitForIdle()
         assertEquals("only the saved song is here", 1, count(here))
-        assertEquals("the unsaved songs stream", 3, count(hasText("Streams over swarm", substring = true)))
+        assertEquals("the unsaved songs are still checking", 3, count(hasContentDescription("Still checking who has a copy.")))
+        assertEquals("a fully cached song says so", 1, count(hasText("Cached on this phone", substring = true)))
 
         press(hasText("On this phone"))
         assertTrue("On this phone counts the one saved song", exists(hasText("1 song on this phone", substring = true)))

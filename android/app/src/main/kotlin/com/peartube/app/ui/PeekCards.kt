@@ -148,6 +148,7 @@ fun PeekCardOverlay(
                         )
                         is PeekTarget.LibraryAlbum -> LibraryAlbumPeekContent(
                             model = model,
+                            catalog = catalog,
                             album = target.album,
                             onDismiss = onDismiss,
                             onOpenAlbum = onOpenAlbum,
@@ -370,16 +371,23 @@ private fun LibraryTitlePeekContent(
 @Composable
 private fun LibraryAlbumPeekContent(
     model: AppModel,
+    catalog: LibraryCatalog,
     album: LibraryTile,
     onDismiss: () -> Unit,
     onOpenAlbum: (String) -> Unit,
 ) {
     val haptics = LocalHapticFeedback.current
     val albumTitle = album.album.ifBlank { album.title }
-    val (stateLabel, savedAll) = remember(album) { tileStateLabel(album) }
+    val tracks = remember(album, catalog) { catalog.asListed(album.toTrackItems()) }
+    // About the songs that the buttons play: the album can have other rows by now.
+    val (stateLabel, savedAll) = remember(album, tracks) {
+        val songs = tracks.map { it.entry }
+        val shown = album.items.zip(songs) { item, song -> item.copy(entry = song) }
+        val isPartial = songs.any { !isSaved(it) && it.cachedBytes > 0L }
+        tileStateLabel(album.copy(items = shown, saved = songs.count(::isSaved), partial = isPartial))
+    }
     val glowHue = ((album.hue % 360) + 360) % 360
     val topGlow = Color.hsl(glowHue.toFloat(), 0.56f, 0.24f, alpha = 0.45f)
-    val tracks = remember(album) { album.toTrackItems() }
 
     Column(modifier = Modifier.fillMaxWidth()) {
         Box(
@@ -473,7 +481,7 @@ private fun LibraryAlbumPeekContent(
                 onClick = {
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                     if (tracks.isNotEmpty()) {
-                        model.music.playTrackList(tracks, 0, albumTitle, shuffleOn = false)
+                        model.music.playTrackList(tracks, -1, albumTitle, shuffleOn = false)
                     }
                     onDismiss()
                 },
@@ -491,10 +499,7 @@ private fun LibraryAlbumPeekContent(
                     icon = QueueMusicIcon,
                     enabled = tracks.isNotEmpty(),
                     onClick = {
-                        if (tracks.isNotEmpty()) {
-                            model.music.playNext(tracks, albumTitle)
-                            model.notice.value = "Playing $albumTitle next"
-                        }
+                        if (model.music.playNext(tracks, albumTitle)) model.notice.value = "Playing $albumTitle next"
                         onDismiss()
                     },
                     modifier = Modifier.weight(1f),
@@ -505,7 +510,7 @@ private fun LibraryAlbumPeekContent(
                     enabled = tracks.isNotEmpty(),
                     onClick = {
                         if (tracks.isNotEmpty()) {
-                            model.music.playTrackList(tracks, 0, albumTitle, shuffleOn = true)
+                            model.music.playTrackList(tracks, -1, albumTitle, shuffleOn = true)
                         }
                         onDismiss()
                     },
@@ -1460,9 +1465,9 @@ private fun TonightsPickCardBody(
                             if (entry != null) model.playEntry(entry) else onOpenTitle(pick.tile.key)
                         }
                         is PickCandidate.LibAlbum -> {
-                            val tracks = pick.album.toTrackItems()
+                            val tracks = model.catalog.value.asListed(pick.album.toTrackItems())
                             if (tracks.isNotEmpty()) {
-                                model.music.playTrackList(tracks, 0, titleText, shuffleOn = false)
+                                model.music.playTrackList(tracks, -1, titleText, shuffleOn = false)
                             } else {
                                 onOpenAlbum(pick.album.key)
                             }

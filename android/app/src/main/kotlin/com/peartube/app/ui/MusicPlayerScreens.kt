@@ -109,6 +109,8 @@ import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.ExternalImageCache
 import com.peartube.app.GLOBAL_RADIO_SOURCE_LABEL
 import com.peartube.app.MusicState
+import com.peartube.app.NONE_HERE
+import com.peartube.app.NONE_LEFT
 import com.peartube.app.RepeatMode
 import com.peartube.app.StreamSaveState
 import com.peartube.app.ThumbHash
@@ -121,6 +123,7 @@ import com.peartube.app.isPlayableMusicEntry
 import com.peartube.app.isSaved
 import com.peartube.app.isSc
 import com.peartube.app.isYt
+import com.peartube.app.noDeviceHasIt
 import com.peartube.app.resolveStreamSaveState
 import com.peartube.shared.clock
 import com.peartube.shared.formatBytes
@@ -594,6 +597,7 @@ fun MusicPlayerFullScreen(
     lyricsByTrackKey: Map<String, String> = emptyMap(),
 ) {
     val state by model.musicState.collectAsState()
+    val notice by model.notice.collectAsState()
     val libraryEntries by model.entries.collectAsState()
     val catalog by model.catalog.collectAsState()
     val acquireJobs by model.acquireJobs.collectAsState()
@@ -1057,16 +1061,26 @@ fun MusicPlayerFullScreen(
                             RipenessLabel(ripeness, color = Ink, fontSize = 14.sp)
                         }
                     }
-                    state.error?.let { err ->
+                    // The player covers the app's notices. These two answer its own buttons, also while an error shows.
+                    val answer = notice?.takeIf { it == NONE_LEFT || it == NONE_HERE }
+                    (answer ?: state.error)?.let { message ->
                         Text(
-                            text = err,
-                            color = Danger,
+                            text = message,
+                            color = if (answer == null) Danger else Ink,
                             fontSize = 12.sp,
                             textAlign = TextAlign.Center,
-                            maxLines = 2,
+                            maxLines = 3,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.fillMaxWidth(),
                         )
+                        // A finished queue can stop at a song that played well: its message is about the songs left.
+                        val song = live ?: track.entry
+                        if (state.error != null && !track.isExternalStream && !isSaved(song) && (!state.finished || noDeviceHasIt(song))) {
+                            TextButton(
+                                onClick = { model.findAnotherCopy(track) },
+                                modifier = Modifier.align(Alignment.CenterHorizontally),
+                            ) { Text("Find another copy", color = Ink) }
+                        }
                     }
 
                     // Wave 1 #2 & Law 4: Signal-Weave Scrubber (3dp hairline in 48dp touch target,

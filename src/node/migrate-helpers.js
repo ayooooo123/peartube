@@ -1,14 +1,21 @@
+import { createHash } from 'node:crypto'
 import { lstatSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { decodeOplog } from 'autobee/lib/encoding.js'
+import b4a from 'b4a'
 import { Readable } from 'streamx'
 import { HEX48 } from '../crypto-primitives.js'
 import { normalizeMnemonic, validateMnemonic } from '../mnemonic.js'
 import { seedHexFromMnemonic } from './identity.js'
-import { HEX64, str } from '../protocol.js'
-import { readJsonState } from '../state-file.js'
+import { HEX64, decodeOp, str } from '../protocol.js'
+import { clearStateFileBlock, readJsonState, writeJsonState } from '../state-file.js'
 import { logger } from '#logger'
 
 const VAULT_VERSION = 1
+// 3: keeps copied/known title fingerprints in every state, retries incomplete/checksum titles, and stamps finished
+// folders with a post-close corestore hash so late writes trigger a rescan.
+const MIGRATION_MARKER_VERSION = 3
+const MAX_V2_LOG_BLOCKS = 100_000
 
 function isValidOptionalFounded(val) {
   if (val === undefined || val === '') return true
@@ -104,6 +111,165 @@ export function readLegacyIdentity(dir) {
   return { founded, formerFounded, channelKey, seed, errors }
 }
 
+// Deterministic SHA-256 over sorted (rel, size, mtimeMs) file metadata entries.
+// Sorted by raw UTF-8 bytes of `rel` (with `/` separators) so JS and Rust produce identical hashes.
+export function hashStoreEntries(entries) {
+  const sorted = [...entries].sort((a, b) => b4a.compare(b4a.from(a.rel), b4a.from(b.rel)))
+  const hash = createHash('sha256')
+  for (const { rel, size, mtimeMs } of sorted) {
+    hash.update(b4a.from(`${rel}\0${size}\0${mtimeMs}\n`))
+  }
+  return hash.digest('hex')
+}
+
+// Cheap read-only snapshot of `<dir>/corestore`: walks regular files with bare readdirSync/lstatSync (no option
+// objects that bare-fs ignores, whole-millisecond mtimeMs). Returns `{ hash, maxMtimeMs }` or `null` on any I/O error
+// so a failed read never counts as unchanged.
+export function readStoreStamp(dir) {
+  const root = join(dir, 'corestore')
+  const entries = []
+  let maxMtimeMs = 0
+  const walk = (cur, prefix) => {
+    for (const name of readdirSync(cur)) {
+      const full = join(cur, name)
+      const st = lstatSync(full)
+      const rel = prefix ? `${prefix}/${name}` : name
+      if (st.isDirectory()) {
+        walk(full, rel)
+      } else if (st.isFile()) {
+        const mtimeMs = Math.trunc(st.mtimeMs)
+        entries.push({ rel, size: st.size, mtimeMs })
+        if (mtimeMs > maxMtimeMs) maxMtimeMs = mtimeMs
+      }
+    }
+  }
+  try {
+    walk(root, '')
+  } catch {
+    return null
+  }
+  return { hash: hashStoreEntries(entries), maxMtimeMs }
+}
+
+// What the copy of an old folder into the channel `to` has done, saved in that folder. `finished` is true only when
+// the folder needs no scan on this start: v3 with `unmigrated === 0` and a matching post-close corestore stamp.
+// Every v3 marker keeps `titles` so a rescan never copies back a title the user deleted.
+// `follows` records whether the folder's Discover follows were imported.
+export function readMarker(dir, to) {
+  const marker = {
+    path: join(dir, `.migrated-to-${to.slice(0, 16)}`),
+    to,
+    result: null,
+    store: null,
+    titles: new Set(),
+    follows: false,
+    finished: false,
+    legacyV2: false
+  }
+  let saved = null
+  try {
+    saved = readJsonState(marker.path, { quarantine: false })
+  } catch (err) {
+    logger.warn('migration marker read failed; rescanning:', err?.message || err)
+    clearStateFileBlock(marker.path)
+  }
+  if (saved?.to !== to) return marker
+  const { version, copied = 0, locked = 0, unmigrated, missing = [] } = saved
+  const current = version === MIGRATION_MARKER_VERSION
+  if (current) {
+    if (Array.isArray(saved.titles)) {
+      for (const fp of saved.titles) if (typeof fp === 'string') marker.titles.add(fp)
+    }
+    marker.follows = saved.follows === true
+    if (Number.isSafeInteger(unmigrated) && unmigrated >= 0) {
+      marker.result = {
+        copied,
+        locked,
+        unmigrated,
+        missing: Array.isArray(missing) ? missing : []
+      }
+      if (unmigrated === 0 && typeof saved.store === 'string' && saved.store.length > 0) {
+        const stamp = readStoreStamp(dir)
+        if (stamp && stamp.hash === saved.store) {
+          marker.store = saved.store
+          marker.finished = true
+        }
+      }
+    }
+  } else if (version === 2 && unmigrated === 0) {
+    // A late save can have an mtime at or before `at`. Check the local log once before upgrading.
+    marker.legacyV2 = true
+  }
+  return marker
+}
+
+export function saveMarker({ path, to, result, store, titles, follows }) {
+  writeJsonState(
+    path,
+    {
+      version: MIGRATION_MARKER_VERSION,
+      to,
+      at: Date.now(),
+      ...result,
+      ...(result && result.unmigrated === 0 && store ? { store } : {}),
+      titles: [...titles],
+      ...(follows ? { follows } : {})
+    },
+    { mode: 0o600 }
+  )
+}
+
+// The same history as the marker, kept beside the active store. The marker lives in the old folder, which can refuse
+// the write; this copy is then what stops a later start from copying a deleted title back, or from importing a
+// folder's follows again after the user unfollowed a creator. Only written when the marker write failed.
+const RECLAIM_HISTORY_FILE = '.reclaim-history.json'
+
+export function readReclaimHistory(storageDir, to) {
+  const empty = { titles: new Set(), follows: new Set() }
+  const path = join(storageDir, RECLAIM_HISTORY_FILE)
+  let saved = null
+  try {
+    saved = readJsonState(path, { quarantine: false })
+  } catch (err) {
+    logger.warn('reclaim history read failed; ignoring it:', err?.message || err)
+    clearStateFileBlock(path)
+    return empty
+  }
+  if (saved?.version !== 1 || saved?.to !== to) return empty
+  const strings = (list) =>
+    new Set(Array.isArray(list) ? list.filter((v) => typeof v === 'string') : [])
+  return { titles: strings(saved.titles), follows: strings(saved.follows) }
+}
+
+// Writes the old folder's marker. When that folder refuses the write, keeps the same history beside the active store
+// instead, so a later start still knows which titles were in the library, and whose follows were imported.
+export function saveMarkerOrHistory(marker, storageDir, keep) {
+  try {
+    saveMarker(marker)
+    return null
+  } catch (err) {
+    const history = readReclaimHistory(storageDir, marker.to)
+    for (const fp of keep.titles || []) history.titles.add(fp)
+    for (const dir of keep.follows || []) history.follows.add(dir)
+    try {
+      writeJsonState(
+        join(storageDir, RECLAIM_HISTORY_FILE),
+        {
+          version: 1,
+          to: marker.to,
+          at: Date.now(),
+          titles: [...history.titles],
+          follows: [...history.follows]
+        },
+        { mode: 0o600 }
+      )
+    } catch (err2) {
+      logger.warn('reclaim history not saved:', err2?.message || err2)
+    }
+    return err
+  }
+}
+
 export function entryFingerprint(op) {
   return `${op.id || ''}\0${op.sha256 || ''}\0${op.size || 0}`
 }
@@ -114,6 +280,101 @@ export async function hasWholeBlob(core, blob) {
   const len = Number(blob?.blockLength) || 0
   if (len <= 0 || start < 0 || start + len > core.length) return false
   return core.has(start, start + len)
+}
+
+async function holdsWhole(oldStore, op) {
+  const core = oldStore.get({ key: b4a.from(op.blobs, 'hex'), active: false })
+  try {
+    await core.ready()
+    return await hasWholeBlob(core, op.blob)
+  } finally {
+    await core.close().catch((err) => logger.warn('legacy blob close failed:', err))
+  }
+}
+
+// A released v2 marker has no title list. Only a complete local log can prove a title is new.
+export async function readPrimaryAnnounceHistory(ctx) {
+  const ch = ctx.channel?.channel
+  const fingerprints = new Set()
+  const incomplete = { complete: false, fingerprints }
+  if (!ch?.system || !ch.local || ch.fastForwardTo) return incomplete
+  for (const core of [ch.system.bee?.core, ch.view?.core]) {
+    if (core && core.length > 0 && (!core.writable || !(await core.has(0, core.length)))) {
+      return incomplete
+    }
+  }
+  const writers = new Map()
+  const localHex = b4a.toString(ch.local.key, 'hex')
+  writers.set(localHex, { key: ch.local.key, length: ch.local.length || 0, core: ch.local })
+  try {
+    for await (const info of ch.system.list()) {
+      if (!info?.key) continue
+      const hex = b4a.toString(info.key, 'hex')
+      const prev = writers.get(hex)
+      const length = Math.max(prev?.length || 0, Number(info.length) || 0)
+      writers.set(hex, { key: info.key, length, core: prev?.core || null })
+    }
+  } catch {
+    return incomplete
+  }
+  let scanned = 0
+  for (const { key, length, core: existingCore } of writers.values()) {
+    let core = existingCore
+    try {
+      if (!core) {
+        core = ch.store.get({ key, active: false })
+        await core.ready()
+      }
+      const target = Math.max(core.length || 0, length)
+      if ((core.length || 0) < target || scanned + target > MAX_V2_LOG_BLOCKS) return incomplete
+      if (target > 0 && !(await core.has(0, target))) return incomplete
+      for (let i = 0; i < target; i++) {
+        const buf = await core.get(i, { wait: false })
+        if (!buf) return incomplete
+        const value = decodeOplog(buf)?.value
+        if (!value) continue
+        const op = decodeOp(value)
+        if (op?.type === 'announce') fingerprints.add(entryFingerprint(op))
+      }
+      scanned += target
+    } catch {
+      return incomplete
+    } finally {
+      if (!existingCore && core) {
+        await core.close().catch((err) => logger.warn('legacy writer close failed:', err))
+      }
+    }
+  }
+  return { complete: true, fingerprints }
+}
+
+// Sorts the titles of one old channel: already known here, private, not whole, unknown (v2 incomplete log), or to copy.
+export async function sortTitles(oldStore, keyHex, ops, existing, work) {
+  const { titles, missing, unknown, unclean, plan, knownHistory, v2Unknown } = work
+  for (const op of ops) {
+    const fp = entryFingerprint(op)
+    if (existing.has(fp) || titles.has(fp) || knownHistory?.has(fp)) {
+      if (!titles.has(fp)) work.unsaved = true
+      titles.add(fp)
+      work.skipped++
+    } else if (op.wrappedKey) {
+      // Private entries are not copied: their key belongs to the old store's vault.
+      work.locked++
+      work.skipped++
+      unclean.add(keyHex)
+    } else if (!(await holdsWhole(oldStore, op))) {
+      missing.set(fp, { id: op.id, title: op.title, reason: 'incomplete' })
+      work.skipped++
+      unclean.add(keyHex)
+    } else if (v2Unknown) {
+      unknown.set(fp, { id: op.id, title: op.title, reason: 'unknown' })
+      if (!titles.has(fp)) work.unsaved = true
+      titles.add(fp)
+      work.skipped++
+    } else {
+      plan.push({ fp, op, keyHex })
+    }
+  }
 }
 
 export function streamCoreRange(core, blob, isClosing) {
@@ -138,7 +399,7 @@ export function streamCoreRange(core, blob, isClosing) {
   })
 }
 
-// Bytes of regular files under `dir`, never following links (the same files `rmSync` removes).
+// Bytes of regular files under `dir`, never following links.
 export function dirBytes(dir) {
   let total = 0
   let entries = []

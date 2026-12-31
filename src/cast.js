@@ -3,7 +3,7 @@
 // (src/cast-control.js). The film reaches it over the same connection and the swarm. Pairing secrets stay outside
 // Corestore, so they never reach replicating strangers.
 import { createServer } from 'node:http'
-import { mkdirSync, readdirSync, rmSync, statfsSync, statSync } from 'node:fs'
+import { mkdirSync, rmSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { isIPv4 } from 'node:net'
 import os from 'node:os'
@@ -29,6 +29,16 @@ import {
   isLoopbackHost,
   urlIsLoopback
 } from './cast-relay.js'
+import {
+  DEFAULT_STREAM_BYTES_PER_SEC,
+  evictPlan,
+  freeDiskBytes,
+  READ_AHEAD_SECONDS,
+  SETTLING_MS,
+  STREAM_FLOOR_BYTES,
+  STREAM_RESERVE_BYTES,
+  trimDue
+} from './stream-trim.js'
 import { qrSvg } from './qr.js'
 import { CAST } from '../spec/protocols.js'
 import {
@@ -62,57 +72,16 @@ const CORS = {
   'access-control-allow-headers': 'content-type, authorization, range',
   'access-control-expose-headers': 'content-length, content-range, accept-ranges'
 }
-const LOW_DISK_BOOT_BYTES = 2 * 1024 * 1024 * 1024
+const LOW_DISK_CACHE_BYTES = 2 * 1024 * 1024 * 1024
 const LOW_DISK_STREAM_BYTES = 1536 * 1024 * 1024
 // The receiver's read-ahead, in seconds of the stream it plays: the full window while the disk has room for it,
-// down to the floor as free space runs out, never planning to use the last STREAM_RESERVE_BYTES. Watched blocks are
-// trimmed only once free space falls under TRIM_FREE_BYTES (or three full windows, if larger), keeping BEHIND_SECONDS
-// (a skip back stays local), every EVICT_EVERY_MS. Until the player reports a duration, a stream is assumed to run
-// at a 4K remux's ~64 Mbps.
-const READ_AHEAD_SECONDS = 120
+// down to the floor as free space runs out, never planning to use the last STREAM_RESERVE_BYTES.
 const MIN_READ_AHEAD_SECONDS = 20
-const BEHIND_SECONDS = 30
-const TRIM_FREE_BYTES = 4 * 1024 * 1024 * 1024
-const STREAM_RESERVE_BYTES = 1024 * 1024 * 1024
-const STREAM_FLOOR_BYTES = 256 * 1024 * 1024
-const DEFAULT_STREAM_BYTES_PER_SEC = 8 * 1024 * 1024
-const EVICT_EVERY_MS = 15_000
 // A load the TV shows no sign of playing for this long ends: no state report from its player and no read of its film.
 // The TV's players and the desktop's video player report at least every 1.2 s, paused too.
 const LOAD_IDLE_MS = 120_000
 
-// Checks how much free flesh the filesystem still has for non-root UIDs before RocksDB gags on ENOSPC.
-function freeDiskBytes(dir) {
-  try {
-    const st = statfsSync(dir)
-    return Number(st.bavail) * Number(st.bsize)
-  } catch {
-    return Infinity
-  }
-}
-
-// The TV receiver's peer folder, through the one storage gate: a folder a newer engine wrote is refused before the
-// low-disk purge (or anything else) writes in it.
-export function openReceiverStorage(storage) {
-  openStorageFolder(storage, () => reclaimLowDiskReceiverStorage(storage))
-}
-
-// Purges stale receiver Corestores on boot when a tiny TV disk is choked, keeping pairing identity untouched.
-export function reclaimLowDiskReceiverStorage(storage) {
-  if (!storage) return false
-  try {
-    mkdirSync(storage, { recursive: true, mode: 0o700 })
-    if (freeDiskBytes(storage) >= LOW_DISK_BOOT_BYTES) return false
-    for (const name of readdirSync(storage)) {
-      if (name === 'corestore' || name.startsWith('peer-')) {
-        rmSync(join(storage, name), { recursive: true, force: true })
-      }
-    }
-    return true
-  } catch {
-    return false
-  }
-}
+export { openStorageFolder as openReceiverStorage }
 
 const probedPeerDirs = new Map()
 
@@ -596,11 +565,20 @@ export async function createReceiver({
       Math.min(rate * READ_AHEAD_SECONDS, free - STREAM_RESERVE_BYTES + cachedAhead)
     )
     const ahead = Math.min(wanted, Math.max(0, free - STREAM_FLOOR_BYTES + cachedAhead))
-    const end = Math.min(last, first + Math.max(1, Math.ceil(ahead / bs)))
+    const room = node.cacheRoomBytes?.() ?? Infinity
+    const end = Math.min(last, first + Math.ceil(ahead / bs), first + Math.floor(room / bs))
     if (closing || !streams.has(media.token)) return
     const win = media.window
     const step = Math.max(4, Math.floor((end - first) / 8))
-    if (!win || Math.abs(first - win.start) >= step || Math.abs(end - win.end) >= step) {
+    if (end <= first) {
+      win?.range.destroy()
+      media.window = null
+    } else if (
+      !win ||
+      win.end > end ||
+      Math.abs(first - win.start) >= step ||
+      end - win.end >= step
+    ) {
       const range = core.download({ start: first, end, linear: true })
       win?.range.destroy()
       media.window = { range, start: first, end }
@@ -612,26 +590,22 @@ export async function createReceiver({
     // after a seek everything before the new spot counts as watched, and clearing hundreds of MB then held up the
     // new reads (the Pi went 10 s without receiving a byte). Each pass clears at most twice what the stream plays
     // between passes, so a backlog drains over several passes.
-    const tight = free < STREAM_RESERVE_BYTES
-    const needed = free < Math.max(TRIM_FREE_BYTES, 3 * rate * READ_AHEAD_SECONDS)
+    const plan = evictPlan(free, rate)
     const settling =
-      (media === activeMedia && state.buffering) || Date.now() - (media.lastReaderAt || 0) < 20_000
+      (media === activeMedia && state.buffering) ||
+      Date.now() - (media.lastReaderAt || 0) < SETTLING_MS
     if (
       media.coreKeyHex &&
-      needed &&
+      plan &&
       !evicting &&
       (!settling || free < STREAM_FLOOR_BYTES) &&
-      Date.now() - lastEvictAt >= (tight ? 3000 : EVICT_EVERY_MS)
+      trimDue(free, Date.now() - lastEvictAt)
     ) {
       evicting = true
       lastEvictAt = Date.now()
       const playheadByte = Math.min(leadByte, ...readers.map((r) => r.pos))
-      const keepBehindBytes = tight
-        ? 64 * 1024 * 1024
-        : Math.max(64 * 1024 * 1024, Math.ceil(rate * BEHIND_SECONDS))
-      const maxBytes = Math.max(128 * 1024 * 1024, Math.ceil(rate * (EVICT_EVERY_MS / 1000) * 2))
       node
-        .evictBehind?.(media.coreKeyHex, blob, { playheadByte, keepBehindBytes, maxBytes })
+        .evictBehind?.(media.coreKeyHex, blob, { playheadByte, ...plan })
         .catch(() => {})
         .finally(() => {
           evicting = false
@@ -835,7 +809,7 @@ export async function createReceiver({
     const { blobs, blob } = watch.entry
     const freeNow = freeDiskBytes(peerRoot)
     if (
-      freeNow < LOW_DISK_BOOT_BYTES ||
+      freeNow < LOW_DISK_CACHE_BYTES ||
       (lastLoadedBlobs &&
         lastLoadedBlobs !== blobs &&
         freeNow < Math.max(3 * 1024 * 1024 * 1024, (entry.size || 0) + LOW_DISK_STREAM_BYTES))

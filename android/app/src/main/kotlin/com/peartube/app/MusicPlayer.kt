@@ -6,7 +6,8 @@ import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerState
 import com.peartube.shared.ActiveEngineBridge
 import com.peartube.shared.IpcByteSource
-import com.peartube.shared.SealedPersonalBlob
+import com.peartube.shared.PlainRead
+import com.peartube.shared.SealedFile
 import com.peartube.shared.isP2PMediaTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -1045,18 +1046,24 @@ internal class CoalescingStateWriter<T : Any>(
 /**
  * Atomic durable storage for the persisted music queue and playback position. With a vault the titles are sealed
  * under the device key, like watch history; the plaintext file goes only after its sealed replacement is on disk.
+ * A sealed queue that does not open is kept, and a queue made meanwhile is stored beside it ([SealedFile]).
  */
 internal class MusicStateStore @JvmOverloads constructor(file: File, private val vaultConfigured: () -> Boolean = { false }) {
     private val plainFile = AtomicFile(file)
-    private val sealedFile = AtomicFile(File(file.parentFile, "music-state.sealed"))
     private val directory = file.parentFile
+    private val sealedFile = SealedFile.personal(
+        File(directory, "music-state.sealed"),
+        { MusicQueue.toJson(it).toString() },
+        ::parse,
+        ::newerQueue,
+    )
+
+    /** False until the sealed queue was loaded; a save then replaces it, also with an empty queue. */
+    private var sealedLoaded = false
 
     fun load(): MusicState {
-        val sealed = runCatching {
-            if (!sealedFile.baseFile.isFile) return@runCatching null
-            SealedPersonalBlob.openString(sealedFile.readFully(), SealedPersonalBlob.keystoreKey())?.let(::parse)
-        }.getOrNull()
-        val plain = runCatching { parse(String(plainFile.readFully(), Charsets.UTF_8)) }.getOrNull()
+        val sealed = sealedFile.load().also { sealedLoaded = it.whole }.value
+        val plain = readPlain().value
         val state = listOfNotNull(sealed, plain).maxByOrNull { it.updatedAt } ?: return MusicState()
         if (plain != null && vaultConfigured()) save(state)
         return state
@@ -1064,29 +1071,41 @@ internal class MusicStateStore @JvmOverloads constructor(file: File, private val
 
     private fun parse(text: String): MusicState = MusicQueue.fromJson(JSONObject(text))
 
+    private fun readPlain(): PlainRead<MusicState?> = PlainRead.of(plainFile, null) { text, _ -> parse(text) }
+
+    /** The newer of two queues. An empty one never wins: the app shows it only because the other did not open. */
+    private fun newerQueue(older: MusicState, newer: MusicState): MusicState =
+        if (older.hasQueue && (!newer.hasQueue || newer.updatedAt < older.updatedAt)) older else newer
+
     fun save(state: MusicState) {
-        val vaulted = vaultConfigured()
-        val target = if (vaulted) sealedFile else plainFile
+        if (vaultConfigured()) {
+            if (sealedFile.save(state, sealedLoaded) && plainFile.baseFile.exists()) readPlain().retire(plainFile)
+            return
+        }
         var stream: FileOutputStream? = null
         try {
             directory?.mkdirs()
-            val text = MusicQueue.toJson(state).toString()
-            val bytes = if (vaulted) {
-                SealedPersonalBlob.sealString(text, SealedPersonalBlob.keystoreKey())
-            } else {
-                text.toByteArray(Charsets.UTF_8)
-            }
-            stream = target.startWrite()
+            val bytes = MusicQueue.toJson(state).toString().toByteArray(Charsets.UTF_8)
+            stream = plainFile.startWrite()
             stream.write(bytes)
-            target.finishWrite(stream)
+            plainFile.finishWrite(stream)
             stream = null
-            // finishWrite only logs a failed rename, so the older file goes once the new one reads back whole.
-            val older = if (vaulted) plainFile else sealedFile
-            if (older.baseFile.exists() && target.readFully().contentEquals(bytes)) older.delete()
+            // finishWrite only logs a failed rename, so the sealed file goes once the new one reads back whole.
+            if (sealedLoaded && plainFile.readFully().contentEquals(bytes)) sealedFile.delete()
         } catch (_: Exception) {
-            stream?.let(target::failWrite)
+            stream?.let(plainFile::failWrite)
         }
     }
+}
+
+/** Why the library song [entry] stopped, in words for the screen. */
+internal fun songFailureText(failure: IpcByteSource.Failure, entry: Entry): String = when {
+    !failure.timedOut -> "Could not read this song: ${failure.reason.ifBlank { "unknown error" }}"
+    entry.local || (entry.size > 0L && entry.cachedBytes >= entry.size) ->
+        "This phone has the song but could not read it in time"
+    isDownloading(entry) -> "Still downloading, and no device that has it answered"
+    entry.cachedBytes > 0L -> "Only partly on this phone, and no device that has the rest answered"
+    else -> "Not on this phone, and no device that has it answered"
 }
 
 /**
@@ -1115,6 +1134,9 @@ class MusicPlayerController(
 
     private var handle: Long = 0L
     private var openedKey: String? = null
+
+    /** Where the open library track's bytes come from, and its catalog entry; null for a URL or no track. */
+    private var openedSource: Pair<IpcByteSource, Entry>? = null
     private var openJob: Job? = null
     private var pollJob: Job? = null
     private var autoplayJob: Job? = null
@@ -1248,6 +1270,8 @@ class MusicPlayerController(
         val resumed = cur.copy(pausedForVideo = false, finished = false, playing = true, error = null, updatedAt = System.currentTimeMillis())
         _state.value = resumed
         persist(resumed)
+        // A player that failed never reads again, so Play after an error opens the track anew.
+        if (cur.error != null) closeHandle()
         val h = handle
         if (h != 0L && openedKey == track.key) {
             runCatching { NativePlayer.play(h) }
@@ -1955,11 +1979,11 @@ class MusicPlayerController(
                         LocalStreamProxy.resolvePlayerUrl(rawUrl, activeTrack.streamUserAgent)
                     }
                 }
-                val ipcBridge = if (useIpcSource) bridge else null
+                val ipcSource = if (useIpcSource) bridge?.let { IpcByteSource(it, resolved.key) } else null
                 var failure: String? = null
                 val opened = withContext(Dispatchers.IO + NonCancellable) {
                     try {
-                        if (ipcBridge != null) {
+                        if (ipcSource != null) {
                             NativePlayer.openWithSource(
                                 resolved.size.takeIf { it > 0L } ?: -1L,
                                 null,
@@ -1967,7 +1991,7 @@ class MusicPlayerController(
                                 "auto",
                                 "off",
                                 false,
-                                IpcByteSource(ipcBridge, resolved.key),
+                                ipcSource,
                             )
                         } else {
                             NativePlayer.openWithOptions(playerUrl, soundfont, "auto", "off", false)
@@ -1997,6 +2021,7 @@ class MusicPlayerController(
                     }
                     handle = opened
                     openedKey = track.key
+                    openedSource = ipcSource?.let { it to resolved }
                     ensurePolling(opened, isUserSelectedTrack)
                     schedulePrefetchUpcoming()
                 }
@@ -2315,7 +2340,11 @@ class MusicPlayerController(
                         }
                         break
                     }
-                    if (ps.error == null) {
+                    // The player itself retries a failing read for up to a minute and shows only "buffering" meanwhile.
+                    val readFailure = openedSource?.first?.failure
+                    val gaveUp = ps.error == null && ps.playing && ps.buffering &&
+                        readFailure != null && readFailure.waitedMs() >= SONG_WAIT_MS
+                    if (ps.error == null && !gaveUp) {
                         if (ps.positionMs > 0L) failedInARow = 0
                     } else if (cur.error == null && skipFailedTrack(isUserSelectedTrack)) {
                         break
@@ -2323,14 +2352,27 @@ class MusicPlayerController(
                     val updated = cur.copy(
                         positionMs = ps.positionMs,
                         durationMs = ps.durationMs ?: cur.durationMs,
-                        playing = ps.playing,
-                        buffering = ps.buffering && ps.error == null,
-                        error = ps.error?.let(LocalStreamProxy::playbackError)
-                            ?.let { reason -> cur.currentTrack?.let { openFailure(it, reason) } ?: reason },
+                        playing = ps.playing && !gaveUp,
+                        buffering = ps.buffering && ps.error == null && !gaveUp,
+                        // A failing read names why from the song and its own entry; the player's own error keeps the
+                        // screen's text for the track that failed.
+                        error = when {
+                            readFailure != null && (gaveUp || ps.error != null) ->
+                                openedSource?.let { (_, entry) -> songFailureText(readFailure, entry) }
+                            ps.error != null ->
+                                ps.error?.let(LocalStreamProxy::playbackError)
+                                    ?.let { reason -> cur.currentTrack?.let { openFailure(it, reason) } ?: reason }
+                            else -> null
+                        },
                         audioCodec = activeAudioCodec ?: cur.audioCodec,
                         audioOutput = activeAudioOutput ?: cur.audioOutput,
                     )
                     _state.value = updated
+                    if (gaveUp) {
+                        closeHandle()
+                        onPlaybackActiveChanged(false)
+                        break
+                    }
                     if (++persistCounter % 20 == 0) persist(updated)
                     if (!ps.playing && !ps.buffering) {
                         // Stay attached while paused so togglePlayPause is instant, just poll slower.
@@ -2349,6 +2391,7 @@ class MusicPlayerController(
         val h = handle
         handle = 0L
         openedKey = null
+        openedSource = null
         if (h != 0L) {
             scope.launch(Dispatchers.IO) {
                 runCatching { NativePlayer.close(h) }
@@ -2357,6 +2400,8 @@ class MusicPlayerController(
     }
 
     companion object {
+        /** How long a library song may load while its reads fail before the player stops and says why. */
+        private const val SONG_WAIT_MS = 30_000L
         private const val PREFETCH_LOOKAHEAD = 1
         private const val PREFETCH_DELAY_MS = 4_000L
 

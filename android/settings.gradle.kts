@@ -15,4 +15,5 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "PearTube"
-include(":app", ":tv")
+include(":app", ":tv", ":player-tv")
+project(":player-tv").projectDir = file("../packages/player-tv/android")

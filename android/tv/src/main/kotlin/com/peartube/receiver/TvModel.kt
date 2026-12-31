@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.AtomicFile
 import android.util.Log
 import android.view.KeyEvent
 import com.peartube.app.AccountNetworkPrefs
@@ -79,6 +80,7 @@ import com.peartube.app.getSimilarCatalog
 import com.peartube.app.getExternalConfig
 import com.peartube.app.isUpstreamBadRequestFailure
 import com.peartube.app.normalizeDiscoverUrlKey
+import com.peartube.app.player.AudioFile
 import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerState
 import com.peartube.app.playExternalTitle
@@ -93,6 +95,8 @@ import com.peartube.app.streamRecoveryExhaustedMessage
 import com.peartube.app.testExternalTarget
 import com.peartube.app.updateExternalConfig
 import com.peartube.shared.DiscoverAccountKeyLogic
+import com.peartube.shared.PlainRead
+import com.peartube.shared.SealedFile
 import com.peartube.shared.SealedFurthest
 import com.peartube.shared.SealedFurthestStore
 import com.peartube.shared.SimilarTitlesLogic
@@ -111,12 +115,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -130,18 +136,18 @@ import kotlin.random.Random
 
 enum class TvTab(val label: String) {
     Home("Home"),
-    Library("Library"),
+    Library("Watch"),
+    Listen("Listen"),
     Discover("Discover"),
     Search("Search"),
-    Providers("Providers"),
     Account("Account"),
+    Providers("Providers"),
 }
 
 enum class TvLibraryFilter(val label: String) {
     Movies("Movies"),
     Shows("TV Shows"),
     Clips("Clips"),
-    Music("Music"),
     History("History"),
 }
 
@@ -281,6 +287,13 @@ data class TvActivePlayback(
     val canonicalTarget: TvCanonicalMediaIdentity? = null,
 ) {
     val shouldReportCastState: Boolean get() = kind == TvPlaybackKind.Cast
+    internal val audioFile: AudioFile
+        get() = AudioFile(
+            key = entry?.key ?: castSource?.key ?: streamUrl,
+            externalId = external?.id,
+            candidateId = external?.currentCandidateId,
+            externalSize = external?.currentSizeBytes,
+        )
 }
 
 data class TvPickerReplacementPlan(
@@ -407,9 +420,14 @@ data class TvPromptReadinessStep(
     val promptReady: Boolean = false,
 )
 
+/** How long an empty sources answer can still change: IDLE_MS of src/search.js, the engine's life of a lookup. */
+private const val LATE_RELAY_MS = 60_000L
+
 data class TvExternalSearchState(
     val target: TvExternalSourcesTarget? = null,
     val busy: Boolean = false,
+    /** The answer was empty, but the engine still asks each relay that connects. */
+    val stillLooking: Boolean = false,
     val result: ExternalSearchResult? = null,
     val error: String? = null,
     val resolvingCandidateId: String? = null,
@@ -755,7 +773,7 @@ object TvStateLogic {
     fun nextPlaybackSessionId(): Long = playbackSessionCounter.getAndIncrement()
 
     /** What Back does in the player, first match wins. A pending chapter-snap scrub cancels before anything else. */
-    enum class PlayerBack { CancelScrub, CancelUpNext, CloseSheet, DismissSkip, HideHud, Stop }
+    enum class PlayerBack { CancelScrub, CancelUpNext, CloseSheet, DismissSkip, CloseMore, HideHud, Stop }
 
     fun playerBackAction(
         scrubPending: Boolean,
@@ -763,10 +781,12 @@ object TvStateLogic {
         sheetOpen: Boolean,
         skipPromptWithHudHidden: Boolean,
         hudVisibleWhilePlaying: Boolean,
+        moreOpen: Boolean = false,
     ): PlayerBack = when {
         scrubPending -> PlayerBack.CancelScrub
         upNextCountdown -> PlayerBack.CancelUpNext
         sheetOpen -> PlayerBack.CloseSheet
+        moreOpen -> PlayerBack.CloseMore
         skipPromptWithHudHidden -> PlayerBack.DismissSkip
         hudVisibleWhilePlaying -> PlayerBack.HideHud
         else -> PlayerBack.Stop
@@ -2261,16 +2281,19 @@ class TvModel(
      * file rules (no plaintext file once a vault is configured; cleared with watch history).
      */
     private val chapterFurthestFile = File(castDir, "chapter-furthest.json")
-    private val _chapterFurthest = MutableStateFlow(loadChapterFurthest())
+    private val _chapterFurthest = MutableStateFlow(readPlainFurthest().value)
     val chapterFurthest: StateFlow<Map<String, Long>> = _chapterFurthest.asStateFlow()
     @Volatile private var chapterFurthestDirty = false
 
     /**
-     * With a vault the map lives sealed on this device ([SealedFurthest]). Its disk work runs on [diskIo] in order;
+     * With a vault the map lives sealed on this device ([SealedFile]). Its disk work runs on [diskIo] in order;
+     * [sealedFurthestWhole] is false while the sealed file does not open, so a save merges and never replaces it.
      * [sealedFurthestLoaded] is true only between the post-unlock load and the next lock.
      */
-    private val sealedFurthestFile = File(castDir, SealedFurthest.FILE_NAME)
-    private val sealedFurthest = SealedFurthestStore(CHAPTER_FURTHEST_MAX, write = ::writeSealedFurthest)
+    private val sealedFurthestFile = SealedFile.furthest(castDir)
+    private var sealedFurthestWhole = false
+    private val sealedFurthest =
+        SealedFurthestStore(CHAPTER_FURTHEST_MAX, write = { sealedFurthestFile.save(it, sealedFurthestWhole) })
     @Volatile private var sealedFurthestLoaded = false
     private var sealedFurthestLoad: Job? = null
 
@@ -2599,7 +2622,7 @@ class TvModel(
     private val _titleDetailState = MutableStateFlow(TvTitleDetailState())
     val titleDetailState: StateFlow<TvTitleDetailState> = _titleDetailState.asStateFlow()
 
-    private val _searchQuery = MutableStateFlow("")
+    private val _searchQuery = MutableStateFlow(takeKeptSearch())
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
     /** How long each half of a catalog search may take; tests shorten it. */
@@ -2732,6 +2755,51 @@ class TvModel(
     @Volatile private var remoteVideoSnapshot: TvRemoteVideoSnapshot? = null
     @Volatile var remoteVideoController: TvRemoteVideoController? = null
     @Volatile var remoteKeyInjector: ((Int) -> Unit)? = null
+
+    /** Opens the app in a new process: the only way to a new engine once this one is gone. */
+    var relaunchApp: (() -> Unit)? = null
+    private var engineExited = false
+
+    // Cancelling an already submitted node start loses its reply, not the start itself, so no start is ever cancelled.
+    internal val engineStart = TvEngineStart(scope) {
+        withContext(Dispatchers.IO) {
+            try {
+                worker.ensureStarted(
+                    name = defaultTvName(),
+                    openAuth = true,
+                    settings = bootSettings(),
+                    forceRefreshStorage = true,
+                    guest = shouldBootAsGuest(),
+                    storageDirOverride = linkedStorageDirOrNull(),
+                    skipAutoMigrate = shouldSkipAutoMigrate(),
+                )
+            } catch (err: Exception) {
+                if (err !is CancellationException) Log.e("PearTubeTV", "Receiver ensureStarted failed", err)
+                throw err
+            }
+        }
+        !worker.apiUrl.value.isNullOrBlank()
+    }
+
+    /** The Try again of the startup message. */
+    fun retryEngineStart() {
+        val relaunch = relaunchApp
+        if (!engineExited || relaunch == null) return engineStart.retry()
+        keepSearch()
+        relaunch()
+    }
+
+    private val keptSearchFile get() = File(castDir, "kept-search.txt")
+
+    /** Keeps the typed words over a relaunch. */
+    private fun keepSearch() {
+        val words = _searchQuery.value.takeIf { it.isNotBlank() } ?: return
+        runCatching { keptSearchFile.writeText(words) }
+    }
+
+    private fun takeKeptSearch(): String = runCatching {
+        keptSearchFile.takeIf { it.isFile }?.let { file -> file.readText().also { file.delete() } }
+    }.getOrNull().orEmpty()
     @Volatile private var remoteServer: TvRemoteServer? = null
     @Volatile private var lanLoad: TvLanLoad? = null
     private var lanOpenJob: Job? = null
@@ -2783,6 +2851,22 @@ class TvModel(
         scope.launch {
             worker.apiUrl.collect { url ->
                 handleApiUrlCandidate(url)
+            }
+        }
+        scope.launch {
+            // A suspend ends the engine's lookup, so the open picker searches again once the engine is back.
+            var cut: Job? = null
+            worker.available.collectLatest { awake ->
+                val state = _externalSearchState.value
+                if (!awake && (state.busy || state.stillLooking)) {
+                    cut = externalSourcesJob?.also { it.cancel() }
+                    _externalSearchState.value = state.copy(busy = true, stillLooking = false)
+                } else if (awake && cut != null) {
+                    delay(1_000) // its server needs a moment to listen again
+                    // Another picker, or Retry, has started its own search by now.
+                    if (externalSourcesJob === cut && _navState.value.overlay == TvOverlay.SourcesPicker) refreshSourcesPicker()
+                    cut = null
+                }
             }
         }
         scope.launch {
@@ -2841,11 +2925,17 @@ class TvModel(
                             _navState.value = TvStateLogic.dismissOverlay(_navState.value)
                         }
                     }
+                    // Before the engine ever answered, the startup message says it.
                     is ReceiverEvent.Fatal -> {
-                        _errorBanner.value = ev.message.ifBlank { "PearTube engine stopped" }
+                        engineStart.stopped()
+                        if (!_apiUrl.value.isNullOrBlank()) {
+                            _errorBanner.value = ev.message.ifBlank { "PearTube engine stopped" }
+                        }
                     }
                     ReceiverEvent.Exited -> {
-                        _errorBanner.value = "PearTube engine stopped"
+                        engineExited = true
+                        engineStart.stopped()
+                        if (!_apiUrl.value.isNullOrBlank()) _errorBanner.value = "PearTube engine stopped"
                     }
                 }
             }
@@ -2861,13 +2951,6 @@ class TvModel(
 
     fun clearErrorBanner() {
         _errorBanner.value = null
-    }
-
-    fun reportStartupError(message: String) {
-        val clean = message.trim()
-        if (clean.isNotEmpty()) {
-            _errorBanner.value = "PearTube engine could not start: $clean"
-        }
     }
 
     fun selectTab(tab: TvTab) {
@@ -3127,6 +3210,7 @@ class TvModel(
 
     private fun handleApiUrlCandidate(rawUrl: String?) {
         val clean = rawUrl?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() } ?: return
+        engineStart.answered()
         val changed = _apiUrl.value != clean
         if (changed) {
             _apiUrl.value = clean
@@ -3270,6 +3354,7 @@ class TvModel(
         externalSavesPoll = scope.launch {
             while (_saves.value.follows || _acquireJobs.value.any { it.isActive }) {
                 delay(2_000L)
+                worker.awaitActive()
                 if (!_apiUrl.value.isNullOrBlank()) loadAcquireJobs()
                 val load = library.state.value
                 if (_saves.value.awaitsLibrary && !load.refreshing && !load.unlinked) {
@@ -4141,6 +4226,7 @@ class TvModel(
                                 runCatching {
                                     worker.accountPut(
                                         accountKey,
+                                        // Without followedAt: that may be an old follow, and an unfollow since then would win.
                                         DiscoverAccountKeyLogic.buildAccountPayload(
                                             source = srcName,
                                             id = cId,
@@ -4148,7 +4234,6 @@ class TvModel(
                                             url = creator.url,
                                             handle = creator.handle,
                                             channelId = creator.channelId,
-                                            followedAt = creator.followedAt,
                                         ),
                                     )
                                 }
@@ -4675,7 +4760,9 @@ class TvModel(
                         explicitStartPositionMs = explicitStartPositionMs,
                     )
                 }.onFailure { err ->
-                    _notice.value = err.message ?: "No instant match; checking all sources…"
+                    // Finding no stream ends only this quick look: the picker below searches on.
+                    _notice.value = err.message?.takeUnless { it.startsWith("No streams found") }
+                        ?: "No instant match; checking all sources…"
                     openSourcesPicker(
                         id = id,
                         imdbId = imdbId,
@@ -4724,7 +4811,7 @@ class TvModel(
 
     fun refreshSourcesPicker() {
         val target = _externalSearchState.value.target ?: return
-        _externalSearchState.value = _externalSearchState.value.copy(busy = true, error = null)
+        _externalSearchState.value = _externalSearchState.value.copy(busy = true, stillLooking = false, error = null)
         runExternalSourcesSearch(target)
     }
 
@@ -4752,8 +4839,26 @@ class TvModel(
             )
             if (_externalSearchState.value.target != target) return@launch
             res.onSuccess { sr ->
+                // Private routing keeps the engine from asking relays, so no later answer comes.
+                val open = { state: TvExternalSearchState ->
+                    !_settings.value.privateRouting && _navState.value.overlay == TvOverlay.SourcesPicker &&
+                        state.result?.let { it.peartube.isEmpty && it.candidates.all { c -> c.rejected } } == true
+                }
                 _externalSearchState.value = _externalSearchState.value.copy(busy = false, result = sr, error = null)
-                showLatePickerHits()
+                    .let { it.copy(stillLooking = open(it)) }
+                try {
+                    // A relay that connects now answers the same lookup, and no update has to tell of it.
+                    withTimeoutOrNull(LATE_RELAY_MS) {
+                        showLatePickerHits()
+                        while (open(_externalSearchState.value)) {
+                            delay(1_000)
+                            showLatePickerHits()
+                        }
+                    } ?: withTimeoutOrNull(1_000) { showLatePickerHits() }
+                } finally {
+                    val state = _externalSearchState.value
+                    if (state.target == target) _externalSearchState.value = state.copy(stillLooking = false)
+                }
             }.onFailure { err ->
                 _externalSearchState.value = _externalSearchState.value.copy(
                     busy = false,
@@ -7860,9 +7965,9 @@ class TvModel(
     }
 
     /**
-     * Lock writes what is pending, then drops the map from memory. Unlock loads the sealed file, folds in any
-     * plaintext file, and seals the result; the plaintext file goes only after that write succeeds, so a failure
-     * keeps it for the next unlock.
+     * Lock writes what is pending, then drops the map from memory. Unlock seals any plaintext file and loads the
+     * sealed one; the plaintext file goes only after its own marks are written and read back, so a failure keeps it
+     * for the next unlock.
      */
     private fun followVaultForChapterFurthest(vault: VaultStatus) {
         if (!vault.configured) return
@@ -7878,9 +7983,16 @@ class TvModel(
         sealedFurthestLoad = scope.launch {
             val inMemory = _chapterFurthest.value
             val loaded = withContext(diskIo) {
-                sealedFurthest.load(readSealedFurthest())
-                for ((k, ms) in SealedFurthest.merge(loadChapterFurthest(), inMemory)) sealedFurthest.raise(k, ms)
-                if (sealedFurthest.flush()) runCatching { chapterFurthestFile.delete() }
+                val plain = readPlainFurthest()
+                // Not flush(): it also reports success for marks that only wait in memory after an earlier failure.
+                if (plain.value.isEmpty() || sealedFurthestFile.save(plain.value, whole = false)) {
+                    plain.retire(AtomicFile(chapterFurthestFile))
+                }
+                val disk = sealedFurthestFile.load()
+                sealedFurthestWhole = disk.whole
+                sealedFurthest.load(disk.value.orEmpty())
+                for ((k, ms) in inMemory) sealedFurthest.raise(k, ms)
+                sealedFurthest.flush()
                 sealedFurthest.current()
             }
             if (_vaultStatus.value.locked || loaded == null) return@launch
@@ -7891,22 +8003,9 @@ class TvModel(
         }
     }
 
-    private fun readSealedFurthest(): Map<String, Long> = runCatching {
-        if (!sealedFurthestFile.isFile) return@runCatching emptyMap()
-        SealedFurthest.open(sealedFurthestFile.readBytes(), SealedFurthest.keystoreKey()) ?: emptyMap()
-    }.getOrDefault(emptyMap())
-
-    /** True once [map] is sealed on disk (written to a temporary file, then renamed over the old one). */
-    private fun writeSealedFurthest(map: Map<String, Long>): Boolean = runCatching {
-        castDir.mkdirs()
-        val tmp = File(castDir, SealedFurthest.FILE_NAME + ".tmp")
-        tmp.writeBytes(SealedFurthest.seal(map, SealedFurthest.keystoreKey()))
-        check(tmp.renameTo(sealedFurthestFile)) { "rename failed" }
-    }.isSuccess
-
-    private fun loadChapterFurthest(): Map<String, Long> = runCatching {
-        if (!chapterFurthestFile.isFile) return@runCatching emptyMap()
-        val obj = JSONObject(chapterFurthestFile.readText())
-        buildMap { obj.keys().forEach { k -> obj.optLong(k).takeIf { it > 0L }?.let { put(k, it) } } }
-    }.getOrDefault(emptyMap())
+    private fun readPlainFurthest(): PlainRead<Map<String, Long>> =
+        PlainRead.of(AtomicFile(chapterFurthestFile), emptyMap()) { text, bad ->
+            val obj = JSONObject(text)
+            buildMap { obj.keys().forEach { k -> obj.optLong(k).takeIf { it > 0L }?.let { put(k, it) } ?: bad() } }
+        }
 }

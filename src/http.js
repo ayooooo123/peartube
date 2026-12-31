@@ -713,7 +713,8 @@ export function createApi(state) {
       if (req.method === 'POST' && path === '/v1/external/refresh')
         return state.external.refreshStream((await body(req)).token)
       if (req.method === 'POST' && path === '/v1/external/play') {
-        const res = await state.external.resolvePlay(await body(req))
+        const cancelled = () => req.socket?.destroyed === true
+        const res = await state.external.resolvePlay(await body(req), { cancelled })
         if ((res?.mode === 'peartube' || res?.kind === 'peartube') && res.entry) {
           const entry = viaApi(req, res.entry)
           return { ...res, entry, streamUrl: entry.streamUrl }

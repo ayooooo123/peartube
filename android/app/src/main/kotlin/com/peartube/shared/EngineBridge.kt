@@ -6,15 +6,26 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
-class WorkerException(message: String) : Exception(message)
+class WorkerException(message: String) : Exception(plainEngineMessage(message))
+
+/** The engine answers with an internal text while its node still opens. People read this instead. */
+internal fun plainEngineMessage(message: String): String =
+    if (message.contains("peer state not started", ignoreCase = true)) {
+        "PearTube is still starting. Wait a moment and try again."
+    } else {
+        message
+    }
 
 /** The engine is gone: the transport has nothing to send to. */
 class EngineClosedException(cause: Throwable? = null) : Exception(cause)
@@ -81,8 +92,12 @@ class EngineBridge(
     private val nextId = AtomicLong(1)
     private val lock = Any()
     private var failure: String? = null
+    private val awake = MutableStateFlow(true)
 
     private val writerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /** Media opens go on here when their caller leaves. [fail] ends them through [rpc]. */
+    private val openScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val outboundFrames = Channel<ByteArray>(Channel.UNLIMITED)
     private val rpc: BareRpcSession? = if (binaryMode) {
         BareRpcSession(
@@ -169,14 +184,20 @@ class EngineBridge(
         )
     }
 
+    /** The caller owns the handle that this returns. When the caller leaves first, the late handle is closed here. */
     suspend fun mediaOpen(req: MediaOpenReq): MediaOpenRes {
         val session = rpc ?: throw WorkerException("HRPC transport unavailable")
         synchronized(lock) { failure?.let { throw WorkerException(it) } }
+        val open = openScope.async {
+            MediaOpenRes.decode(session.request(PearTubeIpcCommands.MEDIA_OPEN, req.encode()))
+        }
         return try {
-            val replyBytes = session.request(PearTubeIpcCommands.MEDIA_OPEN, req.encode())
-            MediaOpenRes.decode(replyBytes)
+            open.await()
         } catch (e: BareRpcRemoteException) {
             throw WorkerException(e.message)
+        } catch (e: CancellationException) {
+            openScope.launch { runCatching { mediaClose(open.await().handle) } }
+            throw e
         }
     }
 
@@ -238,9 +259,20 @@ class EngineBridge(
         fail(stoppedMessage)
     }
 
-    fun suspend() = transport.suspend()
+    fun suspend() {
+        awake.value = false
+        transport.suspend()
+    }
 
-    fun resume() = transport.resume()
+    fun resume() {
+        transport.resume()
+        awake.value = true
+    }
+
+    /** Returns at once unless [suspend] was the last call; then waits for [resume], or for the engine's end. */
+    internal suspend fun awaitResumed() {
+        awake.first { it }
+    }
 
     fun fail(message: String) {
         synchronized(lock) {
@@ -255,6 +287,7 @@ class EngineBridge(
         }
         pending.values.forEach { it.completeExceptionally(WorkerException(message)) }
         pending.clear()
+        awake.value = true
         onFatal?.invoke(message)
     }
 

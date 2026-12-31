@@ -211,15 +211,14 @@ test(
 )
 
 test(
-  'reclaimLegacyStorage deletes an old store only after its media moved, never one holding the active store',
+  'reclaimLegacyStorage copies the media of old stores and leaves every folder in place',
   { timeout: 180_000 },
   async (t) => {
     const legacyDir = tmp('legacy')
     const nestingDir = tmp('nesting')
     const activeDir = join(nestingDir, 'node')
     mkdirSync(activeDir)
-    // Synthetic account seed. Reclaim deletes only folders of the active account, so the old install linked
-    // this account before the upgrade.
+    // Synthetic account seed: the old install linked this account before the upgrade.
     const account = '33'.repeat(32)
     const seed = async (dir, id) => {
       const old = await createNode({ storage: dir, bootstrap: [] })
@@ -243,15 +242,14 @@ test(
 
     const res = await node.reclaimLegacyStorage({ legacyDirs: [legacyDir, nestingDir, activeDir] })
     assert.equal(res.migrated, 2, `both owned films copied (${JSON.stringify(res)})`)
-    assert.equal(res.removed, 1, 'only the standalone legacy folder is removed')
-    assert.ok(res.freedBytes > 600 * KiB, 'freed bytes reported')
-    assert.equal(existsSync(legacyDir), false, 'legacy folder deleted')
-    assert.equal(existsSync(join(activeDir, 'corestore')), true, 'the active store is untouched')
-    assert.equal(
-      existsSync(join(nestingDir, 'corestore')),
-      true,
-      'a folder holding the active store is never deleted'
+    assert.deepEqual(
+      { removed: res.removed, freedBytes: res.freedBytes, kept: res.kept },
+      { removed: 0, freedBytes: 0, kept: 2 }
     )
+    assert.ok(res.keptBytes > 1200 * KiB, 'kept bytes reported')
+    for (const dir of [legacyDir, nestingDir, activeDir]) {
+      assert.equal(existsSync(join(dir, 'corestore')), true)
+    }
     assert.equal(
       (await node.search('imdb:tt9200005')).length,
       1,

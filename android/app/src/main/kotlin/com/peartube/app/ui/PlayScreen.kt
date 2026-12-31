@@ -181,11 +181,15 @@ import com.peartube.app.p2pSummary
 import com.peartube.app.ChapterSegment
 import com.peartube.app.StoryboardFrameSource
 import com.peartube.app.chapterSegments
+import com.peartube.app.player.AudioFile
 import com.peartube.app.player.Chapter
+import com.peartube.app.player.ChosenAudio
 import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerHost
 import com.peartube.app.player.PlayerState
 import com.peartube.app.player.Track
+import com.peartube.app.player.coversVideo
+import com.peartube.app.player.hasFirstFrame
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -266,7 +270,7 @@ fun VideoSessionHost(
     var touches by remember { mutableIntStateOf(0) }
     var panel by remember(mode) { mutableStateOf<VideoPanel?>(null) }
     var queueSheetOpen by remember { mutableStateOf(false) }
-    var upNextPrompt by remember(liveEntry.key) { mutableStateOf<VideoQueueItem?>(null) }
+    var upNextPrompt by remember(liveEntry.key) { mutableStateOf<UpNextOffer?>(null) }
     var upNextSecondsLeft by remember(liveEntry.key) { mutableIntStateOf(5) }
     var dismissedSkipKeys by remember(playbackId, liveEntry.key) { mutableStateOf(emptySet<String>()) }
     val isTv = remember(context) {
@@ -328,6 +332,7 @@ fun VideoSessionHost(
             }
             withContext(Dispatchers.Main.immediate + NonCancellable) {
                 if (active.get()) {
+                    if (opened != 0L) ChosenAudio.of(liveEntry.audioFile(model.activeExternalPlayback.value))?.let { NativePlayer.selectAudio(opened, it) }
                     if (opened != 0L && (vaultLocked || latestMode == VideoDisplayMode.BackgroundAudio)) {
                         runCatching { NativePlayer.setBackgroundAudio(opened, true) }
                             .onFailure { Log.w("PearTubePlayer", "initial setBackgroundAudio(true) failed", it) }
@@ -434,6 +439,23 @@ fun VideoSessionHost(
         onDispose { lifecycle.removeObserver(observer) }
     }
 
+    var handledEnded by remember { mutableStateOf(false) }
+    /** The film plays, also again after its end: nothing goes on to the next film, and the next end counts. */
+    fun onFilmPlays() {
+        handledEnded = false
+        upNextPrompt = null
+    }
+
+    /** Every seek of the viewer. [h] must be the open player. */
+    fun seekForViewer(h: Long, ms: Long) {
+        resumeController.notifyUserSeek()
+        target = ms
+        seekedAt = SystemClock.uptimeMillis()
+        NativePlayer.seek(h, ms)
+        // The film can end again before the next sample. An older player still says ended here.
+        if (handledEnded && !PlayerState.parse(NativePlayer.state(h)).ended) onFilmPlays()
+    }
+
     // Bridge lockscreen / notification / headset / OS PiP RemoteAction controls into NativePlayer.
     DisposableEffect(handle, liveEntry.key) {
         val h = handle
@@ -506,12 +528,9 @@ fun VideoSessionHost(
 
                     override fun seekTo(positionMs: Long) {
                         if (handle != h) return
-                        resumeController.notifyUserSeek()
                         val curDur = current().durationMs ?: 0L
                         val clamped = if (curDur > 0L) positionMs.coerceIn(0L, curDur) else positionMs.coerceAtLeast(0L)
-                        target = clamped
-                        seekedAt = SystemClock.uptimeMillis()
-                        runCatching { NativePlayer.seek(h, clamped) }
+                        runCatching { seekForViewer(h, clamped) }
                     }
 
                     override fun stop() {
@@ -566,7 +585,7 @@ fun VideoSessionHost(
         val h = handle
         if (h == 0L) return@LaunchedEffect
         var ticks = 0
-        var handledEnded = false
+        handledEnded = false
         var waitingSince = SystemClock.uptimeMillis()
         var healthySince = 0L
         var markedHealthy = false
@@ -588,8 +607,10 @@ fun VideoSessionHost(
             extSession != null &&
             (extSession.isDiscoverVideo || extSession.hasSearchTarget)
         var stallRecoveryTriggered = false
-        while (true) {
+        // Nothing may wait between the handle check and the read: a closed film must not be read.
+        while (handle == h) {
             val st = PlayerState.parse(NativePlayer.state(h))
+            ChosenAudio.playing(h, liveEntry.audioFile(extSession), st.audio)
             st.displayAspect?.let { host.fit(it) }
             st.videoFps?.let { host.matchFrameRate(it) }
             host.shown(st.positionMs)
@@ -682,7 +703,7 @@ fun VideoSessionHost(
                     }
                     if (latestMode == VideoDisplayMode.Fullscreen) {
                         upNextSecondsLeft = 5
-                        upNextPrompt = nextQueued
+                        upNextPrompt = UpNextOffer(nextQueued)
                         controls = true
                     } else {
                         model.onVideoPlaybackEnded()
@@ -690,26 +711,31 @@ fun VideoSessionHost(
                     }
                 }
             } else {
-                handledEnded = false
+                onFilmPlays()
             }
             delay(250)
         }
     }
 
     LaunchedEffect(upNextPrompt) {
-        val prompt = upNextPrompt ?: return@LaunchedEffect
+        val offer = upNextPrompt ?: return@LaunchedEffect
         var sec = 5
         upNextSecondsLeft = sec
         while (sec > 0) {
             delay(1_000L)
+            // While the app is stopped nothing recomposes, so this timer can outlive its offer.
+            if (upNextPrompt !== offer) return@LaunchedEffect
             sec -= 1
             upNextSecondsLeft = sec
         }
-        if (upNextPrompt == prompt) {
-            upNextPrompt = null
-            model.recordWatchProgress(liveEntry, latestState.positionMs, latestState.durationMs, forceSync = true)
-            model.playNextInVideoQueue()
+        upNextPrompt = null
+        // A seek since the last sample plays the film again.
+        if (handle != 0L && !PlayerState.parse(NativePlayer.state(handle)).ended) {
+            onFilmPlays()
+            return@LaunchedEffect
         }
+        model.recordWatchProgress(liveEntry, latestState.positionMs, latestState.durationMs, forceSync = true)
+        model.playNextInVideoQueue()
     }
 
     LaunchedEffect(controls, state.playing, touches, scrubbing, panel, queueSheetOpen, upNextPrompt, mode) {
@@ -764,7 +790,8 @@ fun VideoSessionHost(
     val recovering = videoRecovery.active
     val visibleError = if (recovering) null else error
     val busy = handle != 0L && state.buffering && error == null && !recovering
-    val hasFirstFrame = state.videoWidth != null && (!state.buffering || state.positionMs > 0L)
+    val hasFirstFrame = state.hasFirstFrame
+    val videoCovered = state.coversVideo(error)
     val normalizedChapters = remember(state.chapters, activeExternal?.discoverChapters, state.durationMs) {
         normalizePlaybackChapters(
             containerChapters = state.chapters,
@@ -874,11 +901,7 @@ fun VideoSessionHost(
     fun seekTo(ms: Long) {
         show()
         if (handle == 0L || length <= 0) return
-        resumeController.notifyUserSeek()
-        val to = ms.coerceIn(0L, length)
-        target = to
-        seekedAt = SystemClock.uptimeMillis()
-        NativePlayer.seek(handle, to)
+        seekForViewer(handle, ms.coerceIn(0L, length))
     }
 
     // While the vault is locked, keep NativePlayer and lockscreen MediaSession audio alive
@@ -914,7 +937,7 @@ fun VideoSessionHost(
     if (mode == VideoDisplayMode.Pip) {
         Box(Modifier.fillMaxSize()) {
             Slot(host, Modifier.fillMaxSize(), onBoundsInWindow = null)
-            AnimatedVisibility(!hasFirstFrame && error == null, enter = fadeIn(tween(0)), exit = fadeOut(tween(180))) {
+            AnimatedVisibility(videoCovered, enter = fadeIn(tween(0)), exit = fadeOut(tween(180))) {
                 Box(Modifier.fillMaxSize().background(Color.Black))
             }
         }
@@ -1006,7 +1029,12 @@ fun VideoSessionHost(
             length.takeIf { it > 0L }?.let { clock(it) },
         ).joinToString(" · ")
     }
-    val selectAudio: (Int) -> Unit = { if (handle != 0L) NativePlayer.selectAudio(handle, it) }
+    val selectAudio: (Int) -> Unit = {
+        if (handle != 0L) {
+            NativePlayer.selectAudio(handle, it)
+            ChosenAudio.ask(handle, liveEntry.audioFile(model.activeExternalPlayback.value), it)
+        }
+    }
     val selectSubtitle: (Int) -> Unit = if (externalCaptions) {
         { captions.select(captions.tracks.getOrNull(it)) }
     } else {
@@ -1362,7 +1390,7 @@ fun VideoSessionHost(
                         model.updateVideoSourceRect(Rect(fitted.left, fitted.top, fitted.right, fitted.bottom))
                     }
                 }
-                androidx.compose.animation.AnimatedVisibility(!hasFirstFrame && error == null, enter = fadeIn(tween(0)), exit = fadeOut(tween(180))) {
+                androidx.compose.animation.AnimatedVisibility(videoCovered, enter = fadeIn(tween(0)), exit = fadeOut(tween(180))) {
                     Box(Modifier.fillMaxSize().background(Color.Black))
                 }
                 overlay()
@@ -1398,7 +1426,7 @@ fun VideoSessionHost(
                 Text("Loading next video…", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             }
         }
-        val pendingNext = upNextPrompt
+        val pendingNext = upNextPrompt?.item
         if (pendingNext != null) {
             UpNextBanner(
                 item = pendingNext,
@@ -2117,6 +2145,7 @@ private fun FloatingVideoMiniPlayer(
         busy = busy,
         hasFirstFrame = hasFirstFrame,
         error = error,
+        videoCovered = state.coversVideo(error),
         progress = if (length > 0L) (shown.toFloat() / length).coerceIn(0f, 1f) else 0f,
         bottomClearance = bottomClearance,
         onExpand = { model.expandVideo() },
@@ -2140,6 +2169,7 @@ internal fun MiniPlayerContent(
     busy: Boolean,
     hasFirstFrame: Boolean,
     error: String?,
+    videoCovered: Boolean = !hasFirstFrame && error == null,
     progress: Float,
     bottomClearance: Dp,
     onExpand: () -> Unit,
@@ -2376,7 +2406,7 @@ internal fun MiniPlayerContent(
                 },
         ) {
             Slot(host, Modifier.fillMaxSize(), onBoundsInWindow = null)
-            if (!hasFirstFrame && error == null) {
+            if (videoCovered) {
                 Box(Modifier.fillMaxSize().background(Bg))
             }
 
@@ -3139,6 +3169,9 @@ private fun VideoChip(
     }
 }
 
+/** One offer of the next film. Not a data class: two offers of the same film are two offers, each with its own timer. */
+private class UpNextOffer(val item: VideoQueueItem)
+
 private enum class VideoPanel(val title: String, val parent: VideoPanel? = null) {
     Settings("Video settings"),
     Subtitles("Subtitles", Settings),
@@ -3223,6 +3256,11 @@ private fun VideoRow(
 }
 
 private data class Option(val label: String, val stream: Int, val selected: Boolean)
+
+internal fun Entry.audioFile(session: ActiveExternalPlayback?): AudioFile {
+    val external = session?.takeIf { sourceKind == "external" }
+    return AudioFile(key, external?.id, external?.currentCandidateId, external?.currentSizeBytes)
+}
 
 private fun Track.option(active: Int?): Option {
     val lang = language?.takeIf { it.isNotBlank() && it != "und" }?.let {

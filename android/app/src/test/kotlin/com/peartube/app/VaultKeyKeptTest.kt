@@ -149,6 +149,10 @@ class VaultKeyKeptTest {
         fun authenticate(info: BiometricPrompt.PromptInfo, crypto: BiometricPrompt.CryptoObject) {
             shown += 1
             record("the prompt is on the screen")
+            if (waits) waiting += { answer(crypto) } else answer(crypto)
+        }
+
+        private fun answer(crypto: BiometricPrompt.CryptoObject) {
             error?.let { return callback.onAuthenticationError(BiometricPrompt.ERROR_USER_CANCELED, it) }
             val result = BiometricPrompt.AuthenticationResult::class.java.declaredConstructors.first { it.parameterCount == 2 }
                 .apply { isAccessible = true }
@@ -162,6 +166,9 @@ class VaultKeyKeptTest {
         companion object {
             @Volatile var shown = 0
             @Volatile var error: String? = null
+            /** While true, a prompt stays on the screen until the test runs its entry in [waiting]. */
+            @Volatile var waits = false
+            val waiting = CopyOnWriteArrayList<() -> Unit>()
         }
     }
 
@@ -267,6 +274,8 @@ class VaultKeyKeptTest {
         Engine.reset()
         Prompt.shown = 0
         Prompt.error = null
+        Prompt.waits = false
+        Prompt.waiting.clear()
         Security.addProvider(FakeProvider())
         activity = Robolectric.buildActivity(FragmentActivity::class.java).setup().get()
     }
@@ -514,8 +523,15 @@ class VaultKeyKeptTest {
     fun twoSetupsAtOnceMakeOneVault() {
         phoneWithOldVault(locked = false)
         val model = start()
+        // The stand-ins answer at once, so without this wait the first setup can end before the second call.
+        Prompt.waits = true
         model.enableBiometricVault(activity)
+        until("the first setup is at the prompt") { Prompt.waiting.isNotEmpty() }
+        assertTrue("the first setup is still open", model.vaultBusy.value)
+        assertEquals("the first setup has not saved a vault", 0, Engine.calls.count { it == "vaultSetup" })
         model.enableBiometricVault(activity)
+        Prompt.waits = false
+        Prompt.waiting.forEach { it() }
         until("the setup ends") { !model.vaultBusy.value }
         assertEquals(1, Engine.calls.count { it == "vaultSetup" })
         shutDown(model)

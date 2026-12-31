@@ -5,9 +5,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -32,7 +30,6 @@ import com.peartube.app.ExternalImageCache
 import com.peartube.app.ThumbHash
 import com.peartube.app.extractImdbId
 import com.peartube.app.imdbHeroBackdropUrl
-import com.peartube.app.imdbLogoUrl
 import com.peartube.app.imdbPosterUrl
 import com.peartube.app.titleArtUrl
 import com.peartube.shared.ActiveEngineBridge
@@ -52,10 +49,10 @@ object TvImageCache {
     const val POSTER_MAX_H = 480
     const val THUMB_16_9_MAX_W = 560
     const val THUMB_16_9_MAX_H = 315
+    const val WIDE_CARD_MAX_W = 720
+    const val WIDE_CARD_MAX_H = 405
     const val BACKDROP_MAX_W = 1280
     const val BACKDROP_MAX_H = 720
-    const val LOGO_MAX_W = 640
-    const val LOGO_MAX_H = 240
 
     fun init(context: Context) {
         ExternalImageCache.init(context)
@@ -77,6 +74,9 @@ object TvImageCache {
         if (base.isEmpty()) return clean
         return if (clean.startsWith("/")) "$base$clean" else "$base/$clean"
     }
+
+    /** Whether an image can fill an open 16:9 card. The backdrop route answers with a poster when a title has no wide art. */
+    fun isWideArt(width: Int, height: Int): Boolean = height > 0 && width >= height * 1.3f
 
     private val YT_VIDEO_ID_RE = Regex("^[A-Za-z0-9_-]{11}$")
 
@@ -324,72 +324,34 @@ object TvImageCache {
             if (base.isNotEmpty()) "$base/v1/backdrop/$tt" else ""
         }
     }
-
-    fun resolveLogoUrl(
-        imdbOrId: String?,
-        apiUrl: String?,
-        failClosed: Boolean,
-    ): String {
-        val tt = extractImdbId(imdbOrId) ?: return ""
-        val base = apiUrl?.trim()?.trimEnd('/').orEmpty()
-        if (failClosed) {
-            return if (base.isNotEmpty()) "$base/v1/logo/$tt" else ""
-        }
-        return imdbLogoUrl(tt).orEmpty()
-    }
 }
 
+/**
+ * The wide art for a card that opens, or null until it loads and when the title has none. It loads only while [load] is
+ * true, from the backdrop URL that the page behind the focused card uses.
+ */
 @Composable
-fun TvClearLogo(
-    logoUrl: String,
-    fallbackTitle: String,
-    modifier: Modifier = Modifier,
-    compact: Boolean = false,
-) {
+internal fun rememberTvWideArt(
+    url: String,
+    fallbackUrl: String,
+    legacyCacheUrls: List<String>,
+    load: Boolean,
+): ImageBitmap? {
     val metaEpoch by ExternalDiscoveryApi.localMetaEpoch.collectAsState()
-    var image by remember(logoUrl, metaEpoch) {
-        mutableStateOf<ImageBitmap?>(
-            if (logoUrl.isNotBlank()) {
-                ExternalImageCache.get(logoUrl, TvImageCache.LOGO_MAX_W, TvImageCache.LOGO_MAX_H)
-            } else {
-                null
-            },
-        )
-    }
-    LaunchedEffect(logoUrl, metaEpoch) {
+    var art by remember(url) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(url, fallbackUrl, legacyCacheUrls, metaEpoch, load) {
+        if (!load || art != null || url.isBlank()) return@LaunchedEffect
         TvImageCache.loadImageResolvingBridgeAttach(
-            primaryUrl = logoUrl,
-            maxWidthPx = TvImageCache.LOGO_MAX_W,
-            maxHeightPx = TvImageCache.LOGO_MAX_H,
-            opaque = false,
+            primaryUrl = url,
+            fallbackUrl = fallbackUrl,
+            legacyCacheUrls = legacyCacheUrls,
+            maxWidthPx = TvImageCache.WIDE_CARD_MAX_W,
+            maxHeightPx = TvImageCache.WIDE_CARD_MAX_H,
         ) { loaded ->
-            image = loaded
+            if (loaded != null && TvImageCache.isWideArt(loaded.width, loaded.height)) art = loaded
         }
     }
-    val loaded = image
-    if (loaded != null) {
-        Image(
-            bitmap = loaded,
-            contentDescription = fallbackTitle,
-            contentScale = ContentScale.Fit,
-            alignment = Alignment.CenterStart,
-            modifier = modifier
-                .widthIn(max = if (compact) 300.dp else 380.dp)
-                .heightIn(max = if (compact) 56.dp else 82.dp),
-        )
-    } else {
-        Text(
-            text = fallbackTitle,
-            color = TvWhite,
-            fontSize = if (compact) 30.sp else 38.sp,
-            lineHeight = if (compact) 34.sp else 42.sp,
-            letterSpacing = (-0.6).sp,
-            fontWeight = FontWeight.ExtraBold,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            modifier = modifier,
-        )
-    }
+    return art
 }
 
 @Composable

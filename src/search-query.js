@@ -44,6 +44,7 @@ export function newRun(old, fields) {
   return {
     before: old?.gen === fields.gen && old.rows.size ? old : null,
     busy: 0,
+    late: 0, // the Plays that wait on it: meanwhile it may ask more relays (src/external/peer-play.js)
     at: Date.now(),
     rows: new Map(),
     asked: new Set(),

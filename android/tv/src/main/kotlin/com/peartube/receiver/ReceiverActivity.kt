@@ -2363,6 +2363,10 @@ private fun TvAppRoot(
             TvSourcesPickerOverlay(model = model)
         }
 
+        val dismissSheet = {
+            overlaySheet = null
+            touchHud()
+        }
         if (overlaySheet == TvOverlaySheet.Chapters && normalizedChapters.isNotEmpty()) {
             TvChapterRail(
                 chapters = normalizedChapters,
@@ -2373,13 +2377,9 @@ private fun TvAppRoot(
                 apiUrl = tvApiUrl,
                 onSeek = { targetMs ->
                     issueUserSeek(targetMs)
-                    overlaySheet = null
-                    touchHud()
+                    dismissSheet()
                 },
-                onClose = {
-                    overlaySheet = null
-                    touchHud()
-                },
+                onClose = dismissSheet,
             )
         }
         overlaySheet?.takeIf { it != TvOverlaySheet.Chapters || normalizedChapters.isEmpty() }?.let { sheet ->
@@ -2388,25 +2388,14 @@ private fun TvAppRoot(
                 (sheet == TvOverlaySheet.Chapters && normalizedChapters.isEmpty()) ||
                 (sheet == TvOverlaySheet.UpNext && videoQueue.remainingCount == 0)
             Dialog(
-                onDismissRequest = {
-                    overlaySheet = null
-                    touchHud()
-                },
-                properties = DialogProperties(
-                    usePlatformDefaultWidth = false,
-                    decorFitsSystemWindows = false,
-                ),
+                onDismissRequest = dismissSheet,
+                properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
             ) {
                 Box(
                     Modifier
                         .fillMaxSize()
                         .background(TvBlack.copy(alpha = 0.60f))
-                        .pointerInput(Unit) {
-                            detectTapGestures {
-                                overlaySheet = null
-                                touchHud()
-                            }
-                        },
+                        .pointerInput(Unit) { detectTapGestures { dismissSheet() } },
                     contentAlignment = Alignment.Center,
                 ) {
                     Column(
@@ -2438,81 +2427,40 @@ private fun TvAppRoot(
                             TvHudButton(
                                 label = "Close",
                                 onInteraction = ::touchHud,
-                                onClick = {
-                                    overlaySheet = null
-                                    touchHud()
-                                },
+                                onClick = dismissSheet,
                                 modifier = if (closeGetsInitialFocus) Modifier.focusRequester(sheetFirstFocus) else Modifier,
                             )
                         }
                         when (sheet) {
-                            TvOverlaySheet.Chapters -> {
-                                Text("No chapters available", color = TvDim, fontSize = 14.sp)
-                            }
-                            TvOverlaySheet.Audio -> {
-                                if (audioTracks.isEmpty()) {
-                                    Text("No audio tracks available", color = TvDim, fontSize = 14.sp)
-                                } else {
-                                    LazyColumn(
-                                        Modifier.weight(1f, fill = false),
-                                        contentPadding = PaddingValues(vertical = 4.dp),
-                                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        itemsIndexed(audioTracks, key = { _, t -> t.stream }) { idx, track ->
-                                            val selected = track.stream == activeAudio?.stream
-                                            TvHudButton(
-                                                label = "${if (selected) "✓  " else ""}${fullTrackTitle(track)}",
-                                                primary = selected,
-                                                onInteraction = ::touchHud,
-                                                onClick = {
-                                                    NativePlayer.selectAudio(handle, track.stream)
-                                                    loadedPlayback?.let { ChosenAudio.ask(handle, it.audioFile, track.stream) }
-                                                    overlaySheet = null
-                                                    syncStateSoon()
-                                                },
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .then(if (idx == 0) Modifier.focusRequester(sheetFirstFocus) else Modifier),
-                                            )
-                                        }
-                                    }
+                            TvOverlaySheet.Chapters -> Text("No chapters available", color = TvDim, fontSize = 14.sp)
+                            TvOverlaySheet.Audio -> if (audioTracks.isEmpty()) {
+                                Text("No audio tracks available", color = TvDim, fontSize = 14.sp)
+                            } else {
+                                TvOverlayTrackList(
+                                    tracks = audioTracks,
+                                    activeStream = activeAudio?.stream,
+                                    includeOffOption = false,
+                                    firstFocus = sheetFirstFocus,
+                                    onInteraction = ::touchHud,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                ) { stream ->
+                                    NativePlayer.selectAudio(handle, stream)
+                                    loadedPlayback?.let { ChosenAudio.ask(handle, it.audioFile, stream) }
+                                    overlaySheet = null
+                                    syncStateSoon()
                                 }
                             }
-                            TvOverlaySheet.Subtitles -> {
-                                LazyColumn(
-                                    Modifier.weight(1f, fill = false),
-                                    contentPadding = PaddingValues(vertical = 4.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    item(key = -1) {
-                                        val offSelected = activeSub == null
-                                        TvHudButton(
-                                            label = "${if (offSelected) "✓  " else ""}Subtitles Off",
-                                            primary = offSelected,
-                                            onInteraction = ::touchHud,
-                                            onClick = {
-                                                NativePlayer.selectSubtitle(handle, -1)
-                                                overlaySheet = null
-                                                syncStateSoon()
-                                            },
-                                            modifier = Modifier.fillMaxWidth().focusRequester(sheetFirstFocus),
-                                        )
-                                    }
-                                    itemsIndexed(subTracks, key = { _, t -> t.stream }) { _, track ->
-                                        val selected = track.stream == activeSub?.stream
-                                        TvHudButton(
-                                            label = "${if (selected) "✓  " else ""}${fullTrackTitle(track)}",
-                                            primary = selected,
-                                            onInteraction = ::touchHud,
-                                            onClick = {
-                                                NativePlayer.selectSubtitle(handle, track.stream)
-                                                overlaySheet = null
-                                                syncStateSoon()
-                                            },
-                                            modifier = Modifier.fillMaxWidth(),
-                                        )
-                                    }
-                                }
+                            TvOverlaySheet.Subtitles -> TvOverlayTrackList(
+                                tracks = subTracks,
+                                activeStream = activeSub?.stream,
+                                includeOffOption = true,
+                                firstFocus = sheetFirstFocus,
+                                onInteraction = ::touchHud,
+                                modifier = Modifier.weight(1f, fill = false),
+                            ) { stream ->
+                                NativePlayer.selectSubtitle(handle, stream)
+                                overlaySheet = null
+                                syncStateSoon()
                             }
                             TvOverlaySheet.UpNext -> {
                                 Row(
@@ -2687,6 +2635,48 @@ private fun TvSkipPromptDismissPill(
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
         )
+    }
+}
+
+@Composable
+private fun TvOverlayTrackList(
+    tracks: List<Track>,
+    activeStream: Int?,
+    includeOffOption: Boolean,
+    firstFocus: FocusRequester,
+    onInteraction: () -> Unit,
+    modifier: Modifier = Modifier,
+    onSelect: (Int) -> Unit,
+) {
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = PaddingValues(vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (includeOffOption) {
+            item(key = -1) {
+                val offSelected = activeStream == null
+                TvHudButton(
+                    label = "${if (offSelected) "✓  " else ""}Subtitles Off",
+                    primary = offSelected,
+                    onInteraction = onInteraction,
+                    onClick = { onSelect(-1) },
+                    modifier = Modifier.fillMaxWidth().focusRequester(firstFocus),
+                )
+            }
+        }
+        itemsIndexed(tracks, key = { _, t -> t.stream }) { idx, track ->
+            val selected = track.stream == activeStream
+            TvHudButton(
+                label = "${if (selected) "✓  " else ""}${fullTrackTitle(track)}",
+                primary = selected,
+                onInteraction = onInteraction,
+                onClick = { onSelect(track.stream) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(if (!includeOffOption && idx == 0) Modifier.focusRequester(firstFocus) else Modifier),
+            )
+        }
     }
 }
 

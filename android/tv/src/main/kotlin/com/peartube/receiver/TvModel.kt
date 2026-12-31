@@ -3105,34 +3105,36 @@ class TvModel(
         }
     }
 
+    private fun mergeBrowsePage(
+        existing: List<CatalogBrowseItem>,
+        incoming: List<CatalogBrowseItem>,
+        scopeKey: String,
+        currentSkip: Int,
+        globalExcludedIds: Set<String> = emptySet(),
+    ): Triple<List<CatalogBrowseItem>, Boolean, Int> {
+        val shuffled = TvShelfLogic.shuffleForSession(incoming, sessionShuffleSeed, scopeKey)
+        val merged = TvShelfLogic.mergePageItems(existing, shuffled, globalExcludedIds = globalExcludedIds)
+        val hasMore = incoming.isNotEmpty() && merged.size > existing.size
+        return Triple(merged, hasMore, currentSkip + incoming.size.coerceAtLeast(20))
+    }
+
     fun loadMoreShelfBrowse() {
         val cur = _shelfBrowseState.value
         val route = cur.route ?: return
         if (cur.busy || cur.loadingMore || !cur.hasMore || _apiUrl.value.isNullOrBlank()) return
         _shelfBrowseState.value = cur.copy(loadingMore = true)
         scope.launch {
-            val res = loopbackApi.browseCatalog(
-                type = route.type,
-                list = route.list,
-                genre = route.genre,
-                skip = cur.nextSkip,
-            )
+            val res = loopbackApi.browseCatalog(type = route.type, list = route.list, genre = route.genre, skip = cur.nextSkip)
             val latest = _shelfBrowseState.value
             if (latest.route != route) return@launch
             res.onSuccess { page ->
-                val shuffledIncoming = TvShelfLogic.shuffleForSession(
+                val (merged, hasMore, nextSkip) = mergeBrowsePage(
+                    latest.items,
                     page.items,
-                    sessionShuffleSeed,
                     "${route.shelfId}:skip:${cur.nextSkip}",
+                    latest.nextSkip,
                 )
-                val merged = TvShelfLogic.mergePageItems(latest.items, shuffledIncoming)
-                val gained = merged.size > latest.items.size
-                _shelfBrowseState.value = latest.copy(
-                    items = merged,
-                    loadingMore = false,
-                    hasMore = page.items.isNotEmpty() && gained,
-                    nextSkip = latest.nextSkip + page.items.size.coerceAtLeast(20),
-                )
+                _shelfBrowseState.value = latest.copy(items = merged, loadingMore = false, hasMore = hasMore, nextSkip = nextSkip)
             }.onFailure {
                 _shelfBrowseState.value = latest.copy(loadingMore = false)
             }
@@ -3282,14 +3284,9 @@ class TvModel(
         _externalSearchState.value = ps.copy(result = res.copy(peartube = res.peartube.copy(global = global)))
     }
 
-    // Searches the library again; the Retry of the library screen. A search still running gives way to this one.
-    fun retryLibrary() {
-        scope.launch { library.refresh() }
-    }
+    fun retryLibrary() { scope.launch { library.refresh() } }
 
-    fun refreshAccountDetails() {
-        scope.launch { refreshAccountDetailsInternal() }
-    }
+    fun refreshAccountDetails() { scope.launch { refreshAccountDetailsInternal() } }
 
     private suspend fun refreshAccountDetailsInternal() {
         runCatching { worker.identity() }.onSuccess { _identity.value = it }
@@ -3473,14 +3470,10 @@ class TvModel(
         }
     }
 
-    fun loadMoreHomeShelf(shelfId: String) {
-        loadMoreIntoShelfList(_homeShelves, shelfId)
-    }
+    fun loadMoreHomeShelf(shelfId: String) = loadMoreIntoShelfList(_homeShelves, shelfId)
 
-    fun loadMoreDiscoverShelf(type: String, shelfId: String) {
-        val target = if (type.equals("series", ignoreCase = true)) _discoverSeriesShelves else _discoverMovieShelves
-        loadMoreIntoShelfList(target, shelfId)
-    }
+    fun loadMoreDiscoverShelf(type: String, shelfId: String) =
+        loadMoreIntoShelfList(if (type.equals("series", ignoreCase = true)) _discoverSeriesShelves else _discoverMovieShelves, shelfId)
 
     private fun loadMoreIntoShelfList(
         flow: MutableStateFlow<List<TvCatalogShelf>>,
@@ -3494,41 +3487,26 @@ class TvModel(
         if (shelf.loadingMore || !shelf.hasMore) return
         flow.value = currentList.toMutableList().also { it[idx] = shelf.copy(loadingMore = true) }
         scope.launch {
-            val res = loopbackApi.browseCatalog(
-                type = shelf.type,
-                list = shelf.list,
-                genre = shelf.genre,
-                skip = shelf.nextSkip,
-            )
+            val res = loopbackApi.browseCatalog(type = shelf.type, list = shelf.list, genre = shelf.genre, skip = shelf.nextSkip)
             val latestList = flow.value
             val latestIdx = latestList.indexOfFirst { it.id == shelfId }
             if (latestIdx < 0) return@launch
             val latestShelf = latestList[latestIdx]
-            val siblingIds = latestList
-                .filter { it.id != shelfId }
-                .flatMap { it.items }
-                .map { it.imdbId.trim().lowercase(Locale.ROOT) }
-                .toSet()
+            val siblingIds = latestList.asSequence().filter { it.id != shelfId }.flatMap { it.items.asSequence() }
+                .map { it.imdbId.trim().lowercase(Locale.ROOT) }.toSet()
             res.onSuccess { page ->
-                val shuffledIncoming = TvShelfLogic.shuffleForSession(
+                val (merged, hasMore, nextSkip) = mergeBrowsePage(
+                    latestShelf.items,
                     page.items,
-                    sessionShuffleSeed,
                     "${shelf.id}:skip:${latestShelf.nextSkip}",
+                    latestShelf.nextSkip,
+                    globalExcludedIds = siblingIds,
                 )
-                val merged = TvShelfLogic.mergePageItems(latestShelf.items, shuffledIncoming, globalExcludedIds = siblingIds)
-                val gained = merged.size > latestShelf.items.size
                 flow.value = latestList.toMutableList().also {
-                    it[latestIdx] = latestShelf.copy(
-                        items = merged,
-                        loadingMore = false,
-                        hasMore = page.items.isNotEmpty() && gained,
-                        nextSkip = latestShelf.nextSkip + page.items.size.coerceAtLeast(20),
-                    )
+                    it[latestIdx] = latestShelf.copy(items = merged, loadingMore = false, hasMore = hasMore, nextSkip = nextSkip)
                 }
             }.onFailure {
-                flow.value = latestList.toMutableList().also {
-                    it[latestIdx] = latestShelf.copy(loadingMore = false)
-                }
+                flow.value = latestList.toMutableList().also { it[latestIdx] = latestShelf.copy(loadingMore = false) }
             }
         }
     }
@@ -3541,27 +3519,21 @@ class TvModel(
         _discoverLoadingMore.value = true
         val requestSkip = discoverGridNextSkip
         scope.launch {
-            val res = loopbackApi.browseCatalog(
-                type = browseType,
-                list = curList,
-                genre = curGenre,
-                skip = requestSkip,
-            )
+            val res = loopbackApi.browseCatalog(type = browseType, list = curList, genre = curGenre, skip = requestSkip)
             if (_discoverType.value != browseType || _discoverList.value != curList || _discoverGenre.value != curGenre) {
                 _discoverLoadingMore.value = false
                 return@launch
             }
             res.onSuccess { page ->
-                val shuffledIncoming = TvShelfLogic.shuffleForSession(
+                val (merged, hasMore, nextSkip) = mergeBrowsePage(
+                    _discoverItems.value,
                     page.items,
-                    sessionShuffleSeed,
                     "grid:$browseType:$curList:$curGenre:skip:$requestSkip",
+                    requestSkip,
                 )
-                val merged = TvShelfLogic.mergePageItems(_discoverItems.value, shuffledIncoming)
-                val gained = merged.size > _discoverItems.value.size
                 _discoverItems.value = merged
-                discoverGridNextSkip = requestSkip + page.items.size.coerceAtLeast(20)
-                _discoverHasMore.value = page.items.isNotEmpty() && gained
+                discoverGridNextSkip = nextSkip
+                _discoverHasMore.value = hasMore
             }
             _discoverLoadingMore.value = false
         }
@@ -4266,6 +4238,19 @@ class TvModel(
     private fun tvCatalogBlockedByPrivacy(): Boolean =
         _settings.value.privateRouting || _settings.value.p2pOnlyMetadata
 
+    private fun applyTitleDetailLoaded(cleanImdb: String, detail: CatalogTitleDetail, cachedSimilar: List<CatalogBrowseItem>?) {
+        val needSimilar = cachedSimilar == null && !tvCatalogBlockedByPrivacy() && !_apiUrl.value.isNullOrBlank()
+        _titleDetailState.value = TvTitleDetailState(
+            imdbId = cleanImdb,
+            type = detail.type,
+            busy = false,
+            detail = detail,
+            similar = cachedSimilar.orEmpty(),
+            similarBusy = needSimilar,
+        )
+        if (needSimilar) loadSimilarTitlesForDetail(cleanImdb, detail)
+    }
+
     fun loadTitleDetail(imdbId: String, type: String = "movie") {
         val cleanImdb = TvRecentWatchLogic.normalizeImdbId(imdbId)
         val normType = if (type.trim().equals("series", ignoreCase = true)) "series" else "movie"
@@ -4275,41 +4260,21 @@ class TvModel(
 
         val cachedDetail = synchronized(detailCacheLock) { titleDetailCache[cacheKey] }
         val cachedSimilar = synchronized(detailCacheLock) {
-            similarTitlesCache[cacheKey]
-                ?: cachedDetail?.let { similarTitlesCache["${it.type}:$cleanImdb"] }
+            similarTitlesCache[cacheKey] ?: cachedDetail?.let { similarTitlesCache["${it.type}:$cleanImdb"] }
         }
         if (cachedDetail != null) {
-            val needSimilar = cachedSimilar == null && !tvCatalogBlockedByPrivacy() && !_apiUrl.value.isNullOrBlank()
-            _titleDetailState.value = TvTitleDetailState(
-                imdbId = cleanImdb,
-                type = cachedDetail.type,
-                busy = false,
-                detail = cachedDetail,
-                similar = cachedSimilar.orEmpty(),
-                similarBusy = needSimilar,
-            )
-            if (needSimilar) {
-                loadSimilarTitlesForDetail(cleanImdb, cachedDetail)
-            }
+            applyTitleDetailLoaded(cleanImdb, cachedDetail, cachedSimilar)
             return
         }
 
-        if (_apiUrl.value.isNullOrBlank()) {
-            _titleDetailState.value = TvTitleDetailState(
-                imdbId = cleanImdb.ifEmpty { imdbId },
-                type = normType,
-                busy = false,
-                similar = cachedSimilar.orEmpty(),
-            )
-            return
-        }
-
+        val apiMissing = _apiUrl.value.isNullOrBlank()
         _titleDetailState.value = TvTitleDetailState(
             imdbId = cleanImdb.ifEmpty { imdbId },
             type = normType,
-            busy = true,
+            busy = !apiMissing,
             similar = cachedSimilar.orEmpty(),
         )
+        if (apiMissing) return
         titleDetailJob = scope.launch {
             val res = loopbackApi.getCatalogTitle(imdbId = cleanImdb.ifEmpty { imdbId }, type = normType)
             if (TvRecentWatchLogic.normalizeImdbId(_titleDetailState.value.imdbId) != cleanImdb) return@launch
@@ -4321,18 +4286,7 @@ class TvModel(
                     if (detailKey != cacheKey) titleDetailCache[detailKey] = detail
                     similarTitlesCache[detailKey] ?: similarTitlesCache[cacheKey]
                 }
-                val needSimilar = simCached == null && !tvCatalogBlockedByPrivacy()
-                _titleDetailState.value = TvTitleDetailState(
-                    imdbId = cleanImdb,
-                    type = detail.type,
-                    busy = false,
-                    detail = detail,
-                    similar = simCached.orEmpty(),
-                    similarBusy = needSimilar,
-                )
-                if (needSimilar) {
-                    loadSimilarTitlesForDetail(cleanImdb, detail)
-                }
+                applyTitleDetailLoaded(cleanImdb, detail, simCached)
             }.onFailure { err ->
                 _titleDetailState.value = TvTitleDetailState(
                     imdbId = cleanImdb.ifEmpty { imdbId },
@@ -6984,12 +6938,17 @@ class TvModel(
                     }
                 }
             }
-            "up" -> remoteKeyInjector?.invoke(KeyEvent.KEYCODE_DPAD_UP)
-            "down" -> remoteKeyInjector?.invoke(KeyEvent.KEYCODE_DPAD_DOWN)
-            "left" -> remoteKeyInjector?.invoke(KeyEvent.KEYCODE_DPAD_LEFT)
-            "right" -> remoteKeyInjector?.invoke(KeyEvent.KEYCODE_DPAD_RIGHT)
-            "select", "enter", "ok" -> remoteKeyInjector?.invoke(KeyEvent.KEYCODE_DPAD_CENTER)
-            "menu" -> remoteKeyInjector?.invoke(KeyEvent.KEYCODE_MENU)
+            "up", "down", "left", "right", "select", "enter", "ok", "menu" -> {
+                val code = when (action) {
+                    "up" -> KeyEvent.KEYCODE_DPAD_UP
+                    "down" -> KeyEvent.KEYCODE_DPAD_DOWN
+                    "left" -> KeyEvent.KEYCODE_DPAD_LEFT
+                    "right" -> KeyEvent.KEYCODE_DPAD_RIGHT
+                    "menu" -> KeyEvent.KEYCODE_MENU
+                    else -> KeyEvent.KEYCODE_DPAD_CENTER
+                }
+                remoteKeyInjector?.invoke(code)
+            }
             "back" -> {
                 if (_musicState.value.expanded) {
                     minimizeMusicPlayer()
@@ -7216,34 +7175,26 @@ class TvModel(
         )
 
     fun chooseJustBrowse() = firstRunAccountActions.chooseJustBrowse()
-
     fun openStartNewChannelConfirm() = firstRunAccountActions.openStartNewChannelConfirm()
-
     fun dismissStartNewChannelConfirm() = firstRunAccountActions.dismissStartNewChannelConfirm()
-
     fun confirmStartNewChannel() = firstRunAccountActions.confirmStartNewChannel()
-
-    fun startLinkCandidate() {
-        candidateLinkingController.startLinkCandidate()
-    }
-
+    fun startLinkCandidate() { candidateLinkingController.startLinkCandidate() }
     fun cancelLinkCandidate() {
-        if (candidateLinkingController.cancelLinkCandidate()) {
-            remoteAccountSyncCoordinator.deferredAccountSyncAfterLink = false
-        }
+        if (candidateLinkingController.cancelLinkCandidate()) remoteAccountSyncCoordinator.deferredAccountSyncAfterLink = false
     }
-
-    fun reportSasMismatch() {
-        candidateLinkingController.reportSasMismatch()
-    }
-
-    fun onQrCodeExpired() {
-        candidateLinkingController.onQrCodeExpired()
-    }
-
-    fun onBackFromFinishing() {
-        candidateLinkingController.onBackFromFinishing()
-    }
+    fun reportSasMismatch() = candidateLinkingController.reportSasMismatch()
+    fun onQrCodeExpired() = candidateLinkingController.onQrCodeExpired()
+    fun onBackFromFinishing() = candidateLinkingController.onBackFromFinishing()
+    fun continueFromLinked() = firstRunAccountActions.continueFromLinked()
+    fun guestDataSummary(): TvGuestDataSummary = firstRunAccountActions.guestDataSummary()
+    fun openGuestDataImportFromAccount() = firstRunAccountActions.openGuestDataImportFromAccount()
+    fun importGuestData() = firstRunAccountActions.importGuestData()
+    fun keepGuestDataSeparate() = firstRunAccountActions.keepGuestDataSeparate()
+    private fun handleCandidatePairEvent(event: PairEvent) = candidateLinkingController.handlePairEvent(event)
+    private fun snapshotPreLinkGuestData() = firstRunAccountActions.snapshotPreLinkGuestData()
+    private fun writeAccountChoiceToDisk(state: TvFirstRunState) = firstRunAccountActions.writeAccountChoiceToDisk(state)
+    private fun writeKeptGuestSnapshotToDisk() = firstRunAccountActions.writeKeptGuestSnapshotToDisk()
+    private fun loadKeptGuestSnapshotFromDisk() = firstRunAccountActions.loadKeptGuestSnapshotFromDisk()
 
     fun renameThisTv(name: String) {
         val clean = name.trim()
@@ -7255,39 +7206,29 @@ class TvModel(
         if (curStep is TvFirstRunStep.Linked) {
             _firstRunState.value = cur.copy(activeStep = curStep.copy(deviceName = clean))
         }
-        if (selfWriter.isNotBlank()) {
-            renameWriter(selfWriter, clean)
-        }
+        if (selfWriter.isNotBlank()) renameWriter(selfWriter, clean)
     }
-
-    fun continueFromLinked() = firstRunAccountActions.continueFromLinked()
-
-    fun guestDataSummary(): TvGuestDataSummary = firstRunAccountActions.guestDataSummary()
-
-    fun openGuestDataImportFromAccount() = firstRunAccountActions.openGuestDataImportFromAccount()
-
-    fun importGuestData() = firstRunAccountActions.importGuestData()
-
-    fun keepGuestDataSeparate() = firstRunAccountActions.keepGuestDataSeparate()
-
-    private fun handleCandidatePairEvent(event: PairEvent) {
-        candidateLinkingController.handlePairEvent(event)
-    }
-
-    private fun snapshotPreLinkGuestData() = firstRunAccountActions.snapshotPreLinkGuestData()
-
-    private fun writeAccountChoiceToDisk(state: TvFirstRunState) =
-        firstRunAccountActions.writeAccountChoiceToDisk(state)
-
-    private fun writeKeptGuestSnapshotToDisk() =
-        firstRunAccountActions.writeKeptGuestSnapshotToDisk()
-
-    private fun loadKeptGuestSnapshotFromDisk() =
-        firstRunAccountActions.loadKeptGuestSnapshotFromDisk()
 
     fun openVaultUnlockOverlay() {
         _vaultError.value = null
         _navState.value = TvStateLogic.openOverlay(_navState.value, TvOverlay.VaultUnlock)
+    }
+
+    private fun runPairAction(fallbackError: String, openOverlay: Boolean = false, block: suspend () -> Unit) {
+        if (_pairBusy.value) return
+        _pairBusy.value = true
+        _pairError.value = null
+        if (openOverlay) _navState.value = TvStateLogic.openOverlay(_navState.value, TvOverlay.PairApprove)
+        scope.launch {
+            try {
+                block()
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                _pairError.value = e.message ?: fallbackError
+            } finally {
+                _pairBusy.value = false
+            }
+        }
     }
 
     fun startAddDevice() {
@@ -7297,63 +7238,29 @@ class TvModel(
             _navState.value = TvStateLogic.openOverlay(_navState.value, TvOverlay.VaultUnlock)
             return
         }
-        _pairBusy.value = true
-        _pairError.value = null
-        _navState.value = TvStateLogic.openOverlay(_navState.value, TvOverlay.PairApprove)
-        scope.launch {
-            try {
-                _pairStatus.value = worker.pairStart(deviceName = defaultTvName(), ttlMs = 300_000L)
-            } catch (e: Exception) {
-                _pairError.value = e.message ?: "Could not start device pairing."
-            } finally {
-                _pairBusy.value = false
-            }
+        runPairAction("Could not start device pairing.", openOverlay = true) {
+            _pairStatus.value = worker.pairStart(deviceName = defaultTvName(), ttlMs = 300_000L)
         }
     }
 
     fun cancelAddDevice() {
         _pairError.value = null
         dismissOverlayIf(TvOverlay.PairApprove)
-        scope.launch {
-            runCatching { worker.pairCancel() }.onSuccess { _pairStatus.value = it }
-        }
+        scope.launch { runCatching { worker.pairCancel() }.onSuccess { _pairStatus.value = it } }
     }
 
-    fun approvePairing(requestId: String) {
-        if (_pairBusy.value) return
-        _pairBusy.value = true
-        _pairError.value = null
-        scope.launch {
-            try {
-                val res = worker.pairApprove(requestId)
-                val device = res.optString("deviceName").ifBlank { "device" }
-                _notice.value = "Approved & linked $device"
-                dismissOverlayIf(TvOverlay.PairApprove)
-                runCatching { worker.pairStatus() }.onSuccess { _pairStatus.value = it }
-                refreshCore()
-            } catch (e: Exception) {
-                _pairError.value = e.message ?: "Could not approve pairing request."
-            } finally {
-                _pairBusy.value = false
-            }
-        }
+    fun approvePairing(requestId: String) = runPairAction("Could not approve pairing request.") {
+        val device = worker.pairApprove(requestId).optString("deviceName").ifBlank { "device" }
+        _notice.value = "Approved & linked $device"
+        dismissOverlayIf(TvOverlay.PairApprove)
+        runCatching { worker.pairStatus() }.onSuccess { _pairStatus.value = it }
+        refreshCore()
     }
 
-    fun denyPairing(requestId: String) {
-        if (_pairBusy.value) return
-        _pairBusy.value = true
-        _pairError.value = null
-        scope.launch {
-            try {
-                worker.pairDeny(requestId)
-                _notice.value = "Pairing request denied"
-                runCatching { worker.pairStatus() }.onSuccess { _pairStatus.value = it }
-            } catch (e: Exception) {
-                _pairError.value = e.message ?: "Could not deny pairing request."
-            } finally {
-                _pairBusy.value = false
-            }
-        }
+    fun denyPairing(requestId: String) = runPairAction("Could not deny pairing request.") {
+        worker.pairDeny(requestId)
+        _notice.value = "Pairing request denied"
+        runCatching { worker.pairStatus() }.onSuccess { _pairStatus.value = it }
     }
 
     private fun localOwnPublishedEntries(): List<Entry> {
@@ -7363,12 +7270,25 @@ class TvModel(
         }
     }
 
-    fun syncFromAccount(unlockVaultKey: String? = null) {
-        scope.launch { syncFromAccountInternal(unlockVaultKey) }
-    }
+    fun syncFromAccount(unlockVaultKey: String? = null) { scope.launch { syncFromAccountInternal(unlockVaultKey) } }
 
-    private suspend fun syncFromAccountInternal(unlockVaultKey: String? = null) {
+    private suspend fun syncFromAccountInternal(unlockVaultKey: String? = null) =
         remoteAccountSyncCoordinator.syncFromAccount(unlockVaultKey)
+
+    private fun runVaultAction(fallbackError: String, block: suspend () -> Unit) {
+        if (_vaultBusy.value) return
+        _vaultBusy.value = true
+        _vaultError.value = null
+        scope.launch {
+            try {
+                block()
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                _vaultError.value = e.message ?: fallbackError
+            } finally {
+                _vaultBusy.value = false
+            }
+        }
     }
 
     fun setupPassphraseVault(passphrase: String) {
@@ -7377,57 +7297,45 @@ class TvModel(
             _vaultError.value = "Use a passphrase of at least 6 characters."
             return
         }
-        if (_vaultBusy.value) return
-        _vaultBusy.value = true
-        _vaultError.value = null
-        scope.launch {
-            try {
-                val res = worker.vaultSetup(
-                    JSONObject()
-                        .put("passphrase", clean)
-                        .put("slotLabel", defaultTvName()),
-                )
-                sessionVaultKey = res.vmkHex.takeIf { it.isNotBlank() }
-                sessionVaultPassphrase = clean
-                _vaultStatus.value = res.status
-                scrubLocalPersonalFiles()
-                saveSettingsToDisk(_settings.value, vaultConfigured = true)
-                _notice.value = "Passphrase vault enabled"
-                dismissOverlayIf(TvOverlay.VaultUnlock)
-                refreshCore()
-            } catch (e: Exception) {
-                _vaultError.value = e.message ?: "Could not configure vault."
-            } finally {
-                _vaultBusy.value = false
-            }
+        runVaultAction("Could not configure vault.") {
+            val res = worker.vaultSetup(JSONObject().put("passphrase", clean).put("slotLabel", defaultTvName()))
+            sessionVaultKey = res.vmkHex.takeIf { it.isNotBlank() }
+            sessionVaultPassphrase = clean
+            _vaultStatus.value = res.status
+            scrubLocalPersonalFiles()
+            saveSettingsToDisk(_settings.value, vaultConfigured = true)
+            _notice.value = "Passphrase vault enabled"
+            dismissOverlayIf(TvOverlay.VaultUnlock)
+            refreshCore()
         }
     }
 
     fun unlockPassphraseVault(passphrase: String) {
-        if (passphrase.isBlank() || _vaultBusy.value) return
-        _vaultBusy.value = true
-        _vaultError.value = null
+        if (passphrase.isBlank()) return
+        runVaultAction("Incorrect passphrase.") {
+            val unlocked = worker.vaultUnlock(JSONObject().put("passphrase", passphrase))
+            sessionVaultPassphrase = passphrase
+            _vaultStatus.value = unlocked.status
+            dismissOverlayIf(TvOverlay.VaultUnlock)
+            _notice.value = "Vault unlocked"
+            refreshCore()
+            syncFromAccount()
+            loadExternalConfig()
+            loopbackApi.listDiscoverCreators().onSuccess { list ->
+                _discoverCreators.value = list
+                syncDiscoverFollowStates(list)
+            }
+            if (_firstRunState.value.resumeLinkAfterVaultUnlock) startLinkCandidate()
+        }
+    }
+
+    private fun <T> runWorkerNoticeAction(fallbackError: String, onResult: (T) -> String, block: suspend () -> T) {
         scope.launch {
-            try {
-                val unlocked = worker.vaultUnlock(JSONObject().put("passphrase", passphrase))
-                sessionVaultPassphrase = passphrase
-                _vaultStatus.value = unlocked.status
-                dismissOverlayIf(TvOverlay.VaultUnlock)
-                _notice.value = "Vault unlocked"
+            runCatching { block() }.onSuccess {
+                _notice.value = onResult(it)
                 refreshCore()
-                syncFromAccount()
-                loadExternalConfig()
-                loopbackApi.listDiscoverCreators().onSuccess { list ->
-                    _discoverCreators.value = list
-                    syncDiscoverFollowStates(list)
-                }
-                if (_firstRunState.value.resumeLinkAfterVaultUnlock) {
-                    startLinkCandidate()
-                }
-            } catch (e: Exception) {
-                _vaultError.value = e.message ?: "Incorrect passphrase."
-            } finally {
-                _vaultBusy.value = false
+            }.onFailure { err ->
+                _notice.value = err.message ?: fallbackError
             }
         }
     }
@@ -7451,26 +7359,13 @@ class TvModel(
     fun renameWriter(writerKey: String, name: String) {
         val clean = name.trim()
         if (clean.isEmpty()) return
-        scope.launch {
-            runCatching { worker.renameWriter(writerKey, clean) }.onSuccess {
-                _notice.value = "Device renamed"
-                refreshCore()
-            }.onFailure { err ->
-                _notice.value = err.message ?: "Could not rename device."
-            }
-        }
+        runWorkerNoticeAction("Could not rename device.", { "Device renamed" }) { worker.renameWriter(writerKey, clean) }
     }
 
-    fun revokeWriter(writerKey: String) {
-        scope.launch {
-            runCatching { worker.revokeWriter(writerKey) }.onSuccess {
-                _notice.value = "Removed. If someone else has this device, they may still get back in."
-                refreshCore()
-            }.onFailure { err ->
-                _notice.value = err.message ?: "Could not remove device."
-            }
-        }
-    }
+    fun revokeWriter(writerKey: String) = runWorkerNoticeAction(
+        "Could not remove device.",
+        { "Removed. If someone else has this device, they may still get back in." },
+    ) { worker.revokeWriter(writerKey) }
 
     fun updateNetworkSettings(
         lanDiscovery: Boolean = _settings.value.lanDiscovery,
@@ -7574,16 +7469,10 @@ class TvModel(
         }
     }
 
-    fun clearCache() {
-        scope.launch {
-            runCatching { worker.clearCache() }.onSuccess { (cleared, _) ->
-                _notice.value = if (cleared > 0L) "Cache cleared" else "Cache is already empty"
-                refreshCore()
-            }.onFailure { err ->
-                _notice.value = err.message ?: "Could not clear cache."
-            }
-        }
-    }
+    fun clearCache() = runWorkerNoticeAction<Pair<Long, Long>>(
+        "Could not clear cache.",
+        { (cleared, _) -> if (cleared > 0L) "Cache cleared" else "Cache is already empty" },
+    ) { worker.clearCache() }
 
     private fun saveSettingsToDisk(next: Settings, vaultConfigured: Boolean = _vaultStatus.value.configured) {
         scope.launch(diskIo) {

@@ -82,7 +82,7 @@ internal fun TvChapterRail(
     var focusedIdx by remember { mutableIntStateOf(initial) }
     val requesters = remember(chapters.size) { List(chapters.size) { FocusRequester() } }
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = (initial - 1).coerceAtLeast(0))
-    LaunchedEffect(Unit) { runCatching { requesters[initial].requestFocus() } }
+    LaunchedEffect(Unit) { requesters[initial].tryRequestFocus() }
     val segments = remember(chapters, durationMs) { chapterSegments(chapters, durationMs) }
     val clockState = LocalTvClock.current
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {

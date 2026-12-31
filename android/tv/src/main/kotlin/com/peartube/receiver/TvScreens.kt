@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -93,6 +94,17 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.util.Locale
+
+@Composable
+private fun TvAutoDismissBannerEffect(value: String?, delayMs: Long, current: () -> String?, clear: () -> Unit) {
+    LaunchedEffect(value) {
+        val msg = value ?: return@LaunchedEffect
+        if (msg.isNotBlank()) {
+            delay(delayMs)
+            if (current() == msg) clear()
+        }
+    }
+}
 
 @Composable
 private fun InitialContentFocus(delayMs: Long, key: Any? = Unit, secondKey: Any? = Unit, focus: suspend () -> Unit) {
@@ -212,24 +224,8 @@ fun TvRootScreen(
     }
 
     var topNavFocused by remember(navState.currentRoute) { mutableStateOf(false) }
-    LaunchedEffect(notice) {
-        val msg = notice ?: return@LaunchedEffect
-        if (msg.isNotBlank()) {
-            delay(NOTICE_BANNER_AUTO_DISMISS_MS)
-            if (model.notice.value == msg) {
-                model.clearNotice()
-            }
-        }
-    }
-    LaunchedEffect(errorBanner) {
-        val err = errorBanner ?: return@LaunchedEffect
-        if (err.isNotBlank()) {
-            delay(ERROR_BANNER_AUTO_DISMISS_MS)
-            if (model.errorBanner.value == err) {
-                model.clearErrorBanner()
-            }
-        }
-    }
+    TvAutoDismissBannerEffect(notice, NOTICE_BANNER_AUTO_DISMISS_MS, { model.notice.value }, model::clearNotice)
+    TvAutoDismissBannerEffect(errorBanner, ERROR_BANNER_AUTO_DISMISS_MS, { model.errorBanner.value }, model::clearErrorBanner)
     if (activeFirstRunStep != null) {
         Box(
             modifier = Modifier
@@ -2136,22 +2132,10 @@ private fun TvSearchScreen(
         }
 
         if (!starting && query.isNotBlank() && matchingHistory.isNotEmpty()) {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .then(focus.controls())
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = TvPageInset),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+            TvChipStripRow(modifier = focus.controls(), verticalAlignment = Alignment.CenterVertically) {
                 Text("Recent:", color = TvDim, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 matchingHistory.forEach { entry ->
-                    TvMediaChip(
-                        label = entry.query,
-                        onClick = { searchFor(entry.query) },
-                        onLongClick = { pastSearchMenu(entry.query) },
-                    )
+                    TvMediaChip(label = entry.query, onClick = { searchFor(entry.query) }, onLongClick = { pastSearchMenu(entry.query) })
                 }
             }
         }
@@ -2184,10 +2168,7 @@ private fun TvSearchScreen(
                                 },
                             )
                         }
-                        Row(
-                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = TvPageInset),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
+                        TvChipStripRow {
                             searchHistory.take(16).forEach { entry ->
                                 TvMediaChip(
                                     label = entry.query,
@@ -2213,10 +2194,7 @@ private fun TvSearchScreen(
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.padding(horizontal = TvPageInset),
                         )
-                        Row(
-                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = TvPageInset),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
+                        TvChipStripRow {
                             quickQueries.forEach { term -> TvMediaChip(label = term, onClick = { searchFor(term) }) }
                         }
                     }
@@ -2330,15 +2308,12 @@ private fun TvSearchScreen(
                     TvSearchList("tracks", "Tracks (${localTracks.size})", focus) {
                         localTracks.take(8).forEach { row ->
                             val idx = row.album.items.indexOfFirst { it.entry.key == row.entry.key }.coerceAtLeast(0)
-                            TvFocusableCard(onClick = { model.playAlbumTracks(row.album, idx) }) {
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                    Column(Modifier.weight(1f)) {
-                                        Text(row.name, color = TvInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                                        Text("${row.artist} · ${row.albumName}", color = TvDim, fontSize = 13.sp)
-                                    }
-                                    TvBadge("Play track", color = TvAccent, background = TvAccentSoft)
-                                }
-                            }
+                            TvSearchActionRow(
+                                title = row.name,
+                                subtitle = "${row.artist} · ${row.albumName}",
+                                badgeLabel = "Play track",
+                                onClick = { model.playAlbumTracks(row.album, idx) },
+                            )
                         }
                     }
                 }
@@ -2439,15 +2414,12 @@ private fun TvSearchScreen(
                 item(key = "search_shared") {
                     TvSearchList("shared", "Shared by other people (${globalSearch.rows.size})", focus) {
                         globalSearch.rows.take(15).forEach { hit ->
-                            TvFocusableCard(onClick = { model.playGlobalHit(hit) }) {
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        Text(hit.title, color = TvInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        Text(tvSharedLine(hit.title, hit.size, hit.relays), color = TvDim, fontSize = 13.sp)
-                                    }
-                                    TvBadge("Play", color = TvAccent, background = TvAccentSoft)
-                                }
-                            }
+                            TvSearchActionRow(
+                                title = hit.title,
+                                subtitle = tvSharedLine(hit.title, hit.size, hit.relays),
+                                badgeLabel = "Play",
+                                onClick = { model.playGlobalHit(hit) },
+                            )
                         }
                     }
                 }
@@ -2476,7 +2448,37 @@ private fun TvSearchScreen(
     }
 }
 
-/** Results of a search that stand below each other, under a heading like the one of a [TvShelf]. */
+@Composable
+private fun TvChipStripRow(
+    modifier: Modifier = Modifier,
+    verticalAlignment: Alignment.Vertical = Alignment.Top,
+    content: @Composable RowScope.() -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(modifier)
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = TvPageInset),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = verticalAlignment,
+        content = content,
+    )
+}
+
+@Composable
+private fun TvSearchActionRow(title: String, subtitle: String, badgeLabel: String, onClick: () -> Unit) {
+    TvFocusableCard(onClick = onClick) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(title, color = TvInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(subtitle, color = TvDim, fontSize = 13.sp)
+            }
+            TvBadge(badgeLabel, color = TvAccent, background = TvAccentSoft)
+        }
+    }
+}
+
 @Composable
 private fun TvSearchList(key: String, title: String, focus: TvBrowseFocus, rows: @Composable ColumnScope.() -> Unit) {
     TvShelf(key = key, title = title, focus = focus, hint = "OK to play") {

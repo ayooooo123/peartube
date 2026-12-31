@@ -96,6 +96,15 @@ function writeStreamChunk(stream, chunk) {
   })
 }
 
+// `hrpc` drops the error of a stream it destroys, and the reader would take the bare close for the end of the film. So the
+// error goes to the bare-rpc stream below it, which sends it with its code.
+function failMediaRead(outStream, err) {
+  if (outStream.destroyed) return
+  if (outStream.writeStream) return outStream.writeStream.destroy(err)
+  logger.event('warn', 'rpc', 'media read error not sent', { error: err })
+  outStream.destroy(err)
+}
+
 export function attachHrpcServer(stream, handlers) {
   const { workerMethods, getPeerCommands, getMediaSessions, onHostEvent } = handlers
 
@@ -109,27 +118,36 @@ export function attachHrpcServer(stream, handlers) {
 
   hrpc.onMediaRead(async (outStream) => {
     const req = outStream.data
+    // The reader gets the error. Without a listener it would also be uncaught, which the app gets as `fatal`.
+    outStream.on('error', () => {})
     const media = getMediaSessions()
     if (!media) {
-      outStream.destroy(new Error('Media sessions not started'))
+      failMediaRead(outStream, new Error('Media sessions not started'))
       return
     }
     const ac = createAbortController()
     const abort = () => ac.abort()
     outStream.once('close', abort)
     outStream.once('error', abort)
+    // A reader that cancels without an error closes only the bare-rpc stream: `hrpc` does not pass that on.
+    outStream.writeStream?.once('close', () => outStream.destroy())
+    let writing = false
     try {
       await media.readStream(
         req,
         async (chunk) => {
+          writing = true
           const ok = await writeStreamChunk(outStream, chunk)
+          writing = false
           if (!ok) ac.abort()
         },
         ac.signal
       )
-      if (!outStream.destroyed) outStream.end()
+      // The engine closed the film while its reader is paused, so that chunk is lost: a clean end would hide it.
+      if (writing) failMediaRead(outStream, new Error('Unknown media handle'))
+      else if (!outStream.destroyed) outStream.end()
     } catch (err) {
-      if (!outStream.destroyed) outStream.destroy(err)
+      failMediaRead(outStream, err)
     } finally {
       outStream.removeListener('close', abort)
       outStream.removeListener('error', abort)

@@ -499,6 +499,80 @@ for (const [what, marks, frees] of [
   })
 }
 
+// A reader from block `from` to the end that pauses at its first data. `blocks(n)` waits up to 10 s for `n` blocks.
+async function openPaused(node, ref, from, marks = {}) {
+  const headers = { range: `bytes=${from * BLOB_BLOCK_SIZE}-`, ...marks }
+  const res = await new Promise((resolve, reject) => {
+    http.get(node.streamUrl(ref), { headers, agent: false }, resolve).once('error', reject)
+  })
+  res.on('error', () => {})
+  let got = 0
+  await new Promise((resolve) => {
+    res.on('data', (chunk) => (got += chunk.length))
+    res.once('data', () => {
+      res.pause()
+      resolve()
+    })
+  })
+  await sleep(500) // the buffers fill
+  const blocks = async (n) => {
+    for (let i = 0; i < 100 && got < n * BLOB_BLOCK_SIZE; i++) await sleep(100)
+    return got / BLOB_BLOCK_SIZE
+  }
+  return { res, blocks }
+}
+
+// The film is whole and no peer has it: a block that goes is gone.
+test(
+  'over HTTP on a full disk, a viewer near the end that pauses for long gets the rest',
+  { timeout: 180_000 },
+  async (t) => {
+    const { node, refs, disk } = await openTv(t, { film: 512 }, { streamServer: true })
+    const { film } = refs
+    const viewer = await openPaused(node, film, 480)
+    const now = Date.now
+    t.mock.method(Date, 'now', () => now() + 31_000)
+    assert.equal(await ask(node, film, `${472 * BLOB_BLOCK_SIZE}-`), 40 * BLOB_BLOCK_SIZE)
+    disk.free = 900 * MiB
+    await node.enforceCacheCeiling({ keepHex: film.blobs })
+    assert.ok((await held(node, film)) < 512, 'the watched part makes room')
+    viewer.res.resume()
+    assert.equal(await viewer.blocks(32), 32, 'the viewer gets every block')
+  }
+)
+
+// The viewer is at block 320. A hover from block 20 pauses, goes on, and then waits for block 60, which nobody has.
+test(
+  'over HTTP on a full disk, the 30 s of a hover start again after a pause',
+  { timeout: 180_000 },
+  async (t) => {
+    const { node, refs, disk } = await openTv(t, { film: 512 }, { streamServer: true })
+    const { film } = refs
+    await readHttp(node, film, 320, 1)
+    await dropBlock({ node, film }, 60)
+    const hover = await openPaused(node, film, 20, { 'x-peartube-probe': 'index' })
+    const now = Date.now
+    let skew = 31_000
+    t.mock.method(Date, 'now', () => now() + skew)
+    disk.free = 900 * MiB
+    const trim = async (from) => {
+      await node.enforceCacheCeiling({ keepHex: film.blobs })
+      assert.equal(await held(node, film, 320), 192, 'what the viewer still needs')
+      return held(node, film, from)
+    }
+    assert.equal(await trim(20), 491, 'a paused hover holds the trim')
+    disk.free = Infinity // on a full disk the missing block is refused at once
+    hover.res.resume()
+    assert.equal(await hover.blocks(40), 40, 'it goes on to the missing block')
+    assert.equal(node.blobServer.activeStreams, 2, 'and waits for it')
+    disk.free = 900 * MiB
+    skew += 25_000
+    assert.equal(await trim(44), 467, 'it holds the trim 25 s after the pause')
+    skew += 6_000
+    assert.ok((await trim(44)) < 467, 'it waited 30 s for data: the watched part makes room')
+  }
+)
+
 // One request for each 16 MiB, as some players read, or 2 MiB, as the web player reads. The cap pass runs when none is
 // open.
 for (const [stepMiB, capMiB] of [

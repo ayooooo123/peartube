@@ -118,6 +118,7 @@ export function createBlobRangeServer(store, opts = {}) {
     // Where each live reader of a film is now, for the trim behind it. A probe plays nothing. A request counts from
     // its arrival: opening the film waits for a trim that runs, which must not clear what the request asks for.
     // One that does not play (a hover, a look at the end) counts until it had no data for a while: it may wait for good.
+    // A reader that takes no data now is not one that waits for it.
     readPositions(hex) {
       const idle = (rec) => rec.plays === false && Date.now() - rec.dataAt > IDLE_LOOK_MS
       return [...activeStreams, ...opening]
@@ -514,15 +515,17 @@ export function createBlobRangeServer(store, opts = {}) {
       served += chunk.byteLength
       streamRec.turn = ++turns
       streamRec.fed = true
-      streamRec.dataAt = Date.now()
       // The ceiling keeps a window around `position` and trims behind it when one film alone exceeds the budget.
       if (!info.probe) streamRec.position = start + served
       if (streamRec.plays) progress.set(hex, Math.max(progress.get(hex) || 0, streamRec.position))
       advanceWindow()
-      if (!res.write(chunk)) rs.pause()
+      streamRec.dataAt = res.write(chunk) ? Date.now() : Infinity
+      if (streamRec.dataAt === Infinity) rs.pause()
     })
     res.on('drain', () => {
-      if (!done && !ended) rs.resume()
+      if (done || ended) return
+      streamRec.dataAt = Date.now()
+      rs.resume()
     })
     rs.once('end', () => {
       ended = true

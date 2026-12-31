@@ -124,21 +124,8 @@ internal class CatalogApi(
     }
 }
 
-// A ReceiverWorker whose engine is `engine`. It is made without running its constructor, which would start the worklet.
-internal fun workerWith(ctx: Context, engine: EngineTransport): ReceiverWorker {
-    val unsafeField = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe").apply { isAccessible = true }
-    val unsafe = unsafeField.get(null)
-    val allocate = unsafe.javaClass.getMethod("allocateInstance", Class::class.java)
-    val worker = allocate.invoke(unsafe, ReceiverWorker::class.java) as ReceiverWorker
-    fun set(name: String, value: Any) =
-        ReceiverWorker::class.java.getDeclaredField(name).apply { isAccessible = true }.set(worker, value)
-    set("appContext", ctx)
-    set("scope", CoroutineScope(SupervisorJob() + Dispatchers.Default))
-    set("lifecycle", Executors.newSingleThreadExecutor().asCoroutineDispatcher())
-    set("ready", CompletableDeferred<Any?>())
-    set("session", ReceiverWorkletSession(storeDir = ctx.noBackupFilesDir, transport = engine, autoRead = true))
-    return worker
-}
+internal fun workerWith(ctx: Context, engine: EngineTransport): ReceiverWorker =
+    newFakeReceiverWorker(ctx, engine)
 
 private fun libraryEntry(imdb: String, title: String) = JSONObject()
     .put("key", "k-$imdb")

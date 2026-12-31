@@ -169,21 +169,8 @@ private val HARBOUR = JSONArray().put(hit("search/aa:0:10:0:5000"))
 // One blob holding the same video twice, in two byte ranges.
 private val TWIN = JSONArray().put(hit("search/aa:0:10:0:5000")).put(hit("search/aa:10:10:5000:5000"))
 
-// A ReceiverWorker whose engine is `engine`. It is made without running its constructor, which would start the worklet.
-private fun workerOn(ctx: Context, engine: LateHitEngine): ReceiverWorker {
-    val unsafeField = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe").apply { isAccessible = true }
-    val unsafe = unsafeField.get(null)
-    val allocate = unsafe.javaClass.getMethod("allocateInstance", Class::class.java)
-    val worker = allocate.invoke(unsafe, ReceiverWorker::class.java) as ReceiverWorker
-    fun set(name: String, value: Any) =
-        ReceiverWorker::class.java.getDeclaredField(name).apply { isAccessible = true }.set(worker, value)
-    set("appContext", ctx)
-    set("scope", CoroutineScope(SupervisorJob() + Dispatchers.Default))
-    set("lifecycle", Executors.newSingleThreadExecutor().asCoroutineDispatcher())
-    set("ready", CompletableDeferred<Any?>())
-    set("session", ReceiverWorkletSession(storeDir = ctx.noBackupFilesDir, transport = engine, autoRead = true, available = engine.awake))
-    return worker
-}
+private fun workerOn(ctx: Context, engine: LateHitEngine): ReceiverWorker =
+    newFakeReceiverWorker(ctx, engine, available = engine.awake)
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29], application = Application::class, qualifiers = "w1280dp-h720dp-land-tvdpi")

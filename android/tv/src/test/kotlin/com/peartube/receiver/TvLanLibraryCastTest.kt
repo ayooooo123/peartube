@@ -315,20 +315,6 @@ class TvLanLibraryCastTest {
         Thread.sleep(10)
     }
 
-    // As TvLateGlobalHitsTest: a worker made without its constructor, which would start the real engine.
-    private fun workerOn(engine: EngineTransport): ReceiverWorker {
-        val unsafeField = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe").apply { isAccessible = true }
-        val unsafe = unsafeField.get(null)
-        val worker = unsafe.javaClass.getMethod("allocateInstance", Class::class.java)
-            .invoke(unsafe, ReceiverWorker::class.java) as ReceiverWorker
-        fun set(name: String, value: Any) =
-            ReceiverWorker::class.java.getDeclaredField(name).apply { isAccessible = true }.set(worker, value)
-        set("appContext", ctx)
-        set("scope", CoroutineScope(SupervisorJob() + Dispatchers.Default))
-        set("lifecycle", Executors.newSingleThreadExecutor().asCoroutineDispatcher())
-        set("ready", CompletableDeferred<Any?>())
-        set("session", ReceiverWorkletSession(storeDir = ctx.noBackupFilesDir, transport = engine, autoRead = true))
-        set("canWakeForCast", { false })
-        return worker
-    }
+    private fun workerOn(engine: EngineTransport): ReceiverWorker =
+        newFakeReceiverWorker(ctx, engine, canWakeForCast = { false })
 }

@@ -1,32 +1,23 @@
 package com.peartube.receiver
 
 import com.peartube.app.AccountNetworkPrefs
-import com.peartube.app.AccountState
 import com.peartube.app.AccountSyncStatus
 import com.peartube.app.Entry
 import com.peartube.app.IdentityInfo
 import com.peartube.app.PairEvent
 import com.peartube.app.PairStatus
 import com.peartube.app.Settings
-import com.peartube.app.SourceSpec
 import com.peartube.app.Status
-import com.peartube.app.TrafficRoutes
 import com.peartube.app.WatchProgress
-import com.peartube.shared.EngineTransport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import org.json.JSONArray
@@ -40,84 +31,40 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 
-private class FirstRunFakeTransport(
-    private val responder: (method: String, params: JSONObject) -> Any?,
-) : EngineTransport {
-    val calls = mutableListOf<Pair<String, JSONObject>>()
-    private val incoming = Channel<String>(Channel.UNLIMITED)
+private fun fakeStatus(channel: String, guest: Boolean = false, storageDir: String = ""): Status =
+    fakeTvStatus(channel = channel, guest = guest, storageDir = storageDir)
 
-    override suspend fun send(line: ByteArray) {
-        val req = JSONObject(String(line, Charsets.UTF_8))
-        val id = req.getInt("id")
-        val method = req.getString("method")
-        val params = req.optJSONObject("params") ?: JSONObject()
-        calls += method to params
-        val result = responder(method, params)
-        val resp = JSONObject().put("id", id).put("result", result ?: JSONObject.NULL)
-        incoming.trySend(resp.toString())
-    }
+private suspend fun MutableStateFlow<TvFirstRunState>.awaitWaiting(timeoutMs: Long = 2_000L): TvFirstRunState =
+    withTimeout(timeoutMs) { first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting } }
 
-    override suspend fun read(onLine: (String) -> Unit) {
-        for (line in incoming) onLine(line)
-    }
+private suspend fun MutableStateFlow<TvFirstRunState>.awaitFinishingFailure(timeoutMs: Long = 2_000L): TvFirstRunState =
+    withTimeout(timeoutMs) { first { (it.activeStep as? TvFirstRunStep.Finishing)?.failure != null } }
 
-    fun emitEvent(event: JSONObject) {
-        incoming.trySend(event.toString())
-    }
+private suspend fun MutableStateFlow<TvFirstRunState>.awaitLinked(timeoutMs: Long = 2_000L): TvFirstRunState =
+    withTimeout(timeoutMs) { first { it.activeStep is TvFirstRunStep.Linked } }
 
-    fun close() {
-        incoming.close()
-    }
+private suspend fun TvCandidateLinkingController.startAndEmitLinked(
+    stateFlow: MutableStateFlow<TvFirstRunState>,
+    sessionId: String,
+    channelKey: String,
+    accountKey: String,
+    inviterName: String = "",
+    timeoutMs: Long = 2_000L,
+): TvFirstRunState {
+    assertTrue(startLinkCandidate())
+    val waiting = stateFlow.awaitWaiting(timeoutMs)
+    handlePairEvent(
+        PairEvent(
+            type = "linked",
+            sessionId = sessionId,
+            channelKey = channelKey,
+            accountKey = accountKey,
+            inviterName = inviterName,
+            reopenNeeded = true,
+        ),
+    )
+    return waiting
 }
-
-private class AsyncFirstRunFakeTransport(
-    private val scope: CoroutineScope,
-    private val responder: suspend (method: String, params: JSONObject) -> Any?,
-) : EngineTransport {
-    val calls = java.util.Collections.synchronizedList(mutableListOf<Pair<String, JSONObject>>())
-    private val incoming = Channel<String>(Channel.UNLIMITED)
-
-    override suspend fun send(line: ByteArray) {
-        val req = JSONObject(String(line, Charsets.UTF_8))
-        val id = req.getInt("id")
-        val method = req.getString("method")
-        val params = req.optJSONObject("params") ?: JSONObject()
-        calls += method to params
-        scope.launch {
-            val result = responder(method, params)
-            val resp = JSONObject().put("id", id).put("result", result ?: JSONObject.NULL)
-            incoming.trySend(resp.toString())
-        }
-    }
-
-    override suspend fun read(onLine: (String) -> Unit) {
-        for (line in incoming) onLine(line)
-    }
-
-    fun close() {
-        incoming.close()
-    }
-}
-
-private fun fakeStatus(
-    channel: String,
-    guest: Boolean = false,
-    storageDir: String = "",
-): Status = Status(
-    tracker = if (guest) "" else channel,
-    channel = if (guest) "" else channel,
-    writer = "1".repeat(64),
-    writable = !guest,
-    guest = guest,
-    blobs = "2".repeat(64),
-    blobBytes = 0L,
-    peers = 1L,
-    lanPeers = 1L,
-    routes = TrafficRoutes.Empty,
-    lan = null,
-    apiUrl = "http://127.0.0.1:18500",
-    storageDir = storageDir,
-)
 
 class TvFirstRunAndQrLinkingTest {
     @Test
@@ -129,7 +76,7 @@ class TvFirstRunAndQrLinkingTest {
             File(externalPeerSeed, "identity.json").writeText(
                 JSONObject().put("founded", "e".repeat(64)).toString(),
             )
-            val transport = FirstRunFakeTransport { method, _ ->
+            val transport = FakeJsonRpcTransport { method, _ ->
                 when (method) {
                     "init" -> JSONObject().put("ok", true)
                     "receiverStart" -> JSONObject()
@@ -225,15 +172,13 @@ class TvFirstRunAndQrLinkingTest {
             var reopenKeepStorage: Boolean? = null
             var reopenSkipAutoMigrate: Boolean? = null
             val reopened = CompletableDeferred<Unit>()
-            val host = object : TvCandidateLinkingHost {
-                override fun isVaultLocked() = false
-                override fun defaultDeviceName() = "Living Room TV"
-                override fun currentSettings() = Settings()
-                override fun currentStatus() = fakeStatus("", guest = true)
-                override fun guestDataSummary() = TvGuestDataSummary(watchedCount = 2)
-                override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long) =
-                    PairStatus(active = true, mode = "candidate", sessionId = "sess-a", qrPayload = qr, expiresAt = 999_999L)
-                override suspend fun pairCancel(reason: String) = PairStatus()
+            val host = object : FakeCandidateLinkingHost(
+                sessionId = "sess-a",
+                qrPayload = qr,
+                channel = wrongChannel,
+                accountKey = expectedAccount,
+                guestSummary = TvGuestDataSummary(watchedCount = 2),
+            ) {
                 override suspend fun reopenLinkedNode(
                     settings: Settings,
                     deviceName: String,
@@ -243,40 +188,13 @@ class TvFirstRunAndQrLinkingTest {
                     reopenKeepStorage = keepCurrentStorage
                     reopenSkipAutoMigrate = skipAutoMigrate
                     reopened.complete(Unit)
-                    return fakeStatus(wrongChannel, guest = false) to "http://127.0.0.1:18500"
+                    return super.reopenLinkedNode(settings, deviceName, keepCurrentStorage, skipAutoMigrate)
                 }
-                override suspend fun fetchStatus() = fakeStatus(wrongChannel, guest = false)
-                override suspend fun fetchIdentity() = IdentityInfo(channel = wrongChannel)
-                override suspend fun fetchAccountSyncStatus() = AccountSyncStatus(open = true, accountKey = expectedAccount)
-                override suspend fun fetchLibraryEntries() = emptyList<Entry>()
-                override suspend fun onLinkedVerified(
-                    verifiedChannelKey: String,
-                    settings: Settings,
-                    status: Status,
-                    identity: IdentityInfo,
-                    syncStatus: AccountSyncStatus,
-                    entries: List<Entry>,
-                    newState: TvFirstRunState,
-                ) {}
             }
             val controller = TvCandidateLinkingController(this, stateFlow, host)
-            controller.startLinkCandidate()
-            withTimeout(2_000L) {
-                stateFlow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting }
-            }
-            controller.handlePairEvent(
-                PairEvent(
-                    type = "linked",
-                    sessionId = "sess-a",
-                    channelKey = expectedChannel,
-                    accountKey = expectedAccount,
-                    reopenNeeded = true,
-                ),
-            )
+            controller.startAndEmitLinked(stateFlow, "sess-a", expectedChannel, expectedAccount)
             withTimeout(5_000L) { reopened.await() }
-            val failed = withTimeout(2_000L) {
-                stateFlow.first { (it.activeStep as? TvFirstRunStep.Finishing)?.failure != null }
-            }
+            val failed = stateFlow.awaitFinishingFailure()
             assertEquals(true, reopenKeepStorage)
             assertEquals(true, reopenSkipAutoMigrate)
             assertEquals(TvAccountMode.Linking, failed.accountMode)
@@ -298,52 +216,17 @@ class TvFirstRunAndQrLinkingTest {
         // Case C: library refresh throws -> fails S4 (never swallowed as empty library)
         run {
             val stateFlow = MutableStateFlow(TvFirstRunState(accountMode = TvAccountMode.Guest))
-            val host = object : TvCandidateLinkingHost {
-                override fun isVaultLocked() = false
-                override fun defaultDeviceName() = "Living Room TV"
-                override fun currentSettings() = Settings()
-                override fun currentStatus() = fakeStatus("", guest = true)
-                override fun guestDataSummary() = TvGuestDataSummary()
-                override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long) =
-                    PairStatus(active = true, mode = "candidate", sessionId = "sess-c", qrPayload = qr, expiresAt = 999_999L)
-                override suspend fun pairCancel(reason: String) = PairStatus()
-                override suspend fun reopenLinkedNode(
-                    settings: Settings,
-                    deviceName: String,
-                    keepCurrentStorage: Boolean,
-                    skipAutoMigrate: Boolean,
-                ) = fakeStatus(expectedChannel, guest = false) to "http://127.0.0.1:18500"
-                override suspend fun fetchStatus() = fakeStatus(expectedChannel, guest = false)
-                override suspend fun fetchIdentity() = IdentityInfo(channel = expectedChannel)
-                override suspend fun fetchAccountSyncStatus() = AccountSyncStatus(open = true, accountKey = expectedAccount)
+            val host = object : FakeCandidateLinkingHost(
+                sessionId = "sess-c",
+                qrPayload = qr,
+                channel = expectedChannel,
+                accountKey = expectedAccount,
+            ) {
                 override suspend fun fetchLibraryEntries(): List<Entry> = throw IllegalStateException("search_failed")
-                override suspend fun onLinkedVerified(
-                    verifiedChannelKey: String,
-                    settings: Settings,
-                    status: Status,
-                    identity: IdentityInfo,
-                    syncStatus: AccountSyncStatus,
-                    entries: List<Entry>,
-                    newState: TvFirstRunState,
-                ) {}
             }
             val controller = TvCandidateLinkingController(this, stateFlow, host)
-            controller.startLinkCandidate()
-            withTimeout(2_000L) {
-                stateFlow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting }
-            }
-            controller.handlePairEvent(
-                PairEvent(
-                    type = "linked",
-                    sessionId = "sess-c",
-                    channelKey = expectedChannel,
-                    accountKey = expectedAccount,
-                    reopenNeeded = true,
-                ),
-            )
-            val failed = withTimeout(2_000L) {
-                stateFlow.first { (it.activeStep as? TvFirstRunStep.Finishing)?.failure != null }
-            }
+            controller.startAndEmitLinked(stateFlow, "sess-c", expectedChannel, expectedAccount)
+            val failed = stateFlow.awaitFinishingFailure()
             assertEquals("search_failed", (failed.activeStep as TvFirstRunStep.Finishing).failure?.reason)
             assertEquals(TvAccountMode.Linking, failed.accountMode)
         }
@@ -352,55 +235,17 @@ class TvFirstRunAndQrLinkingTest {
         run {
             val stateFlow = MutableStateFlow(TvFirstRunState(accountMode = TvAccountMode.Guest))
             var verifiedCount = 0
-            val host = object : TvCandidateLinkingHost {
-                override fun isVaultLocked() = false
-                override fun defaultDeviceName() = "Living Room TV"
-                override fun currentSettings() = Settings()
-                override fun currentStatus() = fakeStatus("", guest = true)
-                override fun guestDataSummary() = TvGuestDataSummary(watchedCount = 3, sourcesCount = 1)
-                override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long) =
-                    PairStatus(active = true, mode = "candidate", sessionId = "sess-d", qrPayload = qr, expiresAt = 999_999L)
-                override suspend fun pairCancel(reason: String) = PairStatus()
-                override suspend fun reopenLinkedNode(
-                    settings: Settings,
-                    deviceName: String,
-                    keepCurrentStorage: Boolean,
-                    skipAutoMigrate: Boolean,
-                ) = fakeStatus(expectedChannel, guest = false) to "http://127.0.0.1:18500"
-                override suspend fun fetchStatus() = fakeStatus(expectedChannel, guest = false)
-                override suspend fun fetchIdentity() = IdentityInfo(channel = expectedChannel)
-                override suspend fun fetchAccountSyncStatus() = AccountSyncStatus(open = true, accountKey = expectedAccount)
-                override suspend fun fetchLibraryEntries() = emptyList<Entry>()
-                override suspend fun onLinkedVerified(
-                    verifiedChannelKey: String,
-                    settings: Settings,
-                    status: Status,
-                    identity: IdentityInfo,
-                    syncStatus: AccountSyncStatus,
-                    entries: List<Entry>,
-                    newState: TvFirstRunState,
-                ) {
-                    verifiedCount++
-                }
-            }
-            val controller = TvCandidateLinkingController(this, stateFlow, host)
-            controller.startLinkCandidate()
-            withTimeout(2_000L) {
-                stateFlow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting }
-            }
-            controller.handlePairEvent(
-                PairEvent(
-                    type = "linked",
-                    sessionId = "sess-d",
-                    channelKey = expectedChannel,
-                    accountKey = expectedAccount,
-                    inviterName = "Phone",
-                    reopenNeeded = true,
-                ),
+            val host = FakeCandidateLinkingHost(
+                sessionId = "sess-d",
+                qrPayload = qr,
+                channel = expectedChannel,
+                accountKey = expectedAccount,
+                guestSummary = TvGuestDataSummary(watchedCount = 3, sourcesCount = 1),
+                onVerified = { verifiedCount++ },
             )
-            val linkedState = withTimeout(2_000L) {
-                stateFlow.first { it.activeStep is TvFirstRunStep.Linked }
-            }
+            val controller = TvCandidateLinkingController(this, stateFlow, host)
+            controller.startAndEmitLinked(stateFlow, "sess-d", expectedChannel, expectedAccount, inviterName = "Phone")
+            val linkedState = stateFlow.awaitLinked()
             assertEquals(TvAccountMode.Linked, linkedState.accountMode)
             assertEquals(1, verifiedCount)
 
@@ -435,12 +280,7 @@ class TvFirstRunAndQrLinkingTest {
         var reopenCalls = 0
 
         val stateFlow = MutableStateFlow(TvFirstRunState(accountMode = TvAccountMode.Guest))
-        val host = object : TvCandidateLinkingHost {
-            override fun isVaultLocked() = false
-            override fun defaultDeviceName() = "TV"
-            override fun currentSettings() = Settings()
-            override fun currentStatus() = fakeStatus("", guest = true)
-            override fun guestDataSummary() = TvGuestDataSummary()
+        val host = object : FakeCandidateLinkingHost(deviceName = "TV", apiUrl = null) {
             override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long): PairStatus {
                 pairStartCalls++
                 return PairStatus(
@@ -465,21 +305,8 @@ class TvFirstRunAndQrLinkingTest {
                 skipAutoMigrate: Boolean,
             ): Pair<Status, String?> {
                 reopenCalls++
-                return fakeStatus("a".repeat(64)) to null
+                return super.reopenLinkedNode(settings, deviceName, keepCurrentStorage, skipAutoMigrate)
             }
-            override suspend fun fetchStatus() = fakeStatus("a".repeat(64))
-            override suspend fun fetchIdentity() = IdentityInfo(channel = "a".repeat(64))
-            override suspend fun fetchAccountSyncStatus() = AccountSyncStatus(open = true, accountKey = "c".repeat(64))
-            override suspend fun fetchLibraryEntries() = emptyList<Entry>()
-            override suspend fun onLinkedVerified(
-                verifiedChannelKey: String,
-                settings: Settings,
-                status: Status,
-                identity: IdentityInfo,
-                syncStatus: AccountSyncStatus,
-                entries: List<Entry>,
-                newState: TvFirstRunState,
-            ) {}
         }
 
         val controller = TvCandidateLinkingController(this, stateFlow, host)
@@ -495,9 +322,7 @@ class TvFirstRunAndQrLinkingTest {
 
             // 2. Start a fresh attempt -> becomes Waiting with sessionId "sess-1" (first actual pairStart).
             controller.startLinkCandidate()
-            val waiting = withTimeout(2_000L) {
-                stateFlow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting }
-            }
+            val waiting = stateFlow.awaitWaiting()
             assertEquals(1, pairStartCalls)
             assertEquals("sess-1", waiting.activeSessionId)
 
@@ -529,14 +354,15 @@ class TvFirstRunAndQrLinkingTest {
         var pairCancelDuringTimeoutCalls = 0
         var reopenCalls = 0
         var verifiedCalls = 0
-        val host = object : TvCandidateLinkingHost {
-            override fun isVaultLocked() = false
-            override fun defaultDeviceName() = "TV"
-            override fun currentSettings() = Settings()
-            override fun currentStatus() = fakeStatus("", guest = true)
-            override fun guestDataSummary() = TvGuestDataSummary()
-            override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long) =
-                PairStatus(active = true, mode = "candidate", sessionId = "sess-t", qrPayload = qr, expiresAt = 999_999L)
+        val host = object : FakeCandidateLinkingHost(
+            sessionId = "sess-t",
+            qrPayload = qr,
+            channel = expectedChannel,
+            accountKey = expectedAccount,
+            deviceName = "TV",
+            apiUrl = null,
+            onVerified = { verifiedCalls++ },
+        ) {
             override suspend fun pairCancel(reason: String): PairStatus {
                 if (reason == "timeout") {
                     pairCancelDuringTimeoutCalls++
@@ -565,21 +391,6 @@ class TvFirstRunAndQrLinkingTest {
                 }
                 return fakeStatus(expectedChannel) to null
             }
-            override suspend fun fetchStatus() = fakeStatus(expectedChannel)
-            override suspend fun fetchIdentity() = IdentityInfo(channel = expectedChannel)
-            override suspend fun fetchAccountSyncStatus() = AccountSyncStatus(open = true, accountKey = expectedAccount)
-            override suspend fun fetchLibraryEntries() = emptyList<Entry>()
-            override suspend fun onLinkedVerified(
-                verifiedChannelKey: String,
-                settings: Settings,
-                status: Status,
-                identity: IdentityInfo,
-                syncStatus: AccountSyncStatus,
-                entries: List<Entry>,
-                newState: TvFirstRunState,
-            ) {
-                verifiedCalls++
-            }
         }
 
         val controller = TvCandidateLinkingController(
@@ -590,19 +401,7 @@ class TvFirstRunAndQrLinkingTest {
             onFinishingWatchdogFinished = { watchdogFinished.complete(Unit) },
         )
         try {
-            controller.startLinkCandidate()
-            withTimeout(5_000L) {
-                stateFlow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting }
-            }
-            controller.handlePairEvent(
-                PairEvent(
-                    type = "linked",
-                    sessionId = "sess-t",
-                    channelKey = expectedChannel,
-                    accountKey = expectedAccount,
-                    reopenNeeded = true,
-                ),
-            )
+            controller.startAndEmitLinked(stateFlow, "sess-t", expectedChannel, expectedAccount, timeoutMs = 5_000L)
             withTimeout(5_000L) { reopenStarted.await() }
             controller.onBackFromFinishing()
             assertEquals(
@@ -613,9 +412,7 @@ class TvFirstRunAndQrLinkingTest {
             // Fire the finishing timeout watchdog deterministically AFTER reopenStarted is reached.
             watchdogTrigger.complete(Unit)
             withTimeout(5_000L) { watchdogFinished.await() }
-            val timedOut = withTimeout(5_000L) {
-                stateFlow.first { (it.activeStep as? TvFirstRunStep.Finishing)?.failure != null }
-            }
+            val timedOut = stateFlow.awaitFinishingFailure(5_000L)
             assertTrue(withTimeout(5_000L) { reopenCancelled.await() })
             assertFalse(reopenFixtureTimedOut)
             val failure = (timedOut.activeStep as TvFirstRunStep.Finishing).failure
@@ -677,15 +474,15 @@ class TvFirstRunAndQrLinkingTest {
         val expectedAccount = "c".repeat(64)
         val stateFlow = MutableStateFlow(TvFirstRunState(accountMode = TvAccountMode.Guest))
         var verifiedCalls = 0
-        val host = object : TvCandidateLinkingHost {
-            override fun isVaultLocked() = false
-            override fun defaultDeviceName() = "TV"
-            override fun currentSettings() = Settings()
-            override fun currentStatus() = fakeStatus("", guest = true)
-            override fun guestDataSummary() = TvGuestDataSummary()
-            override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long) =
-                PairStatus(active = true, mode = "candidate", sessionId = "sess-slow", qrPayload = qr, expiresAt = 999_999L)
-            override suspend fun pairCancel(reason: String) = PairStatus()
+        val host = object : FakeCandidateLinkingHost(
+            sessionId = "sess-slow",
+            qrPayload = qr,
+            channel = expectedChannel,
+            accountKey = expectedAccount,
+            deviceName = "TV",
+            apiUrl = null,
+            onVerified = { verifiedCalls++ },
+        ) {
             // Closing the guest node waits for a running blob copy: the reopen outlasts the watchdog.
             override suspend fun reopenLinkedNode(
                 settings: Settings,
@@ -696,21 +493,6 @@ class TvFirstRunAndQrLinkingTest {
                 delay(1_500L)
                 return fakeStatus(expectedChannel) to null
             }
-            override suspend fun fetchStatus() = fakeStatus(expectedChannel)
-            override suspend fun fetchIdentity() = IdentityInfo(channel = expectedChannel)
-            override suspend fun fetchAccountSyncStatus() = AccountSyncStatus(open = true, accountKey = expectedAccount)
-            override suspend fun fetchLibraryEntries() = emptyList<Entry>()
-            override suspend fun onLinkedVerified(
-                verifiedChannelKey: String,
-                settings: Settings,
-                status: Status,
-                identity: IdentityInfo,
-                syncStatus: AccountSyncStatus,
-                entries: List<Entry>,
-                newState: TvFirstRunState,
-            ) {
-                verifiedCalls++
-            }
         }
         val controller = TvCandidateLinkingController(
             scope = this,
@@ -719,9 +501,7 @@ class TvFirstRunAndQrLinkingTest {
             finishingTimeoutMs = 500L,
         )
         controller.startLinkCandidate()
-        withTimeout(5_000L) {
-            stateFlow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting }
-        }
+        stateFlow.awaitWaiting(5_000L)
         val event = PairEvent(
             sessionId = "sess-slow",
             channelKey = expectedChannel,
@@ -757,15 +537,19 @@ class TvFirstRunAndQrLinkingTest {
             val lifecycleOrder = mutableListOf<String>()
             var trackerWritten = false
             var persistedState: TvFirstRunState? = null
-            val host = object : TvCandidateLinkingHost {
-                override fun isVaultLocked() = false
-                override fun defaultDeviceName() = "Living Room TV"
-                override fun currentSettings() = Settings()
-                override fun currentStatus() = fakeStatus("", guest = true, storageDir = committedStore.path)
-                override fun guestDataSummary() = TvGuestDataSummary(watchedCount = 2)
-                override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long) =
-                    PairStatus(active = true, mode = "candidate", sessionId = "sess-store", qrPayload = qr, expiresAt = 999_999L)
-                override suspend fun pairCancel(reason: String) = PairStatus()
+            val host = object : FakeCandidateLinkingHost(
+                sessionId = "sess-store",
+                qrPayload = qr,
+                channel = expectedChannel,
+                accountKey = expectedAccount,
+                storageDir = committedStore.path,
+                guestSummary = TvGuestDataSummary(watchedCount = 2),
+                onVerified = {
+                    assertTrue(stateFlow.value.activeStep is TvFirstRunStep.Linked)
+                    trackerWritten = true
+                    lifecycleOrder += "onLinkedVerified"
+                },
+            ) {
                 override suspend fun reopenLinkedNode(
                     settings: Settings,
                     deviceName: String,
@@ -775,13 +559,8 @@ class TvFirstRunAndQrLinkingTest {
                     // During S4, remote network preference reopen MUST be deferred until S4 settles.
                     assertTrue(TvFirstRunLogic.shouldDeferRemoteNetworkReopen(stateFlow.value))
                     assertTrue(TvFirstRunLogic.resolveNodeReopenOptions(stateFlow.value, hasPendingGuestData = true).deferReopen)
-                    return fakeStatus(expectedChannel, guest = false, storageDir = committedStore.path) to "http://127.0.0.1:18500"
+                    return super.reopenLinkedNode(settings, deviceName, keepCurrentStorage, skipAutoMigrate)
                 }
-                override suspend fun fetchStatus() =
-                    fakeStatus(expectedChannel, guest = false, storageDir = committedStore.path)
-                override suspend fun fetchIdentity() = IdentityInfo(channel = expectedChannel)
-                override suspend fun fetchAccountSyncStatus() = AccountSyncStatus(open = true, accountKey = expectedAccount)
-                override suspend fun fetchLibraryEntries() = emptyList<Entry>()
                 override suspend fun persistLinkedChoice(
                     newState: TvFirstRunState,
                     guestDataSummary: TvGuestDataSummary,
@@ -793,52 +572,15 @@ class TvFirstRunAndQrLinkingTest {
                     lifecycleOrder += "persistLinkedChoice"
                     persistedState = newState
                     if (!commitGate.tryBeginCommit()) return false
-                    TvPersistedAccountChoice.save(
-                        castDir,
-                        TvPersistedAccountChoice(
-                            mode = newState.accountMode,
-                            accountName = newState.accountName,
-                            hasKeptGuestData = newState.hasKeptGuestData,
-                            hasPendingGuestImport = newState.hasPendingGuestImport,
-                            linkedStorageDir = newState.linkedStorageDir,
-                            linkedChannelKey = newState.linkedChannelKey,
-                        ),
-                    )
+                    TvPersistedAccountChoice.saveState(castDir, newState)
                     commitGate.markCommitted()
                     return true
-                }
-                override suspend fun onLinkedVerified(
-                    verifiedChannelKey: String,
-                    settings: Settings,
-                    status: Status,
-                    identity: IdentityInfo,
-                    syncStatus: AccountSyncStatus,
-                    entries: List<Entry>,
-                    newState: TvFirstRunState,
-                ) {
-                    assertTrue(stateFlow.value.activeStep is TvFirstRunStep.Linked)
-                    trackerWritten = true
-                    lifecycleOrder += "onLinkedVerified"
                 }
             }
 
             val controller = TvCandidateLinkingController(this, stateFlow, host)
-            controller.startLinkCandidate()
-            withTimeout(2_000L) {
-                stateFlow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting }
-            }
-            controller.handlePairEvent(
-                PairEvent(
-                    type = "linked",
-                    sessionId = "sess-store",
-                    channelKey = expectedChannel,
-                    accountKey = expectedAccount,
-                    reopenNeeded = true,
-                ),
-            )
-            val linkedState = withTimeout(2_000L) {
-                stateFlow.first { it.activeStep is TvFirstRunStep.Linked }
-            }
+            controller.startAndEmitLinked(stateFlow, "sess-store", expectedChannel, expectedAccount)
+            val linkedState = stateFlow.awaitLinked()
             assertEquals(listOf("persistLinkedChoice", "onLinkedVerified"), lifecycleOrder)
             assertEquals(committedStore.path, linkedState.linkedStorageDir)
             assertEquals(committedStore.path, persistedState?.linkedStorageDir)
@@ -887,7 +629,7 @@ class TvFirstRunAndQrLinkingTest {
             val resolvedBootSettings = TvFirstRunLogic.resolveBootSettings(staleDiskSettings, coldState)
             assertEquals(expectedChannel, resolvedBootSettings.tracker)
 
-            val transport = FirstRunFakeTransport { method, _ ->
+            val transport = FakeJsonRpcTransport { method, _ ->
                 when (method) {
                     "init" -> JSONObject().put("ok", true)
                     "start" -> JSONObject()
@@ -924,26 +666,15 @@ class TvFirstRunAndQrLinkingTest {
             // Persistence failure MUST fail S4 without ever advancing to S5 Linked or writing tracker.
             val failFlow = MutableStateFlow(TvFirstRunState(accountMode = TvAccountMode.Guest))
             var failOnLinkedVerifiedCalls = 0
-            val failingHost = object : TvCandidateLinkingHost {
-                override fun isVaultLocked() = false
-                override fun defaultDeviceName() = "Living Room TV"
-                override fun currentSettings() = Settings()
-                override fun currentStatus() = fakeStatus("", guest = true, storageDir = committedStore.path)
-                override fun guestDataSummary() = TvGuestDataSummary(watchedCount = 2)
-                override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long) =
-                    PairStatus(active = true, mode = "candidate", sessionId = "sess-persist-fail", qrPayload = qr, expiresAt = 999_999L)
-                override suspend fun pairCancel(reason: String) = PairStatus()
-                override suspend fun reopenLinkedNode(
-                    settings: Settings,
-                    deviceName: String,
-                    keepCurrentStorage: Boolean,
-                    skipAutoMigrate: Boolean,
-                ) = fakeStatus(expectedChannel, guest = false, storageDir = committedStore.path) to "http://127.0.0.1:18500"
-                override suspend fun fetchStatus() =
-                    fakeStatus(expectedChannel, guest = false, storageDir = committedStore.path)
-                override suspend fun fetchIdentity() = IdentityInfo(channel = expectedChannel)
-                override suspend fun fetchAccountSyncStatus() = AccountSyncStatus(open = true, accountKey = expectedAccount)
-                override suspend fun fetchLibraryEntries() = emptyList<Entry>()
+            val failingHost = object : FakeCandidateLinkingHost(
+                sessionId = "sess-persist-fail",
+                qrPayload = qr,
+                channel = expectedChannel,
+                accountKey = expectedAccount,
+                storageDir = committedStore.path,
+                guestSummary = TvGuestDataSummary(watchedCount = 2),
+                onVerified = { failOnLinkedVerifiedCalls++ },
+            ) {
                 override suspend fun persistLinkedChoice(
                     newState: TvFirstRunState,
                     guestDataSummary: TvGuestDataSummary,
@@ -953,35 +684,10 @@ class TvFirstRunAndQrLinkingTest {
                     commitGate.markCommitFailed()
                     throw IOException("disk_full")
                 }
-                override suspend fun onLinkedVerified(
-                    verifiedChannelKey: String,
-                    settings: Settings,
-                    status: Status,
-                    identity: IdentityInfo,
-                    syncStatus: AccountSyncStatus,
-                    entries: List<Entry>,
-                    newState: TvFirstRunState,
-                ) {
-                    failOnLinkedVerifiedCalls++
-                }
             }
             val failController = TvCandidateLinkingController(this, failFlow, failingHost)
-            failController.startLinkCandidate()
-            withTimeout(2_000L) {
-                failFlow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting }
-            }
-            failController.handlePairEvent(
-                PairEvent(
-                    type = "linked",
-                    sessionId = "sess-persist-fail",
-                    channelKey = expectedChannel,
-                    accountKey = expectedAccount,
-                    reopenNeeded = true,
-                ),
-            )
-            val failedPersist = withTimeout(2_000L) {
-                failFlow.first { (it.activeStep as? TvFirstRunStep.Finishing)?.failure != null }
-            }
+            failController.startAndEmitLinked(failFlow, "sess-persist-fail", expectedChannel, expectedAccount)
+            val failedPersist = failFlow.awaitFinishingFailure()
             assertEquals(TvAccountMode.Linking, failedPersist.accountMode)
             assertEquals("disk_full", (failedPersist.activeStep as TvFirstRunStep.Finishing).failure?.reason)
             assertEquals(0, failOnLinkedVerifiedCalls)
@@ -1009,60 +715,21 @@ class TvFirstRunAndQrLinkingTest {
                 var writeChoiceInvoked = false
                 var verifiedAfterTimeout = 0
                 val timeoutFlow = MutableStateFlow(TvFirstRunState(accountMode = TvAccountMode.Guest))
-                val timeoutHost = object : TvCandidateLinkingHost {
-                    override fun isVaultLocked() = false
-                    override fun defaultDeviceName() = "Living Room TV"
-                    override fun currentSettings() = Settings()
-                    override fun currentStatus() = fakeStatus("", guest = true, storageDir = "/data/tv/store")
-                    override fun guestDataSummary() = TvGuestDataSummary(watchedCount = 1)
-                    override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long) =
-                        PairStatus(active = true, mode = "candidate", sessionId = "sess-race-1", qrPayload = qr, expiresAt = 999_999L)
-                    override suspend fun pairCancel(reason: String) = PairStatus()
-                    override suspend fun reopenLinkedNode(
-                        settings: Settings,
-                        deviceName: String,
-                        keepCurrentStorage: Boolean,
-                        skipAutoMigrate: Boolean,
-                    ) = fakeStatus(expectedChannel, guest = false, storageDir = "/data/tv/store") to "http://127.0.0.1:18500"
-                    override suspend fun fetchStatus() = fakeStatus(expectedChannel, guest = false, storageDir = "/data/tv/store")
-                    override suspend fun fetchIdentity() = IdentityInfo(channel = expectedChannel)
-                    override suspend fun fetchAccountSyncStatus() = AccountSyncStatus(open = true, accountKey = expectedAccount)
-                    override suspend fun fetchLibraryEntries() = emptyList<Entry>()
+                val timeoutHost = object : FakeCandidateLinkingHost(
+                    sessionId = "sess-race-1",
+                    qrPayload = qr,
+                    channel = expectedChannel,
+                    accountKey = expectedAccount,
+                    storageDir = "/data/tv/store",
+                    guestSummary = TvGuestDataSummary(watchedCount = 1),
+                    onVerified = { verifiedAfterTimeout++ },
+                ) {
                     override suspend fun persistLinkedChoice(
                         newState: TvFirstRunState,
                         guestDataSummary: TvGuestDataSummary,
                         commitGate: TvFinishingCommitGate,
-                    ): Boolean = withContext(Dispatchers.IO + NonCancellable) {
-                        persistEntered.complete(Unit)
-                        withTimeout(5_000L) { snapshotWriteGate.await() }
-                        val reserved = commitGate.tryBeginCommit()
-                        if (reserved) {
-                            writeChoiceInvoked = true
-                            TvPersistedAccountChoice.save(
-                                castDirTimeout,
-                                TvPersistedAccountChoice(
-                                    mode = newState.accountMode,
-                                    accountName = newState.accountName,
-                                    hasPendingGuestImport = newState.hasPendingGuestImport,
-                                    linkedStorageDir = newState.linkedStorageDir,
-                                    linkedChannelKey = newState.linkedChannelKey,
-                                ),
-                            )
-                            commitGate.markCommitted()
-                        }
-                        gateAttemptedAfterTimeout.complete(reserved)
-                        reserved
-                    }
-                    override suspend fun onLinkedVerified(
-                        verifiedChannelKey: String,
-                        settings: Settings,
-                        status: Status,
-                        identity: IdentityInfo,
-                        syncStatus: AccountSyncStatus,
-                        entries: List<Entry>,
-                        newState: TvFirstRunState,
-                    ) {
-                        verifiedAfterTimeout++
+                    ) = persistGatedBeforeCommit(castDirTimeout, newState, commitGate, persistEntered, snapshotWriteGate, gateAttemptedAfterTimeout) {
+                        writeChoiceInvoked = true
                     }
                 }
                 val timeoutController = TvCandidateLinkingController(
@@ -1073,19 +740,7 @@ class TvFirstRunAndQrLinkingTest {
                     onFinishingWatchdogFinished = { watchdogFinished1.complete(Unit) },
                 )
                 try {
-                    timeoutController.startLinkCandidate()
-                    withTimeout(2_000L) {
-                        timeoutFlow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting }
-                    }
-                    timeoutController.handlePairEvent(
-                        PairEvent(
-                            type = "linked",
-                            sessionId = "sess-race-1",
-                            channelKey = expectedChannel,
-                            accountKey = expectedAccount,
-                            reopenNeeded = true,
-                        ),
-                    )
+                    timeoutController.startAndEmitLinked(timeoutFlow, "sess-race-1", expectedChannel, expectedAccount)
                     withTimeout(2_000L) { persistEntered.await() }
                     fireTimeout1.complete(Unit)
                     withTimeout(2_000L) { watchdogFinished1.await() }
@@ -1115,56 +770,18 @@ class TvFirstRunAndQrLinkingTest {
                 val watchdogCompleted = CompletableDeferred<Unit>()
                 val releaseDiskWrite = CompletableDeferred<Unit>()
                 val commitFlow = MutableStateFlow(TvFirstRunState(accountMode = TvAccountMode.Guest))
-                val commitHost = object : TvCandidateLinkingHost {
-                    override fun isVaultLocked() = false
-                    override fun defaultDeviceName() = "Living Room TV"
-                    override fun currentSettings() = Settings()
-                    override fun currentStatus() = fakeStatus("", guest = true, storageDir = "/data/tv/store")
-                    override fun guestDataSummary() = TvGuestDataSummary()
-                    override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long) =
-                        PairStatus(active = true, mode = "candidate", sessionId = "sess-race-2", qrPayload = qr, expiresAt = 999_999L)
-                    override suspend fun pairCancel(reason: String) = PairStatus()
-                    override suspend fun reopenLinkedNode(
-                        settings: Settings,
-                        deviceName: String,
-                        keepCurrentStorage: Boolean,
-                        skipAutoMigrate: Boolean,
-                    ) = fakeStatus(expectedChannel, guest = false, storageDir = "/data/tv/store") to "http://127.0.0.1:18500"
-                    override suspend fun fetchStatus() = fakeStatus(expectedChannel, guest = false, storageDir = "/data/tv/store")
-                    override suspend fun fetchIdentity() = IdentityInfo(channel = expectedChannel)
-                    override suspend fun fetchAccountSyncStatus() = AccountSyncStatus(open = true, accountKey = expectedAccount)
-                    override suspend fun fetchLibraryEntries() = emptyList<Entry>()
+                val commitHost = object : FakeCandidateLinkingHost(
+                    sessionId = "sess-race-2",
+                    qrPayload = qr,
+                    channel = expectedChannel,
+                    accountKey = expectedAccount,
+                    storageDir = "/data/tv/store",
+                ) {
                     override suspend fun persistLinkedChoice(
                         newState: TvFirstRunState,
                         guestDataSummary: TvGuestDataSummary,
                         commitGate: TvFinishingCommitGate,
-                    ): Boolean = withContext(Dispatchers.IO) {
-                        if (!commitGate.tryBeginCommit()) return@withContext false
-                        withContext(NonCancellable) {
-                            commitReserved.complete(Unit)
-                            withTimeout(5_000L) { releaseDiskWrite.await() }
-                            TvPersistedAccountChoice.save(
-                                castDirCommit,
-                                TvPersistedAccountChoice(
-                                    mode = newState.accountMode,
-                                    accountName = newState.accountName,
-                                    linkedStorageDir = newState.linkedStorageDir,
-                                    linkedChannelKey = newState.linkedChannelKey,
-                                ),
-                            )
-                            commitGate.markCommitted()
-                            true
-                        }
-                    }
-                    override suspend fun onLinkedVerified(
-                        verifiedChannelKey: String,
-                        settings: Settings,
-                        status: Status,
-                        identity: IdentityInfo,
-                        syncStatus: AccountSyncStatus,
-                        entries: List<Entry>,
-                        newState: TvFirstRunState,
-                    ) {}
+                    ) = persistGatedAfterCommit(castDirCommit, newState, commitGate, commitReserved, releaseDiskWrite)
                 }
                 val commitController = TvCandidateLinkingController(
                     scope = this,
@@ -1174,19 +791,7 @@ class TvFirstRunAndQrLinkingTest {
                     onFinishingWatchdogFinished = { watchdogCompleted.complete(Unit) },
                 )
                 try {
-                    commitController.startLinkCandidate()
-                    withTimeout(2_000L) {
-                        commitFlow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting }
-                    }
-                    commitController.handlePairEvent(
-                        PairEvent(
-                            type = "linked",
-                            sessionId = "sess-race-2",
-                            channelKey = expectedChannel,
-                            accountKey = expectedAccount,
-                            reopenNeeded = true,
-                        ),
-                    )
+                    commitController.startAndEmitLinked(commitFlow, "sess-race-2", expectedChannel, expectedAccount)
                     withTimeout(2_000L) { commitReserved.await() }
                     // Fire timeout while disk I/O is still blocked — watchdog MUST evaluate settlement and return immediately.
                     fireTimeout2.complete(Unit)
@@ -1194,9 +799,7 @@ class TvFirstRunAndQrLinkingTest {
                     assertNull((commitFlow.value.activeStep as? TvFirstRunStep.Finishing)?.failure)
 
                     releaseDiskWrite.complete(Unit)
-                    val committed = withTimeout(2_000L) {
-                        commitFlow.first { it.activeStep is TvFirstRunStep.Linked }
-                    }
+                    val committed = commitFlow.awaitLinked()
                     assertEquals(TvAccountMode.Linked, commitFlow.value.accountMode)
                     assertTrue(commitFlow.value.activeStep is TvFirstRunStep.Linked)
                     assertEquals(TvAccountMode.Linked, TvPersistedAccountChoice.load(castDirCommit).mode)
@@ -1226,81 +829,30 @@ class TvFirstRunAndQrLinkingTest {
                 val releaseDisk = CompletableDeferred<Unit>()
                 var verifiedCalls = 0
                 val flow = MutableStateFlow(TvFirstRunState(accountMode = TvAccountMode.Guest))
-                val host = object : TvCandidateLinkingHost {
-                    override fun isVaultLocked() = false
-                    override fun defaultDeviceName() = "Living Room TV"
-                    override fun currentSettings() = Settings()
-                    override fun currentStatus() = fakeStatus("", guest = true, storageDir = "/data/tv/store")
-                    override fun guestDataSummary() = TvGuestDataSummary()
-                    override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long) =
-                        PairStatus(active = true, mode = "candidate", sessionId = "sess-c1", qrPayload = qr1, expiresAt = 999_999L)
-                    override suspend fun pairCancel(reason: String) = PairStatus()
-                    override suspend fun reopenLinkedNode(
-                        settings: Settings,
-                        deviceName: String,
-                        keepCurrentStorage: Boolean,
-                        skipAutoMigrate: Boolean,
-                    ) = fakeStatus(expectedChannel, guest = false, storageDir = "/data/tv/store") to "http://127.0.0.1:18500"
-                    override suspend fun fetchStatus() = fakeStatus(expectedChannel, guest = false, storageDir = "/data/tv/store")
-                    override suspend fun fetchIdentity() = IdentityInfo(channel = expectedChannel)
-                    override suspend fun fetchAccountSyncStatus() = AccountSyncStatus(open = true, accountKey = expectedAccount)
-                    override suspend fun fetchLibraryEntries() = emptyList<Entry>()
+                val host = object : FakeCandidateLinkingHost(
+                    sessionId = "sess-c1",
+                    qrPayload = qr1,
+                    channel = expectedChannel,
+                    accountKey = expectedAccount,
+                    storageDir = "/data/tv/store",
+                    onVerified = { verifiedCalls++ },
+                ) {
                     override suspend fun persistLinkedChoice(
                         newState: TvFirstRunState,
                         guestDataSummary: TvGuestDataSummary,
                         commitGate: TvFinishingCommitGate,
-                    ): Boolean = withContext(Dispatchers.IO) {
-                        if (!commitGate.tryBeginCommit()) return@withContext false
-                        withContext(NonCancellable) {
-                            reserved.complete(Unit)
-                            withTimeout(5_000L) { releaseDisk.await() }
-                            TvPersistedAccountChoice.save(
-                                castDir,
-                                TvPersistedAccountChoice(
-                                    mode = newState.accountMode,
-                                    accountName = newState.accountName,
-                                    linkedStorageDir = newState.linkedStorageDir,
-                                    linkedChannelKey = newState.linkedChannelKey,
-                                ),
-                            )
-                            commitGate.markCommitted()
-                            true
-                        }
-                    }
-                    override suspend fun onLinkedVerified(
-                        verifiedChannelKey: String,
-                        settings: Settings,
-                        status: Status,
-                        identity: IdentityInfo,
-                        syncStatus: AccountSyncStatus,
-                        entries: List<Entry>,
-                        newState: TvFirstRunState,
-                    ) {
-                        verifiedCalls++
-                    }
+                    ) = persistGatedAfterCommit(castDir, newState, commitGate, reserved, releaseDisk)
                 }
                 val controller = TvCandidateLinkingController(this, flow, host)
                 try {
-                    controller.startLinkCandidate()
-                    withTimeout(2_000L) {
-                        flow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting }
-                    }
-                    controller.handlePairEvent(
-                        PairEvent(
-                            type = "linked",
-                            sessionId = "sess-c1",
-                            channelKey = expectedChannel,
-                            accountKey = expectedAccount,
-                            reopenNeeded = true,
-                        ),
-                    )
+                    controller.startAndEmitLinked(flow, "sess-c1", expectedChannel, expectedAccount)
                     withTimeout(2_000L) { reserved.await() }
                     assertFalse(controller.cancelLinkCandidate())
                     assertEquals(TvAccountMode.Linking, flow.value.accountMode)
                     assertTrue(flow.value.activeStep is TvFirstRunStep.Finishing)
 
                     releaseDisk.complete(Unit)
-                    val linked = withTimeout(2_000L) { flow.first { it.activeStep is TvFirstRunStep.Linked } }
+                    val linked = flow.awaitLinked()
                     assertEquals(TvAccountMode.Linked, linked.accountMode)
                     assertEquals(TvAccountMode.Linked, TvPersistedAccountChoice.load(castDir).mode)
                     assertEquals(1, verifiedCalls)
@@ -1318,68 +870,26 @@ class TvFirstRunAndQrLinkingTest {
                 var wroteDisk = false
                 var verifiedCalls = 0
                 val flow = MutableStateFlow(TvFirstRunState(accountMode = TvAccountMode.Guest))
-                val host = object : TvCandidateLinkingHost {
-                    override fun isVaultLocked() = false
-                    override fun defaultDeviceName() = "Living Room TV"
-                    override fun currentSettings() = Settings()
-                    override fun currentStatus() = fakeStatus("", guest = true, storageDir = "/data/tv/store")
-                    override fun guestDataSummary() = TvGuestDataSummary(watchedCount = 1)
-                    override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long) =
-                        PairStatus(active = true, mode = "candidate", sessionId = "sess-c2", qrPayload = qr1, expiresAt = 999_999L)
-                    override suspend fun pairCancel(reason: String) = PairStatus()
-                    override suspend fun reopenLinkedNode(
-                        settings: Settings,
-                        deviceName: String,
-                        keepCurrentStorage: Boolean,
-                        skipAutoMigrate: Boolean,
-                    ) = fakeStatus(expectedChannel, guest = false, storageDir = "/data/tv/store") to "http://127.0.0.1:18500"
-                    override suspend fun fetchStatus() = fakeStatus(expectedChannel, guest = false, storageDir = "/data/tv/store")
-                    override suspend fun fetchIdentity() = IdentityInfo(channel = expectedChannel)
-                    override suspend fun fetchAccountSyncStatus() = AccountSyncStatus(open = true, accountKey = expectedAccount)
-                    override suspend fun fetchLibraryEntries() = emptyList<Entry>()
+                val host = object : FakeCandidateLinkingHost(
+                    sessionId = "sess-c2",
+                    qrPayload = qr1,
+                    channel = expectedChannel,
+                    accountKey = expectedAccount,
+                    storageDir = "/data/tv/store",
+                    guestSummary = TvGuestDataSummary(watchedCount = 1),
+                    onVerified = { verifiedCalls++ },
+                ) {
                     override suspend fun persistLinkedChoice(
                         newState: TvFirstRunState,
                         guestDataSummary: TvGuestDataSummary,
                         commitGate: TvFinishingCommitGate,
-                    ): Boolean = withContext(Dispatchers.IO + NonCancellable) {
-                        persistEntered.complete(Unit)
-                        withTimeout(5_000L) { releaseSnapshot.await() }
-                        val reserved = commitGate.tryBeginCommit()
-                        if (reserved) {
-                            wroteDisk = true
-                            TvPersistedAccountChoice.save(castDir, TvPersistedAccountChoice(mode = TvAccountMode.Linked))
-                            commitGate.markCommitted()
-                        }
-                        tryCommitResult.complete(reserved)
-                        reserved
-                    }
-                    override suspend fun onLinkedVerified(
-                        verifiedChannelKey: String,
-                        settings: Settings,
-                        status: Status,
-                        identity: IdentityInfo,
-                        syncStatus: AccountSyncStatus,
-                        entries: List<Entry>,
-                        newState: TvFirstRunState,
-                    ) {
-                        verifiedCalls++
+                    ) = persistGatedBeforeCommit(castDir, newState, commitGate, persistEntered, releaseSnapshot, tryCommitResult) {
+                        wroteDisk = true
                     }
                 }
                 val controller = TvCandidateLinkingController(this, flow, host)
                 try {
-                    controller.startLinkCandidate()
-                    withTimeout(2_000L) {
-                        flow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting }
-                    }
-                    controller.handlePairEvent(
-                        PairEvent(
-                            type = "linked",
-                            sessionId = "sess-c2",
-                            channelKey = expectedChannel,
-                            accountKey = expectedAccount,
-                            reopenNeeded = true,
-                        ),
-                    )
+                    controller.startAndEmitLinked(flow, "sess-c2", expectedChannel, expectedAccount)
                     withTimeout(2_000L) { persistEntered.await() }
                     assertTrue(controller.cancelLinkCandidate())
                     assertEquals(TvAccountMode.Guest, flow.value.accountMode)
@@ -1403,84 +913,33 @@ class TvFirstRunAndQrLinkingTest {
                 var pairStartCalls = 0
                 var verifiedCalls = 0
                 val flow = MutableStateFlow(TvFirstRunState(accountMode = TvAccountMode.Guest))
-                val host = object : TvCandidateLinkingHost {
-                    override fun isVaultLocked() = false
-                    override fun defaultDeviceName() = "Living Room TV"
-                    override fun currentSettings() = Settings()
-                    override fun currentStatus() = fakeStatus("", guest = true, storageDir = "/data/tv/store")
-                    override fun guestDataSummary() = TvGuestDataSummary()
+                val host = object : FakeCandidateLinkingHost(
+                    channel = expectedChannel,
+                    accountKey = expectedAccount,
+                    storageDir = "/data/tv/store",
+                    onVerified = { verifiedCalls++ },
+                ) {
                     override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long): PairStatus {
                         pairStartCalls++
                         return PairStatus(active = true, mode = "candidate", sessionId = "sess-r1-$pairStartCalls", qrPayload = qr1, expiresAt = 999_999L)
                     }
-                    override suspend fun pairCancel(reason: String) = PairStatus()
-                    override suspend fun reopenLinkedNode(
-                        settings: Settings,
-                        deviceName: String,
-                        keepCurrentStorage: Boolean,
-                        skipAutoMigrate: Boolean,
-                    ) = fakeStatus(expectedChannel, guest = false, storageDir = "/data/tv/store") to "http://127.0.0.1:18500"
-                    override suspend fun fetchStatus() = fakeStatus(expectedChannel, guest = false, storageDir = "/data/tv/store")
-                    override suspend fun fetchIdentity() = IdentityInfo(channel = expectedChannel)
-                    override suspend fun fetchAccountSyncStatus() = AccountSyncStatus(open = true, accountKey = expectedAccount)
-                    override suspend fun fetchLibraryEntries() = emptyList<Entry>()
                     override suspend fun persistLinkedChoice(
                         newState: TvFirstRunState,
                         guestDataSummary: TvGuestDataSummary,
                         commitGate: TvFinishingCommitGate,
-                    ): Boolean = withContext(Dispatchers.IO) {
-                        if (!commitGate.tryBeginCommit()) return@withContext false
-                        withContext(NonCancellable) {
-                            reserved.complete(Unit)
-                            withTimeout(5_000L) { releaseDisk.await() }
-                            TvPersistedAccountChoice.save(
-                                castDir,
-                                TvPersistedAccountChoice(
-                                    mode = newState.accountMode,
-                                    accountName = newState.accountName,
-                                    linkedStorageDir = newState.linkedStorageDir,
-                                    linkedChannelKey = newState.linkedChannelKey,
-                                ),
-                            )
-                            commitGate.markCommitted()
-                            true
-                        }
-                    }
-                    override suspend fun onLinkedVerified(
-                        verifiedChannelKey: String,
-                        settings: Settings,
-                        status: Status,
-                        identity: IdentityInfo,
-                        syncStatus: AccountSyncStatus,
-                        entries: List<Entry>,
-                        newState: TvFirstRunState,
-                    ) {
-                        verifiedCalls++
-                    }
+                    ) = persistGatedAfterCommit(castDir, newState, commitGate, reserved, releaseDisk)
                 }
                 val controller = TvCandidateLinkingController(this, flow, host)
                 try {
-                    assertTrue(controller.startLinkCandidate())
-                    withTimeout(2_000L) {
-                        flow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting }
-                    }
-                    val attemptBeforeRestart = flow.value.activeAttemptId
-                    controller.handlePairEvent(
-                        PairEvent(
-                            type = "linked",
-                            sessionId = "sess-r1-1",
-                            channelKey = expectedChannel,
-                            accountKey = expectedAccount,
-                            reopenNeeded = true,
-                        ),
-                    )
+                    val waiting = controller.startAndEmitLinked(flow, "sess-r1-1", expectedChannel, expectedAccount)
+                    val attemptBeforeRestart = waiting.activeAttemptId
                     withTimeout(2_000L) { reserved.await() }
                     assertFalse(controller.startLinkCandidate())
                     assertEquals(attemptBeforeRestart, flow.value.activeAttemptId)
                     assertTrue(flow.value.activeStep is TvFirstRunStep.Finishing)
 
                     releaseDisk.complete(Unit)
-                    val linked = withTimeout(2_000L) { flow.first { it.activeStep is TvFirstRunStep.Linked } }
+                    val linked = flow.awaitLinked()
                     assertEquals(TvAccountMode.Linked, linked.accountMode)
                     assertEquals(TvAccountMode.Linked, TvPersistedAccountChoice.load(castDir).mode)
                     assertEquals(1, pairStartCalls)
@@ -1499,12 +958,12 @@ class TvFirstRunAndQrLinkingTest {
                 var oldWroteDisk = false
                 var pairStartCalls = 0
                 val flow = MutableStateFlow(TvFirstRunState(accountMode = TvAccountMode.Guest))
-                val host = object : TvCandidateLinkingHost {
-                    override fun isVaultLocked() = false
-                    override fun defaultDeviceName() = "Living Room TV"
-                    override fun currentSettings() = Settings()
-                    override fun currentStatus() = fakeStatus("", guest = true, storageDir = "/data/tv/store")
-                    override fun guestDataSummary() = TvGuestDataSummary(watchedCount = 1)
+                val host = object : FakeCandidateLinkingHost(
+                    channel = expectedChannel,
+                    accountKey = expectedAccount,
+                    storageDir = "/data/tv/store",
+                    guestSummary = TvGuestDataSummary(watchedCount = 1),
+                ) {
                     override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long): PairStatus {
                         pairStartCalls++
                         return PairStatus(
@@ -1515,59 +974,17 @@ class TvFirstRunAndQrLinkingTest {
                             expiresAt = 999_999L,
                         )
                     }
-                    override suspend fun pairCancel(reason: String) = PairStatus()
-                    override suspend fun reopenLinkedNode(
-                        settings: Settings,
-                        deviceName: String,
-                        keepCurrentStorage: Boolean,
-                        skipAutoMigrate: Boolean,
-                    ) = fakeStatus(expectedChannel, guest = false, storageDir = "/data/tv/store") to "http://127.0.0.1:18500"
-                    override suspend fun fetchStatus() = fakeStatus(expectedChannel, guest = false, storageDir = "/data/tv/store")
-                    override suspend fun fetchIdentity() = IdentityInfo(channel = expectedChannel)
-                    override suspend fun fetchAccountSyncStatus() = AccountSyncStatus(open = true, accountKey = expectedAccount)
-                    override suspend fun fetchLibraryEntries() = emptyList<Entry>()
                     override suspend fun persistLinkedChoice(
                         newState: TvFirstRunState,
                         guestDataSummary: TvGuestDataSummary,
                         commitGate: TvFinishingCommitGate,
-                    ): Boolean = withContext(Dispatchers.IO + NonCancellable) {
-                        oldPersistEntered.complete(Unit)
-                        withTimeout(5_000L) { releaseOldWriter.await() }
-                        val reserved = commitGate.tryBeginCommit()
-                        if (reserved) {
-                            oldWroteDisk = true
-                            TvPersistedAccountChoice.save(castDir, TvPersistedAccountChoice(mode = TvAccountMode.Linked))
-                            commitGate.markCommitted()
-                        }
-                        oldTryCommitResult.complete(reserved)
-                        reserved
+                    ) = persistGatedBeforeCommit(castDir, newState, commitGate, oldPersistEntered, releaseOldWriter, oldTryCommitResult) {
+                        oldWroteDisk = true
                     }
-                    override suspend fun onLinkedVerified(
-                        verifiedChannelKey: String,
-                        settings: Settings,
-                        status: Status,
-                        identity: IdentityInfo,
-                        syncStatus: AccountSyncStatus,
-                        entries: List<Entry>,
-                        newState: TvFirstRunState,
-                    ) {}
                 }
                 val controller = TvCandidateLinkingController(this, flow, host)
                 try {
-                    assertTrue(controller.startLinkCandidate())
-                    withTimeout(2_000L) {
-                        flow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting }
-                    }
-                    val oldAttemptId = flow.value.activeAttemptId
-                    controller.handlePairEvent(
-                        PairEvent(
-                            type = "linked",
-                            sessionId = "sess-r2-1",
-                            channelKey = expectedChannel,
-                            accountKey = expectedAccount,
-                            reopenNeeded = true,
-                        ),
-                    )
+                    val oldAttemptId = controller.startAndEmitLinked(flow, "sess-r2-1", expectedChannel, expectedAccount).activeAttemptId
                     withTimeout(2_000L) { oldPersistEntered.await() }
 
                     assertTrue(controller.startLinkCandidate())
@@ -1606,12 +1023,22 @@ class TvFirstRunAndQrLinkingTest {
         var pairStartCalls = 0
         var onLinkedCancelled = false
         val flow = MutableStateFlow(TvFirstRunState(accountMode = TvAccountMode.Guest))
-        val host = object : TvCandidateLinkingHost {
-            override fun isVaultLocked() = false
-            override fun defaultDeviceName() = "Living Room TV"
-            override fun currentSettings() = Settings()
-            override fun currentStatus() = fakeStatus("", guest = true, storageDir = "/data/tv/store")
-            override fun guestDataSummary() = TvGuestDataSummary()
+        val host = object : FakeCandidateLinkingHost(
+            channel = expectedChannel,
+            accountKey = expectedAccount,
+            storageDir = "/data/tv/store",
+            onVerified = {
+                onLinkedEntered.complete(Unit)
+                try {
+                    withTimeout(5_000L) { releaseOnLinked.await() }
+                    onLinkedCompleted.complete(true)
+                } catch (e: CancellationException) {
+                    onLinkedCancelled = true
+                    onLinkedCompleted.complete(false)
+                    throw e
+                }
+            },
+        ) {
             override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long): PairStatus {
                 pairStartCalls++
                 return PairStatus(
@@ -1622,52 +1049,10 @@ class TvFirstRunAndQrLinkingTest {
                     expiresAt = 999_999L,
                 )
             }
-            override suspend fun pairCancel(reason: String) = PairStatus()
-            override suspend fun reopenLinkedNode(
-                settings: Settings,
-                deviceName: String,
-                keepCurrentStorage: Boolean,
-                skipAutoMigrate: Boolean,
-            ) = fakeStatus(expectedChannel, guest = false, storageDir = "/data/tv/store") to "http://127.0.0.1:18500"
-            override suspend fun fetchStatus() = fakeStatus(expectedChannel, guest = false, storageDir = "/data/tv/store")
-            override suspend fun fetchIdentity() = IdentityInfo(channel = expectedChannel)
-            override suspend fun fetchAccountSyncStatus() = AccountSyncStatus(open = true, accountKey = expectedAccount)
-            override suspend fun fetchLibraryEntries() = emptyList<Entry>()
-            override suspend fun onLinkedVerified(
-                verifiedChannelKey: String,
-                settings: Settings,
-                status: Status,
-                identity: IdentityInfo,
-                syncStatus: AccountSyncStatus,
-                entries: List<Entry>,
-                newState: TvFirstRunState,
-            ) {
-                onLinkedEntered.complete(Unit)
-                try {
-                    withTimeout(5_000L) { releaseOnLinked.await() }
-                    onLinkedCompleted.complete(true)
-                } catch (e: CancellationException) {
-                    onLinkedCancelled = true
-                    onLinkedCompleted.complete(false)
-                    throw e
-                }
-            }
         }
         val controller = TvCandidateLinkingController(this, flow, host)
         try {
-            assertTrue(controller.startLinkCandidate())
-            withTimeout(2_000L) {
-                flow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting }
-            }
-            controller.handlePairEvent(
-                PairEvent(
-                    type = "linked",
-                    sessionId = "sess-pc-1",
-                    channelKey = expectedChannel,
-                    accountKey = expectedAccount,
-                    reopenNeeded = true,
-                ),
-            )
+            controller.startAndEmitLinked(flow, "sess-pc-1", expectedChannel, expectedAccount)
             // Wait until Linked is published AND onLinkedVerified is actively running.
             withTimeout(2_000L) { onLinkedEntered.await() }
             assertEquals(TvAccountMode.Linked, flow.value.accountMode)
@@ -1727,7 +1112,7 @@ class TvFirstRunAndQrLinkingTest {
         var currentSettings = Settings(tracker = channelA)
         var currentStatus: Status? = fakeStatus(channelA, guest = false, storageDir = storeA)
         val startCalls = java.util.Collections.synchronizedList(mutableListOf<JSONObject>())
-        val transport = AsyncFirstRunFakeTransport(this) { method, params ->
+        val transport = FakeJsonRpcTransport(asyncScope = this) { method, params ->
             when (method) {
                 "init" -> JSONObject().put("ok", true)
                 "start" -> {
@@ -1798,29 +1183,12 @@ class TvFirstRunAndQrLinkingTest {
             scope = this,
             firstRunState = stateFlow,
             engine = observedEngine,
-            callbacks = object : TvLinkingAndSyncStateCallbacks {
-                override fun currentSettings() = currentSettings
-                override fun currentStatus() = currentStatus
-                override fun currentWatchHistory() = emptyMap<String, WatchProgress>()
-                override fun isVaultLocked() = false
-                override fun isVaultConfigured() = false
-                override fun sessionVaultKey(): String? = null
-                override fun guestDataSummary() = TvGuestDataSummary()
-                override fun defaultDeviceName() = "Living Room TV"
-                override fun onSettingsUpdated(next: Settings) { currentSettings = next }
-                override fun onWatchHistoryUpdated(next: Map<String, WatchProgress>) {}
-                override fun onNetworkPrefsAppliedLocally(next: Settings) { currentSettings = next }
-                override fun onNodeStatusAndApiUpdated(status: Status, apiUrl: String?) { currentStatus = status }
-                override suspend fun onLinkedStateApplied(
-                    verifiedChannelKey: String,
-                    settings: Settings,
-                    status: Status,
-                    identity: IdentityInfo,
-                    syncStatus: AccountSyncStatus,
-                    entries: List<Entry>,
-                    newState: TvFirstRunState,
-                ) {}
-            },
+            callbacks = FakeLinkingCallbacks(
+                getSettings = { currentSettings },
+                getStatus = { currentStatus },
+                onSettings = { currentSettings = it },
+                onNodeStatus = { st, _ -> currentStatus = st },
+            ),
         )
         try {
             // 1. Occupy ReceiverWorkletSession.startLock with an initial node start.
@@ -1861,9 +1229,7 @@ class TvFirstRunAndQrLinkingTest {
             releaseHolder.complete(Unit)
             withTimeout(5_000L) { holderJob.join() }
             withTimeout(5_000L) { queuedAccountAReopenJob.join() }
-            val waiting = withTimeout(5_000L) {
-                stateFlow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting }
-            }
+            val waiting = stateFlow.awaitWaiting(5_000L)
             assertEquals("sess-lock", waiting.activeSessionId)
             // Only the initial holder's `start` RPC was ever sent — Account A's queued reopen sent ZERO `start` RPC!
             assertEquals(1, startCalls.size)
@@ -1904,7 +1270,7 @@ class TvFirstRunAndQrLinkingTest {
         val appliedPrefsRecords = mutableListOf<Settings>()
         val startRpcCalls = java.util.Collections.synchronizedList(mutableListOf<JSONObject>())
 
-        val transport = AsyncFirstRunFakeTransport(this) { method, params ->
+        val transport = FakeJsonRpcTransport(asyncScope = this) { method, params ->
             when (method) {
                 "init" -> JSONObject().put("ok", true)
                 "pairCancel" -> JSONObject().put("active", false)
@@ -2004,22 +1370,19 @@ class TvFirstRunAndQrLinkingTest {
             scope = this,
             firstRunState = stateFlow,
             engine = session.asLinkingEngine(),
-            callbacks = object : TvLinkingAndSyncStateCallbacks {
-                override fun currentSettings() = currentSettings
-                override fun currentStatus() = currentStatus
-                override fun currentWatchHistory() = currentWatchHistory
-                override fun isVaultLocked() = false
-                override fun isVaultConfigured() = false
-                override fun sessionVaultKey(): String? = null
-                override fun guestDataSummary() = TvGuestDataSummary(watchedCount = 2)
-                override fun defaultDeviceName() = "Living Room TV"
-                override fun onSettingsUpdated(next: Settings) { currentSettings = next }
-                override fun onWatchHistoryUpdated(next: Map<String, WatchProgress>) { currentWatchHistory = next }
-                override fun onNetworkPrefsAppliedLocally(next: Settings) {
-                    currentSettings = next
-                    appliedPrefsRecords += next
-                }
-                override fun onNodeStatusAndApiUpdated(status: Status, apiUrl: String?) { currentStatus = status }
+            callbacks = object : FakeLinkingCallbacks(
+                getSettings = { currentSettings },
+                getStatus = { currentStatus },
+                getWatchHistory = { currentWatchHistory },
+                guestSummary = TvGuestDataSummary(watchedCount = 2),
+                onSettings = { currentSettings = it },
+                onWatchHistory = { currentWatchHistory = it },
+                onNetworkPrefs = {
+                    currentSettings = it
+                    appliedPrefsRecords += it
+                },
+                onNodeStatus = { st, _ -> currentStatus = st },
+            ) {
                 override suspend fun onLinkedStateApplied(
                     verifiedChannelKey: String,
                     settings: Settings,
@@ -2045,23 +1408,8 @@ class TvFirstRunAndQrLinkingTest {
             withTimeout(2_000L) { openUriAEntered.await() }
 
             // 2. While Account A is suspended in openUri, run full S4 linking to Account B via the exact same production wiring.
-            assertTrue(wiring.linkingController.startLinkCandidate())
-            withTimeout(2_000L) {
-                stateFlow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting }
-            }
-            wiring.linkingController.handlePairEvent(
-                PairEvent(
-                    type = "linked",
-                    sessionId = "sess-prod-ab",
-                    channelKey = channelB,
-                    accountKey = accountBKey,
-                    inviterName = "Phone B",
-                    reopenNeeded = true,
-                ),
-            )
-            withTimeout(2_000L) {
-                stateFlow.first { it.activeStep is TvFirstRunStep.Linked }
-            }
+            wiring.linkingController.startAndEmitLinked(stateFlow, "sess-prod-ab", channelB, accountBKey, inviterName = "Phone B")
+            stateFlow.awaitLinked()
             withTimeout(2_000L) { postLinkDone.await() }
 
             // Account B's fresh post-link sync applied Account B's prefs on Account B's pinned store with skipAutoMigrate = true.
@@ -2121,36 +1469,12 @@ class TvFirstRunAndQrLinkingTest {
             assertTrue(legacyStatus.uri.isNotBlank())
             val stateFlow = MutableStateFlow(TvFirstRunState(accountMode = TvAccountMode.Unset))
             val cancelReasons = mutableListOf<String>()
-            val host = object : TvCandidateLinkingHost {
-                override fun isVaultLocked() = false
-                override fun defaultDeviceName() = "Living Room TV"
-                override fun currentSettings() = Settings()
-                override fun currentStatus() = fakeStatus("", guest = true)
-                override fun guestDataSummary() = TvGuestDataSummary()
+            val host = object : FakeCandidateLinkingHost(apiUrl = null) {
                 override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long) = legacyStatus
                 override suspend fun pairCancel(reason: String): PairStatus {
                     cancelReasons += reason
                     return PairStatus()
                 }
-                override suspend fun reopenLinkedNode(
-                    settings: Settings,
-                    deviceName: String,
-                    keepCurrentStorage: Boolean,
-                    skipAutoMigrate: Boolean,
-                ) = fakeStatus("a".repeat(64)) to null
-                override suspend fun fetchStatus() = fakeStatus("a".repeat(64))
-                override suspend fun fetchIdentity() = IdentityInfo(channel = "a".repeat(64))
-                override suspend fun fetchAccountSyncStatus() = AccountSyncStatus(open = true)
-                override suspend fun fetchLibraryEntries() = emptyList<Entry>()
-                override suspend fun onLinkedVerified(
-                    verifiedChannelKey: String,
-                    settings: Settings,
-                    status: Status,
-                    identity: IdentityInfo,
-                    syncStatus: AccountSyncStatus,
-                    entries: List<Entry>,
-                    newState: TvFirstRunState,
-                ) {}
             }
 
             val controller = TvCandidateLinkingController(this, stateFlow, host)
@@ -2170,7 +1494,7 @@ class TvFirstRunAndQrLinkingTest {
     fun workletSessionSendsGuestModeCandidateModeAndSkipAutoMigrateWithDeterministicEventBarrier(): Unit = runBlocking {
         val tempDir = Files.createTempDirectory("pt-tv-guest-boot-").toFile()
         try {
-            val transport = FirstRunFakeTransport { method, _ ->
+            val transport = FakeJsonRpcTransport { method, _ ->
                 when (method) {
                     "init" -> JSONObject().put("ok", true)
                     "start" -> JSONObject()

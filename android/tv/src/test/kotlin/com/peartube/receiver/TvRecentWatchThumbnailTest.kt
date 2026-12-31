@@ -30,7 +30,6 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
 import java.net.HttpURLConnection
-import java.net.ServerSocket
 import java.net.URL
 import java.nio.file.Files
 import java.util.Base64
@@ -228,33 +227,13 @@ class TvRecentWatchThumbnailTest {
         val token = "aabbccddeeff00112233"
         val ipcUrl = "http://peartube.ipc/v1/discover/thumb/$token"
         val ytFallbackUrl = "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
-        val server = ServerSocket(0)
-        val serverThread = Thread {
-            while (!server.isClosed) {
-                try {
-                    server.accept().use { sock ->
-                        val reader = sock.getInputStream().bufferedReader()
-                        while (true) {
-                            val line = reader.readLine() ?: break
-                            if (line.isEmpty()) break
-                        }
-                        val out = sock.getOutputStream()
-                        val header = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: ${samplePngBytes.size}\r\n\r\n"
-                        out.write(header.toByteArray(Charsets.US_ASCII))
-                        out.write(samplePngBytes)
-                        out.flush()
-                    }
-                } catch (_: Exception) {
-                    break
-                }
-            }
-        }.apply { isDaemon = true; start() }
+        val server = LoopbackStubServer("image/png") { samplePngBytes }
 
         try {
             ExternalImageCache.setDiskDirectoryForTesting(tempDir)
             ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = "http://peartube.ipc", failClosed = false)
             ExternalImageCache.connectionFactoryForTesting = { _ ->
-                URL("http://127.0.0.1:${server.localPort}/yt.png").openConnection() as HttpURLConnection
+                URL("${server.url}/yt.png").openConnection() as HttpURLConnection
             }
             assertNull("Precondition: no active binary bridge", ActiveEngineBridge.current())
 
@@ -301,8 +280,7 @@ class TvRecentWatchThumbnailTest {
             }
         } finally {
             ExternalImageCache.connectionFactoryForTesting = null
-            runCatching { server.close() }
-            serverThread.join(1_000)
+            server.close()
             ExternalImageCache.setDiskDirectoryForTesting(prevDir)
             tempDir.deleteRecursively()
         }
@@ -456,28 +434,10 @@ class TvRecentWatchThumbnailTest {
             thumbnailUrl = relativeThumbPath,
         )
         val serverHits = AtomicInteger(0)
-        val server = ServerSocket(0)
-        val serverThread = Thread {
-            while (!server.isClosed) {
-                try {
-                    server.accept().use { sock ->
-                        serverHits.incrementAndGet()
-                        val reader = sock.getInputStream().bufferedReader()
-                        while (true) {
-                            val line = reader.readLine() ?: break
-                            if (line.isEmpty()) break
-                        }
-                        val out = sock.getOutputStream()
-                        val header = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: ${samplePngBytes.size}\r\n\r\n"
-                        out.write(header.toByteArray(Charsets.US_ASCII))
-                        out.write(samplePngBytes)
-                        out.flush()
-                    }
-                } catch (_: Exception) {
-                    break
-                }
-            }
-        }.apply { isDaemon = true; start() }
+        val server = LoopbackStubServer("image/png") {
+            serverHits.incrementAndGet()
+            samplePngBytes
+        }
 
         try {
             ExternalImageCache.setDiskDirectoryForTesting(tempDir)
@@ -485,7 +445,7 @@ class TvRecentWatchThumbnailTest {
             File(tempDir, "${ExternalImageCache.sha256Hex(unjournaledOldUrl)}.img").writeBytes(samplePngBytes)
             ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = "http://peartube.ipc", failClosed = false)
             ExternalImageCache.connectionFactoryForTesting = { _ ->
-                URL("http://127.0.0.1:${server.localPort}/yt.png").openConnection() as HttpURLConnection
+                URL("${server.url}/yt.png").openConnection() as HttpURLConnection
             }
 
             val legacyUrls = TvImageCache.legacyLoopbackUrlsFor(ytItem)
@@ -542,8 +502,7 @@ class TvRecentWatchThumbnailTest {
             }
         } finally {
             ExternalImageCache.connectionFactoryForTesting = null
-            runCatching { server.close() }
-            serverThread.join(1_000)
+            server.close()
             ExternalImageCache.setDiskDirectoryForTesting(prevDir)
             tempDir.deleteRecursively()
         }
@@ -553,30 +512,9 @@ class TvRecentWatchThumbnailTest {
     fun failClosedPreservesCachedP2pHashForPinnedRustEngine() = runBlocking {
         val posterHash = "b".repeat(64)
         val backdropHash = "c".repeat(64)
-        val server = ServerSocket(0)
-        val body = """{"id":"imdb:tt0133093","kind":"movie","title":"The Matrix","posterHash":"$posterHash","backdropHash":"$backdropHash","posterUrl":"/v1/art/$posterHash","backdropUrl":"/v1/art/$backdropHash"}"""
-        val serverThread = Thread {
-            while (!server.isClosed) {
-                try {
-                    server.accept().use { sock ->
-                        val reader = sock.getInputStream().bufferedReader()
-                        while (true) {
-                            val line = reader.readLine() ?: break
-                            if (line.isEmpty()) break
-                        }
-                        val out = sock.getOutputStream()
-                        val resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.toByteArray().size}\r\n\r\n$body"
-                        out.write(resp.toByteArray(Charsets.UTF_8))
-                        out.flush()
-                    }
-                } catch (_: Exception) {
-                    break
-                }
-            }
-        }.apply { isDaemon = true; start() }
-
-        try {
-            val baseUrl = "http://127.0.0.1:${server.localPort}"
+        val bodyBytes = """{"id":"imdb:tt0133093","kind":"movie","title":"The Matrix","posterHash":"$posterHash","backdropHash":"$backdropHash","posterUrl":"/v1/art/$posterHash","backdropUrl":"/v1/art/$backdropHash"}""".toByteArray(Charsets.UTF_8)
+        LoopbackStubServer("application/json") { bodyBytes }.use { server ->
+            val baseUrl = server.url
             ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = baseUrl, failClosed = true)
             // Populate cached P2P art hashes from local meta.card in fail-closed mode.
             val resolvedPoster = ExternalDiscoveryApi.resolveImdbPosterUrl("tt0133093")
@@ -592,9 +530,6 @@ class TvRecentWatchThumbnailTest {
                 "http://peartube.ipc/v1/backdrop/tt0133093?hash=$backdropHash",
                 TvImageCache.resolveBackdropUrl(null, "tt0133093", "http://peartube.ipc", failClosed = true),
             )
-        } finally {
-            runCatching { server.close() }
-            serverThread.join(1_000)
         }
     }
 

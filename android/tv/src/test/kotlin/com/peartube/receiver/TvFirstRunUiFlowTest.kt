@@ -78,20 +78,7 @@ class TvFirstRunUiFlowTest {
         channel: String = "",
         writable: Boolean = false,
         storageDir: String = "",
-    ): Status = Status(
-        tracker = channel,
-        channel = channel,
-        writer = "",
-        writable = writable,
-        guest = guest,
-        blobs = "",
-        blobBytes = 0L,
-        peers = 0L,
-        lanPeers = 0L,
-        routes = TrafficRoutes(),
-        lan = null,
-        storageDir = storageDir,
-    )
+    ): Status = fakeTvStatus(channel = channel, guest = guest, storageDir = storageDir, writable = writable, apiUrl = "")
 
     private inner class TvUiTestSession(
         initialSettings: Settings = Settings(),
@@ -135,62 +122,23 @@ class TvFirstRunUiFlowTest {
             diskIo = dispatcher,
             castDir = tempDir,
             stateFlow = stateFlow,
-            host = object : TvFirstRunAccountActionsHost {
-                override fun isVaultLocked() = false
-                override fun defaultDeviceName() = "Living Room TV"
-                override fun currentSettings() = settings
-                override fun currentStatus() = status
-                override fun currentWatchHistory() = watchHistory
-                override fun localOwnPublishedEntryCount() = 0
-
-                override suspend fun ensureVault() {
-                    ensureVaultCalls++
-                }
-
-                override suspend fun startStandaloneNodeAndReceiver(
-                    settings: Settings,
-                    deviceName: String,
-                ): Pair<Status, String?> {
-                    val started = testStatus(
-                        guest = false,
-                        channel = standaloneChannel,
-                        writable = true,
-                        storageDir = standaloneStoragePath,
-                    )
-                    return started to "http://127.0.0.1:49737"
-                }
-
-                override suspend fun migrateLocalLibrary() {
-                    migrateLibraryCalls++
-                }
-
+            host = object : FakeFirstRunAccountActionsHost(
+                getSettings = { settings },
+                getStatus = { status },
+                getWatchHistory = { watchHistory },
+                onSettings = { settings = it },
+                onNodeStatus = { st, _ -> status = st },
+            ) {
+                override suspend fun ensureVault() { ensureVaultCalls++ }
+                override suspend fun startStandaloneNodeAndReceiver(settings: Settings, deviceName: String) =
+                    testStatus(guest = false, channel = standaloneChannel, writable = true, storageDir = standaloneStoragePath) to "http://127.0.0.1:49737"
+                override suspend fun migrateLocalLibrary() { migrateLibraryCalls++ }
                 override suspend fun accountPut(key: String, value: JSONObject) {
-                    if (failNextAccountPut) {
-                        throw IllegalStateException("Simulated accountPut failure")
-                    }
+                    if (failNextAccountPut) throw IllegalStateException("Simulated accountPut failure")
                     accountPutKeys += key
                 }
-
-                override suspend fun openChannelUri(uri: String) {
-                    openedChannelUris += uri
-                }
-
-                override fun onNodeStatusAndApiUpdated(status: Status, apiUrl: String?) {
-                    this@TvUiTestSession.status = status
-                }
-
-                override fun onSettingsUpdated(next: Settings) {
-                    settings = next
-                }
-
-                override fun onAccountEpochBumped() = Unit
-                override fun onNavigateHome() {
-                    navigateHomeCalls++
-                }
-
-                override fun onNotice(message: String) = Unit
-                override fun onRefreshCore() = Unit
-                override fun onSyncFromAccount() = Unit
+                override suspend fun openChannelUri(uri: String) { openedChannelUris += uri }
+                override fun onNavigateHome() { navigateHomeCalls++ }
             },
         ).also { it.loadKeptGuestSnapshotFromDisk() }
 
@@ -200,99 +148,37 @@ class TvFirstRunUiFlowTest {
             awaitFinishingTimeout = awaitFinishingTimeout ?: {
                 kotlinx.coroutines.delay(TvFirstRunLogic.FINISHING_TIMEOUT_MS)
             },
-            host = object : TvCandidateLinkingHost {
-                override fun isVaultLocked() = false
-                override fun defaultDeviceName() = "Living Room TV"
+            host = object : FakeCandidateLinkingHost(channel = linkedChannel, storageDir = linkedStoragePath, apiUrl = "http://127.0.0.1:49737") {
                 override fun currentSettings() = settings
                 override fun currentStatus() = status
                 override fun guestDataSummary() = actions.guestDataSummary()
-
-                override fun onBeforeStartLinking() {
-                    actions.snapshotPreLinkGuestData()
-                }
-
-                override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long): PairStatus {
-                    return if (returnLegacyNonCandidateQr) {
-                        PairStatus(
-                            active = true,
-                            mode = "inviter",
-                            sessionId = "legacy-1",
-                            qrPayload = "peartube://pair/$validToken",
-                            expiresAt = System.currentTimeMillis() + ttlMs,
-                        )
+                override fun onBeforeStartLinking() = actions.snapshotPreLinkGuestData()
+                override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long): PairStatus =
+                    if (returnLegacyNonCandidateQr) {
+                        PairStatus(active = true, mode = "inviter", sessionId = "legacy-1", qrPayload = "peartube://pair/$validToken", expiresAt = System.currentTimeMillis() + ttlMs)
                     } else {
-                        PairStatus(
-                            active = true,
-                            mode = "candidate",
-                            sessionId = "sess-ui-1",
-                            qrPayload = "peartube://pair/$validToken?m=c&pk=$validPk",
-                            expiresAt = System.currentTimeMillis() + ttlMs,
-                            state = "waiting",
-                        )
+                        PairStatus(active = true, mode = "candidate", sessionId = "sess-ui-1", qrPayload = "peartube://pair/$validToken?m=c&pk=$validPk", expiresAt = System.currentTimeMillis() + ttlMs, state = "waiting")
                     }
-                }
-
-                override suspend fun pairCancel(reason: String) = PairStatus(active = false)
-
-                override suspend fun reopenLinkedNode(
-                    settings: Settings,
-                    deviceName: String,
-                    keepCurrentStorage: Boolean,
-                    skipAutoMigrate: Boolean,
-                ): Pair<Status, String?> {
+                override suspend fun reopenLinkedNode(settings: Settings, deviceName: String, keepCurrentStorage: Boolean, skipAutoMigrate: Boolean): Pair<Status, String?> {
                     observedReopenFlags = keepCurrentStorage to skipAutoMigrate
-                    val linked = testStatus(
-                        guest = false,
-                        channel = linkedChannel,
-                        writable = true,
-                        storageDir = linkedStoragePath,
-                    )
+                    val linked = testStatus(guest = false, channel = linkedChannel, writable = true, storageDir = linkedStoragePath)
                     status = linked
                     return linked to "http://127.0.0.1:49737"
                 }
-
-                override suspend fun fetchStatus() = testStatus(
-                    guest = false,
-                    channel = linkedChannel,
-                    writable = true,
-                    storageDir = linkedStoragePath,
-                )
-
+                override suspend fun fetchStatus() = testStatus(guest = false, channel = linkedChannel, writable = true, storageDir = linkedStoragePath)
                 override suspend fun fetchIdentity() = IdentityInfo(
                     channel = linkedChannel,
                     writable = true,
-                    writers = listOf(
-                        WriterInfo(key = "w1", alias = "Pixel Phone"),
-                        WriterInfo(key = "w2", alias = "Living Room TV"),
-                    ),
+                    writers = listOf(WriterInfo(key = "w1", alias = "Pixel Phone"), WriterInfo(key = "w2", alias = "Living Room TV")),
                 )
-
                 override suspend fun fetchAccountSyncStatus() = AccountSyncStatus(open = true)
-                override suspend fun fetchLibraryEntries(): List<Entry> = emptyList()
-
-                override suspend fun persistLinkedChoice(
-                    newState: TvFirstRunState,
-                    guestDataSummary: TvGuestDataSummary,
-                    commitGate: TvFinishingCommitGate,
-                ): Boolean {
-                    if (guestDataSummary.hasAny) {
-                        actions.writeKeptGuestSnapshotToDisk()
-                    }
+                override suspend fun persistLinkedChoice(newState: TvFirstRunState, guestDataSummary: TvGuestDataSummary, commitGate: TvFinishingCommitGate): Boolean {
+                    if (guestDataSummary.hasAny) actions.writeKeptGuestSnapshotToDisk()
                     if (!commitGate.tryBeginCommit()) return false
                     actions.writeAccountChoiceToDisk(newState)
                     commitGate.markCommitted()
                     return true
                 }
-
-                override suspend fun onLinkedVerified(
-                    verifiedChannelKey: String,
-                    settings: Settings,
-                    status: Status,
-                    identity: IdentityInfo,
-                    syncStatus: AccountSyncStatus,
-                    entries: List<Entry>,
-                    newState: TvFirstRunState,
-                ) = Unit
             },
         )
 

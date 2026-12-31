@@ -485,6 +485,9 @@ class TvRemoteServer(
                 ?: TvRemoteHttpCodec.jsonHttpResponse(400, JSONObject().put("error", "Malformed HTTP request"))
             output.write(response)
             output.flush()
+            // Drain unread overflow bytes (e.g. >64 KiB body) so closing the socket sends TCP FIN instead of RST.
+            val leftover = input.available()
+            if (leftover > 0) input.skip(leftover.toLong())
         } catch (_: Exception) {
             // Transient LAN probe socket closed early.
         } finally {

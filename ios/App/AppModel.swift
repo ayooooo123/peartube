@@ -6209,6 +6209,12 @@ final class AppModel: ObservableObject {
             throw error
         }
     }
+    /// The bytes a P2P download must have: the engine's size, or else the size in the list.
+    nonisolated static func downloadSize(opened: Int, expected: Int64) throws -> Int64 {
+        let size = opened > 0 ? Int64(opened) : expected
+        guard size > 0 else { throw AppFailure("This title has no size, so it cannot be downloaded") }
+        return size
+    }
     nonisolated private static func streamIpcToDocuments(
         transport: WorkerRPCTransport,
         entryKey: String,
@@ -6222,7 +6228,7 @@ final class AppModel: ObservableObject {
                 try? await transport.mediaClose(handle: opened.handle)
             }
         }
-        let targetSize = opened.size > 0 ? Int64(opened.size) : expectedSize
+        let targetSize = try downloadSize(opened: opened.size, expected: expectedSize)
         let cleanFallback = fallbackTitle.replacingOccurrences(of: "[/\\\\:*?\"<>|\\x00-\\x1f]+", with: " ", options: .regularExpression)
             .split(whereSeparator: \.isWhitespace).joined(separator: " ")
         let ext = opened.ext.isEmpty ? "mkv" : opened.ext
@@ -6241,8 +6247,7 @@ final class AppModel: ObservableObject {
         FileManager.default.createFile(atPath: partURL.path, contents: nil)
         let handle = try FileHandle(forWritingTo: partURL)
         var written: Int64 = 0
-        let readLen: UInt = targetSize > 0 ? UInt(targetSize) : UInt.max
-        let stream = try await transport.mediaRead(handle: opened.handle, offset: 0, length: readLen)
+        let stream = try await transport.mediaRead(handle: opened.handle, offset: 0, length: UInt(targetSize))
         do {
             var lastUpdate = Date.distantPast
             for try await chunk in stream {
@@ -6261,7 +6266,7 @@ final class AppModel: ObservableObject {
             }
             try handle.synchronize()
             try handle.close()
-            if targetSize > 0 && written != targetSize {
+            if written != targetSize {
                 throw AppFailure("Incomplete download (\(written) of \(targetSize) bytes)")
             }
             if FileManager.default.fileExists(atPath: finalURL.path) { try FileManager.default.removeItem(at: finalURL) }

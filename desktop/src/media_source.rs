@@ -340,7 +340,35 @@ pub fn download_p2p_entry(
     } else {
         opened.suggested_filename.clone()
     };
-    let final_path = unique_download_path(&dir, &filename);
+    let res = save_download(&dir, &filename, opened.size, downloaded, cancel, |on_chunk| {
+        w.media_read_stream_blocking(
+            MediaReadReq {
+                handle: opened.handle,
+                offset: 0,
+                length: opened.size as u64,
+            },
+            cancel,
+            &Arc::new(tokio::sync::Notify::new()),
+            on_chunk,
+        )
+    });
+    w.media_close_async(opened.handle);
+    res
+}
+
+/// Writes what `read` delivers to a `.part` file in `dir`, and gives it its final name when all `size` bytes came.
+fn save_download(
+    dir: &std::path::Path,
+    filename: &str,
+    size: i64,
+    downloaded: &AtomicU64,
+    cancel: &AtomicBool,
+    read: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<bool, String>) -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    if size <= 0 {
+        return Err("This title has no size, so it cannot be downloaded".into());
+    }
+    let final_path = unique_download_path(dir, filename);
     let part_path = final_path.with_extension(format!(
         "{}part",
         final_path
@@ -352,37 +380,27 @@ pub fn download_p2p_entry(
 
     let mut file = std::fs::File::create(&part_path)
         .map_err(|e| format!("Cannot create {}: {e}", part_path.display()))?;
-    let cancel_notify = Arc::new(tokio::sync::Notify::new());
     let mut written = 0u64;
-    let res = w.media_read_stream_blocking(
-        MediaReadReq {
-            handle: opened.handle,
-            offset: 0,
-            length: if opened.size > 0 {
-                opened.size as u64
-            } else {
-                0
-            },
-        },
-        cancel,
-        &cancel_notify,
-        |chunk| {
-            if cancel.load(Ordering::Acquire) {
-                return Err("cancelled".into());
-            }
-            file.write_all(chunk)
-                .map_err(|e| format!("Write download failed: {e}"))?;
-            written = written.saturating_add(chunk.len() as u64);
-            downloaded.store(written, Ordering::Relaxed);
-            Ok(true)
-        },
-    );
-    w.media_close_async(opened.handle);
+    let res = read(&mut |chunk| {
+        if cancel.load(Ordering::Acquire) {
+            return Err("cancelled".into());
+        }
+        file.write_all(chunk)
+            .map_err(|e| format!("Write download failed: {e}"))?;
+        written = written.saturating_add(chunk.len() as u64);
+        downloaded.store(written, Ordering::Relaxed);
+        Ok(true)
+    });
     drop(file);
 
     if let Err(err) = res {
         let _ = std::fs::remove_file(&part_path);
         return Err(err);
+    }
+    // A stream that closes early can end without an error.
+    if written != size as u64 {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(format!("Incomplete download ({written} of {size} bytes)"));
     }
     std::fs::rename(&part_path, &final_path).map_err(|e| {
         let _ = std::fs::remove_file(&part_path);
@@ -394,6 +412,73 @@ pub fn download_p2p_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Saves `chunks` as a film of `size` bytes, from a stream that then closes without an error. Returns the result
+    /// and the files left in the folder.
+    fn save(size: i64, chunks: &[&[u8]], cancel: bool) -> (Result<PathBuf, String>, Vec<(String, Vec<u8>)>) {
+        let dir = crate::test_files::TestDir::new();
+        let cancelled = AtomicBool::new(false);
+        let res = save_download(&dir.0, "film.mkv", size, &AtomicU64::new(0), &cancelled, |on_chunk| {
+            for chunk in chunks {
+                on_chunk(chunk)?;
+                cancelled.store(cancel, Ordering::Release);
+            }
+            Ok(())
+        });
+        let files = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|file| {
+                let path = file.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                (name, std::fs::read(path).unwrap())
+            })
+            .collect();
+        (res, files)
+    }
+
+    #[test]
+    fn a_download_that_closes_early_leaves_no_file() {
+        let (res, files) = save(8, &[b"abcd"], false);
+        assert_eq!(files, vec![]);
+        assert_eq!(res, Err("Incomplete download (4 of 8 bytes)".into()));
+    }
+
+    #[test]
+    fn a_download_that_closes_before_its_first_byte_leaves_no_file() {
+        let (res, files) = save(8, &[], false);
+        assert_eq!(files, vec![]);
+        assert_eq!(res, Err("Incomplete download (0 of 8 bytes)".into()));
+    }
+
+    #[test]
+    fn a_download_longer_than_its_film_leaves_no_file() {
+        let (res, files) = save(8, &[b"abcd", b"efghi"], false);
+        assert_eq!(files, vec![]);
+        assert_eq!(res, Err("Incomplete download (9 of 8 bytes)".into()));
+    }
+
+    #[test]
+    fn a_title_without_a_size_is_not_downloaded() {
+        for size in [0, -1] {
+            let (res, files) = save(size, &[], false);
+            assert_eq!(files, vec![]);
+            assert_eq!(res, Err("This title has no size, so it cannot be downloaded".into()));
+        }
+    }
+
+    #[test]
+    fn a_whole_download_is_kept_under_its_final_name() {
+        let (res, files) = save(8, &[b"abcd", b"efgh"], false);
+        assert!(res.unwrap().ends_with("film.mkv"));
+        assert_eq!(files, vec![("film.mkv".to_owned(), b"abcdefgh".to_vec())]);
+    }
+
+    #[test]
+    fn a_cancelled_download_leaves_no_file() {
+        let (res, files) = save(8, &[b"abcd", b"efgh"], true);
+        assert_eq!(files, vec![]);
+        assert_eq!(res, Err("cancelled".into()));
+    }
 
     #[test]
     fn downloads_open_library_entries_by_key_without_a_stream_server() {

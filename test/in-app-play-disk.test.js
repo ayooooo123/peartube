@@ -455,6 +455,23 @@ for (const [what, run] of Object.entries(httpPlays)) {
   })
 }
 
+// Runs `fn`, after which a paused reader gets data, and waits until that response has had no room for more for 0.5 s.
+async function untilFull(fn) {
+  const { write } = http.ServerResponse.prototype
+  let out = null
+  http.ServerResponse.prototype.write = function (...args) {
+    out = this
+    return write.apply(this, args)
+  }
+  try {
+    const result = await fn()
+    for (let full = 0; full < 10; full = out?.writableNeedDrain ? full + 1 : 0) await sleep(50)
+    return result
+  } finally {
+    http.ServerResponse.prototype.write = write
+  }
+}
+
 // The viewer is at block 320. Another request waits for block 20, which nobody has. The trim keeps 16 blocks behind a
 // place and the first 8 of the film, so a place at 20 leaves it nothing.
 for (const [what, marks, frees] of [
@@ -471,9 +488,9 @@ for (const [what, marks, frees] of [
     await readHttp(node, film, 320, 1)
     const core = await dropBlock({ node, film }, 20)
     await openWithoutData({ node, film }, `${20 * BLOB_BLOCK_SIZE}-`, marks)
-    const now = Date.now
+    const start = Date.now()
     let skew = 0
-    t.mock.method(Date, 'now', () => now() + skew)
+    t.mock.method(Date, 'now', () => start + skew)
     disk.free = 900 * MiB
     const trim = async () => {
       await node.enforceCacheCeiling({ keepHex: film.blobs })
@@ -489,9 +506,8 @@ for (const [what, marks, frees] of [
     assert.ok(left < 511, 'the watched part makes room')
     disk.free = Infinity
     const cut = connect()
-    await core.download({ start: 0, end: 320 }).done()
+    await untilFull(() => core.download({ start: 0, end: 320 }).done())
     cut()
-    await sleep(500) // the hover gets its data
     assert.equal(node.blobServer.activeStreams, 2, 'the hover is still open')
     disk.free = 900 * MiB
     await trim()
@@ -507,14 +523,10 @@ async function openPaused(node, ref, from, marks = {}) {
   })
   res.on('error', () => {})
   let got = 0
-  await new Promise((resolve) => {
+  await untilFull(() => {
     res.on('data', (chunk) => (got += chunk.length))
-    res.once('data', () => {
-      res.pause()
-      resolve()
-    })
+    res.once('data', () => res.pause())
   })
-  await sleep(500) // the buffers fill
   const blocks = async (n) => {
     for (let i = 0; i < 100 && got < n * BLOB_BLOCK_SIZE; i++) await sleep(100)
     return got / BLOB_BLOCK_SIZE
@@ -551,9 +563,9 @@ test(
     await readHttp(node, film, 320, 1)
     await dropBlock({ node, film }, 60)
     const hover = await openPaused(node, film, 20, { 'x-peartube-probe': 'index' })
-    const now = Date.now
+    const start = Date.now()
     let skew = 31_000
-    t.mock.method(Date, 'now', () => now() + skew)
+    t.mock.method(Date, 'now', () => start + skew)
     disk.free = 900 * MiB
     const trim = async (from) => {
       await node.enforceCacheCeiling({ keepHex: film.blobs })

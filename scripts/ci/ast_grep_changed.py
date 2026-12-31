@@ -1,4 +1,4 @@
-"""Fail a pull request only for ast-grep error matches that touch lines it adds or changes.
+"""Check changed source files for size growth and changed lines for ast-grep errors.
 
 A new rule can match old code. Failing on old matches would block every pull request, so this
 script runs `ast-grep scan`, keeps the error-level matches, and fails only when a match spans a
@@ -86,7 +86,13 @@ def error_matches() -> list[dict]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--base", required=True, help="revision that the pull request starts from")
-    changed = changed_lines(parser.parse_args().base)
+    base = parser.parse_args().base
+    size = run([sys.executable, "scripts/ci/source_size.py", "--base", base])
+    if size.returncode not in (0, 1) or (size.returncode and not size.stdout):
+        die(f"source_size failed: {size.stderr.strip()}")
+    print(size.stderr, end="", file=sys.stderr)
+    print(size.stdout, end="")
+    changed = changed_lines(base)
     annotate = os.environ.get("GITHUB_ACTIONS") == "true"
     new = older = 0
     for hit in error_matches():
@@ -103,7 +109,7 @@ def main() -> int:
         print(f"{where}[{hit['ruleId']}] {hit['message']}")
     print(f"{new} new rule violations in changed lines; "
           f"{older} older violations on unchanged lines (run `ast-grep scan` to list them).")
-    return 1 if new else 0
+    return 1 if new or size.returncode else 0
 
 
 if __name__ == "__main__":

@@ -1,5 +1,4 @@
-// Unified debrid client for Real-Debrid, TorBox, AllDebrid, Premiumize, Debrid-Link, and Torrin.
-// Pure HTTP over src/external/http-client.js (SSRF-guarded, Bare + Node compatible).
+import { logger } from '#logger'
 import { pickBestVideoFile } from './debrid-pick.js'
 import { createGuardedAgentPool, httpJson } from './http-client.js'
 import { buildMagnet, extractInfoHash } from './release-parser.js'
@@ -8,6 +7,7 @@ export { pickBestVideoFile }
 
 const DEBRID_AGENT_OPTS = { maxSockets: 6, maxFreeSockets: 4, timeout: 30_000 }
 const debridPools = new Map()
+const notCachedError = (msg) => Object.assign(new Error(msg), { code: 'NOT_CACHED' })
 
 function getDebridAgentPool(allowPrivate) {
   const key = Boolean(allowPrivate)
@@ -20,34 +20,41 @@ function getDebridAgentPool(allowPrivate) {
 }
 
 export function closeDebridAgents() {
-  for (const pool of debridPools.values()) {
-    pool?.destroy?.()
-  }
+  for (const pool of debridPools.values()) pool?.destroy?.()
   debridPools.clear()
-}
-
-function bearer(apiKey) {
-  return { authorization: `Bearer ${apiKey}` }
 }
 
 function createDebridRequester(base, apiKey, opts = {}) {
   const allowPrivate = Boolean(opts.allowPrivate)
   const agent = opts.agent === undefined ? getDebridAgentPool(allowPrivate) : opts.agent
   const timeoutMs = opts.timeoutMs || 15_000
+  const cleanBase = base.replace(/\/+$/, '')
   return (path, init = {}) =>
-    httpJson(`${base}${path}`, {
+    httpJson(`${cleanBase}${path}`, {
       ...init,
-      headers: { ...bearer(apiKey), ...init.headers },
+      headers: { authorization: `Bearer ${apiKey}`, ...init.headers },
       timeoutMs,
       allowPrivate,
       agent
     })
 }
 
-function realDebridClient(cfg, opts) {
-  const base = (cfg.baseUrl || 'https://api.real-debrid.com/rest/1.0').replace(/\/+$/, '')
-  const req = createDebridRequester(base, cfg.apiKey, opts)
+function extractCachedMap(hashes, lookup, isHit = Boolean) {
+  const out = {}
+  if (!lookup || typeof lookup !== 'object') return out
+  for (const h of hashes) {
+    const entry = lookup[h] || lookup[h.toLowerCase()]
+    if (isHit(entry)) out[h.toLowerCase()] = true
+  }
+  return out
+}
 
+function realDebridClient(cfg, opts) {
+  const req = createDebridRequester(
+    cfg.baseUrl || 'https://api.real-debrid.com/rest/1.0',
+    cfg.apiKey,
+    opts
+  )
   return {
     async testAccount() {
       const res = await req('/user')
@@ -63,29 +70,23 @@ function realDebridClient(cfg, opts) {
         method: 'POST',
         body: new URLSearchParams({ magnet })
       })
-      if (add.status < 200 || add.status >= 300 || !add.data?.id) {
+      if (add.status < 200 || add.status >= 300 || !add.data?.id)
         throw new Error(add.data?.error || `Real-Debrid addMagnet failed (${add.status})`)
-      }
-      const tid = String(add.data.id)
-      const info = await req(`/torrents/info/${encodeURIComponent(tid)}`)
+      const tid = encodeURIComponent(String(add.data.id))
+      const info = await req(`/torrents/info/${tid}`)
       if (info.status !== 200 || !info.data)
         throw new Error(`Real-Debrid info failed (${info.status})`)
       const picked = pickBestVideoFile(info.data.files, sel)
-      const fileId = picked ? String(picked.id) : 'all'
-      await req(`/torrents/selectFiles/${encodeURIComponent(tid)}`, {
+      await req(`/torrents/selectFiles/${tid}`, {
         method: 'POST',
-        body: new URLSearchParams({ files: fileId })
+        body: new URLSearchParams({ files: picked ? String(picked.id) : 'all' })
       })
-      const after = await req(`/torrents/info/${encodeURIComponent(tid)}`)
+      const after = await req(`/torrents/info/${tid}`)
       const links = Array.isArray(after.data?.links) ? after.data.links : []
-      if (!links.length) {
-        throw Object.assign(
-          new Error(
-            `Real-Debrid torrent not cached yet (status: ${after.data?.status || 'queued'})`
-          ),
-          { code: 'NOT_CACHED' }
+      if (!links.length)
+        throw notCachedError(
+          `Real-Debrid torrent not cached yet (status: ${after.data?.status || 'queued'})`
         )
-      }
       const un = await req('/unrestrict/link', {
         method: 'POST',
         body: new URLSearchParams({ link: links[0] })
@@ -103,9 +104,11 @@ function realDebridClient(cfg, opts) {
 }
 
 function torBoxClient(cfg, opts) {
-  const base = (cfg.baseUrl || 'https://api.torbox.app/v1/api').replace(/\/+$/, '')
-  const req = createDebridRequester(base, cfg.apiKey, opts)
-
+  const req = createDebridRequester(
+    cfg.baseUrl || 'https://api.torbox.app/v1/api',
+    cfg.apiKey,
+    opts
+  )
   return {
     async testAccount() {
       const res = await req('/user/me')
@@ -117,30 +120,26 @@ function torBoxClient(cfg, opts) {
       if (!hashes.length) return {}
       const params = new URLSearchParams({ hash: hashes.slice(0, 50).join(','), format: 'object' })
       const res = await req(`/torrents/checkcached?${params.toString()}`)
-      if (res.status !== 200 || !res.data?.data) return {}
-      const out = {}
-      for (const h of hashes) {
-        if (res.data.data[h] || res.data.data[h.toLowerCase()]) out[h.toLowerCase()] = true
-      }
-      return out
+      return res.status === 200 ? extractCachedMap(hashes, res.data?.data) : {}
     },
     async resolveMagnet(magnet, sel = {}) {
-      const form = new URLSearchParams({
-        magnet,
-        seed: '1',
-        allow_zip: 'false',
-        add_only_if_cached: 'true'
+      const add = await req('/torrents/createtorrent', {
+        method: 'POST',
+        body: new URLSearchParams({
+          magnet,
+          seed: '1',
+          allow_zip: 'false',
+          add_only_if_cached: 'true'
+        })
       })
-      const add = await req('/torrents/createtorrent', { method: 'POST', body: form })
       const tid = add.data?.data?.torrent_id
       if (add.status < 200 || add.status >= 300 || !tid) {
         const msg = add.data?.detail || `TorBox add failed (${add.status})`
         if (
           add.status === 404 ||
           String(add.data?.error || '').toUpperCase() === 'DOWNLOAD_NOT_CACHED'
-        ) {
-          throw Object.assign(new Error(msg), { code: 'NOT_CACHED' })
-        }
+        )
+          throw notCachedError(msg)
         throw new Error(msg)
       }
       const listPath = `/torrents/mylist?id=${encodeURIComponent(String(tid))}&bypass_cache=true`
@@ -157,15 +156,15 @@ function torBoxClient(cfg, opts) {
       let item = pickItem(list)
       if (!isReady(item)) {
         await new Promise((resolve) => setTimeout(resolve, 350))
-        list = await req(listPath).catch(() => list)
+        try {
+          list = await req(listPath)
+        } catch (err) {
+          logger.debug('torbox retry mylist failed:', err?.message || err)
+        }
         item = pickItem(list)
       }
-      if (!isReady(item)) {
-        throw Object.assign(
-          new Error(`TorBox torrent not cached yet (${item?.download_state || 'queued'})`),
-          { code: 'NOT_CACHED' }
-        )
-      }
+      if (!isReady(item))
+        throw notCachedError(`TorBox torrent not cached yet (${item?.download_state || 'queued'})`)
       const picked = pickBestVideoFile(item.files, sel)
       const fid = picked ? String(picked.id) : '0'
       const dl = await req(
@@ -184,11 +183,12 @@ function torBoxClient(cfg, opts) {
 }
 
 function allDebridClient(cfg, opts) {
-  const base = (cfg.baseUrl || 'https://api.alldebrid.com/v4').replace(/\/+$/, '')
-  // AllDebrid requires an agent parameter on every call; send a browser-style one.
   const agent = 'Mozilla/5.0'
-  const req = createDebridRequester(base, cfg.apiKey, opts)
-
+  const req = createDebridRequester(
+    cfg.baseUrl || 'https://api.alldebrid.com/v4',
+    cfg.apiKey,
+    opts
+  )
   return {
     async testAccount() {
       const res = await req(`/user?agent=${agent}`)
@@ -212,8 +212,7 @@ function allDebridClient(cfg, opts) {
         ? st.data.data.magnets[0]
         : st.data?.data?.magnets
       const rawLinks = Array.isArray(mag?.links) ? mag.links : []
-      if (!rawLinks.length)
-        throw Object.assign(new Error('AllDebrid magnet not ready yet'), { code: 'NOT_CACHED' })
+      if (!rawLinks.length) throw notCachedError('AllDebrid magnet not ready yet')
       const files = rawLinks.map((l, idx) => ({
         id: idx,
         name: l.filename || '',
@@ -239,9 +238,11 @@ function allDebridClient(cfg, opts) {
 }
 
 function premiumizeClient(cfg, opts) {
-  const base = (cfg.baseUrl || 'https://www.premiumize.me/api').replace(/\/+$/, '')
-  const req = createDebridRequester(base, cfg.apiKey, opts)
-
+  const req = createDebridRequester(
+    cfg.baseUrl || 'https://www.premiumize.me/api',
+    cfg.apiKey,
+    opts
+  )
   return {
     async testAccount() {
       const res = await req('/account/info')
@@ -256,9 +257,7 @@ function premiumizeClient(cfg, opts) {
       const res = await req('/cache/check', { method: 'POST', body: params })
       const flags = Array.isArray(res.data?.response) ? res.data.response : []
       const out = {}
-      for (let i = 0; i < flags.length; i++) {
-        if (flags[i]) out[hashes[i].toLowerCase()] = true
-      }
+      for (let i = 0; i < flags.length; i++) if (flags[i]) out[hashes[i].toLowerCase()] = true
       return out
     },
     async resolveMagnet(magnet, sel = {}) {
@@ -266,11 +265,8 @@ function premiumizeClient(cfg, opts) {
         method: 'POST',
         body: new URLSearchParams({ src: magnet })
       })
-      if (res.status !== 200 || res.data?.status !== 'success') {
-        throw Object.assign(new Error(res.data?.message || 'Premiumize directdl unavailable'), {
-          code: 'NOT_CACHED'
-        })
-      }
+      if (res.status !== 200 || res.data?.status !== 'success')
+        throw notCachedError(res.data?.message || 'Premiumize directdl unavailable')
       const files = (res.data.content || []).map((f, idx) => ({
         id: idx,
         name: f.path || f.name || '',
@@ -290,9 +286,11 @@ function premiumizeClient(cfg, opts) {
 }
 
 function debridLinkClient(cfg, opts) {
-  const base = (cfg.baseUrl || 'https://debrid-link.com/api/v2').replace(/\/+$/, '')
-  const req = createDebridRequester(base, cfg.apiKey, opts)
-
+  const req = createDebridRequester(
+    cfg.baseUrl || 'https://debrid-link.com/api/v2',
+    cfg.apiKey,
+    opts
+  )
   return {
     async testAccount() {
       const res = await req('/account/infos')
@@ -305,12 +303,7 @@ function debridLinkClient(cfg, opts) {
       const res = await req(
         `/seedbox/cached?url=${encodeURIComponent(hashes.slice(0, 50).join(','))}`
       )
-      const val = res.data?.value || {}
-      const out = {}
-      for (const h of hashes) {
-        if (val[h] || val[h.toLowerCase()]) out[h.toLowerCase()] = true
-      }
-      return out
+      return extractCachedMap(hashes, res.data?.value)
     },
     async resolveMagnet(magnet, sel = {}) {
       const add = await req('/seedbox/add', { method: 'POST', body: { url: magnet, async: true } })
@@ -324,8 +317,7 @@ function debridLinkClient(cfg, opts) {
         link: f.downloadUrl || ''
       }))
       const picked = pickBestVideoFile(files, sel)
-      if (!picked?.link)
-        throw Object.assign(new Error('Debrid-Link torrent not cached yet'), { code: 'NOT_CACHED' })
+      if (!picked?.link) throw notCachedError('Debrid-Link torrent not cached yet')
       return {
         url: picked.link,
         filename: picked.name,
@@ -337,9 +329,7 @@ function debridLinkClient(cfg, opts) {
 }
 
 function torrinClient(cfg, opts) {
-  const base = (cfg.baseUrl || 'https://api.torrin.app').replace(/\/+$/, '')
-  const req = createDebridRequester(base, cfg.apiKey, opts)
-
+  const req = createDebridRequester(cfg.baseUrl || 'https://api.torrin.app', cfg.apiKey, opts)
   return {
     async testAccount() {
       const res = await req('/api/account')
@@ -352,13 +342,11 @@ function torrinClient(cfg, opts) {
         method: 'POST',
         body: { info_hashes: hashes.slice(0, 50) }
       })
-      const out = {}
-      const items = res.data?.results || res.data || {}
-      for (const h of hashes) {
-        const entry = items[h] || items[h.toLowerCase()]
-        if (entry === true || entry?.cached || entry?.available) out[h.toLowerCase()] = true
-      }
-      return out
+      return extractCachedMap(
+        hashes,
+        res.data?.results || res.data,
+        (entry) => entry === true || Boolean(entry?.cached || entry?.available)
+      )
     },
     async resolveMagnet(magnet, sel = {}) {
       const add = await req('/api/jobs', { method: 'POST', body: { magnet } })
@@ -372,8 +360,7 @@ function torrinClient(cfg, opts) {
         link: f.download_url || f.url || ''
       }))
       const picked = pickBestVideoFile(files, sel)
-      if (!picked?.link)
-        throw Object.assign(new Error('Torrin job not cached yet'), { code: 'NOT_CACHED' })
+      if (!picked?.link) throw notCachedError('Torrin job not cached yet')
       return { url: picked.link, filename: picked.name, sizeBytes: picked.size, provider: 'torrin' }
     }
   }
@@ -388,6 +375,9 @@ const FACTORIES = {
   torrin: torrinClient
 }
 
+const activeProviders = (providers) =>
+  (providers || []).filter((p) => p && p.enabled !== false && p.apiKey && FACTORIES[p.type])
+
 export function createDebridClient(cfg, opts = {}) {
   const factory = FACTORIES[cfg?.type]
   if (!factory) throw new Error(`Unsupported debrid provider: ${cfg?.type || 'unknown'}`)
@@ -396,9 +386,7 @@ export function createDebridClient(cfg, opts = {}) {
 }
 
 export async function checkDebridCache(providers, candidates, opts = {}) {
-  const active = (providers || []).filter(
-    (p) => p && p.enabled !== false && p.apiKey && FACTORIES[p.type]
-  )
+  const active = activeProviders(providers)
   const hashes = [...new Set(candidates.map((c) => c.infoHash).filter(Boolean))]
   if (!active.length || !hashes.length) return candidates
 
@@ -428,9 +416,7 @@ export async function checkDebridCache(providers, candidates, opts = {}) {
 }
 
 export async function resolveWithDebrid(providers, candidate, sel = {}, opts = {}) {
-  const active = (providers || [])
-    .filter((p) => p && p.enabled !== false && p.apiKey && FACTORIES[p.type])
-    .sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0))
+  const active = activeProviders(providers).sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0))
   if (!active.length)
     throw Object.assign(new Error('No debrid provider configured'), { status: 400 })
   const magnet =

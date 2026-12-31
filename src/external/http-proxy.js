@@ -1,9 +1,5 @@
-// Thin Range-capable HTTP stream passthrough for browser WASM and discover streams.
-// Strips upstream ETag / Last-Modified / Vary validators and avoids piping error pages as media.
 import { createGuardedHttpsAgent, openUpstreamStream, sanitizeProxyHeaders } from './http-client.js'
 
-// Shared SSRF-guarded keep-alive HTTPS agents keyed by allowPrivate so consecutive external
-// Range streams reuse TCP+TLS sessions instead of paying a fresh handshake on every request.
 const proxyHttpsAgents = new Map()
 function getProxyHttpsAgent(allowPrivate) {
   const key = Boolean(allowPrivate)
@@ -19,7 +15,7 @@ function getProxyHttpsAgent(allowPrivate) {
   return agent || false
 }
 
-function sendProxyError(res, cors, status, message, extraHeaders = {}) {
+export function sendProxyError(res, cors, status, message, extraHeaders = {}) {
   if (!res.headersSent && !res.destroyed) {
     res.writeHead(status, { ...cors, 'content-type': 'application/json', ...extraHeaders })
     res.end(JSON.stringify({ error: message }))
@@ -29,6 +25,52 @@ function sendProxyError(res, cors, status, message, extraHeaders = {}) {
 function dropUpstream(upstream) {
   upstream.res.resume?.()
   upstream.req.destroy()
+}
+
+export function forwardUpstreamResponse(
+  upstream,
+  { contentType, req, res, cors = {}, errorPrefix = 'Upstream', syntheticHead = false }
+) {
+  let code = upstream.status || 200
+  if (code >= 400) {
+    const extra =
+      code === 416 && upstream.headers['content-range']
+        ? { 'content-range': upstream.headers['content-range'] }
+        : {}
+    dropUpstream(upstream)
+    sendProxyError(res, cors, code, `${errorPrefix} answered HTTP ${code}`, extra)
+    return
+  }
+
+  const outHeaders = { ...cors, 'accept-ranges': 'bytes' }
+  for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
+    if (upstream.headers[h] !== undefined) outHeaders[h] = upstream.headers[h]
+  }
+  if (!outHeaders['content-type'] || outHeaders['content-type'] === 'application/octet-stream')
+    outHeaders['content-type'] = contentType
+  if (req.method === 'HEAD' && syntheticHead && code === 206 && outHeaders['content-range']) {
+    const m = /\/(\d+)\s*$/.exec(String(outHeaders['content-range']))
+    if (m) {
+      code = 200
+      outHeaders['content-length'] = m[1]
+      delete outHeaders['content-range']
+    }
+  }
+  res.writeHead(code, outHeaders)
+  if (req.method === 'HEAD') {
+    dropUpstream(upstream)
+    res.end()
+    return
+  }
+  res.flushHeaders?.()
+  upstream.res.once('error', () => {
+    if (!res.destroyed) res.destroy()
+  })
+  upstream.res.once('close', () => {
+    if (!upstream.res.complete && !res.writableEnded && !res.destroyed) res.destroy()
+  })
+  res.once('close', () => upstream.req.destroy())
+  upstream.res.pipe(res)
 }
 
 export async function serveHttpProxiedStream({
@@ -91,45 +133,5 @@ export async function serveHttpProxiedStream({
     }
   }
 
-  let code = upstream.status || 200
-  if (code >= 400) {
-    const extra =
-      code === 416 && upstream.headers['content-range']
-        ? { 'content-range': upstream.headers['content-range'] }
-        : {}
-    dropUpstream(upstream)
-    sendProxyError(res, cors, code, `Upstream answered HTTP ${code}`, extra)
-    return
-  }
-
-  const outHeaders = { ...cors, 'accept-ranges': 'bytes' }
-  for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
-    if (upstream.headers[h] !== undefined) outHeaders[h] = upstream.headers[h]
-  }
-  if (!outHeaders['content-type'] || outHeaders['content-type'] === 'application/octet-stream') {
-    outHeaders['content-type'] = contentType
-  }
-  if (req.method === 'HEAD' && syntheticHead && code === 206 && outHeaders['content-range']) {
-    const m = /\/(\d+)\s*$/.exec(String(outHeaders['content-range']))
-    if (m) {
-      code = 200
-      outHeaders['content-length'] = m[1]
-      delete outHeaders['content-range']
-    }
-  }
-  res.writeHead(code, outHeaders)
-  if (req.method === 'HEAD') {
-    dropUpstream(upstream)
-    res.end()
-    return
-  }
-  res.flushHeaders?.()
-  upstream.res.once('error', () => {
-    if (!res.destroyed) res.destroy()
-  })
-  upstream.res.once('close', () => {
-    if (!upstream.res.complete && !res.writableEnded && !res.destroyed) res.destroy()
-  })
-  res.once('close', () => upstream.req.destroy())
-  upstream.res.pipe(res)
+  forwardUpstreamResponse(upstream, { contentType, req, res, cors, syntheticHead })
 }

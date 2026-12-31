@@ -125,6 +125,13 @@ impl Drop for PlayScreen {
 }
 
 impl PlayScreen {
+    /// The player's state, with the position that may be saved. `self.state` comes only from here.
+    fn read_state(&self) -> State {
+        let st = self.player.as_ref().map_or_else(|| self.state.clone(), |p| p.state());
+        let start = self.pending_seek_ms.zip(st.duration).and_then(|(ms, dur)| start_seek(ms, self.start_from_other_copy, dur));
+        or_stopped_at(st, self.state.position.max(start.unwrap_or_default()))
+    }
+
     pub fn has_picture(&self) -> bool {
         self.state.video_size.is_some() && (!self.state.buffering || !self.state.position.is_zero())
     }
@@ -136,14 +143,11 @@ impl PlayScreen {
     }
 
     pub fn current_position_ms(&self) -> u64 {
-        self.player
-            .as_ref()
-            .map(|p| p.state().position.as_millis() as u64)
-            .unwrap_or(self.state.position.as_millis() as u64)
+        self.read_state().position.as_millis() as u64
     }
 
     pub fn progress_snapshot(&self) -> (String, String, u64, u64) {
-        let st = self.player.as_ref().map(|p| p.state()).unwrap_or_else(|| self.state.clone());
+        let st = self.read_state();
         let pos = st.position.as_millis() as u64;
         let dur = st.duration.map(|d| d.as_millis() as u64).unwrap_or(0);
         (self.entry.id.clone(), self.entry.key.clone(), pos, dur)
@@ -341,7 +345,7 @@ impl PlayScreen {
             && player.state().playing
         {
             player.pause();
-            self.state = player.state();
+            self.state = self.read_state();
             cx.notify();
         }
     }
@@ -353,7 +357,7 @@ impl PlayScreen {
         } else {
             player.play();
         }
-        self.state = player.state();
+        self.state = self.read_state();
         cx.notify();
     }
 
@@ -365,7 +369,7 @@ impl PlayScreen {
             self.state.position.saturating_sub(SKIP)
         };
         player.seek(at);
-        self.state = player.state();
+        self.state = self.read_state();
         cx.notify();
     }
 
@@ -498,7 +502,7 @@ impl PlayScreen {
             if self.info_open { self.state.dropped_frames } else { 0 },
             self.state.tracks.len(),
         );
-        self.state = player.state();
+        self.state = self.read_state();
         // A seek may have started the film again since the event.
         if ended && self.state.ended && !self.ended_emitted {
             self.ended_emitted = true;
@@ -636,9 +640,7 @@ impl PlayScreen {
         self.controls_until = Instant::now() + SHOW_FOR;
         self.controls_drawn = true;
         if hidden {
-            if let Some(p) = &self.player {
-                self.state = p.state();
-            }
+            self.state = self.read_state();
             self.sync_seek(window, cx);
             self.sync_overlay();
             cx.notify();
@@ -711,7 +713,7 @@ impl PlayScreen {
         self.poke(window, cx);
         let Some(player) = &self.player else { return };
         if player.state().playing { player.pause() } else { player.play() }
-        self.state = player.state();
+        self.state = self.read_state();
         cx.notify();
     }
 
@@ -746,7 +748,7 @@ impl PlayScreen {
             cx.emit(PlayEvent::NextInQueue);
         } else if let (Some(player), Some(ms)) = (&self.player, prompt.target_ms) {
             player.seek(Duration::from_millis(ms));
-            self.state = player.state();
+            self.state = self.read_state();
         }
         self.sync_overlay();
         cx.notify();
@@ -1781,7 +1783,7 @@ impl PlayScreen {
                             cx.emit(PlayEvent::NextInQueue);
                         } else if let (Some(player), Some(ms)) = (&this.player, target_ms) {
                             player.seek(Duration::from_millis(ms));
-                            this.state = player.state();
+                            this.state = this.read_state();
                         }
                         this.sync_overlay();
                         cx.notify();
@@ -1969,6 +1971,17 @@ fn start_seek(ms: u64, other_copy: bool, duration: Duration) -> Option<Duration>
     (!other_copy || resume_ms(&place) > 0).then_some(Duration::from_millis(ms))
 }
 
+/// With the video lost and no sound nothing plays: the film stays at `played`, whatever the clock and the end say.
+/// Without a duration, as for a film that never played, no caller saves a position.
+fn or_stopped_at(mut st: State, played: Duration) -> State {
+    if st.error.is_some() && st.video.is_none() && st.audio.is_none() {
+        st.ended = false;
+        st.position = played;
+        st.duration = st.duration.filter(|_| !played.is_zero());
+    }
+    st
+}
+
 fn overlay_needed(has_picture: bool, buffering: bool, has_error: bool, controls_shown: bool) -> bool {
     !has_picture || buffering || has_error || controls_shown
 }
@@ -1997,7 +2010,7 @@ fn escape_action(cast_open: bool, info_open: bool, is_fullscreen: bool) -> BackA
 mod tests {
     use std::time::Duration;
 
-    use super::{BackAction, escape_action, overlay_needed, start_seek};
+    use super::{BackAction, State, escape_action, or_stopped_at, overlay_needed, start_seek};
 
     #[test]
     fn a_resume_does_not_start_in_the_last_part_of_a_shorter_copy() {
@@ -2008,6 +2021,29 @@ mod tests {
         // The place was saved for this very copy.
         assert_eq!(start(105, false), Some(6_000));
         assert_eq!((start(90, true), start(105, true)), (None, None));
+    }
+
+    #[test]
+    fn a_refused_film_without_sound_saves_only_a_place_that_played() {
+        let length = Duration::from_secs(90 * 60);
+        let end = State {
+            error: Some("unsupported video".into()),
+            ended: true,
+            position: length,
+            duration: Some(length),
+            ..State::default()
+        };
+        let stopped = |st: &State, played| {
+            let st = or_stopped_at(st.clone(), played);
+            (st.ended, st.position, st.duration)
+        };
+        let played = Duration::from_secs(60);
+        assert_eq!(stopped(&end, played), (false, played, Some(length)));
+        // The place of a longer copy does not count in this one, so there is nothing to save.
+        let refused = start_seek(6_000_000, true, length).unwrap_or_default();
+        assert_eq!(stopped(&end, refused), (false, Duration::ZERO, None));
+        let with_sound = State { audio: Some(1), ..end };
+        assert_eq!(stopped(&with_sound, played), (true, length, Some(length)));
     }
 
     #[test]

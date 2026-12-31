@@ -329,6 +329,8 @@ struct PlaybackState {
     var buffering: Bool { json.flag("buffering") }
     var ended: Bool { json.flag("ended") }
     var error: String { json.string("error") }
+    /// The end came from the error, not from the film: the video was lost and there was no sound to play on.
+    var endedByError: Bool { ended && !error.isEmpty && !(json["videoWidth"] is NSNumber) && !(json["audio"] is NSNumber) }
     var tracks: [PlayerTrack] { json.objects("tracks").map(PlayerTrack.init) }
 }
 struct CastReceiver: Identifiable {

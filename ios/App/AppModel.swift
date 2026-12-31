@@ -1685,6 +1685,7 @@ final class AppModel: ObservableObject {
     }
 
     func handleVideoPlaybackEnded() {
+        guard !player.state.endedByError else { return }
         guard let currentKey = player.entry?.key, !currentKey.isEmpty else { return }
         guard hasNextQueuedVideo, let next = nextQueuedVideo else { return }
         if lastEndedEntryKey == currentKey || autoAdvanceTask != nil { return }
@@ -1817,7 +1818,7 @@ final class AppModel: ObservableObject {
         let key = player.entry?.key ?? session.object("state").object("entry").string("key")
         let mediaID = player.entry?.mediaID ?? session.object("state").object("entry").string("id")
         let playback = player.entry == nil ? remoteState : player.state
-        guard !key.isEmpty, playback.positionMs > 0 else { return }
+        guard !key.isEmpty, playback.positionMs > 0, player.entry == nil || !playback.endedByError else { return }
         furthestPositions = ChapterNav.recordFurthest(furthestPositions, key: key, positionMs: playback.positionMs, now: Date().timeIntervalSince1970 * 1000)
 
         // Keep library watch-history.json strictly for library entry keys (never ext: / disc:).

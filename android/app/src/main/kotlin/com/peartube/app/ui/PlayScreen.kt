@@ -190,6 +190,7 @@ import com.peartube.app.player.PlayerState
 import com.peartube.app.player.Track
 import com.peartube.app.player.coversVideo
 import com.peartube.app.player.hasFirstFrame
+import com.peartube.app.player.orStoppedAt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -440,6 +441,9 @@ fun VideoSessionHost(
     }
 
     var handledEnded by remember { mutableStateOf(false) }
+    /** The open player, with the position that may be saved. */
+    fun readPlayer(h: Long): PlayerState = PlayerState.parse(NativePlayer.state(h)).orStoppedAt(lastGoodPositionMs)
+
     /** The film plays, also again after its end: nothing goes on to the next film, and the next end counts. */
     fun onFilmPlays() {
         handledEnded = false
@@ -453,7 +457,7 @@ fun VideoSessionHost(
         seekedAt = SystemClock.uptimeMillis()
         NativePlayer.seek(h, ms)
         // The film can end again before the next sample. An older player still says ended here.
-        if (handledEnded && !PlayerState.parse(NativePlayer.state(h)).ended) onFilmPlays()
+        if (handledEnded && !readPlayer(h).ended) onFilmPlays()
     }
 
     // Bridge lockscreen / notification / headset / OS PiP RemoteAction controls into NativePlayer.
@@ -476,7 +480,7 @@ fun VideoSessionHost(
                         } else {
                             runCatching { NativePlayer.play(h) }.onFailure { Log.w("PearTubePlayer", "play failed", it) }
                         }
-                        val st = runCatching { PlayerState.parse(NativePlayer.state(h)) }.getOrNull()
+                        val st = runCatching { readPlayer(h) }.getOrNull()
                         if (st != null) {
                             state = st
                             model.updateVideoPlaybackState(
@@ -492,7 +496,7 @@ fun VideoSessionHost(
                     override fun pause() {
                         if (handle != h) return
                         runCatching { NativePlayer.pause(h) }
-                        val st = runCatching { PlayerState.parse(NativePlayer.state(h)) }.getOrNull()
+                        val st = runCatching { readPlayer(h) }.getOrNull()
                         if (st != null) {
                             state = st
                             model.updateVideoPlaybackState(
@@ -514,7 +518,7 @@ fun VideoSessionHost(
                     // These controls also run while the app is stopped, when nothing recomposes and latestState keeps
                     // its old value: read the player. null when this player is not open or does not answer.
                     private fun live(): PlayerState? =
-                        if (handle != h) null else runCatching { PlayerState.parse(NativePlayer.state(h)) }.getOrNull()
+                        if (handle != h) null else runCatching { readPlayer(h) }.getOrNull()
 
                     private fun current(): PlayerState = live() ?: state
 
@@ -609,7 +613,7 @@ fun VideoSessionHost(
         var stallRecoveryTriggered = false
         // Nothing may wait between the handle check and the read: a closed film must not be read.
         while (handle == h) {
-            val st = PlayerState.parse(NativePlayer.state(h))
+            val st = readPlayer(h)
             ChosenAudio.playing(h, liveEntry.audioFile(extSession), st.audio)
             st.displayAspect?.let { host.fit(it) }
             st.videoFps?.let { host.matchFrameRate(it) }
@@ -730,7 +734,7 @@ fun VideoSessionHost(
         }
         upNextPrompt = null
         // A seek since the last sample plays the film again.
-        if (handle != 0L && !PlayerState.parse(NativePlayer.state(handle)).ended) {
+        if (handle != 0L && !readPlayer(handle).ended) {
             onFilmPlays()
             return@LaunchedEffect
         }
@@ -896,7 +900,7 @@ fun VideoSessionHost(
         show()
         if (handle == 0L) return
         if (state.playing) NativePlayer.pause(handle) else NativePlayer.play(handle)
-        state = PlayerState.parse(NativePlayer.state(handle))
+        state = readPlayer(handle)
     }
     fun seekTo(ms: Long) {
         show()

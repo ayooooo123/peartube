@@ -471,6 +471,13 @@ enum RecentWatchLogic {
         return Array(([merged] + filtered).prefix(max(1, maxItems)))
     }
 
+    /// One list from two copies of it: the newest watch of each title, newest first.
+    static func merge(_ a: [RecentWatchItem], _ b: [RecentWatchItem]) -> [RecentWatchItem] {
+        var seen = Set<String>()
+        let newestFirst = (a + b).sorted { $0.watchedAtMs > $1.watchedAtMs }
+        return Array(newestFirst.filter { seen.insert($0.id).inserted }.prefix(maxItems))
+    }
+
     static func remove(existing: [RecentWatchItem], id: String) -> [RecentWatchItem] {
         existing.filter { $0.id != id }
     }

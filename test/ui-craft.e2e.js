@@ -1,76 +1,73 @@
-// Real headless browser E2E verification for Web Relay UI Socratic Craft & Liked Songs upgrades.
-// Boots a real PearTube node (`createNode` + isolated HyperDHT testnet) and real HTTP relay (`createApi`)
-// in-process, ingests real FLAC audio and series episodes into Hyperblobs, and drives
-// `$PUPPETEER_EXECUTABLE_PATH` over CDP.
-import test from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync, spawn } from 'node:child_process'
-import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
+import test from 'node:test'
+import createTestnet from 'hyperdht/testnet.js'
+import { createApi } from '../src/http.js'
+import { createNode } from '../src/index.js'
+import { createCatalog } from '../src/node/catalog.js'
+import { createSettings } from '../src/settings.js'
+import { page } from '../src/ui.js'
+import { makeAvailabilityCtx } from './catalog-availability.test.js'
 import {
   connectCdpClient,
   stopBrowserProc,
   waitForDevToolsPort,
   waitForPageTarget
 } from './helpers/cdp.mjs'
-import { Readable } from 'node:stream'
-import createTestnet from 'hyperdht/testnet.js'
-import { createNode } from '../src/index.js'
-import { createApi } from '../src/http.js'
-import { page } from '../src/ui.js'
-import { createSettings } from '../src/settings.js'
-import { createCatalog } from '../src/node/catalog.js'
-import { makeAvailabilityCtx } from './catalog-availability.test.js'
+import { closeHttpServer, serveRangedBuffer, sleep } from './helpers/common.mjs'
+import {
+  PNG_1X1 as PNG,
+  bytesFor,
+  makeFlacBytes,
+  pressKey,
+  setViewport
+} from './helpers/ui-e2e.mjs'
 
 const TOKEN = randomBytes(16).toString('hex')
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-
-const PNG = Buffer.from(
-  '89504e470d0a1a0a0000000d4948445200000001000000010806000000' +
-    '1f15c4890000000d49444154789c6360f8ffff3f0005fe02fea7d6a4a40000000049454e44ae426082',
-  'hex'
-)
-
-function bytesFor(name, size = 128_000) {
-  const out = Buffer.alloc(size)
-  let block = createHash('sha256').update(name).digest()
-  for (let i = 0; i < size; i += 32) {
-    block.copy(out, i)
-    block = createHash('sha256').update(block).digest()
-  }
-  return out
-}
-
-function makeFlacBytes({ artist, album, title, trackNo, hz, secs = 30 }) {
-  const dir = mkdtempSync(join(tmpdir(), 'peartube-craft-flac-'))
-  const file = join(dir, `0${trackNo}.flac`)
-  try {
-    execFileSync('ffmpeg', [
-      '-loglevel',
-      'error',
-      '-y',
-      '-f',
-      'lavfi',
-      '-i',
-      `sine=frequency=${hz}:sample_rate=44100:duration=${secs}`,
-      '-metadata',
-      'title=' + title,
-      '-metadata',
-      'artist=' + artist,
-      '-metadata',
-      'album=' + album,
-      '-metadata',
-      'track=' + String(trackNo),
-      file
-    ])
-    return readFileSync(file)
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
-}
+const toneFlac = () =>
+  makeFlacBytes({ artist: 'Band', album: 'Album', title: 'Tone', trackNo: 1, hz: 440, secs: 30 })
+const demoEpisode = (key, i, extra) => ({
+  key,
+  title: 'Episodes',
+  id: 'imdb:tt0133093:s01e0' + (i + 1),
+  season: 1,
+  episode: i + 1,
+  sha256: String(i).repeat(64),
+  size: 1080,
+  cachedBytes: 50,
+  streamUrl: '/video/' + key,
+  ...extra
+})
+const demoVersion = (key, i, extra) => ({
+  key,
+  id: 'imdb:tt0133093',
+  title: 'Versions',
+  streamUrl: '/video/' + key,
+  size: i ? 1080 : 4096,
+  cachedBytes: i ? 50 : 0,
+  sha256: String(i).repeat(64),
+  ...extra
+})
+const demoTrack = (name, i, extra) => ({
+  key: name,
+  title: 'Band - Album S01E0' + (i + 1),
+  music: { artist: 'Band', album: 'Album', title: name },
+  id: 'mb:album:s01e0' + (i + 1),
+  seriesKey: 'album',
+  season: 1,
+  episode: i + 1,
+  sha256: String(i).repeat(64),
+  size: 100,
+  cachedBytes: 0,
+  streamUrl: '/audio/' + name,
+  ...extra
+})
 
 function startArtStub() {
   const srv = createServer((req, res) => {
@@ -144,12 +141,7 @@ async function launchBrowser() {
   await send('Runtime.enable')
   await send('Log.enable')
   await send('Page.enable')
-  await send('Emulation.setDeviceMetricsOverride', {
-    width: 1440,
-    height: 900,
-    deviceScaleFactor: 1,
-    mobile: false
-  })
+  await setViewport(send, 1440, 900)
   const waitFor = async (expression, what, ms = 12_000) => {
     const until = Date.now() + ms
     let lastErr = null
@@ -165,11 +157,7 @@ async function launchBrowser() {
     throw new Error('timed out waiting for ' + what + (lastErr ? ' (' + lastErr.message + ')' : ''))
   }
   const close = async () => {
-    try {
-      ws.close()
-    } catch (err) {
-      void err
-    }
+    if (ws.readyState < 2) ws.close()
     await stop()
   }
   return { send, evaluate, waitFor, issues, close }
@@ -184,19 +172,7 @@ async function withLibrary(
   const server = createServer((req, res) => {
     const path = req.url.split('?')[0]
     if (path.startsWith('/gone/')) return req.socket.destroy()
-    if (audio && path.startsWith('/audio/')) {
-      res.setHeader('content-type', 'audio/flac')
-      res.setHeader('accept-ranges', 'bytes')
-      const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range || '')
-      if (!range) return res.end(audio)
-      const start = Number(range[1])
-      const end = range[2] ? Math.min(Number(range[2]), audio.length - 1) : audio.length - 1
-      res.writeHead(206, {
-        'content-range': `bytes ${start}-${end}/${audio.length}`,
-        'content-length': end - start + 1
-      })
-      return res.end(audio.subarray(start, end + 1))
-    }
+    if (audio && path.startsWith('/audio/')) return serveRangedBuffer(req, res, audio, 'audio/flac')
     res.setHeader('content-type', path === '/' ? 'text/html' : 'application/json')
     if (path === '/v1/entries/info' && sources.length) {
       const key = new URL(req.url, 'http://localhost').searchParams.get('key')
@@ -329,19 +305,9 @@ for (const action of [
       hz: 440,
       secs: 90
     })
-    const results = ['Dawn', 'Beacon', 'Coda'].map((key, i) => ({
-      key,
-      title: 'Band · Album',
-      music: { artist: 'Band', album: 'Album', title: key },
-      id: 'mb:album:s01e0' + (i + 1),
-      seriesKey: 'album',
-      season: 1,
-      episode: i + 1,
-      sha256: String(i).repeat(64),
-      size: 100,
-      cachedBytes: 50,
-      streamUrl: '/audio/' + key
-    }))
+    const results = ['Dawn', 'Beacon', 'Coda'].map((key, i) =>
+      demoTrack(key, i, { title: 'Band · Album', cachedBytes: 50 })
+    )
     const publisher = action.startsWith('publisher ') && (await publisherSwitch(results[2]))
     if (action === 'publisher private') publisher[0].private = true
     if (publisher) results[2] = publisher[0]
@@ -699,16 +665,9 @@ for (const action of [
 
 for (const action of ['Add to queue', 'Queue', 'mixed', 'evicted']) {
   test(`Saved movie manual queue: ${action}`, async () => {
-    const results = ['seeded', 'partial'].map((key, i) => ({
-      key,
-      id: 'imdb:tt0133093',
-      title: 'Versions',
-      streamUrl: '/video/' + key,
-      size: i ? 1080 : 4096,
-      cachedBytes: i ? 50 : 0,
-      seeders: i ? 0 : 5,
-      sha256: String(i).repeat(64)
-    }))
+    const results = ['seeded', 'partial'].map((key, i) =>
+      demoVersion(key, i, { seeders: i ? 0 : 5 })
+    )
     if (action === 'Queue')
       results.push({
         ...results[1],
@@ -825,17 +784,7 @@ for (const action of [
   'publisher private'
 ]) {
   test(`Saved episode traversal: ${action}`, async () => {
-    const results = ['first', 'middle', 'last'].map((key, i) => ({
-      key,
-      title: 'Episodes',
-      id: 'imdb:tt0133093:s01e0' + (i + 1),
-      season: 1,
-      episode: i + 1,
-      sha256: String(i).repeat(64),
-      size: 1080,
-      cachedBytes: 50,
-      streamUrl: '/video/' + key
-    }))
+    const results = ['first', 'middle', 'last'].map((key, i) => demoEpisode(key, i))
     if (action.startsWith('detail ')) {
       const version = {
         ...results[0],
@@ -1252,18 +1201,9 @@ for (const action of [
 for (const savedOnly of [false, true]) {
   for (const locked of [false, true]) {
     test(`Episode Continue: locked ${locked}, Saved here ${savedOnly}`, async () => {
-      const results = ['first', 'second'].map((key, i) => ({
-        key,
-        title: 'Episodes',
-        id: 'imdb:tt0133093:s01e0' + (i + 1),
-        season: 1,
-        episode: i + 1,
-        sha256: String(i).repeat(64),
-        size: 1080,
-        cachedBytes: 1080,
-        streamUrl: '/video/' + key,
-        locked: i === 1 && locked
-      }))
+      const results = ['first', 'second'].map((key, i) =>
+        demoEpisode(key, i, { cachedBytes: 1080, locked: i === 1 && locked })
+      )
       results.push({
         ...results[0],
         key: 'film',
@@ -1378,17 +1318,12 @@ for (const scenario of ['regular', 'reload', 'back', 'eviction']) {
   test(`Movie detail playback after ${scenario}`, async () => {
     const regular = scenario === 'regular'
     const results = [regular ? 'partial' : 'remote', regular ? 'complete' : 'partial'].map(
-      (key, i) => ({
-        key,
-        id: 'imdb:tt0133093',
-        title: 'Versions',
-        streamUrl: '/video/' + key,
-        size: i ? 1080 : 4096,
-        cachedBytes: key === 'complete' ? 1080 : key === 'partial' ? 50 : 0,
-        local: key === 'complete',
-        seeders: 0,
-        sha256: String(i).repeat(64)
-      })
+      (key, i) =>
+        demoVersion(key, i, {
+          cachedBytes: key === 'complete' ? 1080 : key === 'partial' ? 50 : 0,
+          local: key === 'complete',
+          seeders: 0
+        })
     )
     await withLibrary(
       results,
@@ -1437,15 +1372,7 @@ for (const scenario of ['regular', 'reload', 'back', 'eviction']) {
 }
 
 test('Saved here prefers a partly held version over the external resolver', async () => {
-  const results = ['remote', 'held'].map((key, i) => ({
-    key,
-    id: 'imdb:tt0133093',
-    title: 'Versions',
-    streamUrl: '/video/' + key,
-    size: i ? 1080 : 4096,
-    cachedBytes: i ? 50 : 0,
-    sha256: String(i).repeat(64)
-  }))
+  const results = ['remote', 'held'].map((key, i) => demoVersion(key, i))
   await withLibrary(results, async ({ send, evaluate, waitFor }, base) => {
     await send('Page.navigate', { url: base + '#watch' })
     await waitFor(`document.querySelector('#watchHero a')`, 'movie')
@@ -1465,19 +1392,7 @@ for (const evict of [false, true]) {
       ? 'Album Play drops a queued track evicted on refresh'
       : 'Artist Play follows album order, not song name',
     async () => {
-      const results = ['Dawn', 'Beacon'].map((key, i) => ({
-        key,
-        title: 'Band - Album S01E0' + (i + 1),
-        music: { artist: 'Band', album: 'Album', title: key },
-        id: 'mb:album:s01e0' + (i + 1),
-        seriesKey: 'album',
-        season: 1,
-        episode: i + 1,
-        sha256: String(i).repeat(64),
-        size: 100,
-        cachedBytes: 50,
-        streamUrl: '/audio/' + key
-      }))
+      const results = ['Dawn', 'Beacon'].map((key, i) => demoTrack(key, i, { cachedBytes: 50 }))
       await withLibrary(results, async ({ send, evaluate, waitFor }, base) => {
         await send('Page.navigate', { url: base + (evict ? '#listen' : '#listen/artists') })
         const link = evict ? '#albums .album-open' : '#albums .artist-card'
@@ -1608,20 +1523,6 @@ for (const [origin, action] of [
 }
 
 const SHUFFLE_ALL = '[data-testid="library.shuffleAll"]'
-const demoTrack = (name, i, extra) => ({
-  key: name,
-  title: 'Band - Album S01E0' + (i + 1),
-  music: { artist: 'Band', album: 'Album', title: name },
-  id: 'mb:album:s01e0' + (i + 1),
-  seriesKey: 'album',
-  season: 1,
-  episode: i + 1,
-  sha256: String(i).repeat(64),
-  size: 100,
-  cachedBytes: 0,
-  streamUrl: '/audio/' + name,
-  ...extra
-})
 
 for (const width of [390, 1440]) {
   test(`Shuffle all plays the tracks that Listen lists, at ${width} px`, async () => {
@@ -1769,16 +1670,12 @@ const SHUFFLES = {
 }
 const endOfLoad = `npState === 'playing' || (npState === 'error' && npError !== 'Could not play this track')`
 
+let sharedToneAudio
+const getToneAudio = () => (sharedToneAudio ??= toneFlac())
+
 for (const [name, [place, button]] of Object.entries(SHUFFLES)) {
   test(`Shuffle from ${name} goes on past a track that does not play`, async () => {
-    const audio = makeFlacBytes({
-      artist: 'Band',
-      album: 'Album',
-      title: 'Tone',
-      trackNo: 1,
-      hz: 440,
-      secs: 30
-    })
+    const audio = getToneAudio()
     const results = ['Ash', 'Birch', 'Cedar'].map((track, i) => demoTrack(track, i))
     const bar = name === 'the music bar'
     // The bar keeps the track that plays and swaps the other two, so its next track is Cedar.
@@ -1822,14 +1719,7 @@ for (const [name, press, next] of [
   ['Shuffle on the album page', `${shuffleButton('#detailBody .page-acts')}.click()`, 'Ash']
 ]) {
   test(`A late answer about a broken track leaves the track that ${name} chose`, async () => {
-    const audio = makeFlacBytes({
-      artist: 'Band',
-      album: 'Album',
-      title: 'Tone',
-      trackNo: 1,
-      hz: 440,
-      secs: 30
-    })
+    const audio = getToneAudio()
     const results = ['Ash', 'Birch', 'Cedar'].map((track, i) => demoTrack(track, i))
     results[1].streamUrl = '/broken/Birch'
     await withLibrary(
@@ -1869,14 +1759,7 @@ for (const [name, press, next] of [
 }
 
 test('A shuffle still goes on past a broken track after a reload', async () => {
-  const audio = makeFlacBytes({
-    artist: 'Band',
-    album: 'Album',
-    title: 'Tone',
-    trackNo: 1,
-    hz: 440,
-    secs: 30
-  })
+  const audio = getToneAudio()
   const results = ['Ash', 'Birch', 'Cedar'].map((name, i) => demoTrack(name, i))
   await withLibrary(
     results,
@@ -1914,14 +1797,7 @@ test('A shuffle stays on its track when the relay is out of reach', async () => 
 })
 
 test('A list in order waits on a broken track, and a shuffle where all are broken ends', async () => {
-  const audio = makeFlacBytes({
-    artist: 'Band',
-    album: 'Album',
-    title: 'Tone',
-    trackNo: 1,
-    hz: 440,
-    secs: 30
-  })
+  const audio = getToneAudio()
   const results = ['Ash', 'Birch', 'Cedar'].map((name, i) => demoTrack(name, i))
   results[0].streamUrl = '/broken/Ash'
   await withLibrary(
@@ -1994,17 +1870,9 @@ for (const liked of [false, true]) {
 }
 
 test('Saved here limits Watch details but not the same series opened from Find', async () => {
-  const results = ['remote', 'held'].map((key, i) => ({
-    key,
-    title: 'Episodes',
-    id: 'imdb:tt0133093:s01e0' + (i + 1),
-    season: 1,
-    episode: i + 1,
-    size: 100,
-    cachedBytes: i ? 100 : 0,
-    streamUrl: '/video/' + key,
-    sha256: String(i).repeat(64)
-  }))
+  const results = ['remote', 'held'].map((key, i) =>
+    demoEpisode(key, i, { size: 100, cachedBytes: i ? 100 : 0 })
+  )
   await withLibrary(results, async ({ send, evaluate, waitFor }, base) => {
     await send('Page.navigate', { url: base + '#watch' })
     await waitFor(`document.querySelector('#watchHero a')`, 'hero')
@@ -2024,19 +1892,7 @@ test('Saved here limits Watch details but not the same series opened from Find',
 })
 
 test('Saved here filters Tracks, Liked and Shuffle all within a partial album', async () => {
-  const results = ['Held', 'Remote'].map((name, i) => ({
-    key: name,
-    title: 'Band - Album S01E0' + (i + 1),
-    music: { artist: 'Band', album: 'Album', title: name },
-    id: 'mb:album:s01e0' + (i + 1),
-    seriesKey: 'album',
-    season: 1,
-    episode: i + 1,
-    sha256: String(i).repeat(64),
-    size: 100,
-    cachedBytes: i ? 0 : 50,
-    streamUrl: '/audio/' + name
-  }))
+  const results = ['Held', 'Remote'].map((name, i) => demoTrack(name, i, { cachedBytes: i ? 0 : 50 }))
   await withLibrary(results, async ({ send, evaluate, waitFor }, base) => {
     const url = base + '#listen/tracks'
     await send('Page.navigate', { url })
@@ -2614,33 +2470,12 @@ test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, asyn
       button: 'left',
       clickCount: 1
     })
-    for (const ch of 'First Light') {
-      await send('Input.dispatchKeyEvent', {
-        type: 'keyDown',
-        text: ch,
-        unmodifiedText: ch,
-        key: ch
-      })
-      await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch })
-    }
+    for (const ch of 'First Light') await pressKey(send, ch)
     await waitFor(
       `!$('tab-search').hidden && $('findLib').textContent.includes('First Light')`,
       'typing real keys into middle-width #srcInput filters the library'
     )
-    for (let i = 0; i < 'First Light'.length; i++) {
-      await send('Input.dispatchKeyEvent', {
-        type: 'keyDown',
-        key: 'Backspace',
-        code: 'Backspace',
-        windowsVirtualKeyCode: 8
-      })
-      await send('Input.dispatchKeyEvent', {
-        type: 'keyUp',
-        key: 'Backspace',
-        code: 'Backspace',
-        windowsVirtualKeyCode: 8
-      })
-    }
+    for (let i = 0; i < 'First Light'.length; i++) await pressKey(send, 'Backspace')
     await waitFor(`$('srcInput').value === ''`, 'clearing #srcInput with Backspace')
 
     // 6. Work item B: P2P statistics v1 ("Connections, not locations") alongside existing Globe/Swarm/Flow views on #sharing
@@ -3030,17 +2865,10 @@ test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, asyn
     }
   }
   await cleanup(() => browser?.close())
-  await cleanup(async () => {
-    if (!apiSrv) return
-    apiSrv.closeAllConnections()
-    await new Promise((resolve) => apiSrv.close(resolve))
-  })
+  await cleanup(() => apiSrv && closeHttpServer(apiSrv))
   await cleanup(() => node?.close())
   await cleanup(() => testnet.destroy())
-  await cleanup(() => {
-    artStub.srv.closeAllConnections()
-    return new Promise((resolve) => artStub.srv.close(resolve))
-  })
+  await cleanup(() => closeHttpServer(artStub.srv))
   await cleanup(() => rmSync(storage, { recursive: true, force: true }))
   if (failure && cleanupErrors.length)
     throw new AggregateError([failure, ...cleanupErrors], failure.message)

@@ -280,3 +280,48 @@ export function tinyVp8Mkv() {
   const segment = el(0x18538067, b4a.concat([info, el(0x1654ae6b, track), cluster]))
   return b4a.concat([ebml, segment])
 }
+
+export function findFunctionSource(src, name) {
+  let start = src.indexOf(`function ${name} (`)
+  if (start < 0) start = src.indexOf(`function ${name}(`)
+  if (start < 0) return null
+  const paramsClose = src.indexOf(')', start)
+  if (paramsClose <= start) return null
+  const braceStart = src.indexOf('{', paramsClose)
+  if (braceStart <= paramsClose) return null
+  let depth = 0
+  let inStr = null
+  let esc = false
+  for (let i = braceStart; i < src.length; i++) {
+    const ch = src[i]
+    if (inStr) {
+      if (esc) esc = false
+      else if (ch === '\\') esc = true
+      else if (ch === inStr) inStr = null
+      continue
+    }
+    if (ch === '/' && src[i + 1] === '/') {
+      const nl = src.indexOf('\n', i)
+      i = nl >= 0 ? nl : src.length
+      continue
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      inStr = ch
+      continue
+    }
+    if (ch === '{') depth++
+    else if (ch === '}') {
+      depth--
+      if (depth === 0) return src.slice(start, i + 1)
+    }
+  }
+  return null
+}
+
+export function makeTimeRanges(arr) {
+  return {
+    length: arr.length,
+    start: (i) => arr[i][0],
+    end: (i) => arr[i][1]
+  }
+}

@@ -1,6 +1,5 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createServer } from 'node:http'
 import { mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -24,7 +23,7 @@ import {
 } from '../src/magnet-index.js'
 import { createPrivateGuard } from '../src/private-overlay.js'
 import { serveChannel } from '../src/control-channel.js'
-import { until } from './helpers/common.mjs'
+import { listenHttp, sendJson, sleep, until } from './helpers/common.mjs'
 
 const FRAME = getEncoding('@peartube/frame')
 const QUERY = getEncoding('@peartube/magnet-query')
@@ -32,12 +31,49 @@ const HITS = getEncoding('@peartube/magnet-hits')
 const REMOTE_ERROR = getEncoding('@peartube/remote-error')
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'peartube-magnet-'))
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
 const HASH_A = '11'.repeat(20)
 const HASH_B = '22'.repeat(20)
 const HASH_C = '33'.repeat(20)
 const HASH_D = '44'.repeat(20)
+
+const mkRec = (infoHash, title, extra = {}) => ({
+  infoHash,
+  fileIdx: 0,
+  imdbId: '',
+  mediaType: 'movie',
+  season: 0,
+  episode: 0,
+  title,
+  releaseName: title.replace(/\s+/g, '.'),
+  sizeBytes: 100,
+  seeders: 1,
+  quality: '1080p',
+  trackers: [],
+  updatedAt: Date.now(),
+  ...extra
+})
+
+async function setupNodes (t, size = 3) {
+  const testnet = await createTestnet(size)
+  const closers = []
+  t.after(async () => {
+    await Promise.allSettled(closers.reverse().map(close => close()))
+    await testnet.destroy()
+  })
+  const open = async (opts = {}) => {
+    const node = await createNode({ storage: tmp(), bootstrap: testnet.bootstrap, ...opts })
+    closers.push(() => node.close())
+    return node
+  }
+  return { testnet, closers, open }
+}
+
+const waitSearchHit = (node, query, label, intervalMs = 1000) =>
+  until(async () => {
+    const r = await node.searchMagnets(query)
+    return r.length ? r : null
+  }, 45_000, label, intervalMs)
 
 function rawChannel (conn, protocol) {
   const frames = new Map()
@@ -49,75 +85,51 @@ function rawChannel (conn, protocol) {
   return { channel, frames, opened: openedP, send: buf => msg.send(buf) }
 }
 
-function startMockIndexer () {
+async function startMockIndexer () {
   let peerAHits = 0
   let peerBHits = 0
   const fixtures = {
     tt0133093: [
-      {
-        infoHash: HASH_A,
-        fileIdx: 0,
+      mkRec(HASH_A, 'The Matrix', {
         imdbId: 'tt0133093',
-        mediaType: 'movie',
-        title: 'The Matrix',
         releaseName: 'The.Matrix.1999.1080p.BluRay.x264',
         sizeBytes: 4_500_000_000,
         seeders: 120,
-        quality: '1080p',
         trackers: ['udp://tracker.opentrackr.org:1337/announce']
-      }
+      })
     ],
     tt0903747: [
-      {
-        infoHash: HASH_B,
-        fileIdx: 0,
+      mkRec(HASH_B, 'Breaking Bad S01E01', {
         imdbId: 'tt0903747',
         mediaType: 'series',
         season: 1,
         episode: 1,
-        title: 'Breaking Bad S01E01',
         releaseName: 'Breaking.Bad.S01E01.1080p.BluRay.x264',
         sizeBytes: 1_800_000_000,
         seeders: 85,
-        quality: '1080p',
         trackers: ['https://tracker.example.org:443/announce']
-      },
-      {
-        infoHash: HASH_C,
+      }),
+      mkRec(HASH_C, 'Breaking Bad S01E02', {
         fileIdx: 1,
         imdbId: 'tt0903747',
         mediaType: 'series',
         season: 1,
         episode: 2,
-        title: 'Breaking Bad S01E02',
         releaseName: 'Breaking.Bad.S01E02.1080p.BluRay.x264',
         sizeBytes: 1_750_000_000,
         seeders: 60,
-        quality: '1080p',
         trackers: ['udp://tracker.opentrackr.org:1337/announce']
-      }
+      })
     ]
   }
-  const server = createServer((req, res) => {
+  const srv = await listenHttp((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1')
     const caller = url.searchParams.get('caller')
     if (caller === 'peerA') peerAHits++
     if (caller === 'peerB') peerBHits++
-    const imdb = url.searchParams.get('imdb') || ''
-    const items = fixtures[imdb] || []
-    res.writeHead(200, { 'content-type': 'application/json' })
-    res.end(JSON.stringify({ items }))
+    sendJson(res, { items: fixtures[url.searchParams.get('imdb') || ''] || [] })
   })
-  return new Promise(resolve => {
-    server.listen(0, '127.0.0.1', () => {
-      const { port } = server.address()
-      resolve({
-        url: `http://127.0.0.1:${port}`,
-        counts: () => ({ peerAHits, peerBHits }),
-        close: () => new Promise(r => server.close(r))
-      })
-    })
-  })
+  return { url: srv.url, counts: () => ({ peerAHits, peerBHits }), close: () => srv.close() }
 }
 
 test('magnet-index validation, normalization, deduplication, and bounding', () => {
@@ -236,20 +248,9 @@ test('magnet-index LRU eviction, 14-day TTL pruning, and 0600 atomic storage', a
 })
 
 test('multi-node P2P magnet discovery, deduplication, hostile wire, scoping, and privateRouting', { timeout: 180_000 }, async t => {
-  const testnet = await createTestnet(3)
+  const { testnet, closers, open } = await setupNodes(t, 3)
   const mockIndexer = await startMockIndexer()
-  const closers = []
-  t.after(async () => {
-    for (const close of closers.reverse()) await close().catch(() => {})
-    await mockIndexer.close()
-    await testnet.destroy()
-  })
-
-  const open = async (opts = {}) => {
-    const node = await createNode({ storage: tmp(), bootstrap: testnet.bootstrap, ...opts })
-    closers.push(() => node.close())
-    return node
-  }
+  closers.push(() => mockIndexer.close())
 
   // Peer A pulls from mock external indexer (1 hit) and publishes to P2P magnet index.
   const storageA = tmp()
@@ -445,17 +446,7 @@ test('multi-node P2P magnet discovery, deduplication, hostile wire, scoping, and
 })
 
 test('hostile responder query-mismatch filtering and season exactness', { timeout: 60_000 }, async t => {
-  const testnet = await createTestnet(2)
-  const closers = []
-  t.after(async () => {
-    for (const close of closers.reverse()) await close().catch(() => {})
-    await testnet.destroy()
-  })
-  const open = async (opts = {}) => {
-    const node = await createNode({ storage: tmp(), bootstrap: testnet.bootstrap, ...opts })
-    closers.push(() => node.close())
-    return node
-  }
+  const { open } = await setupNodes(t, 2)
 
   const fake = await open()
   const HASH_E = '55'.repeat(20)
@@ -468,28 +459,28 @@ test('hostile responder query-mismatch filtering and season exactness', { timeou
         if (msg.imdbId === 'tt0903747' && msg.season === 1 && msg.episode === 2) {
           return {
             records: [
-              { infoHash: HASH_A, fileIdx: 0, imdbId: 'tt9999999', mediaType: 'series', season: 1, episode: 2, title: 'Wrong Show S01E02', releaseName: 'Wrong.Show.S01E02', sizeBytes: 100, seeders: 9999, quality: '1080p', trackers: [], updatedAt: now },
-              { infoHash: HASH_B, fileIdx: 0, imdbId: 'tt0903747', mediaType: 'series', season: 2, episode: 2, title: 'Breaking Bad S02E02', releaseName: 'Breaking.Bad.S02E02', sizeBytes: 100, seeders: 9999, quality: '1080p', trackers: [], updatedAt: now },
-              { infoHash: HASH_C, fileIdx: 0, imdbId: 'tt0903747', mediaType: 'series', season: 1, episode: 3, title: 'Breaking Bad S01E03', releaseName: 'Breaking.Bad.S01E03', sizeBytes: 100, seeders: 9999, quality: '1080p', trackers: [], updatedAt: now },
-              { infoHash: HASH_E, fileIdx: 0, imdbId: 'tt0903747', mediaType: 'movie', season: 1, episode: 2, title: 'Breaking Bad S01E02', releaseName: 'Breaking.Bad.S01E02', sizeBytes: 100, seeders: 9999, quality: '1080p', trackers: [], updatedAt: now },
-              { infoHash: HASH_D, fileIdx: 0, imdbId: 'tt0903747', mediaType: 'series', season: 1, episode: 2, title: 'Breaking Bad S01E02', releaseName: 'Breaking.Bad.S01E02', sizeBytes: 100, seeders: 40, quality: '1080p', trackers: [], updatedAt: now }
+              mkRec(HASH_A, 'Wrong Show S01E02', { imdbId: 'tt9999999', mediaType: 'series', season: 1, episode: 2, seeders: 9999, updatedAt: now }),
+              mkRec(HASH_B, 'Breaking Bad S02E02', { imdbId: 'tt0903747', mediaType: 'series', season: 2, episode: 2, seeders: 9999, updatedAt: now }),
+              mkRec(HASH_C, 'Breaking Bad S01E03', { imdbId: 'tt0903747', mediaType: 'series', season: 1, episode: 3, seeders: 9999, updatedAt: now }),
+              mkRec(HASH_E, 'Breaking Bad S01E02', { imdbId: 'tt0903747', mediaType: 'movie', season: 1, episode: 2, seeders: 9999, updatedAt: now }),
+              mkRec(HASH_D, 'Breaking Bad S01E02', { imdbId: 'tt0903747', mediaType: 'series', season: 1, episode: 2, seeders: 40, updatedAt: now })
             ]
           }
         }
         if (msg.imdbId === 'tt0903747' && msg.season === 2) {
           return {
             records: [
-              { infoHash: HASH_A, fileIdx: 0, imdbId: 'tt0903747', mediaType: 'series', season: 1, episode: 1, title: 'Breaking Bad S01E01', releaseName: 'Breaking.Bad.S01E01', sizeBytes: 100, seeders: 5000, quality: '1080p', trackers: [], updatedAt: now },
-              { infoHash: HASH_B, fileIdx: 0, imdbId: 'tt0903747', mediaType: 'series', season: 2, episode: 1, title: 'Breaking Bad S02E01', releaseName: 'Breaking.Bad.S02E01', sizeBytes: 100, seeders: 50, quality: '1080p', trackers: [], updatedAt: now }
+              mkRec(HASH_A, 'Breaking Bad S01E01', { imdbId: 'tt0903747', mediaType: 'series', season: 1, episode: 1, seeders: 5000, updatedAt: now }),
+              mkRec(HASH_B, 'Breaking Bad S02E01', { imdbId: 'tt0903747', mediaType: 'series', season: 2, episode: 1, seeders: 50, updatedAt: now })
             ]
           }
         }
         if (msg.q === 'dune part two') {
           return {
             records: [
-              { infoHash: HASH_A, fileIdx: 0, imdbId: '', mediaType: 'movie', season: 0, episode: 0, title: 'Matrix Reloaded', releaseName: 'Matrix.Reloaded.2003.1080p', sizeBytes: 100, seeders: 9000, quality: '1080p', trackers: [], updatedAt: now },
-              { infoHash: HASH_B, fileIdx: 0, imdbId: '', mediaType: 'movie', season: 0, episode: 0, title: 'Dune Messiah', releaseName: 'Dune.Messiah.1080p', sizeBytes: 100, seeders: 8000, quality: '1080p', trackers: [], updatedAt: now },
-              { infoHash: HASH_C, fileIdx: 0, imdbId: '', mediaType: 'movie', season: 0, episode: 0, title: 'Dune: Part Two', releaseName: 'Dune.Part.Two.2024.1080p', sizeBytes: 100, seeders: 100, quality: '1080p', trackers: [], updatedAt: now }
+              mkRec(HASH_A, 'Matrix Reloaded', { releaseName: 'Matrix.Reloaded.2003.1080p', seeders: 9000, updatedAt: now }),
+              mkRec(HASH_B, 'Dune Messiah', { releaseName: 'Dune.Messiah.1080p', seeders: 8000, updatedAt: now }),
+              mkRec(HASH_C, 'Dune: Part Two', { releaseName: 'Dune.Part.Two.2024.1080p', seeders: 100, updatedAt: now })
             ]
           }
         }
@@ -699,64 +690,24 @@ test('magnet-index refresh cooldown, fallbackRefresh past ASK_TOPIC, rollbackAsk
 })
 
 test('3-relay DHT refresh discovery when A misses B publish, A disables shareMagnetIndex, and refused TTL recovery', { timeout: 120_000 }, async t => {
-  const testnet = await createTestnet(3)
-  const closers = []
-  t.after(async () => {
-    for (const close of closers.reverse()) await close().catch(() => {})
-    await testnet.destroy()
-  })
-  const open = async (opts = {}) => {
-    const node = await createNode({ storage: tmp(), bootstrap: testnet.bootstrap, ...opts })
-    closers.push(() => node.close())
-    return node
-  }
+  const { open } = await setupNodes(t, 3)
 
   const relayA = await open()
   const relayB = await open()
   const relayC = await open()
   const relayD = await open()
 
-  await relayA.publishMagnets([{
-    infoHash: HASH_A,
-    fileIdx: 0,
-    imdbId: 'tt1111111',
-    mediaType: 'movie',
-    title: 'Alpha',
-    seeders: 10
-  }])
+  await relayA.publishMagnets([mkRec(HASH_A, 'Alpha', { imdbId: 'tt1111111', seeders: 10 })])
 
-  // Phase 1: relayC discovers relayA (open session with peers=1), then relayB publishes HASH_B.
-  const firstHits = await until(async () => {
-    const r = await relayC.searchMagnets({ imdbId: 'tt1111111' })
-    return r.length ? r : null
-  }, 45_000, 'relayC discovers relayA HASH_A')
+  const firstHits = await waitSearchHit(relayC, { imdbId: 'tt1111111' }, 'relayC discovers relayA HASH_A', 200)
   assert.equal(firstHits[0].infoHash, HASH_A)
 
-  await relayB.publishMagnets([{
-    infoHash: HASH_B,
-    fileIdx: 0,
-    imdbId: 'tt2222222',
-    mediaType: 'movie',
-    title: 'Beta',
-    seeders: 20
-  }])
+  await relayB.publishMagnets([mkRec(HASH_B, 'Beta', { imdbId: 'tt2222222', seeders: 20 })])
 
-  const secondHits = await (async () => {
-    const end = Date.now() + 45_000
-    for (;;) {
-      const r = await relayC.searchMagnets({ imdbId: 'tt2222222' })
-      if (r.length) return r
-      if (Date.now() > end) throw new Error('Timed out waiting for relayC to discover relayB HASH_B')
-      await sleep(1000)
-    }
-  })()
+  const secondHits = await waitSearchHit(relayC, { imdbId: 'tt2222222' }, 'relayC to discover relayB HASH_B')
   assert.deepEqual(secondHits.map(h => h.infoHash), [HASH_B])
 
-  // Phase 2: fresh relayD opens session against relayA, then relayA stops serving and relayB publishes HASH_C.
-  const dFirst = await until(async () => {
-    const r = await relayD.searchMagnets({ imdbId: 'tt1111111' })
-    return r.length ? r : null
-  }, 45_000, 'relayD discovers relayA HASH_A')
+  const dFirst = await waitSearchHit(relayD, { imdbId: 'tt1111111' }, 'relayD discovers relayA HASH_A', 200)
   assert.equal(dFirst[0].infoHash, HASH_A)
 
   const keyA = b4a.from(relayA.peerKey, 'hex')
@@ -764,46 +715,15 @@ test('3-relay DHT refresh discovery when A misses B publish, A disables shareMag
   assert.ok(connToA, 'relayD connected to relayA')
 
   relayA.serveMagnetIndex(false)
-  await relayB.publishMagnets([{
-    infoHash: HASH_C,
-    fileIdx: 0,
-    imdbId: 'tt3333333',
-    mediaType: 'movie',
-    title: 'Gamma',
-    seeders: 30
-  }])
+  await relayB.publishMagnets([mkRec(HASH_C, 'Gamma', { imdbId: 'tt3333333', seeders: 30 })])
 
-  const dGamma = await (async () => {
-    const end = Date.now() + 45_000
-    for (;;) {
-      const r = await relayD.searchMagnets({ imdbId: 'tt3333333' })
-      if (r.length) return r
-      if (Date.now() > end) throw new Error('Timed out waiting for relayD to discover relayB HASH_C')
-      await sleep(1000)
-    }
-  })()
+  const dGamma = await waitSearchHit(relayD, { imdbId: 'tt3333333' }, 'relayD to discover relayB HASH_C')
   assert.deepEqual(dGamma.map(h => h.infoHash), [HASH_C])
   assert.equal(connToA.destroyed, false, 'refusing connection to relayA must remain open')
 
-  // Phase 3: relayA re-enables serving and publishes HASH_D; relayD recovers after 10s REFUSED_TTL_MS.
   relayA.serveMagnetIndex(true)
-  await relayA.publishMagnets([{
-    infoHash: HASH_D,
-    fileIdx: 0,
-    imdbId: 'tt4444444',
-    mediaType: 'movie',
-    title: 'Delta',
-    seeders: 40
-  }])
+  await relayA.publishMagnets([mkRec(HASH_D, 'Delta', { imdbId: 'tt4444444', seeders: 40 })])
 
-  const dDelta = await (async () => {
-    const end = Date.now() + 45_000
-    for (;;) {
-      const r = await relayD.searchMagnets({ imdbId: 'tt4444444' })
-      if (r.length) return r
-      if (Date.now() > end) throw new Error('Timed out waiting for relayD to recover relayA HASH_D')
-      await sleep(1000)
-    }
-  })()
+  const dDelta = await waitSearchHit(relayD, { imdbId: 'tt4444444' }, 'relayD to recover relayA HASH_D')
   assert.deepEqual(dDelta.map(h => h.infoHash), [HASH_D])
 })

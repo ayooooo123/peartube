@@ -1,12 +1,3 @@
-// A guard's routes and rendezvous slots belong to the channel session that registered them: another endpoint session
-// cannot take over a live route token or overwrite or remove a live slot, and closing the channel releases them and
-// its role, while the connection keeps its DHT-rate budget. Frames of a channel are handled in wire order. Hostile
-// frames on peartube/private-guard/v2 are dropped or answered and never cost the connection; a peer on the old
-// protocol is refused, and a client whose only guards speak the old protocol or refuse its hello stays UNAVAILABLE,
-// closes its connections to them and dials nobody. A client drops a guard that closes an accepted channel. The
-// standalone publisher needs every step accepted. And every spelling of one IPv6 address lands in one /48 diversity
-// bucket. Writes desktop/target/e2e/private-guard-result.json.
-// The v2 cases fail before v2: the guard spoke hand-written frames on peartube/private-guard/v1.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
@@ -22,7 +13,7 @@ import { getEncoding } from '../spec/hyperschema/index.js'
 import { GUARD } from '../spec/protocols.js'
 import { openChannel, serveChannel } from '../src/control-channel.js'
 import { createPrivateGuard, createPrivateSwarm, diversityBucketForAddress, keepDuplicateInnerStream, publishStandaloneRouteCard } from '../src/private-overlay.js'
-import { until } from './helpers/common.mjs'
+import { sleep, until } from './helpers/common.mjs'
 
 const root = new URL('..', import.meta.url).pathname
 const artifact = join(root, 'desktop/target/e2e/private-guard-result.json')
@@ -30,16 +21,39 @@ const checks = {}
 const FRAME = getEncoding('@peartube/frame')
 const REMOTE_ERROR = getEncoding('@peartube/remote-error')
 const HELLO = getEncoding('@peartube/guard-hello')
-// A burst of 256 DHT lookups through one guard can take longer than a call's 10 s default on a loaded machine.
 const BURST_MS = 60_000
 const ACK = getEncoding('@peartube/guard-ack')
 const REGISTER = getEncoding('@peartube/guard-register')
 const op = name => GUARD.ops.findIndex(o => o.name === name)
 const frame = (kind, opIndex, id, value) => c.encode(FRAME, { kind, op: opIndex, id, value })
 const varint53 = b4a.from([0xff, 0, 0, 0, 0, 0, 0, 0x20, 0])
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 const hex = b => b4a.toString(b, 'hex')
 const opened = { refused: 'refused', duplicate: 'duplicate', timedOut: 'timed out' }
+
+async function setupGuardEnv (t) {
+  const testnet = await createTestnet(3)
+  const guard = await createPrivateGuard({ host: '127.0.0.1', bootstrap: testnet.bootstrap })
+  const dht = new HyperDHT({ host: '127.0.0.1', bootstrap: testnet.bootstrap, port: [0, 0] })
+  await dht.ready()
+  const onClose = []
+  t.after(async () => {
+    for (const fn of onClose) fn()
+    await dht.destroy({ force: true })
+    await guard.close()
+    await testnet.destroy()
+  })
+  return { testnet, guard, dht, onClose }
+}
+
+async function setupClosers (t) {
+  const testnet = await createTestnet(3)
+  const closers = []
+  t.after(async () => {
+    await Promise.allSettled(closers.reverse().map(close => close()))
+    await testnet.destroy()
+  })
+  return { testnet, closers }
+}
 
 async function connect (dht, guardKey) {
   const conn = dht.connect(guardKey, { keyPair: HyperDHT.keyPair(randomBytes(32)) })
@@ -88,20 +102,10 @@ test('IPv6 diversity buckets do not depend on how an address is written', () => 
 })
 
 test('a guard keeps live routes and rendezvous slots with the session that registered them', { timeout: 90_000 }, async t => {
-  const testnet = await createTestnet(3)
-  const guard = await createPrivateGuard({ host: '127.0.0.1', bootstrap: testnet.bootstrap })
-  const dht = new HyperDHT({ host: '127.0.0.1', bootstrap: testnet.bootstrap, port: [0, 0] })
-  await dht.ready()
-  const sessions = []
-  t.after(async () => {
-    for (const s of sessions) s.close()
-    await dht.destroy({ force: true })
-    await guard.close()
-    await testnet.destroy()
-  })
+  const { guard, dht, onClose } = await setupGuardEnv(t)
   const owner = await endpoint(dht, guard.publicKey)
   const thief = await endpoint(dht, guard.publicKey)
-  sessions.push(owner, thief)
+  onClose.push(() => owner.close(), () => thief.close())
 
   const token = randomBytes(32)
   const register = s => s.rpc.call('register', { routeToken: token, ttlMs: 600_000 }).then(r => r.status)
@@ -158,19 +162,8 @@ test('a guard keeps live routes and rendezvous slots with the session that regis
   Object.assign(checks, { routeTakeoverRefused: true, slotOverwriteRefused: true, foreignUnregisterIgnored: true, orderedWithdrawal: true, dhtRateLimited: true, cardsListed: listed.length })
 })
 
-// What a guard channel grants belongs to that channel: closing it (the connection stays) releases its route and
-// slot, and a channel opened again on the connection has no role until a new hello. The DHT-operation budget is the
-// connection's, so opening the channel again does not reset it.
 test('a guard channel\'s role and reservations end with the channel; its connection keeps the rate budget', { timeout: 90_000 }, async t => {
-  const testnet = await createTestnet(3)
-  const guard = await createPrivateGuard({ host: '127.0.0.1', bootstrap: testnet.bootstrap })
-  const dht = new HyperDHT({ host: '127.0.0.1', bootstrap: testnet.bootstrap, port: [0, 0] })
-  await dht.ready()
-  t.after(async () => {
-    await dht.destroy({ force: true })
-    await guard.close()
-    await testnet.destroy()
-  })
+  const { guard, dht } = await setupGuardEnv(t)
   const conn = await connect(dht, guard.publicKey)
   const open = () => openChannel(conn, { spec: GUARD, label: 'Guard', ...opened })
   const register = rpc => rpc.call('register', { routeToken: randomBytes(32), ttlMs: 60_000 }).then(r => r.status)
@@ -205,20 +198,10 @@ test('a guard channel\'s role and reservations end with the channel; its connect
   Object.assign(checks, { channelStateReleased: true, reopenedChannelHasNoRole: true, budgetKeptByConnection: true })
 })
 
-// As released, a mutable put whose value is over 512 bytes spends one slot of the connection's DHT-rate budget and
-// is refused; an empty one is refused without spending one.
 test('an oversized mutable put spends a DHT-rate slot, an empty one does not', { timeout: 90_000 }, async t => {
-  const testnet = await createTestnet(3)
-  const guard = await createPrivateGuard({ host: '127.0.0.1', bootstrap: testnet.bootstrap })
-  const dht = new HyperDHT({ host: '127.0.0.1', bootstrap: testnet.bootstrap, port: [0, 0] })
-  await dht.ready()
+  const { guard, dht, onClose } = await setupGuardEnv(t)
   const owner = await endpoint(dht, guard.publicKey)
-  t.after(async () => {
-    owner.close()
-    await dht.destroy({ force: true })
-    await guard.close()
-    await testnet.destroy()
-  })
+  onClose.push(() => owner.close())
   const mKey = HyperDHT.keyPair(randomBytes(32))
   await dht.mutablePut(mKey, Buffer.from('live-card'))
   const found = () => owner.rpc.call('getMutable', { key: mKey.publicKey }).then(r => Boolean(r.record))
@@ -231,15 +214,7 @@ test('an oversized mutable put spends a DHT-rate slot, an empty one does not', {
 })
 
 test('a guard answers or drops hostile frames on its v2 channel, keeps the connection, and refuses the old protocol', { timeout: 90_000 }, async t => {
-  const testnet = await createTestnet(3)
-  const guard = await createPrivateGuard({ host: '127.0.0.1', bootstrap: testnet.bootstrap })
-  const dht = new HyperDHT({ host: '127.0.0.1', bootstrap: testnet.bootstrap, port: [0, 0] })
-  await dht.ready()
-  t.after(async () => {
-    await dht.destroy({ force: true })
-    await guard.close()
-    await testnet.destroy()
-  })
+  const { guard, dht } = await setupGuardEnv(t)
   const conn = await connect(dht, guard.publicKey)
   const peer = rawChannel(conn)
   assert.equal(await peer.opened, true, 'the guard takes the channel')
@@ -291,15 +266,8 @@ test('a guard answers or drops hostile frames on its v2 channel, keeps the conne
   Object.assign(checks, { hostileFramesAnswered: true, oversizedFrameDropped: true, oldProtocolRefused: true })
 })
 
-// publishStandaloneRouteCard needs status 1 at hello, register and putMutable; a refusal at any step closes its
-// connection (and its DHT) before the error.
 test('the standalone publisher stops at a refused step and closes its connection', { timeout: 90_000 }, async t => {
-  const testnet = await createTestnet(3)
-  const closers = []
-  t.after(async () => {
-    for (const close of closers.reverse()) await close().catch(() => {})
-    await testnet.destroy()
-  })
+  const { testnet, closers } = await setupClosers(t)
   const steps = ['hello', 'register', 'putMutable']
   for (const refused of steps) {
     const handlers = Object.fromEntries(steps.map(name => [name, () => ({ status: name === refused ? 0 : 1 })]))
@@ -332,17 +300,8 @@ async function fakeGuard (testnet, closers, versions, serve) {
   return fake
 }
 
-// Guards that speak only the old protocol (announced on the old topics and, say by a mistake, on the new ones), and a
-// v2 guard that does not accept the client's hello, are not usable: the client never reaches READY, closes each
-// connection it made to one at once, and never dials the peer it wants by any other way: no dial to that key reaches
-// it, completed or not, over two of the client's 4 s retry cycles.
 test('a client whose guards speak only the old protocol, or refuse its hello, stays UNAVAILABLE and dials nobody', { timeout: 120_000 }, async t => {
-  const testnet = await createTestnet(3)
-  const closers = []
-  t.after(async () => {
-    for (const close of closers.reverse()) await close().catch(() => {})
-    await testnet.destroy()
-  })
+  const { testnet, closers } = await setupClosers(t)
   let oldOpens = 0
   const oldGuards = []
   for (let i = 0; i < 2; i++) {
@@ -376,15 +335,8 @@ test('a client whose guards speak only the old protocol, or refuse its hello, st
   Object.assign(checks, { oldGuardsUnusable: true, refusedHelloUnusable: true, guardConnectionsClosed: true, unavailable: true, noDirectDial: true })
 })
 
-// A guard that accepts hello and then closes the channel (not the connection) is no longer usable: the client, an
-// endpoint or a guard that dialed it as a hop, closes its connection to it at once.
 test('a client closes its connection to a guard that closes an accepted channel', { timeout: 90_000 }, async t => {
-  const testnet = await createTestnet(3)
-  const closers = []
-  t.after(async () => {
-    for (const close of closers.reverse()) await close().catch(() => {})
-    await testnet.destroy()
-  })
+  const { testnet, closers } = await setupClosers(t)
   const closesAfterHello = (conn, fake) => serveChannel(conn, {
     spec: GUARD,
     label: 'Client',
@@ -420,18 +372,8 @@ test('a client closes its connection to a guard that closes an accepted channel'
   Object.assign(checks, { closedChannelGuardDropped: true })
 })
 
-// A client is READY, and dials, only with two usable guards (channel open, connection up). Two stand-in guards: the
-// primary's putMutable answer is held while the secondary closes its channel (and refuses hello from then on); the
-// late answer does not make the client READY, and a dial asked for meanwhile goes nowhere. Once the secondary takes
-// hello again the client is READY. Then the guard a dial goes through closes its channel while asked: with one usable
-// guard left, the dial goes nowhere else.
 test('a client is READY and dials only with two usable guards', { timeout: 120_000 }, async t => {
-  const testnet = await createTestnet(3)
-  const closers = []
-  t.after(async () => {
-    for (const close of closers.reverse()) await close().catch(() => {})
-    await testnet.destroy()
-  })
+  const { testnet, closers } = await setupClosers(t)
   // A peer's route card, published through a stand-in the way a real endpoint does, for the guards to hand out.
   const target = HyperDHT.keyPair(randomBytes(32))
   let record = null
@@ -497,36 +439,23 @@ test('a client is READY and dials only with two usable guards', { timeout: 120_0
   Object.assign(checks, { readyOnlyWithTwoUsable: true, noDialWithOneUsable: true })
 })
 
-// attemptDirectHopBypass (src/private-overlay.js) folds both probes into one boolean each. Here each is seen on its
-// own: an endpoint's hello is accepted and its hopOpen refused with status 0, though the route exists and its owner
-// would take any circuit; an unadvertised key that claims the hop role loses its connection.
 test('a destination guard refuses hopOpen from an endpoint and cuts off an unadvertised hop claim', { timeout: 90_000 }, async t => {
-  const testnet = await createTestnet(3)
-  const guard = await createPrivateGuard({ host: '127.0.0.1', bootstrap: testnet.bootstrap })
-  const dht = new HyperDHT({ host: '127.0.0.1', bootstrap: testnet.bootstrap, port: [0, 0] })
-  await dht.ready()
-  const conns = []
-  t.after(async () => {
-    for (const conn of conns) conn.destroy()
-    await dht.destroy({ force: true })
-    await guard.close()
-    await testnet.destroy()
-  })
+  const { guard, dht, onClose } = await setupGuardEnv(t)
   let incOpens = 0
   const ownerConn = await connect(dht, guard.publicKey)
-  conns.push(ownerConn)
+  onClose.push(() => ownerConn.destroy())
   const owner = await openChannel(ownerConn, { spec: GUARD, label: 'Guard', handlers: { incOpen: () => { incOpens++; return { status: 1, udxId: 7 } } }, ...opened })
   assert.equal((await owner.call('hello', { role: 'endpoint' })).status, 1)
   const routeToken = randomBytes(32)
   assert.equal((await owner.call('register', { routeToken, ttlMs: 60_000 })).status, 1)
 
-  const ep = await endpoint(dht, guard.publicKey) // its hello is accepted
-  conns.push(ep.conn)
+  const ep = await endpoint(dht, guard.publicKey)
+  onClose.push(() => ep.conn.destroy())
   assert.deepEqual(await ep.rpc.call('hopOpen', { routeToken, udxId: 9 }), { status: 0, udxId: 0 }, 'an endpoint\'s hopOpen is refused')
   assert.equal(incOpens, 0, 'and the owner was never asked')
 
   const claimer = await connect(dht, guard.publicKey)
-  conns.push(claimer)
+  onClose.push(() => claimer.destroy())
   const rpc = await openChannel(claimer, { spec: GUARD, label: 'Guard', ...opened })
   await assert.rejects(rpc.call('hello', { role: 'hop' }, 10_000), /connection closed/, 'no answer to the hop claim')
   await until(() => claimer.destroyed, 5000, 'the guard cut off the connection')
@@ -596,18 +525,15 @@ test('keepDuplicateInnerStream converges on the lower key dial in every arrival 
 })
 
 test('createPrivateSwarm polymorphic join, leave, flush, and supportsTopicDiscovery register and unregister guard rendezvous', { timeout: 60_000 }, async t => {
-  const testnet = await createTestnet(3)
+  const { testnet, closers } = await setupClosers(t)
   const guards = []
-  let swarm = null
-  t.after(async () => {
-    await swarm?.destroy().catch(() => {})
-    for (const g of guards) await g.close().catch(() => {})
-    await testnet.destroy()
-  })
   for (let i = 0; i < 2; i++) {
-    guards.push(await createPrivateGuard({ host: '127.0.0.1', bootstrap: testnet.bootstrap }))
+    const g = await createPrivateGuard({ host: '127.0.0.1', bootstrap: testnet.bootstrap })
+    guards.push(g)
+    closers.push(() => g.close())
   }
-  swarm = await createPrivateSwarm({ host: '127.0.0.1', bootstrap: testnet.bootstrap })
+  const swarm = await createPrivateSwarm({ host: '127.0.0.1', bootstrap: testnet.bootstrap })
+  closers.push(() => swarm.destroy())
   await swarm.listening
   assert.equal(typeof swarm.supportsTopicDiscovery, 'function', 'createPrivateSwarm must expose supportsTopicDiscovery')
   assert.equal(swarm.supportsTopicDiscovery(), true)

@@ -7,6 +7,60 @@ import { APP, CastClient, NS, decodeBody, encodeFrame, launchGate } from '../src
 import { buildMdnsQuery, extractDevicesFromRecords, parseMdnsPacket, parseSsdpResponse } from '../src/chromecast-discovery.js'
 import { createChromecastController } from '../src/cast-chromecast.js'
 import { createApi } from '../src/http.js'
+import { listenHttp } from './helpers/common.mjs'
+
+const mockCastDevice = (id, name = 'Guest TV') => ({
+  id,
+  name,
+  host: '192.168.8.152',
+  port: 8009,
+  model: 'Chromecast',
+  profile: PROFILES.chromecast2ndGen,
+  online: true
+})
+
+function dashcastHandler({
+  readyCapabilities = { ua: 'Mozilla/5.0 Chrome/90.0.4430.225 CrKey/1.56.500000' },
+  initialApps = [{ appId: APP.BACKDROP, isIdleScreen: true }],
+  sessionId = 'sess-1',
+  transportId = 'web-1',
+  mediaSessionId = 9,
+  duration = 120,
+  onLoad
+} = {}) {
+  const mediaStatus = (requestId, playerState, currentTime) => ({
+    type: 'MEDIA_STATUS',
+    requestId,
+    status: [{ mediaSessionId, playerState, currentTime, ...(duration != null ? { media: { duration } } : {}) }]
+  })
+  return {
+    onSend (client, { namespace }) {
+      if (namespace === NS.DASHCAST) {
+        const payload = readyCapabilities ? { type: 'ready', capabilities: readyCapabilities } : { type: 'ready' }
+        setImmediate(() => client.emit('message', { namespace: NS.PROBE, payload }))
+      }
+    },
+    onRequest (_client, { namespace, payload }) {
+      if (namespace === NS.RECEIVER && payload.type === 'GET_STATUS') {
+        return { type: 'RECEIVER_STATUS', requestId: payload.requestId, status: { applications: initialApps } }
+      }
+      if (namespace === NS.RECEIVER && payload.type === 'LAUNCH') {
+        return {
+          type: 'RECEIVER_STATUS',
+          requestId: payload.requestId,
+          status: { applications: [{ appId: APP.DASHCAST, sessionId, transportId }] }
+        }
+      }
+      if (namespace === NS.MEDIA && payload.type === 'LOAD') {
+        const currentTime = onLoad ? onLoad(payload) : 1.5
+        return mediaStatus(payload.requestId, 'PLAYING', currentTime)
+      }
+      if (namespace === NS.MEDIA && payload.type === 'PAUSE') return mediaStatus(payload.requestId, 'PAUSED', 10.2)
+      if (namespace === NS.MEDIA && payload.type === 'SEEK') return mediaStatus(payload.requestId, 'PAUSED', payload.currentTime)
+      return { type: 'RECEIVER_STATUS', requestId: payload.requestId }
+    }
+  }
+}
 
 class MockCastClient extends EventEmitter {
   constructor (opts, handler) {
@@ -291,15 +345,7 @@ test('cast-chromecast fails closed with ZERO LOAD messages on WebM-only and HLS-
   const controller = createChromecastController({
     getLanHost: () => '192.168.8.50',
     getApiPort: () => 8174,
-    discoverFn: async () => [{
-      id: 'cc-1',
-      name: 'Guest TV',
-      host: '192.168.8.152',
-      port: 8009,
-      model: 'Chromecast',
-      profile: PROFILES.chromecast2ndGen,
-      online: true
-    }],
+    discoverFn: async () => [mockCastDevice('cc-1')],
     createClient: opts => {
       const c = new MockCastClient(opts)
       createdClients.push(c)
@@ -351,65 +397,9 @@ test('cast-chromecast launches DashCast, loads receiver, sends LOAD, tracks MEDI
     getApiPort: () => 8174,
     readyTimeoutMs: 2000,
     launchPollMs: 10,
-    discoverFn: async () => [{
-      id: 'cc-2',
-      name: 'Guest TV',
-      host: '192.168.8.152',
-      port: 8009,
-      model: 'Chromecast',
-      profile: PROFILES.chromecast2ndGen,
-      online: true
-    }],
+    discoverFn: async () => [mockCastDevice('cc-2')],
     createClient: opts => {
-      mockClient = new MockCastClient(opts, {
-        onSend (client, { namespace }) {
-          if (namespace === NS.DASHCAST) {
-            setImmediate(() => {
-              client.emit('message', {
-                namespace: NS.PROBE,
-                payload: {
-                  type: 'ready',
-                  capabilities: { ua: 'Mozilla/5.0 Chrome/90.0.4430.225 CrKey/1.56.500000' }
-                }
-              })
-            })
-          }
-        },
-        onRequest (_client, { namespace, payload }) {
-          if (namespace === NS.RECEIVER && payload.type === 'GET_STATUS') {
-            return { type: 'RECEIVER_STATUS', requestId: payload.requestId, status: { applications: [{ appId: APP.BACKDROP, isIdleScreen: true }] } }
-          }
-          if (namespace === NS.RECEIVER && payload.type === 'LAUNCH') {
-            return {
-              type: 'RECEIVER_STATUS',
-              requestId: payload.requestId,
-              status: { applications: [{ appId: APP.DASHCAST, sessionId: 'sess-1', transportId: 'web-1' }] }
-            }
-          }
-          if (namespace === NS.MEDIA && payload.type === 'LOAD') {
-            return {
-              type: 'MEDIA_STATUS',
-              requestId: payload.requestId,
-              status: [{ mediaSessionId: 9, playerState: 'PLAYING', currentTime: 1.5, media: { duration: 120 } }]
-            }
-          }
-          if (namespace === NS.MEDIA && payload.type === 'PAUSE') {
-            return {
-              type: 'MEDIA_STATUS',
-              requestId: payload.requestId,
-              status: [{ mediaSessionId: 9, playerState: 'PAUSED', currentTime: 10.2, media: { duration: 120 } }]
-            }
-          }
-          if (namespace === NS.MEDIA && payload.type === 'SEEK') {
-            return {
-              type: 'MEDIA_STATUS',
-              requestId: payload.requestId,
-              status: [{ mediaSessionId: 9, playerState: 'PAUSED', currentTime: payload.currentTime, media: { duration: 120 } }]
-            }
-          }
-          return { type: 'RECEIVER_STATUS', requestId: payload.requestId }
-        }
-      })
+      mockClient = new MockCastClient(opts, dashcastHandler())
       return mockClient
     }
   })
@@ -455,44 +445,23 @@ test('HTTP routes /v1/chromecast/* enforce owner guard, serve CAF receiver, and 
     getApiPort: () => 8174,
     readyTimeoutMs: 1000,
     launchPollMs: 10,
-    discoverFn: async () => [{
-      id: 'cc-http',
-      name: 'Office TV',
-      host: '192.168.8.152',
-      port: 8009,
-      model: 'Chromecast',
-      profile: PROFILES.chromecast2ndGen,
-      online: true
-    }],
-    createClient: opts => new MockCastClient(opts, {
-      onSend (client, { namespace }) {
-        if (namespace === NS.DASHCAST) {
-          setImmediate(() => client.emit('message', { namespace: NS.PROBE, payload: { type: 'ready' } }))
-        }
-      },
-      onRequest (_client, { namespace, payload }) {
-        if (namespace === NS.RECEIVER && payload.type === 'GET_STATUS') {
-          return { type: 'RECEIVER_STATUS', requestId: payload.requestId, status: { applications: [] } }
-        }
-        if (namespace === NS.RECEIVER && payload.type === 'LAUNCH') {
-          return { type: 'RECEIVER_STATUS', requestId: payload.requestId, status: { applications: [{ appId: APP.DASHCAST, sessionId: 's-http', transportId: 't-http' }] } }
-        }
-        if (namespace === NS.MEDIA && payload.type === 'LOAD') {
-          loadCount++
-          return { type: 'MEDIA_STATUS', requestId: payload.requestId, status: [{ mediaSessionId: 3, playerState: 'PLAYING', currentTime: 0, media: { duration: 60 } }] }
-        }
-        return { type: 'RECEIVER_STATUS', requestId: payload.requestId }
-      }
-    })
+    discoverFn: async () => [mockCastDevice('cc-http', 'Office TV')],
+    createClient: opts => new MockCastClient(opts, dashcastHandler({
+      readyCapabilities: null,
+      initialApps: [],
+      sessionId: 's-http',
+      transportId: 't-http',
+      mediaSessionId: 3,
+      duration: 60,
+      onLoad: () => { loadCount++; return 0 }
+    }))
   })
 
-  const api = createApi({ chromecast, apiToken: 'secret-token' })
-  await new Promise(resolve => api.listen(0, '127.0.0.1', resolve))
-  const port = api.address().port
-  const base = `http://127.0.0.1:${port}`
+  const srv = await listenHttp(createApi({ chromecast, apiToken: 'secret-token' }))
+  const base = srv.url
   t.after(async () => {
     await chromecast.close()
-    await new Promise(resolve => api.close(resolve))
+    await srv.close()
   })
 
   // Public CAF receiver HTML and JS must be readable without auth token (TV loads them over LAN).
@@ -597,28 +566,12 @@ test('source-resolver accepts container="hls" with empty codec strings on 4K and
         contentType: 'video/mp4'
       } : null
     }),
-    createClient: opts => new MockCastClient(opts, {
-      onSend (client, { namespace }) {
-        if (namespace === NS.DASHCAST) {
-          setImmediate(() => {
-            client.emit('message', {
-              namespace: NS.PROBE,
-              payload: { type: 'ready', capabilities: { ua: 'Mozilla/5.0 Chrome/90.0.4430.225 CrKey/1.56.500000' } }
-            })
-          })
-        }
-      },
-      onRequest (_client, { namespace, payload }) {
-        if (namespace === NS.RECEIVER && payload.type === 'GET_STATUS') {
-          return { type: 'RECEIVER_STATUS', requestId: payload.requestId, status: { applications: [{ appId: APP.DASHCAST, sessionId: 's1', transportId: 't1' }] } }
-        }
-        if (namespace === NS.MEDIA && payload.type === 'LOAD') {
-          loadedUrl = payload.media?.contentUrl || payload.media?.contentId || ''
-          return { type: 'MEDIA_STATUS', requestId: payload.requestId, status: [{ mediaSessionId: 1, playerState: 'PLAYING', currentTime: 0 }] }
-        }
-        return { type: 'OK', requestId: payload.requestId }
-      }
-    })
+    createClient: opts => new MockCastClient(opts, dashcastHandler({
+      initialApps: [{ appId: APP.DASHCAST, sessionId: 's1', transportId: 't1' }],
+      mediaSessionId: 1,
+      duration: null,
+      onLoad: payload => { loadedUrl = payload.media?.contentUrl || payload.media?.contentId || ''; return 0 }
+    }))
   })
   const res = await cc.play({ host: '192.168.8.55', url: `http://127.0.0.1:8174/v1/discover/stream/${token}`, title: 'Token Video' })
   assert.equal(res.ok, true)

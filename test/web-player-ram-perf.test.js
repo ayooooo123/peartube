@@ -4,7 +4,9 @@ import vm from 'node:vm'
 import {
   UI_SRC,
   STREAM_BLOCK,
-  createWorkerSandbox as makeSandbox
+  createWorkerSandbox as makeSandbox,
+  findFunctionSource,
+  makeTimeRanges as makeRanges
 } from './helpers/web-player.mjs'
 
 function extractFn(src, name) {
@@ -14,31 +16,8 @@ function extractFn(src, name) {
   assert.ok(paramsClose > start, `expected parameter list for ${name}`)
   const braceStart = src.indexOf('{', paramsClose)
   assert.ok(braceStart > paramsClose, `expected opening brace for ${name}`)
-  let depth = 0
-  let inStr = null
-  let esc = false
-  for (let i = braceStart; i < src.length; i++) {
-    const ch = src[i]
-    if (inStr) {
-      if (esc) {
-        esc = false
-      } else if (ch === '\\') {
-        esc = true
-      } else if (ch === inStr) {
-        inStr = null
-      }
-      continue
-    }
-    if (ch === "'" || ch === '"' || ch === '`') {
-      inStr = ch
-      continue
-    }
-    if (ch === '{') depth++
-    else if (ch === '}') {
-      depth--
-      if (depth === 0) return src.slice(start, i + 1)
-    }
-  }
+  const body = findFunctionSource(src, name)
+  if (body) return body
   assert.fail(`unterminated function ${name}`)
 }
 
@@ -358,12 +337,6 @@ test('audioSb evicts continuously + clears stale range on QuotaExceeded, video n
   const evictAudioSrc = extractFn(UI_SRC, 'evictMseAudioRange')
   const drainVideoSrc = extractFn(UI_SRC, 'drainMseQueue')
   const drainAudioSrc = extractFn(UI_SRC, 'drainMseAudioQueue')
-
-  const makeRanges = (arr) => ({
-    length: arr.length,
-    start: (i) => arr[i][0],
-    end: (i) => arr[i][1]
-  })
 
   // 1. Video MSE batching concatenates consecutive same-seq contiguous segments into one appendBuffer()
   const vAppends = []

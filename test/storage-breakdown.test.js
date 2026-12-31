@@ -21,6 +21,8 @@ import Hypercore from 'hypercore'
 import hypercoreCrypto from 'hypercore-crypto'
 import { createRequire } from 'node:module'
 import { createNode } from '../src/index.js'
+import * as localDbMod from '../src/node/local-db.js'
+import { sleep } from './helpers/common.mjs'
 
 const MiB = 1024 * 1024
 const VIDEO_BYTES = 1536 * 1024
@@ -32,6 +34,78 @@ async function loadSafeDirScan() {
     assert.fail(`safe-dir-scan module missing: ${err?.message || err}`)
   }
 }
+
+async function replicateBlobs(srcNode, dstNode, hexes, { viaBlobCore = false, flushDst = false } = {}) {
+  const srcStore = srcNode.openStoreSession()
+  const dstStore = dstNode.openStoreSession()
+  const s1 = srcStore.replicate(true)
+  const s2 = dstStore.replicate(false)
+  s1.pipe(s2).pipe(s1)
+  try {
+    for (const hex of hexes) {
+      const c = viaBlobCore
+        ? await dstNode.blobCore(hex)
+        : dstStore.get({ key: Buffer.from(hex, 'hex') })
+      if (!viaBlobCore) await c.ready()
+      await c.update({ wait: true })
+      await c.download({ start: 0, end: c.length }).done()
+      if (!viaBlobCore) await c.close()
+    }
+  } finally {
+    s1.destroy()
+    s2.destroy()
+    if (flushDst) await dstStore.storage.db.flush()
+    await srcStore.close()
+    await dstStore.close()
+  }
+}
+
+function pauseHypercoreClear(targetHex, origClear) {
+  let release = null
+  let entered = null
+  const started = new Promise((resolve) => {
+    entered = resolve
+  })
+  Hypercore.prototype.clear = function pausedClear(...args) {
+    if (!release && this.key?.toString('hex') === targetHex) {
+      entered()
+      return new Promise((resolve, reject) => {
+        release = () => origClear.apply(this, args).then(resolve, reject)
+      })
+    }
+    return origClear.apply(this, args)
+  }
+  return {
+    started,
+    release() {
+      const fn = release
+      release = null
+      fn?.()
+    },
+    restore() {
+      release?.()
+      release = null
+      Hypercore.prototype.clear = origClear
+    }
+  }
+}
+
+async function downgradeCoreToV1(db, discKey, StorageView, CorestoreRX, CorestoreTX) {
+  const view = new StorageView()
+  const rx = new CorestoreRX(db, view)
+  const recP = rx.getCore(discKey)
+  rx.tryFlush()
+  const rec = await recP
+  if (!rec) return null
+  rec.version = 1
+  const tx = new CorestoreTX(view)
+  tx.putCore(discKey, rec)
+  tx.apply()
+  await StorageView.flush(view.changes, db)
+  return rec
+}
+
+const closeAll = (...fns) => Promise.allSettled(fns.filter(Boolean).map((fn) => fn()))
 test(
   'hydrateCachedLru accounts non-catalog LRU cores on boot and storageBreakdown inspects read-only',
   { timeout: 90_000 },
@@ -54,9 +128,7 @@ test(
     let pub = null
     let viewer = null
     t.after(async () => {
-      await viewer?.close().catch(() => {})
-      await pub?.close().catch(() => {})
-      await testnet.destroy().catch(() => {})
+      await closeAll(viewer && (() => viewer.close()), pub && (() => pub.close()), () => testnet.destroy())
       rmSync(temp, { recursive: true, force: true })
     })
 
@@ -95,27 +167,12 @@ test(
       'rocksdb usage summary populated'
     )
 
-    // Seed viewer with a cached core from pub via direct store replication,
-    // record it in cache-lru.json, then restart viewer WITHOUT following pub.
     viewer = await createNode({
       storage: viewerDir,
       bootstrap: testnet.bootstrap,
       sources: [{ key: pub.status().channel, kind: 'channel' }]
     })
-    const pubStore = pub.openStoreSession()
-    const viewerStore = viewer.openStoreSession()
-    const s1 = pubStore.replicate(true)
-    const s2 = viewerStore.replicate(false)
-    s1.pipe(s2).pipe(s1)
-    const core = viewerStore.get({ key: Buffer.from(lruAnnounced.blobs, 'hex') })
-    await core.ready()
-    await core.update({ wait: true })
-    await core.download({ start: 0, end: core.length }).done()
-    await core.close()
-    s1.destroy()
-    s2.destroy()
-    await pubStore.close()
-    await viewerStore.close()
+    await replicateBlobs(pub, viewer, [lruAnnounced.blobs])
     await viewer.close()
     viewer = null
 
@@ -258,10 +315,12 @@ test(
     let viewer = null
     let observer = null
     t.after(async () => {
-      await observer?.destroy().catch(() => {})
-      await viewer?.close().catch(() => {})
-      await pub?.close().catch(() => {})
-      await testnet.destroy().catch(() => {})
+      await closeAll(
+        observer && (() => observer.destroy()),
+        viewer && (() => viewer.close()),
+        pub && (() => pub.close()),
+        () => testnet.destroy()
+      )
       rmSync(temp, { recursive: true, force: true })
     })
 
@@ -275,24 +334,10 @@ test(
       Readable.from([randomBytes(VIDEO_BYTES)])
     )
 
-    // Seed viewer with both cores + an unclassified local core, then close viewer.
     viewer = await createNode({ storage: viewerDir, bootstrap: testnet.bootstrap })
-    const pubStore = pub.openStoreSession()
-    const viewerStore = viewer.openStoreSession()
-    const s1 = pubStore.replicate(true)
-    const s2 = viewerStore.replicate(false)
-    s1.pipe(s2).pipe(s1)
-    for (const hex of [idleAnnounced.blobs, keptAnnounced.blobs]) {
-      const c = viewerStore.get({ key: Buffer.from(hex, 'hex') })
-      await c.ready()
-      await c.update({ wait: true })
-      await c.download({ start: 0, end: c.length }).done()
-      await c.close()
-    }
-    s1.destroy()
-    s2.destroy()
-    await pubStore.close()
+    await replicateBlobs(pub, viewer, [idleAnnounced.blobs, keptAnnounced.blobs])
 
+    const viewerStore = viewer.openStoreSession()
     const secretCore = viewerStore.get({ name: 'video:unclassified-secret' })
     await secretCore.ready()
     await secretCore.append(Buffer.from('do-not-leak-during-inspection'))
@@ -375,24 +420,9 @@ test(
         'newly kept copy survived concurrent clearCache() eviction'
       )
 
-      // Pending-clear race guard: while core.clear() is in-flight, keepCopy(hex, true) must NOT
-      // claim isKept() early, and both keepCopy() and blobCore() must wait for core.clear().
       await viewer.keepCopy(keptAnnounced.blobs, false)
       const origProtoClear = Hypercore.prototype.clear
-      let releaseClear = null
-      let clearEntered = null
-      const clearInFlight = new Promise((resolve) => {
-        clearEntered = resolve
-      })
-      Hypercore.prototype.clear = function guardedClear(...args) {
-        if (!releaseClear && this.key?.toString('hex') === keptAnnounced.blobs) {
-          clearEntered()
-          return new Promise((resolve, reject) => {
-            releaseClear = () => origProtoClear.apply(this, args).then(resolve, reject)
-          })
-        }
-        return origProtoClear.apply(this, args)
-      }
+      const gate = pauseHypercoreClear(keptAnnounced.blobs, origProtoClear)
       let keepResolved = false
       let blobResolved = false
       let clearP = null
@@ -400,7 +430,7 @@ test(
       let blobP = null
       try {
         clearP = viewer.clearCache()
-        await clearInFlight
+        await gate.started
         keepP = viewer.keepCopy(keptAnnounced.blobs, true).then(() => {
           keepResolved = true
         })
@@ -408,7 +438,7 @@ test(
           blobResolved = true
           return core
         })
-        await new Promise((r) => setTimeout(r, 50))
+        await sleep(50)
         assert.equal(
           JSON.parse(readFileSync(join(viewerDir, 'kept-copies.json'), 'utf8')).includes(
             keptAnnounced.blobs
@@ -418,8 +448,7 @@ test(
         )
         assert.equal(keepResolved, false, 'keepCopy(hex, true) waits for active core.clear()')
         assert.equal(blobResolved, false, 'blobCore(hex) waits for active core.clear()')
-        releaseClear()
-        releaseClear = null
+        gate.release()
         await Promise.all([clearP, keepP, blobP])
         assert.equal(keepResolved, true, 'keepCopy(hex, true) resolved after clear completed')
         assert.equal(
@@ -431,25 +460,12 @@ test(
         )
         assert.equal(blobResolved, true, 'blobCore(hex) resolved after clear completed')
       } finally {
-        releaseClear?.()
-        Hypercore.prototype.clear = origProtoClear
+        gate.restore()
         await Promise.allSettled([clearP, keepP, blobP].filter(Boolean))
       }
 
-      // Rejected core.clear() guard: a failed eviction must NEVER emit an unhandledRejection
-      // and must cleanly unblock subsequent blobCore(hex) calls.
       await viewer.keepCopy(keptAnnounced.blobs, false)
-      const refillCore = await viewer.blobCore(keptAnnounced.blobs)
-      const pubRefill = pub.openStoreSession()
-      const vwRefill = viewer.openStoreSession()
-      const rs1 = pubRefill.replicate(true)
-      const rs2 = vwRefill.replicate(false)
-      rs1.pipe(rs2).pipe(rs1)
-      await refillCore.download({ start: 0, end: refillCore.length }).done()
-      rs1.destroy()
-      rs2.destroy()
-      await pubRefill.close()
-      await vwRefill.close()
+      await replicateBlobs(pub, viewer, [keptAnnounced.blobs], { viaBlobCore: true })
 
       const unhandled = []
       const onUnhandled = (err) => unhandled.push(err)
@@ -467,15 +483,13 @@ test(
         assert.equal(injectedFail, true, 'injected clear failure ran')
         const reopened = await viewer.blobCore(keptAnnounced.blobs)
         assert.ok(reopened.opened, 'blobCore succeeded cleanly after rejected clear')
-        await new Promise((r) => setTimeout(r, 30))
+        await sleep(30)
         assert.equal(unhandled.length, 0, 'rejected clear emitted zero unhandled rejections')
       } finally {
         Hypercore.prototype.clear = origProtoClear
         process.off('unhandledRejection', onUnhandled)
       }
 
-      // Cache-ceiling vs concurrent warm() guard: warming victim 2 while ceiling is evicting
-      // victim 1 must serialize per-hex and spare victim 2 when ceiling reaches it.
       const v1Announced = await pub.put(
         { id: 'imdb:tt9900012', title: 'Ceiling Victim 1' },
         Readable.from([randomBytes(VIDEO_BYTES)])
@@ -484,57 +498,27 @@ test(
         { id: 'imdb:tt9900013', title: 'Ceiling Victim 2 Warmed' },
         Readable.from([randomBytes(VIDEO_BYTES)])
       )
-      const pStore2 = pub.openStoreSession()
-      const vStore2 = viewer.openStoreSession()
-      const cs1 = pStore2.replicate(true)
-      const cs2 = vStore2.replicate(false)
-      cs1.pipe(cs2).pipe(cs1)
-      for (const hex of [v1Announced.blobs, v2Announced.blobs]) {
-        const c = await viewer.blobCore(hex)
-        await c.update({ wait: true })
-        await c.download({ start: 0, end: c.length }).done()
-      }
-      cs1.destroy()
-      cs2.destroy()
-      await pStore2.close()
-      await vStore2.close()
-      // Close open handles on v1/v2 so neither is treated as the recent open playing core.
-      const v1Handle = viewer.blobCore(v1Announced.blobs)
-      const v2Handle = viewer.blobCore(v2Announced.blobs)
-      const [c1, c2] = await Promise.all([v1Handle, v2Handle])
+      await replicateBlobs(pub, viewer, [v1Announced.blobs, v2Announced.blobs], { viaBlobCore: true })
+      const [c1, c2] = await Promise.all([
+        viewer.blobCore(v1Announced.blobs),
+        viewer.blobCore(v2Announced.blobs)
+      ])
       const v2BlocksBefore = await c2.count(0, c2.length)
       assert.ok(v2BlocksBefore > 0)
-      // Keep a tiny unrelated playing core so v1 & v2 are both ceiling victims.
       const keepPlaying = keptAnnounced.blobs
-      let releaseV1Clear = null
-      let v1Entered = null
-      const v1ClearEntered = new Promise((resolve) => {
-        v1Entered = resolve
-      })
-      Hypercore.prototype.clear = function pauseV1Clear(...args) {
-        if (!releaseV1Clear && this.key?.toString('hex') === v1Announced.blobs) {
-          v1Entered()
-          return new Promise((resolve, reject) => {
-            releaseV1Clear = () => origProtoClear.apply(this, args).then(resolve, reject)
-          })
-        }
-        return origProtoClear.apply(this, args)
-      }
+      const v1Gate = pauseHypercoreClear(v1Announced.blobs, origProtoClear)
       let ceilP = null
       try {
         viewer.setCacheMaxBytes(512 * 1024)
         ceilP = viewer.enforceCacheCeiling({ keepHex: keepPlaying })
-        await v1ClearEntered
-        // While ceiling is mid-eviction of v1, start warming v2 (with partial block range so warmRanges stays active).
+        await v1Gate.started
         const v2Entry = {
           blobs: v2Announced.blobs,
           blob: { blockOffset: 0, blockLength: c2.length + 4, byteLength: VIDEO_BYTES }
         }
-        // Clear one tail block so wholeHere(c2) is false and warm() registers active warmRanges.
         await origProtoClear.call(c2, c2.length - 1, c2.length)
         await viewer.warm(v2Entry)
-        releaseV1Clear()
-        releaseV1Clear = null
+        v1Gate.release()
         await ceilP
         const v1After = await (await viewer.blobCore(v1Announced.blobs)).count(0, c1.length)
         assert.equal(v1After, 0, 'victim 1 was evicted by ceiling')
@@ -545,9 +529,8 @@ test(
           'victim 2 was spared by ceiling because warm() activated it before its turn'
         )
       } finally {
-        releaseV1Clear?.()
-        Hypercore.prototype.clear = origProtoClear
-        await ceilP?.catch(() => {})
+        v1Gate.restore()
+        await Promise.allSettled([ceilP].filter(Boolean))
         viewer.setCacheMaxBytes(0)
       }
 
@@ -644,46 +627,20 @@ test(
         )
         await verifyMeta.close()
 
-        // Close draining guard: node.close() waits for active per-hex clear gates and queued
-        // blobCore() calls reject cleanly once closing begins.
         const closeViewer = await createNode({
           storage: join(temp, 'close-during-evict-viewer'),
           bootstrap: testnet.bootstrap
         })
-        const pCloseStore = pub.openStoreSession()
-        const vCloseStore = closeViewer.openStoreSession()
-        const ps1 = pCloseStore.replicate(true)
-        const ps2 = vCloseStore.replicate(false)
-        ps1.pipe(ps2).pipe(ps1)
-        const cvCore = await closeViewer.blobCore(idleAnnounced.blobs)
-        await cvCore.update({ wait: true })
-        await cvCore.download({ start: 0, end: cvCore.length }).done()
-        ps1.destroy()
-        ps2.destroy()
-        await pCloseStore.close()
-        await vCloseStore.close()
+        await replicateBlobs(pub, closeViewer, [idleAnnounced.blobs], { viaBlobCore: true })
 
-        let releaseCloseClear = null
-        let closeClearEntered = null
-        const closeClearStarted = new Promise((resolve) => {
-          closeClearEntered = resolve
-        })
-        Hypercore.prototype.clear = function pauseCloseClear(...args) {
-          if (!releaseCloseClear && this.key?.toString('hex') === idleAnnounced.blobs) {
-            closeClearEntered()
-            return new Promise((resolve, reject) => {
-              releaseCloseClear = () => origProtoClear.apply(this, args).then(resolve, reject)
-            })
-          }
-          return origProtoClear.apply(this, args)
-        }
+        const closeGate = pauseHypercoreClear(idleAnnounced.blobs, origProtoClear)
         let clearDuringCloseP = null
         let queuedOpenP = null
         let closeP = null
         let closeResolved = false
         try {
           clearDuringCloseP = closeViewer.clearCache()
-          await closeClearStarted
+          await closeGate.started
           queuedOpenP = closeViewer.blobCore(idleAnnounced.blobs).then(
             () => ({ ok: true }),
             (err) => ({ ok: false, message: err?.message || String(err) })
@@ -691,17 +648,15 @@ test(
           closeP = closeViewer.close().then(() => {
             closeResolved = true
           })
-          await new Promise((r) => setTimeout(r, 50))
+          await sleep(50)
           assert.equal(closeResolved, false, 'node.close() waits for active per-hex eviction gate')
-          releaseCloseClear()
-          releaseCloseClear = null
+          closeGate.release()
           const openOutcome = await queuedOpenP
           await Promise.all([clearDuringCloseP, closeP])
           assert.equal(closeResolved, true, 'node.close() completed after active gate finished')
           assert.equal(openOutcome.ok, false, 'queued blobCore rejected cleanly while node closing')
         } finally {
-          releaseCloseClear?.()
-          Hypercore.prototype.clear = origProtoClear
+          closeGate.restore()
           await Promise.allSettled([clearDuringCloseP, queuedOpenP, closeP].filter(Boolean))
         }
       } finally {
@@ -732,9 +687,7 @@ test(
     let pub = null
     let viewer = null
     t.after(async () => {
-      await viewer?.close().catch(() => {})
-      await pub?.close().catch(() => {})
-      await testnet.destroy().catch(() => {})
+      await closeAll(viewer && (() => viewer.close()), pub && (() => pub.close()), () => testnet.destroy())
       rmSync(temp, { recursive: true, force: true })
     })
 
@@ -779,16 +732,7 @@ test(
     const req = createRequire(import.meta.url)
     const StorageView = req('hypercore-storage/lib/view.js')
     const { CorestoreRX, CorestoreTX } = req('hypercore-storage/lib/tx.js')
-    const v1View = new StorageView()
-    const v1Rx = new CorestoreRX(session.storage.db, v1View)
-    const v1RecP = v1Rx.getCore(v1Disc)
-    v1Rx.tryFlush()
-    const v1Rec = await v1RecP
-    v1Rec.version = 1
-    const v1Tx = new CorestoreTX(v1View)
-    v1Tx.putCore(v1Disc, v1Rec)
-    v1Tx.apply()
-    await StorageView.flush(v1View.changes, session.storage.db)
+    await downgradeCoreToV1(session.storage.db, v1Disc, StorageView, CorestoreRX, CorestoreTX)
     await session.close()
 
     // Real castDir containing both real data and symlinked child file/dir pointing outside.
@@ -1050,11 +994,9 @@ test(
     await viewer.close()
     viewer = null
 
-    // Downgrade that remote cached blob core record to version=1 and ensure cache-lru.json tracks it.
     const Corestore = req('corestore')
     const CoreStorage = req('hypercore-storage')
-    // The node mounts its local-db column family on this RocksDB, so a raw opener must list it.
-    const { LOCAL_DB_CF } = await import('../src/node/local-db.js').catch(() => ({}))
+    const { LOCAL_DB_CF } = localDbMod
     assert.equal(typeof LOCAL_DB_CF, 'string', 'local-db exports LOCAL_DB_CF')
     const rawStore = new Corestore(
       new CoreStorage(join(viewerDir, 'corestore'), { columnFamilies: [LOCAL_DB_CF] })
@@ -1062,17 +1004,14 @@ test(
     await rawStore.ready()
     try {
       const v1RemoteDisc = hypercoreCrypto.discoveryKey(Buffer.from(pubV1.blobs, 'hex'))
-      const rv = new StorageView()
-      const rrx = new CorestoreRX(rawStore.storage.db, rv)
-      const recP = rrx.getCore(v1RemoteDisc)
-      rrx.tryFlush()
-      const rec = await recP
+      const rec = await downgradeCoreToV1(
+        rawStore.storage.db,
+        v1RemoteDisc,
+        StorageView,
+        CorestoreRX,
+        CorestoreTX
+      )
       assert.ok(rec, 'remote cached blob core exists in corestore')
-      rec.version = 1
-      const rtx = new CorestoreTX(rv)
-      rtx.putCore(v1RemoteDisc, rec)
-      rtx.apply()
-      await StorageView.flush(rv.changes, rawStore.storage.db)
     } finally {
       await rawStore.close()
     }
@@ -1131,10 +1070,12 @@ test(
     let pub2 = null
     let viewer = null
     t.after(async () => {
-      await viewer?.close().catch(() => {})
-      await pub2?.close().catch(() => {})
-      await pub?.close().catch(() => {})
-      await testnet.destroy().catch(() => {})
+      await closeAll(
+        viewer && (() => viewer.close()),
+        pub2 && (() => pub2.close()),
+        pub && (() => pub.close()),
+        () => testnet.destroy()
+      )
       rmSync(temp, { recursive: true, force: true })
     })
 
@@ -1201,53 +1142,42 @@ test(
       Readable.from([randomBytes(3 * MiB)])
     )
 
-    // Create a 140-block core on pub so evictBehind spans multiple 64-block chunks quickly.
     const ps = pub.openStoreSession()
     const ebSource = ps.get({ name: 'video:evict-behind-multichunk' })
     await ebSource.ready()
     const smallBlock = randomBytes(4096)
     await ebSource.append(Array.from({ length: 140 }, () => smallBlock))
     const ebHex = ebSource.key.toString('hex')
-
-    viewer = await createNode({ storage: viewerDir, bootstrap: testnet.bootstrap })
-    const vs = viewer.openStoreSession()
-    const s1 = ps.replicate(true)
-    const s2 = vs.replicate(false)
-    s1.pipe(s2).pipe(s1)
-    for (const hex of [liveOwned.blobs, victimCached.blobs, ebHex]) {
-      const c = await viewer.blobCore(hex)
-      await c.update({ wait: true })
-      await c.download({ start: 0, end: c.length }).done()
-    }
-    s1.destroy()
-    s2.destroy()
     await ebSource.close()
     await ps.close()
-    await vs.close()
+
+    viewer = await createNode({ storage: viewerDir, bootstrap: testnet.bootstrap })
+    await replicateBlobs(pub, viewer, [liveOwned.blobs, victimCached.blobs, ebHex], {
+      viaBlobCore: true
+    })
 
     const readKeptList = () => {
+      const p = join(viewerDir, 'kept-copies.json')
       try {
-        return JSON.parse(readFileSync(join(viewerDir, 'kept-copies.json'), 'utf8'))
-      } catch {
-        return []
+        return JSON.parse(readFileSync(p, 'utf8'))
+      } catch (err) {
+        if (err?.code === 'ENOENT' || err?.code === 'EISDIR') return []
+        throw err
       }
     }
 
-    // Pin liveOwned so its .blob file stays live while victimCached is cleared.
     await viewer.keepCopy(liveOwned.blobs, true)
 
-    // keepCopy persistence error MUST reject asynchronously, leave in-memory kept state unchanged,
-    // and abort createAcquirer copyExisting before warming or announcing an unpinned copy.
     const keptFile = join(viewerDir, 'kept-copies.json')
     rmSync(keptFile, { force: true })
-    mkdirSync(keptFile) // make target path a directory so writeFileSync fails with EISDIR
+    mkdirSync(keptFile)
     try {
       let syncThrew = false
       let p = null
       try {
         p = viewer.keepCopy(ebHex, true)
-      } catch {
-        syncThrew = true
+      } catch (err) {
+        syncThrew = Boolean(err)
       }
       assert.equal(syncThrew, false, 'keepCopy returns a rejected Promise instead of throwing sync')
       await assert.rejects(
@@ -1386,34 +1316,18 @@ test(
       await Promise.allSettled([evictP, pinP].filter(Boolean))
     }
 
-    // Unpin ebHex, then test keepCopy(true) followed immediately by keepCopy(false) during active clear:
-    // the cancelled pin must stay unkept after the clear completes.
     await viewer.keepCopy(ebHex, false)
     {
-      let releaseCancelClear = null
-      let cancelEntered = null
-      const cancelStarted = new Promise((resolve) => {
-        cancelEntered = resolve
-      })
-      Hypercore.prototype.clear = function hookCancelPin(...args) {
-        if (!releaseCancelClear && this.key?.toString('hex') === ebHex) {
-          cancelEntered()
-          return new Promise((resolve, reject) => {
-            releaseCancelClear = () => origClear.apply(this, args).then(resolve, reject)
-          })
-        }
-        return origClear.apply(this, args)
-      }
+      const cancelGate = pauseHypercoreClear(ebHex, origClear)
       let cP = null
       let p1 = null
       let p2 = null
       try {
         cP = viewer.clearCache()
-        await cancelStarted
+        await cancelGate.started
         p1 = viewer.keepCopy(ebHex, true)
         p2 = viewer.keepCopy(ebHex, false)
-        releaseCancelClear()
-        releaseCancelClear = null
+        cancelGate.release()
         await Promise.all([cP, p1, p2])
         assert.equal(
           readKeptList().includes(ebHex),
@@ -1421,8 +1335,7 @@ test(
           'unpinning while keepCopy(true) was queued leaves ebHex unkept'
         )
       } finally {
-        releaseCancelClear?.()
-        Hypercore.prototype.clear = origClear
+        cancelGate.restore()
         await Promise.allSettled([cP, p1, p2].filter(Boolean))
       }
     }
@@ -1439,8 +1352,6 @@ test(
       return { count: entries.length, bytes, inodes }
     }
 
-    // Flush liveOwned into its own .blob file first, then seed victimCached in a separate flush
-    // so liveOwned and victimCached reside in distinct .blob files (matching multi-session use).
     const liveFlush = viewer.openStoreSession()
     await liveFlush.storage.db.flush()
     await liveFlush.close()
@@ -1450,19 +1361,7 @@ test(
     assert.ok(liveBlobs.count > 0, 'liveOwned materialized its own .blob file(s)')
 
     viewer = await createNode({ storage: viewerDir, bootstrap: testnet.bootstrap })
-    const ps2 = pub.openStoreSession()
-    const vs2 = viewer.openStoreSession()
-    const r1 = ps2.replicate(true)
-    const r2 = vs2.replicate(false)
-    r1.pipe(r2).pipe(r1)
-    const vcCore = await viewer.blobCore(victimCached.blobs)
-    await vcCore.update({ wait: true })
-    await vcCore.download({ start: 0, end: vcCore.length }).done()
-    r1.destroy()
-    r2.destroy()
-    await vs2.storage.db.flush()
-    await ps2.close()
-    await vs2.close()
+    await replicateBlobs(pub, viewer, [victimCached.blobs], { viaBlobCore: true, flushDst: true })
     await viewer.close()
     viewer = null
 

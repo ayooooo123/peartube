@@ -106,7 +106,7 @@ class MusicResumeAfterUnlockTest {
         override fun engineSetCertificateEntry(alias: String?, cert: Certificate?) {}
         override fun engineDeleteEntry(alias: String?) {}
         override fun engineAliases(): Enumeration<String> = Collections.emptyEnumeration()
-        override fun engineContainsAlias(alias: String?) = false
+        override fun engineContainsAlias(alias: String?) = alias == VaultKeychain.KEY_ALIAS
         override fun engineSize() = 0
         override fun engineIsKeyEntry(alias: String?) = false
         override fun engineIsCertificateEntry(alias: String?) = false
@@ -127,6 +127,8 @@ class MusicResumeAfterUnlockTest {
         Security.addProvider(FakeKeyStoreProvider())
         File(app.noBackupFilesDir, "node").mkdirs()
         File(app.noBackupFilesDir, "node/vault.enc").writeText("{}")
+        // Without its key the phone would not lock the vault by itself: 12 bytes of IV, 32 of key, 16 of tag.
+        File(app.noBackupFilesDir, "vault-key.bin").writeBytes(ByteArray(60))
     }
 
     @After

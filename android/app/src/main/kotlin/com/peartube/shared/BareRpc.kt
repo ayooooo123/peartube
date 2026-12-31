@@ -214,6 +214,11 @@ class BareRpcIncomingStream internal constructor(
     private val channel = if (useDirectRing) null else Channel<Item>(Channel.UNLIMITED)
     private val closed = AtomicBoolean(false)
 
+    /** The engine closed the stream without an end: bytes may be missing. Set before the last read returns `null`. */
+    @Volatile
+    var closedEarly = false
+        private set
+
     // Direct-ring state (used only when useDirectRing == true).
     // Lock ordering: flowLock -> ringLock (never ringLock -> flowLock).
     private val ringLock = Any()
@@ -302,8 +307,9 @@ class BareRpcIncomingStream internal constructor(
         }
     }
 
-    internal fun pushEnd() {
+    internal fun pushEnd(early: Boolean = false) {
         if (closed.compareAndSet(false, true)) {
+            closedEarly = early
             if (useDirectRing) {
                 synchronized(ringLock) {
                     ringEof = true
@@ -932,7 +938,7 @@ class BareRpcSession(
                                 runCatching { sendFrame(BareRpcWire.encodeStreamOpenAck(id)) }
                             }
                             if ((streamFlags and (BareRpcWire.STREAM_END or BareRpcWire.STREAM_CLOSE)) != 0L) {
-                                pendingStreams.remove(id)?.pushEnd()
+                                pendingStreams.remove(id)?.pushEnd(early = (streamFlags and BareRpcWire.STREAM_END) == 0L)
                             }
                         } else if ((streamFlags and BareRpcWire.STREAM_OPEN) != 0L) {
                             // Stream was already cancelled locally before RESPONSE(STREAM_OPEN) arrived;
@@ -962,7 +968,7 @@ class BareRpcSession(
                         }
                         if ((flags and (BareRpcWire.STREAM_END or BareRpcWire.STREAM_CLOSE)) != 0L) {
                             pendingStreams.remove(id)
-                            stream.pushEnd()
+                            stream.pushEnd(early = (flags and BareRpcWire.STREAM_END) == 0L)
                         }
                     }
                 }

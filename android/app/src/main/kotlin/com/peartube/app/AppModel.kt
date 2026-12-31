@@ -7319,9 +7319,7 @@ class AppModel(private val app: Application) {
                         stream.cancel()
                         throw e
                     }
-                    if (expectedTotal > 0L && written != expectedTotal) {
-                        error("Incomplete download ($written of $expectedTotal bytes)")
-                    }
+                    requireWholeDownload(written, expectedTotal, stream.closedEarly)
                     resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
                     itemUri = null
                     notice.value = "Saved $fileName to Downloads"
@@ -7369,9 +7367,7 @@ class AppModel(private val app: Application) {
                     out.flush()
                 } ?: error("Cannot open Downloads output stream")
 
-                if (entry.size > 0L && written != entry.size) {
-                    error("Incomplete download ($written of ${entry.size} bytes)")
-                }
+                requireWholeDownload(written, entry.size)
                 resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
                 itemUri = null
                 notice.value = "Saved $fileName to Downloads"
@@ -7394,6 +7390,17 @@ class AppModel(private val app: Application) {
             }
         }
         downloadJobs[entry.key] = job
+    }
+
+    /** Without a known size, only an empty file or a stream that [closedEarly] shows that bytes are missing. */
+    private fun requireWholeDownload(written: Long, expected: Long, closedEarly: Boolean = false) {
+        if (expected > 0L) {
+            if (written != expected) error("Incomplete download ($written of $expected bytes)")
+        } else if (written == 0L) {
+            error("The file is empty")
+        } else if (closedEarly) {
+            error("The download stopped early")
+        }
     }
 
     fun cancelDownload(key: String) {

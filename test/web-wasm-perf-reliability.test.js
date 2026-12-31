@@ -268,6 +268,9 @@ test('cold codec packs load on demand and decode the same frames as the full eng
     return { rc, codec, frames }
   }
 
+  // SHA-256 over the hex SHA-256 of each I420 picture that FFmpeg's libdav1d decodes from tiny_av1.webm.
+  const dav1dPictures = '07edd8b2088e7c3302633cf61282ac2d93f107f11cfee99bab4e577456fa48a5'
+
   for (const [fixture, ext, codec, pack] of [
     ['tiny_vp9.webm', 'webm', 'vp9', 'vp9'],
     ['tiny_av1.webm', 'webm', 'av1', 'av1'],
@@ -288,6 +291,10 @@ test('cold codec packs load on demand and decode the same frames as the full eng
       fromFull.frames,
       `${pack} pack frames must match the full engine`
     )
+    if (codec === 'av1') {
+      const pictures = createHash('sha256').update(fromPack.frames.join('')).digest('hex')
+      assert.equal(pictures, dav1dPictures, 'av1 pictures must be the ones that dav1d decodes')
+    }
   }
 })
 

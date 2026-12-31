@@ -338,6 +338,7 @@ function makeMockWasm(opts = {}) {
 function createWorkerEnv({ fetchImpl, instantiateImpl }) {
   const posted = []
   const selfObj = {
+    origin: 'http://127.0.0.1:8080',
     performance: { timeOrigin: 0, now: () => performance.now() },
     postMessage: (m) => posted.push(m),
     onmessage: null
@@ -349,6 +350,7 @@ function createWorkerEnv({ fetchImpl, instantiateImpl }) {
     TextEncoder,
     AbortController,
     AbortSignal,
+    URL,
     setTimeout,
     clearTimeout,
     Uint8Array,
@@ -393,6 +395,147 @@ function createWorkerEnv({ fetchImpl, instantiateImpl }) {
 }
 
 const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms))
+
+// The relay takes an unmarked read for the viewer's place. Another origin would need a CORS preflight for the mark.
+test('the worker marks the reads that are not where the viewer is, only for its own origin', async () => {
+  const MiB = 1024 * 1024
+  const configured = 'closed = false; configured = true; streamingMode = true'
+  const closed = 'closed = false; configured = false; streamingMode = false'
+  // [read, the state it starts in, the code that starts it]. `at` is the film's URL.
+  const aside = [
+    ['the deferred index', closed, () => 'startDeferredTailFetch(true)'],
+    [
+      'the cues',
+      closed,
+      (at) => `binarySearchMkvCue(${at}, 88080384, 100663296, 48, 1e6, 1, 60, 600)`
+    ],
+    ['the end of an MP4', closed, (at) => `fetchTailProbe(${at}, streamLen, activeSeq)`],
+    ['a hover on a title', closed, (at) => `startPrewarm(${at}); prewarmCache.responsePromise`],
+    [
+      'a hover on the seek bar',
+      configured,
+      () => 'launchSeekPrewarmAt(41943040); seekPrewarm.promise'
+    ],
+    ['a subtitle backfill', configured, () => 'runAsyncSubBackfill(1, 0, 60, 41943040, 1048576)'],
+    ['a header read at open', closed, () => 'readAtSync(0, 4096, 1024)'],
+    [
+      'an index read of a seek',
+      configured,
+      () => 'inSeekProbe = true; readAtSync(88080384, 4096, 1024)'
+    ]
+  ]
+  const viewer = [
+    ['the stream', configured, () => 'void startContinuousStream(41943040)'],
+    ['a block of the read-ahead', configured, () => 'void startWorkerBlockFetch(20, true)'],
+    ['the rest of a block', configured, () => 'void startWorkerTailFetch(20, 42000000, 44040192)'],
+    ['a seek', configured, () => 'void startSeekBurst(41943040, 42000000, activeSeq)'],
+    ['a read of the demuxer', configured, () => 'readAtSync(41943040, 4096, 1024)']
+  ]
+  const marks = {
+    '/v1/blob?key=a': 'index',
+    'http://127.0.0.1:8080/v1/blob?key=a': 'index',
+    'http://127.0.0.1:9090/v1/blob?key=a': undefined,
+    'https://films.example/a.mkv': undefined,
+    'http://[': undefined
+  }
+  for (const [url, mark] of Object.entries(marks)) {
+    const reads = []
+    const env = createWorkerEnv({
+      fetchImpl: async (to, { headers } = {}) => {
+        if (to.includes('.wasm')) return new Promise(() => {})
+        reads.push([headers.Range, headers['x-peartube-probe']])
+        return { ok: false, status: 503 }
+      }
+    })
+    env.ctx.XMLHttpRequest = function () {
+      const headers = {}
+      this.open = () => {}
+      this.setRequestHeader = (name, value) => (headers[name] = value)
+      this.send = () => {
+        reads.push([headers.Range, headers['x-peartube-probe']])
+        this.status = 404
+      }
+    }
+    const at = JSON.stringify(url)
+    env.evalInWorker(
+      `closed = false; streamUrl = ${at}; streamLen = ${96 * MiB}; deferredTailOffset = ${84 * MiB}`
+    )
+    assert.equal(await env.evalInWorker('startDeferredTailFetch(true)'), false)
+    const tail = [`bytes=${84 * MiB}-${96 * MiB - 1}`, mark]
+    assert.deepEqual(reads.splice(0), [tail, tail], `the deferred index of ${url}`)
+    for (const [list, want] of [
+      [aside, mark],
+      [viewer, undefined]
+    ]) {
+      for (const [read, state, code] of list) {
+        env.evalInWorker(
+          `${state}; streamUrl = ${at}; streamLen = ${96 * MiB}; deferredTailOffset = ${84 * MiB}; inSeekProbe = false`
+        )
+        await env.evalInWorker(code(at))
+        const got = reads.splice(0)
+        assert.ok(got.length > 0, `${read} asks for data`)
+        for (const [range, sent] of got) {
+          assert.match(range, /^bytes=\d+-\d*$/)
+          assert.equal(sent, want, `${read} of ${url}`)
+        }
+        env.evalInWorker('closed = true; abortWorkerPrefetch(); abortSeekPrewarm(true)')
+      }
+    }
+
+    const wasmUrl = '/web/peartube_web.wasm'
+    env.selfObj.onmessage({ data: { cmd: 'open', seq: 1, streamUrl: url, wasmUrl, ext: 'mkv' } })
+    await tick(15)
+    assert.deepEqual(reads[0], ['bytes=0-', undefined], `the playback of ${url}`)
+  }
+})
+
+test('a start in the middle marks the header and the index, not the place where it starts', async () => {
+  const total = 96 * 1024 * 1024
+  const clusterOff = 320 * 1024
+  const cuesRelPos = total - 256 * 1024
+  const { head, segDataOff } = buildSyntheticMkvHead({
+    clusterOff,
+    firstFrameBytes: 12 * 1024,
+    cuesRelPos
+  })
+  const cues = buildSyntheticMkvCues({
+    count: 600,
+    durationSecs: 600,
+    segDataOff,
+    vbrCurve: false
+  }).bytes
+  const reads = []
+  const env = createWorkerEnv({
+    fetchImpl: async (to, { headers } = {}) => {
+      if (to.includes('.wasm')) return new Promise(() => {})
+      const start = Number(/^bytes=(\d+)-/.exec(headers.Range)[1])
+      reads.push([start, headers['x-peartube-probe']])
+      const body = start === 0 ? head : new Uint8Array(total - start)
+      if (start > 0) body.set(cues.subarray(0, body.length))
+      return new Response(body, {
+        status: 206,
+        headers: { 'content-range': `bytes ${start}-${total - 1}/${total}` }
+      })
+    }
+  })
+  env.selfObj.onmessage({
+    data: {
+      cmd: 'open',
+      seq: 1,
+      streamUrl: '/v1/blob?key=a',
+      wasmUrl: '/web/peartube_web.wasm',
+      ext: 'mkv',
+      autoStart: { time: 300, preferMse: true }
+    }
+  })
+  for (let i = 0; i < 100 && reads.length < 3; i++) await tick(10)
+  assert.deepEqual(reads.slice(0, 2), [
+    [0, 'index'],
+    [segDataOff + cuesRelPos, 'index']
+  ])
+  assert.ok(reads[2][0] > clusterOff && reads[2][0] < segDataOff + cuesRelPos, `${reads[2]}`)
+  assert.equal(reads[2][1], undefined, 'the viewer starts here')
+})
 
 test('EBML CuePoint parser resyncs mid-slice and binarySearchMkvCue locates exact cluster in <=2 probes on multi-MB Cues', async () => {
   const segDataOff = 48

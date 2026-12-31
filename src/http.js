@@ -960,19 +960,7 @@ export function createApi(state) {
         return n.clearCache(payload.key)
       }
       if (payload.all === true) {
-        const res = await n.clearCache(null)
-        const ext = await state.external?.clearCache?.().catch((err) => {
-          console.error('external cache clear failed:', err?.message || err)
-          return { reclaimedBytes: 0 }
-        })
-        const extra = Number(ext?.reclaimedBytes) || 0
-        if (extra > 0) {
-          return {
-            clearedBytes: Number(res?.clearedBytes) || 0,
-            reclaimedBytes: (Number(res?.reclaimedBytes) || 0) + extra
-          }
-        }
-        return res
+        return n.clearCache(null)
       }
       throw Object.assign(new Error('Provide "key" or { "all": true } to clear cache'), {
         status: 400
@@ -1298,6 +1286,8 @@ export function createApi(state) {
       }
       if (res.destroyed) return
       const headers = req.headers.range ? { range: req.headers.range } : {}
+      // The web player marks the reads that are not where the viewer is. `1` is only for the relay's own reads.
+      if (req.headers['x-peartube-probe'] === 'index') headers['x-peartube-probe'] = 'index'
       const up = httpRequest(
         {
           host: blobHost(),

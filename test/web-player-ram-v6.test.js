@@ -157,7 +157,10 @@ test('large OOB subtitle backfill (>512 KiB) uses host-backed slice with ptr=0 s
   const startIdx = WORKER_SRC.indexOf('function abortSubBackfill (')
   const endIdx = WORKER_SRC.indexOf('function ensureBinaryCueCache (', startIdx)
   assert.ok(startIdx >= 0 && endIdx > startIdx)
-  const helperSrc = WORKER_SRC.slice(startIdx, endIdx)
+  const headersIdx = WORKER_SRC.indexOf('function asideHeaders (')
+  const helperSrc =
+    WORKER_SRC.slice(headersIdx, WORKER_SRC.indexOf('function startDeferredTailFetch (')) +
+    WORKER_SRC.slice(startIdx, endIdx)
 
   let allocCalls = 0
   const backfillCalls = []

@@ -1,5 +1,6 @@
 import { decodeOplog } from 'autobee/lib/encoding.js'
 import b4a from 'b4a'
+import Hyperbee from 'hyperbee2'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { logger } from '#logger'
@@ -30,12 +31,52 @@ async function readOwnLog(core, listed, removed) {
   return true
 }
 
-// Only creation metadata identifies a non-writer. Block sizes and undecodable bytes prove nothing.
-function isMediaOrView(name) {
-  return (
-    typeof name === 'string' &&
-    /^(?:blobs(?:-[1-9]\d*)?|video:[^/]+|autobee\/[a-z0-9]{52}\/view\/(?:system|view))$/.test(name)
-  )
+const OLD_ENTRY = /^entry\/[^/]+\/([0-9a-f]{64}):\d+$/
+
+// The library of 0.4.42 and older (`bee`). A plugin could repost another device's file into it, so its entries count
+// like those of a log. The old decoder took values that today's refuses, but the key names the file too. An entry that
+// names none, or a missing block, throws: the whole answer is then unknown.
+async function readOldLibrary(store, key, listed) {
+  const bee = new Hyperbee(store.session(), {
+    key,
+    writable: false,
+    autoUpdate: false,
+    wait: false
+  })
+  try {
+    await bee.ready()
+    const range = { gte: b4a.from('entry/'), lt: b4a.from('entry/\xff') }
+    for await (const { key, value } of bee.createReadStream(range)) {
+      const op = decodeOp(value)
+      const named = [OLD_ENTRY.exec(b4a.toString(key))?.[1], op?.type === 'announce' && op.blobs]
+      if (!named.some(Boolean)) throw new Error('An old library entry names no file')
+      for (const hex of named) if (hex) listed.set(`bee/${hex}`, hex)
+    }
+  } finally {
+    await bee.close()
+  }
+}
+
+// Only creation metadata identifies a core that is no channel log. Block sizes and undecodable bytes prove nothing.
+const NOT_A_LOG = [
+  /^blobs(-[1-9]\d*)?$/, // media
+  /^video:[^/]+$/,
+  /^autobee\/[a-z0-9]{52}\/(view\/)?(system|view)$/, // without `view/` up to 0.4.37
+  /^hiverelay-beacon-(blobs|[0-9a-f]{16})$/, // announcements for seeding relays (src/hiverelay.js)
+  /^(shard-\d+-\d+|search-snap-\d+)$/ // artwork and search data (meta-shards.js, meta-helpers.js)
+]
+const isNoLog = (name) => typeof name === 'string' && NOT_A_LOG.some((re) => re.test(name))
+
+// Autobee names no channel on a log that it opened without a key: the log of a guest, and the one 0.4.42 and older
+// made. That this store derives the signer proves that this device wrote it.
+async function signersWithoutChannel(store) {
+  const signers = []
+  for (const name of ['channel:guest', 'tracker']) {
+    const space = store.namespace(name)
+    signers.push((await space.createKeyPair('local')).publicKey)
+    await space.close()
+  }
+  return signers
 }
 
 // The files of other devices that this device listed in a channel and did not remove. They come from the logs this
@@ -50,6 +91,7 @@ export async function listedByThisDevice(ctx) {
   for await (const { discoveryKey } of coreStorage.createCoreStream()) discs.push(discoveryKey)
   const listed = new Map() // entry -> blobsHex
   const removed = new Set()
+  const signers = await signersWithoutChannel(store)
   let complete = true
   for (let i = 0; i < discs.length; i += 256) {
     const batch = discs.slice(i, i + 256)
@@ -59,20 +101,23 @@ export async function listedByThisDevice(ctx) {
       if (ctx.life.closing) return { copies: [], complete: false }
       const info = infos[j]
       if (!info?.auth) return { copies: [], complete: false }
-      if (!info.auth.keyPair || isMediaOrView(info.core?.alias?.name)) continue
+      if (!info.auth.keyPair || isNoLog(info.core?.alias?.name)) continue
       if (info.head?.fork > 0) return { copies: [], complete: false }
       if (!info.head?.length) continue
       const core = store.get({ discoveryKey: batch[j], active: false })
       try {
         await core.ready()
+        if (info.core?.alias?.name === 'bee') {
+          await readOldLibrary(store, core.key, listed)
+          continue
+        }
         // Autobee names the channel on each log this device writes; a media file and a view have no such name. What
         // a core without that name lists is never used: an unrelated core could inject a remove and authorise the
         // very delete this guard exists to prevent. A log that lost its name leaves the answer incomplete.
-        if (await core.getUserData('referrer')) {
-          complete = (await readOwnLog(core, listed, removed)) && complete
-        } else if (!ctx.channel?.isGuest || !b4a.equals(core.key, ctx.channel.channel.local.key)) {
-          complete = false
-        }
+        const own =
+          (await core.getUserData('referrer')) ||
+          signers.some((signer) => b4a.equals(signer, info.auth.keyPair.publicKey))
+        complete = Boolean(own) && (await readOwnLog(core, listed, removed)) && complete
       } finally {
         // A close that failed may not have flushed what this core wrote, so nothing about it is provable.
         await core.close().catch(() => {

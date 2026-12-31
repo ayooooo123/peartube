@@ -1,5 +1,5 @@
-// A guest store has no channel log, so its list of saved copies is the only evidence of what it keeps. A list that
-// reads as empty is a known answer there; an empty list beside a backup that names a copy is not.
+// A lost list of saved copies stays unknown in a guest store. A list that reads as empty is a known answer there, once
+// the logs of this device name no more; an empty list beside a backup that names a copy is not.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -7,6 +7,7 @@ import { randomBytes } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
+import Autobee from 'autobee'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { createMirrorHost } from '../src/mirror.js'
@@ -128,6 +129,60 @@ test('a guest that only streams can free its cache after a restart', async (t) =
   const unknown = {
     'names a copy': (dir) => writeFileSync(join(dir, `${LIST}.bak`), JSON.stringify([blobs])),
     'cannot be read': (dir) => writeFileSync(join(dir, `${LIST}.bak`), '{')
+  }
+
+  // Autobee names no channel on a log that it opened without a key, and both lists read as empty.
+  const saved = { type: 'announce', id: 'imdb:tt0000003', title: 'Saved', ...shared }
+  const oldLog = async (node, space) => {
+    const log = new Autobee(node.store.namespace(space), null, {
+      apply: async () => {}
+    })
+    await log.ready()
+    await log.append(Buffer.from(JSON.stringify(saved)))
+    await log.close()
+  }
+  const written = {
+    'a guest log': (node) => node.append(saved),
+    'the log of 0.4.42': (node) => oldLog(node, 'tracker'),
+    'the log and the views of 0.4.37': async (node) => {
+      await oldLog(node, 'tracker')
+      for (const view of ['view', 'system']) {
+        const core = node.store.get({ name: `autobee/${'a'.repeat(52)}/${view}` })
+        await core.append(Buffer.from('x'))
+        await core.close()
+      }
+    },
+    'an unknown log': (node) => oldLog(node, 'other')
+  }
+  for (const [log, write] of Object.entries(written)) {
+    const folderOf = folder()
+    cpSync(original, folderOf, { recursive: true })
+    const before = await start({ ...guest, storage: folderOf, bootstrap: [] })
+    await write(before)
+    await stop(before)
+    for (const name of [LIST, `${LIST}.bak`]) writeFileSync(join(folderOf, name), '[]')
+    for (const [who, opts] of [
+      ['a guest', guest],
+      ['an account', { worklet: true, sources }]
+    ]) {
+      for (const [what, run] of Object.entries(clean)) {
+        const unknownLog = log === 'an unknown log'
+        const does = unknownLog ? 'deletes nothing beside' : 'keeps the copy named in'
+        await t.test(`${what} of ${who} ${does} ${log}`, async () => {
+          const storage = folder()
+          cpSync(folderOf, storage, { recursive: true })
+          const node = await start({ ...opts, storage, bootstrap: [] })
+          const said = await Promise.resolve(run(node)).then(
+            () => '',
+            (err) => err.message
+          )
+          assert.equal(await heldBlocks(node, shared.blobs), BLOCKS, 'the saved copy')
+          assert.equal(await heldBlocks(node, blobs), unknownLog ? BLOCKS : 0, 'the streamed film')
+          if (what === 'Clear Cache') assert.equal(/deleted nothing/.test(said), unknownLog)
+          await stop(node)
+        })
+      }
+    }
   }
 
   for (const [what, run] of Object.entries(clean)) {

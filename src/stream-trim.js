@@ -35,6 +35,27 @@ export function evictPlan(free, rate) {
   return { keepBehindBytes, maxBytes }
 }
 
+// A player reads the end of the film for its index. That read says nothing about its place. `place`: where the player
+// is, if that is known for sure, as in the app. A quarter into the film such a read is playback.
+// Limit: on a full disk a resume inside this last part stays refused until something else frees space.
+export function isTailProbe({ total, start, length, place = 0 }) {
+  const tailZone = Math.min(16 * 1024 * 1024, Math.floor(total * 0.1))
+  return (
+    total >= 4 * 1024 * 1024 &&
+    start > 0 &&
+    start >= total - tailZone &&
+    length <= tailZone &&
+    place < total * 0.25
+  )
+}
+
+// Whether an HTTP request shows where its player is. In the last part of the film only a request that goes on from the
+// player's known `place` does, or at most one block of the web player after it: a jump there may be a look at the index.
+export function requestPlays({ probe, index, range }, { total, start, length }, place) {
+  if (probe || index || range?.suffix > 0) return false
+  return !isTailProbe({ total, start, length }) || start <= place + 2 * 1024 * 1024
+}
+
 // A disk inside the reserve trims every three seconds instead of every fifteen.
 export function trimDue(free, sinceLastMs) {
   return sinceLastMs >= (free < STREAM_RESERVE_BYTES ? 3000 : EVICT_EVERY_MS)

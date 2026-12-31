@@ -37,10 +37,7 @@ import com.peartube.app.ShadowNoEngineBridge
 import com.peartube.app.Status
 import com.peartube.app.player.PlayerHost
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExecutorCoroutineDispatcher
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
@@ -96,11 +93,7 @@ class SearchRoomTest {
     @After fun dispose() {
         controller.pause().stop().destroy()
         host?.destroy()
-        model.onCleared()
-        (model.field("scope") as CoroutineScope).cancel()
-        (model.worker.field("scope") as CoroutineScope).cancel()
-        (model.worker.field("bridge").field("writerScope") as CoroutineScope).cancel()
-        (model.worker.field("lifecycle") as ExecutorCoroutineDispatcher).close()
+        releaseUiModel(model)
         ExternalDiscoveryApi.clearnetRequestHook = null
     }
 

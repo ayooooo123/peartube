@@ -19,7 +19,6 @@ import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.geometry.Offset
@@ -43,9 +42,6 @@ import com.peartube.shared.CatalogShelf
 import com.peartube.shared.RecentWatchEntry
 import androidx.compose.runtime.mutableStateOf
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.ExecutorCoroutineDispatcher
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONObject
 import org.junit.After
@@ -483,7 +479,7 @@ class WatchRoomTest {
     }
 
     private fun tapBar(label: String) {
-        val bar = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab) and hasContentDescription(label)
+        val bar = barTabMatcher(label)
         assertTrue("the bar has no $label", exists(bar))
         rule.onAllNodes(bar).onFirst().performClick()
         rule.waitForIdle()
@@ -535,28 +531,11 @@ class WatchRoomTest {
     private fun homeScroll(): Float = rule.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange))
         .fetchSemanticsNodes().maxOf { it.config[SemanticsProperties.VerticalScrollAxisRange].value() }
 
-    private fun reveal(target: SemanticsMatcher): Boolean {
-        if (exists(target)) return true
-        val containers = rule.onAllNodes(hasScrollAction())
-        for (i in containers.fetchSemanticsNodes().indices) {
-            if (exists(target)) break
-            runCatching { containers[i].performScrollToNode(target) }
-        }
-        rule.waitForIdle()
-        return exists(target)
-    }
+    private fun reveal(target: SemanticsMatcher): Boolean = rule.revealNode(target)
 
-    private fun exists(matcher: SemanticsMatcher) = rule.onAllNodes(matcher).fetchSemanticsNodes().isNotEmpty()
+    private fun exists(matcher: SemanticsMatcher) = rule.nodeExists(matcher)
 
-    // AppModel.onCleared only unregisters the receiver; release the worker as in LanTvDiscoveryModelTest.
-    private fun release(model: AppModel) {
-        fun Any.field(name: String) = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)!!
-        model.onCleared()
-        (model.field("scope") as CoroutineScope).cancel()
-        (model.worker.field("scope") as CoroutineScope).cancel()
-        (model.worker.field("bridge").field("writerScope") as CoroutineScope).cancel()
-        (model.worker.field("lifecycle") as ExecutorCoroutineDispatcher).close()
-    }
+    private fun release(model: AppModel) = releaseUiModel(model)
 
     private companion object {
         // By value, so this test compiles where the tags are missing and fails there by assertion.

@@ -47,7 +47,6 @@ import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerHost
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -149,12 +148,7 @@ class VideoPageTest {
     @After fun dispose() {
         controller.pause().stop().destroy()
         host.destroy()
-        fun Any.field(name: String) = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)!!
-        model.onCleared()
-        (model.field("scope") as CoroutineScope).cancel()
-        (model.worker.field("scope") as CoroutineScope).cancel()
-        (model.worker.field("bridge").field("writerScope") as CoroutineScope).cancel()
-        (model.worker.field("lifecycle") as ExecutorCoroutineDispatcher).close()
+        releaseUiModel(model)
         ExternalDiscoveryApi.clearnetRequestHook = null
     }
 
@@ -197,13 +191,7 @@ class VideoPageTest {
     }
 
     private fun capture(name: String) {
-        rule.waitForIdle()
-        val window = activity.window.decorView
-        val image = Bitmap.createBitmap(window.width, window.height, Bitmap.Config.ARGB_8888)
-        rule.runOnIdle { window.draw(Canvas(image)) }
-        File("build/video-page").apply { mkdirs() }.resolve("$name.png").outputStream().use {
-            image.compress(Bitmap.CompressFormat.PNG, 100, it)
-        }
+        rule.captureWindowPng(activity.window.decorView, "build/video-page", "$name.png")
     }
 
     private fun back() {

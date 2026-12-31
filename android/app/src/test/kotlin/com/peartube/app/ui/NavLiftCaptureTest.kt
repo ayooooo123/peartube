@@ -2,7 +2,6 @@ package com.peartube.app.ui
 
 import android.app.Application
 import android.graphics.Bitmap
-import android.graphics.Canvas
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -205,16 +204,8 @@ class NavLiftCaptureTest {
 
     private fun keyCaps() = rule.onAllNodesWithTag(KEY_CAP, useUnmergedTree = true).fetchSemanticsNodes()
 
-    private fun capture(name: String): Bitmap {
-        rule.waitForIdle()
-        val window = activity.window.decorView
-        val image = Bitmap.createBitmap(window.width, window.height, Bitmap.Config.ARGB_8888)
-        rule.runOnIdle { window.draw(Canvas(image)) }
-        File("build/nav-lift").apply { mkdirs() }.resolve("$name.png").outputStream().use {
-            image.compress(Bitmap.CompressFormat.PNG, 100, it)
-        }
-        return image
-    }
+    private fun capture(name: String): Bitmap =
+        rule.captureWindowPng(activity.window.decorView, "build/nav-lift", "$name.png", recycle = false)
 
     /** The key cap rises over room [room]: centered on it and clear of the bar (15 dp above it, the room's tab sits 4 dp inside). */
     private fun assertKeyCapOver(room: Int) {

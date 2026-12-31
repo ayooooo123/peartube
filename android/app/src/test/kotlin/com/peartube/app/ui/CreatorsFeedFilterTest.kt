@@ -7,12 +7,10 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.hasContentDescription
-import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollToNode
 import com.peartube.app.AppModel
 import com.peartube.app.CreatorSuggestion
 import com.peartube.app.CreatorsShelfLogic
@@ -25,10 +23,6 @@ import com.peartube.app.ShadowNoEngineBridge
 import com.peartube.app.SourceSpec
 import com.peartube.app.player.PlayerHost
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.ExecutorCoroutineDispatcher
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.job
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertTrue
@@ -106,7 +100,7 @@ class CreatorsFeedFilterTest {
         val (topic, topicLabel) = topicChip
         val app = Robolectric.buildActivity(ComponentActivity::class.java).setup().windowFocusChanged(true)
         val activity = app.get()
-        File(activity.filesDir, "ui-prefs.json").writeText(JSONObject().put("onboardingCompleted", true).toString())
+        seedOnboardingCompleted(activity)
         val model = AppModel(activity.application).also { models += it }
         try {
             assertTrue("the case must start past onboarding", model.onboardingCompleted.value)
@@ -179,35 +173,13 @@ class CreatorsFeedFilterTest {
         }
     }
 
-    /** On screen now or after scrolling the Feed to it. */
-    private fun shown(target: SemanticsMatcher): Boolean {
-        if (exists(target)) return true
-        val containers = rule.onAllNodes(hasScrollAction())
-        for (i in containers.fetchSemanticsNodes().indices) {
-            if (exists(target)) break
-            runCatching { containers[i].performScrollToNode(target) }
-        }
-        rule.waitForIdle()
-        return exists(target)
-    }
+    private fun shown(target: SemanticsMatcher): Boolean = rule.revealNode(target)
 
-    private fun exists(matcher: SemanticsMatcher) = rule.onAllNodes(matcher).fetchSemanticsNodes().isNotEmpty()
+    private fun exists(matcher: SemanticsMatcher) = rule.nodeExists(matcher)
 
     private fun yes(value: Boolean) = if (value) "yes" else "no"
 
-    // AppModel.onCleared only unregisters the receiver; release the worker as in LanTvDiscoveryModelTest.
-    private fun release(model: AppModel) {
-        fun Any.field(name: String) = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)!!
-        model.onCleared()
-        // Every case seeds the same ui-prefs.json. Cancellation alone lets a room save
-        // already inside AtomicFile.startWrite race the next case's onboarding read.
-        val modelJob = (model.field("scope") as CoroutineScope).coroutineContext.job
-        modelJob.cancel()
-        (model.worker.field("scope") as CoroutineScope).cancel()
-        (model.worker.field("bridge").field("writerScope") as CoroutineScope).cancel()
-        (model.worker.field("lifecycle") as ExecutorCoroutineDispatcher).close()
-        rule.waitUntil { modelJob.isCompleted }
-    }
+    private fun release(model: AppModel) = releaseUiModel(model, rule = rule)
 
     private companion object {
         const val FILTER_CLASS = "com.peartube.app.CreatorsFeedFilter"

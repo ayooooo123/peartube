@@ -7,12 +7,10 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.hasContentDescription
-import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollToNode
 import com.peartube.app.AppModel
 import com.peartube.app.CreatorSuggestion
 import com.peartube.app.DiscoverCreator
@@ -23,10 +21,7 @@ import com.peartube.app.ShadowNoEngineBridge
 import com.peartube.app.SourceSpec
 import com.peartube.app.player.PlayerHost
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.cancel
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertTrue
@@ -84,7 +79,7 @@ class FollowedChannelsAgreeTest {
     private fun check(follows: Follows, load: Load): List<String> {
         val app = Robolectric.buildActivity(ComponentActivity::class.java).setup().windowFocusChanged(true)
         val activity = app.get()
-        File(activity.filesDir, "ui-prefs.json").writeText(JSONObject().put("onboardingCompleted", true).toString())
+        seedOnboardingCompleted(activity)
         val model = AppModel(activity.application).also { models += it }
         try {
             model.settings.value = model.settings.value.copy(sources = if (follows.native) NATIVE else emptyList())
@@ -159,7 +154,7 @@ class FollowedChannelsAgreeTest {
         (getter.invoke(model) as MutableStateFlow<Boolean>).value = value
     }
 
-    private fun barTab(label: String) = tabRole and hasContentDescription(label)
+    private fun barTab(label: String) = barTabMatcher(label)
 
     private fun open(missing: String, target: SemanticsMatcher) {
         assertTrue(missing, exists(target))
@@ -167,29 +162,11 @@ class FollowedChannelsAgreeTest {
         rule.waitForIdle()
     }
 
-    /** On screen now or after scrolling to it. */
-    private fun shown(target: SemanticsMatcher): Boolean {
-        if (exists(target)) return true
-        val containers = rule.onAllNodes(hasScrollAction())
-        for (i in containers.fetchSemanticsNodes().indices) {
-            if (exists(target)) break
-            runCatching { containers[i].performScrollToNode(target) }
-        }
-        rule.waitForIdle()
-        return exists(target)
-    }
+    private fun shown(target: SemanticsMatcher): Boolean = rule.revealNode(target)
 
-    private fun exists(matcher: SemanticsMatcher) = rule.onAllNodes(matcher).fetchSemanticsNodes().isNotEmpty()
+    private fun exists(matcher: SemanticsMatcher) = rule.nodeExists(matcher)
 
-    // AppModel.onCleared only unregisters the receiver; release the worker as in LanTvDiscoveryModelTest.
-    private fun release(model: AppModel) {
-        fun Any.field(name: String) = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)!!
-        model.onCleared()
-        (model.field("scope") as CoroutineScope).cancel()
-        (model.worker.field("scope") as CoroutineScope).cancel()
-        (model.worker.field("bridge").field("writerScope") as CoroutineScope).cancel()
-        (model.worker.field("lifecycle") as ExecutorCoroutineDispatcher).close()
-    }
+    private fun release(model: AppModel) = releaseUiModel(model)
 
     private companion object {
         /** Neutral test input: two native follows, a video channel and a music channel. */

@@ -5,9 +5,6 @@ import android.content.Context
 import android.os.Looper
 import com.peartube.shared.EngineBridge
 import com.peartube.shared.WorkerException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.ExecutorCoroutineDispatcher
-import kotlinx.coroutines.job
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -16,7 +13,6 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
@@ -24,7 +20,6 @@ import org.robolectric.annotation.Implements
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.SocketException
-import java.util.concurrent.ExecutorService
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import kotlin.coroutines.Continuation
@@ -120,25 +115,13 @@ class LanTvDiscoveryModelTest {
 
     private fun closedPort(): Int = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
 
-    private fun withModel(block: (AppModel, (LanTvCastDevice) -> Unit) -> Unit) {
-        val model = AppModel(RuntimeEnvironment.getApplication())
-        var failure: Throwable? = null
-        try {
+    private fun withModel(block: (AppModel, (LanTvCastDevice) -> Unit) -> Unit) =
+        withTestModel(assertCompleted = false) { model ->
             model.discoverLanTvDevices(force = true)
             val found = ShadowLanTvDiscovery.found
             assertNotNull("AppModel started discovery", found)
             block(model, found!!)
-        } catch (t: Throwable) {
-            failure = t
-            throw t
-        } finally {
-            try {
-                shutDown(model)
-            } catch (t: Throwable) {
-                failure?.addSuppressed(t) ?: throw t
-            }
         }
-    }
 
     // Runs the main looper for `ms`, so state reads on IO resume on Main.
     private fun runMain(ms: Long) {
@@ -157,28 +140,4 @@ class LanTvDiscoveryModelTest {
         }
         assertTrue(label, cond())
     }
-
-    // As StorageQueuedRefreshModelTest: ends the scopes and the worklet thread AppModel, Worker and EngineBridge own.
-    private fun shutDown(model: AppModel) {
-        model.onCleared()
-        val worker = model.worker
-        val bridge = privateField(worker, "bridge")
-        val jobs = listOf(
-            (privateField(model, "scope") as CoroutineScope).coroutineContext.job,
-            (privateField(worker, "scope") as CoroutineScope).coroutineContext.job,
-            (privateField(bridge, "writerScope") as CoroutineScope).coroutineContext.job,
-        )
-        jobs.forEach { it.cancel() }
-        val lifecycle = privateField(worker, "lifecycle") as ExecutorCoroutineDispatcher
-        lifecycle.close()
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
-        while (jobs.any { !it.isCompleted } && System.nanoTime() < deadline) {
-            shadowOf(Looper.getMainLooper()).idle()
-            Thread.sleep(10)
-        }
-        (lifecycle.executor as ExecutorService).awaitTermination(10, TimeUnit.SECONDS)
-    }
-
-    private fun privateField(owner: Any, name: String): Any =
-        owner.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(owner)!!
 }

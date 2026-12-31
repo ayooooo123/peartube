@@ -2,10 +2,7 @@ package com.peartube.app
 
 import android.app.Application
 import android.os.Looper
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.job
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
@@ -25,8 +22,6 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 private const val BLOBS = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -275,7 +270,7 @@ class LanTvLibraryCastTest {
             TrackItem(entry = entry, title = name(i), artist = "Band", album = name(i), albumKey = "album", hue = 0, seed = 1L, trackNo = "$i")
         }
         @Suppress("UNCHECKED_CAST")
-        val music = privateField(model.music, "_state") as MutableStateFlow<MusicState>
+        val music = testField(model.music, "_state") as MutableStateFlow<MusicState>
         music.value = MusicState(queue = tracks, order = tracks.indices.toList(), index = 200)
         model.openCastSheetForMusic()
         model.castToLanTv(tv.device("androidtv"))
@@ -295,28 +290,6 @@ class LanTvLibraryCastTest {
         Thread.sleep(10)
     }
 
-    // As LanTvDiscoveryModelTest: ends the scopes and the worklet thread AppModel, Worker and EngineBridge own.
     @After
-    fun shutDown() {
-        model.onCleared()
-        val worker = model.worker
-        val bridge = privateField(worker, "bridge")
-        val jobs = listOf(
-            (privateField(model, "scope") as CoroutineScope).coroutineContext.job,
-            (privateField(worker, "scope") as CoroutineScope).coroutineContext.job,
-            (privateField(bridge, "writerScope") as CoroutineScope).coroutineContext.job,
-        )
-        jobs.forEach { it.cancel() }
-        val lifecycle = privateField(worker, "lifecycle") as ExecutorCoroutineDispatcher
-        lifecycle.close()
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
-        while (jobs.any { !it.isCompleted } && System.nanoTime() < deadline) {
-            shadowOf(Looper.getMainLooper()).idle()
-            Thread.sleep(10)
-        }
-        (lifecycle.executor as ExecutorService).awaitTermination(10, TimeUnit.SECONDS)
-    }
-
-    private fun privateField(owner: Any, name: String): Any =
-        owner.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(owner)!!
+    fun shutDown() = shutDownTestModel(model, assertCompleted = false)
 }

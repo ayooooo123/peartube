@@ -1,9 +1,6 @@
 package com.peartube.app.ui
 
 import android.app.Application
-import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.view.inspector.WindowInspector
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -30,9 +27,6 @@ import com.peartube.app.ExternalStreamingConfig
 import com.peartube.app.PendingCast
 import com.peartube.app.ShadowLanTvDiscovery
 import com.peartube.app.ShadowNoEngineBridge
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.ExecutorCoroutineDispatcher
-import kotlinx.coroutines.cancel
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -69,13 +63,8 @@ class SettingsRoomTest {
     }
 
     @After fun dispose() {
-        fun Any.field(name: String) = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)!!
         activity.finish()
-        model.onCleared()
-        (model.field("scope") as CoroutineScope).cancel()
-        (model.worker.field("scope") as CoroutineScope).cancel()
-        (model.worker.field("bridge").field("writerScope") as CoroutineScope).cancel()
-        (model.worker.field("lifecycle") as ExecutorCoroutineDispatcher).close()
+        releaseUiModel(model)
         ShadowLanTvDiscovery.found = null
     }
 
@@ -183,16 +172,7 @@ class SettingsRoomTest {
     private fun tap(label: String) = show(label).performClick()
 
     private fun capture(name: String) {
-        rule.waitForIdle()
-        val root = activity.window.decorView
-        val image = Bitmap.createBitmap(root.width, root.height, Bitmap.Config.ARGB_8888)
-        rule.runOnIdle {
-            val canvas = Canvas(image)
-            WindowInspector.getGlobalWindowViews().filter { it.isShown }.forEach { it.draw(canvas) }
-        }
-        val dir = File("build/settings-room").apply { mkdirs() }
-        dir.resolve("$name.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
-        image.recycle()
-        dir.resolve("$name.txt").writeText("$name: Robolectric, empty local state. No engine, media metadata, receiver names, codes, account data or measured counts.\n")
+        rule.captureGlobalWindowsPng("build/settings-room", "$name.png")
+        File("build/settings-room").resolve("$name.txt").writeText("$name: Robolectric, empty local state. No engine, media metadata, receiver names, codes, account data or measured counts.\n")
     }
 }

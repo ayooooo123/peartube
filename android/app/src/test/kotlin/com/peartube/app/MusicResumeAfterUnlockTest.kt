@@ -6,9 +6,6 @@ import com.peartube.app.player.NativePlayer
 import com.peartube.shared.EngineBridge
 import com.peartube.shared.SealedPersonalBlob
 import com.peartube.shared.WorkerException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.ExecutorCoroutineDispatcher
-import kotlinx.coroutines.job
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -417,18 +414,9 @@ class MusicResumeAfterUnlockTest {
         assertEquals(opened, Player.opens.get())
     }
 
-    /** Ends the scopes and the thread that AppModel leaves behind, so that a killed app writes nothing more. */
     private fun shutDown(model: AppModel) {
-        if (!models.remove(model)) return
-        model.onCleared()
-        val worker = model.worker
-        val scopes = listOf(model to "scope", worker to "scope", field(worker, "bridge") to "writerScope")
-        val jobs = scopes.map { (owner, name) -> (field(owner, name) as CoroutineScope).coroutineContext.job }
-        jobs.forEach { it.cancel() }
-        (field(worker, "lifecycle") as ExecutorCoroutineDispatcher).close()
-        until("the app's scopes end") { jobs.all { it.isCompleted } }
+        if (models.remove(model)) shutDownTestModel(model, assertCompleted = true, awaitLifecycle = false)
     }
 
-    private fun field(owner: Any, name: String): Any =
-        owner.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(owner)!!
+    private fun field(owner: Any, name: String): Any = testField(owner, name)
 }

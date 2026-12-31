@@ -1,13 +1,9 @@
 package com.peartube.app
 
 import android.app.Application
-import android.os.Looper
 import com.peartube.shared.EngineBridge
 import com.peartube.shared.WorkerException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
@@ -18,13 +14,10 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.RuntimeEnvironment
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.ExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.Continuation
@@ -82,70 +75,24 @@ class StorageQueuedRefreshModelTest {
     @Before fun resetEngine() = ShadowStorageEngineBridge.reset()
 
     @Test
-    fun inspectDuringReadStartsExactlyOneMoreRead() {
+    fun inspectDuringReadStartsExactlyOneMoreRead() = withTestModel { model ->
         val engine = ShadowStorageEngineBridge
-        val model = AppModel(RuntimeEnvironment.getApplication())
-        var failure: Throwable? = null
         try {
-            try {
-                model.inspectStorageBreakdown()
-                assertTrue("the first read reached the engine", engine.started.await(10, TimeUnit.SECONDS))
-                model.inspectStorageBreakdown() // the user asks again while the first read is in flight
-            } finally {
-                engine.release.countDown() // a failed step must never leave the first read waiting
-            }
-            // Busy ends only after the last read returns, so no read is in flight or left to start here.
-            val idle = runBlocking { withTimeoutOrNull(10_000) { model.storageBreakdownBusy.first { !it } } }
-            assertNotNull("the inspection ended", idle)
-            assertEquals("reads for one request plus one request during it", 2, engine.reads.get())
-            assertEquals("reads in flight at one time, at most", 1, engine.maxActive.get())
-            assertEquals("reads still in flight", 0, engine.active.get())
-            assertEquals(
-                "a request during a read shows the totals read after it",
-                500L,
-                model.storageBreakdown.value?.corestoreDiskBytes,
-            )
-        } catch (t: Throwable) {
-            failure = t
-            throw t
+            model.inspectStorageBreakdown()
+            assertTrue("the first read reached the engine", engine.started.await(10, TimeUnit.SECONDS))
+            model.inspectStorageBreakdown()
         } finally {
-            // A cleanup failure must not hide the test's own failure.
-            try {
-                shutDown(model)
-            } catch (t: Throwable) {
-                failure?.addSuppressed(t) ?: throw t
-            }
+            engine.release.countDown()
         }
-    }
-
-    /**
-     * onCleared() leaves the scopes and the worklet thread that AppModel, Worker and EngineBridge own. This
-     * ends each of them and checks that each one ended within a bound. Shared dispatchers stay untouched.
-     */
-    private fun shutDown(model: AppModel) {
-        model.onCleared()
-        val worker = model.worker
-        val bridge = privateField(worker, "bridge")
-        val jobs = listOf(
-            "AppModel.scope" to (privateField(model, "scope") as CoroutineScope).coroutineContext.job,
-            "Worker.scope" to (privateField(worker, "scope") as CoroutineScope).coroutineContext.job,
-            "EngineBridge.writerScope" to (privateField(bridge, "writerScope") as CoroutineScope).coroutineContext.job,
-        )
-        jobs.forEach { it.second.cancel() }
-        val lifecycle = privateField(worker, "lifecycle") as ExecutorCoroutineDispatcher
-        lifecycle.close()
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
-        while (jobs.any { !it.second.isCompleted } && System.nanoTime() < deadline) {
-            shadowOf(Looper.getMainLooper()).idle() // children on Dispatchers.Main finish cancelling here
-            Thread.sleep(10)
-        }
-        jobs.forEach { (name, job) -> assertTrue("$name ended", job.isCompleted) }
-        assertTrue(
-            "the Worker.lifecycle thread ended",
-            (lifecycle.executor as ExecutorService).awaitTermination(10, TimeUnit.SECONDS),
+        val idle = runBlocking { withTimeoutOrNull(10_000) { model.storageBreakdownBusy.first { !it } } }
+        assertNotNull("the inspection ended", idle)
+        assertEquals("reads for one request plus one request during it", 2, engine.reads.get())
+        assertEquals("reads in flight at one time, at most", 1, engine.maxActive.get())
+        assertEquals("reads still in flight", 0, engine.active.get())
+        assertEquals(
+            "a request during a read shows the totals read after it",
+            500L,
+            model.storageBreakdown.value?.corestoreDiskBytes,
         )
     }
-
-    private fun privateField(owner: Any, name: String): Any =
-        owner.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(owner)!!
 }

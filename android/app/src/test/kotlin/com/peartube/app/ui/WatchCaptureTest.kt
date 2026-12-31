@@ -1,8 +1,6 @@
 package com.peartube.app.ui
 
 import android.app.Application
-import android.graphics.Bitmap
-import android.graphics.Canvas
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.ui.semantics.Role
@@ -10,13 +8,11 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.hasContentDescription
-import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import com.peartube.app.AppModel
 import com.peartube.app.Entry
@@ -26,9 +22,6 @@ import com.peartube.app.ShadowNoEngineBridge
 import com.peartube.app.SourceSpec
 import com.peartube.app.player.PlayerHost
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.ExecutorCoroutineDispatcher
-import kotlinx.coroutines.cancel
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -156,7 +149,7 @@ class WatchCaptureTest {
     private fun show(entries: List<Entry>): AppModel {
         activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().windowFocusChanged(true).get()
         activity.actionBar?.hide()
-        File(activity.filesDir, "ui-prefs.json").writeText(JSONObject().put("onboardingCompleted", true).toString())
+        seedOnboardingCompleted(activity)
         val model = AppModel(activity.application).also { models += it }
         model.settings.value = model.settings.value.copy(sources = listOf(SourceSpec("relay-catalog", alias = "Relay catalog")))
         model.entries.value = entries
@@ -166,43 +159,19 @@ class WatchCaptureTest {
     }
 
     private fun tapBar(label: String) {
-        val bar = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab) and hasContentDescription(label)
-        rule.onAllNodes(bar).onFirst().performClick()
+        rule.onAllNodes(barTabMatcher(label)).onFirst().performClick()
         rule.waitForIdle()
     }
 
     private fun capture(name: String) {
-        rule.waitForIdle()
-        val window = activity.window.decorView
-        val image = Bitmap.createBitmap(window.width, window.height, Bitmap.Config.ARGB_8888)
-        rule.runOnIdle { window.draw(Canvas(image)) }
-        File("build/watch").apply { mkdirs() }.resolve("$name.png").outputStream().use {
-            image.compress(Bitmap.CompressFormat.PNG, 100, it)
-        }
+        rule.captureWindowPng(activity.window.decorView, "build/watch", "$name.png")
     }
 
-    private fun reveal(target: SemanticsMatcher): Boolean {
-        if (exists(target)) return true
-        val containers = rule.onAllNodes(hasScrollAction())
-        for (i in containers.fetchSemanticsNodes().indices) {
-            if (exists(target)) break
-            runCatching { containers[i].performScrollToNode(target) }
-        }
-        rule.waitForIdle()
-        return exists(target)
-    }
+    private fun reveal(target: SemanticsMatcher): Boolean = rule.revealNode(target)
 
-    private fun exists(matcher: SemanticsMatcher) = rule.onAllNodes(matcher).fetchSemanticsNodes().isNotEmpty()
+    private fun exists(matcher: SemanticsMatcher) = rule.nodeExists(matcher)
 
-    // AppModel.onCleared only unregisters the receiver; release the worker as in LanTvDiscoveryModelTest.
-    private fun release(model: AppModel) {
-        fun Any.field(name: String) = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)!!
-        model.onCleared()
-        (model.field("scope") as CoroutineScope).cancel()
-        (model.worker.field("scope") as CoroutineScope).cancel()
-        (model.worker.field("bridge").field("writerScope") as CoroutineScope).cancel()
-        (model.worker.field("lifecycle") as ExecutorCoroutineDispatcher).close()
-    }
+    private fun release(model: AppModel) = releaseUiModel(model)
 
     /** The fixture's entries; every value must be settled, with its source and the time it was measured. */
     private fun fixtureEntries(): List<Entry> {

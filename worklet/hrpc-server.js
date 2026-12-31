@@ -129,16 +129,23 @@ export function attachHrpcServer(stream, handlers) {
     const abort = () => ac.abort()
     outStream.once('close', abort)
     outStream.once('error', abort)
+    // A reader that cancels without an error closes only the bare-rpc stream: `hrpc` does not pass that on.
+    outStream.writeStream?.once('close', () => outStream.destroy())
+    let writing = false
     try {
       await media.readStream(
         req,
         async (chunk) => {
+          writing = true
           const ok = await writeStreamChunk(outStream, chunk)
+          writing = false
           if (!ok) ac.abort()
         },
         ac.signal
       )
-      if (!outStream.destroyed) outStream.end()
+      // The film was closed while its reader is paused: an end would wait behind that write.
+      if (writing) outStream.destroy()
+      else if (!outStream.destroyed) outStream.end()
     } catch (err) {
       failMediaRead(outStream, err)
     } finally {

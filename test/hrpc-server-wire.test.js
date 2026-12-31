@@ -1,13 +1,19 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { getEventListeners } from 'node:events'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import b4a from 'b4a'
 import c from 'compact-encoding'
+import Corestore from 'corestore'
+import Hyperblobs from 'hyperblobs'
 import { Duplex } from 'streamx'
 import { logger } from '#logger'
 import HRPC from '../spec/ipc-hrpc/index.js'
+import { blobSpecEncoding, createMediaSessionManager } from '../src/media-session.js'
+import { BLOB_BLOCK_SIZE } from '../src/protocol.js'
 import { attachHrpcServer } from '../worklet/hrpc-server.js'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
@@ -379,7 +385,9 @@ function mediaReader(t, readStream) {
   return {
     answers,
     uncaught,
-    read: (id) => clientSide.write(encReq(id, 1, encMediaReadReq(1, id * 1000, 1000))),
+    read: (id, length = 1000) =>
+      clientSide.write(encReq(id, 1, encMediaReadReq(1, id * 1000, length))),
+    pause: (id) => clientSide.write(encStreamFlags(id, 0x204, false)),
     cancel: (id, withErr) => clientSide.write(encStreamFlags(id, withErr ? 0x2c0 : 0x240, withErr))
   }
 }
@@ -479,6 +487,120 @@ test('a normal end, a closed handle and a cancelled media read carry no error of
   assert.deepEqual(answers[3], { bytes: 'film', ends: [[CLOSE]] }, 'cancelled')
   // bare-rpc hands the reader its own words back.
   assert.deepEqual(answers[4], { bytes: 'film', ends: [[CLOSE_ERROR, 'Cancelled', 'CANCELLED']] })
+  assert.deepEqual(uncaught, [])
+})
+
+// A film in the real media session manager, open as handle 1. `open` is what the engine still holds for its reads.
+async function openFilm(t, { onDevice }) {
+  const dir = mkdtempSync(join(tmpdir(), 'peartube-hrpc-wire-'))
+  const store = new Corestore(dir)
+  const core = store.get({ name: 'film' })
+  await core.ready()
+  const blob = await new Hyperblobs(core, { blockSize: BLOB_BLOCK_SIZE }).put(
+    b4a.alloc(1_200_000, 1)
+  )
+  // Without its blocks and without a peer, a read waits for ever.
+  if (!onDevice) await core.clear(0, core.length)
+  const media = createMediaSessionManager({
+    getStore: () => store.session(),
+    resolveBlob: async (key) => ({ key, active: false }),
+    sniffTimeoutMs: 20
+  })
+  t.after(async () => {
+    await media.abortAll()
+    await store.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  await media.open({
+    kind: 'p2p',
+    key: 'film',
+    blobs: b4a.toString(core.key, 'hex'),
+    blobSpec: c.encode(blobSpecEncoding, blob),
+    purpose: 'play'
+  })
+
+  const streams = []
+  const signals = []
+  const onMediaRead = HRPC.prototype.onMediaRead
+  t.mock.method(HRPC.prototype, 'onMediaRead', function (handler) {
+    return onMediaRead.call(this, (outStream) => {
+      streams.push(outStream)
+      return handler(outStream)
+    })
+  })
+  let reads = 0
+  let writes = 0
+  const readStream = async (req, emit, signal) => {
+    reads++
+    signals.push(signal)
+    const counted = async (chunk) => {
+      writes++
+      await emit(chunk)
+      writes--
+    }
+    try {
+      await media.readStream(req, counted, signal)
+    } finally {
+      reads--
+    }
+  }
+  const open = () => ({
+    reads,
+    writes,
+    streams: streams.filter((s) => !s.destroyed || !s.writeStream.destroyed).length,
+    listeners:
+      streams.reduce((n, s) => n + s.listenerCount('close') + s.listenerCount('drain'), 0) +
+      signals.reduce((n, s) => n + getEventListeners(s, 'abort').length, 0)
+  })
+  return { media, readStream, open }
+}
+
+const NOTHING = { reads: 0, writes: 0, streams: 0, listeners: 0 }
+
+for (const withErr of [false, true]) {
+  const how = withErr ? 'with an error' : 'without an error'
+
+  test(`a reader that cancels ${how} while its media read waits for bytes leaves nothing open`, async (t) => {
+    const { readStream, open } = await openFilm(t, { onDevice: false })
+    const { answers, uncaught, read, cancel } = mediaReader(t, readStream)
+    read(1, 1_000_000)
+    await settle()
+    assert.equal(open().reads, 1, 'the read waits')
+    assert.equal(answers[1].bytes, '')
+    cancel(1, withErr)
+    await settle()
+
+    assert.deepEqual(open(), NOTHING)
+    assert.deepEqual(uncaught, [])
+  })
+
+  test(`a paused reader that cancels ${how} leaves nothing open`, async (t) => {
+    const { readStream, open } = await openFilm(t, { onDevice: true })
+    const { uncaught, read, pause, cancel } = mediaReader(t, readStream)
+    read(1, 1_000_000)
+    pause(1)
+    await settle()
+    assert.equal(open().writes, 1, 'a write waits for the reader')
+    cancel(1, withErr)
+    await settle()
+
+    assert.deepEqual(open(), NOTHING)
+    assert.deepEqual(uncaught, [])
+  })
+}
+
+test('a film that is closed while its reader is paused leaves nothing open', async (t) => {
+  const { media, readStream, open } = await openFilm(t, { onDevice: true })
+  const { answers, uncaught, read, pause } = mediaReader(t, readStream)
+  read(1, 1_000_000)
+  pause(1)
+  await settle()
+  assert.equal(open().writes, 1, 'a write waits for the reader')
+  await media.close(1)
+  await settle()
+
+  assert.deepEqual(open(), NOTHING)
+  assert.deepEqual(answers[1].ends, [[CLOSE]])
   assert.deepEqual(uncaught, [])
 })
 

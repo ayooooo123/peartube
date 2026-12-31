@@ -173,10 +173,14 @@ function buildHandlers(getState, { ensureHttpBridge = null, notify = null } = {}
     'discover.watch': async (params = {}) => {
       // Storyboards are optional clearnet egress: refuse them while a privacy mode is on.
       if (params?.storyboardOnly && isClearnetMetaBlocked(S())) return { storyboard: null }
-      const watched = await requireFeature(S().discover, 'Discover').watch(params)
+      const discover = requireFeature(S().discover, 'Discover')
+      const watched = await discover.watch(params)
       const res = isClearnetMetaBlocked(S()) ? withoutSubtitles(watched) : watched
       if (ensureHttpBridge && hasProxyStreamPath(res)) {
         const bridge = await ensureHttpBridge({ bindAll: false, needBlobServer: false })
+        // A lock during that wait must not leave a private "followed" in the answer.
+        const { creator } = res
+        if (creator) creator.followed = discover.isFollowed(res.source, creator.url, creator.id)
         if (bridge?.url) return qualifyProxyStreamUrls(res, bridge.url)
       }
       return res

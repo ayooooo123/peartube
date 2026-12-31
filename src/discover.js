@@ -13,15 +13,13 @@ import {
 } from './discover-platforms.js'
 import { createDiscoverVideo } from './discover-video.js'
 import { fetchRumbleCreatorItems, resolveRumbleCreatorRecord } from './discover-rumble.js'
+import { resolveYoutubeCreatorRecord } from './discover-youtube-creator.js'
 import {
   BROWSER_HEADERS,
   DISCOVER_SOURCES,
   THUMB_HEADERS,
-  asText,
   buildLibraryMatcher,
   detectSourceFromInput,
-  extractYoutubeChannelId,
-  metaContent,
   parseYoutubeFeedXml,
   sha256Hex,
   sniffImageMime
@@ -82,6 +80,32 @@ export function createDiscover({
   const thumbUrls = new Map()
   const thumbCache = new Map()
   const feedCache = new Map()
+  // Counts the vault locks. A request that was running during one must not put anything back in memory.
+  let locks = 0
+  let hidden = isVaultLocked()
+  // One set per follow that still waits for its site: the creators unfollowed since it began.
+  const waitingFollows = new Set()
+
+  function dropCaches() {
+    locks++
+    feedCache.clear()
+    thumbUrls.clear()
+    thumbCache.clear()
+  }
+
+  // The follows, or none while the vault is locked. A relay's vault can count as locked without a lock event (a vault
+  // file that the open node does not hold), so the caches go at the first read that finds it so.
+  function visibleCreators() {
+    const locked = isVaultLocked()
+    if (locked && !hidden) dropCaches()
+    hidden = locked
+    return locked ? [] : creators
+  }
+
+  function lockRound() {
+    visibleCreators()
+    return locks
+  }
 
   function registerThumb(rawUrl) {
     if (typeof rawUrl !== 'string') return ''
@@ -116,8 +140,19 @@ export function createDiscover({
   let creators = store.loadInitial()
   registerCreatorThumbs(creators)
 
-  const persist = (nextCreators) => {
-    const saved = store.save(nextCreators)
+  const assertUnlocked = () => {
+    if (!isVaultLocked()) return
+    throw Object.assign(
+      new Error(
+        'Vault is locked, so your followed creators cannot be read or changed. Unlock it in the vault settings with your passphrase or passkey, then try again.'
+      ),
+      { status: 503, code: 'DISCOVER_VAULT_LOCKED' }
+    )
+  }
+
+  const persist = (nextCreators, save = store.save) => {
+    assertUnlocked()
+    const saved = save(nextCreators)
     if (!saved) {
       throw Object.assign(new Error('Failed to persist followed creators'), {
         status: 503,
@@ -159,11 +194,16 @@ export function createDiscover({
   }
 
   function clearForVaultLock() {
-    store.flushBeforeLock(creators)
-    creators = []
-    feedCache.clear()
-    thumbUrls.clear()
-    thumbCache.clear()
+    // A failed write here loses no follow: `persist` saves every change before it is shown, or fails that request.
+    try {
+      store.flushBeforeLock(creators)
+    } catch (err) {
+      logger.error('discover follows save before the vault lock failed:', err?.message || err)
+    } finally {
+      creators = []
+      hidden = true
+      dropCaches()
+    }
   }
   const requireFetch = () => {
     if (typeof fetchBytes !== 'function') {
@@ -184,68 +224,15 @@ export function createDiscover({
   })
 
   async function resolveYoutubeCreator(info, fallbackName) {
-    const fetch = requireFetch()
-    let channelId = info.channelId || ''
-    let handle = info.handle || ''
-    let name = fallbackName || ''
-    let avatarUrl = ''
-    const pathMatch = info.parsed?.pathname?.match(/^\/channel\/(UC[A-Za-z0-9_-]{22})/)
-    if (pathMatch) channelId = pathMatch[1]
-    const handleMatch = info.parsed?.pathname?.match(/^\/(@[^/?#]+)/)
-    if (handleMatch) handle = handleMatch[1]
-
-    if (!channelId) {
-      const target = info.url.startsWith('http')
-        ? info.url
-        : `${youtubeSiteBase.replace(/\/+$/, '')}/${handle}`
-      const isWatch = /\/watch\b|youtu\.be\//i.test(target)
-      const res = await fetch(target, {
-        timeoutMs: FETCH_TIMEOUT_MS,
-        maxBytes: 4 * 1024 * 1024,
-        headers: BROWSER_HEADERS
-      })
-      if (res.status < 200 || res.status >= 300)
-        throw Object.assign(new Error(`YouTube answered ${res.status}`), { status: 502 })
-      const html = asText(res.body)
-      channelId = extractYoutubeChannelId(html, isWatch)
-      if (!channelId)
-        throw Object.assign(new Error('Could not find a YouTube channel ID for that link'), {
-          status: 400
-        })
-      if (!isWatch) {
-        name = metaContent(html, 'og:title') || name
-        avatarUrl = metaContent(html, 'og:image') || avatarUrl
-      } else {
-        const authorMatch = /"videoDetails"\s*:\s*\{[^}]{0,1200}?"author"\s*:\s*"([^"]+)"/.exec(
-          html
-        )
-        if (authorMatch) name = authorMatch[1]
-      }
-    }
-    if (!name) {
-      try {
-        const res = await fetch(`${youtubeFeedBase}?channel_id=${encodeURIComponent(channelId)}`, {
-          timeoutMs: FETCH_TIMEOUT_MS,
-          maxBytes: 1024 * 1024
-        })
-        if (res.status >= 200 && res.status < 300) {
-          const parsed = parseYoutubeFeedXml(asText(res.body), null, null)
-          if (parsed.feedTitle) name = parsed.feedTitle
-        }
-      } catch {
-        name = handle || channelId
-      }
-    }
-    return {
-      id: `youtube:${channelId}`,
-      source: 'youtube',
-      handle,
-      name: (name || handle || channelId).slice(0, 120),
-      url: `${youtubeSiteBase.replace(/\/+$/, '')}/channel/${channelId}`,
-      channelId,
-      avatarUrl,
-      followedAt: now()
-    }
+    return resolveYoutubeCreatorRecord({
+      info,
+      fallbackName,
+      siteBase: youtubeSiteBase,
+      feedBase: youtubeFeedBase,
+      fetch: requireFetch(),
+      timeoutMs: FETCH_TIMEOUT_MS,
+      now
+    })
   }
 
   function resolveRumbleCreator(info, fallbackName) {
@@ -261,40 +248,61 @@ export function createDiscover({
   }
 
   function listCreators() {
-    return { creators: creators.map(hydrateCreator) }
+    return { creators: visibleCreators().map(hydrateCreator) }
   }
 
-  async function followCreator(payload = {}) {
+  async function resolveCreator(payload) {
     const rawUrl = String(payload.url || payload.handle || '').trim()
     const fallbackName = String(payload.name || '')
       .trim()
       .slice(0, 120)
+    const detected = detectSourceFromInput(rawUrl)
+    if (!detected)
+      throw Object.assign(
+        new Error(
+          'Paste a YouTube (@handle or link), Rumble, Odysee, PeerTube, or SoundCloud creator link'
+        ),
+        { status: 400 }
+      )
+    if (detected.source === 'youtube') return resolveYoutubeCreator(detected, fallbackName)
+    if (detected.source === 'soundcloud') return resolveSoundcloudCreator(detected, fallbackName)
+    if (detected.source === 'odysee')
+      return {
+        ...(await resolveOdyseeCreator(detected.url, requireFetch(), { apiBase: odyseeApiBase })),
+        followedAt: now()
+      }
+    if (detected.source === 'peertube')
+      return {
+        ...(await resolvePeertubeCreator(detected.url, requireFetch())),
+        followedAt: now()
+      }
+    return resolveRumbleCreator(detected, fallbackName)
+  }
+
+  async function followCreator(payload = {}) {
+    assertUnlocked()
     let record = buildDirectCreatorRecord(payload, now)
     if (!record) {
-      const detected = detectSourceFromInput(rawUrl)
-      if (!detected)
+      const locksBefore = lockRound()
+      const unfollowed = new Set()
+      waitingFollows.add(unfollowed)
+      try {
+        record = await resolveCreator(payload)
+      } finally {
+        waitingFollows.delete(unfollowed)
+      }
+      assertUnlocked()
+      if (lockRound() !== locksBefore || unfollowed.has(record.id))
         throw Object.assign(
           new Error(
-            'Paste a YouTube (@handle or link), Rumble, Odysee, PeerTube, or SoundCloud creator link'
+            'Not followed: the vault was locked, or this creator was unfollowed, while the link was being looked up. Follow it again if you still want it.'
           ),
-          { status: 400 }
+          { status: 409 }
         )
-      if (detected.source === 'youtube')
-        record = await resolveYoutubeCreator(detected, fallbackName)
-      else if (detected.source === 'soundcloud')
-        record = await resolveSoundcloudCreator(detected, fallbackName)
-      else if (detected.source === 'odysee')
-        record = {
-          ...(await resolveOdyseeCreator(detected.url, requireFetch(), { apiBase: odyseeApiBase })),
-          followedAt: now()
-        }
-      else if (detected.source === 'peertube')
-        record = {
-          ...(await resolvePeertubeCreator(detected.url, requireFetch())),
-          followedAt: now()
-        }
-      else record = await resolveRumbleCreator(detected, fallbackName)
     }
+    if (!record.id.isWellFormed())
+      throw Object.assign(new Error('Not followed: the creator id is damaged'), { status: 400 })
+    creators = store.mergePlaintext(creators)
     const nextCreators = [...creators]
     const idx = nextCreators.findIndex((c) => c.id === record.id)
     if (idx >= 0) {
@@ -316,35 +324,45 @@ export function createDiscover({
   }
 
   function unfollowCreator(rawId) {
+    assertUnlocked()
     const id = decodeURIComponent(String(rawId || '')).trim()
+    creators = store.mergePlaintext(creators)
     const nextCreators = creators.filter((c) => c.id !== id)
-    const removed = nextCreators.length !== creators.length
+    const removed = nextCreators.length !== creators.length || store.hasRejected(id)
     if (removed) {
-      persist(nextCreators)
+      if (store.plaintextWouldRestore(id)) {
+        throw Object.assign(
+          new Error(
+            'Failed to persist this unfollow: the old discover.json cannot be read or deleted, and it would bring the creator back'
+          ),
+          { status: 503, code: 'DISCOVER_PERSIST_FAILED' }
+        )
+      }
+      persist(nextCreators, (list) => store.saveUnfollow(list, id))
       feedCache.delete(id)
     }
+    for (const unfollowed of waitingFollows) unfollowed.add(id)
     return { removed, creators: listCreators().creators }
   }
 
-  async function fetchCreatorItems(creator) {
+  async function fetchCreatorItems(creator, register = registerThumb) {
     const fetch = requireFetch()
     if (creator.source === 'youtube') {
-      return fetchYoutubeCreatorItems(creator, fetch, registerThumb, {
+      return fetchYoutubeCreatorItems(creator, fetch, register, {
         feedBase: youtubeFeedBase,
         apiBase: youtubeSiteBase,
         timeoutMs: FETCH_TIMEOUT_MS
       })
     }
-    if (creator.source === 'soundcloud') return fetchSoundcloudItems(creator)
+    if (creator.source === 'soundcloud') return fetchSoundcloudItems(creator, register)
     if (creator.source === 'odysee')
-      return fetchOdyseeChannelItems(creator, fetch, registerThumb, { apiBase: odyseeApiBase })
-    if (creator.source === 'peertube')
-      return fetchPeertubeChannelItems(creator, fetch, registerThumb)
+      return fetchOdyseeChannelItems(creator, fetch, register, { apiBase: odyseeApiBase })
+    if (creator.source === 'peertube') return fetchPeertubeChannelItems(creator, fetch, register)
     return fetchRumbleCreatorItems({
       creator,
       ubitInfo,
       fetchBytes: fetch,
-      registerThumb,
+      registerThumb: register,
       timeoutMs: FETCH_TIMEOUT_MS,
       headers: BROWSER_HEADERS,
       siteOrigin: rumbleSiteOrigin
@@ -362,17 +380,20 @@ export function createDiscover({
       .toLowerCase()
     const cidFilter = String(creatorFilter || '').trim()
     const cap = Math.max(1, Math.min(100, Math.trunc(Number(limit)) || 40))
-    const selected = creators.filter(
+    const selected = visibleCreators().filter(
       (c) => (!srcFilter || c.source === srcFilter) && (!cidFilter || c.id === cidFilter)
     )
     const errors = []
     const tNow = now()
+    const locksBefore = locks
+    const register = (url) => (lockRound() === locksBefore ? registerThumb(url) : '')
     const batches = await runPool(selected, 4, async (c) => {
+      if (lockRound() !== locksBefore) return []
       const cached = feedCache.get(c.id)
       if (!refresh && cached && tNow - cached.at < FEED_TTL_MS) return cached.items
       try {
-        const items = await fetchCreatorItems(c)
-        feedCache.set(c.id, { at: tNow, items })
+        const items = await fetchCreatorItems(c, register)
+        if (lockRound() === locksBefore) feedCache.set(c.id, { at: tNow, items })
         return items
       } catch (err) {
         errors.push({
@@ -386,6 +407,8 @@ export function createDiscover({
     })
     const entries =
       typeof getEntries === 'function' ? await Promise.resolve(getEntries()).catch(() => []) : []
+    if (lockRound() !== locksBefore)
+      return { creators: listCreators().creators, items: [], errors: [], updatedAt: tNow }
     const inLib = buildLibraryMatcher(entries)
     const merged = []
     const seen = new Set()
@@ -398,7 +421,7 @@ export function createDiscover({
     }
     merged.sort((a, b) => b.publishedAt - a.publishedAt || a.title.localeCompare(b.title))
     return {
-      creators: creators.map(hydrateCreator),
+      creators: listCreators().creators,
       items: merged.slice(0, cap),
       errors,
       updatedAt: tNow
@@ -410,7 +433,7 @@ export function createDiscover({
     ubitInfo,
     getMirror,
     getEntries,
-    getCreators: () => creators,
+    getCreators: visibleCreators,
     registerThumb,
     youtubeSiteBase,
     soundcloudSiteBase,
@@ -420,6 +443,7 @@ export function createDiscover({
 
   async function thumb(token) {
     if (!THUMB_TOKEN.test(String(token || ''))) return null
+    const locksBefore = lockRound()
     const cached = thumbCache.get(token)
     if (cached) return cached
     const url = thumbUrls.get(token)
@@ -435,6 +459,7 @@ export function createDiscover({
       return null
     }
     if (
+      lockRound() !== locksBefore ||
       !res ||
       res.status !== 200 ||
       !res.body ||
@@ -460,7 +485,8 @@ export function createDiscover({
     ubitInfo,
     registerThumb,
     getEntries: () => (typeof getEntries === 'function' ? getEntries() : []),
-    getFollowedCreators: () => creators,
+    getFollowedCreators: visibleCreators,
+    lockRound,
     fetchCreatorItems,
     resolveYoutubeCreator,
     resolveRumbleCreator,
@@ -483,6 +509,7 @@ export function createDiscover({
     clearForVaultLock,
     watch: video.watch,
     channel: video.channel,
+    isFollowed: video.isFollowed,
     serveStream: video.serveStream,
     serveSubtitle: video.serveSubtitle,
     describeStreamToken: video.describeStreamToken

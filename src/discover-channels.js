@@ -1,67 +1,39 @@
-// InnerTube YouTube search + channel browsing, plus native Rumble video playback
-// via Rumble's public oEmbed and embedJS endpoints (no HTML scraping or challenge bypass).
-import { acquireIdFor, asText, parseYoutubeFeedXml } from './discover-feeds.js'
+import {
+  YT_VIDEO_ID,
+  acquireIdFor,
+  asText,
+  fixUrl,
+  httpError,
+  parseClockToSec,
+  parseCompactCount,
+  parseYoutubeFeedXml,
+  parseYoutubeLockup,
+  safeJson,
+  textRuns
+} from './discover-feeds.js'
 import { BROWSER_UA } from './external/http-client.js'
 import { extractYoutubeVideoId, fetchYoutubeInnerTubePlayer } from './discover-platforms.js'
+import { logger } from '#logger'
 
 const YT_WEB_UA = BROWSER_UA
 const YT_WEB_CLIENT = { clientName: 'WEB', clientVersion: '2.20260101.00.00', hl: 'en', gl: 'US' }
-const YT_VIDEOS_TAB_PARAMS = 'EgZ2aWRlb3PyBgQKAjoA'
-const YT_STREAMS_TAB_PARAMS = 'EgdzdHJlYW1z8gYECgJ6AA=='
-const YT_SHORTS_TAB_PARAMS = 'EgZzaG9ydHPyBgUKA5oBAA=='
+const YT_TAB_PARAMS = {
+  videos: 'EgZ2aWRlb3PyBgQKAjoA',
+  streams: 'EgdzdHJlYW1z8gYECgJ6AA==',
+  live: 'EgdzdHJlYW1z8gYECgJ6AA==',
+  livestreams: 'EgdzdHJlYW1z8gYECgJ6AA==',
+  shorts: 'EgZzaG9ydHPyBgUKA5oBAA=='
+}
 const TIMEOUT_MS = 12_000
 const RUMBLE_CF_MSG =
   'Rumble search and channel pages are gated by a Cloudflare challenge. Paste or share any Rumble video link to play it directly.'
-
-function parseCompactCount(raw) {
-  const token =
-    String(raw || '')
-      .trim()
-      .split(/\s+/)[0] || ''
-  const clean = token.replace(/,/g, '')
-  const m = /^(\d+(?:\.\d+)?)([KMB])?$/i.exec(clean)
-  if (!m) return null
-  const mult = m[2] ? { k: 1e3, m: 1e6, b: 1e9 }[m[2].toLowerCase()] || 1 : 1
-  return Math.round(Number(m[1]) * mult)
-}
-
-function safeJson(body) {
-  try {
-    return JSON.parse(asText(body))
-  } catch {
-    return null
-  }
-}
-
-function textRuns(node) {
-  if (!node) return ''
-  if (typeof node.simpleText === 'string') return node.simpleText
-  if (Array.isArray(node.runs)) return node.runs.map((r) => r?.text || '').join('')
-  return ''
-}
-
-function parseClockToSec(raw) {
-  const parts = String(raw || '')
-    .trim()
-    .split(':')
-    .map(Number)
-  if (parts.length < 2 || parts.length > 3 || parts.some((n) => !Number.isFinite(n) || n < 0))
-    return null
-  return parts.reduce((acc, n) => acc * 60 + n, 0)
-}
-
-function fixUrl(raw) {
-  const s = String(raw || '').trim()
-  if (!s) return ''
-  return s.startsWith('//') ? `https:${s}` : s
-}
+const YT_CHAN_RE = /^UC[A-Za-z0-9_-]{20,30}$/
 
 export function isCloudflareChallenge(res) {
   if (!res || Number(res.status) !== 403) return false
   const hdr = String(res.headers?.['cf-mitigated'] || '').toLowerCase()
   if (hdr.includes('challenge')) return true
-  const text = asText(res.body).slice(0, 2048)
-  return /Just a moment|challenges\.cloudflare\.com|_cf_chl_opt/i.test(text)
+  return /Just a moment|challenges\.cloudflare\.com|_cf_chl_opt/i.test(asText(res.body).slice(0, 2048))
 }
 
 export const RUMBLE_CHALLENGE_ERROR = RUMBLE_CF_MSG
@@ -94,25 +66,22 @@ async function ytPost(endpoint, payload, fetchBytes, apiBase = 'https://www.yout
     }
     if (res.status >= 200 && res.status < 300) {
       const data = safeJson(res.body)
-      if (!data)
-        throw Object.assign(new Error(`YouTube ${endpoint} returned invalid JSON`), { status: 502 })
+      if (!data) throw httpError(`YouTube ${endpoint} returned invalid JSON`, 502)
       return data
     }
-    lastErr = Object.assign(new Error(`YouTube ${endpoint} answered ${res.status}`), {
-      status: 502
-    })
+    lastErr = httpError(`YouTube ${endpoint} answered ${res.status}`, 502)
     if (attempt === 0 && (res.status === 429 || res.status >= 500)) {
       await new Promise((resolve) => setTimeout(resolve, 200))
       continue
     }
     throw lastErr
   }
-  throw lastErr || Object.assign(new Error(`YouTube ${endpoint} failed`), { status: 502 })
+  throw lastErr || httpError(`YouTube ${endpoint} failed`, 502)
 }
 
 function parseYtChannelRenderer(c, registerThumb) {
   const cid = String(c?.channelId || '').trim()
-  if (!/^UC[A-Za-z0-9_-]{20,30}$/.test(cid)) return null
+  if (!YT_CHAN_RE.test(cid)) return null
   const name = textRuns(c.title).trim().slice(0, 120) || cid
   const base = String(c?.navigationEndpoint?.browseEndpoint?.canonicalBaseUrl || '').trim()
   const subCountText = textRuns(c.subscriberCountText).trim()
@@ -145,7 +114,7 @@ function parseYtChannelRenderer(c, registerThumb) {
 
 function parseYtVideoRenderer(v, registerThumb, fallbackCreator = null) {
   const vid = String(v?.videoId || '').trim()
-  if (!/^[A-Za-z0-9_-]{11}$/.test(vid)) return null
+  if (!YT_VIDEO_ID.test(vid)) return null
   const title = textRuns(v.title).trim().slice(0, 300) || vid
   const ownerRun =
     v?.ownerText?.runs?.[0] || v?.longBylineText?.runs?.[0] || v?.shortBylineText?.runs?.[0] || null
@@ -160,7 +129,7 @@ function parseYtVideoRenderer(v, registerThumb, fallbackCreator = null) {
     thumbs[thumbs.length - 1]?.url || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`
   )
   const url = `https://www.youtube.com/watch?v=${vid}`
-  const creatorUrl = /^UC[A-Za-z0-9_-]{20,30}$/.test(cid)
+  const creatorUrl = YT_CHAN_RE.test(cid)
     ? `https://www.youtube.com/channel/${cid}`
     : fallbackCreator?.url || url
   const viewsText = textRuns(v.shortViewCountText || v.viewCountText).trim()
@@ -186,71 +155,6 @@ function parseYtVideoRenderer(v, registerThumb, fallbackCreator = null) {
     viewCount: parseCompactCount(viewsText),
     viewsText,
     isLive,
-    acquireId: acquireIdFor('youtube', url),
-    audioOnly: false,
-    music: null,
-    inLibrary: false
-  }
-}
-
-function parseYtChannelLockup(lm, registerThumb, creator) {
-  if (!lm || (lm.contentType && lm.contentType !== 'LOCKUP_CONTENT_TYPE_VIDEO')) return null
-  const vid = String(lm.contentId || '').trim()
-  if (!/^[A-Za-z0-9_-]{11}$/.test(vid)) return null
-  const meta = lm.metadata?.lockupMetadataViewModel
-  const title =
-    String(meta?.title?.content || '')
-      .trim()
-      .slice(0, 300) || vid
-  const sources = lm.contentImage?.thumbnailViewModel?.image?.sources || []
-  const rawThumb = fixUrl(
-    sources[sources.length - 1]?.url || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`
-  )
-  let durText = '',
-    isLive = false,
-    viewsText = '',
-    publishedText = ''
-  for (const ov of lm.contentImage?.thumbnailViewModel?.overlays || []) {
-    const badges =
-      ov?.thumbnailBottomOverlayViewModel?.badges ||
-      ov?.thumbnailOverlayBadgeViewModel?.thumbnailBadges ||
-      []
-    for (const b of badges) {
-      const t = String(b?.thumbnailBadgeViewModel?.text || '').trim()
-      if (!durText && /^\d{1,2}:\d{2}(:\d{2})?$/.test(t)) durText = t
-      if (/^live$/i.test(t)) isLive = true
-    }
-  }
-  for (const row of meta?.metadata?.contentMetadataViewModel?.metadataRows || []) {
-    for (const part of row?.metadataParts || []) {
-      const txt = String(part?.text?.content || '').trim()
-      if (!viewsText && /view|watching/i.test(txt)) {
-        viewsText = txt
-        if (/watching/i.test(txt)) isLive = true
-      } else if (!publishedText && /ago|streamed|premiered|scheduled/i.test(txt))
-        publishedText = txt
-    }
-  }
-  const parsedCount = parseCompactCount(viewsText)
-  const url = `https://www.youtube.com/watch?v=${vid}`
-  return {
-    id: `youtube:${vid}`,
-    source: 'youtube',
-    kind: 'video',
-    itemId: vid,
-    title,
-    creatorId: creator.id,
-    creatorName: creator.name,
-    creatorUrl: creator.url,
-    url,
-    thumbnail: registerThumb ? registerThumb(rawThumb) : '',
-    duration: parseClockToSec(durText),
-    publishedAt: 0,
-    publishedText,
-    viewCount: isLive ? null : parsedCount,
-    viewsText,
-    isLive,
-    watchingNow: isLive ? parsedCount : null,
     acquireId: acquireIdFor('youtube', url),
     audioOnly: false,
     music: null,
@@ -298,14 +202,14 @@ export async function resolveYoutubeChannelIdInnerTube(
   { apiBase = 'https://www.youtube.com' } = {}
 ) {
   const s = String(rawInput || '').trim()
-  if (/^UC[A-Za-z0-9_-]{20,30}$/.test(s)) return s
+  if (YT_CHAN_RE.test(s)) return s
   const direct = /\/channel\/(UC[A-Za-z0-9_-]{20,30})/i.exec(s)
   if (direct) return direct[1]
   const vid = extractYoutubeVideoId(s)
   if (vid) {
     const player = await fetchYoutubeInnerTubePlayer(vid, fetchBytes, { apiBase })
     const cid = String(player?.videoDetails?.channelId || '').trim()
-    if (/^UC[A-Za-z0-9_-]{20,30}$/.test(cid)) return cid
+    if (YT_CHAN_RE.test(cid)) return cid
   }
   const base = apiBase.replace(/\/+$/, '')
   let targetUrl = s
@@ -314,9 +218,9 @@ export async function resolveYoutubeChannelIdInnerTube(
   try {
     const resolved = await ytPost('navigation/resolve_url', { url: targetUrl }, fetchBytes, apiBase)
     const cid = String(resolved?.endpoint?.browseEndpoint?.browseId || '').trim()
-    if (/^UC[A-Za-z0-9_-]{20,30}$/.test(cid)) return cid
+    if (YT_CHAN_RE.test(cid)) return cid
   } catch (err) {
-    void err
+    logger.debug('youtube resolve_url fallback:', err?.message || err)
   }
   if (/^https?:\/\//i.test(targetUrl)) {
     try {
@@ -326,29 +230,27 @@ export async function resolveYoutubeChannelIdInnerTube(
         headers: { 'user-agent': YT_WEB_UA, 'accept-language': 'en-US,en;q=0.9' }
       })
       if (res && res.status >= 200 && res.status < 300) {
-        const html = asText(res.body)
         const m =
           /"(?:channelId|browseId)"\s*:\s*"(UC[A-Za-z0-9_-]{20,30})"|\/channel\/(UC[A-Za-z0-9_-]{20,30})/i.exec(
-            html
+            asText(res.body)
           )
         const cid = m && (m[1] || m[2])
         if (cid) return cid
       }
     } catch (err) {
-      void err
+      logger.debug('youtube channel html fallback failed:', err?.message || err)
     }
   }
-  throw Object.assign(new Error('Could not resolve YouTube channel ID'), { status: 400 })
+  throw httpError('Could not resolve YouTube channel ID', 400)
 }
 
 function extractPageHeaderMeta(data) {
   const ph = data?.header?.pageHeaderRenderer?.content?.pageHeaderViewModel || {}
   const bannerSources = ph?.banner?.imageBannerViewModel?.image?.sources || []
   const bannerUrl = fixUrl(bannerSources[bannerSources.length - 1]?.url || '')
-  const rows = ph?.metadata?.contentMetadataViewModel?.metadataRows || []
   let handle = '',
     subscriberText = ''
-  for (const row of rows) {
+  for (const row of ph?.metadata?.contentMetadataViewModel?.metadataRows || []) {
     for (const part of row?.metadataParts || []) {
       const txt = String(part?.text?.content || '').trim()
       if (!handle && txt.startsWith('@')) handle = txt
@@ -365,23 +267,15 @@ export async function fetchYoutubeChannelPage(
   { limit = 30, apiBase = 'https://www.youtube.com', tab = '', cursor = '' } = {}
 ) {
   const channelId = await resolveYoutubeChannelIdInnerTube(rawInput, fetchBytes, { apiBase })
-  const tabKey = String(tab || '')
-    .trim()
-    .toLowerCase()
-  let params = YT_VIDEOS_TAB_PARAMS
-  if (tabKey === 'streams' || tabKey === 'live' || tabKey === 'livestreams')
-    params = YT_STREAMS_TAB_PARAMS
-  else if (tabKey === 'shorts') params = YT_SHORTS_TAB_PARAMS
+  const params = YT_TAB_PARAMS[String(tab || '').trim().toLowerCase()] || YT_TAB_PARAMS.videos
   const reqBody = String(cursor || '').trim()
     ? { continuation: String(cursor).trim() }
     : { browseId: channelId, params }
   const data = await ytPost('browse', reqBody, fetchBytes, apiBase)
   const meta = data?.metadata?.channelMetadataRenderer || {}
   const hdr = extractPageHeaderMeta(data)
-  const vanity = String(meta.vanityChannelUrl || '')
-  const handle = hdr.handle || /@[^/?#]+/.exec(vanity)?.[0] || ''
+  const handle = hdr.handle || /@[^/?#]+/.exec(String(meta.vanityChannelUrl || ''))?.[0] || ''
   const avatarList = meta?.avatar?.thumbnails || []
-  const avatarUrl = fixUrl(avatarList[avatarList.length - 1]?.url || '')
   const creator = {
     id: `youtube:${channelId}`,
     source: 'youtube',
@@ -391,7 +285,7 @@ export async function fetchYoutubeChannelPage(
       .slice(0, 120),
     url: `https://www.youtube.com/channel/${channelId}`,
     channelId,
-    avatarUrl,
+    avatarUrl: fixUrl(avatarList[avatarList.length - 1]?.url || ''),
     bannerUrl: hdr.bannerUrl,
     description: String(meta.description || '')
       .trim()
@@ -412,7 +306,7 @@ export async function fetchYoutubeChannelPage(
       }
       const c = entry?.richItemRenderer?.content
       const item =
-        parseYtChannelLockup(c?.lockupViewModel, registerThumb, creator) ||
+        parseYoutubeLockup(c?.lockupViewModel, registerThumb, creator) ||
         parseYtVideoRenderer(c?.videoRenderer || c?.gridVideoRenderer, registerThumb, creator)
       if (!item || seen.has(item.itemId)) continue
       seen.add(item.itemId)
@@ -448,95 +342,60 @@ export async function resolveRumbleVideo(
   if (!embedId) {
     const oeRes = await fetchBytes(
       `${origin}/api/Media/oembed.json?url=${encodeURIComponent(rawUrl)}`,
-      {
-        timeoutMs: TIMEOUT_MS,
-        maxBytes: 512 * 1024,
-        headers: { accept: 'application/json' }
-      }
+      { timeoutMs: TIMEOUT_MS, maxBytes: 512 * 1024, headers: { accept: 'application/json' } }
     )
-    if (isCloudflareChallenge(oeRes)) throw Object.assign(new Error(RUMBLE_CF_MSG), { status: 403 })
-    if (oeRes.status < 200 || oeRes.status >= 300) {
-      throw Object.assign(new Error(`Rumble oEmbed answered ${oeRes.status}`), {
-        status: oeRes.status === 404 ? 404 : 502
-      })
-    }
+    if (isCloudflareChallenge(oeRes)) throw httpError(RUMBLE_CF_MSG, 403)
+    if (oeRes.status < 200 || oeRes.status >= 300)
+      throw httpError(`Rumble oEmbed answered ${oeRes.status}`, oeRes.status === 404 ? 404 : 502)
     oembed = safeJson(oeRes.body)
     embedId = (/\/embed\/(v[a-z0-9]+)/i.exec(String(oembed?.html || ''))?.[1] || '').trim()
   }
-  if (!embedId)
-    throw Object.assign(new Error('Could not find a Rumble embed ID for that link'), {
-      status: 404
-    })
+  if (!embedId) throw httpError('Could not find a Rumble embed ID for that link', 404)
   const res = await fetchBytes(
     `${origin}/embedJS/u3/?request=video&ver=2&v=${encodeURIComponent(embedId)}`,
-    {
-      timeoutMs: TIMEOUT_MS,
-      maxBytes: 2 * 1024 * 1024,
-      headers: { accept: 'application/json' }
-    }
+    { timeoutMs: TIMEOUT_MS, maxBytes: 2 * 1024 * 1024, headers: { accept: 'application/json' } }
   )
-  if (isCloudflareChallenge(res)) throw Object.assign(new Error(RUMBLE_CF_MSG), { status: 403 })
+  if (isCloudflareChallenge(res)) throw httpError(RUMBLE_CF_MSG, 403)
   if (res.status < 200 || res.status >= 300)
-    throw Object.assign(new Error(`Rumble video API answered ${res.status}`), { status: 502 })
+    throw httpError(`Rumble video API answered ${res.status}`, 502)
   const data = safeJson(res.body)
-  if (!data || typeof data !== 'object')
-    throw Object.assign(new Error('Rumble video not found'), { status: 404 })
+  if (!data || typeof data !== 'object') throw httpError('Rumble video not found', 404)
 
   const streams = []
   const seen = new Set()
   const seenHls = new Set()
-  const addMp4 = (entry, labelHeight = 0) => {
+  const addStream = (entry, labelHeight, isHls) => {
     const url = fixUrl(entry?.url)
     if (!/^https?:\/\//i.test(url)) return
-    const h = Number(entry?.meta?.h) || Number(labelHeight) || Number(data.h) || 480
-    if (seen.has(h)) return
-    seen.add(h)
-    streams.push({
-      id: `${h}p`,
-      label: h >= 2160 ? `${h}p (4K)` : `${h}p`,
-      height: h,
-      codec: 'mp4',
-      url,
-      filename: `${embedId}_${h}p.mp4`,
-      sizeBytes: Number(entry?.meta?.size) || 0
-    })
-  }
-  const addHls = (entry, labelHeight = 0) => {
-    const url = fixUrl(entry?.url)
-    if (!/^https?:\/\//i.test(url)) return
-    const h = Number(entry?.meta?.h) || Number(labelHeight) || Number(data.h) || 720
-    if (seenHls.has(h)) return
-    seenHls.add(h)
-    const id = seen.has(h) ? `${h}p-hls` : `${h}p`
+    const h = Number(entry?.meta?.h) || Number(labelHeight) || Number(data.h) || (isHls ? 720 : 480)
+    if (isHls ? seenHls.has(h) : seen.has(h)) return
+    if (isHls) seenHls.add(h)
+    const id = isHls && seen.has(h) ? `${h}p-hls` : `${h}p`
     seen.add(h)
     streams.push({
       id,
       label: h >= 2160 ? `${h}p (4K)` : `${h}p`,
       height: h,
-      codec: 'mpegts',
+      codec: isHls ? 'mpegts' : 'mp4',
       url,
-      hls: true
+      ...(isHls ? { hls: true } : { filename: `${embedId}_${h}p.mp4`, sizeBytes: Number(entry?.meta?.size) || 0 })
     })
   }
   const uaMp4 = data?.ua?.mp4
   if (uaMp4 && typeof uaMp4 === 'object') {
-    for (const [k, v] of Object.entries(uaMp4)) addMp4(v, Number(k) || 0)
+    for (const [k, v] of Object.entries(uaMp4)) addStream(v, Number(k) || 0, false)
   }
-  if (data?.u?.mp4) addMp4(data.u.mp4, Number(data.h) || 0)
+  if (data?.u?.mp4) addStream(data.u.mp4, Number(data.h) || 0, false)
   const uaHls = data?.ua?.hls
   if (uaHls && typeof uaHls === 'object') {
     for (const [k, v] of Object.entries(uaHls)) {
-      if (k.toLowerCase() === 'auto') continue
-      addHls(v, Number(k) || 0)
+      if (k.toLowerCase() !== 'auto') addStream(v, Number(k) || 0, true)
     }
-    if (!seenHls.size && uaHls.auto) addHls(uaHls.auto, Number(data.h) || 720)
+    if (!seenHls.size && uaHls.auto) addStream(uaHls.auto, Number(data.h) || 720, true)
   }
-  if (!seenHls.size && data?.u?.hls) addHls(data.u.hls, Number(data.h) || 720)
+  if (!seenHls.size && data?.u?.hls) addStream(data.u.hls, Number(data.h) || 720, true)
   streams.sort((a, b) => b.height - a.height)
-  if (!streams.length)
-    throw Object.assign(new Error('No playable streams available for this Rumble video'), {
-      status: 502
-    })
+  if (!streams.length) throw httpError('No playable streams available for this Rumble video', 502)
 
   const subtitles = []
   if (data.cc && typeof data.cc === 'object') {
@@ -583,7 +442,7 @@ export async function resolveRumbleVideo(
 
 async function fetchYoutubeRssItems(creator, fetchBytes, registerThumb, feedBase, timeoutMs) {
   const cid = String(creator?.channelId || '').trim()
-  if (!/^UC[A-Za-z0-9_-]{20,30}$/.test(cid)) return { items: [], err: null }
+  if (!YT_CHAN_RE.test(cid)) return { items: [], err: null }
   const url = `${feedBase}?channel_id=${encodeURIComponent(cid)}`
   let lastErr = null
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -605,8 +464,7 @@ async function fetchYoutubeRssItems(creator, fetchBytes, registerThumb, feedBase
         : { items: [], err: new Error('YouTube feed returned no videos') }
     }
     lastErr = new Error(`YouTube feed answered ${res.status}`)
-    const retryable = res.status === 404 || res.status === 429 || res.status >= 500
-    if (attempt === 0 && retryable) {
+    if (attempt === 0 && (res.status === 404 || res.status === 429 || res.status >= 500)) {
       await new Promise((resolve) => setTimeout(resolve, 180))
       continue
     }
@@ -638,7 +496,7 @@ export async function fetchYoutubeCreatorItems(
       })
       if (yt?.items?.length) return yt.items
     } catch (err) {
-      void err
+      logger.debug('youtube channel fallback failed:', err?.message || err)
     }
   }
   throw rss.err || new Error('Could not load YouTube channel videos')

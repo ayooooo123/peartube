@@ -1,13 +1,10 @@
-// Grayjay-style External Video Watch, Channel & Stream Controller for PearTube.
-// Powers instant video playback (YouTube HD/4K via Virtual Interleaved WebM Range Muxer,
-// plus Odysee, PeerTube, Rumble, SoundCloud, and any ubit-supported video URL),
-// quality switching, chapters, captions, creator channels, and Up Next related videos.
 import { randomBytes } from 'node:crypto'
 import b4a from 'b4a'
 import {
   acquireIdFor,
   buildLibraryMatcher,
   detectSourceFromInput,
+  httpError,
   sha256Hex
 } from './discover-feeds.js'
 import { resolveRumbleVideo } from './discover-channels.js'
@@ -33,15 +30,14 @@ import { enrichRumbleWatch } from './discover-rumble.js'
 import { createYoutubeStoryboardLookup } from './discover-storyboard.js'
 import { createDiscoverYoutube, pickPreferredQuality, qualityLabelFor } from './discover-youtube.js'
 import { createDiscoverChannel } from './discover-video-channel.js'
+import { logger } from '#logger'
 
 const TOKEN_TTL_MS = 4 * 60 * 60 * 1000
 const MAX_STREAM_TOKENS = 128
 const MAX_SUB_TOKENS = 128
 const TOKEN_RE = /^[0-9a-f]{48}$/
-// Upstream Retry-After values the relay passes on with a caption 429: delta-seconds or an HTTP date.
 const RETRY_AFTER = /^(?:\d{1,6}|[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT)$/
 
-// Captions are optional clearnet egress: while a privacy mode is on, a watch reply offers none.
 export function withoutSubtitles(reply) {
   return reply?.subtitles?.length ? { ...reply, subtitles: [] } : reply
 }
@@ -52,6 +48,15 @@ function isPeertubeVideoUrl(rawUrl) {
     return /^\/(?:w|videos\/watch|videos\/embed)\/[A-Za-z0-9_-]{6,64}$/i.test(u.pathname)
   } catch {
     return false
+  }
+}
+
+async function tryAsync(fn, fallback, label) {
+  try {
+    return await fn()
+  } catch (err) {
+    logger.debug(`${label} failed:`, err?.message || err)
+    return fallback
   }
 }
 
@@ -82,6 +87,16 @@ export function createDiscoverVideo({
         if (map.size < max * 0.8) break
       }
     }
+  }
+
+  function lookupToken(map, token) {
+    if (!TOKEN_RE.test(String(token || ''))) return { error: 'not-found', entry: null }
+    const entry = map.get(token)
+    if (!entry || Date.now() - entry.at > TOKEN_TTL_MS) {
+      map.delete(token)
+      return { error: 'expired', entry: null }
+    }
+    return { error: null, entry }
   }
 
   function registerStream(entry) {
@@ -145,38 +160,33 @@ export function createDiscoverVideo({
 
   async function refreshYoutubeVirtualUrls(entry) {
     if (!entry.videoId) return null
+    const fetchUbitFormats = () =>
+      tryAsync(
+        async () =>
+          (await ubitInfo(`https://www.youtube.com/watch?v=${entry.videoId}`, { timeoutMs: 25_000 }))
+            ?.formats || [],
+        [],
+        'youtube ubit format refresh'
+      )
     let fmts = []
-    if (
-      ytDirectFailedAt &&
-      Date.now() - ytDirectFailedAt < 300_000 &&
-      typeof ubitInfo === 'function'
-    ) {
-      fmts =
-        (
-          await ubitInfo(`https://www.youtube.com/watch?v=${entry.videoId}`, {
-            timeoutMs: 25_000
-          }).catch(() => null)
-        )?.formats || []
-    }
+    if (ytDirectFailedAt && Date.now() - ytDirectFailedAt < 300_000 && typeof ubitInfo === 'function')
+      fmts = await fetchUbitFormats()
     if (!fmts.length) {
-      const player = await fetchYoutubeInnerTubePlayer(entry.videoId, fetchBytes, {
-        apiBase: youtubeApiBase,
-        forceRefresh: true,
-        preferSeekable: true
-      }).catch(() => null)
-      if (player?._ytUserAgent && entry.headers) {
+      const player = await tryAsync(
+        () =>
+          fetchYoutubeInnerTubePlayer(entry.videoId, fetchBytes, {
+            apiBase: youtubeApiBase,
+            forceRefresh: true,
+            preferSeekable: true
+          }),
+        null,
+        'youtube innertube refresh'
+      )
+      if (player?._ytUserAgent && entry.headers)
         Object.assign(entry.headers, { 'user-agent': player._ytUserAgent })
-      }
       fmts = player?.streamingData?.adaptiveFormats || []
     }
-    if (!fmts.length && typeof ubitInfo === 'function') {
-      fmts =
-        (
-          await ubitInfo(`https://www.youtube.com/watch?v=${entry.videoId}`, {
-            timeoutMs: 25_000
-          }).catch(() => null)
-        )?.formats || []
-    }
+    if (!fmts.length && typeof ubitInfo === 'function') fmts = await fetchUbitFormats()
     const vf = fmts.find((f) => Number(f?.itag ?? f?.id) === entry.videoItag && f?.url)
     const af = pickPreferredAudio(
       fmts.filter((f) => Number(f?.itag ?? f?.id) === entry.audioItag && f?.url)
@@ -186,26 +196,24 @@ export function createDiscoverVideo({
     return { videoUrl: entry.videoUrl, audioUrl: entry.audioUrl }
   }
 
+  async function loadLibraryMatcher() {
+    const entries = await tryAsync(() => Promise.resolve(getEntries()), [], 'discover getEntries')
+    return buildLibraryMatcher(entries)
+  }
+
   async function watchViaUbit(rawUrl, sourceHint, { quality = '', audioOnly = false } = {}) {
-    if (typeof ubitInfo !== 'function') {
-      throw Object.assign(new Error('External video playback requires ubit on this device'), {
-        status: 503
-      })
-    }
+    if (typeof ubitInfo !== 'function')
+      throw httpError('External video playback requires ubit on this device', 503)
     const info = await ubitInfo(rawUrl, { timeoutMs: 25_000 })
     const qualities = buildUbitQualities(info, registerStream, qualityLabelFor)
     const picked = pickPreferredQuality(qualities, quality, audioOnly)
     const needsAudio = sourceHint === 'youtube' && (audioOnly || quality === 'audio')
     if (!picked || (needsAudio && picked.id !== 'audio'))
-      throw Object.assign(
-        new Error(`No direct playable video streams found for ${info?.site || 'this page'}`),
-        { status: 502 }
-      )
+      throw httpError(`No direct playable video streams found for ${info?.site || 'this page'}`, 502)
     const src = sourceHint || String(info.site || 'web').toLowerCase()
     const webpageUrl = String(info.webpageURL || rawUrl)
     const acquireId = acquireIdFor(src, webpageUrl)
-    const entries = await Promise.resolve(getEntries()).catch(() => [])
-    const inLib = buildLibraryMatcher(entries)
+    const inLib = await loadLibraryMatcher()
     const chapters =
       Array.isArray(info.chapters) && info.chapters.length
         ? info.chapters.map((c) => ({
@@ -280,12 +288,8 @@ export function createDiscoverVideo({
   async function finalizeDirectWatch(raw, { quality = '', audioOnly = false } = {}) {
     const qualities = buildDirectQualities(raw.streams, registerStream)
     const picked = pickPreferredQuality(qualities, quality, audioOnly)
-    if (!picked)
-      throw Object.assign(new Error('No playable streams available for this video'), {
-        status: 502
-      })
-    const entries = await Promise.resolve(getEntries()).catch(() => [])
-    const inLib = buildLibraryMatcher(entries)
+    if (!picked) throw httpError('No playable streams available for this video', 502)
+    const inLib = await loadLibraryMatcher()
     const acquireId = acquireIdFor(raw.source, raw.webpageUrl)
     return {
       id: raw.id,
@@ -320,7 +324,7 @@ export function createDiscoverVideo({
 
   async function watch(payload = {}) {
     const rawUrl = String(payload.url || '').trim()
-    if (!rawUrl) throw Object.assign(new Error('url is required'), { status: 400 })
+    if (!rawUrl) throw httpError('url is required', 400)
     const opts = {
       quality: String(payload.quality || '').trim(),
       audioOnly: Boolean(payload.audioOnly)
@@ -328,10 +332,9 @@ export function createDiscoverVideo({
     const detected = detectSourceFromInput(rawUrl)
     const source = String(payload.source || detected?.source || '').toLowerCase()
     if (source === 'youtube' || extractYoutubeVideoId(rawUrl)) {
-      // Chapter frames come in a separate, later request so the watch reply never waits for them.
       if (payload.storyboardOnly) return { storyboard: await youtubeStoryboard(rawUrl) }
       if (typeof ubitInfo === 'function' && Date.now() - ytDirectFailedAt < 300_000) {
-        const viaUbit = await watchViaUbit(rawUrl, 'youtube', opts).catch(() => null)
+        const viaUbit = await tryAsync(() => watchViaUbit(rawUrl, 'youtube', opts), null, 'youtube ubit watch')
         if (viaUbit) return viaUbit
         ytDirectFailedAt = 0
       }
@@ -339,7 +342,7 @@ export function createDiscoverVideo({
         return await watchYoutube(rawUrl, opts)
       } catch (err) {
         if (typeof ubitInfo === 'function') {
-          const viaUbit = await watchViaUbit(rawUrl, 'youtube', opts).catch(() => null)
+          const viaUbit = await tryAsync(() => watchViaUbit(rawUrl, 'youtube', opts), null, 'youtube ubit fallback')
           if (viaUbit) {
             ytDirectFailedAt = Date.now()
             return viaUbit
@@ -351,50 +354,57 @@ export function createDiscoverVideo({
     if (source === 'rumble' || /rumble\.com/i.test(rawUrl)) {
       const customOrigin = rumbleSiteOrigin !== 'https://rumble.com'
       if (!customOrigin && typeof ubitInfo === 'function') {
-        // Fall back to the direct Rumble resolver if ubit fails.
-        const viaUbit = await watchViaUbit(rawUrl, 'rumble', opts).catch(() => null)
+        const viaUbit = await tryAsync(() => watchViaUbit(rawUrl, 'rumble', opts), null, 'rumble ubit watch')
         if (viaUbit) return viaUbit
       }
       try {
-        const raw = await resolveRumbleVideo(rawUrl, fetchBytes, { siteOrigin: rumbleSiteOrigin })
-        return finalizeDirectWatch(raw, opts)
+        return finalizeDirectWatch(
+          await resolveRumbleVideo(rawUrl, fetchBytes, { siteOrigin: rumbleSiteOrigin }),
+          opts
+        )
       } catch (err) {
         if (customOrigin && typeof ubitInfo === 'function')
           return watchViaUbit(rawUrl, 'rumble', opts)
         throw err
       }
     }
-    if (source === 'odysee' || /odysee\.com|lbry\.tv/i.test(rawUrl)) {
-      const raw = await resolveOdyseeVideo(rawUrl, fetchBytes, registerThumb, {
-        apiBase: odyseeApiBase
-      })
-      return finalizeDirectWatch(raw, opts)
-    }
-    if (source === 'peertube' || isPeertubeVideoUrl(rawUrl)) {
-      const raw = await resolvePeertubeVideo(rawUrl, fetchBytes, registerThumb)
-      return finalizeDirectWatch(raw, opts)
-    }
+    if (source === 'odysee' || /odysee\.com|lbry\.tv/i.test(rawUrl))
+      return finalizeDirectWatch(
+        await resolveOdyseeVideo(rawUrl, fetchBytes, registerThumb, { apiBase: odyseeApiBase }),
+        opts
+      )
+    if (source === 'peertube' || isPeertubeVideoUrl(rawUrl))
+      return finalizeDirectWatch(await resolvePeertubeVideo(rawUrl, fetchBytes, registerThumb), opts)
     return watchViaUbit(rawUrl, source || 'web', opts)
   }
 
-  async function serveStream(token, req, res, cors = {}) {
-    if (!TOKEN_RE.test(String(token || ''))) {
-      res.writeHead(404, { ...cors, 'content-type': 'application/json' })
-      res.end(JSON.stringify({ error: 'Stream not found' }))
-      return
+  async function serveSession(entry, createSession, req, res, cors) {
+    try {
+      if (!entry.sessionPromise) entry.sessionPromise = createSession()
+      const session = await entry.sessionPromise
+      return session.serve(req, res, cors)
+    } catch (err) {
+      entry.sessionPromise = null
+      if (!res.headersSent && !res.destroyed) {
+        res.writeHead(Number(err?.status) || 502, { ...cors, 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: String(err?.message || err) }))
+      }
     }
-    const entry = streamTokens.get(token)
-    if (!entry || Date.now() - entry.at > TOKEN_TTL_MS) {
-      streamTokens.delete(token)
+  }
+
+  async function serveStream(token, req, res, cors = {}) {
+    const { error, entry } = lookupToken(streamTokens, token)
+    if (error) {
       res.writeHead(404, { ...cors, 'content-type': 'application/json' })
-      res.end(JSON.stringify({ error: 'Stream expired' }))
+      res.end(JSON.stringify({ error: error === 'not-found' ? 'Stream not found' : 'Stream expired' }))
       return
     }
     entry.at = Date.now()
     if (entry.kind === 'virtual-webm') {
-      try {
-        if (!entry.sessionPromise) {
-          entry.sessionPromise = createVirtualWebmSession({
+      return serveSession(
+        entry,
+        () =>
+          createVirtualWebmSession({
             videoUrl: entry.videoUrl,
             videoSize: entry.videoSize,
             videoIndexEnd: entry.videoIndexEnd,
@@ -405,38 +415,25 @@ export function createDiscoverVideo({
             headers: entry.headers,
             allowPrivate: allowPrivateUrls,
             onRefresh: entry.videoId ? () => refreshYoutubeVirtualUrls(entry) : null
-          })
-        }
-        const session = await entry.sessionPromise
-        return session.serve(req, res, cors)
-      } catch (err) {
-        entry.sessionPromise = null
-        if (!res.headersSent && !res.destroyed) {
-          res.writeHead(Number(err?.status) || 502, { ...cors, 'content-type': 'application/json' })
-          res.end(JSON.stringify({ error: String(err?.message || err) }))
-        }
-        return
-      }
+          }),
+        req,
+        res,
+        cors
+      )
     }
     if (entry.kind === 'hls-ts') {
-      try {
-        if (!entry.sessionPromise) {
-          entry.sessionPromise = createHlsTsSession({
+      return serveSession(
+        entry,
+        () =>
+          createHlsTsSession({
             playlistUrl: entry.playlistUrl,
             headers: entry.headers,
             allowPrivate: allowPrivateUrls
-          })
-        }
-        const session = await entry.sessionPromise
-        return session.serve(req, res, cors)
-      } catch (err) {
-        entry.sessionPromise = null
-        if (!res.headersSent && !res.destroyed) {
-          res.writeHead(Number(err?.status) || 502, { ...cors, 'content-type': 'application/json' })
-          res.end(JSON.stringify({ error: String(err?.message || err) }))
-        }
-        return
-      }
+          }),
+        req,
+        res,
+        cors
+      )
     }
     if (!entry.agent) entry.agent = createGuardedHttpsAgent(allowPrivateUrls)
     return serveHttpProxiedStream({
@@ -450,21 +447,14 @@ export function createDiscoverVideo({
   }
 
   async function serveSubtitle(token, req, res, cors = {}) {
-    if (!TOKEN_RE.test(String(token || ''))) {
-      res.writeHead(404, cors)
-      res.end()
-      return
-    }
-    const entry = subTokens.get(token)
-    if (!entry || Date.now() - entry.at > TOKEN_TTL_MS) {
-      subTokens.delete(token)
+    const { entry } = lookupToken(subTokens, token)
+    if (!entry) {
       res.writeHead(404, cors)
       res.end()
       return
     }
     try {
       const r = await fetchBytes(entry.url, { timeoutMs: 10_000, maxBytes: 2 * 1024 * 1024 })
-      // A rate limit is not a missing track: the player keeps playing and asks again later.
       if (r.status === 429) {
         const retryAfter = String(r.headers?.['retry-after'] || '').trim()
         res.writeHead(
@@ -494,10 +484,8 @@ export function createDiscoverVideo({
   }
 
   function describeStreamToken(token) {
-    if (!TOKEN_RE.test(String(token || ''))) return null
-    const entry = streamTokens.get(token)
-    if (!entry || Date.now() - entry.at > TOKEN_TTL_MS) return null
-    return describeStreamEntry(entry, token)
+    const { entry } = lookupToken(streamTokens, token)
+    return entry ? describeStreamEntry(entry, token) : null
   }
 
   return { watch, channel, serveStream, serveSubtitle, describeStreamToken }

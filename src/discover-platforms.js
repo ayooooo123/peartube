@@ -1,10 +1,17 @@
-// Multi-platform video extractors & search helpers for PearTube's Grayjay-style Discover client:
-//   - YouTube InnerTube player (adaptive WebM + progressive MP4 + captions) & next (related, avatar, chapters)
-//   - Odysee (Lighthouse search, LBRY resolve & channel claim_search, direct MP4)
-//   - PeerTube (SepiaSearch federated search, instance video & channel APIs, multi-quality MP4)
-import { acquireIdFor, asText, sha256Hex } from './discover-feeds.js'
+import {
+  YT_VIDEO_ID,
+  acquireIdFor,
+  fixUrl,
+  httpError,
+  parseClockToSec,
+  parseYoutubeLockup,
+  safeJson,
+  sha256Hex,
+  textRuns
+} from './discover-feeds.js'
 import { buildRangeRequestTarget } from './discover-formats.js'
 import { BROWSER_UA } from './external/http-client.js'
+import { logger } from '#logger'
 
 export const YT_VISIONOS_UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15'
@@ -58,9 +65,7 @@ const YT_SEEKABLE_CLIENTS = [YT_VISIONOS_CLIENT, ...YT_INNERTUBE_CLIENTS]
 const YT_VISITOR_TTL_MS = 6 * 60 * 60 * 1000
 const YT_PLAYER_CACHE_TTL_MS = 60_000
 const YT_PLAYER_CACHE_MAX = 16
-// googlevideo refuses (HTTP 403) every range past about one minute of media in replies
-// minted for a flagged visitor. A playback mint reads 1 KiB at 90 s to find out, and then
-// mints again with up to 3 fresh visitors.
+// googlevideo refuses (403) ranges past ~1 min for flagged visitors; playback mints probe 1 KiB at 90 s.
 const YT_LATE_PROBE_MS = 90_000
 const YT_LATE_PROBE_BYTES = 1024
 const YT_LATE_PROBE_TIMEOUT_MS = 5_000
@@ -79,17 +84,16 @@ const YT_ID_RE = /(?:[?&]v=|youtu\.be\/|youtube\.com\/(?:shorts|embed|live)\/)([
 
 export function extractYoutubeVideoId(rawUrl) {
   const s = String(rawUrl || '').trim()
-  if (/^[A-Za-z0-9_-]{11}$/.test(s)) return s
+  if (YT_VIDEO_ID.test(s)) return s
   const m = YT_ID_RE.exec(s)
   return m ? m[1] : ''
 }
 
-function safeJson(body) {
-  try {
-    return JSON.parse(asText(body))
-  } catch {
-    return null
-  }
+export async function fetchJsonOk(fetchBytes, url, label, { timeoutMs = TIMEOUT_MS, maxBytes = 2 * 1024 * 1024 } = {}) {
+  const res = await fetchBytes(url, { timeoutMs, maxBytes, headers: { accept: 'application/json' } })
+  if (res.status < 200 || res.status >= 300)
+    throw httpError(`${label} answered ${res.status}`, 502)
+  return safeJson(res.body)
 }
 
 export function extractChaptersFromDescription(description, durationSec = 0) {
@@ -120,11 +124,7 @@ export function extractChaptersFromDescription(description, durationSec = 0) {
     let endSec = null
     if (idx + 1 < dedup.length) endSec = dedup[idx + 1].startSec
     else if (durationSec > ch.startSec) endSec = durationSec
-    return {
-      title: ch.title,
-      startSec: ch.startSec,
-      endSec
-    }
+    return { title: ch.title, startSec: ch.startSec, endSec }
   })
 }
 
@@ -137,14 +137,11 @@ function hasPlayableYoutubeUrl(data) {
 
 async function fetchYoutubeVisitorId(cleanBase, fetchBytes) {
   const endpoint = `${cleanBase}/youtubei/v1/visitor_id?prettyPrint=false`
-  const payload = JSON.stringify({
-    context: { client: YT_VISIONOS_CLIENT.client }
-  })
   let res
   try {
     res = await fetchBytes(endpoint, {
       method: 'POST',
-      body: payload,
+      body: JSON.stringify({ context: { client: YT_VISIONOS_CLIENT.client } }),
       timeoutMs: 10_000,
       maxBytes: 256 * 1024,
       headers: {
@@ -158,8 +155,7 @@ async function fetchYoutubeVisitorId(cleanBase, fetchBytes) {
     return ''
   }
   if (!res || res.status < 200 || res.status >= 300) return ''
-  const data = safeJson(res.body)
-  return String(data?.responseContext?.visitorData || '').trim()
+  return String(safeJson(res.body)?.responseContext?.visitorData || '').trim()
 }
 
 async function tryYoutubePlayerLadder({
@@ -171,47 +167,43 @@ async function tryYoutubePlayerLadder({
   requireStreams,
   acceptStreams
 }) {
-  // Keep visitor updates in memory until a client succeeds so a failed attempt
-  // or failed retry never overwrites the cached visitor.
   let activeVisitor = initialVisitor
   let lastErr = null
   for (const profile of clients) {
     const client = activeVisitor
       ? { ...profile.client, visitorData: activeVisitor }
       : profile.client
-    const payload = JSON.stringify({
-      videoId,
-      contentCheckOk: true,
-      racyCheckOk: true,
-      context: { client }
-    })
-    const headers = {
-      'content-type': 'application/json',
-      'user-agent': profile.ua,
-      'x-youtube-client-name': profile.nameId,
-      'x-youtube-client-version': profile.client.clientVersion,
-      ...(activeVisitor ? { 'x-goog-visitor-id': activeVisitor } : {})
-    }
     let res
     try {
       res = await fetchBytes(endpoint, {
         method: 'POST',
-        body: payload,
+        body: JSON.stringify({
+          videoId,
+          contentCheckOk: true,
+          racyCheckOk: true,
+          context: { client }
+        }),
         timeoutMs: TIMEOUT_MS,
         maxBytes: 4 * 1024 * 1024,
-        headers
+        headers: {
+          'content-type': 'application/json',
+          'user-agent': profile.ua,
+          'x-youtube-client-name': profile.nameId,
+          'x-youtube-client-version': profile.client.clientVersion,
+          ...(activeVisitor ? { 'x-goog-visitor-id': activeVisitor } : {})
+        }
       })
     } catch (err) {
       lastErr = err
       continue
     }
     if (res.status < 200 || res.status >= 300) {
-      lastErr = Object.assign(new Error(`YouTube player answered ${res.status}`), { status: 502 })
+      lastErr = httpError(`YouTube player answered ${res.status}`, 502)
       continue
     }
     const data = safeJson(res.body)
     if (!data) {
-      lastErr = Object.assign(new Error('YouTube returned invalid JSON'), { status: 502 })
+      lastErr = httpError('YouTube returned invalid JSON', 502)
       continue
     }
     const nextVisitor = String(data?.responseContext?.visitorData || '').trim()
@@ -219,32 +211,18 @@ async function tryYoutubePlayerLadder({
     const pStatus = data?.playabilityStatus?.status
     if (pStatus && pStatus !== 'OK') {
       const reason = String(data?.playabilityStatus?.reason || pStatus).slice(0, 180)
-      lastErr = Object.assign(new Error(`YouTube video unavailable: ${reason}`), { status: 403 })
+      lastErr = httpError(`YouTube video unavailable: ${reason}`, 403)
       continue
     }
     if (requireStreams && !acceptStreams(data)) {
-      lastErr = Object.assign(
-        new Error('No playable stream formats found for this YouTube video'),
-        { status: 502 }
-      )
+      lastErr = httpError('No playable stream formats found for this YouTube video', 502)
       continue
     }
-    return {
-      ok: true,
-      result: { ...data, _ytUserAgent: profile.ua },
-      visitor: activeVisitor
-    }
+    return { ok: true, result: { ...data, _ytUserAgent: profile.ua }, visitor: activeVisitor }
   }
-  return {
-    ok: false,
-    err: lastErr || Object.assign(new Error('YouTube player unavailable'), { status: 502 })
-  }
+  return { ok: false, err: lastErr || httpError('YouTube player unavailable', 502) }
 }
 
-// True only when googlevideo refuses 1 KiB of the reply at 90 s (the last KiB of shorter
-// media) with 403. Every URL of one reply has the same cut, so one sized format is enough;
-// audio comes first because its bytes follow media time closely. A reply without a sized
-// googlevideo format, or a probe without an answer, keeps the reply.
 async function lateRangeRefused(data, fetchBytes) {
   const sd = data?.streamingData || {}
   const listedMs = Number(data?.videoDetails?.lengthSeconds) * 1000
@@ -279,7 +257,6 @@ async function lateRangeRefused(data, fetchBytes) {
     })
     return res.status === 403
   } catch {
-    // A probe without an answer says nothing about the visitor.
     return false
   }
 }
@@ -318,36 +295,27 @@ export async function fetchYoutubeInnerTubePlayer(
       ? await fetchYoutubeVisitorId(cleanBase, fetchBytes)
       : savedVisitor
 
-  let outcome = await tryYoutubePlayerLadder({
-    endpoint,
-    videoId,
-    fetchBytes,
-    clients,
-    initialVisitor,
-    requireStreams,
-    acceptStreams
-  })
+  const ladder = (visitor) =>
+    tryYoutubePlayerLadder({
+      endpoint,
+      videoId,
+      fetchBytes,
+      clients,
+      initialVisitor: visitor,
+      requireStreams,
+      acceptStreams
+    })
+
+  let outcome = await ladder(initialVisitor)
   if (!outcome.ok && preferSeekable && savedVisitor) {
-    // Hold the fresh visitor in memory only; persist it only if the retry succeeds,
-    // otherwise keep the cached visitor and restore the first error.
     const freshVisitor = await fetchYoutubeVisitorId(cleanBase, fetchBytes)
     if (freshVisitor) {
-      const retry = await tryYoutubePlayerLadder({
-        endpoint,
-        videoId,
-        fetchBytes,
-        clients,
-        initialVisitor: freshVisitor,
-        requireStreams,
-        acceptStreams
-      })
+      const retry = await ladder(freshVisitor)
       if (retry.ok) outcome = retry
     }
   }
   if (!outcome.ok) throw outcome.err
 
-  // A playback mint keeps a visitor, and caches its reply, only when googlevideo serves the
-  // reply past the one-minute cut.
   let refused = preferSeekable && (await lateRangeRefused(outcome.result, fetchBytes))
   if (refused) {
     cachedYtVisitorData = ''
@@ -356,15 +324,7 @@ export async function fetchYoutubeInnerTubePlayer(
   for (let tries = 0; refused && tries < YT_FRESH_VISITOR_TRIES; tries++) {
     const freshVisitor = await fetchYoutubeVisitorId(cleanBase, fetchBytes)
     if (!freshVisitor) break
-    const retry = await tryYoutubePlayerLadder({
-      endpoint,
-      videoId,
-      fetchBytes,
-      clients,
-      initialVisitor: freshVisitor,
-      requireStreams,
-      acceptStreams
-    })
+    const retry = await ladder(freshVisitor)
     if (!retry.ok) break
     outcome = retry
     refused = await lateRangeRefused(outcome.result, fetchBytes)
@@ -375,11 +335,7 @@ export async function fetchYoutubeInnerTubePlayer(
     cachedYtVisitorAt = Date.now()
   }
   if (hasPlayableYoutubeUrl(outcome.result) && !refused) {
-    ytPlayerCache.set(cacheKey, {
-      at: Date.now(),
-      data: outcome.result,
-      seekable: preferSeekable
-    })
+    ytPlayerCache.set(cacheKey, { at: Date.now(), data: outcome.result, seekable: preferSeekable })
     while (ytPlayerCache.size > YT_PLAYER_CACHE_MAX) {
       ytPlayerCache.delete(ytPlayerCache.keys().next().value)
     }
@@ -387,26 +343,9 @@ export async function fetchYoutubeInnerTubePlayer(
   return outcome.result
 }
 
-function textRuns(node) {
-  if (!node) return ''
-  if (typeof node.simpleText === 'string') return node.simpleText
-  if (Array.isArray(node.runs)) return node.runs.map((r) => r?.text || '').join('')
-  return ''
-}
-
-function parseClockToSec(raw) {
-  const parts = String(raw || '')
-    .trim()
-    .split(':')
-    .map(Number)
-  if (parts.length < 2 || parts.length > 3 || parts.some((n) => !Number.isFinite(n) || n < 0))
-    return null
-  return parts.reduce((acc, n) => acc * 60 + n, 0)
-}
-
 function parseCompactVideoRenderer(v, registerThumb) {
   const videoId = String(v?.videoId || '').trim()
-  if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) return null
+  if (!YT_VIDEO_ID.test(videoId)) return null
   const title = textRuns(v.title).trim().slice(0, 300) || videoId
   const author = (textRuns(v.longBylineText) || textRuns(v.shortBylineText) || 'YouTube')
     .trim()
@@ -416,8 +355,9 @@ function parseCompactVideoRenderer(v, registerThumb) {
     v?.shortBylineText?.runs?.[0]?.navigationEndpoint?.browseEndpoint?.browseId ||
     ''
   const thumbList = v?.thumbnail?.thumbnails || []
-  const rawThumb =
+  const rawThumb = fixUrl(
     thumbList[thumbList.length - 1]?.url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`
+  )
   const url = `https://www.youtube.com/watch?v=${videoId}`
   return {
     id: `youtube:${videoId}`,
@@ -431,59 +371,6 @@ function parseCompactVideoRenderer(v, registerThumb) {
     url,
     thumbnail: registerThumb ? registerThumb(rawThumb) : '',
     duration: parseClockToSec(textRuns(v.lengthText)),
-    publishedAt: 0,
-    acquireId: acquireIdFor('youtube', url),
-    audioOnly: false,
-    music: null,
-    inLibrary: false
-  }
-}
-
-function parseLockupViewModel(lm, registerThumb) {
-  if (!lm || (lm.contentType && lm.contentType !== 'LOCKUP_CONTENT_TYPE_VIDEO')) return null
-  const videoId = String(lm.contentId || '').trim()
-  if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) return null
-  const meta = lm.metadata?.lockupMetadataViewModel
-  const title =
-    String(meta?.title?.content || '')
-      .trim()
-      .slice(0, 300) || videoId
-  const rows = meta?.metadata?.contentMetadataViewModel?.metadataRows || []
-  const author = String(rows[0]?.metadataParts?.[0]?.text?.content || 'YouTube')
-    .trim()
-    .slice(0, 120)
-  const sources = lm.contentImage?.thumbnailViewModel?.image?.sources || []
-  const rawThumb =
-    sources[sources.length - 1]?.url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`
-  const overlays = lm.contentImage?.thumbnailViewModel?.overlays || []
-  let durText = ''
-  for (const ov of overlays) {
-    const badges =
-      ov?.thumbnailBottomOverlayViewModel?.badges ||
-      ov?.thumbnailOverlayBadgeViewModel?.thumbnailBadges ||
-      []
-    for (const b of badges) {
-      const t = String(b?.thumbnailBadgeViewModel?.text || '').trim()
-      if (/^\d{1,2}:\d{2}(:\d{2})?$/.test(t)) {
-        durText = t
-        break
-      }
-    }
-    if (durText) break
-  }
-  const url = `https://www.youtube.com/watch?v=${videoId}`
-  return {
-    id: `youtube:${videoId}`,
-    source: 'youtube',
-    kind: 'video',
-    itemId: videoId,
-    title,
-    creatorId: '',
-    creatorName: author,
-    creatorUrl: url,
-    url,
-    thumbnail: registerThumb ? registerThumb(rawThumb) : '',
-    duration: parseClockToSec(durText),
     publishedAt: 0,
     acquireId: acquireIdFor('youtube', url),
     audioOnly: false,
@@ -522,8 +409,7 @@ export async function fetchYoutubeNextMeta(
     if (res.status < 200 || res.status >= 300) return out
     const data = safeJson(res.body)
     const twoCol = data?.contents?.twoColumnWatchNextResults
-    const primList = twoCol?.results?.results?.contents || []
-    for (const block of primList) {
+    for (const block of twoCol?.results?.results?.contents || []) {
       const owner = block?.videoSecondaryInfoRenderer?.owner?.videoOwnerRenderer
       if (!owner) continue
       const thumbs = owner?.thumbnail?.thumbnails || []
@@ -531,29 +417,27 @@ export async function fetchYoutubeNextMeta(
       out.subscriberText = textRuns(owner?.subscriberCountText).trim()
       break
     }
-    const secList = twoCol?.secondaryResults?.secondaryResults?.results || []
     const seen = new Set([videoId])
-    for (const entry of secList) {
+    for (const entry of twoCol?.secondaryResults?.secondaryResults?.results || []) {
       const item =
         parseCompactVideoRenderer(entry?.compactVideoRenderer, registerThumb) ||
-        parseLockupViewModel(entry?.lockupViewModel, registerThumb)
+        parseYoutubeLockup(entry?.lockupViewModel, registerThumb)
       if (!item || seen.has(item.itemId)) continue
       seen.add(item.itemId)
       out.related.push(item)
       if (out.related.length >= 16) break
     }
   } catch (err) {
-    void err
+    logger.debug('youtube next metadata fetch failed:', err?.message || err)
   }
   return out
 }
 
-// --- Odysee (LBRY) ---
 const ODYSEE_SEARCH_BASE = 'https://lighthouse.odysee.tv/search'
 const ODYSEE_API_BASE = 'https://api.na-backend.odysee.com/api/v1/proxy'
 const ODYSEE_SITE = 'https://odysee.com'
 
-async function odyseeRpc(method, params, fetchBytes, apiBase = ODYSEE_API_BASE) {
+export async function odyseeRpc(method, params, fetchBytes, apiBase = ODYSEE_API_BASE) {
   const res = await fetchBytes(`${apiBase}?m=${encodeURIComponent(method)}`, {
     method: 'POST',
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
@@ -561,13 +445,10 @@ async function odyseeRpc(method, params, fetchBytes, apiBase = ODYSEE_API_BASE) 
     maxBytes: 3 * 1024 * 1024,
     headers: { 'content-type': 'application/json', accept: 'application/json' }
   })
-  if (res.status < 200 || res.status >= 300) {
-    throw Object.assign(new Error(`Odysee API answered ${res.status}`), { status: 502 })
-  }
+  if (res.status < 200 || res.status >= 300)
+    throw httpError(`Odysee API answered ${res.status}`, 502)
   const data = safeJson(res.body)
-  if (!data || data.error) {
-    throw Object.assign(new Error(data?.error?.message || 'Odysee API error'), { status: 502 })
-  }
+  if (!data || data.error) throw httpError(data?.error?.message || 'Odysee API error', 502)
   return data.result
 }
 
@@ -619,24 +500,12 @@ export async function searchOdysee(
   { limit = 12, searchBase = ODYSEE_SEARCH_BASE, apiBase = ODYSEE_API_BASE } = {}
 ) {
   const url = `${searchBase}?s=${encodeURIComponent(query)}&size=${Math.min(20, Math.max(1, limit))}&from=0&claimType=file&mediaType=video`
-  const res = await fetchBytes(url, {
-    timeoutMs: TIMEOUT_MS,
-    maxBytes: 1024 * 1024,
-    headers: { accept: 'application/json' }
-  })
-  if (res.status < 200 || res.status >= 300)
-    throw Object.assign(new Error(`Odysee search answered ${res.status}`), { status: 502 })
-  const hits = safeJson(res.body)
+  const hits = await fetchJsonOk(fetchBytes, url, 'Odysee search', { maxBytes: 1024 * 1024 })
   if (!Array.isArray(hits) || !hits.length) return []
   const uris = hits.filter((h) => h?.name && h?.claimId).map((h) => `lbry://${h.name}#${h.claimId}`)
   if (!uris.length) return []
   const resolved = await odyseeRpc('resolve', { urls: uris }, fetchBytes, apiBase)
-  const items = []
-  for (const uri of uris) {
-    const item = odyseeClaimToItem(resolved?.[uri], registerThumb)
-    if (item) items.push(item)
-  }
-  return items
+  return uris.map((uri) => odyseeClaimToItem(resolved?.[uri], registerThumb)).filter(Boolean)
 }
 
 export function odyseeUrlToLbryUri(rawUrl) {
@@ -653,12 +522,11 @@ export async function resolveOdyseeCreator(
   { apiBase = ODYSEE_API_BASE, siteOrigin = ODYSEE_SITE } = {}
 ) {
   const lbryUri = odyseeUrlToLbryUri(rawUrl)
-  if (!lbryUri) throw Object.assign(new Error('Invalid Odysee channel URL'), { status: 400 })
+  if (!lbryUri) throw httpError('Invalid Odysee channel URL', 400)
   const resolved = await odyseeRpc('resolve', { urls: [lbryUri] }, fetchBytes, apiBase)
   const first = Object.values(resolved || {})[0]
   const ch = first?.value_type === 'channel' ? first : first?.signing_channel
-  if (!ch?.claim_id)
-    throw Object.assign(new Error('Could not resolve Odysee channel'), { status: 400 })
+  if (!ch?.claim_id) throw httpError('Could not resolve Odysee channel', 400)
   const handle = String(ch.name || '').trim()
   const val = ch.value || {}
   return {
@@ -708,11 +576,10 @@ export async function resolveOdyseeVideo(
   { apiBase = ODYSEE_API_BASE, siteOrigin = ODYSEE_SITE } = {}
 ) {
   const lbryUri = odyseeUrlToLbryUri(rawUrl)
-  if (!lbryUri) throw Object.assign(new Error('Invalid Odysee video URL'), { status: 400 })
+  if (!lbryUri) throw httpError('Invalid Odysee video URL', 400)
   const resolved = await odyseeRpc('resolve', { urls: [lbryUri] }, fetchBytes, apiBase)
   const claim = Object.values(resolved || {})[0]
-  if (!claim?.claim_id || !claim?.name)
-    throw Object.assign(new Error('Odysee video not found'), { status: 404 })
+  if (!claim?.claim_id || !claim?.name) throw httpError('Odysee video not found', 404)
   const val = claim.value || {}
   const ch = claim.signing_channel || null
   const chId = String(ch?.claim_id || '').trim()
@@ -723,6 +590,17 @@ export async function resolveOdyseeVideo(
   const dur = Number(val?.video?.duration ?? val?.audio?.duration)
   const relSec = Number(val?.release_time || claim?.timestamp || 0)
   const streamUrl = `https://player.odycdn.com/api/v3/streams/free/${encodeURIComponent(claim.name)}/${claim.claim_id}/stream.mp4`
+  let related = []
+  if (chId) {
+    try {
+      related = await fetchOdyseeChannelItems({ channelId: chId }, fetchBytes, registerThumb, {
+        limit: 10,
+        apiBase
+      })
+    } catch (err) {
+      logger.debug('odysee related fetch failed:', err?.message || err)
+    }
+  }
   return {
     id: `odysee:${claim.claim_id}`,
     source: 'odysee',
@@ -760,16 +638,10 @@ export async function resolveOdyseeVideo(
     ],
     chapters: extractChaptersFromDescription(val.description, Number.isFinite(dur) ? dur : 0),
     subtitles: [],
-    related: chId
-      ? await fetchOdyseeChannelItems({ channelId: chId }, fetchBytes, registerThumb, {
-          limit: 10,
-          apiBase
-        }).catch(() => [])
-      : []
+    related
   }
 }
 
-// --- PeerTube (Federated + SepiaSearch) ---
 const SEPIA_SEARCH_BASE = 'https://sepiasearch.org/api/v1/search/videos'
 
 function peertubeVideoToItem(v, registerThumb, fallbackOrigin = '') {
@@ -822,14 +694,7 @@ export async function searchPeertube(
   { limit = 12, searchBase = SEPIA_SEARCH_BASE } = {}
 ) {
   const url = `${searchBase}?search=${encodeURIComponent(query)}&count=${Math.min(20, Math.max(1, limit))}&sort=-match`
-  const res = await fetchBytes(url, {
-    timeoutMs: TIMEOUT_MS,
-    maxBytes: 2 * 1024 * 1024,
-    headers: { accept: 'application/json' }
-  })
-  if (res.status < 200 || res.status >= 300)
-    throw Object.assign(new Error(`PeerTube search answered ${res.status}`), { status: 502 })
-  const data = safeJson(res.body)
+  const data = await fetchJsonOk(fetchBytes, url, 'PeerTube search')
   const rows = Array.isArray(data?.data) ? data.data : []
   return rows.map((v) => peertubeVideoToItem(v, registerThumb)).filter(Boolean)
 }
@@ -844,19 +709,14 @@ export async function resolvePeertubeCreator(rawUrl, fetchBytes) {
   else if (acctM) kind = 'accounts'
   const slug = chanM?.[1] || acctM?.[1] || ''
   if (!kind || !slug)
-    throw Object.assign(
-      new Error('Use a PeerTube channel link like https://instance.example/c/<channel>'),
-      { status: 400 }
-    )
-  const res = await fetchBytes(`${origin}/api/v1/${kind}/${encodeURIComponent(slug)}`, {
-    timeoutMs: TIMEOUT_MS,
-    maxBytes: 1024 * 1024,
-    headers: { accept: 'application/json' }
-  })
-  if (res.status < 200 || res.status >= 300)
-    throw Object.assign(new Error(`PeerTube instance answered ${res.status}`), { status: 502 })
-  const data = safeJson(res.body)
-  if (!data?.name) throw Object.assign(new Error('PeerTube channel not found'), { status: 404 })
+    throw httpError('Use a PeerTube channel link like https://instance.example/c/<channel>', 400)
+  const data = await fetchJsonOk(
+    fetchBytes,
+    `${origin}/api/v1/${kind}/${encodeURIComponent(slug)}`,
+    'PeerTube instance',
+    { maxBytes: 1024 * 1024 }
+  )
+  if (!data?.name) throw httpError('PeerTube channel not found', 404)
   const avatarPath = data?.avatars?.[0]?.path || data?.avatar?.path || ''
   const bannerPath = data?.banners?.[0]?.path || ''
   return {
@@ -891,17 +751,11 @@ export async function fetchPeertubeChannelItems(
     parts.length >= 3
       ? parts.slice(2).join('/')
       : creator.handle || u.pathname.split('/').filter(Boolean).pop() || ''
-  const res = await fetchBytes(
+  const data = await fetchJsonOk(
+    fetchBytes,
     `${origin}/api/v1/${kind}/${encodeURIComponent(slug)}/videos?count=${Math.min(25, Math.max(1, limit))}&sort=-publishedAt`,
-    {
-      timeoutMs: TIMEOUT_MS,
-      maxBytes: 2 * 1024 * 1024,
-      headers: { accept: 'application/json' }
-    }
+    'PeerTube channel feed'
   )
-  if (res.status < 200 || res.status >= 300)
-    throw Object.assign(new Error(`PeerTube channel feed answered ${res.status}`), { status: 502 })
-  const data = safeJson(res.body)
   const rows = Array.isArray(data?.data) ? data.data : []
   return rows.map((v) => peertubeVideoToItem(v, registerThumb, origin)).filter(Boolean)
 }
@@ -910,16 +764,13 @@ export async function resolvePeertubeVideo(rawUrl, fetchBytes, registerThumb) {
   const u = new URL(rawUrl)
   const origin = u.origin
   const m = /^\/(?:w|videos\/watch|videos\/embed)\/([^/?#]+)/i.exec(u.pathname)
-  if (!m) throw Object.assign(new Error('Invalid PeerTube video URL'), { status: 400 })
-  const res = await fetchBytes(`${origin}/api/v1/videos/${encodeURIComponent(m[1])}`, {
-    timeoutMs: TIMEOUT_MS,
-    maxBytes: 2 * 1024 * 1024,
-    headers: { accept: 'application/json' }
-  })
-  if (res.status < 200 || res.status >= 300)
-    throw Object.assign(new Error(`PeerTube video answered ${res.status}`), { status: 502 })
-  const v = safeJson(res.body)
-  if (!v?.uuid) throw Object.assign(new Error('PeerTube video not found'), { status: 404 })
+  if (!m) throw httpError('Invalid PeerTube video URL', 400)
+  const v = await fetchJsonOk(
+    fetchBytes,
+    `${origin}/api/v1/videos/${encodeURIComponent(m[1])}`,
+    'PeerTube video'
+  )
+  if (!v?.uuid) throw httpError('PeerTube video not found', 404)
   const allFiles = [
     ...(Array.isArray(v.files) ? v.files : []),
     ...(Array.isArray(v.streamingPlaylists)
@@ -949,6 +800,19 @@ export async function resolvePeertubeVideo(rawUrl, fetchBytes, registerThumb) {
   const ch = v.channel || v.account || {}
   const avPath = ch?.avatars?.[0]?.path || ch?.avatar?.path || ''
   const chUrl = ch.url || (ch.name ? `${origin}/c/${ch.name}` : '')
+  let related = []
+  if (chUrl) {
+    try {
+      related = await fetchPeertubeChannelItems(
+        { url: chUrl, channelId: `${u.host}/video-channels/${ch.name}`, handle: ch.name },
+        fetchBytes,
+        registerThumb,
+        { limit: 10 }
+      )
+    } catch (err) {
+      logger.debug('peertube related fetch failed:', err?.message || err)
+    }
+  }
   return {
     id: `peertube:${u.host}:${v.uuid}`,
     source: 'peertube',
@@ -978,13 +842,6 @@ export async function resolvePeertubeVideo(rawUrl, fetchBytes, registerThumb) {
     streams,
     chapters: extractChaptersFromDescription(v.description, Number(v.duration) || 0),
     subtitles: [],
-    related: chUrl
-      ? await fetchPeertubeChannelItems(
-          { url: chUrl, channelId: `${u.host}/video-channels/${ch.name}`, handle: ch.name },
-          fetchBytes,
-          registerThumb,
-          { limit: 10 }
-        ).catch(() => [])
-      : []
+    related
   }
 }

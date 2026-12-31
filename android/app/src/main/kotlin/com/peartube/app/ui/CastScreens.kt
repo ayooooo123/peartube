@@ -210,27 +210,11 @@ fun TvsDialog(model: AppModel) {
                             },
                             onStop = { model.stopCasting() },
                             footer = {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                ) {
-                                    CastSecondaryPill(
-                                        label = "Play on phone",
-                                        tint = Pearl,
-                                        background = Pearl.copy(alpha = 0.12f),
-                                        border = Pearl.copy(alpha = 0.25f),
-                                        modifier = Modifier.weight(1f),
-                                        onClick = { model.switchCastToPhone() },
-                                    )
-                                    CastSecondaryPill(
-                                        label = "Leave playing",
-                                        tint = Dim,
-                                        background = CardBg,
-                                        border = null,
-                                        modifier = Modifier.weight(1f),
-                                        onClick = { model.detachCasting() },
-                                    )
-                                }
+                                CastHandoffActionsRow(
+                                    leaveBg = CardBg,
+                                    onPlayOnPhone = { model.switchCastToPhone() },
+                                    onLeavePlaying = { model.detachCasting() },
+                                )
                             },
                         )
                     }
@@ -412,50 +396,15 @@ fun TvsDialog(model: AppModel) {
                                 append(" · ${dev.profile.maxHeight}p")
                             }
                         }
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .cardSurface(CardShape)
-                                .then(
-                                    if (isPlayingHere) Modifier.border(0.75.dp, Accent.copy(alpha = 0.55f), CardShape)
-                                    else Modifier,
-                                )
-                                .clickable(enabled = !ccBusy) { model.castToChromecast(dev) }
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        CastDeviceRow(
+                            icon = CastIcon,
+                            name = dev.name,
+                            subtitle = if (ccBusy) (ccStatusText ?: "Starting…") else subtitle,
+                            subtitleColor = if (isPlayingHere) Accent else Dim,
+                            highlighted = isPlayingHere,
+                            enabled = !ccBusy,
+                            onClick = { model.castToChromecast(dev) },
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(40.dp)
-                                    .clip(RoundedCornerShape(11.dp))
-                                    .background(if (isPlayingHere) Accent.copy(alpha = 0.16f) else CardBg),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    CastIcon,
-                                    contentDescription = null,
-                                    tint = if (isPlayingHere) Accent else Ink,
-                                    modifier = Modifier.size(20.dp),
-                                )
-                            }
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = dev.name,
-                                    color = Ink,
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = if (ccBusy) (ccStatusText ?: "Starting…") else subtitle,
-                                    color = if (isPlayingHere) Accent else Dim,
-                                    fontSize = 12.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
                             if (isPlayingHere) {
                                 CastStatusChip(label = "ACTIVE", color = Accent)
                             } else {
@@ -501,76 +450,18 @@ fun TvsDialog(model: AppModel) {
                                 isConnected -> "Remote connected · ${tv.platformLabel}"
                                 else -> "${tv.platformLabel} · PearTube"
                             }
-                            Row(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .cardSurface(CardShape)
-                                    .then(
-                                        if (isConnected || hasPlaying) Modifier.border(0.75.dp, Accent.copy(alpha = 0.55f), CardShape)
-                                        else Modifier,
-                                    )
-                                    .clickable(enabled = !ccBusy) {
-                                        if (pending != null) {
-                                            model.castToLanTv(tv)
-                                        } else {
-                                            model.connectToLanTv(tv)
-                                        }
-                                    }
-                                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            CastDeviceRow(
+                                icon = TvIcon,
+                                name = tv.name,
+                                subtitle = subtitleText,
+                                subtitleColor = if (isConnected || hasPlaying) Accent else Dim,
+                                highlighted = isConnected || hasPlaying,
+                                enabled = !ccBusy,
+                                onClick = {
+                                    if (pending != null) model.castToLanTv(tv) else model.connectToLanTv(tv)
+                                },
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(40.dp)
-                                        .clip(RoundedCornerShape(11.dp))
-                                        .background(if (isConnected || hasPlaying) Accent.copy(alpha = 0.16f) else CardBg),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        TvIcon,
-                                        contentDescription = null,
-                                        tint = if (isConnected || hasPlaying) Accent else Ink,
-                                        modifier = Modifier.size(20.dp),
-                                    )
-                                }
-                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text(
-                                        text = tv.name,
-                                        color = Ink,
-                                        fontSize = 15.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Text(
-                                        text = subtitleText,
-                                        color = if (isConnected || hasPlaying) Accent else Dim,
-                                        fontSize = 12.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .clip(PillShape)
-                                        .background(if (isConnected) Accent.copy(alpha = 0.16f) else CardBg)
-                                        .then(
-                                            if (isConnected) Modifier.border(0.75.dp, Accent.copy(alpha = 0.45f), PillShape)
-                                            else Modifier,
-                                        )
-                                        .clickable { model.connectToLanTv(tv) }
-                                        .padding(horizontal = 11.dp, vertical = 6.dp),
-                                ) {
-                                    Text(
-                                        text = if (isConnected) "Active" else "Remote",
-                                        color = if (isConnected) Accent else Ink,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                    )
-                                }
+                                CastRemoteTogglePill(active = isConnected) { model.connectToLanTv(tv) }
                             }
                         }
                     }
@@ -590,73 +481,18 @@ fun TvsDialog(model: AppModel) {
                             needsPairCode = !receiver.paired && receiver.auth != "open",
                         )
                         val statusText = rowStatus.text
-                        val statusColor = rowStatus.tone.color()
                         val canSelect = receiver.current && (receiver.paired || receiver.auth == "open")
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .cardSurface(CardShape)
-                                .then(
-                                    if (isPlayingHere || isRemoteConnected) Modifier.border(0.75.dp, Accent.copy(alpha = 0.55f), CardShape)
-                                    else Modifier,
-                                )
-                                .clickable(enabled = canSelect) { model.selectCastReceiver(receiver) }
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        CastDeviceRow(
+                            icon = TvIcon,
+                            name = receiver.name,
+                            subtitle = statusText,
+                            subtitleColor = if (statusText == "Ready") Dim else rowStatus.tone.color(),
+                            highlighted = isPlayingHere || isRemoteConnected,
+                            enabled = canSelect,
+                            onClick = { model.selectCastReceiver(receiver) },
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(40.dp)
-                                    .clip(RoundedCornerShape(11.dp))
-                                    .background(if (isPlayingHere || isRemoteConnected) Accent.copy(alpha = 0.16f) else CardBg),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    TvIcon,
-                                    contentDescription = null,
-                                    tint = if (isPlayingHere || isRemoteConnected) Accent else Ink,
-                                    modifier = Modifier.size(20.dp),
-                                )
-                            }
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = receiver.name,
-                                    color = Ink,
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = statusText,
-                                    color = if (statusText == "Ready") Dim else statusColor,
-                                    fontSize = 12.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
                             if (lanMatch != null) {
-                                Box(
-                                    modifier = Modifier
-                                        .clip(PillShape)
-                                        .background(if (isRemoteConnected) Accent.copy(alpha = 0.16f) else CardBg)
-                                        .then(
-                                            if (isRemoteConnected) Modifier.border(0.75.dp, Accent.copy(alpha = 0.45f), PillShape)
-                                            else Modifier,
-                                        )
-                                        .clickable { model.connectToLanTv(lanMatch) }
-                                        .padding(horizontal = 11.dp, vertical = 6.dp),
-                                ) {
-                                    Text(
-                                        text = if (isRemoteConnected) "Active" else "Remote",
-                                        color = if (isRemoteConnected) Accent else Ink,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                    )
-                                }
+                                CastRemoteTogglePill(active = isRemoteConnected) { model.connectToLanTv(lanMatch) }
                             }
                             if (receiver.paired) {
                                 val armed = forgetArmedId == receiver.id
@@ -752,6 +588,104 @@ fun TvsDialog(model: AppModel) {
 }
 
 @Composable
+private fun CastDeviceRow(
+    icon: ImageVector,
+    name: String,
+    subtitle: String,
+    subtitleColor: Color,
+    highlighted: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    trailing: @Composable () -> Unit,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .cardSurface(CardShape)
+            .then(if (highlighted) Modifier.border(0.75.dp, Accent.copy(alpha = 0.55f), CardShape) else Modifier)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .clip(RoundedCornerShape(11.dp))
+                .background(if (highlighted) Accent.copy(alpha = 0.16f) else CardBg),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(icon, contentDescription = null, tint = if (highlighted) Accent else Ink, modifier = Modifier.size(20.dp))
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(name, color = Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(subtitle, color = subtitleColor, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        trailing()
+    }
+}
+
+@Composable
+private fun CastRemoteTogglePill(active: Boolean, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .clip(PillShape)
+            .background(if (active) Accent.copy(alpha = 0.16f) else CardBg)
+            .then(if (active) Modifier.border(0.75.dp, Accent.copy(alpha = 0.45f), PillShape) else Modifier)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 11.dp, vertical = 6.dp),
+    ) {
+        Text(
+            text = if (active) "Active" else "Remote",
+            color = if (active) Accent else Ink,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
+@Composable
+private fun CastHandoffActionsRow(
+    leaveBg: Color,
+    onPlayOnPhone: () -> Unit,
+    onLeavePlaying: () -> Unit,
+) {
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        CastSecondaryPill(
+            label = "Play on phone",
+            tint = Pearl,
+            background = Pearl.copy(alpha = 0.12f),
+            border = Pearl.copy(alpha = 0.25f),
+            modifier = Modifier.weight(1f),
+            onClick = onPlayOnPhone,
+        )
+        CastSecondaryPill(
+            label = "Leave playing",
+            tint = Dim,
+            background = leaveBg,
+            border = null,
+            modifier = Modifier.weight(1f),
+            onClick = onLeavePlaying,
+        )
+    }
+}
+
+@Composable
+private fun CastSeekHoldEffect(positionMs: Long, seekHold: CastSeekHold?, onClear: () -> Unit) {
+    LaunchedEffect(positionMs, seekHold) {
+        val hold = seekHold ?: return@LaunchedEffect
+        if (hold.settled(positionMs, System.currentTimeMillis())) {
+            onClear()
+        } else {
+            delay((hold.startedMs + CastSeekHold.HOLD_MS - System.currentTimeMillis()).coerceAtLeast(0L))
+            onClear()
+        }
+    }
+}
+
+@Composable
 private fun CastDestination(label: String, icon: ImageVector, onClick: () -> Unit) {
     Row(
         modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).heightIn(min = 60.dp).padding(horizontal = 4.dp),
@@ -791,15 +725,7 @@ private fun CastRemoteConsoleCard(
     var scrubbing by remember { mutableStateOf(false) }
     var scrubFraction by remember { mutableFloatStateOf(0f) }
     var seekHold by remember { mutableStateOf<CastSeekHold?>(null) }
-    LaunchedEffect(positionMs, seekHold) {
-        val hold = seekHold ?: return@LaunchedEffect
-        if (hold.settled(positionMs, System.currentTimeMillis())) {
-            seekHold = null
-        } else {
-            delay((hold.startedMs + CastSeekHold.HOLD_MS - System.currentTimeMillis()).coerceAtLeast(0L))
-            seekHold = null
-        }
-    }
+    CastSeekHoldEffect(positionMs, seekHold) { seekHold = null }
     val shownPosMs = seekHold?.targetMs ?: positionMs
     fun seekTo(targetMs: Long) {
         seekHold = CastSeekHold(targetMs, System.currentTimeMillis())
@@ -946,37 +872,16 @@ private fun CastRemoteConsoleCard(
             }
         }
 
-        // Row 4: Tactile Transport Deck (-15s | Pearl Play/Pause | +15s)
         Row(
             modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(
-                modifier = Modifier
-                    .height(44.dp)
-                    .clip(PillShape)
-                    .background(CardBg)
-                    .clickable {
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        skip(-skipSeconds * 1_000L)
-                    }
-                    .padding(horizontal = 18.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = "-${skipSeconds}s",
-                    color = Ink,
-                    fontSize = 13.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false,
-                )
+            CastSkipPill("-${skipSeconds}s") {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                skip(-skipSeconds * 1_000L)
             }
-
             Spacer(Modifier.width(20.dp))
-
             Box(
                 modifier = Modifier
                     .size(56.dp)
@@ -995,34 +900,37 @@ private fun CastRemoteConsoleCard(
                     modifier = Modifier.size(26.dp),
                 )
             }
-
             Spacer(Modifier.width(20.dp))
-
-            Box(
-                modifier = Modifier
-                    .height(44.dp)
-                    .clip(PillShape)
-                    .background(CardBg)
-                    .clickable {
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        skip(skipSeconds * 1_000L)
-                    }
-                    .padding(horizontal = 18.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = "+${skipSeconds}s",
-                    color = Ink,
-                    fontSize = 13.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false,
-                )
+            CastSkipPill("+${skipSeconds}s") {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                skip(skipSeconds * 1_000L)
             }
         }
 
         footer?.invoke()
+    }
+}
+
+@Composable
+private fun CastSkipPill(label: String, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .height(44.dp)
+            .clip(PillShape)
+            .background(CardBg)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 18.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = Ink,
+            fontSize = 13.5.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false,
+        )
     }
 }
 
@@ -1180,17 +1088,8 @@ private fun TvRemoteConsoleCard(
     val haptic = LocalHapticFeedback.current
     var tvSearchQuery by remember(session.device.id) { mutableStateOf("") }
     var scrubMs by remember(session.title) { mutableStateOf<Long?>(null) }
-    // The seek command answers asynchronously, and the TV may report its old position first: hold the target.
     var seekHold by remember(session.title) { mutableStateOf<CastSeekHold?>(null) }
-    LaunchedEffect(session.positionMs, seekHold) {
-        val hold = seekHold ?: return@LaunchedEffect
-        if (hold.settled(session.positionMs, System.currentTimeMillis())) {
-            seekHold = null
-        } else {
-            delay((hold.startedMs + CastSeekHold.HOLD_MS - System.currentTimeMillis()).coerceAtLeast(0L))
-            seekHold = null
-        }
-    }
+    CastSeekHoldEffect(session.positionMs, seekHold) { seekHold = null }
 
     val displayPosMs = scrubMs ?: seekHold?.targetMs ?: session.positionMs
     val tabs = session.tabs.ifEmpty { listOf("home", "library", "discover", "search", "providers", "account") }
@@ -1491,27 +1390,7 @@ private fun TvRemoteConsoleCard(
                 }
 
                 if (showCastHandoffActions) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        CastSecondaryPill(
-                            label = "Play on phone",
-                            tint = Pearl,
-                            background = Pearl.copy(alpha = 0.12f),
-                            border = Pearl.copy(alpha = 0.25f),
-                            modifier = Modifier.weight(1f),
-                            onClick = onPlayOnPhone,
-                        )
-                        CastSecondaryPill(
-                            label = "Leave playing",
-                            tint = Dim,
-                            background = CardElevated,
-                            border = null,
-                            modifier = Modifier.weight(1f),
-                            onClick = onLeavePlaying,
-                        )
-                    }
+                    CastHandoffActionsRow(CardElevated, onPlayOnPhone, onLeavePlaying)
                 }
             }
         }
@@ -1835,136 +1714,118 @@ private fun TvRemoteActionButton(
 }
 
 @Composable
+private fun CastRemoteBarFrame(
+    progress: Float?,
+    subtitle: String,
+    subtitleColor: Color,
+    showPlayPause: Boolean,
+    playing: Boolean,
+    onTogglePlay: () -> Unit,
+    closeDescription: String,
+    onClose: () -> Unit,
+    onOpen: () -> Unit,
+    modifier: Modifier = Modifier,
+    leading: @Composable () -> Unit,
+    titleContent: @Composable () -> Unit,
+) {
+    Column(modifier.fillMaxWidth().background(CardBg).clickable(onClick = onOpen)) {
+        if (progress != null) {
+            LinearProgressIndicator(
+                progress = { progress },
+                modifier = Modifier.fillMaxWidth().height(2.dp),
+                color = BrandHover,
+                trackColor = Line,
+            )
+        } else {
+            HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
+        }
+        Row(
+            Modifier.fillMaxWidth().padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            leading()
+            Column(Modifier.weight(1f).padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                titleContent()
+                Text(subtitle, color = subtitleColor, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            if (showPlayPause) {
+                CinemaIcon(
+                    icon = if (playing) PauseIcon else PlayIcon,
+                    description = if (playing) "Pause" else "Play",
+                    tint = Pearl,
+                    onClick = onTogglePlay,
+                )
+            }
+            CinemaIcon(icon = CloseIcon, description = closeDescription, tint = Dim, onClick = onClose)
+        }
+    }
+}
+
+@Composable
 fun CastRemoteBar(model: AppModel, companion: BottomCompanion.Cast) {
     val density = LocalDensity.current
     val upThresholdPx = remember(density) { with(density) { 40.dp.toPx() } }
 
-    if (companion is BottomCompanion.LanTv) {
-        val activeLan = companion.session
-        val hasMedia = activeLan.hasMedia
-        val ratio = if (activeLan.durationMs > 0L) {
-            (activeLan.positionMs.toFloat() / activeLan.durationMs.toFloat()).coerceIn(0f, 1f)
-        } else {
-            0f
-        }
-        val title = if (hasMedia && activeLan.title.isNotBlank()) activeLan.title else activeLan.device.name
-        val barStatus = lanTvBarStatus(activeLan, companion.unreachable)
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .background(CardBg)
-                .clickable { model.openCastSheet() },
-        ) {
-            if (hasMedia && activeLan.durationMs > 0L) {
-                LinearProgressIndicator(
-                    progress = { ratio },
-                    modifier = Modifier.fillMaxWidth().height(2.dp),
-                    color = BrandHover,
-                    trackColor = Line,
-                )
+    when (companion) {
+        is BottomCompanion.LanTv -> {
+            val activeLan = companion.session
+            val hasMedia = activeLan.hasMedia
+            val ratio = if (hasMedia && activeLan.durationMs > 0L) {
+                (activeLan.positionMs.toFloat() / activeLan.durationMs.toFloat()).coerceIn(0f, 1f)
             } else {
-                HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
+                null
             }
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(TvIcon, null, tint = barStatus.tone.color(), modifier = Modifier.size(20.dp))
-                Column(Modifier.weight(1f).padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                    Text(
-                        text = title,
-                        color = Ink,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = barStatus.text,
-                        color = barStatus.tone.color(),
-                        fontSize = 11.5.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                if (hasMedia) {
-                    CinemaIcon(
-                        icon = if (activeLan.playing) PauseIcon else PlayIcon,
-                        description = if (activeLan.playing) "Pause" else "Play",
-                        tint = Pearl,
-                    ) {
-                        model.controlLanTv("togglePlay")
-                    }
-                }
-                CinemaIcon(
-                    icon = CloseIcon,
-                    description = "Disconnect remote",
-                    tint = Dim,
-                ) {
-                    model.disconnectLanTv()
-                }
-            }
+            val title = if (hasMedia && activeLan.title.isNotBlank()) activeLan.title else activeLan.device.name
+            val barStatus = lanTvBarStatus(activeLan, companion.unreachable)
+            CastRemoteBarFrame(
+                progress = ratio,
+                subtitle = barStatus.text,
+                subtitleColor = barStatus.tone.color(),
+                showPlayPause = hasMedia,
+                playing = activeLan.playing,
+                onTogglePlay = { model.controlLanTv("togglePlay") },
+                closeDescription = "Disconnect remote",
+                onClose = { model.disconnectLanTv() },
+                onOpen = { model.openCastSheet() },
+                leading = { Icon(TvIcon, null, tint = barStatus.tone.color(), modifier = Modifier.size(20.dp)) },
+                titleContent = {
+                    Text(title, color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                },
+            )
         }
-        return
-    }
 
-    if (companion is BottomCompanion.Chromecast) {
-        val ccStatus = companion.status
-        val devName = companion.receiverName
-        val title = ccStatus.title.ifBlank { devName }
-        val curMs = (ccStatus.currentTime.coerceAtLeast(0.0) * 1000.0).toLong()
-        val durMs = (ccStatus.duration.coerceAtLeast(0.0) * 1000.0).toLong()
-        val ratio = if (durMs > 0L) (curMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f) else 0f
-        val playing = ccStatus.playerState.equals("PLAYING", ignoreCase = true) ||
-            ccStatus.playerState.equals("BUFFERING", ignoreCase = true)
-        val stateWord = when (ccStatus.playerState.uppercase()) {
-            "PLAYING" -> "Playing"
-            "PAUSED" -> "Paused"
-            "BUFFERING" -> "Buffering…"
-            else -> "Connected"
-        }
-        val timeText = if (durMs > 0L) "${clock(curMs)} / ${clock(durMs)}" else clock(curMs)
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .background(CardBg)
-                .clickable { model.openCastSheet() },
-        ) {
-            if (durMs > 0L) {
-                LinearProgressIndicator(
-                    progress = { ratio },
-                    modifier = Modifier.fillMaxWidth().height(2.dp),
-                    color = BrandHover,
-                    trackColor = Line,
-                )
-            } else {
-                HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
+        is BottomCompanion.Chromecast -> {
+            val ccStatus = companion.status
+            val devName = companion.receiverName
+            val title = ccStatus.title.ifBlank { devName }
+            val curMs = (ccStatus.currentTime.coerceAtLeast(0.0) * 1000.0).toLong()
+            val durMs = (ccStatus.duration.coerceAtLeast(0.0) * 1000.0).toLong()
+            val ratio = if (durMs > 0L) (curMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f) else null
+            val playing = ccStatus.playerState.equals("PLAYING", ignoreCase = true) ||
+                ccStatus.playerState.equals("BUFFERING", ignoreCase = true)
+            val stateWord = when (ccStatus.playerState.uppercase()) {
+                "PLAYING" -> "Playing"
+                "PAUSED" -> "Paused"
+                "BUFFERING" -> "Buffering…"
+                else -> "Connected"
             }
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(
-                    Modifier
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(if (playing) Accent else Warn),
-                )
-                Icon(
-                    CastIcon,
-                    null,
-                    tint = Accent,
-                    modifier = Modifier.padding(start = 8.dp).size(18.dp),
-                )
-                Column(Modifier.weight(1f).padding(horizontal = 10.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
+            val timeText = if (durMs > 0L) "${clock(curMs)} / ${clock(durMs)}" else clock(curMs)
+            CastRemoteBarFrame(
+                progress = ratio,
+                subtitle = "$devName · $stateWord · $timeText",
+                subtitleColor = Dim,
+                showPlayPause = true,
+                playing = playing,
+                onTogglePlay = { model.controlChromecast(if (playing) "pause" else "play") },
+                closeDescription = "Stop casting",
+                onClose = { model.stopChromecast() },
+                onOpen = { model.openCastSheet() },
+                leading = {
+                    Box(Modifier.size(7.dp).clip(CircleShape).background(if (playing) Accent else Warn))
+                    Icon(CastIcon, null, tint = Accent, modifier = Modifier.padding(start = 8.dp).size(18.dp))
+                },
+                titleContent = {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
                             text = title,
                             color = Ink,
@@ -1989,105 +1850,49 @@ fun CastRemoteBar(model: AppModel, companion: BottomCompanion.Cast) {
                             )
                         }
                     }
-                    Text(
-                        text = "$devName · $stateWord · $timeText",
-                        color = Dim,
-                        fontSize = 11.5.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                CinemaIcon(
-                    icon = if (playing) PauseIcon else PlayIcon,
-                    description = if (playing) "Pause" else "Play",
-                    tint = Pearl,
-                ) {
-                    model.controlChromecast(if (playing) "pause" else "play")
-                }
-                CinemaIcon(
-                    icon = CloseIcon,
-                    description = "Stop casting",
-                    tint = Dim,
-                ) {
-                    model.stopChromecast()
-                }
-            }
+                },
+            )
         }
-        return
-    }
 
-    val session = (companion as BottomCompanion.P2pCast).session
-    val reconnecting = companion.reconnecting
-    val state = session.state
-    val title = state.entry?.title?.ifBlank { session.receiverName } ?: session.receiverName
-    val label = castStateLabel(state, session.receiverName, reconnecting)
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .background(CardBg)
-            .pointerInput(upThresholdPx) {
-                var dragUp = 0f
-                var opened = false
-                detectVerticalDragGestures(
-                    onDragStart = {
-                        dragUp = 0f
-                        opened = false
-                    },
-                    onDragEnd = { dragUp = 0f },
-                    onDragCancel = { dragUp = 0f },
-                    onVerticalDrag = { change, dragAmount ->
-                        if (!opened && dragAmount < 0f) {
-                            dragUp += -dragAmount
-                            if (dragUp >= upThresholdPx) {
-                                opened = true
-                                change.consume()
-                                model.openCastSheet()
+        is BottomCompanion.P2pCast -> {
+            val session = companion.session
+            val state = session.state
+            val title = state.entry?.title?.ifBlank { session.receiverName } ?: session.receiverName
+            val label = castStateLabel(state, session.receiverName, companion.reconnecting)
+            CastRemoteBarFrame(
+                progress = null,
+                subtitle = label.line,
+                subtitleColor = label.tone.color(),
+                showPlayPause = true,
+                playing = state.playing,
+                onTogglePlay = { model.sendCastControl(JSONObject().put("action", "togglePlay")) },
+                closeDescription = "Stop casting",
+                onClose = { model.stopCasting() },
+                onOpen = { model.openCastSheet() },
+                modifier = Modifier.pointerInput(upThresholdPx) {
+                    var dragUp = 0f
+                    var opened = false
+                    detectVerticalDragGestures(
+                        onDragStart = { dragUp = 0f; opened = false },
+                        onDragEnd = { dragUp = 0f },
+                        onDragCancel = { dragUp = 0f },
+                        onVerticalDrag = { change, dragAmount ->
+                            if (!opened && dragAmount < 0f) {
+                                dragUp += -dragAmount
+                                if (dragUp >= upThresholdPx) {
+                                    opened = true
+                                    change.consume()
+                                    model.openCastSheet()
+                                }
                             }
-                        }
-                    },
-                )
-            }
-            .clickable { model.openCastSheet() },
-    ) {
-        HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(TvIcon, null, tint = label.tone.color(), modifier = Modifier.size(20.dp))
-            Column(Modifier.weight(1f).padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                Text(
-                    text = title,
-                    color = Ink,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = label.line,
-                    color = label.tone.color(),
-                    fontSize = 11.5.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            CinemaIcon(
-                icon = if (state.playing) PauseIcon else PlayIcon,
-                description = if (state.playing) "Pause" else "Play",
-                tint = Pearl,
-            ) {
-                model.sendCastControl(JSONObject().put("action", "togglePlay"))
-            }
-            CinemaIcon(
-                icon = CloseIcon,
-                description = "Stop casting",
-                tint = Dim,
-            ) {
-                model.stopCasting()
-            }
+                        },
+                    )
+                },
+                leading = { Icon(TvIcon, null, tint = label.tone.color(), modifier = Modifier.size(20.dp)) },
+                titleContent = {
+                    Text(title, color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                },
+            )
         }
     }
 }

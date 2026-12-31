@@ -87,11 +87,7 @@ data class ExternalDebridConfig(
         put("priority", priority)
         if (baseUrl.isNotBlank()) put("baseUrl", baseUrl.trim())
         put("autoClearQueue", autoClearQueue)
-        when {
-            clearKey -> put("clearKey", true)
-            !apiKey.isNullOrBlank() -> put("apiKey", apiKey.trim())
-            hasApiKey -> put("apiKey", EXTERNAL_KEEP_SECRET)
-        }
+        putSecret("apiKey", "clearKey", apiKey, clearKey, hasApiKey)
     }
 
     companion object {
@@ -132,11 +128,7 @@ data class ExternalIndexerConfig(
         put("priority", priority)
         if (url.isNotBlank()) put("url", url.trim())
         if (categories.isNotBlank()) put("categories", categories.trim())
-        when {
-            clearKey -> put("clearKey", true)
-            !apiKey.isNullOrBlank() -> put("apiKey", apiKey.trim())
-            hasApiKey -> put("apiKey", EXTERNAL_KEEP_SECRET)
-        }
+        putSecret("apiKey", "clearKey", apiKey, clearKey, hasApiKey)
     }
 
     companion object {
@@ -177,11 +169,7 @@ data class ExternalUsenetServerConfig(
         put("tls", tls)
         if (username.isNotBlank()) put("username", username.trim())
         put("connections", connections.coerceIn(1, 32))
-        when {
-            clearPassword -> put("clearPassword", true)
-            !password.isNullOrBlank() -> put("password", password)
-            hasPassword -> put("password", EXTERNAL_KEEP_SECRET)
-        }
+        putSecret("password", "clearPassword", password, clearPassword, hasPassword, trim = false)
     }
 
     companion object {
@@ -210,11 +198,7 @@ data class ExternalUsenetBridgeConfig(
         put("enabled", enabled)
         put("type", type.trim().lowercase(Locale.ROOT).ifBlank { "nzbdav" })
         put("url", url.trim())
-        when {
-            clearKey -> put("clearKey", true)
-            !apiKey.isNullOrBlank() -> put("apiKey", apiKey.trim())
-            hasApiKey -> put("apiKey", EXTERNAL_KEEP_SECRET)
-        }
+        putSecret("apiKey", "clearKey", apiKey, clearKey, hasApiKey)
     }
 
     companion object {
@@ -238,12 +222,8 @@ data class ExternalUsenetConfig(
     companion object {
         fun from(json: JSONObject?): ExternalUsenetConfig {
             if (json == null) return ExternalUsenetConfig()
-            val arr = json.optJSONArray("servers")
-            val servers = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull {
-                arr.optJSONObject(it)?.let(ExternalUsenetServerConfig::from)
-            }
             return ExternalUsenetConfig(
-                servers = servers,
+                servers = json.mapObjArray("servers", ExternalUsenetServerConfig::from),
                 bridge = ExternalUsenetBridgeConfig.from(json.optJSONObject("bridge")),
             )
         }
@@ -308,11 +288,7 @@ data class ExternalHomeRelayConfig(
     fun toPatchJson(apiToken: String? = null, clearToken: Boolean = false): JSONObject = JSONObject().apply {
         put("enabled", enabled)
         put("url", url.trim())
-        when {
-            clearToken -> put("clearToken", true)
-            !apiToken.isNullOrBlank() -> put("apiToken", apiToken.trim())
-            hasApiToken -> put("apiToken", EXTERNAL_KEEP_SECRET)
-        }
+        putSecret("apiToken", "clearToken", apiToken, clearToken, hasApiToken)
     }
 
     companion object {
@@ -453,31 +429,21 @@ data class ExternalStreamingConfig(
     val capabilities: ExternalCapabilities = ExternalCapabilities(),
 ) {
     companion object {
-        fun from(json: JSONObject): ExternalStreamingConfig {
-            val debridArr = json.optJSONArray("debrid")
-            val debrid = if (debridArr == null) emptyList() else (0 until debridArr.length()).mapNotNull {
-                debridArr.optJSONObject(it)?.let(ExternalDebridConfig::from)
-            }
-            val indexerArr = json.optJSONArray("indexers")
-            val indexers = if (indexerArr == null) emptyList() else (0 until indexerArr.length()).mapNotNull {
-                indexerArr.optJSONObject(it)?.let(ExternalIndexerConfig::from)
-            }
-            return ExternalStreamingConfig(
-                version = json.optInt("version", 1),
-                allowExternalOverClearnet = json.optBoolean("allowExternalOverClearnet", false),
-                shareMagnetIndex = json.optBoolean("shareMagnetIndex", true),
-                hasTmdbApiKey = json.optBoolean("hasTmdbApiKey", false),
-                tmdbApiKeyPreview = extCleanString(json, "tmdbApiKeyPreview"),
-                debrid = debrid,
-                indexers = indexers,
-                usenet = ExternalUsenetConfig.from(json.optJSONObject("usenet")),
-                torrent = ExternalTorrentConfig.from(json.optJSONObject("torrent")),
-                homeRelay = ExternalHomeRelayConfig.from(json.optJSONObject("homeRelay")),
-                ranking = ExternalRankingConfig.from(json.optJSONObject("ranking")),
-                updatedAt = json.optLong("updatedAt", 0L).coerceAtLeast(0L),
-                capabilities = ExternalCapabilities.from(json.optJSONObject("capabilities")),
-            )
-        }
+        fun from(json: JSONObject): ExternalStreamingConfig = ExternalStreamingConfig(
+            version = json.optInt("version", 1),
+            allowExternalOverClearnet = json.optBoolean("allowExternalOverClearnet", false),
+            shareMagnetIndex = json.optBoolean("shareMagnetIndex", true),
+            hasTmdbApiKey = json.optBoolean("hasTmdbApiKey", false),
+            tmdbApiKeyPreview = extCleanString(json, "tmdbApiKeyPreview"),
+            debrid = json.mapObjArray("debrid", ExternalDebridConfig::from),
+            indexers = json.mapObjArray("indexers", ExternalIndexerConfig::from),
+            usenet = ExternalUsenetConfig.from(json.optJSONObject("usenet")),
+            torrent = ExternalTorrentConfig.from(json.optJSONObject("torrent")),
+            homeRelay = ExternalHomeRelayConfig.from(json.optJSONObject("homeRelay")),
+            ranking = ExternalRankingConfig.from(json.optJSONObject("ranking")),
+            updatedAt = json.optLong("updatedAt", 0L).coerceAtLeast(0L),
+            capabilities = ExternalCapabilities.from(json.optJSONObject("capabilities")),
+        )
     }
 }
 
@@ -548,10 +514,7 @@ data class ExternalCandidate(
     companion object {
         fun from(json: JSONObject): ExternalCandidate {
             val parsed = json.optJSONObject("parsed")
-            val breakdownArr = json.optJSONArray("scoreBreakdown")
-            val breakdown = if (breakdownArr == null) emptyList() else (0 until breakdownArr.length()).mapNotNull {
-                breakdownArr.optJSONObject(it)?.let(ExternalScorePart::from)
-            }
+            val breakdown = json.mapObjArray("scoreBreakdown", ExternalScorePart::from)
             val parsedBadges = extStringList(parsed?.optJSONArray("badges"))
             val badges = extStringList(json.optJSONArray("badges")).ifEmpty { parsedBadges }
             val fromCachedProviders = extStringList(json.optJSONArray("cachedProviders"))
@@ -666,15 +629,10 @@ data class ExternalPearTubeHits(
     companion object {
         fun from(json: JSONObject?, baseUrl: String?): ExternalPearTubeHits {
             if (json == null) return ExternalPearTubeHits()
-            val libArr = json.optJSONArray("library")
-            val library = if (libArr == null) emptyList() else (0 until libArr.length()).mapNotNull {
-                libArr.optJSONObject(it)?.let { obj -> parseSafeEntry(obj, baseUrl) }
-            }
-            val globArr = json.optJSONArray("global")
-            val global = if (globArr == null) emptyList() else (0 until globArr.length()).mapNotNull {
-                globArr.optJSONObject(it)?.let(ExternalGlobalHit::from)
-            }
-            return ExternalPearTubeHits(library = library, global = global)
+            return ExternalPearTubeHits(
+                library = json.mapObjArray("library") { parseSafeEntry(it, baseUrl) },
+                global = json.mapObjArray("global", ExternalGlobalHit::from),
+            )
         }
     }
 }
@@ -695,14 +653,8 @@ data class ExternalSearchResult(
 ) {
     companion object {
         fun from(json: JSONObject, baseUrl: String?): ExternalSearchResult {
-            val candArr = json.optJSONArray("candidates")
-            val candidates = if (candArr == null) emptyList() else (0 until candArr.length()).mapNotNull {
-                candArr.optJSONObject(it)?.let(ExternalCandidate::from)
-            }
-            val errArr = json.optJSONArray("errors")
-            val errors = if (errArr == null) emptyList() else (0 until errArr.length()).mapNotNull {
-                errArr.optJSONObject(it)?.let(ExternalIndexerError::from)
-            }
+            val candidates = json.mapObjArray("candidates", ExternalCandidate::from)
+            val errors = json.mapObjArray("errors", ExternalIndexerError::from)
             val parsedPearTube = ExternalPearTubeHits.from(json.optJSONObject("peartube"), baseUrl)
             val peartube = if (!parsedPearTube.isEmpty) {
                 parsedPearTube
@@ -799,14 +751,8 @@ data class ExternalPlayResult(
             val resolvedStream = resolveLoopbackUrl(baseUrl, rawStream)
             val resolvedDirect = directHttpUrlOrBlank(extCleanString(json, "directUrl"))
             val candidate = json.optJSONObject("candidate")?.let(ExternalCandidate::from)
-            val candArr = json.optJSONArray("candidates")
-            val candidates = if (candArr == null) emptyList() else (0 until candArr.length()).mapNotNull {
-                candArr.optJSONObject(it)?.let(ExternalCandidate::from)
-            }
-            val errArr = json.optJSONArray("errors")
-            val errors = if (errArr == null) emptyList() else (0 until errArr.length()).mapNotNull {
-                errArr.optJSONObject(it)?.let(ExternalIndexerError::from)
-            }
+            val candidates = json.mapObjArray("candidates", ExternalCandidate::from)
+            val errors = json.mapObjArray("errors", ExternalIndexerError::from)
             val rawKind = extCleanString(json, "kind").lowercase(Locale.ROOT)
             val rawMode = extCleanString(json, "mode").lowercase(Locale.ROOT)
             val resolvedMode = when {
@@ -937,19 +883,13 @@ data class CatalogBrowseResult(
     val provisional: Boolean = false,
 ) {
     companion object {
-        fun from(json: JSONObject, baseUrl: String?): CatalogBrowseResult {
-            val arr = json.optJSONArray("items")
-            val items = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull {
-                arr.optJSONObject(it)?.let { obj -> CatalogBrowseItem.from(obj, baseUrl) }
-            }
-            return CatalogBrowseResult(
-                items = items,
-                source = extCleanString(json, "source"),
-                note = extCleanString(json, "note").takeIf { it.isNotEmpty() },
-                error = extCleanString(json, "error").takeIf { it.isNotEmpty() },
-                provisional = json.optBoolean("provisional", false),
-            )
-        }
+        fun from(json: JSONObject, baseUrl: String?): CatalogBrowseResult = CatalogBrowseResult(
+            items = json.mapObjArray("items") { CatalogBrowseItem.from(it, baseUrl) },
+            source = extCleanString(json, "source"),
+            note = extCleanString(json, "note").takeIf { it.isNotEmpty() },
+            error = extCleanString(json, "error").takeIf { it.isNotEmpty() },
+            provisional = json.optBoolean("provisional", false),
+        )
     }
 }
 
@@ -1161,10 +1101,7 @@ data class CatalogTitleDetail(
         fun from(json: JSONObject, baseUrl: String?): CatalogTitleDetail {
             val imdbId = extCleanString(json, "imdbId")
             val rawId = extCleanString(json, "id").ifBlank { if (imdbId.isNotBlank()) "imdb:$imdbId" else "" }
-            val epArr = json.optJSONArray("episodes")
-            val episodes = if (epArr == null) emptyList() else (0 until epArr.length()).mapNotNull {
-                epArr.optJSONObject(it)?.let { obj -> CatalogEpisode.from(obj, baseUrl) }
-            }
+            val episodes = json.mapObjArray("episodes") { CatalogEpisode.from(it, baseUrl) }
             return CatalogTitleDetail(
                 imdbId = imdbId,
                 id = rawId,
@@ -1236,16 +1173,7 @@ suspend fun LoopbackApi.searchExternalStreams(
     episode: Int? = null,
     query: String = "",
 ): Result<ExternalSearchResult> {
-    val payload = JSONObject().apply {
-        if (id.isNotBlank()) put("id", id.trim())
-        if (imdbId.isNotBlank()) put("imdbId", imdbId.trim())
-        if (type.isNotBlank()) put("type", type.trim().lowercase(Locale.ROOT))
-        if (title.isNotBlank()) put("title", title.trim())
-        if (year != null && year > 0) put("year", year)
-        if (season != null && season >= 0) put("season", season)
-        if (episode != null && episode >= 1) put("episode", episode)
-        if (query.isNotBlank()) put("query", query.trim())
-    }
+    val payload = buildExternalPlayPayload(id, imdbId, type, title, year, season, episode, query, false, null)
     val base = baseUrl()
     return requestJson(
         method = "POST",
@@ -1434,6 +1362,27 @@ suspend fun LoopbackApi.saveExternalStream(
     ).mapCatching { ExternalSaveResult.from(it) }
 }
 
+private suspend inline fun <T> LoopbackApi.getAndParseOnDefault(
+    path: String,
+    readTimeoutMs: Int,
+    crossinline parse: (JSONObject, String?) -> T,
+): Result<T> {
+    val base = baseUrl()
+    val json = requestJson(method = "GET", path = path, readTimeoutMs = readTimeoutMs)
+        .getOrElse { return Result.failure(it) }
+    return withContext(Dispatchers.Default) {
+        try {
+            Result.success(parse(json, base))
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Result.failure(e)
+        }
+    }
+}
+
+private fun cleanImdbId(raw: String): String =
+    raw.trim().removePrefix("imdb:").substringBefore(':').trim()
+
 suspend fun LoopbackApi.browseCatalog(
     type: String = "movie",
     list: String = "top",
@@ -1445,28 +1394,12 @@ suspend fun LoopbackApi.browseCatalog(
     val params = buildList {
         val cleanType = if (type.equals("series", ignoreCase = true)) "series" else "movie"
         add("type=${URLEncoder.encode(cleanType, "UTF-8")}")
-        val cleanList = list.trim().ifBlank { "top" }
-        add("list=${URLEncoder.encode(cleanList, "UTF-8")}")
-        val cleanGenre = genre.trim()
-        if (cleanGenre.isNotEmpty()) add("genre=${URLEncoder.encode(cleanGenre, "UTF-8")}")
-        val cleanQuery = query.trim()
-        if (cleanQuery.isNotEmpty()) add("q=${URLEncoder.encode(cleanQuery, "UTF-8")}")
+        add("list=${URLEncoder.encode(list.trim().ifBlank { "top" }, "UTF-8")}")
+        genre.trim().takeIf { it.isNotEmpty() }?.let { add("genre=${URLEncoder.encode(it, "UTF-8")}") }
+        query.trim().takeIf { it.isNotEmpty() }?.let { add("q=${URLEncoder.encode(it, "UTF-8")}") }
         if (skip > 0) add("skip=$skip")
     }
-    val base = baseUrl()
-    val json = requestJson(
-        method = "GET",
-        path = "/v1/catalog/browse?${params.joinToString("&")}",
-        readTimeoutMs = readTimeoutMs,
-    ).getOrElse { return Result.failure(it) }
-    return withContext(Dispatchers.Default) {
-        try {
-            Result.success(CatalogBrowseResult.from(json, base))
-        } catch (e: Exception) {
-            if (e is CancellationException) throw e
-            Result.failure(e)
-        }
-    }
+    return getAndParseOnDefault("/v1/catalog/browse?${params.joinToString("&")}", readTimeoutMs, CatalogBrowseResult::from)
 }
 
 suspend fun LoopbackApi.getSimilarCatalog(
@@ -1475,79 +1408,43 @@ suspend fun LoopbackApi.getSimilarCatalog(
     skip: Int = 0,
     limit: Int = 24,
 ): Result<CatalogBrowseResult> {
-    val cleanImdb = imdbId.trim().removePrefix("imdb:").substringBefore(':').trim()
-    if (cleanImdb.isEmpty()) {
-        return Result.failure(LoopbackApiException("IMDb id is required."))
-    }
+    val cleanImdb = cleanImdbId(imdbId)
+    if (cleanImdb.isEmpty()) return Result.failure(LoopbackApiException("IMDb id is required."))
     val encodedId = URLEncoder.encode(cleanImdb, "UTF-8").replace("+", "%20")
     val params = buildList {
         val cleanType = type.trim().lowercase(Locale.ROOT)
-        if (cleanType == "series" || cleanType == "movie") {
-            add("type=$cleanType")
-        }
+        if (cleanType == "series" || cleanType == "movie") add("type=$cleanType")
         if (skip > 0) add("skip=$skip")
         if (limit > 0 && limit != 24) add("limit=$limit")
     }
     val querySuffix = if (params.isNotEmpty()) "?${params.joinToString("&")}" else ""
-    val base = baseUrl()
-    val json = requestJson(
-        method = "GET",
-        path = "/v1/catalog/similar/$encodedId$querySuffix",
-        readTimeoutMs = 20_000,
-    ).getOrElse { return Result.failure(it) }
-    return withContext(Dispatchers.Default) {
-        try {
-            Result.success(CatalogBrowseResult.from(json, base))
-        } catch (e: Exception) {
-            if (e is CancellationException) throw e
-            Result.failure(e)
-        }
-    }
+    return getAndParseOnDefault("/v1/catalog/similar/$encodedId$querySuffix", 20_000, CatalogBrowseResult::from)
 }
 
 suspend fun LoopbackApi.getCatalogTitle(
     imdbId: String,
     type: String = "",
 ): Result<CatalogTitleDetail> {
-    val cleanImdb = imdbId.trim().removePrefix("imdb:").substringBefore(':').trim()
-    if (cleanImdb.isEmpty()) {
-        return Result.failure(LoopbackApiException("IMDb id is required."))
-    }
+    val cleanImdb = cleanImdbId(imdbId)
+    if (cleanImdb.isEmpty()) return Result.failure(LoopbackApiException("IMDb id is required."))
     val encodedId = URLEncoder.encode(cleanImdb, "UTF-8").replace("+", "%20")
     val querySuffix = type.trim().takeIf { it.isNotEmpty() }?.let {
         "?type=${URLEncoder.encode(it.lowercase(Locale.ROOT), "UTF-8")}"
     }.orEmpty()
-    val base = baseUrl()
-    val json = requestJson(
-        method = "GET",
-        path = "/v1/catalog/title/$encodedId$querySuffix",
-        readTimeoutMs = 15_000,
-    ).getOrElse { return Result.failure(it) }
-    return withContext(Dispatchers.Default) {
-        try {
-            Result.success(CatalogTitleDetail.from(json, base))
-        } catch (e: Exception) {
-            if (e is CancellationException) throw e
-            Result.failure(e)
-        }
-    }
+    return getAndParseOnDefault("/v1/catalog/title/$encodedId$querySuffix", 15_000, CatalogTitleDetail::from)
 }
 
 private val SEGMENTS_IMDB_RE = Regex("^tt\\d{5,12}$", RegexOption.IGNORE_CASE)
 internal const val SEGMENTS_HRPC_TIMEOUT_MS = 9_500
 internal const val SEGMENTS_OUTER_TIMEOUT_MS = 10_000L
 
-/**
- * Fetches IntroDB / P2P skip segments for an episode or movie via `/v1/meta/segments` (`meta.segments`).
- * Fails open returning null on invalid parameters, timeout, or transport errors so playback never blocks.
- */
 suspend fun LoopbackApi.fetchSegments(
     imdbId: String,
     season: Int? = null,
     episode: Int? = null,
     isMovie: Boolean = false,
 ): MediaSegments? {
-    val cleanImdb = imdbId.trim().removePrefix("imdb:").substringBefore(':').trim().lowercase(Locale.ROOT)
+    val cleanImdb = cleanImdbId(imdbId).lowercase(Locale.ROOT)
     if (!SEGMENTS_IMDB_RE.matches(cleanImdb)) return null
     val query = if (isMovie) {
         "imdbId=${URLEncoder.encode(cleanImdb, "UTF-8")}&isMovie=1"
@@ -1605,6 +1502,26 @@ private fun parseSafeEntry(json: JSONObject, baseUrl: String?): Entry? {
         swarmState = extCleanString(json, "swarmState").ifBlank { "idle" },
         healthOpen = json.optBoolean("open", false),
     )
+}
+
+private fun JSONObject.putSecret(
+    key: String,
+    clearKeyName: String,
+    secret: String?,
+    clear: Boolean,
+    hasExisting: Boolean,
+    trim: Boolean = true,
+) {
+    when {
+        clear -> put(clearKeyName, true)
+        !secret.isNullOrBlank() -> put(key, if (trim) secret.trim() else secret)
+        hasExisting -> put(key, EXTERNAL_KEEP_SECRET)
+    }
+}
+
+private inline fun <T> JSONObject.mapObjArray(key: String, transform: (JSONObject) -> T?): List<T> {
+    val arr = optJSONArray(key) ?: return emptyList()
+    return (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(transform) }
 }
 
 private fun extCleanString(json: JSONObject?, key: String): String {

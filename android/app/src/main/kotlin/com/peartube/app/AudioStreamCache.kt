@@ -18,13 +18,6 @@ import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
-/**
- * Bounded on-disk LRU cache for prefetched streaming audio tracks (next 2–3 songs in the queue).
- * Pure JVM (no Android framework dependencies) so it is directly unit-testable.
- *
- * Files are written atomically (`<key>.tmp` -> `<key>.audio`) only when the complete track matches
- * the upstream length, preventing truncated audio from ever entering the cache.
- */
 class AudioStreamCache(
     private val cacheDir: File,
     private val maxBytes: Long = DEFAULT_MAX_BYTES,
@@ -46,7 +39,9 @@ class AudioStreamCache(
         if (cacheKey.isBlank()) return null
         val file = fileFor(cacheKey)
         if (!file.isFile || file.length() <= 0L) return null
-        runCatching { file.setLastModified(System.currentTimeMillis()) }
+        if (!file.setLastModified(System.currentTimeMillis())) {
+            // Read-only / virtual FS may ignore mtime updates; cached file is still valid.
+        }
         return file
     }
 
@@ -107,18 +102,22 @@ class AudioStreamCache(
             ?: 0L
     }
 
-    /**
-     * Downloads and caches the full audio track at [url] under [cacheKey] if not already cached.
-     * Deduplicates concurrent calls for the same [cacheKey].
-     */
-    suspend fun prefetch(
+    suspend fun prefetch(cacheKey: String, url: String, userAgent: String = ""): File? =
+        prefetchOnce(cacheKey, url) { downloadToCache(cacheKey, url, userAgent) }
+
+    suspend fun prefetchParallel(cacheKey: String, url: String, userAgent: String = ""): File? =
+        prefetchOnce(cacheKey, url) { downloadParallelToCache(cacheKey, url, userAgent) }
+
+    suspend fun prefetchHlsAudio(cacheKey: String, playlistUrl: String, userAgent: String = ""): File? =
+        prefetchOnce(cacheKey, playlistUrl) { downloadHlsToCache(cacheKey, playlistUrl, userAgent) }
+
+    private suspend fun prefetchOnce(
         cacheKey: String,
         url: String,
-        userAgent: String = "",
+        loader: suspend () -> File?,
     ): File? = withContext(Dispatchers.IO) {
         if (cacheKey.isBlank() || url.isBlank()) return@withContext null
-        // Android's network_security_config blocks cleartext HttpURLConnection to non-loopback LAN hosts
-        // (NativePlayer streams LAN Home Relay proxy URLs directly via Rust HTTP).
+        // Android's network_security_config blocks cleartext HttpURLConnection to non-loopback LAN hosts.
         if (url.startsWith("http://", ignoreCase = true) && !ExternalImageCache.isLoopbackUrl(url)) {
             return@withContext null
         }
@@ -129,10 +128,8 @@ class AudioStreamCache(
         if (existing != null) {
             return@withContext runCatching { existing.await() }.getOrNull()
         }
-
-        var result: File? = null
         try {
-            result = downloadToCache(cacheKey, url, userAgent)
+            val result = loader()
             mine.complete(result)
             result
         } catch (ce: CancellationException) {
@@ -146,65 +143,75 @@ class AudioStreamCache(
         }
     }
 
-    /**
-     * Downloads and caches an audio track using up to 4 parallel byte-range requests so
-     * demuxers that scan the full file on open (such as `oxideav-mp3`) open in ~10 ms from
-     * local flash instead of walking serial 1 MiB HTTP chunks over the network.
-     */
-    suspend fun prefetchParallel(
-        cacheKey: String,
-        url: String,
-        userAgent: String = "",
-    ): File? = withContext(Dispatchers.IO) {
-        if (cacheKey.isBlank() || url.isBlank()) return@withContext null
-        if (url.startsWith("http://", ignoreCase = true) && !ExternalImageCache.isLoopbackUrl(url)) {
-            return@withContext null
-        }
-        getCachedFile(cacheKey)?.let { return@withContext it }
-
-        val mine = CompletableDeferred<File?>()
-        val existing = inFlight.putIfAbsent(cacheKey, mine)
-        if (existing != null) {
-            return@withContext runCatching { existing.await() }.getOrNull()
+    private fun openConnection(url: String, userAgent: String, rangeHeader: String? = null): HttpURLConnection =
+        FreshSessionNetwork.openFreshSessionConnection(URL(url)).apply {
+            requestMethod = "GET"
+            connectTimeout = CONNECT_TIMEOUT_MS
+            readTimeout = READ_TIMEOUT_MS
+            instanceFollowRedirects = true
+            setRequestProperty("Accept-Encoding", "identity")
+            if (rangeHeader != null) setRequestProperty("Range", rangeHeader)
+            // A blank persisted user agent must not fall back to the runtime default (Dalvik).
+            setRequestProperty("User-Agent", userAgent.ifBlank { ExternalDiscoveryApi.USER_AGENT })
         }
 
-        var result: File? = null
-        try {
-            result = downloadParallelToCache(cacheKey, url, userAgent)
-            mine.complete(result)
-            result
-        } catch (ce: CancellationException) {
-            mine.complete(null)
-            throw ce
-        } catch (_: Exception) {
-            mine.complete(null)
-            null
-        } finally {
-            inFlight.remove(cacheKey, mine)
+    private fun deleteTmp(tmp: File) {
+        if (tmp.exists() && !tmp.delete()) {
+            tmp.deleteOnExit()
         }
     }
 
-    private suspend fun downloadParallelToCache(
-        cacheKey: String,
-        url: String,
-        userAgent: String,
-    ): File? {
+    private fun disconnectQuietly(conn: HttpURLConnection?) {
+        if (conn == null) return
+        try {
+            conn.disconnect()
+        } catch (_: RuntimeException) {
+            // Some HTTP stack implementations throw if already closed.
+        }
+    }
+
+    private inline fun writeAtomically(cacheKey: String, write: (FileOutputStream) -> Boolean): File? {
+        cacheDir.mkdirs()
+        val tmp = tempFileFor(cacheKey)
+        val target = fileFor(cacheKey)
+        try {
+            val ok = FileOutputStream(tmp).use { out ->
+                val valid = write(out)
+                if (valid) out.flush()
+                valid
+            }
+            if (!ok) {
+                deleteTmp(tmp)
+                return null
+            }
+            if (target.exists() && !target.delete()) {
+                deleteTmp(tmp)
+                return null
+            }
+            if (!tmp.renameTo(target)) {
+                deleteTmp(tmp)
+                return null
+            }
+            pruneIfNeeded(keepKey = cacheKey)
+            return target
+        } catch (ce: CancellationException) {
+            deleteTmp(tmp)
+            throw ce
+        } catch (_: Exception) {
+            deleteTmp(tmp)
+            return null
+        }
+    }
+
+    private suspend fun downloadParallelToCache(cacheKey: String, url: String, userAgent: String): File? {
         val ua = userAgent.ifBlank { ExternalDiscoveryApi.USER_AGENT }
         var conn: HttpURLConnection? = null
-        var firstBytes: ByteArray
-        var totalExpected: Long
-        var resolvedUrl: String
-        var alreadyComplete = false
+        val firstBytes: ByteArray
+        val totalExpected: Long
+        val resolvedUrl: String
+        val alreadyComplete: Boolean
         try {
-            conn = FreshSessionNetwork.openFreshSessionConnection(URL(url)).apply {
-                requestMethod = "GET"
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                instanceFollowRedirects = true
-                setRequestProperty("Accept-Encoding", "identity")
-                setRequestProperty("Range", "bytes=0-${PARALLEL_PROBE_BYTES - 1L}")
-                setRequestProperty("User-Agent", ua)
-            }
+            conn = openConnection(url, ua, "bytes=0-${PARALLEL_PROBE_BYTES - 1L}")
             val code = conn.responseCode
             if (code != 206 && code != 200) return null
             resolvedUrl = conn.url?.toString()?.takeIf { it.isNotBlank() } ?: url
@@ -224,44 +231,22 @@ class AudioStreamCache(
                 firstBytes = out.toByteArray()
                 alreadyComplete = firstBytes.size.toLong() >= totalExpected
             } else {
-                // Server ignored Range and streamed the entire body in one response.
                 val cl = conn.contentLengthLong
                 if (cl > maxTrackBytes) return null
-                cacheDir.mkdirs()
-                val tmp = tempFileFor(cacheKey)
-                val target = fileFor(cacheKey)
-                var written = 0L
-                try {
-                    FileOutputStream(tmp).use { out ->
-                        val buf = ByteArray(32 * 1024)
-                        conn.inputStream.use { inp ->
-                            while (true) {
-                                val n = inp.read(buf)
-                                if (n < 0) break
-                                written += n.toLong()
-                                if (written > maxTrackBytes) return null
-                                out.write(buf, 0, n)
-                            }
+                val activeConn = conn
+                return writeAtomically(cacheKey) { out ->
+                    var written = 0L
+                    val buf = ByteArray(32 * 1024)
+                    activeConn.inputStream.use { inp ->
+                        while (true) {
+                            val n = inp.read(buf)
+                            if (n < 0) break
+                            written += n.toLong()
+                            if (written > maxTrackBytes) return@writeAtomically false
+                            out.write(buf, 0, n)
                         }
-                        out.flush()
                     }
-                    if (written <= 0L || (cl > 0L && written != cl)) {
-                        runCatching { tmp.delete() }
-                        return null
-                    }
-                    if (target.exists()) target.delete()
-                    if (!tmp.renameTo(target)) {
-                        runCatching { tmp.delete() }
-                        return null
-                    }
-                    pruneIfNeeded(keepKey = cacheKey)
-                    return target
-                } catch (ce: CancellationException) {
-                    runCatching { tmp.delete() }
-                    throw ce
-                } catch (_: Exception) {
-                    runCatching { tmp.delete() }
-                    return null
+                    written > 0L && (cl <= 0L || written == cl)
                 }
             }
         } catch (ce: CancellationException) {
@@ -269,7 +254,7 @@ class AudioStreamCache(
         } catch (_: Exception) {
             return null
         } finally {
-            runCatching { conn?.disconnect() }
+            disconnectQuietly(conn)
         }
 
         val parts: List<ByteArray?> = if (alreadyComplete) {
@@ -291,69 +276,29 @@ class AudioStreamCache(
                 cursor = end + 1L
             }
             coroutineScope {
-                ranges.map { (start, end) ->
-                    async(Dispatchers.IO) {
-                        fetchRangeExact(resolvedUrl, ua, start, end)
-                    }
-                }.awaitAll()
+                ranges.map { (start, end) -> async(Dispatchers.IO) { fetchRangeExact(resolvedUrl, ua, start, end) } }.awaitAll()
             }
         }
         if (parts.any { it == null }) return null
 
-        cacheDir.mkdirs()
-        val tmp = tempFileFor(cacheKey)
-        val target = fileFor(cacheKey)
-        var written = 0L
-        try {
-            FileOutputStream(tmp).use { out ->
-                out.write(firstBytes)
-                written += firstBytes.size.toLong()
-                for (part in parts) {
-                    val bytes = part ?: return null
-                    out.write(bytes)
-                    written += bytes.size.toLong()
-                }
-                out.flush()
+        return writeAtomically(cacheKey) { out ->
+            out.write(firstBytes)
+            var written = firstBytes.size.toLong()
+            for (part in parts) {
+                val bytes = part ?: return@writeAtomically false
+                out.write(bytes)
+                written += bytes.size.toLong()
             }
-            if (written != totalExpected) {
-                runCatching { tmp.delete() }
-                return null
-            }
-            if (target.exists()) target.delete()
-            if (!tmp.renameTo(target)) {
-                runCatching { tmp.delete() }
-                return null
-            }
-            pruneIfNeeded(keepKey = cacheKey)
-            return target
-        } catch (ce: CancellationException) {
-            runCatching { tmp.delete() }
-            throw ce
-        } catch (_: Exception) {
-            runCatching { tmp.delete() }
-            return null
+            written == totalExpected
         }
     }
 
-    private fun fetchRangeExact(
-        url: String,
-        userAgent: String,
-        start: Long,
-        end: Long,
-    ): ByteArray? {
+    private fun fetchRangeExact(url: String, userAgent: String, start: Long, end: Long): ByteArray? {
         val expected = (end - start + 1L).toInt()
         if (expected <= 0) return null
         var conn: HttpURLConnection? = null
         return try {
-            conn = FreshSessionNetwork.openFreshSessionConnection(URL(url)).apply {
-                requestMethod = "GET"
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                instanceFollowRedirects = true
-                setRequestProperty("Accept-Encoding", "identity")
-                setRequestProperty("Range", "bytes=$start-$end")
-                setRequestProperty("User-Agent", userAgent)
-            }
+            conn = openConnection(url, userAgent, "bytes=$start-$end")
             if (conn.responseCode != 206) return null
             val out = ByteArrayOutputStream(expected)
             val buf = ByteArray(32 * 1024)
@@ -369,121 +314,41 @@ class AudioStreamCache(
         } catch (_: Exception) {
             null
         } finally {
-            runCatching { conn?.disconnect() }
+            disconnectQuietly(conn)
         }
     }
 
-    /**
-     * Downloads and assembles a VOD HLS audio playlist (e.g. SoundCloud `aac_160k` fMP4 or MP3
-     * HLS segments) atomically into the on-disk audio cache so [LocalStreamProxy.registerFile]
-     * can serve it with exact `Content-Length` and full byte-range seeking.
-     */
-    suspend fun prefetchHlsAudio(
-        cacheKey: String,
-        playlistUrl: String,
-        userAgent: String = "",
-    ): File? = withContext(Dispatchers.IO) {
-        if (cacheKey.isBlank() || playlistUrl.isBlank()) return@withContext null
-        if (playlistUrl.startsWith("http://", ignoreCase = true) && !ExternalImageCache.isLoopbackUrl(playlistUrl)) {
-            return@withContext null
-        }
-        getCachedFile(cacheKey)?.let { return@withContext it }
-
-        val mine = CompletableDeferred<File?>()
-        val existing = inFlight.putIfAbsent(cacheKey, mine)
-        if (existing != null) {
-            return@withContext runCatching { existing.await() }.getOrNull()
-        }
-
-        var result: File? = null
-        try {
-            result = downloadHlsToCache(cacheKey, playlistUrl, userAgent)
-            mine.complete(result)
-            result
-        } catch (ce: CancellationException) {
-            mine.complete(null)
-            throw ce
-        } catch (_: Exception) {
-            mine.complete(null)
-            null
-        } finally {
-            inFlight.remove(cacheKey, mine)
-        }
-    }
-
-    private suspend fun downloadHlsToCache(
-        cacheKey: String,
-        playlistUrl: String,
-        userAgent: String,
-    ): File? {
+    private suspend fun downloadHlsToCache(cacheKey: String, playlistUrl: String, userAgent: String): File? {
         val ua = userAgent.ifBlank { ExternalDiscoveryApi.USER_AGENT }
-        val m3u8Text = fetchSmallBytes(playlistUrl, ua, maxBytes = 512 * 1024)
-            ?.toString(Charsets.UTF_8)
-            ?: return null
+        val m3u8Text = fetchSmallBytes(playlistUrl, ua, maxBytes = 512 * 1024)?.toString(Charsets.UTF_8) ?: return null
         val segmentUrls = parseHlsVodAudioPlaylist(m3u8Text, playlistUrl)
         if (segmentUrls.isEmpty() || segmentUrls.size > MAX_HLS_SEGMENTS) return null
 
         val sem = Semaphore(HLS_CONCURRENCY)
         val parts = coroutineScope {
             segmentUrls.map { segUrl ->
-                async(Dispatchers.IO) {
-                    sem.withPermit {
-                        fetchSmallBytes(segUrl, ua, maxBytes = MAX_HLS_SEGMENT_BYTES)
-                    }
-                }
+                async(Dispatchers.IO) { sem.withPermit { fetchSmallBytes(segUrl, ua, maxBytes = MAX_HLS_SEGMENT_BYTES) } }
             }.awaitAll()
         }
         if (parts.any { it == null || it.isEmpty() }) return null
 
-        cacheDir.mkdirs()
-        val tmp = tempFileFor(cacheKey)
-        val target = fileFor(cacheKey)
-        var written = 0L
-        try {
-            FileOutputStream(tmp).use { out ->
-                for (seg in parts) {
-                    val bytes = seg ?: return null
-                    written += bytes.size.toLong()
-                    if (written > maxTrackBytes) {
-                        return null
-                    }
-                    out.write(bytes)
-                }
-                out.flush()
+        return writeAtomically(cacheKey) { out ->
+            var written = 0L
+            for (seg in parts) {
+                val bytes = seg ?: return@writeAtomically false
+                written += bytes.size.toLong()
+                if (written > maxTrackBytes) return@writeAtomically false
+                out.write(bytes)
             }
-            if (written <= 0L) {
-                runCatching { tmp.delete() }
-                return null
-            }
-            if (target.exists()) target.delete()
-            if (!tmp.renameTo(target)) {
-                runCatching { tmp.delete() }
-                return null
-            }
-            pruneIfNeeded(keepKey = cacheKey)
-            return target
-        } catch (ce: CancellationException) {
-            runCatching { tmp.delete() }
-            throw ce
-        } catch (_: Exception) {
-            runCatching { tmp.delete() }
-            return null
+            written > 0L
         }
     }
 
     private fun fetchSmallBytes(url: String, userAgent: String, maxBytes: Int): ByteArray? {
         var conn: HttpURLConnection? = null
         return try {
-            conn = FreshSessionNetwork.openFreshSessionConnection(URL(url)).apply {
-                requestMethod = "GET"
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                instanceFollowRedirects = true
-                setRequestProperty("Accept-Encoding", "identity")
-                setRequestProperty("User-Agent", userAgent)
-            }
-            val code = conn.responseCode
-            if (code !in 200..299) return null
+            conn = openConnection(url, userAgent)
+            if (conn.responseCode !in 200..299) return null
             val out = ByteArrayOutputStream(16 * 1024)
             val buf = ByteArray(16 * 1024)
             conn.inputStream.use { inp ->
@@ -498,36 +363,18 @@ class AudioStreamCache(
         } catch (_: Exception) {
             null
         } finally {
-            runCatching { conn?.disconnect() }
+            disconnectQuietly(conn)
         }
     }
 
-    /** Stores already-fetched bytes atomically (primarily for tests and direct local ingestion). */
     fun putBytes(cacheKey: String, bytes: ByteArray): File? {
         if (cacheKey.isBlank() || bytes.isEmpty() || bytes.size.toLong() > maxTrackBytes) return null
-        cacheDir.mkdirs()
-        val tmp = tempFileFor(cacheKey)
-        val target = fileFor(cacheKey)
-        return try {
-            FileOutputStream(tmp).use { out ->
-                out.write(bytes)
-                out.flush()
-            }
-            if (target.exists()) target.delete()
-            if (!tmp.renameTo(target)) {
-                tmp.delete()
-                null
-            } else {
-                pruneIfNeeded(keepKey = cacheKey)
-                target
-            }
-        } catch (_: Exception) {
-            runCatching { tmp.delete() }
-            null
+        return writeAtomically(cacheKey) { out ->
+            out.write(bytes)
+            true
         }
     }
 
-    /** Clears all unpinned cached tracks (excluding [keepKey]), returning total bytes freed. */
     fun clearUnpinned(keepKey: String? = null): Long {
         synchronized(pruneLock) {
             if (!cacheDir.isDirectory) return 0L
@@ -545,9 +392,7 @@ class AudioStreamCache(
                 }
                 if (base == keepSanitized || base in pinnedSanitized) continue
                 val len = file.length()
-                if (file.delete()) {
-                    freed += len
-                }
+                if (file.delete()) freed += len
             }
             return freed
         }
@@ -556,23 +401,18 @@ class AudioStreamCache(
     internal fun pruneIfNeeded(keepKey: String? = null) {
         synchronized(pruneLock) {
             if (!cacheDir.isDirectory) return
-            val files = cacheDir.listFiles()
-                ?.filter { it.isFile && it.name.endsWith(AUDIO_EXT) }
-                ?: return
+            val files = cacheDir.listFiles()?.filter { it.isFile && it.name.endsWith(AUDIO_EXT) } ?: return
             var total = files.sumOf { it.length() }
             if (total <= maxBytes) return
 
             val keepName = keepKey?.let { "${sanitizeKey(it)}$AUDIO_EXT" }
             val pinnedNames = pinnedKeys.map { "${sanitizeKey(it)}$AUDIO_EXT" }.toHashSet()
-            val candidates = files
-                .filter { it.name != keepName && it.name !in pinnedNames }
-                .sortedBy { it.lastModified() }
-
+            val candidates = files.filter { it.name != keepName && it.name !in pinnedNames }.sortedBy { it.lastModified() }
             for (file in candidates) {
                 if (total <= maxBytes) break
                 val len = file.length()
                 if (file.delete()) {
-                    // The sidecar may not exist; File.delete() reports that as false and never throws here.
+                    // Sidecar may not exist; File.delete() returns false without throwing.
                     File(cacheDir, file.name.removeSuffix(AUDIO_EXT) + SRC_EXT).delete()
                     total -= len
                 }
@@ -581,94 +421,50 @@ class AudioStreamCache(
     }
 
     private fun downloadToCache(cacheKey: String, url: String, userAgent: String): File? {
-        cacheDir.mkdirs()
-        val tmp = tempFileFor(cacheKey)
-        val target = fileFor(cacheKey)
         var written = 0L
         var totalExpected = -1L
-        try {
-            FileOutputStream(tmp).use { out ->
-                val buf = ByteArray(32 * 1024)
-                while (true) {
-                    val rangeEnd = if (totalExpected > 0L) {
-                        minOf(totalExpected - 1L, written + CHUNK_BYTES - 1L)
+        return writeAtomically(cacheKey) { out ->
+            val buf = ByteArray(32 * 1024)
+            while (true) {
+                val rangeEnd = if (totalExpected > 0L) minOf(totalExpected - 1L, written + CHUNK_BYTES - 1L) else written + CHUNK_BYTES - 1L
+                var conn: HttpURLConnection? = null
+                try {
+                    conn = openConnection(url, userAgent, "bytes=$written-$rangeEnd")
+                    val code = conn.responseCode
+                    if (code != 206 && code != 200) return@writeAtomically false
+
+                    if (code == 206) {
+                        parseTotalFromContentRange(conn.getHeaderField("Content-Range"))?.let { totalExpected = it }
                     } else {
-                        written + CHUNK_BYTES - 1L
+                        val cl = conn.contentLengthLong
+                        if (cl > 0L) totalExpected = cl
                     }
-                    var conn: HttpURLConnection? = null
-                    try {
-                        conn = FreshSessionNetwork.openFreshSessionConnection(URL(url)).apply {
-                            requestMethod = "GET"
-                            connectTimeout = CONNECT_TIMEOUT_MS
-                            readTimeout = READ_TIMEOUT_MS
-                            instanceFollowRedirects = true
-                            setRequestProperty("Accept-Encoding", "identity")
-                            setRequestProperty("Range", "bytes=$written-$rangeEnd")
-                            // A blank persisted user agent must not fall back to the runtime default (Dalvik).
-                            setRequestProperty("User-Agent", userAgent.ifBlank { ExternalDiscoveryApi.USER_AGENT })
-                        }
-                        val code = conn.responseCode
-                        if (code != 206 && code != 200) return null
+                    if (totalExpected > maxTrackBytes) return@writeAtomically false
 
-                        if (code == 206) {
-                            parseTotalFromContentRange(conn.getHeaderField("Content-Range"))?.let { parsed ->
-                                totalExpected = parsed
-                            }
-                        } else {
-                            val cl = conn.contentLengthLong
-                            if (cl > 0L) totalExpected = cl
+                    var chunkBytes = 0L
+                    conn.inputStream.use { inp ->
+                        while (true) {
+                            val n = inp.read(buf)
+                            if (n < 0) break
+                            out.write(buf, 0, n)
+                            written += n.toLong()
+                            chunkBytes += n.toLong()
+                            if (written > maxTrackBytes) return@writeAtomically false
                         }
-
-                        if (totalExpected > maxTrackBytes) return null
-
-                        var chunkBytes = 0L
-                        conn.inputStream.use { inp ->
-                            while (true) {
-                                val n = inp.read(buf)
-                                if (n < 0) break
-                                out.write(buf, 0, n)
-                                written += n.toLong()
-                                chunkBytes += n.toLong()
-                                if (written > maxTrackBytes) return null
-                            }
-                        }
-
-                        if (code == 200) {
-                            // Server ignored Range and streamed the entire body in one response.
-                            if (totalExpected > 0L && written < totalExpected) return null
-                            break
-                        }
-                        if (chunkBytes == 0L) return null
-                        if (totalExpected > 0L && written >= totalExpected) break
-                        if (totalExpected <= 0L && chunkBytes < CHUNK_BYTES) break
-                    } finally {
-                        runCatching { conn?.disconnect() }
                     }
+
+                    if (code == 200) {
+                        if (totalExpected > 0L && written < totalExpected) return@writeAtomically false
+                        break
+                    }
+                    if (chunkBytes == 0L) return@writeAtomically false
+                    if (totalExpected > 0L && written >= totalExpected) break
+                    if (totalExpected <= 0L && chunkBytes < CHUNK_BYTES) break
+                } finally {
+                    disconnectQuietly(conn)
                 }
-                out.flush()
             }
-
-            if (written <= 0L) {
-                runCatching { tmp.delete() }
-                return null
-            }
-            if (totalExpected > 0L && written != totalExpected) {
-                runCatching { tmp.delete() }
-                return null
-            }
-            if (target.exists()) target.delete()
-            if (!tmp.renameTo(target)) {
-                runCatching { tmp.delete() }
-                return null
-            }
-            pruneIfNeeded(keepKey = cacheKey)
-            return target
-        } catch (ce: CancellationException) {
-            runCatching { tmp.delete() }
-            throw ce
-        } catch (_: Exception) {
-            runCatching { tmp.delete() }
-            return null
+            written > 0L && (totalExpected <= 0L || written == totalExpected)
         }
     }
 
@@ -700,17 +496,13 @@ class AudioStreamCache(
             for (rawLine in playlistText.lineSequence()) {
                 val line = rawLine.trim()
                 if (line.isEmpty()) continue
-                if (line.startsWith("#EXT-X-KEY", ignoreCase = true) &&
-                    !line.contains("METHOD=NONE", ignoreCase = true)
-                ) {
+                if (line.startsWith("#EXT-X-KEY", ignoreCase = true) && !line.contains("METHOD=NONE", ignoreCase = true)) {
                     // Encrypted HLS streams cannot be concatenated directly.
                     return emptyList()
                 }
                 if (line.startsWith("#EXT-X-MAP", ignoreCase = true)) {
                     val uri = HLS_MAP_URI_RE.find(line)?.groupValues?.getOrNull(1)?.trim().orEmpty()
-                    if (uri.isNotEmpty()) {
-                        runCatching { URL(base, uri).toString() }.getOrNull()?.let { out.add(it) }
-                    }
+                    if (uri.isNotEmpty()) runCatching { URL(base, uri).toString() }.getOrNull()?.let { out.add(it) }
                     continue
                 }
                 if (line.startsWith("#")) continue
@@ -727,8 +519,7 @@ class AudioStreamCache(
                 return "url_${sha256Short(url)}"
             }
             val sig = "${track.artist.trim().lowercase(Locale.ROOT)}|${track.title.trim().lowercase(Locale.ROOT)}"
-            if (sig != "|") return "sig_${sha256Short(sig)}"
-            return "key_${sha256Short(track.key)}"
+            return if (sig != "|") "sig_${sha256Short(sig)}" else "key_${sha256Short(track.key)}"
         }
 
         internal fun parseTotalFromContentRange(header: String?): Long? {
@@ -743,11 +534,9 @@ class AudioStreamCache(
 
         private fun sha256Short(text: String): String {
             val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
-            val sb = StringBuilder(24)
-            for (i in 0 until 12) {
-                sb.append(String.format(Locale.ROOT, "%02x", digest[i].toInt() and 0xFF))
+            return buildString(24) {
+                for (i in 0 until 12) append(String.format(Locale.ROOT, "%02x", digest[i].toInt() and 0xFF))
             }
-            return sb.toString()
         }
     }
 }

@@ -276,6 +276,131 @@ private fun ShuffleAllRow(enabled: Boolean, count: Int?, onShuffle: () -> Unit) 
     }
 }
 
+@Composable
+private fun FollowedArtistsRow(
+    favoriteArtists: List<FavoriteArtistRecord>,
+    keyPrefix: String,
+    model: AppModel,
+    onOpenArtist: (String) -> Unit,
+    edgePad: Dp = 20.dp,
+) {
+    LazyRow(
+        contentPadding = PaddingValues(horizontal = edgePad),
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        items(favoriteArtists, key = { "$keyPrefix-${it.stableKey}" }) { fav ->
+            YtmArtistChipCard(
+                artist = YtmArtistSummary(
+                    browseId = fav.browseId,
+                    name = fav.name,
+                    subscribers = fav.songs.takeIf { it.isNotEmpty() }?.let { plural(it.size, "song", "songs") } ?: fav.subscribers,
+                    artUrl = fav.artUrl,
+                ),
+                onClick = { openFollowedArtist(model, fav, onOpenArtist) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun LibraryAlbumsLazyRow(
+    albums: List<LibraryTile>,
+    model: AppModel,
+    onOpenAlbum: (String) -> Unit,
+    keyPrefix: String = "",
+    edgePad: Dp = 20.dp,
+    itemSpacing: Dp = 12.dp,
+    cardModifier: Modifier = Modifier,
+    showPlayOverlay: Boolean = true,
+    showStateLine: Boolean = true,
+) {
+    val haptics = LocalHapticFeedback.current
+    LazyRow(
+        contentPadding = PaddingValues(horizontal = edgePad),
+        horizontalArrangement = Arrangement.spacedBy(itemSpacing),
+    ) {
+        items(albums, key = { if (keyPrefix.isEmpty()) it.key else "$keyPrefix-${it.key}" }) { album ->
+            AlbumShelfCard(
+                album = album,
+                onOpen = { onOpenAlbum(album.key) },
+                onPlay = {
+                    val list = album.toTrackItems()
+                    if (list.isNotEmpty()) {
+                        model.music.playTrackList(list, -1, album.album.ifBlank { album.title }, shuffleOn = false)
+                    }
+                },
+                onLongClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    model.openPeek(PeekTarget.LibraryAlbum(album))
+                },
+                modifier = cardModifier,
+                showPlayOverlay = showPlayOverlay,
+                showStateLine = showStateLine,
+            )
+        }
+    }
+}
+
+@Composable
+private fun DiscoverAlbumCardBound(
+    album: SuggestedAlbum,
+    model: AppModel,
+    modifier: Modifier = Modifier,
+) {
+    val haptics = LocalHapticFeedback.current
+    DiscoverAlbumShelfCard(
+        album = album,
+        onClick = {
+            model.openExternalAlbum(browseId = "", title = album.title, artist = album.artist, artUrl = album.artUrl)
+        },
+        onLongClick = {
+            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+            model.openPeek(PeekTarget.DiscoverAlbum(album))
+        },
+        modifier = modifier,
+    )
+}
+
+private fun TrackRow.toMenuTarget(): TrackMenuTarget = TrackMenuTarget(
+    title = name,
+    artist = artist,
+    album = albumName,
+    albumKey = album.key,
+    entryKey = entry.key,
+    inLibrary = true,
+    isExternal = false,
+    localTrack = toTrackItem(),
+)
+
+@Composable
+private fun BloomHeaderBox(hue: Int, content: @Composable () -> Unit) {
+    val bloomColor = Color.hsl(normalizeHue(hue.toLong()).toFloat(), 0.50f, 0.24f)
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(
+                Brush.verticalGradient(
+                    0.0f to bloomColor,
+                    0.62f to bloomColor.copy(alpha = 0.22f),
+                    1.0f to Bg,
+                ),
+            ),
+    ) {
+        content()
+    }
+}
+
+@Composable
+private fun androidx.compose.foundation.layout.BoxScope.FloatingBackOverlay(onBack: () -> Unit) {
+    FloatingDetailBackButton(
+        onBack = onBack,
+        modifier = Modifier
+            .align(Alignment.TopStart)
+            .statusBarsPadding()
+            .padding(start = 16.dp, top = 8.dp),
+    )
+}
+
 /** A round icon button on the album page (Shuffle, Download, Like), named for TalkBack by [label]. */
 @Composable
 private fun RoundAlbumAction(
@@ -283,11 +408,12 @@ private fun RoundAlbumAction(
     label: String,
     tint: Color = Ink,
     enabled: Boolean = true,
+    size: Dp = 48.dp,
     onClick: () -> Unit,
 ) {
     Box(
         modifier = Modifier
-            .size(48.dp)
+            .size(size)
             .cardSurface(CircleShape)
             .semantics { contentDescription = label }
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
@@ -563,24 +689,7 @@ fun ListenScreen(
                                     actionLabel = "All artists →",
                                     onAction = { model.listenTab.value = ListenTab.Artists },
                                 )
-                                LazyRow(
-                                    contentPadding = PaddingValues(horizontal = edgePad),
-                                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                                ) {
-                                    items(favoriteArtists, key = { "listen-fav-${it.stableKey}" }) { fav ->
-                                        YtmArtistChipCard(
-                                            artist = YtmArtistSummary(
-                                                browseId = fav.browseId,
-                                                name = fav.name,
-                                                subscribers = fav.songs.takeIf { it.isNotEmpty() }
-                                                    ?.let { plural(it.size, "song", "songs") }
-                                                    ?: fav.subscribers,
-                                                artUrl = fav.artUrl,
-                                            ),
-                                            onClick = { openFollowedArtist(model, fav, onOpenArtist) },
-                                        )
-                                    }
-                                }
+                                FollowedArtistsRow(favoriteArtists, "listen-fav", model, onOpenArtist, edgePad)
                             }
                         }
                     }
@@ -683,30 +792,17 @@ fun ListenScreen(
                                     actionLabel = "See all",
                                     onAction = { model.listenTab.value = ListenTab.Albums },
                                 )
-                                LazyRow(
-                                    contentPadding = PaddingValues(horizontal = edgePad),
-                                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                                ) {
-                                    items(catalog.albums.take(12), key = { "lalb-${it.key}" }) { album ->
-                                        AlbumShelfCard(
-                                            album = album,
-                                            onOpen = { onOpenAlbum(album.key) },
-                                            onPlay = {
-                                                val list = album.toTrackItems()
-                                                if (list.isNotEmpty()) {
-                                                    model.music.playTrackList(list, -1, album.album.ifBlank { album.title }, shuffleOn = false)
-                                                }
-                                            },
-                                            onLongClick = {
-                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                model.openPeek(PeekTarget.LibraryAlbum(album))
-                                            },
-                                            modifier = Modifier.width(138.dp),
-                                            showPlayOverlay = false,
-                                            showStateLine = false,
-                                        )
-                                    }
-                                }
+                                LibraryAlbumsLazyRow(
+                                    albums = catalog.albums.take(12),
+                                    model = model,
+                                    onOpenAlbum = onOpenAlbum,
+                                    keyPrefix = "lalb",
+                                    edgePad = edgePad,
+                                    itemSpacing = 14.dp,
+                                    cardModifier = Modifier.width(138.dp),
+                                    showPlayOverlay = false,
+                                    showStateLine = false,
+                                )
                             }
                         }
                     }
@@ -719,21 +815,7 @@ fun ListenScreen(
                                     horizontalArrangement = Arrangement.spacedBy(14.dp),
                                 ) {
                                     items(discoverAlbums, key = { "ldisc-${it.artist}-${it.title}" }) { alb ->
-                                        DiscoverAlbumShelfCard(
-                                            album = alb,
-                                            onClick = {
-                                                model.openExternalAlbum(
-                                                    browseId = "",
-                                                    title = alb.title,
-                                                    artist = alb.artist,
-                                                    artUrl = alb.artUrl,
-                                                )
-                                            },
-                                            onLongClick = {
-                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                model.openPeek(PeekTarget.DiscoverAlbum(alb))
-                                            },
-                                        )
+                                        DiscoverAlbumCardBound(alb, model)
                                     }
                                 }
                             }
@@ -784,25 +866,7 @@ fun ListenScreen(
                             modifier = Modifier.padding(start = edgePad, end = edgePad, top = 10.dp, bottom = 8.dp),
                             horizontalArrangement = Arrangement.spacedBy(14.dp),
                         ) {
-                            pair.forEach { cell ->
-                                val alb = cell.item
-                                DiscoverAlbumShelfCard(
-                                    album = alb,
-                                    onClick = {
-                                        model.openExternalAlbum(
-                                            browseId = "",
-                                            title = alb.title,
-                                            artist = alb.artist,
-                                            artUrl = alb.artUrl,
-                                        )
-                                    },
-                                    onLongClick = {
-                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        model.openPeek(PeekTarget.DiscoverAlbum(alb))
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
+                            pair.forEach { cell -> DiscoverAlbumCardBound(cell.item, model, Modifier.weight(1f)) }
                             if (pair.size == 1) Spacer(Modifier.weight(1f))
                         }
                     }
@@ -823,24 +887,7 @@ fun ListenScreen(
                                 fontWeight = FontWeight.Bold,
                                 modifier = Modifier.padding(horizontal = edgePad),
                             )
-                            LazyRow(
-                                contentPadding = PaddingValues(horizontal = edgePad),
-                                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                            ) {
-                                items(favoriteArtists, key = { "tab-fav-${it.stableKey}" }) { fav ->
-                                    YtmArtistChipCard(
-                                        artist = YtmArtistSummary(
-                                            browseId = fav.browseId,
-                                            name = fav.name,
-                                            subscribers = fav.songs.takeIf { it.isNotEmpty() }
-                                                ?.let { plural(it.size, "song", "songs") }
-                                                ?: fav.subscribers,
-                                            artUrl = fav.artUrl,
-                                        ),
-                                        onClick = { openFollowedArtist(model, fav, onOpenArtist) },
-                                    )
-                                }
-                            }
+                            FollowedArtistsRow(favoriteArtists, "tab-fav", model, onOpenArtist, edgePad)
                         }
                     }
                     if (artists.isNotEmpty()) {
@@ -1049,35 +1096,21 @@ fun ListenScreen(
                             modifier = Modifier.fillMaxSize(),
                         ) {
                             itemsIndexed(tracks, key = { idx, row -> "${row.entry.key}-$idx" }) { idx, row ->
-                                val rowId = canonicalSongId(row.name, row.artist, entryKey = row.entry.key)
-                                FlatTrackRow(
+                                FlatTrackRowBound(
                                     row = row,
-                                    isPlaying = row.item.matches(activeKey),
-                                    liked = rowId in likedIds,
-                                    onToggleLike = { model.toggleLikeTrackRow(row) },
+                                    model = model,
+                                    activeKey = activeKey,
+                                    likedIds = likedIds,
+                                    queueLabel = row.albumName,
                                     onPlay = {
-                                        val items = tracks.map { it.toTrackItem() }
-                                        model.music.playTrackList(items, idx, if (savedOnly) "On this phone" else "Tracks")
-                                    },
-                                    onPlayNext = { model.music.playNext(listOf(row.toTrackItem()), row.albumName) },
-                                    onPlayLast = { model.music.playLast(listOf(row.toTrackItem()), row.albumName) },
-                                    onStartRadio = { model.startSongRadio(row.toTrackItem()) },
-                                    onOpenAlbum = { onOpenAlbum(row.album.key) },
-                                    onOpenArtist = { onOpenArtist(libraryArtistKey(row.artist)) },
-                                    onLongClick = {
-                                        model.openTrackMenu(
-                                            TrackMenuTarget(
-                                                title = row.name,
-                                                artist = row.artist,
-                                                album = row.albumName,
-                                                albumKey = row.album.key,
-                                                entryKey = row.entry.key,
-                                                inLibrary = true,
-                                                isExternal = false,
-                                                localTrack = row.toTrackItem(),
-                                            ),
+                                        model.music.playTrackList(
+                                            tracks.map { it.toTrackItem() },
+                                            idx,
+                                            if (savedOnly) "On this phone" else "Tracks",
                                         )
                                     },
+                                    onOpenAlbum = { onOpenAlbum(row.album.key) },
+                                    onOpenArtist = { onOpenArtist(libraryArtistKey(row.artist)) },
                                 )
                                 HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                             }
@@ -1127,6 +1160,33 @@ private fun songStateLabel(entry: Entry, ripeness: Ripeness?): String? = when {
     isDownloading(entry) -> downloadingLabel(listOf(entry))
     isSaved(entry) -> null
     else -> unsavedLabel(entry).takeIf { ripeness == null || it != "Not on this phone" }
+}
+
+@Composable
+private fun FlatTrackRowBound(
+    row: TrackRow,
+    model: AppModel,
+    activeKey: String?,
+    likedIds: Set<String>,
+    queueLabel: String,
+    onPlay: () -> Unit,
+    onOpenAlbum: () -> Unit,
+    onOpenArtist: () -> Unit,
+) {
+    val rowId = canonicalSongId(row.name, row.artist, entryKey = row.entry.key)
+    FlatTrackRow(
+        row = row,
+        isPlaying = row.item.matches(activeKey),
+        liked = rowId in likedIds,
+        onToggleLike = { model.toggleLikeTrackRow(row) },
+        onPlay = onPlay,
+        onPlayNext = { model.music.playNext(listOf(row.toTrackItem()), queueLabel) },
+        onPlayLast = { model.music.playLast(listOf(row.toTrackItem()), queueLabel) },
+        onStartRadio = { model.startSongRadio(row.toTrackItem()) },
+        onOpenAlbum = onOpenAlbum,
+        onOpenArtist = onOpenArtist,
+        onLongClick = { model.openTrackMenu(row.toMenuTarget()) },
+    )
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -1258,13 +1318,7 @@ fun AlbumDetailScreen(
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text("Album not found.", color = Dim, fontSize = 14.sp)
             }
-            FloatingDetailBackButton(
-                onBack = onBack,
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .statusBarsPadding()
-                    .padding(start = 16.dp, top = 8.dp),
-            )
+            FloatingBackOverlay(onBack)
         }
         return
     }
@@ -1314,8 +1368,6 @@ fun AlbumDetailScreen(
     }
     val activeKey = musicState.currentTrack?.key
     val albumTitle = album.album.ifBlank { album.title }
-    val hue = ((album.hue % 360) + 360) % 360
-    val bloomColor = Color.hsl(hue.toFloat(), 0.50f, 0.24f)
 
     Box(Modifier.fillMaxSize().background(Bg)) {
         LazyColumn(
@@ -1323,17 +1375,7 @@ fun AlbumDetailScreen(
             contentPadding = PaddingValues(bottom = 32.dp),
         ) {
             item(key = "header") {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(
-                            Brush.verticalGradient(
-                                0.0f to bloomColor,
-                                0.62f to bloomColor.copy(alpha = 0.22f),
-                                1.0f to Bg,
-                            ),
-                        ),
-                ) {
+                BloomHeaderBox(album.hue) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1438,16 +1480,7 @@ fun AlbumDetailScreen(
                                 model.setTracksLiked(trackItems, liked = !liked)
                             }
                             Box {
-                                Box(
-                                    modifier = Modifier
-                                        .size(48.dp)
-                                        .cardSurface(CircleShape)
-                                        .semantics { contentDescription = "More options" }
-                                        .clickable { moreMenu = true },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(MoreVertIcon, null, tint = Ink, modifier = Modifier.size(20.dp))
-                                }
+                                RoundAlbumAction(MoreVertIcon, "More options") { moreMenu = true }
                                 DropdownMenu(expanded = moreMenu, onDismissRequest = { moreMenu = false }) {
                                     if (album.artist.isNotBlank()) {
                                         DropdownMenuItem(
@@ -1549,19 +1582,7 @@ fun AlbumDetailScreen(
                             },
                             onLongClick = {
                                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                val rowTrack = TrackRow(album, item).toTrackItem()
-                                model.openTrackMenu(
-                                    TrackMenuTarget(
-                                        title = rowTrack.title,
-                                        artist = rowTrack.artist,
-                                        album = albumTitle,
-                                        albumKey = album.key,
-                                        entryKey = rowTrack.key,
-                                        inLibrary = true,
-                                        isExternal = false,
-                                        localTrack = rowTrack,
-                                    ),
-                                )
+                                model.openTrackMenu(TrackRow(album, item).toMenuTarget())
                             },
                         )
                         .padding(start = 20.dp, end = 8.dp, top = 12.dp, bottom = 12.dp),
@@ -1686,42 +1707,15 @@ fun AlbumDetailScreen(
 
             if (moreByArtist.isNotEmpty()) {
                 item(key = "more-by-artist") {
-                    val haptics = LocalHapticFeedback.current
                     Column(Modifier.padding(top = 22.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         SectionHeader(title = "More by ${album.artist}")
-                        LazyRow(
-                            contentPadding = PaddingValues(horizontal = 20.dp),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            items(moreByArtist, key = { it.key }) { sibling ->
-                                AlbumShelfCard(
-                                    album = sibling,
-                                    onOpen = { onOpenAlbum(sibling.key) },
-                                    onPlay = {
-                                        val list = sibling.toTrackItems()
-                                        if (list.isNotEmpty()) {
-                                            model.music.playTrackList(list, -1, sibling.album.ifBlank { sibling.title }, shuffleOn = false)
-                                        }
-                                    },
-                                    onLongClick = {
-                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        model.openPeek(PeekTarget.LibraryAlbum(sibling))
-                                    },
-                                )
-                            }
-                        }
+                        LibraryAlbumsLazyRow(moreByArtist, model, onOpenAlbum)
                     }
                 }
             }
         }
 
-        FloatingDetailBackButton(
-            onBack = onBack,
-            modifier = Modifier
-                .align(Alignment.TopStart)
-                .statusBarsPadding()
-                .padding(start = 16.dp, top = 8.dp),
-        )
+        FloatingBackOverlay(onBack)
 
         if (showProvenance) {
             ProvenanceBottomSheet(
@@ -1794,13 +1788,7 @@ fun ArtistDetailScreen(
                     )
                 }
             }
-            FloatingDetailBackButton(
-                onBack = onBack,
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .statusBarsPadding()
-                    .padding(start = 16.dp, top = 8.dp),
-            )
+            FloatingBackOverlay(onBack)
         }
         return
     }
@@ -1809,18 +1797,13 @@ fun ArtistDetailScreen(
     val likedSongs by model.likedSongs.collectAsState()
     var showAllTracks by remember(artist.key) { mutableStateOf(false) }
     var moreMenu by remember { mutableStateOf(false) }
-    // The same list Library › Artists shows under Followed Artists.
     val following = FavoriteArtistReducer.isFavorited(favoriteArtists, "", artist.name, FollowSource.Library)
     val likedIds = remember(likedSongs, catalog) { catalog.likedIds(likedSongs) }
     val followed by model.followedChannels.collectAsState()
     val videos = remember(catalog, followed, artist.key) { artistVideos(catalog, bandChannelKeys(catalog, followed, artist.key)) }
-    val haptics = LocalHapticFeedback.current
     val allItems = remember(artist) { artist.tracks.map { it.toTrackItem() } }
     val visibleTracks = if (showAllTracks) artist.tracks else artist.tracks.take(8)
     val activeKey = musicState.currentTrack?.key
-    val firstHue = artist.albums.firstOrNull()?.hue ?: 255
-    val hue = ((firstHue % 360) + 360) % 360
-    val bloomColor = Color.hsl(hue.toFloat(), 0.50f, 0.24f)
 
     Box(Modifier.fillMaxSize().background(Bg)) {
         LazyColumn(
@@ -1828,17 +1811,7 @@ fun ArtistDetailScreen(
             contentPadding = PaddingValues(bottom = 32.dp),
         ) {
             item(key = "artist-header") {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(
-                            Brush.verticalGradient(
-                                0.0f to bloomColor,
-                                0.62f to bloomColor.copy(alpha = 0.22f),
-                                1.0f to Bg,
-                            ),
-                        ),
-                ) {
+                BloomHeaderBox(artist.albums.firstOrNull()?.hue ?: 255) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1902,16 +1875,7 @@ fun ArtistDetailScreen(
                                 modifier = Modifier.weight(1f).heightIn(min = 46.dp),
                             )
                             Box {
-                                Box(
-                                    modifier = Modifier
-                                        .size(46.dp)
-                                        .cardSurface(CircleShape)
-                                        .semantics { contentDescription = "More options" }
-                                        .clickable { moreMenu = true },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(MoreVertIcon, null, tint = Ink, modifier = Modifier.size(20.dp))
-                                }
+                                RoundAlbumAction(MoreVertIcon, "More options", size = 46.dp) { moreMenu = true }
                                 DropdownMenu(expanded = moreMenu, onDismissRequest = { moreMenu = false }) {
                                     DropdownMenuItem(
                                         text = { Text("Start artist radio") },
@@ -1941,35 +1905,15 @@ fun ArtistDetailScreen(
             }
 
             itemsIndexed(visibleTracks, key = { idx, row -> "${row.entry.key}-$idx" }) { idx, row ->
-                val rowId = canonicalSongId(row.name, row.artist, entryKey = row.entry.key)
-                FlatTrackRow(
+                FlatTrackRowBound(
                     row = row,
-                    isPlaying = row.item.matches(activeKey),
-                    liked = rowId in likedIds,
-                    onToggleLike = { model.toggleLikeTrackRow(row) },
-                    onPlay = {
-                        // Rule 13: Plays the artist's visible tracks list from this row.
-                        model.music.playTrackList(visibleTracks.map { it.toTrackItem() }, idx, artist.name)
-                    },
-                    onPlayNext = { model.music.playNext(listOf(row.toTrackItem()), artist.name) },
-                    onPlayLast = { model.music.playLast(listOf(row.toTrackItem()), artist.name) },
-                    onStartRadio = { model.startSongRadio(row.toTrackItem()) },
+                    model = model,
+                    activeKey = activeKey,
+                    likedIds = likedIds,
+                    queueLabel = artist.name,
+                    onPlay = { model.music.playTrackList(visibleTracks.map { it.toTrackItem() }, idx, artist.name) },
                     onOpenAlbum = { onOpenAlbum(row.album.key) },
                     onOpenArtist = {},
-                    onLongClick = {
-                        model.openTrackMenu(
-                            TrackMenuTarget(
-                                title = row.name,
-                                artist = row.artist,
-                                album = row.albumName,
-                                albumKey = row.album.key,
-                                entryKey = row.entry.key,
-                                inLibrary = true,
-                                isExternal = false,
-                                localTrack = row.toTrackItem(),
-                            ),
-                        )
-                    },
                 )
                 HorizontalDivider(thickness = 0.5.dp, color = ListDivider, modifier = Modifier.padding(horizontal = 20.dp))
             }
@@ -1987,27 +1931,7 @@ fun ArtistDetailScreen(
             item(key = "artist-albums") {
                 Column(Modifier.padding(top = 20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     SectionHeader(title = "Albums")
-                    LazyRow(
-                        contentPadding = PaddingValues(horizontal = 20.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        items(artist.albums, key = { it.key }) { album ->
-                            AlbumShelfCard(
-                                album = album,
-                                onOpen = { onOpenAlbum(album.key) },
-                                onPlay = {
-                                    val list = album.toTrackItems()
-                                    if (list.isNotEmpty()) {
-                                        model.music.playTrackList(list, -1, album.album.ifBlank { album.title }, shuffleOn = false)
-                                    }
-                                },
-                                onLongClick = {
-                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    model.openPeek(PeekTarget.LibraryAlbum(album))
-                                },
-                            )
-                        }
-                    }
+                    LibraryAlbumsLazyRow(artist.albums, model, onOpenAlbum)
                 }
             }
 
@@ -2049,13 +1973,7 @@ fun ArtistDetailScreen(
             }
         }
 
-        FloatingDetailBackButton(
-            onBack = onBack,
-            modifier = Modifier
-                .align(Alignment.TopStart)
-                .statusBarsPadding()
-                .padding(start = 16.dp, top = 8.dp),
-        )
+        FloatingBackOverlay(onBack)
     }
 }
 

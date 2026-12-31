@@ -546,6 +546,24 @@ object MusicQueue {
         )
     }
 
+    private fun clearQueueState(state: MusicState, nowMs: Long, clearAudioInfo: Boolean = false): MusicState =
+        state.copy(
+            queue = emptyList(),
+            order = emptyList(),
+            index = -1,
+            sourceLabel = "",
+            pausedForVideo = false,
+            finished = true,
+            positionMs = 0L,
+            durationMs = null,
+            playing = false,
+            buffering = false,
+            error = null,
+            audioCodec = if (clearAudioInfo) null else state.audioCodec,
+            audioOutput = if (clearAudioInfo) null else state.audioOutput,
+            updatedAt = nowMs,
+        )
+
     fun removeFromQueue(
         state: MusicState,
         orderIndex: Int,
@@ -553,23 +571,7 @@ object MusicQueue {
     ): QueueStep {
         if (orderIndex !in state.order.indices) return QueueStep(state)
         if (state.order.size <= 1) {
-            return QueueStep(
-                state = state.copy(
-                    queue = emptyList(),
-                    order = emptyList(),
-                    index = -1,
-                    sourceLabel = "",
-                    pausedForVideo = false,
-                    finished = true,
-                    positionMs = 0L,
-                    durationMs = null,
-                    playing = false,
-                    buffering = false,
-                    error = null,
-                    updatedAt = nowMs,
-                ),
-                reachedEnd = true,
-            )
+            return QueueStep(state = clearQueueState(state, nowMs), reachedEnd = true)
         }
         val nextOrder = state.order.toMutableList().apply { removeAt(orderIndex) }
         return when {
@@ -622,22 +624,7 @@ object MusicQueue {
                 item.entry.source !in presentSources
         }
         if (keepOld.size == state.queue.size) return state
-        if (keepOld.isEmpty()) {
-            return state.copy(
-                queue = emptyList(),
-                order = emptyList(),
-                index = -1,
-                sourceLabel = "",
-                pausedForVideo = false,
-                finished = true,
-                positionMs = 0L,
-                durationMs = null,
-                playing = false,
-                buffering = false,
-                error = null,
-                updatedAt = nowMs,
-            )
-        }
+        if (keepOld.isEmpty()) return clearQueueState(state, nowMs)
         val oldToNew = HashMap<Int, Int>(keepOld.size)
         keepOld.forEachIndexed { newIdx, oldIdx -> oldToNew[oldIdx] = newIdx }
         val newQueue = keepOld.map { state.queue[it] }
@@ -709,22 +696,7 @@ object MusicQueue {
     }
 
     fun stop(state: MusicState, nowMs: Long = System.currentTimeMillis()): MusicState =
-        state.copy(
-            queue = emptyList(),
-            order = emptyList(),
-            index = -1,
-            sourceLabel = "",
-            pausedForVideo = false,
-            finished = true,
-            positionMs = 0L,
-            durationMs = null,
-            playing = false,
-            buffering = false,
-            error = null,
-            audioCodec = null,
-            audioOutput = null,
-            updatedAt = nowMs,
-        )
+        clearQueueState(state, nowMs, clearAudioInfo = true)
 
     fun applyRemoteState(
         cur: MusicState,
@@ -1273,12 +1245,30 @@ class MusicPlayerController(
         if (cur.playing) pause() else play()
     }
 
+    private inline fun nativeCall(op: String, block: () -> Unit) {
+        runCatching(block).onFailure { android.util.Log.d("MusicPlayer", "NativePlayer.$op failed", it) }
+    }
+
+    private fun resolveWatchUrl(fresh: ResolvedAudioStream, fallback: String?): String =
+        fresh.watchUrl
+            .ifBlank { if (!fresh.isHls) TrackItem.remoteHttpUrlOrNull(fresh.streamUrl).orEmpty() else "" }
+            .ifBlank { fresh.videoId.trim().takeIf { it.isNotEmpty() }?.let { "https://www.youtube.com/watch?v=$it" }.orEmpty() }
+            .ifBlank { fallback.orEmpty() }
+
+    private suspend fun updateQueuedTrack(trackKey: String, transform: (TrackItem) -> TrackItem) {
+        withContext(Dispatchers.Main.immediate) {
+            val cur = _state.value
+            val updatedQueue = cur.queue.map { if (it.key == trackKey) transform(it) else it }
+            if (updatedQueue != cur.queue) _state.value = cur.copy(queue = updatedQueue)
+        }
+    }
+
     fun pause() {
         goOnAfterRefill = false
         val cur = _state.value
         if (!cur.hasQueue || !cur.playing) return
         val h = handle
-        if (h != 0L) runCatching { NativePlayer.pause(h) }
+        if (h != 0L) nativeCall("pause") { NativePlayer.pause(h) }
         val paused = cur.copy(playing = false, buffering = false, updatedAt = System.currentTimeMillis())
         _state.value = paused
         persist(paused)
@@ -1299,7 +1289,7 @@ class MusicPlayerController(
         if (cur.error != null) closeHandle()
         val h = handle
         if (h != 0L && openedKey == track.key) {
-            runCatching { NativePlayer.play(h) }
+            nativeCall("play") { NativePlayer.play(h) }
             onPlaybackActiveChanged(true)
             ensurePolling(h)
             schedulePrefetchUpcoming()
@@ -1361,7 +1351,7 @@ class MusicPlayerController(
         persist(next, notifyRemote = false)
         val h = handle
         if (h != 0L) {
-            runCatching { NativePlayer.seek(h, target) }
+            nativeCall("seek") { NativePlayer.seek(h, target) }
         } else {
             pendingSeekMs = target
         }
@@ -1555,9 +1545,7 @@ class MusicPlayerController(
         openJob?.cancel()
         openJob = null
         val h = handle
-        if (h != 0L) {
-            runCatching { NativePlayer.pause(h) }
-        }
+        if (h != 0L) nativeCall("pause") { NativePlayer.pause(h) }
         pollJob?.cancel()
         pollJob = null
         // Close the native handle so the video player owns audio cleanly, while keeping track & position.
@@ -1836,7 +1824,10 @@ class MusicPlayerController(
                 if (!nextTrack.isExternalStream) {
                     // The list can say more about the song than when this was planned.
                     val entry = _state.value.queue.firstOrNull { it.key == nextTrack.key }?.entry ?: continue
-                    if (!isSaved(entry) && !noDeviceHasIt(entry)) runCatching { prefetchLibraryTrack(entry) }
+                    if (!isSaved(entry) && !noDeviceHasIt(entry)) {
+                        runCatching { prefetchLibraryTrack(entry) }
+                            .onFailure { android.util.Log.d("MusicPlayer", "prefetch failed for ${entry.key}", it) }
+                    }
                     continue
                 }
                 val cacheKey = AudioStreamCache.cacheKeyFor(nextTrack)
@@ -1859,11 +1850,7 @@ class MusicPlayerController(
                     userAgent = fresh.userAgent
                     isHls = fresh.isHls
                     contentType = fresh.contentType
-                    val resolvedWatchUrl = fresh.watchUrl.ifBlank {
-                        if (!fresh.isHls) TrackItem.remoteHttpUrlOrNull(fresh.streamUrl).orEmpty() else ""
-                    }.ifBlank {
-                        fresh.videoId.trim().takeIf { it.isNotEmpty() }?.let { "https://www.youtube.com/watch?v=$it" }.orEmpty()
-                    }.ifBlank { nextTrack.externalSaveUrl.orEmpty() }
+                    val resolvedWatchUrl = resolveWatchUrl(fresh, nextTrack.externalSaveUrl)
                     val resolvedSourceLabel = AudioStreamSource.fromId(fresh.source)?.label ?: nextTrack.externalStreamSource
                     val updatedTrack = nextTrack.copy(
                         entry = nextTrack.entry.copy(streamUrl = if (fresh.isHls) "" else fresh.streamUrl),
@@ -1877,13 +1864,7 @@ class MusicPlayerController(
                         },
                         externalStreamSource = resolvedSourceLabel,
                     )
-                    withContext(Dispatchers.Main.immediate) {
-                        val latest = _state.value
-                        val updatedQueue = latest.queue.map { if (it.key == nextTrack.key) updatedTrack else it }
-                        if (updatedQueue != latest.queue) {
-                            _state.value = latest.copy(queue = updatedQueue)
-                        }
-                    }
+                    updateQueuedTrack(nextTrack.key) { updatedTrack }
                     audioCache.saveSourceMeta(
                         cacheKey = cacheKey,
                         watchUrl = resolvedWatchUrl,
@@ -2009,7 +1990,7 @@ class MusicPlayerController(
                 withContext(Dispatchers.Main.immediate + NonCancellable) {
                     val stillCurrent = openJobActive && _state.value.currentTrack?.key == track.key && _state.value.playing
                     if (!stillCurrent) {
-                        if (opened != 0L) runCatching { NativePlayer.close(opened) }
+                        if (opened != 0L) nativeCall("close") { NativePlayer.close(opened) }
                         return@withContext
                     }
                     if (opened == 0L) {
@@ -2069,13 +2050,7 @@ class MusicPlayerController(
                         )
                         if (enriched != activeTrack) {
                             activeTrack = enriched
-                            withContext(Dispatchers.Main.immediate) {
-                                val cur = _state.value
-                                val updatedQueue = cur.queue.map { if (it.key == track.key) activeTrack else it }
-                                if (updatedQueue != cur.queue) {
-                                    _state.value = cur.copy(queue = updatedQueue)
-                                }
-                            }
+                            updateQueuedTrack(track.key) { activeTrack }
                         }
                     }
                     playerUrl = withContext(Dispatchers.IO) {
@@ -2118,11 +2093,7 @@ class MusicPlayerController(
                             streamUrl = if (fresh.isHls) "" else fresh.streamUrl,
                             size = fresh.contentLength.takeIf { it > 0L } ?: 0L,
                         )
-                        val resolvedWatchUrl = fresh.watchUrl.ifBlank {
-                            if (!fresh.isHls) TrackItem.remoteHttpUrlOrNull(fresh.streamUrl).orEmpty() else ""
-                        }.ifBlank {
-                            fresh.videoId.trim().takeIf { it.isNotEmpty() }?.let { "https://www.youtube.com/watch?v=$it" }.orEmpty()
-                        }.ifBlank { activeTrack.externalSaveUrl.orEmpty() }
+                        val resolvedWatchUrl = resolveWatchUrl(fresh, activeTrack.externalSaveUrl)
                         activeTrack = activeTrack.copy(
                             entry = updatedEntry,
                             streamUserAgent = fresh.userAgent,
@@ -2250,7 +2221,7 @@ class MusicPlayerController(
             withContext(Dispatchers.Main.immediate + NonCancellable) {
                 val stillCurrent = openJobActive && _state.value.currentTrack?.key == track.key && _state.value.playing
                 if (!stillCurrent) {
-                    if (openedHandle != 0L) runCatching { NativePlayer.close(openedHandle) }
+                    if (openedHandle != 0L) nativeCall("close") { NativePlayer.close(openedHandle) }
                     return@withContext
                 }
                 if (openedHandle == 0L) {
@@ -2311,7 +2282,7 @@ class MusicPlayerController(
                     val seek = pendingSeekMs
                     if (seek != null && ps.durationMs != null && ps.durationMs > 0L) {
                         pendingSeekMs = null
-                        runCatching { NativePlayer.seek(h, seek.coerceAtMost(ps.durationMs)) }
+                        nativeCall("seek") { NativePlayer.seek(h, seek.coerceAtMost(ps.durationMs)) }
                     }
                     val activeAudioCodec = ps.tracks
                         .firstOrNull { t -> t.kind == "audio" && (ps.audio == null || t.stream == ps.audio) }
@@ -2407,7 +2378,7 @@ class MusicPlayerController(
         openedSource = null
         if (h != 0L) {
             scope.launch(Dispatchers.IO) {
-                runCatching { NativePlayer.close(h) }
+                nativeCall("close") { NativePlayer.close(h) }
             }
         }
     }

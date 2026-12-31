@@ -83,9 +83,23 @@ import com.peartube.app.sleeveHash
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 
-/**
- * RiPlay-style Artist Page backed by live YouTube Music discography + unified PearTube library shelf.
- */
+private fun mergeUniqueAlbums(existing: List<YtmAlbumSummary>, extra: List<YtmAlbumSummary>): List<YtmAlbumSummary> {
+    if (extra.isEmpty()) return existing
+    val seen = HashSet<String>()
+    return (existing + extra).filter { seen.add(it.browseId) }
+}
+
+@Composable
+private fun ExternalMusicHeaderGlow(hue: Int, height: androidx.compose.ui.unit.Dp) {
+    val topGlow = Color.hsl(hue.toFloat(), 0.53f, 0.24f, alpha = 0.36f)
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(height)
+            .background(Brush.verticalGradient(0.0f to topGlow, 0.66f to Bg.copy(alpha = 0.85f), 1.0f to Bg)),
+    )
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ExternalArtistDetailScreen(
@@ -185,25 +199,9 @@ fun ExternalArtistDetailScreen(
                     }
                     Triple(sDef.await(), aDef.await(), gDef.await())
                 }
-                if (fullSongs.isNotEmpty()) {
-                    allSongs = dedupCanonicalSongs(loaded.topSongs + fullSongs)
-                }
-                if (fullAlbums.isNotEmpty()) {
-                    val seen = HashSet<String>()
-                    val merged = ArrayList<YtmAlbumSummary>(loaded.albums.size + fullAlbums.size)
-                    for (a in loaded.albums + fullAlbums) {
-                        if (seen.add(a.browseId)) merged.add(a)
-                    }
-                    allAlbums = merged
-                }
-                if (fullSingles.isNotEmpty()) {
-                    val seen = HashSet<String>()
-                    val merged = ArrayList<YtmAlbumSummary>(loaded.singles.size + fullSingles.size)
-                    for (a in loaded.singles + fullSingles) {
-                        if (seen.add(a.browseId)) merged.add(a)
-                    }
-                    allSingles = merged
-                }
+                if (fullSongs.isNotEmpty()) allSongs = dedupCanonicalSongs(loaded.topSongs + fullSongs)
+                allAlbums = mergeUniqueAlbums(loaded.albums, fullAlbums)
+                allSingles = mergeUniqueAlbums(loaded.singles, fullSingles)
                 loadingDiscography = false
                 model.updateFavoriteArtistDiscography(
                     browseId = browseId.ifBlank { loaded.browseId },
@@ -225,8 +223,7 @@ fun ExternalArtistDetailScreen(
         FavoriteArtistReducer.isFavorited(favoriteArtists, followBrowseId, displayName, FollowSource.External)
     }
     val seed = remember(displayName) { sleeveHash(fold(displayName)) }
-    val hue = remember(seed) { (((seed % 360L).toInt()) + 360) % 360 }
-    val topGlow = Color.hsl(hue.toFloat(), 0.52f, 0.24f, alpha = 0.36f)
+    val hue = remember(seed) { normalizeHue(seed) }
     val localAlbums = remember(catalog.albums, displayName) {
         if (displayName.isBlank()) emptyList() else catalog.albumsByArtist(displayName)
     }
@@ -237,30 +234,13 @@ fun ExternalArtistDetailScreen(
         val needle = fold(songFilter)
         if (needle.isEmpty()) allSongs
         else allSongs.filter { s ->
-            fold(s.title).contains(needle) ||
-                fold(s.album).contains(needle) ||
-                fold(s.artist).contains(needle)
+            fold(s.title).contains(needle) || fold(s.album).contains(needle) || fold(s.artist).contains(needle)
         }
     }
     val displayedSongs = if (showAllSongs || songFilter.isNotBlank()) filteredSongs else filteredSongs.take(10)
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Bg),
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(340.dp)
-                .background(
-                    Brush.verticalGradient(
-                        0.0f to topGlow,
-                        0.65f to Bg.copy(alpha = 0.85f),
-                        1.0f to Bg,
-                    ),
-                ),
-        )
+    Box(modifier = Modifier.fillMaxSize().background(Bg)) {
+        ExternalMusicHeaderGlow(hue, 340.dp)
 
         LazyColumn(
             modifier = Modifier
@@ -590,22 +570,8 @@ fun ExternalArtistDetailScreen(
                         },
                         onSave = { model.saveYtmSongToLibrary(song) },
                         onLongClick = {
-                            model.openTrackMenu(
-                                TrackMenuTarget(
-                                    title = song.title,
-                                    artist = artistName,
-                                    artistBrowseId = song.artistBrowseId.ifBlank { resolvedBrowseId },
-                                    album = song.album,
-                                    albumBrowseId = song.albumBrowseId,
-                                    videoId = song.videoId,
-                                    durationText = song.durationText,
-                                    playsText = song.playsText,
-                                    artUrl = song.artUrl,
-                                    inLibrary = inLibrary,
-                                    isExternal = true,
-                                    ytmSong = song.copy(artist = artistName, artistBrowseId = song.artistBrowseId.ifBlank { resolvedBrowseId }),
-                                ),
-                            )
+                            val enriched = song.copy(artist = artistName, artistBrowseId = song.artistBrowseId.ifBlank { resolvedBrowseId })
+                            model.openTrackMenu(ytmTrackMenuTarget(enriched, inLibrary))
                         },
                         modifier = Modifier.padding(horizontal = 16.dp),
                     )
@@ -763,8 +729,7 @@ fun ExternalAlbumDetailScreen(
     val displayArtist = page?.artist?.ifBlank { initialArtist } ?: initialArtist
     val heroArt = page?.artUrl?.ifBlank { initialArtUrl } ?: initialArtUrl
     val seed = remember(displayArtist, displayTitle) { sleeveHash("${fold(displayArtist)}\n${fold(displayTitle)}") }
-    val hue = remember(seed) { (((seed % 360L).toInt()) + 360) % 360 }
-    val topGlow = Color.hsl(hue.toFloat(), 0.54f, 0.24f, alpha = 0.36f)
+    val hue = remember(seed) { normalizeHue(seed) }
     val ownedTrackSignatures = remember(catalog.allTracks) {
         catalog.reachableTracks.map { "${fold(it.artist)}|${fold(it.name)}" }.toHashSet()
     }
@@ -773,30 +738,11 @@ fun ExternalAlbumDetailScreen(
         allTracks.count { t -> "${fold(t.artist)}|${fold(t.title)}" in ownedTrackSignatures }
     }
     val extProvenance = remember(allTracks.size, ownedCount) {
-        buildExternalAlbumProvenance(
-            sourceLabel = "YouTube Music",
-            totalTracks = allTracks.size,
-            ownedCount = ownedCount,
-        )
+        buildExternalAlbumProvenance(sourceLabel = "YouTube Music", totalTracks = allTracks.size, ownedCount = ownedCount)
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Bg),
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(360.dp)
-                .background(
-                    Brush.verticalGradient(
-                        0.0f to topGlow,
-                        0.68f to Bg.copy(alpha = 0.85f),
-                        1.0f to Bg,
-                    ),
-                ),
-        )
+    Box(modifier = Modifier.fillMaxSize().background(Bg)) {
+        ExternalMusicHeaderGlow(hue, 360.dp)
 
         LazyColumn(
             modifier = Modifier
@@ -981,28 +927,14 @@ fun ExternalAlbumDetailScreen(
                     },
                     onSave = { model.saveYtmSongToLibrary(song) },
                     onLongClick = {
-                        model.openTrackMenu(
-                            TrackMenuTarget(
-                                title = song.title,
-                                artist = artistName,
-                                artistBrowseId = song.artistBrowseId.ifBlank { page?.artistBrowseId.orEmpty() },
-                                album = song.album.ifBlank { displayTitle },
-                                albumBrowseId = song.albumBrowseId.ifBlank { page?.browseId.orEmpty().ifBlank { browseId } },
-                                videoId = song.videoId,
-                                durationText = song.durationText,
-                                playsText = song.playsText,
-                                artUrl = song.artUrl.ifBlank { heroArt },
-                                inLibrary = inLibrary,
-                                isExternal = true,
-                                ytmSong = song.copy(
-                                    artist = artistName,
-                                    artistBrowseId = song.artistBrowseId.ifBlank { page?.artistBrowseId.orEmpty() },
-                                    album = song.album.ifBlank { displayTitle },
-                                    albumBrowseId = song.albumBrowseId.ifBlank { page?.browseId.orEmpty().ifBlank { browseId } },
-                                    artUrl = song.artUrl.ifBlank { heroArt },
-                                ),
-                            ),
+                        val enriched = song.copy(
+                            artist = artistName,
+                            artistBrowseId = song.artistBrowseId.ifBlank { page?.artistBrowseId.orEmpty() },
+                            album = song.album.ifBlank { displayTitle },
+                            albumBrowseId = song.albumBrowseId.ifBlank { page?.browseId.orEmpty().ifBlank { browseId } },
+                            artUrl = song.artUrl.ifBlank { heroArt },
                         )
+                        model.openTrackMenu(ytmTrackMenuTarget(enriched, inLibrary))
                     },
                     modifier = Modifier.padding(horizontal = 16.dp),
                 )
@@ -1335,37 +1267,45 @@ internal fun ArtistPortraitCircle(
 }
 
 @Composable
+private fun ExplorePill(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    enabled: Boolean,
+    primary: Boolean,
+    onClick: () -> Unit,
+) {
+    val bg = when {
+        !primary -> CardBg
+        enabled -> Pearl
+        else -> GlassBg
+    }
+    val fg = when {
+        !enabled -> Dim
+        primary -> PearlInk
+        else -> Ink
+    }
+    Row(
+        modifier = Modifier
+            .height(40.dp)
+            .clip(PillShape)
+            .background(bg)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = if (primary) 20.dp else 15.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Icon(icon, null, tint = fg, modifier = Modifier.size(if (primary) 17.dp else 16.dp))
+        Text(label, color = fg, fontSize = if (primary) 13.5.sp else 13.sp, fontWeight = if (primary) FontWeight.SemiBold else FontWeight.Medium, maxLines = 1)
+    }
+}
+
+@Composable
 private fun ExplorePrimaryPill(
     label: String,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     enabled: Boolean,
     onClick: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .height(40.dp)
-            .clip(PillShape)
-            .background(if (enabled) Pearl else GlassBg)
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 20.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = if (enabled) PearlInk else Dim,
-            modifier = Modifier.size(17.dp),
-        )
-        Text(
-            text = label,
-            color = if (enabled) PearlInk else Dim,
-            fontSize = 13.5.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-        )
-    }
-}
+) = ExplorePill(label, icon, enabled, primary = true, onClick = onClick)
 
 @Composable
 private fun ExploreSecondaryPill(
@@ -1373,32 +1313,7 @@ private fun ExploreSecondaryPill(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     enabled: Boolean,
     onClick: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .height(40.dp)
-            .clip(PillShape)
-            .background(CardBg)
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 15.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = if (enabled) Ink else Dim,
-            modifier = Modifier.size(16.dp),
-        )
-        Text(
-            text = label,
-            color = if (enabled) Ink else Dim,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-        )
-    }
-}
+) = ExplorePill(label, icon, enabled, primary = false, onClick = onClick)
 
 /**
  * Spotify / Apple Music-style long-press track detail & quick action bottom sheet.

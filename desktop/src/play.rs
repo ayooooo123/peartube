@@ -161,10 +161,6 @@ impl PlayScreen {
         &self.entry
     }
 
-    pub fn episodes(&self) -> &[Entry] {
-        &self.episodes
-    }
-
     pub fn formats(&self) -> &[Entry] {
         &self.formats
     }

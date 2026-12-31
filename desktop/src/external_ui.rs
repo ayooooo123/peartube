@@ -1042,6 +1042,34 @@ impl PearTube {
         }
     }
 
+    fn fetch_shelf_spec_batch(
+        specs: &[ShelfSpec],
+        client: &crate::api::ApiClient,
+    ) -> Vec<(String, Result<crate::external_api::CatalogBrowseResult, String>)> {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = specs
+                .iter()
+                .map(|spec| {
+                    let spec = spec.clone();
+                    let c = client.clone();
+                    scope.spawn(move || {
+                        let genre = (!spec.genre.is_empty()).then_some(spec.genre.as_str());
+                        let res = if !spec.seed_imdb.is_empty() {
+                            match c.catalog_similar(&spec.seed_imdb, Some(&spec.media_type), 0, 24) {
+                                Ok(reply) if !reply.items.is_empty() || genre.is_none() => Ok(reply),
+                                _ => c.catalog_browse_with_genre(&spec.media_type, &spec.list, genre, None, 0),
+                            }
+                        } else {
+                            c.catalog_browse_with_genre(&spec.media_type, &spec.list, genre, None, 0)
+                        };
+                        (spec.id, res)
+                    })
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        })
+    }
+
     pub fn ensure_recommendation_shelves(&mut self, cx: &mut Context<Self>) {
         if self.is_p2p_only_metadata() {
             return;
@@ -1086,34 +1114,7 @@ impl PearTube {
 
         cx.spawn(async move |this, cx| {
             let batch_specs = specs;
-            let fetched = run_blocking(move || {
-                std::thread::scope(|scope| {
-                    let handles: Vec<_> = batch_specs
-                        .iter()
-                        .map(|spec| {
-                            let spec = spec.clone();
-                            let c = client.clone();
-                            scope.spawn(move || {
-                                let genre = (!spec.genre.is_empty()).then_some(spec.genre.as_str());
-                                let res = if !spec.seed_imdb.is_empty() {
-                                    match c.catalog_similar(&spec.seed_imdb, Some(&spec.media_type), 0, 24) {
-                                        Ok(reply) if !reply.items.is_empty() || genre.is_none() => Ok(reply),
-                                        _ => c.catalog_browse_with_genre(&spec.media_type, &spec.list, genre, None, 0),
-                                    }
-                                } else {
-                                    c.catalog_browse_with_genre(&spec.media_type, &spec.list, genre, None, 0)
-                                };
-                                (spec.id, res)
-                            })
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .filter_map(|h| h.join().ok())
-                        .collect::<Vec<_>>()
-                })
-            })
-            .await;
+            let fetched = run_blocking(move || Self::fetch_shelf_spec_batch(&batch_specs, &client)).await;
 
             let Ok(results) = fetched else {
                 return;
@@ -1370,34 +1371,7 @@ impl PearTube {
 
         cx.spawn(async move |this, cx| {
             let c_wave = client.clone();
-            let wave_res = run_blocking(move || {
-                std::thread::scope(|scope| {
-                    let handles: Vec<_> = wave
-                        .iter()
-                        .map(|spec| {
-                            let spec = spec.clone();
-                            let c = c_wave.clone();
-                            scope.spawn(move || {
-                                let genre = (!spec.genre.is_empty()).then_some(spec.genre.as_str());
-                                let res = if !spec.seed_imdb.is_empty() {
-                                    match c.catalog_similar(&spec.seed_imdb, Some(&spec.media_type), 0, 24) {
-                                        Ok(reply) if !reply.items.is_empty() || genre.is_none() => Ok(reply),
-                                        _ => c.catalog_browse_with_genre(&spec.media_type, &spec.list, genre, None, 0),
-                                    }
-                                } else {
-                                    c.catalog_browse_with_genre(&spec.media_type, &spec.list, genre, None, 0)
-                                };
-                                (spec.id, res)
-                            })
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .filter_map(|h| h.join().ok())
-                        .collect::<Vec<_>>()
-                })
-            })
-            .await;
+            let wave_res = run_blocking(move || Self::fetch_shelf_spec_batch(&wave, &c_wave)).await;
 
             let _ = this.update(cx, |this, cx| {
                 let any_ok = match wave_res {

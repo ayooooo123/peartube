@@ -418,45 +418,13 @@ impl PearTube {
                                                         ),
                                                 )
                                                 .child(
-                                                    h_flex()
-                                                        .items_center()
-                                                        .gap_2()
-                                                        .child(
-                                                            Button::new("tv-modal-back10")
-                                                                .ghost()
-                                                                .small()
-                                                                .icon(Icon::new(Lucide::RotateCcw))
-                                                                .tooltip("Back 10 seconds")
-                                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                                    this.send_cast_control(
-                                                                        json!({ "action": "skip", "deltaMs": -10000 }),
-                                                                        cx,
-                                                                    );
-                                                                })),
-                                                        )
-                                                        .child(
-                                                            Button::new("tv-modal-toggle")
-                                                                .primary()
-                                                                .small()
-                                                                .icon(if playing { IconName::Pause } else { IconName::Play })
-                                                                .label(if playing { "Pause" } else { "Play" })
-                                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                                    this.send_cast_control(json!({ "action": "togglePlay" }), cx);
-                                                                })),
-                                                        )
-                                                        .child(
-                                                            Button::new("tv-modal-fwd10")
-                                                                .ghost()
-                                                                .small()
-                                                                .icon(IconName::RotateCw)
-                                                                .tooltip("Forward 10 seconds")
-                                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                                    this.send_cast_control(
-                                                                        json!({ "action": "skip", "deltaMs": 10000 }),
-                                                                        cx,
-                                                                    );
-                                                                })),
-                                                        ),
+                                                    self.render_cast_transport(
+                                                        ("tv-modal-back10", "tv-modal-toggle", "tv-modal-fwd10"),
+                                                        playing,
+                                                        true,
+                                                        cx,
+                                                    )
+                                                    .gap_2(),
                                                 ),
                                         )
                                     })
@@ -906,40 +874,13 @@ impl PearTube {
                                     .gap_1p5()
                                     .when(has_entry, |this| {
                                         this.child(
-                                            Button::new("rc-back10")
-                                                .ghost()
-                                                .small()
-                                                .icon(Icon::new(Lucide::RotateCcw))
-                                                .tooltip("Back 10 seconds")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.send_cast_control(
-                                                        json!({ "action": "skip", "deltaMs": -10000 }),
-                                                        cx,
-                                                    );
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("rc-toggle")
-                                                .primary()
-                                                .small()
-                                                .icon(if playing { IconName::Pause } else { IconName::Play })
-                                                .tooltip(if playing { "Pause" } else { "Play" })
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.send_cast_control(json!({ "action": "togglePlay" }), cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("rc-fwd10")
-                                                .ghost()
-                                                .small()
-                                                .icon(IconName::RotateCw)
-                                                .tooltip("Forward 10 seconds")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.send_cast_control(
-                                                        json!({ "action": "skip", "deltaMs": 10000 }),
-                                                        cx,
-                                                    );
-                                                })),
+                                            self.render_cast_transport(
+                                                ("rc-back10", "rc-toggle", "rc-fwd10"),
+                                                playing,
+                                                false,
+                                                cx,
+                                            )
+                                            .gap_1p5(),
                                         )
                                     })
                                     .child(
@@ -964,5 +905,49 @@ impl PearTube {
                     ),
                 ),
         )
+    }
+
+    fn render_cast_transport(
+        &self,
+        ids: (&'static str, &'static str, &'static str),
+        playing: bool,
+        show_label: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let toggle = Button::new(ids.1)
+            .primary()
+            .small()
+            .icon(if playing { IconName::Pause } else { IconName::Play })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.send_cast_control(json!({ "action": "togglePlay" }), cx);
+            }));
+        let toggle = if show_label {
+            toggle.label(if playing { "Pause" } else { "Play" })
+        } else {
+            toggle.tooltip(if playing { "Pause" } else { "Play" })
+        };
+        h_flex()
+            .items_center()
+            .child(
+                Button::new(ids.0)
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(Lucide::RotateCcw))
+                    .tooltip("Back 10 seconds")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.send_cast_control(json!({ "action": "skip", "deltaMs": -10000 }), cx);
+                    })),
+            )
+            .child(toggle)
+            .child(
+                Button::new(ids.2)
+                    .ghost()
+                    .small()
+                    .icon(IconName::RotateCw)
+                    .tooltip("Forward 10 seconds")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.send_cast_control(json!({ "action": "skip", "deltaMs": 10000 }), cx);
+                    })),
+            )
     }
 }

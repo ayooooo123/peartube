@@ -12,7 +12,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::catalog::sleeve_hash;
-use crate::theme::{ACCENT, BG, BRAND_HOVER, CARD_ELEVATED, DIM, PEARL, PEARL_INK, art_edge, cubic_scrim, over_video_edge};
+use crate::theme::{ACCENT, BG, BRAND_HOVER, CARD_ELEVATED, DIM, PEARL, PEARL_INK, art_edge, over_video_edge};
 
 /// Law 1 Optical Frame outer hairline (`ART_EDGE` at `ART_EDGE_ALPHA`): frames bare
 /// artwork against `#06070A` OLED grounds without card chrome or crushing shadows.
@@ -384,53 +384,6 @@ pub fn video_art_with_poster(
         .child(optical_inner_frame(14.))
 }
 
-/// Hero backdrop surface with an optional real movie/series backdrop image layered
-/// beneath a rich cinematic readability scrim.
-pub fn hero_surface_with_backdrop(hue_deg: u32, show_orb: bool, backdrop: Option<Arc<RenderImage>>) -> Div {
-    let h1 = (hue_deg % 360) as f32 / 360.0;
-    let h2 = ((hue_deg + 55) % 360) as f32 / 360.0;
-    let base_grad = linear_gradient(
-        120.,
-        linear_color_stop(hsla(h1, 0.60, 0.30, 1.0), 0.0),
-        linear_color_stop(hsla(h2, 0.66, 0.09, 1.0), 1.0),
-    );
-    let left_scrim = linear_gradient(
-        90.,
-        linear_color_stop(hsla(0., 0., 0., if backdrop.is_some() { 0.84 } else { 0.52 }), 0.0),
-        linear_color_stop(hsla(0., 0., 0., if backdrop.is_some() { 0.20 } else { 0.0 }), 0.78),
-    );
-    let has_backdrop = backdrop.is_some();
-
-    v_flex()
-        .relative()
-        .rounded(px(22.))
-        .overflow_hidden()
-        .bg(base_grad)
-        .when_some(backdrop, |el, image| {
-            el.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .child(img(image).size_full().object_fit(ObjectFit::Cover)),
-            )
-        })
-        .when(!has_backdrop, |el| {
-            el.child(
-                div().absolute().inset_0().child(
-                    canvas(
-                        move |_, _, _| (hue_deg, show_orb),
-                        move |bounds, (h, orb), window, _| paint_hero_backdrop(bounds, h, orb, window),
-                    )
-                    .size_full(),
-                ),
-            )
-        })
-        .child(div().absolute().inset_0().bg(left_scrim))
-        .when(has_backdrop, |el| {
-            el.child(div().absolute().inset_0().child(cubic_scrim(rgb(BG).into(), 0.94)))
-        })
-}
-
 /// Crisp pearl primary action button for LUMEN hero cards (`#eae6dd` bg, `#0b0c10` ink).
 pub fn hero_primary_btn(id: impl Into<ElementId>, icon: Option<Lucide>, label: impl Into<SharedString>) -> Stateful<Div> {
     h_flex()
@@ -633,29 +586,4 @@ fn paint_poster_pattern(bounds: Bounds<Pixels>, hue_deg: u32, window: &mut Windo
             });
         }
     }
-}
-
-fn paint_hero_backdrop(bounds: Bounds<Pixels>, hue_deg: u32, show_orb: bool, window: &mut Window) {
-    let ox = f32::from(bounds.origin.x);
-    let oy = f32::from(bounds.origin.y);
-    let w = f32::from(bounds.size.width);
-    let h = f32::from(bounds.size.height);
-    if w < 16.0 || h < 16.0 {
-        return;
-    }
-
-    if show_orb {
-        let orb_h_outer = ((hue_deg + 120) % 360) as f32 / 360.0;
-        let orb_h_inner = ((hue_deg + 165) % 360) as f32 / 360.0;
-        let cx = ox + w * 0.78;
-        let cy = oy + h * 0.12;
-        let max_r = (w * 0.34).max(h * 0.62);
-        // Layered concentric circles approximate a smooth radial glow.
-        paint_quad_circle(window, cx, cy, max_r, hsla(orb_h_outer, 0.80, 0.44, 0.14));
-        paint_quad_circle(window, cx - max_r * 0.06, cy - max_r * 0.04, max_r * 0.74, hsla(orb_h_inner, 0.82, 0.56, 0.22));
-        paint_quad_circle(window, cx - max_r * 0.12, cy - max_r * 0.08, max_r * 0.48, hsla(orb_h_inner, 0.84, 0.66, 0.32));
-        paint_quad_circle(window, cx - max_r * 0.16, cy - max_r * 0.10, max_r * 0.26, hsla(orb_h_inner, 0.86, 0.74, 0.24));
-    }
-
-    paint_diagonal_stripes(window, bounds, 48.0, 1.5, hsla(0., 0., 1., 0.045));
 }

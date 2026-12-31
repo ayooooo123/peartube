@@ -599,20 +599,13 @@ data class SourceSearchResult(
             val sources = if (sourcesArr == null) emptyList() else List(sourcesArr.length()) { sourcesArr.optString(it) }.filter { it.isNotBlank() }
 
             val errors = buildMap {
-                val errorsArr = json.optJSONArray("errors")
-                if (errorsArr != null) {
-                    for (i in 0 until errorsArr.length()) {
-                        val item = errorsArr.optJSONObject(i) ?: continue
-                        val src = item.optString("source").trim()
-                        val msg = item.optString("message").ifBlank { item.optString("error") }.trim()
-                        if (src.isNotEmpty() && msg.isNotEmpty()) put(src, msg)
-                    }
-                }
-                val errorsObj = json.optJSONObject("errors")
-                if (errorsObj != null) {
-                    val keys = errorsObj.keys()
-                    while (keys.hasNext()) {
-                        val k = keys.next()
+                json.mapObjArray("errors") { item ->
+                    val src = item.optString("source").trim()
+                    val msg = item.optString("message").ifBlank { item.optString("error") }.trim()
+                    if (src.isNotEmpty() && msg.isNotEmpty()) src to msg else null
+                }.forEach { (k, v) -> put(k, v) }
+                json.optJSONObject("errors")?.let { errorsObj ->
+                    errorsObj.keys().forEach { k ->
                         val msg = errorsObj.optString(k).takeUnless { errorsObj.isNull(k) || it.isBlank() }
                         if (msg != null) put(k, msg)
                     }
@@ -623,9 +616,9 @@ data class SourceSearchResult(
                 query = json.optString("query"),
                 sources = sources,
                 soulseek = SoulseekAlbumCandidate.listFrom(slskArr),
-                youtube = if (ytArr == null) emptyList() else (0 until ytArr.length()).mapNotNull { ytArr.optJSONObject(it)?.let(YouTubeCandidate::from) },
-                soundcloud = if (scArr == null) emptyList() else (0 until scArr.length()).mapNotNull { scArr.optJSONObject(it)?.let(SoundCloudCandidate::from) },
-                rumble = if (rumbleArr == null) emptyList() else (0 until rumbleArr.length()).mapNotNull { rumbleArr.optJSONObject(it)?.let(RumbleCandidate::from) },
+                youtube = mapJsonObjArray(ytArr, YouTubeCandidate::from),
+                soundcloud = mapJsonObjArray(scArr, SoundCloudCandidate::from),
+                rumble = mapJsonObjArray(rumbleArr, RumbleCandidate::from),
                 errors = errors,
             )
         }
@@ -680,7 +673,7 @@ data class SoulseekShelf(
             val peer = json.optString("peer").ifBlank { json.optString("username") }
             val foldersArr = json.optJSONArray("folders")
             val folders = if (foldersArr != null) {
-                (0 until foldersArr.length()).mapNotNull { foldersArr.optJSONObject(it)?.let(SoulseekShelfFolder::from) }
+                mapJsonObjArray(foldersArr, SoulseekShelfFolder::from)
             } else {
                 val filesArr = json.optJSONArray("files")
                 SoulseekAlbumCandidate.listFrom(filesArr).map { c ->
@@ -1045,22 +1038,12 @@ data class DiscoverFeed(
     val updatedAt: Long = 0L,
 ) {
     companion object {
-        fun from(json: JSONObject): DiscoverFeed {
-            val creatorsArr = json.optJSONArray("creators")
-            val creators = if (creatorsArr == null) emptyList() else (0 until creatorsArr.length()).mapNotNull {
-                creatorsArr.optJSONObject(it)?.let(DiscoverCreator::from)
-            }
-            val itemsArr = json.optJSONArray("items")
-            val items = if (itemsArr == null) emptyList() else (0 until itemsArr.length()).mapNotNull {
-                itemsArr.optJSONObject(it)?.let(DiscoverItem::from)
-            }
-            return DiscoverFeed(
-                creators = creators,
-                items = items,
-                errors = DiscoverFeedError.listFrom(json),
-                updatedAt = optPositiveLong(json, "updatedAt") ?: 0L,
-            )
-        }
+        fun from(json: JSONObject): DiscoverFeed = DiscoverFeed(
+            creators = json.mapObjArray("creators", DiscoverCreator::from),
+            items = json.mapObjArray("items", DiscoverItem::from),
+            errors = DiscoverFeedError.listFrom(json),
+            updatedAt = optPositiveLong(json, "updatedAt") ?: 0L,
+        )
     }
 }
 
@@ -1072,27 +1055,13 @@ data class DiscoverBrowseResult(
     val errors: List<DiscoverFeedError> = emptyList(),
 ) {
     companion object {
-        fun from(json: JSONObject): DiscoverBrowseResult {
-            val sourcesArr = json.optJSONArray("sources")
-            val sources = if (sourcesArr == null) emptyList() else List(sourcesArr.length()) {
-                sourcesArr.optString(it).trim().lowercase(Locale.ROOT)
-            }.filter { it.isNotBlank() }
-            val creatorsArr = json.optJSONArray("creators")
-            val creators = if (creatorsArr == null) emptyList() else (0 until creatorsArr.length()).mapNotNull {
-                creatorsArr.optJSONObject(it)?.let(DiscoverCreator::from)
-            }
-            val itemsArr = json.optJSONArray("items")
-            val items = if (itemsArr == null) emptyList() else (0 until itemsArr.length()).mapNotNull {
-                itemsArr.optJSONObject(it)?.let(DiscoverItem::from)
-            }
-            return DiscoverBrowseResult(
-                query = optCleanString(json, "query"),
-                sources = sources,
-                creators = creators,
-                items = items,
-                errors = DiscoverFeedError.listFrom(json),
-            )
-        }
+        fun from(json: JSONObject): DiscoverBrowseResult = DiscoverBrowseResult(
+            query = optCleanString(json, "query"),
+            sources = parseStringList(json.optJSONArray("sources")).map { it.lowercase(Locale.ROOT) },
+            creators = json.mapObjArray("creators", DiscoverCreator::from),
+            items = json.mapObjArray("items", DiscoverItem::from),
+            errors = DiscoverFeedError.listFrom(json),
+        )
     }
 }
 
@@ -1217,10 +1186,7 @@ data class MetaDetail(
         fun from(json: JSONObject): MetaDetail {
             val backdropHash = optCleanString(json, "backdropHash")
             val backdropUrl = metaArtPath(optCleanString(json, "id"), "backdrop", backdropHash, optCleanString(json, "backdropUrl"))
-            val itemsArr = json.optJSONArray("items")
-            val items = if (itemsArr == null) emptyList() else (0 until itemsArr.length()).mapNotNull {
-                itemsArr.optJSONObject(it)?.let(MetaDetailItem::from)
-            }
+            val items = json.mapObjArray("items", MetaDetailItem::from)
             val externalIds = LinkedHashMap<String, String>()
             val extArr = json.optJSONArray("externalIds")
             if (extArr != null) {
@@ -1268,21 +1234,15 @@ data class MetaList(
     val source: String? = null,
 ) {
     companion object {
-        fun from(json: JSONObject): MetaList {
-            val cardsArr = json.optJSONArray("cards")
-            val cards = if (cardsArr == null) emptyList() else (0 until cardsArr.length()).mapNotNull {
-                cardsArr.optJSONObject(it)?.let(MetaCard::from)
-            }
-            return MetaList(
-                kind = optCleanString(json, "kind").lowercase(Locale.ROOT),
-                slug = optCleanString(json, "slug"),
-                title = optCleanString(json, "title"),
-                ids = parseStringList(json.optJSONArray("ids")),
-                cards = cards,
-                updatedAt = optPositiveLong(json, "updatedAt") ?: 0L,
-                source = optCleanString(json, "source").takeIf { it.isNotEmpty() },
-            )
-        }
+        fun from(json: JSONObject): MetaList = MetaList(
+            kind = optCleanString(json, "kind").lowercase(Locale.ROOT),
+            slug = optCleanString(json, "slug"),
+            title = optCleanString(json, "title"),
+            ids = parseStringList(json.optJSONArray("ids")),
+            cards = json.mapObjArray("cards", MetaCard::from),
+            updatedAt = optPositiveLong(json, "updatedAt") ?: 0L,
+            source = optCleanString(json, "source").takeIf { it.isNotEmpty() },
+        )
     }
 }
 
@@ -1350,17 +1310,11 @@ data class MetaSourcesState(
     val seedFullMetadata: Boolean = false,
 ) {
     companion object {
-        fun from(json: JSONObject): MetaSourcesState {
-            val arr = json.optJSONArray("sources")
-            val sources = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull {
-                arr.optJSONObject(it)?.let(MetaSourceInfo::from)
-            }.filter { it.key.isNotEmpty() }
-            return MetaSourcesState(
-                sources = sources,
-                p2pOnlyMetadata = json.optBoolean("p2pOnlyMetadata", false),
-                seedFullMetadata = json.optBoolean("seedFullMetadata", false),
-            )
-        }
+        fun from(json: JSONObject): MetaSourcesState = MetaSourcesState(
+            sources = json.mapObjArray("sources", MetaSourceInfo::from).filter { it.key.isNotEmpty() },
+            p2pOnlyMetadata = json.optBoolean("p2pOnlyMetadata", false),
+            seedFullMetadata = json.optBoolean("seedFullMetadata", false),
+        )
     }
 }
 
@@ -1560,15 +1514,8 @@ data class ChromecastProfile(
             (maxHeight <= 1080 && (effectiveVideo.isEmpty() || "hevc" !in effectiveVideo))
 
     companion object {
-        private fun optStringList(json: JSONObject, key: String): List<String> {
-            val arr = json.optJSONArray(key) ?: return emptyList()
-            return buildList {
-                for (i in 0 until arr.length()) {
-                    val v = arr.optString(i, "").trim().lowercase(Locale.ROOT)
-                    if (v.isNotEmpty() && v != "null") add(v)
-                }
-            }
-        }
+        private fun optStringList(json: JSONObject, key: String): List<String> =
+            parseStringList(json.optJSONArray(key)).map { it.lowercase(Locale.ROOT) }.filter { it != "null" }
 
         fun from(json: JSONObject?): ChromecastProfile {
             if (json == null) return ChromecastProfile()
@@ -1613,14 +1560,7 @@ data class ChromecastDevice(
             )
         }
 
-        fun listFrom(arr: JSONArray?): List<ChromecastDevice> {
-            if (arr == null || arr.length() == 0) return emptyList()
-            val out = ArrayList<ChromecastDevice>(arr.length())
-            for (i in 0 until arr.length()) {
-                from(arr.optJSONObject(i))?.let { out += it }
-            }
-            return out
-        }
+        fun listFrom(arr: JSONArray?): List<ChromecastDevice> = mapJsonObjArray(arr, ::from)
     }
 }
 
@@ -1774,22 +1714,6 @@ data class EntryMediaInfo(
     companion object {
         fun from(json: JSONObject?): EntryMediaInfo? {
             if (json == null) return null
-            val vArr = json.optJSONArray("video")
-            val videos = if (vArr == null) {
-                emptyList()
-            } else {
-                (0 until vArr.length()).mapNotNull { idx ->
-                    vArr.optJSONObject(idx)?.let(EntryMediaVideo::from)
-                }
-            }
-            val aArr = json.optJSONArray("audio")
-            val audios = if (aArr == null) {
-                emptyList()
-            } else {
-                (0 until aArr.length()).mapNotNull { idx ->
-                    aArr.optJSONObject(idx)?.let(EntryMediaAudio::from)
-                }
-            }
             val dur = if (json.has("duration") && !json.isNull("duration")) {
                 json.optDouble("duration", -1.0).takeIf { it.isFinite() && it > 0.0 }
             } else {
@@ -1798,8 +1722,8 @@ data class EntryMediaInfo(
             return EntryMediaInfo(
                 container = optCleanString(json, "container"),
                 durationSec = dur,
-                video = videos,
-                audio = audios,
+                video = json.mapObjArray("video", EntryMediaVideo::from),
+                audio = json.mapObjArray("audio", EntryMediaAudio::from),
             )
         }
     }
@@ -1983,10 +1907,7 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         method = "GET",
         path = "/v1/plugins",
         readTimeoutMs = 10_000,
-    ).mapCatching { json ->
-        val arr = json.optJSONArray("plugins") ?: return@mapCatching emptyList()
-        (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(PluginInfo::from) }
-    }
+    ).mapCatching { it.mapObjArray("plugins", PluginInfo::from) }
 
     suspend fun searchSources(query: String, sources: List<String>): Result<SourceSearchResult> {
         val payload = JSONObject()
@@ -2174,10 +2095,7 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         method = "GET",
         path = "/v1/discover/creators",
         readTimeoutMs = 10_000,
-    ).mapCatching { json ->
-        val arr = json.optJSONArray("creators") ?: return@mapCatching emptyList()
-        (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(DiscoverCreator::from) }
-    }
+    ).mapCatching { it.mapObjArray("creators", DiscoverCreator::from) }
 
     suspend fun followDiscoverCreator(
         url: String,
@@ -2198,31 +2116,22 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
             body = payload,
             readTimeoutMs = 25_000,
         ).mapCatching { json ->
-            val creator = json.optJSONObject("creator")?.let(DiscoverCreator::from)
-            val arr = json.optJSONArray("creators")
-            val list = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull {
-                arr.optJSONObject(it)?.let(DiscoverCreator::from)
-            }
-            DiscoverFollowResponse(creator = creator, creators = list)
+            DiscoverFollowResponse(
+                creator = json.optJSONObject("creator")?.let(DiscoverCreator::from),
+                creators = json.mapObjArray("creators", DiscoverCreator::from),
+            )
         }
     }
 
-    suspend fun unfollowDiscoverCreator(id: String): Result<DiscoverUnfollowResponse> {
-        val encoded = URLEncoder.encode(id, "UTF-8").replace("+", "%20")
-        return requestJson(
-            method = "DELETE",
-            path = "/v1/discover/creators/$encoded",
-            readTimeoutMs = 10_000,
-        ).mapCatching { json ->
-            val arr = json.optJSONArray("creators")
-            val list = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull {
-                arr.optJSONObject(it)?.let(DiscoverCreator::from)
-            }
-            DiscoverUnfollowResponse(
-                removed = json.optBoolean("removed", false),
-                creators = list,
-            )
-        }
+    suspend fun unfollowDiscoverCreator(id: String): Result<DiscoverUnfollowResponse> = requestJson(
+        method = "DELETE",
+        path = "/v1/discover/creators/${encodePathSegment(id)}",
+        readTimeoutMs = 10_000,
+    ).mapCatching { json ->
+        DiscoverUnfollowResponse(
+            removed = json.optBoolean("removed", false),
+            creators = json.mapObjArray("creators", DiscoverCreator::from),
+        )
     }
 
     suspend fun getDiscoverFeed(
@@ -2348,76 +2257,48 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
     }
 
     suspend fun getMetaCard(id: String): MetaCard? {
-        val clean = id.trim()
-        if (clean.isEmpty()) return null
-        val encoded = URLEncoder.encode(clean, "UTF-8").replace("+", "%20")
-        return requestJson(
-            method = "GET",
-            path = "/v1/meta/card/$encoded",
-            readTimeoutMs = 8_000,
-        ).mapCatching { json ->
-            val card = MetaCard.from(json)
-            card.takeIf { it.id.isNotBlank() }
-        }.getOrNull()
+        val clean = id.trim().ifEmpty { return null }
+        return requestJson("GET", "/v1/meta/card/${encodePathSegment(clean)}", readTimeoutMs = 8_000)
+            .mapCatching { MetaCard.from(it).takeIf { c -> c.id.isNotBlank() } }.getOrNull()
     }
 
     suspend fun getMetaDetail(id: String): MetaDetail? {
-        val clean = id.trim()
-        if (clean.isEmpty()) return null
-        val encoded = URLEncoder.encode(clean, "UTF-8").replace("+", "%20")
-        return requestJson(
-            method = "GET",
-            path = "/v1/meta/detail/$encoded",
-            readTimeoutMs = 8_000,
-        ).mapCatching { json ->
-            val detail = MetaDetail.from(json)
-            detail.takeIf { it.id.isNotBlank() }
-        }.getOrNull()
+        val clean = id.trim().ifEmpty { return null }
+        return requestJson("GET", "/v1/meta/detail/${encodePathSegment(clean)}", readTimeoutMs = 8_000)
+            .mapCatching { MetaDetail.from(it).takeIf { d -> d.id.isNotBlank() } }.getOrNull()
     }
 
     suspend fun getMetaList(kind: String, slug: String, readTimeoutMs: Int = 10_000): MetaList? {
         val cleanKind = kind.trim().lowercase(Locale.ROOT)
         val cleanSlug = slug.trim().lowercase(Locale.ROOT).trim('/')
         if (cleanKind.isEmpty() || cleanSlug.isEmpty()) return null
-        val encodedKind = URLEncoder.encode(cleanKind, "UTF-8").replace("+", "%20")
-        val encodedSlug = cleanSlug.split('/').joinToString("/") { part ->
-            URLEncoder.encode(part, "UTF-8").replace("+", "%20")
-        }
-        return requestJson(
-            method = "GET",
-            path = "/v1/meta/list/$encodedKind/$encodedSlug",
-            readTimeoutMs = readTimeoutMs,
-        ).mapCatching { json ->
-            val list = MetaList.from(json)
-            list.takeIf { it.kind.isNotBlank() || it.cards.isNotEmpty() || it.ids.isNotEmpty() }
-        }.getOrNull()
+        val encodedSlug = cleanSlug.split('/').joinToString("/", transform = ::encodePathSegment)
+        return requestJson("GET", "/v1/meta/list/${encodePathSegment(cleanKind)}/$encodedSlug", readTimeoutMs = readTimeoutMs)
+            .mapCatching { list ->
+                MetaList.from(list).takeIf { it.kind.isNotBlank() || it.cards.isNotEmpty() || it.ids.isNotEmpty() }
+            }.getOrNull()
     }
 
     suspend fun searchMeta(kind: String = "", query: String, limit: Int = 20, readTimeoutMs: Int = 8_000): List<MetaSearchHit> {
-        val cleanQuery = query.trim()
-        if (cleanQuery.isEmpty()) return emptyList()
+        val cleanQuery = query.trim().ifEmpty { return emptyList() }
         val params = buildList {
             val cleanKind = kind.trim().lowercase(Locale.ROOT)
             if (cleanKind.isNotEmpty()) add("kind=${URLEncoder.encode(cleanKind, "UTF-8")}")
             add("q=${URLEncoder.encode(cleanQuery, "UTF-8")}")
             add("limit=${limit.coerceIn(1, 64)}")
         }
-        return requestJson(
-            method = "GET",
-            path = "/v1/meta/search?${params.joinToString("&")}",
-            readTimeoutMs = readTimeoutMs,
-        ).mapCatching { json ->
-            val arr = json.optJSONArray("hits") ?: return@mapCatching emptyList()
-            val fallbackSource = optCleanString(json, "source").takeIf { it.isNotEmpty() }
-            (0 until arr.length()).mapNotNull { idx ->
-                arr.optJSONObject(idx)?.let { obj ->
+        return requestJson("GET", "/v1/meta/search?${params.joinToString("&")}", readTimeoutMs = readTimeoutMs)
+            .mapCatching { json ->
+                val fallbackSource = optCleanString(json, "source").takeIf { it.isNotEmpty() }
+                json.mapObjArray("hits") { obj ->
                     val hit = MetaSearchHit.from(obj)
-                    if (hit.id.isBlank()) null
-                    else if (hit.source == null && fallbackSource != null) hit.copy(source = fallbackSource)
-                    else hit
+                    when {
+                        hit.id.isBlank() -> null
+                        hit.source == null && fallbackSource != null -> hit.copy(source = fallbackSource)
+                        else -> hit
+                    }
                 }
-            }
-        }.getOrDefault(emptyList())
+            }.getOrDefault(emptyList())
     }
 
     suspend fun getMetaSources(): MetaSourcesState = requestJson(
@@ -2768,10 +2649,21 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
             val msg = e.message?.takeIf { it.isNotBlank() } ?: "Could not reach the local peer engine."
             Result.failure(LoopbackApiException(msg))
         } finally {
-            runCatching { conn?.disconnect() }
+            runCatching { conn?.disconnect() }.onFailure { android.util.Log.d("LoopbackApi", "disconnect failed", it) }
         }
     }
 }
+
+private fun encodePathSegment(raw: String): String =
+    URLEncoder.encode(raw, "UTF-8").replace("+", "%20")
+
+private inline fun <T> mapJsonObjArray(arr: JSONArray?, transform: (JSONObject) -> T?): List<T> {
+    if (arr == null || arr.length() == 0) return emptyList()
+    return (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(transform) }
+}
+
+private inline fun <T> JSONObject.mapObjArray(key: String, transform: (JSONObject) -> T?): List<T> =
+    mapJsonObjArray(optJSONArray(key), transform)
 
 private fun optCleanString(json: JSONObject, key: String): String {
     if (!json.has(key) || json.isNull(key)) return ""

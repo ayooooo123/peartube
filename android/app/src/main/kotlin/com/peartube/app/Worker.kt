@@ -91,6 +91,7 @@ class Worker(context: Context) {
     private fun afterStart() {
         scope.launch {
             runCatching { bridge.call("init", JSONObject().put("castStorage", File(storeDir, "cast").path)) }
+                .onFailure { android.util.Log.w("PearTubeWorker", "init castStorage failed", it) }
             initialized.complete(Unit)
         }
     }
@@ -165,51 +166,46 @@ class Worker(context: Context) {
     suspend fun identity(revealMnemonic: Boolean = false): IdentityInfo =
         IdentityInfo.from(call("identity", JSONObject().put("revealMnemonic", revealMnemonic)) as JSONObject)
 
-    suspend fun vaultStatus(): VaultStatus =
-        VaultStatus.from(call("vaultStatus") as? JSONObject)
+    suspend fun vaultStatus(): VaultStatus = VaultStatus.from(callObjOrNull("vaultStatus"))
 
     suspend fun vaultSetup(params: JSONObject = JSONObject()): VaultSetupResult =
-        VaultSetupResult.from(call("vaultSetup", params) as? JSONObject)
+        VaultSetupResult.from(callObjOrNull("vaultSetup", params))
 
     suspend fun vaultUnlock(params: JSONObject): VaultUnlockResult =
-        VaultUnlockResult.from(call("vaultUnlock", params) as? JSONObject)
+        VaultUnlockResult.from(callObjOrNull("vaultUnlock", params))
 
-    suspend fun vaultLock(): VaultStatus =
-        VaultStatus.from(call("vaultLock") as? JSONObject)
+    suspend fun vaultLock(): VaultStatus = VaultStatus.from(callObjOrNull("vaultLock"))
 
     suspend fun vaultAddSlot(params: JSONObject): VaultSlotInfo =
-        VaultSlotInfo.from((call("vaultAddSlot", params) as? JSONObject) ?: JSONObject())
+        VaultSlotInfo.from(callObj("vaultAddSlot", params))
 
     suspend fun vaultRemoveSlot(id: String, force: Boolean = false): JSONObject =
-        (call("vaultRemoveSlot", JSONObject().put("id", id).put("force", force)) as? JSONObject) ?: JSONObject()
+        callObj("vaultRemoveSlot", JSONObject().put("id", id).put("force", force))
 
     // `owner`: the vault's seal key when the refused write was sent. The worklet refuses the record once the vault
     // seals for another account, so a retry that outlives an account switch stays out of the new account.
-    suspend fun vaultSealPending(record: JSONObject, owner: String = ""): Int {
-        val res = call("vaultSealPending", JSONObject().put("record", record).put("owner", owner)) as? JSONObject
-        return res?.optInt("pendingCount", 0) ?: 0
-    }
+    suspend fun vaultSealPending(record: JSONObject, owner: String = ""): Int =
+        callObj("vaultSealPending", JSONObject().put("record", record).put("owner", owner)).optInt("pendingCount", 0)
 
     suspend fun accountSyncStatus(): AccountSyncStatus =
-        AccountSyncStatus.from(call("accountSyncStatus") as? JSONObject)
+        AccountSyncStatus.from(callObjOrNull("accountSyncStatus"))
 
     suspend fun accountState(): AccountState =
-        AccountState.from(call("accountState") as? JSONObject)
+        AccountState.from(callObjOrNull("accountState"))
 
     /** The account's records by key, each with its `value` and `rev`, as they read back now. */
     suspend fun accountRecords(): JSONObject = (call("accountState") as JSONObject).getJSONObject("raw")
 
     suspend fun accountMergePlan(localSnapshot: JSONObject): AccountMergePlan =
-        AccountMergePlan.from(call("accountMergePlan", JSONObject().put("localSnapshot", localSnapshot)) as? JSONObject)
+        AccountMergePlan.from(callObjOrNull("accountMergePlan", JSONObject().put("localSnapshot", localSnapshot)))
 
     suspend fun accountPut(key: String, value: JSONObject): JSONObject =
-        (call("accountPut", JSONObject().put("key", key).put("value", value)) as? JSONObject) ?: JSONObject()
+        callObj("accountPut", JSONObject().put("key", key).put("value", value))
 
     suspend fun accountDelete(key: String): JSONObject =
-        (call("accountDelete", JSONObject().put("key", key)) as? JSONObject) ?: JSONObject()
+        callObj("accountDelete", JSONObject().put("key", key))
 
-    suspend fun ensureVault(): JSONObject =
-        (call("ensureVault", JSONObject()) as? JSONObject) ?: JSONObject()
+    suspend fun ensureVault(): JSONObject = callObj("ensureVault")
 
     suspend fun pairStart(
         deviceName: String = "",
@@ -219,14 +215,13 @@ class Worker(context: Context) {
         val params = JSONObject().put("mode", mode)
         if (deviceName.isNotBlank()) params.put("deviceName", deviceName)
         if (ttlMs != null && ttlMs > 0L) params.put("ttlMs", ttlMs)
-        return PairStatus.from(call("pairStart", params) as? JSONObject)
+        return PairStatus.from(callObjOrNull("pairStart", params))
     }
 
     suspend fun pairCancel(reason: String = "cancelled"): PairStatus =
-        PairStatus.from(call("pairCancel", JSONObject().put("reason", reason)) as? JSONObject)
+        PairStatus.from(callObjOrNull("pairCancel", JSONObject().put("reason", reason)))
 
-    suspend fun pairStatus(): PairStatus =
-        PairStatus.from(call("pairStatus") as? JSONObject)
+    suspend fun pairStatus(): PairStatus = PairStatus.from(callObjOrNull("pairStatus"))
 
     suspend fun pairAccept(
         uri: String,
@@ -236,32 +231,24 @@ class Worker(context: Context) {
         val params = JSONObject().put("uri", uri.trim())
         if (phoneName.isNotBlank()) params.put("phoneName", phoneName)
         if (timeoutMs != null && timeoutMs > 0L) params.put("timeoutMs", timeoutMs)
-        return PairAcceptResult.from(call("pairAccept", params) as? JSONObject)
+        return PairAcceptResult.from(callObjOrNull("pairAccept", params))
     }
 
     suspend fun pairApprove(requestId: String): JSONObject =
-        (call("pairApprove", JSONObject().put("requestId", requestId)) as? JSONObject) ?: JSONObject()
+        callObj("pairApprove", JSONObject().put("requestId", requestId))
 
     suspend fun pairDeny(requestId: String, reason: String = "denied"): JSONObject =
-        (call("pairDeny", JSONObject().put("requestId", requestId).put("reason", reason)) as? JSONObject) ?: JSONObject()
+        callObj("pairDeny", JSONObject().put("requestId", requestId).put("reason", reason))
 
     suspend fun pairJoin(uriOrCode: String, deviceName: String = "", applyNow: Boolean = true): PairJoinResult {
         val trimmed = uriOrCode.trim()
-        val params = JSONObject()
-            .put("deviceName", deviceName)
-            .put("applyNow", applyNow)
-        if (trimmed.startsWith("peartube:", ignoreCase = true)) {
-            params.put("uri", trimmed)
-        } else {
-            params.put("code", trimmed)
-        }
-        return PairJoinResult.from(call("pairJoin", params) as? JSONObject)
+        val params = JSONObject().put("deviceName", deviceName).put("applyNow", applyNow)
+            .put(if (trimmed.startsWith("peartube:", ignoreCase = true)) "uri" else "code", trimmed)
+        return PairJoinResult.from(callObjOrNull("pairJoin", params))
     }
 
     suspend fun generateRecoveryPhrase(wordCount: Int = 12): RecoveryPhraseDraft =
-        RecoveryPhraseDraft.from(
-            call("generateRecoveryPhrase", JSONObject().put("wordCount", wordCount)) as? JSONObject,
-        )
+        RecoveryPhraseDraft.from(callObjOrNull("generateRecoveryPhrase", JSONObject().put("wordCount", wordCount)))
 
     suspend fun claimDevice(
         masterSeed: String = "",
@@ -269,16 +256,12 @@ class Worker(context: Context) {
         alias: String = "",
     ): ClaimDeviceResult {
         val params = JSONObject().put("alias", alias)
-        if (masterSeed.isNotBlank()) {
-            params.put("masterSeed", masterSeed)
-        } else if (mnemonic.isNotBlank()) {
-            params.put("mnemonic", mnemonic)
-        }
-        return ClaimDeviceResult.from(call("claimDevice", params) as? JSONObject)
+        if (masterSeed.isNotBlank()) params.put("masterSeed", masterSeed)
+        else if (mnemonic.isNotBlank()) params.put("mnemonic", mnemonic)
+        return ClaimDeviceResult.from(callObjOrNull("claimDevice", params))
     }
 
-    suspend fun migrateLocalLibrary(): JSONObject =
-        (call("migrateLocalLibrary", JSONObject()) as? JSONObject) ?: JSONObject()
+    suspend fun migrateLocalLibrary(): JSONObject = callObj("migrateLocalLibrary")
 
     suspend fun renameWriter(writer: String, name: String) {
         call("renameWriter", JSONObject().put("writer", writer).put("name", name))
@@ -288,56 +271,49 @@ class Worker(context: Context) {
         call("revokeWriter", JSONObject().put("writer", writer).put("purgeEntries", purgeEntries))
     }
 
-    suspend fun rotateEpoch(): JSONObject =
-        call("rotateEpoch", JSONObject()) as JSONObject
+    suspend fun rotateEpoch(): JSONObject = call("rotateEpoch") as JSONObject
 
     suspend fun clearCache(key: String? = null): Pair<Long, Long> {
-        val res = call("clearCache", JSONObject().put("key", key ?: JSONObject.NULL)) as? JSONObject
-        return (res?.optLong("clearedBytes", 0L) ?: 0L) to (res?.optLong("reclaimedBytes", 0L) ?: 0L)
+        val res = callObj("clearCache", JSONObject().put("key", key ?: JSONObject.NULL))
+        return res.optLong("clearedBytes", 0L) to res.optLong("reclaimedBytes", 0L)
     }
 
     /** The engine's redacted log and state (src/diagnostics.js). Callers bound it: a stuck engine never answers. */
-    suspend fun diagnostics(): JSONObject = call("diagnostics", JSONObject()) as? JSONObject ?: JSONObject()
+    suspend fun diagnostics(): JSONObject = callObj("diagnostics")
 
     suspend fun storageBreakdown(): JSONObject {
         check(supportsStorageBreakdown) { "Storage inspection is only available on the JS engine" }
-        return (call("storageBreakdown", JSONObject()) as? JSONObject) ?: JSONObject()
+        return callObj("storageBreakdown")
     }
 
     suspend fun stagedCopies(drop: Boolean = false): StagedCopies? {
         if (!supportsStorageBreakdown) return null
-        val res = call("stagedCopies", JSONObject().put("drop", drop)) as? JSONObject ?: return null
-        return StagedCopies.from(res)
+        return callObjOrNull("stagedCopies", JSONObject().put("drop", drop))?.let(StagedCopies::from)
     }
 
     /** Keeps [key] on this device (downloading it whole) or releases it back to the cache. Returns the new pinned state. */
-    suspend fun pin(key: String, on: Boolean): Boolean {
-        val res = call("pin", JSONObject().put("key", key).put("on", on)) as? JSONObject
-        return res?.optBoolean("pinned", on) ?: on
-    }
+    suspend fun pin(key: String, on: Boolean): Boolean =
+        callObj("pin", JSONObject().put("key", key).put("on", on)).optBoolean("pinned", on)
 
     suspend fun pins(): List<PinnedItem> {
-        val list = call("pins", JSONObject()) as? JSONArray ?: return emptyList()
+        val list = call("pins") as? JSONArray ?: return emptyList()
         return List(list.length()) { PinnedItem.from(list.getJSONObject(it)) }
     }
 
     /** Moves owned media out of old store folders into the current store, then deletes the folders that finished. */
-    suspend fun reclaimLegacyStorage(dirs: List<String>): JSONObject {
-        val params = JSONObject().put("legacyDirs", JSONArray(dirs))
-        return (call("reclaimLegacyStorage", params) as? JSONObject) ?: JSONObject()
-    }
+    suspend fun reclaimLegacyStorage(dirs: List<String>): JSONObject =
+        callObj("reclaimLegacyStorage", JSONObject().put("legacyDirs", JSONArray(dirs)))
 
-    suspend fun castStatus(): CastStatus =
-        CastStatus.from(call("castStatus") as? JSONObject)
+    suspend fun castStatus(): CastStatus = CastStatus.from(callObjOrNull("castStatus"))
 
     /** The cast status after pairing, and the id of the receiver the pairing saved. */
     suspend fun castPair(params: JSONObject): Pair<CastStatus, String> {
-        val res = call("castPair", params) as? JSONObject
+        val res = callObjOrNull("castPair", params)
         return CastStatus.from(res) to (res?.optString("pairedId") ?: "")
     }
 
     suspend fun castRemove(id: String): CastStatus =
-        CastStatus.from(call("castRemove", JSONObject().put("id", id)) as? JSONObject)
+        CastStatus.from(callObjOrNull("castRemove", JSONObject().put("id", id)))
 
     suspend fun castPlay(
         receiverId: String,
@@ -348,34 +324,33 @@ class Worker(context: Context) {
         title: String = "",
         id: String = "",
         size: Long = 0L,
-    ): CastStatus =
-        CastStatus.from(
-            call(
-                "castPlay",
-                JSONObject()
-                    .put("receiverId", receiverId)
-                    .put("key", key)
-                    .put("preferMode", preferMode)
-                    .put("startPositionMs", startPositionMs)
-                    .apply {
-                        if (streamUrl.isNotBlank()) {
-                            put("streamUrl", streamUrl)
-                            if (title.isNotBlank()) put("title", title)
-                            if (id.isNotBlank()) put("id", id)
-                            if (size > 0L) put("size", size)
-                        }
-                    },
-            ) as? JSONObject,
-        )
+    ): CastStatus = CastStatus.from(
+        callObjOrNull(
+            "castPlay",
+            JSONObject()
+                .put("receiverId", receiverId)
+                .put("key", key)
+                .put("preferMode", preferMode)
+                .put("startPositionMs", startPositionMs)
+                .apply {
+                    if (streamUrl.isNotBlank()) {
+                        put("streamUrl", streamUrl)
+                        if (title.isNotBlank()) put("title", title)
+                        if (id.isNotBlank()) put("id", id)
+                        if (size > 0L) put("size", size)
+                    }
+                },
+        ),
+    )
 
     suspend fun castAttach(receiverId: String): CastStatus =
-        CastStatus.from(call("castAttach", JSONObject().put("receiverId", receiverId)) as? JSONObject)
+        CastStatus.from(callObjOrNull("castAttach", JSONObject().put("receiverId", receiverId)))
 
     suspend fun castControl(params: JSONObject): CastStatus =
-        CastStatus.from(call("castControl", params) as? JSONObject)
+        CastStatus.from(callObjOrNull("castControl", params))
 
     suspend fun castStop(stopPlayback: Boolean = true): CastStatus =
-        CastStatus.from(call("castStop", JSONObject().put("stopPlayback", stopPlayback)) as? JSONObject)
+        CastStatus.from(callObjOrNull("castStop", JSONObject().put("stopPlayback", stopPlayback)))
 
     /** Stops the worklet's I/O while the app is in the background. */
     fun suspend() {
@@ -391,6 +366,12 @@ class Worker(context: Context) {
         initialized.await()
         return bridge.call(method, params)
     }
+
+    private suspend fun callObjOrNull(method: String, params: JSONObject = JSONObject()): JSONObject? =
+        call(method, params) as? JSONObject
+
+    private suspend fun callObj(method: String, params: JSONObject = JSONObject()): JSONObject =
+        callObjOrNull(method, params) ?: JSONObject()
 
     private fun dispatchEvent(event: String, msg: JSONObject) {
         when (event) {

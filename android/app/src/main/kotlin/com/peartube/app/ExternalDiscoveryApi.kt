@@ -416,7 +416,7 @@ class MusicPreviewPlayer(
                 setOnPreparedListener { ready ->
                     synchronized(this@MusicPreviewPlayer) {
                         if (player !== ready) {
-                            runCatching { ready.release() }
+                            runQuietly("preview release") { ready.release() }
                             return@synchronized
                         }
                         try {
@@ -458,19 +458,23 @@ class MusicPreviewPlayer(
         val current = player
         player = null
         if (current != null) {
-            runCatching {
+            runQuietly("preview stop") {
                 current.setOnPreparedListener(null)
                 current.setOnCompletionListener(null)
                 current.setOnErrorListener(null)
                 if (current.isPlaying) current.stop()
             }
-            runCatching { current.reset() }
-            runCatching { current.release() }
+            runQuietly("preview reset") { current.reset() }
+            runQuietly("preview release") { current.release() }
         }
         if (_state.value.activeId != null || _state.value.loading || _state.value.playing) {
             _state.value = PreviewState()
         }
     }
+}
+
+private inline fun runQuietly(op: String, block: () -> Unit) {
+    runCatching(block).onFailure { android.util.Log.d("PearTubeDiscover", "$op failed", it) }
 }
 
 private val IMDB_TT_RE = Regex("^(tt[0-9]+)(?::[a-zA-Z0-9_-]+)*$", RegexOption.IGNORE_CASE)
@@ -631,7 +635,7 @@ object ExternalImageCache {
 
     fun init(context: Context) {
         val dir = File(context.cacheDir, "lumen-art")
-        runCatching { dir.mkdirs() }
+        runQuietly("art dir mkdirs") { dir.mkdirs() }
         diskCacheDir = dir
         loadPersistedLoopbackOrigins(dir)
     }
@@ -768,21 +772,21 @@ object ExternalImageCache {
         }
         attempt.abortJob.cancel(CancellationException("Clearnet connection aborted by fail-closed policy"))
         for (sock in socketsToClose) {
-            runCatching { sock.close() }
+            runQuietly("abort socket close") { sock.close() }
         }
         if (socketsToClose.isNotEmpty()) {
-            runCatching { attempt.conn.disconnect() }
+            runQuietly("abort conn disconnect") { attempt.conn.disconnect() }
         } else {
             // Plain HttpURLConnection.disconnect() on OpenJDK acquires MeteredStream.readLock,
             // which can block until readTimeout if another thread is inside input.read().
-            clearnetAbortScope.launch { runCatching { attempt.conn.disconnect() } }
+            clearnetAbortScope.launch { runQuietly("abort conn disconnect") { attempt.conn.disconnect() } }
         }
     }
 
     private fun registerClearnetAttempt(conn: HttpURLConnection, parentJob: Job?): ClearnetAttempt? {
         synchronized(clearnetLock) {
             if (failClosedEnforced || ExternalDiscoveryApi.isFailClosed()) {
-                runCatching { conn.disconnect() }
+                runQuietly("blocked conn disconnect") { conn.disconnect() }
                 return null
             }
             val attempt = ClearnetAttempt(conn, Job(parentJob))
@@ -845,7 +849,7 @@ object ExternalImageCache {
                 }
             }
             if (blocked) {
-                runCatching { sock.close() }
+                runQuietly("blocked socket close") { sock.close() }
                 throw IOException("Clearnet connection aborted by fail-closed policy")
             }
             return sock
@@ -1105,12 +1109,12 @@ object ExternalImageCache {
         val norm = normalizeImageUrl(url)
         if (norm.isEmpty()) return
         val key = cacheKey(norm, maxWidthPx, maxHeightPx)
-        runCatching { synchronized(cache) { cache.put(key, bitmap) } }
+        runQuietly("bitmap cache put") { synchronized(cache) { cache.put(key, bitmap) } }
     }
 
     private fun putAndroidBitmap(key: String, bmp: Bitmap): ImageBitmap {
         val img = bmp.asImageBitmap()
-        runCatching { synchronized(cache) { cache.put(key, img) } }
+        runQuietly("bitmap cache put") { synchronized(cache) { cache.put(key, img) } }
         return img
     }
 
@@ -1242,7 +1246,7 @@ object ExternalImageCache {
                 }
                 return bmp
             }
-            runCatching { file.delete() }
+            runQuietly("corrupt art delete") { file.delete() }
         }
         return null
     }
@@ -1399,7 +1403,7 @@ object ExternalImageCache {
                 unregisterClearnetAttempt(registeredClearnetAttempt)
                 registeredClearnetAttempt?.abortJob?.cancel()
                 registeredClearnetAttempt = null
-                conn?.let { runCatching { it.disconnect() } }
+                conn?.let { runQuietly("hop disconnect") { it.disconnect() } }
                 val opened = (connectionFactoryForTesting?.invoke(currentUrl)
                     ?: (URL(currentUrl).openConnection() as HttpURLConnection)).apply {
                     requestMethod = "GET"
@@ -1443,7 +1447,7 @@ object ExternalImageCache {
                 val code = runAbortableForAttempt(registeredClearnetAttempt) { opened.responseCode }
                     ?: return@withContext null
                 if (requiresFailClosedAbort && (registeredClearnetAttempt?.canceled == true || failClosedActiveLocked())) {
-                    registeredClearnetAttempt?.let(::abortClearnetAttempt) ?: runCatching { opened.disconnect() }
+                    registeredClearnetAttempt?.let(::abortClearnetAttempt) ?: runQuietly("fail-closed disconnect") { opened.disconnect() }
                     return@withContext null
                 }
                 if (code in 300..399) {
@@ -1540,7 +1544,7 @@ object ExternalImageCache {
             unregisterClearnetAttempt(attemptToClean)
             attemptToClean?.abortJob?.cancel()
             if (attemptToClean?.canceled != true) {
-                runCatching { conn?.disconnect() }
+                runQuietly("fetch disconnect") { conn?.disconnect() }
             }
         }
     }
@@ -1563,13 +1567,13 @@ object ExternalImageCache {
             created.writeBytes(bytes)
             written = created.renameTo(file)
             if (!written) {
-                runCatching { created.delete() }
+                runQuietly("tmp delete") { created.delete() }
             }
             if (diskWriteCounter.incrementAndGet() % PRUNE_EVERY_N_WRITES == 0) {
                 pruneDiskCacheIfNeeded(dir)
             }
         }.onFailure {
-            tmp?.let { runCatching { it.delete() } }
+            tmp?.let { runQuietly("tmp delete") { it.delete() } }
         }
         return written
     }
@@ -1580,7 +1584,7 @@ object ExternalImageCache {
         files.sortBy { it.lastModified() }
         val toRemove = files.size - (MAX_DISK_FILES - 40)
         for (i in 0 until toRemove.coerceAtMost(files.size)) {
-            runCatching { files[i].delete() }
+            runQuietly("prune art") { files[i].delete() }
         }
     }
 
@@ -1682,7 +1686,7 @@ object ExternalDiscoveryApi {
     init {
         metaWritebackScope.launch {
             for (payload in metaWritebackChannel) {
-                runCatching { localMetaClient.postMetaCache(payload) }
+                runQuietly("meta writeback") { localMetaClient.postMetaCache(payload) }
             }
         }
     }
@@ -2088,7 +2092,7 @@ object ExternalDiscoveryApi {
         val resolved = parseCinemetaSearchBestImdb(body, cleanTitle).orEmpty()
         titleImdbCache[key] = resolved
         if (idFile != null) {
-            runCatching {
+            runQuietly("write titleImdb") {
                 idFile.parentFile?.mkdirs()
                 idFile.writeText(resolved, Charsets.UTF_8)
             }
@@ -2168,7 +2172,7 @@ object ExternalDiscoveryApi {
                 writeThroughTitleMeta(fromDisk)
                 return@withContext fromDisk
             } else {
-                runCatching { metaFile.delete() }
+                runQuietly("delete corrupt meta") { metaFile.delete() }
             }
         }
 
@@ -2180,14 +2184,7 @@ object ExternalDiscoveryApi {
         val parsed = parseCinemetaTitleMeta(body, tt, kind) ?: return@withContext null
         titleMetaCache[cacheKey] = parsed
         writeThroughTitleMeta(parsed)
-        if (metaFile != null) {
-            runCatching {
-                metaFile.parentFile?.mkdirs()
-                val tmp = File(metaFile.parentFile, "${metaFile.name}.tmp")
-                tmp.writeText(body, Charsets.UTF_8)
-                if (!tmp.renameTo(metaFile)) tmp.delete()
-            }
-        }
+        writeDiskCacheText(metaFile, body, atomic = true)
         parsed
     }
 
@@ -2312,18 +2309,8 @@ object ExternalDiscoveryApi {
             cinemaDiscoverCache[normGenre] = data
             writeThroughDiscoverItems(movies)
             writeThroughDiscoverItems(series)
-            if (movieFile != null && !moviesBody.isNullOrBlank()) {
-                runCatching {
-                    movieFile.parentFile?.mkdirs()
-                    movieFile.writeText(moviesBody, Charsets.UTF_8)
-                }
-            }
-            if (seriesFile != null && !seriesBody.isNullOrBlank()) {
-                runCatching {
-                    seriesFile.parentFile?.mkdirs()
-                    seriesFile.writeText(seriesBody, Charsets.UTF_8)
-                }
-            }
+            writeDiskCacheText(movieFile, moviesBody.orEmpty())
+            writeDiskCacheText(seriesFile, seriesBody.orEmpty())
         }
         data
     }
@@ -3027,19 +3014,6 @@ object ExternalDiscoveryApi {
     internal fun extractVisitorData(html: String): String {
         return VISITOR_DATA_RE.find(html)?.groupValues?.getOrNull(1)?.trim().orEmpty()
     }
-
-    suspend fun resolveFullSongStreamOutcome(
-        artist: String,
-        title: String,
-        expectedDurationSec: Int = 0,
-        excludeSources: Set<AudioStreamSource> = emptySet(),
-    ): AudioStreamResolveOutcome = resolveBestAudioStreamOutcome(
-        videoId = "",
-        artist = artist,
-        title = title,
-        expectedDurationSec = expectedDurationSec,
-        excludeSources = excludeSources,
-    )
 
     internal fun parseDiscoverAudioOutcome(json: JSONObject, fallbackVideoId: String = ""): AudioStreamResolveOutcome {
         val streamUrl = json.optString("streamUrl").trim()
@@ -3792,76 +3766,49 @@ object ExternalDiscoveryApi {
             val root = JSONObject(body)
             var matched: ResolvedTrackAlbumMeta? = null
             var firstAny: ResolvedTrackAlbumMeta? = null
-            fun walk(node: Any?) {
-                if (matched != null || node == null) return
-                when (node) {
-                    is JSONObject -> {
-                        val r = node.optJSONObject("playlistPanelVideoRenderer")
-                        if (r != null) {
-                            val vid = r.optString("videoId").trim()
-                            val runs = r.optJSONObject("longBylineText")?.optJSONArray("runs")
-                            var artist = ""
-                            var album = ""
-                            var albumBrowseId = ""
-                            var year = ""
-                            if (runs != null) {
-                                for (i in 0 until runs.length()) {
-                                    val run = runs.optJSONObject(i) ?: continue
-                                    val text = run.optString("text").trim()
-                                    if (text.isEmpty() || text == "•" || text == "·" || text == "&" || text == ",") continue
-                                    val be = run.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint")
-                                    val bid = be?.optString("browseId").orEmpty().trim()
-                                    val pt = be?.optJSONObject("browseEndpointContextSupportedConfigs")
-                                        ?.optJSONObject("browseEndpointContextMusicConfig")
-                                        ?.optString("pageType")
-                                        .orEmpty()
-                                    when {
-                                        pt == "MUSIC_PAGE_TYPE_ARTIST" && artist.isEmpty() -> artist = text
-                                        pt == "MUSIC_PAGE_TYPE_ALBUM" && album.isEmpty() -> {
-                                            album = text
-                                            albumBrowseId = bid
-                                        }
-                                        YEAR_FOUR_RE.matches(text) && year.isEmpty() -> year = text
-                                        artist.isEmpty() && i == 0 -> artist = text
-                                    }
-                                }
+            walkJson(root, stop = { matched != null }) { node ->
+                val r = node.optJSONObject("playlistPanelVideoRenderer") ?: return@walkJson true
+                val vid = r.optString("videoId").trim()
+                val runs = r.optJSONObject("longBylineText")?.optJSONArray("runs")
+                var artist = ""
+                var album = ""
+                var albumBrowseId = ""
+                var year = ""
+                if (runs != null) {
+                    for (i in 0 until runs.length()) {
+                        val run = runs.optJSONObject(i) ?: continue
+                        val text = run.optString("text").trim()
+                        if (text.isEmpty() || text == "•" || text == "·" || text == "&" || text == ",") continue
+                        val be = run.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint")
+                        val bid = be?.optString("browseId").orEmpty().trim()
+                        val pt = be.ytmPageType()
+                        when {
+                            pt == "MUSIC_PAGE_TYPE_ARTIST" && artist.isEmpty() -> artist = text
+                            pt == "MUSIC_PAGE_TYPE_ALBUM" && album.isEmpty() -> {
+                                album = text
+                                albumBrowseId = bid
                             }
-                            if (artist.isEmpty()) {
-                                artist = readYtText(r.optJSONObject("shortBylineText")).trim()
-                            }
-                            val thumb = upsizeYtmThumb(
-                                lastThumbnailUrl(r.optJSONObject("thumbnail")?.optJSONArray("thumbnails")),
-                                fallbackVideoId = vid,
-                            )
-                            val candidate = ResolvedTrackAlbumMeta(
-                                album = album.trim(),
-                                albumBrowseId = albumBrowseId,
-                                artist = cleanChannelName(artist.substringBefore(" • ").substringBefore(" · ").trim()),
-                                year = year,
-                                artUrl = thumb,
-                            )
-                            if (firstAny == null) firstAny = candidate
-                            if (targetVideoId.isEmpty() || vid == targetVideoId) {
-                                matched = candidate
-                            }
-                            return
-                        }
-                        val keys = node.keys()
-                        while (keys.hasNext() && matched == null) {
-                            val key = keys.next()
-                            if (key == "playlistPanelVideoRenderer") continue
-                            walk(node.opt(key))
-                        }
-                    }
-                    is JSONArray -> {
-                        for (i in 0 until node.length()) {
-                            if (matched != null) break
-                            walk(node.opt(i))
+                            YEAR_FOUR_RE.matches(text) && year.isEmpty() -> year = text
+                            artist.isEmpty() && i == 0 -> artist = text
                         }
                     }
                 }
+                if (artist.isEmpty()) artist = readYtText(r.optJSONObject("shortBylineText")).trim()
+                val thumb = upsizeYtmThumb(
+                    lastThumbnailUrl(r.optJSONObject("thumbnail")?.optJSONArray("thumbnails")),
+                    fallbackVideoId = vid,
+                )
+                val candidate = ResolvedTrackAlbumMeta(
+                    album = album.trim(),
+                    albumBrowseId = albumBrowseId,
+                    artist = cleanChannelName(artist.substringBefore(" • ").substringBefore(" · ").trim()),
+                    year = year,
+                    artUrl = thumb,
+                )
+                if (firstAny == null) firstAny = candidate
+                if (targetVideoId.isEmpty() || vid == targetVideoId) matched = candidate
+                false
             }
-            walk(root)
             matched ?: firstAny
         } catch (e: Exception) {
             if (e is CancellationException) throw e
@@ -4558,20 +4505,9 @@ object ExternalDiscoveryApi {
             ?: card.optJSONObject("onTap")
         val browse = nav?.optJSONObject("browseEndpoint")
         val browseId = browse?.optString("browseId").orEmpty().trim()
-        val pageType = browse?.optJSONObject("browseEndpointContextSupportedConfigs")
-            ?.optJSONObject("browseEndpointContextMusicConfig")
-            ?.optString("pageType")
-            .orEmpty()
+        val pageType = browse.ytmPageType()
         val watchVideoId = nav?.optJSONObject("watchEndpoint")?.optString("videoId").orEmpty().trim()
-        val thumb = upsizeYtmThumb(
-            lastThumbnailUrl(
-                card.optJSONObject("thumbnail")
-                    ?.optJSONObject("musicThumbnailRenderer")
-                    ?.optJSONObject("thumbnail")
-                    ?.optJSONArray("thumbnails"),
-            ),
-            fallbackVideoId = watchVideoId,
-        )
+        val thumb = card.ytmThumbUrl(fallbackVideoId = watchVideoId)
         val nestedDefaultArtist = if (pageType == "MUSIC_PAGE_TYPE_ARTIST" && title.isNotEmpty()) title else ""
         when {
             pageType == "MUSIC_PAGE_TYPE_ARTIST" && browseId.isNotEmpty() && title.isNotEmpty() -> {
@@ -4637,11 +4573,7 @@ object ExternalDiscoveryApi {
                 ?.optJSONObject("navigationEndpoint")
                 ?.optJSONObject("browseEndpoint")
                 ?: continue
-            val pt = be.optJSONObject("browseEndpointContextSupportedConfigs")
-                ?.optJSONObject("browseEndpointContextMusicConfig")
-                ?.optString("pageType")
-                .orEmpty()
-            if (pt == "MUSIC_PAGE_TYPE_ALBUM") {
+            if (be.ytmPageType() == "MUSIC_PAGE_TYPE_ALBUM") {
                 val bid = be.optString("browseId").trim()
                 if (bid.isNotEmpty()) return bid
             }
@@ -4668,10 +4600,7 @@ object ExternalDiscoveryApi {
         val nav = r.optJSONObject("navigationEndpoint")
         val browse = nav?.optJSONObject("browseEndpoint")
         val browseId = browse?.optString("browseId").orEmpty().trim()
-        val pageType = browse?.optJSONObject("browseEndpointContextSupportedConfigs")
-            ?.optJSONObject("browseEndpointContextMusicConfig")
-            ?.optString("pageType")
-            .orEmpty()
+        val pageType = browse.ytmPageType()
         val videoId = r.optJSONObject("playlistItemData")?.optString("videoId").orEmpty().trim()
             .ifBlank {
                 col0?.optJSONArray("runs")?.optJSONObject(0)
@@ -4681,15 +4610,7 @@ object ExternalDiscoveryApi {
                     .orEmpty()
                     .trim()
             }
-        val thumb = upsizeYtmThumb(
-            lastThumbnailUrl(
-                r.optJSONObject("thumbnail")
-                    ?.optJSONObject("musicThumbnailRenderer")
-                    ?.optJSONObject("thumbnail")
-                    ?.optJSONArray("thumbnails"),
-            ),
-            fallbackVideoId = videoId,
-        )
+        val thumb = r.ytmThumbUrl(fallbackVideoId = videoId)
 
         when {
             pageType == "MUSIC_PAGE_TYPE_ARTIST" && browseId.isNotEmpty() -> {
@@ -4743,10 +4664,7 @@ object ExternalDiscoveryApi {
                     if (text.isEmpty() || text == "•" || text == "·" || text == "&" || text == ",") continue
                     val be = run.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint")
                     val bid = be?.optString("browseId").orEmpty().trim()
-                    val pt = be?.optJSONObject("browseEndpointContextSupportedConfigs")
-                        ?.optJSONObject("browseEndpointContextMusicConfig")
-                        ?.optString("pageType")
-                        .orEmpty()
+                    val pt = be.ytmPageType()
                     when {
                         pt == "MUSIC_PAGE_TYPE_ARTIST" -> {
                             if (artist.isEmpty()) {
@@ -4845,134 +4763,91 @@ object ExternalDiscoveryApi {
             var singlesBrowseId = ""
             var singlesBrowseParams = ""
 
-            fun walk(node: Any?) {
-                when (node) {
-                    is JSONObject -> {
-                        val shelf = node.optJSONObject("musicShelfRenderer")
-                        if (shelf != null) {
-                            val shelfTitle = readYtText(shelf.optJSONObject("title")).trim()
-                            val isNonSongShelf = shelfTitle.contains("video", ignoreCase = true) ||
-                                shelfTitle.contains("podcast", ignoreCase = true) ||
-                                shelfTitle.contains("episode", ignoreCase = true)
-                            if (!isNonSongShelf) {
-                                if (songsBrowseId.isEmpty()) {
-                                    val bottomBe = shelf.optJSONObject("bottomEndpoint")?.optJSONObject("browseEndpoint")
-                                        ?: shelf.optJSONObject("title")?.optJSONArray("runs")?.optJSONObject(0)
-                                            ?.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint")
-                                    val bid = bottomBe?.optString("browseId").orEmpty().trim()
-                                    if (bid.isNotEmpty()) {
-                                        songsBrowseId = bid
-                                        songsBrowseParams = bottomBe?.optString("params").orEmpty().trim()
-                                    }
-                                }
-                                val items = shelf.optJSONArray("contents")
-                                if (items != null) {
-                                    for (i in 0 until items.length()) {
-                                        val r = items.optJSONObject(i)?.optJSONObject("musicResponsiveListItemRenderer") ?: continue
-                                        val vid = r.optJSONObject("playlistItemData")?.optString("videoId").orEmpty().trim()
-                                        if (vid.length != 11 || !seenSongs.add(vid)) continue
-                                        val flex = r.optJSONArray("flexColumns") ?: continue
-                                        val rawTitle = readYtText(
-                                            flex.optJSONObject(0)?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")?.optJSONObject("text"),
-                                        ).trim()
-                                        if (rawTitle.isEmpty()) continue
-                                        val sub = readYtText(
-                                            flex.optJSONObject(1)?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")?.optJSONObject("text"),
-                                        ).trim()
-                                        if (!isPureYtmSong(r, sub)) continue
-                                        val thumb = upsizeYtmThumb(
-                                            lastThumbnailUrl(
-                                                r.optJSONObject("thumbnail")
-                                                    ?.optJSONObject("musicThumbnailRenderer")
-                                                    ?.optJSONObject("thumbnail")
-                                                    ?.optJSONArray("thumbnails"),
-                                            ),
-                                            fallbackVideoId = vid,
-                                        )
-                                        parseYtmSongFromRow(r, vid, rawTitle, thumb, defaultArtist = name)?.let {
-                                            topSongs.add(it.copy(artistBrowseId = it.artistBrowseId.ifBlank { browseId }))
-                                        }
-                                    }
-                                }
-                            }
-                            return
-                        }
-                        val carousel = node.optJSONObject("musicCarouselShelfRenderer")
-                        if (carousel != null) {
-                            val headerRenderer = carousel.optJSONObject("header")
-                                ?.optJSONObject("musicCarouselShelfBasicHeaderRenderer")
-                            val shelfTitle = readYtText(headerRenderer?.optJSONObject("title")).trim()
-                            val isSinglesShelf = shelfTitle.contains("single", ignoreCase = true) || shelfTitle.contains("ep", ignoreCase = true)
-                            val isAlbumsShelf = shelfTitle.contains("album", ignoreCase = true)
-                            val moreBe = headerRenderer?.optJSONObject("moreContentButton")
-                                ?.optJSONObject("buttonRenderer")
-                                ?.optJSONObject("navigationEndpoint")
-                                ?.optJSONObject("browseEndpoint")
-                                ?: headerRenderer?.optJSONObject("title")?.optJSONArray("runs")?.optJSONObject(0)
+            walkJson(root) { node ->
+                val shelf = node.optJSONObject("musicShelfRenderer")
+                if (shelf != null) {
+                    val shelfTitle = readYtText(shelf.optJSONObject("title")).trim()
+                    val isNonSongShelf = shelfTitle.contains("video", ignoreCase = true) ||
+                        shelfTitle.contains("podcast", ignoreCase = true) ||
+                        shelfTitle.contains("episode", ignoreCase = true)
+                    if (!isNonSongShelf) {
+                        if (songsBrowseId.isEmpty()) {
+                            val bottomBe = shelf.optJSONObject("bottomEndpoint")?.optJSONObject("browseEndpoint")
+                                ?: shelf.optJSONObject("title")?.optJSONArray("runs")?.optJSONObject(0)
                                     ?.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint")
-                            val moreBid = moreBe?.optString("browseId").orEmpty().trim()
-                            val moreParams = moreBe?.optString("params").orEmpty().trim()
-                            if (moreBid.isNotEmpty()) {
-                                if (isSinglesShelf && singlesBrowseId.isEmpty()) {
-                                    singlesBrowseId = moreBid
-                                    singlesBrowseParams = moreParams
-                                } else if (isAlbumsShelf && albumsBrowseId.isEmpty()) {
-                                    albumsBrowseId = moreBid
-                                    albumsBrowseParams = moreParams
+                            val bid = bottomBe?.optString("browseId").orEmpty().trim()
+                            if (bid.isNotEmpty()) {
+                                songsBrowseId = bid
+                                songsBrowseParams = bottomBe?.optString("params").orEmpty().trim()
+                            }
+                        }
+                        val items = shelf.optJSONArray("contents")
+                        if (items != null) {
+                            for (i in 0 until items.length()) {
+                                val r = items.optJSONObject(i)?.optJSONObject("musicResponsiveListItemRenderer") ?: continue
+                                val vid = r.optJSONObject("playlistItemData")?.optString("videoId").orEmpty().trim()
+                                if (vid.length != 11 || !seenSongs.add(vid)) continue
+                                val flex = r.optJSONArray("flexColumns") ?: continue
+                                val rawTitle = flex.flexColText(0)
+                                if (rawTitle.isEmpty()) continue
+                                val sub = flex.flexColText(1)
+                                if (!isPureYtmSong(r, sub)) continue
+                                parseYtmSongFromRow(r, vid, rawTitle, r.ytmThumbUrl(fallbackVideoId = vid), defaultArtist = name)?.let {
+                                    topSongs.add(it.copy(artistBrowseId = it.artistBrowseId.ifBlank { browseId }))
                                 }
                             }
-                            val items = carousel.optJSONArray("contents")
-                            if (items != null) {
-                                for (i in 0 until items.length()) {
-                                    val card = items.optJSONObject(i)?.optJSONObject("musicTwoRowItemRenderer") ?: continue
-                                    val itemTitle = readYtText(card.optJSONObject("title")).trim()
-                                    if (itemTitle.isEmpty()) continue
-                                    val sub = readYtText(card.optJSONObject("subtitle")).trim()
-                                    val be = card.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint")
-                                    val bid = be?.optString("browseId").orEmpty().trim()
-                                    val pt = be?.optJSONObject("browseEndpointContextSupportedConfigs")
-                                        ?.optJSONObject("browseEndpointContextMusicConfig")
-                                        ?.optString("pageType")
-                                        .orEmpty()
-                                    val thumb = upsizeYtmThumb(
-                                        lastThumbnailUrl(
-                                            card.optJSONObject("thumbnailRenderer")
-                                                ?.optJSONObject("musicThumbnailRenderer")
-                                                ?.optJSONObject("thumbnail")
-                                                ?.optJSONArray("thumbnails"),
-                                        ),
-                                    )
-                                    if (pt == "MUSIC_PAGE_TYPE_ALBUM" && bid.isNotEmpty() && seenAlbums.add(bid)) {
-                                        val yr = YEAR_FOUR_RE.find(sub)?.value.orEmpty()
-                                        val summary = YtmAlbumSummary(
-                                            browseId = bid,
-                                            title = itemTitle,
-                                            artist = name,
-                                            year = yr,
-                                            subtitle = sub,
-                                            artUrl = thumb,
-                                        )
-                                        if (isSinglesShelf) singles.add(summary) else albums.add(summary)
-                                    } else if (pt == "MUSIC_PAGE_TYPE_ARTIST" && bid.isNotEmpty() && bid != browseId && seenRelated.add(bid)) {
-                                        related.add(YtmArtistSummary(browseId = bid, name = itemTitle, subscribers = sub, artUrl = thumb))
-                                    }
-                                }
-                            }
-                            return
-                        }
-                        val keys = node.keys()
-                        while (keys.hasNext()) {
-                            val k = keys.next()
-                            if (k == "musicShelfRenderer" || k == "musicCarouselShelfRenderer") continue
-                            walk(node.opt(k))
                         }
                     }
-                    is JSONArray -> {
-                        for (i in 0 until node.length()) walk(node.opt(i))
-                    }
+                    return@walkJson false
                 }
+                val carousel = node.optJSONObject("musicCarouselShelfRenderer")
+                if (carousel != null) {
+                    val headerRenderer = carousel.optJSONObject("header")
+                        ?.optJSONObject("musicCarouselShelfBasicHeaderRenderer")
+                    val shelfTitle = readYtText(headerRenderer?.optJSONObject("title")).trim()
+                    val isSinglesShelf = shelfTitle.contains("single", ignoreCase = true) || shelfTitle.contains("ep", ignoreCase = true)
+                    val isAlbumsShelf = shelfTitle.contains("album", ignoreCase = true)
+                    val moreBe = headerRenderer?.optJSONObject("moreContentButton")
+                        ?.optJSONObject("buttonRenderer")
+                        ?.optJSONObject("navigationEndpoint")
+                        ?.optJSONObject("browseEndpoint")
+                        ?: headerRenderer?.optJSONObject("title")?.optJSONArray("runs")?.optJSONObject(0)
+                            ?.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint")
+                    val moreBid = moreBe?.optString("browseId").orEmpty().trim()
+                    val moreParams = moreBe?.optString("params").orEmpty().trim()
+                    if (moreBid.isNotEmpty()) {
+                        if (isSinglesShelf && singlesBrowseId.isEmpty()) {
+                            singlesBrowseId = moreBid
+                            singlesBrowseParams = moreParams
+                        } else if (isAlbumsShelf && albumsBrowseId.isEmpty()) {
+                            albumsBrowseId = moreBid
+                            albumsBrowseParams = moreParams
+                        }
+                    }
+                    val items = carousel.optJSONArray("contents")
+                    if (items != null) {
+                        for (i in 0 until items.length()) {
+                            val card = items.optJSONObject(i)?.optJSONObject("musicTwoRowItemRenderer") ?: continue
+                            val itemTitle = readYtText(card.optJSONObject("title")).trim()
+                            if (itemTitle.isEmpty()) continue
+                            val sub = readYtText(card.optJSONObject("subtitle")).trim()
+                            val be = card.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint")
+                            val bid = be?.optString("browseId").orEmpty().trim()
+                            val pt = be.ytmPageType()
+                            val thumb = card.ytmThumbUrl("thumbnailRenderer")
+                            if (pt == "MUSIC_PAGE_TYPE_ALBUM" && bid.isNotEmpty() && seenAlbums.add(bid)) {
+                                val yr = YEAR_FOUR_RE.find(sub)?.value.orEmpty()
+                                val summary = YtmAlbumSummary(browseId = bid, title = itemTitle, artist = name, year = yr, subtitle = sub, artUrl = thumb)
+                                if (isSinglesShelf) singles.add(summary) else albums.add(summary)
+                            } else if (pt == "MUSIC_PAGE_TYPE_ARTIST" && bid.isNotEmpty() && bid != browseId && seenRelated.add(bid)) {
+                                related.add(YtmArtistSummary(browseId = bid, name = itemTitle, subscribers = sub, artUrl = thumb))
+                            }
+                        }
+                    }
+                    return@walkJson false
+                }
+                true
             }
-            walk(root)
             if (hdr == null && topSongs.isEmpty() && albums.isEmpty() && singles.isEmpty() && related.isEmpty()) {
                 return null
             }
@@ -5056,62 +4931,29 @@ object ExternalDiscoveryApi {
             val seen = HashSet<String>()
             var nextContinuation: String? = null
 
-            fun walk(node: Any?) {
-                when (node) {
-                    is JSONObject -> {
-                        if (nextContinuation == null) {
-                            val token = node.optJSONObject("nextContinuationData")
-                                ?.optString("continuation")
-                                ?.trim()
-                                .orEmpty()
-                                .ifBlank {
-                                    node.optJSONObject("continuationEndpoint")
-                                        ?.optJSONObject("continuationCommand")
-                                        ?.optString("token")
-                                        ?.trim()
-                                        .orEmpty()
-                                }
-                            if (token.isNotEmpty()) nextContinuation = token
+            walkJson(root) { node ->
+                if (nextContinuation == null) {
+                    val token = node.optJSONObject("nextContinuationData")?.optString("continuation")?.trim().orEmpty()
+                        .ifBlank {
+                            node.optJSONObject("continuationEndpoint")?.optJSONObject("continuationCommand")
+                                ?.optString("token")?.trim().orEmpty()
                         }
-                        val r = node.optJSONObject("musicResponsiveListItemRenderer")
-                        if (r != null) {
-                            val vid = r.optJSONObject("playlistItemData")?.optString("videoId").orEmpty().trim()
-                            if (vid.length == 11 && seen.add(vid)) {
-                                val flex = r.optJSONArray("flexColumns")
-                                val rawTitle = readYtText(
-                                    flex?.optJSONObject(0)?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")?.optJSONObject("text"),
-                                ).trim()
-                                val sub = readYtText(
-                                    flex?.optJSONObject(1)?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")?.optJSONObject("text"),
-                                ).trim()
-                                if (rawTitle.isNotEmpty() && isPureYtmSong(r, sub)) {
-                                    val thumb = upsizeYtmThumb(
-                                        lastThumbnailUrl(
-                                            r.optJSONObject("thumbnail")
-                                                ?.optJSONObject("musicThumbnailRenderer")
-                                                ?.optJSONObject("thumbnail")
-                                                ?.optJSONArray("thumbnails"),
-                                        ),
-                                        fallbackVideoId = vid,
-                                    )
-                                    parseYtmSongFromRow(r, vid, rawTitle, thumb, defaultArtist = artistName)?.let {
-                                        songs.add(it.copy(artistBrowseId = it.artistBrowseId.ifBlank { artistBrowseId }))
-                                    }
-                                }
-                            }
-                            return
+                    if (token.isNotEmpty()) nextContinuation = token
+                }
+                val r = node.optJSONObject("musicResponsiveListItemRenderer") ?: return@walkJson true
+                val vid = r.optJSONObject("playlistItemData")?.optString("videoId").orEmpty().trim()
+                if (vid.length == 11 && seen.add(vid)) {
+                    val flex = r.optJSONArray("flexColumns")
+                    val rawTitle = flex.flexColText(0)
+                    val sub = flex.flexColText(1)
+                    if (rawTitle.isNotEmpty() && isPureYtmSong(r, sub)) {
+                        parseYtmSongFromRow(r, vid, rawTitle, r.ytmThumbUrl(fallbackVideoId = vid), defaultArtist = artistName)?.let {
+                            songs.add(it.copy(artistBrowseId = it.artistBrowseId.ifBlank { artistBrowseId }))
                         }
-                        val keys = node.keys()
-                        while (keys.hasNext()) {
-                            walk(node.opt(keys.next()))
-                        }
-                    }
-                    is JSONArray -> {
-                        for (i in 0 until node.length()) walk(node.opt(i))
                     }
                 }
+                false
             }
-            walk(root)
             songs to nextContinuation
         } catch (e: Exception) {
             if (e is CancellationException) throw e
@@ -5152,56 +4994,30 @@ object ExternalDiscoveryApi {
             val releases = ArrayList<YtmAlbumSummary>()
             val seen = HashSet<String>()
 
-            fun walk(node: Any?) {
-                when (node) {
-                    is JSONObject -> {
-                        val card = node.optJSONObject("musicTwoRowItemRenderer")
-                        if (card != null) {
-                            val title = readYtText(card.optJSONObject("title")).trim()
-                            val sub = readYtText(card.optJSONObject("subtitle")).trim()
-                            val be = card.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint")
-                            val bid = be?.optString("browseId").orEmpty().trim()
-                            val pt = be?.optJSONObject("browseEndpointContextSupportedConfigs")
-                                ?.optJSONObject("browseEndpointContextMusicConfig")
-                                ?.optString("pageType")
-                                .orEmpty()
-                            if (title.isNotEmpty() && bid.isNotEmpty() &&
-                                (pt == "MUSIC_PAGE_TYPE_ALBUM" || bid.startsWith("MPREb_")) &&
-                                seen.add(bid)
-                            ) {
-                                val thumb = upsizeYtmThumb(
-                                    lastThumbnailUrl(
-                                        card.optJSONObject("thumbnailRenderer")
-                                            ?.optJSONObject("musicThumbnailRenderer")
-                                            ?.optJSONObject("thumbnail")
-                                            ?.optJSONArray("thumbnails"),
-                                    ),
-                                )
-                                val yr = YEAR_FOUR_RE.find(sub)?.value.orEmpty()
-                                releases.add(
-                                    YtmAlbumSummary(
-                                        browseId = bid,
-                                        title = title,
-                                        artist = artistName,
-                                        year = yr,
-                                        subtitle = sub,
-                                        artUrl = thumb,
-                                    ),
-                                )
-                            }
-                            return
-                        }
-                        val keys = node.keys()
-                        while (keys.hasNext()) {
-                            walk(node.opt(keys.next()))
-                        }
-                    }
-                    is JSONArray -> {
-                        for (i in 0 until node.length()) walk(node.opt(i))
-                    }
+            walkJson(root) { node ->
+                val card = node.optJSONObject("musicTwoRowItemRenderer") ?: return@walkJson true
+                val title = readYtText(card.optJSONObject("title")).trim()
+                val sub = readYtText(card.optJSONObject("subtitle")).trim()
+                val be = card.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint")
+                val bid = be?.optString("browseId").orEmpty().trim()
+                val pt = be.ytmPageType()
+                if (title.isNotEmpty() && bid.isNotEmpty() &&
+                    (pt == "MUSIC_PAGE_TYPE_ALBUM" || bid.startsWith("MPREb_")) &&
+                    seen.add(bid)
+                ) {
+                    releases.add(
+                        YtmAlbumSummary(
+                            browseId = bid,
+                            title = title,
+                            artist = artistName,
+                            year = YEAR_FOUR_RE.find(sub)?.value.orEmpty(),
+                            subtitle = sub,
+                            artUrl = card.ytmThumbUrl("thumbnailRenderer"),
+                        ),
+                    )
                 }
+                false
             }
-            walk(root)
             releases.take(120)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
@@ -5226,83 +5042,59 @@ object ExternalDiscoveryApi {
             val tracks = ArrayList<YtmSongItem>()
             val seen = HashSet<String>()
 
-            fun walk(node: Any?) {
-                when (node) {
-                    is JSONObject -> {
-                        val hdr = node.optJSONObject("musicResponsiveHeaderRenderer")
-                            ?: node.optJSONObject("musicDetailHeaderRenderer")
-                        if (hdr != null) {
-                            val t = readYtText(hdr.optJSONObject("title")).trim()
-                            if (t.isNotEmpty()) title = t
-                            val sub = readYtText(hdr.optJSONObject("subtitle")).trim()
-                            if (sub.isNotEmpty()) {
-                                subtitle = sub
-                                year = YEAR_FOUR_RE.find(sub)?.value.orEmpty()
-                            }
-                            val strapRuns = hdr.optJSONObject("straplineTextOne")?.optJSONArray("runs")
-                            val strapText = readYtText(hdr.optJSONObject("straplineTextOne")).trim()
-                            if (strapText.isNotEmpty()) {
-                                artist = cleanChannelName(strapText)
-                                val firstBid = strapRuns?.optJSONObject(0)
-                                    ?.optJSONObject("navigationEndpoint")
-                                    ?.optJSONObject("browseEndpoint")
-                                    ?.optString("browseId")
-                                    .orEmpty()
-                                    .trim()
-                                if (firstBid.isNotEmpty()) artistBrowseId = firstBid
-                            }
-                            val thumbRaw = lastThumbnailUrl(
-                                hdr.optJSONObject("thumbnail")
-                                    ?.optJSONObject("musicThumbnailRenderer")
-                                    ?.optJSONObject("thumbnail")
-                                    ?.optJSONArray("thumbnails"),
-                            )
-                            if (thumbRaw.isNotEmpty()) artUrl = upsizeYtmThumb(thumbRaw)
-                        }
-                        val row = node.optJSONObject("musicResponsiveListItemRenderer")
-                        if (row != null) {
-                            val vid = row.optJSONObject("playlistItemData")?.optString("videoId").orEmpty().trim()
-                            if (vid.length == 11 && seen.add(vid)) {
-                                val flex = row.optJSONArray("flexColumns")
-                                val rawTrackTitle = readYtText(
-                                    flex?.optJSONObject(0)?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")?.optJSONObject("text"),
-                                ).trim()
-                                if (rawTrackTitle.isNotEmpty()) {
-                                    parseYtmSongFromRow(
-                                        r = row,
-                                        videoId = vid,
-                                        rawTitle = rawTrackTitle,
-                                        thumb = artUrl.ifBlank { "https://i.ytimg.com/vi/$vid/hqdefault.jpg" },
-                                        defaultArtist = artist,
-                                        defaultAlbum = title,
-                                    )?.let { song ->
-                                        tracks.add(
-                                            song.copy(
-                                                album = title,
-                                                albumBrowseId = browseId,
-                                                artist = song.artist.ifBlank { artist },
-                                                artistBrowseId = song.artistBrowseId.ifBlank { artistBrowseId },
-                                                artUrl = artUrl.ifBlank { song.artUrl },
-                                            ),
-                                        )
-                                    }
-                                }
-                            }
-                            return
-                        }
-                        val keys = node.keys()
-                        while (keys.hasNext()) {
-                            val k = keys.next()
-                            if (k == "musicResponsiveListItemRenderer") continue
-                            walk(node.opt(k))
-                        }
+            walkJson(root) { node ->
+                val hdr = node.optJSONObject("musicResponsiveHeaderRenderer")
+                    ?: node.optJSONObject("musicDetailHeaderRenderer")
+                if (hdr != null) {
+                    val t = readYtText(hdr.optJSONObject("title")).trim()
+                    if (t.isNotEmpty()) title = t
+                    val sub = readYtText(hdr.optJSONObject("subtitle")).trim()
+                    if (sub.isNotEmpty()) {
+                        subtitle = sub
+                        year = YEAR_FOUR_RE.find(sub)?.value.orEmpty()
                     }
-                    is JSONArray -> {
-                        for (i in 0 until node.length()) walk(node.opt(i))
+                    val strapRuns = hdr.optJSONObject("straplineTextOne")?.optJSONArray("runs")
+                    val strapText = readYtText(hdr.optJSONObject("straplineTextOne")).trim()
+                    if (strapText.isNotEmpty()) {
+                        artist = cleanChannelName(strapText)
+                        val firstBid = strapRuns?.optJSONObject(0)
+                            ?.optJSONObject("navigationEndpoint")
+                            ?.optJSONObject("browseEndpoint")
+                            ?.optString("browseId")
+                            .orEmpty()
+                            .trim()
+                        if (firstBid.isNotEmpty()) artistBrowseId = firstBid
+                    }
+                    val hdrThumb = hdr.ytmThumbUrl()
+                    if (hdrThumb.isNotEmpty()) artUrl = hdrThumb
+                }
+                val row = node.optJSONObject("musicResponsiveListItemRenderer") ?: return@walkJson true
+                val vid = row.optJSONObject("playlistItemData")?.optString("videoId").orEmpty().trim()
+                if (vid.length == 11 && seen.add(vid)) {
+                    val rawTrackTitle = row.optJSONArray("flexColumns").flexColText(0)
+                    if (rawTrackTitle.isNotEmpty()) {
+                        parseYtmSongFromRow(
+                            r = row,
+                            videoId = vid,
+                            rawTitle = rawTrackTitle,
+                            thumb = artUrl.ifBlank { "https://i.ytimg.com/vi/$vid/hqdefault.jpg" },
+                            defaultArtist = artist,
+                            defaultAlbum = title,
+                        )?.let { song ->
+                            tracks.add(
+                                song.copy(
+                                    album = title,
+                                    albumBrowseId = browseId,
+                                    artist = song.artist.ifBlank { artist },
+                                    artistBrowseId = song.artistBrowseId.ifBlank { artistBrowseId },
+                                    artUrl = artUrl.ifBlank { song.artUrl },
+                                ),
+                            )
+                        }
                     }
                 }
+                false
             }
-            walk(root)
             if (title.isEmpty() && tracks.isEmpty()) return null
             YtmAlbumPage(
                 browseId = browseId,
@@ -6322,9 +6114,93 @@ object ExternalDiscoveryApi {
         }
     }
 
-    private fun logDiscoverWarn(msg: String) {
-        runCatching { android.util.Log.w("PearTubeDiscover", msg) }
+    private fun walkJson(
+        node: Any?,
+        stop: () -> Boolean = { false },
+        visit: (JSONObject) -> Boolean,
+    ) {
+        if (node == null || stop()) return
+        when (node) {
+            is JSONObject -> {
+                if (!visit(node) || stop()) return
+                val keys = node.keys()
+                while (keys.hasNext() && !stop()) {
+                    walkJson(node.opt(keys.next()), stop, visit)
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    if (stop()) break
+                    walkJson(node.opt(i), stop, visit)
+                }
+            }
+        }
     }
+
+    private fun JSONObject?.ytmPageType(): String =
+        this?.optJSONObject("browseEndpointContextSupportedConfigs")
+            ?.optJSONObject("browseEndpointContextMusicConfig")
+            ?.optString("pageType")
+            .orEmpty()
+
+    private fun JSONObject?.ytmThumbUrl(key: String = "thumbnail", fallbackVideoId: String = ""): String =
+        upsizeYtmThumb(
+            lastThumbnailUrl(
+                this?.optJSONObject(key)
+                    ?.optJSONObject("musicThumbnailRenderer")
+                    ?.optJSONObject("thumbnail")
+                    ?.optJSONArray("thumbnails"),
+            ),
+            fallbackVideoId = fallbackVideoId,
+        )
+
+    private fun JSONArray?.flexColText(index: Int): String =
+        readYtText(
+            this?.optJSONObject(index)
+                ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+                ?.optJSONObject("text"),
+        ).trim()
+
+    private fun writeDiskCacheText(file: File?, text: String, atomic: Boolean = false) {
+        if (file == null || text.isBlank()) return
+        runQuietly("writeDiskCacheText") {
+            file.parentFile?.mkdirs()
+            if (atomic) {
+                val tmp = File(file.parentFile, "${file.name}.tmp")
+                tmp.writeText(text, Charsets.UTF_8)
+                if (!tmp.renameTo(file)) tmp.delete()
+            } else {
+                file.writeText(text, Charsets.UTF_8)
+            }
+        }
+    }
+
+    private fun logDiscoverWarn(msg: String) {
+        runCatching { android.util.Log.w("PearTubeDiscover", msg) }.getOrNull()
+    }
+
+    private fun checkHttpAllowed(url: String): Boolean {
+        if (!ExternalImageCache.isLoopbackUrl(url)) {
+            if (failClosedMeta) return false
+            clearnetRequestHook?.invoke(url)
+        }
+        return true
+    }
+
+    private fun readLimitedUtf8(stream: java.io.InputStream, isCancelled: () -> Boolean): String? =
+        stream.bufferedReader(Charsets.UTF_8).use { reader ->
+            val sb = StringBuilder()
+            val buf = CharArray(8192)
+            var total = 0
+            while (!isCancelled()) {
+                val n = reader.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > 2_500_000) break
+                sb.append(buf, 0, n)
+            }
+            if (isCancelled()) null else sb.toString()
+        }
 
     internal suspend fun httpPostText(
         url: String,
@@ -6333,10 +6209,7 @@ object ExternalDiscoveryApi {
         connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
         readTimeoutMs: Int = READ_TIMEOUT_MS,
     ): String? {
-        if (!ExternalImageCache.isLoopbackUrl(url)) {
-            if (failClosedMeta) return null
-            clearnetRequestHook?.invoke(url)
-        }
+        if (!checkHttpAllowed(url)) return null
         currentCoroutineContext().ensureActive()
         return executeCancellableHttp { activeConn, isCancelled ->
             var conn: HttpURLConnection? = null
@@ -6353,35 +6226,20 @@ object ExternalDiscoveryApi {
                 }
                 activeConn.set(conn)
                 if (isCancelled()) return@executeCancellableHttp null
-                val payloadBytes = body.toByteArray(Charsets.UTF_8)
-                conn.outputStream.use { it.write(payloadBytes) }
+                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
                 val code = conn.responseCode
                 if (code !in 200..299) {
                     logDiscoverWarn("POST $url -> HTTP $code")
                     return@executeCancellableHttp null
                 }
-                conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
-                    val sb = StringBuilder()
-                    val buf = CharArray(8192)
-                    var total = 0
-                    while (!isCancelled()) {
-                        val n = reader.read(buf)
-                        if (n < 0) break
-                        total += n
-                        if (total > 2_500_000) break
-                        sb.append(buf, 0, n)
-                    }
-                    if (isCancelled()) null else sb.toString()
-                }
+                readLimitedUtf8(conn.inputStream, isCancelled)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                if (!isCancelled()) {
-                    logDiscoverWarn("POST $url failed: ${e.javaClass.simpleName}: ${e.message}")
-                }
+                if (!isCancelled()) logDiscoverWarn("POST $url failed: ${e.javaClass.simpleName}: ${e.message}")
                 null
             } finally {
                 activeConn.compareAndSet(conn, null)
-                runCatching { conn?.disconnect() }
+                runQuietly("POST disconnect") { conn?.disconnect() }
             }
         }
     }
@@ -6392,10 +6250,7 @@ object ExternalDiscoveryApi {
         connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
         readTimeoutMs: Int = READ_TIMEOUT_MS,
     ): String? {
-        if (!ExternalImageCache.isLoopbackUrl(url)) {
-            if (failClosedMeta) return null
-            clearnetRequestHook?.invoke(url)
-        }
+        if (!checkHttpAllowed(url)) return null
         currentCoroutineContext().ensureActive()
         return executeCancellableHttp { activeConn, isCancelled ->
             var currentUrl = url
@@ -6427,28 +6282,14 @@ object ExternalDiscoveryApi {
                         logDiscoverWarn("GET $currentUrl -> HTTP $code")
                         return@executeCancellableHttp null
                     }
-                    return@executeCancellableHttp conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
-                        val sb = StringBuilder()
-                        val buf = CharArray(8192)
-                        var total = 0
-                        while (!isCancelled()) {
-                            val n = reader.read(buf)
-                            if (n < 0) break
-                            total += n
-                            if (total > 2_500_000) break
-                            sb.append(buf, 0, n)
-                        }
-                        if (isCancelled()) null else sb.toString()
-                    }
+                    return@executeCancellableHttp readLimitedUtf8(conn.inputStream, isCancelled)
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
-                    if (!isCancelled()) {
-                        logDiscoverWarn("GET $currentUrl failed: ${e.javaClass.simpleName}: ${e.message}")
-                    }
+                    if (!isCancelled()) logDiscoverWarn("GET $currentUrl failed: ${e.javaClass.simpleName}: ${e.message}")
                     return@executeCancellableHttp null
                 } finally {
                     activeConn.compareAndSet(conn, null)
-                    runCatching { conn?.disconnect() }
+                    runQuietly("GET disconnect") { conn?.disconnect() }
                 }
             }
             null
@@ -6490,7 +6331,7 @@ object ExternalDiscoveryApi {
         cont.invokeOnCancellation {
             cancelled.set(true)
             resumed.set(true)
-            activeConn.getAndSet(null)?.let { conn -> runCatching { conn.disconnect() } }
+            activeConn.getAndSet(null)?.let { conn -> runQuietly("cancel disconnect") { conn.disconnect() } }
             future.cancel(true)
         }
     }

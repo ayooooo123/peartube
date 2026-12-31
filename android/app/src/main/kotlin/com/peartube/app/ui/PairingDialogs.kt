@@ -88,42 +88,10 @@ fun AddDeviceSheet(
         containerColor = CardBg,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .navigationBarsPadding()
-                .padding(horizontal = 24.dp)
-                .padding(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "Add a device",
-                    color = Ink,
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f),
-                )
-                CinemaIcon(CloseIcon, "Close", Ink, onClick = onClose)
-            }
-
+        PairingSheetColumn(title = "Add a device", onClose = onClose) {
             pairError?.let { err ->
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(CardShape)
-                        .background(Danger.copy(alpha = 0.14f))
-                        .border(1.dp, Danger.copy(alpha = 0.45f), CardShape)
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Text(err, color = Ink, fontSize = 13.sp)
-                    QuietActionButton(
-                        text = "Try again",
-                        enabled = !busy,
-                        onClick = { model.startAddDevice() },
-                    )
+                PairingErrorCard(err) {
+                    QuietActionButton(text = "Try again", enabled = !busy, onClick = { model.startAddDevice() })
                 }
             }
 
@@ -230,23 +198,7 @@ fun AddDeviceSheet(
                         }
                     }
                 }
-                busy -> {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 24.dp),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        CircularProgressIndicator(
-                            color = Brand,
-                            strokeWidth = 2.5.dp,
-                            modifier = Modifier.size(22.dp),
-                        )
-                        Spacer(Modifier.size(12.dp))
-                        Text("Creating 5-minute pairing invite…", color = Dim, fontSize = 14.sp)
-                    }
-                }
+                busy -> PairingProgressRow("Creating 5-minute pairing invite…")
                 pairError == null -> {
                     Text(
                         text = "No active pairing invite.",
@@ -358,26 +310,7 @@ fun LinkDeviceSheet(
                 onClose = { scanner = false },
             )
         } else {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .navigationBarsPadding()
-                    .padding(horizontal = 24.dp)
-                    .padding(bottom = 24.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = "Link to an existing device",
-                        color = Ink,
-                        fontSize = 21.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.weight(1f),
-                    )
-                    CinemaIcon(CloseIcon, "Close", Ink, onClick = onClose)
-                }
-
+            PairingSheetColumn(title = "Link to an existing device", onClose = onClose) {
                 val joining = pair.joining
                 if (joining != null) {
                     Column(
@@ -706,46 +639,13 @@ fun LinkTvSheet(
             }
 
             else -> {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .verticalScroll(rememberScrollState())
-                        .navigationBarsPadding()
-                        .padding(horizontal = 24.dp)
-                        .padding(bottom = 24.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                PairingSheetColumn(
+                    title = "Link a TV",
+                    showClose = cur !is PhoneLinkTvStep.Linking,
+                    onClose = onClose,
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "Link a TV",
-                            color = Ink,
-                            fontSize = 21.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (cur !is PhoneLinkTvStep.Linking) {
-                            CinemaIcon(CloseIcon, "Close", Ink, onClick = onClose)
-                        }
-                    }
-
                     when (cur) {
-                        PhoneLinkTvStep.Connecting -> {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 24.dp),
-                                horizontalArrangement = Arrangement.Center,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                CircularProgressIndicator(
-                                    color = Brand,
-                                    strokeWidth = 2.5.dp,
-                                    modifier = Modifier.size(22.dp),
-                                )
-                                Spacer(Modifier.size(12.dp))
-                                Text("Connecting to your TV…", color = Dim, fontSize = 14.sp)
-                            }
-                        }
+                        PhoneLinkTvStep.Connecting -> PairingProgressRow("Connecting to your TV…")
 
                         is PhoneLinkTvStep.ConfirmSas -> {
                             Text(
@@ -755,11 +655,7 @@ fun LinkTvSheet(
                                 fontWeight = FontWeight.SemiBold,
                             )
                             if (cur.tvName.isNotBlank()) {
-                                Text(
-                                    text = cur.tvName,
-                                    color = Dim,
-                                    fontSize = 13.sp,
-                                )
+                                Text(cur.tvName, color = Dim, fontSize = 13.sp)
                             }
                             SasCodeBanner(code = cur.sasCode)
                             PrimaryBrandButton(
@@ -775,27 +671,7 @@ fun LinkTvSheet(
                             )
                         }
 
-                        is PhoneLinkTvStep.Linking -> {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 24.dp),
-                                horizontalArrangement = Arrangement.Center,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                CircularProgressIndicator(
-                                    color = Brand,
-                                    strokeWidth = 2.5.dp,
-                                    modifier = Modifier.size(22.dp),
-                                )
-                                Spacer(Modifier.size(12.dp))
-                                Text(
-                                    text = "Linking… keep the TV on this screen.",
-                                    color = Ink,
-                                    fontSize = 15.sp,
-                                )
-                            }
-                        }
+                        is PhoneLinkTvStep.Linking -> PairingProgressRow("Linking… keep the TV on this screen.", textColor = Ink, fontSizeSp = 15f)
 
                         is PhoneLinkTvStep.Success -> {
                             Column(
@@ -846,22 +722,7 @@ fun LinkTvSheet(
                         }
 
                         is PhoneLinkTvStep.Error -> {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(CardShape)
-                                    .background(Danger.copy(alpha = 0.14f))
-                                    .border(1.dp, Danger.copy(alpha = 0.45f), CardShape)
-                                    .padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Text(
-                                    text = cur.message,
-                                    color = Ink,
-                                    fontSize = 14.sp,
-                                    lineHeight = 20.sp,
-                                )
-                            }
+                            PairingErrorCard(cur.message, fontSizeSp = 14f)
                             if (cur.canRescan) {
                                 PrimaryBrandButton(
                                     text = "Scan again",
@@ -882,6 +743,63 @@ fun LinkTvSheet(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun PairingSheetColumn(
+    title: String,
+    showClose: Boolean = true,
+    onClose: () -> Unit,
+    content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .navigationBarsPadding()
+            .padding(horizontal = 24.dp)
+            .padding(bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(title, color = Ink, fontSize = 21.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+            if (showClose) CinemaIcon(CloseIcon, "Close", Ink, onClick = onClose)
+        }
+        content()
+    }
+}
+
+@Composable
+private fun PairingProgressRow(text: String, textColor: Color = Dim, fontSizeSp: Float = 14f) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        CircularProgressIndicator(color = Brand, strokeWidth = 2.5.dp, modifier = Modifier.size(22.dp))
+        Spacer(Modifier.size(12.dp))
+        Text(text, color = textColor, fontSize = fontSizeSp.sp)
+    }
+}
+
+@Composable
+private fun PairingErrorCard(
+    message: String,
+    fontSizeSp: Float = 13f,
+    extra: (@Composable () -> Unit)? = null,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(CardShape)
+            .background(Danger.copy(alpha = 0.14f))
+            .border(1.dp, Danger.copy(alpha = 0.45f), CardShape)
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(message, color = Ink, fontSize = fontSizeSp.sp, lineHeight = (fontSizeSp + 6f).sp)
+        extra?.invoke()
     }
 }
 

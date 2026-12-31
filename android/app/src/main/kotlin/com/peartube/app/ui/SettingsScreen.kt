@@ -143,6 +143,88 @@ private fun mediaSize(bytes: Long): String = when {
 }
 
 @Composable
+private fun SettingsGroupDivider() {
+    HorizontalDivider(Modifier.padding(horizontal = 16.dp), thickness = 0.5.dp, color = ListDivider)
+}
+
+@Composable
+private fun NetworkRockerTile(
+    title: String,
+    stateText: String,
+    subtitle: String,
+    active: Boolean,
+    activeColor: Color,
+    borderAlpha: Float,
+    subtitleColor: Color = Dim,
+    subtitleFontSp: Float = 11.5f,
+    tabularSubtitle: Boolean = false,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val shape = RoundedCornerShape(18.dp)
+    Column(
+        modifier = modifier
+            .height(114.dp)
+            .cardSurface(shape)
+            .then(if (active) Modifier.border(0.75.dp, activeColor.copy(alpha = borderAlpha), shape) else Modifier)
+            .tactilePress(onClick = onClick)
+            .padding(14.dp),
+        verticalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(title, color = Dim, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+            Box(Modifier.size(7.dp).clip(CircleShape).background(if (active) activeColor else Line))
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(stateText, color = if (active) activeColor else Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Text(
+                text = subtitle,
+                color = subtitleColor,
+                fontSize = subtitleFontSp.sp,
+                fontFamily = FontFamily.Monospace,
+                style = if (tabularSubtitle) TabularNumStyle else androidx.compose.ui.text.TextStyle.Default,
+            )
+        }
+    }
+}
+
+@Composable
+private fun StorageActionPill(
+    label: String,
+    color: Color,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .cardSurface(PillShape)
+            .tactilePress(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 13.dp, vertical = 7.dp),
+    ) {
+        Text(label, color = color, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+private fun TraySubmitButton(
+    text: String,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    HeroPrimaryButton(
+        text = text,
+        enabled = enabled,
+        shape = PillShape,
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
+    )
+}
+
+@Composable
 private fun StorageFolders(label: String, folders: List<StorageDirUsage>) {
     if (folders.none { it.bytes > 0 }) return
     Text(label, color = Dim, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace)
@@ -394,7 +476,7 @@ fun SettingsScreen(model: AppModel) {
                                             statusDot = if (settings.sources.isNotEmpty()) Accent else Line,
                                             onClick = { activeTray = SettingsTray.ChannelKeys },
                                         )
-                                        HorizontalDivider(Modifier.padding(horizontal = 16.dp), thickness = 0.5.dp, color = ListDivider)
+                                        SettingsGroupDivider()
                                         GroupedTrayRow(
                                             title = "Soulseek Network",
                                             subtitle = if (isSlskConnected) "Connected as $connectedUser" else "Offline · Tap to sign in",
@@ -723,68 +805,29 @@ fun SettingsScreen(model: AppModel) {
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                                     ) {
-                                        // LAN mDNS Rocker Tile
-                                        val lanShape = RoundedCornerShape(18.dp)
-                                        Column(
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .height(114.dp)
-                                                .cardSurface(lanShape)
-                                                .then(
-                                                    if (lan) Modifier.border(0.75.dp, Accent.copy(alpha = 0.45f), lanShape)
-                                                    else Modifier,
-                                                )
-                                                .tactilePress { lan = !lan }
-                                                .padding(14.dp),
-                                            verticalArrangement = Arrangement.SpaceBetween,
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                            ) {
-                                                Text("LAN mDNS", color = Dim, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
-                                                Box(Modifier.size(7.dp).clip(CircleShape).background(if (lan) Accent else Line))
-                                            }
-                                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                                Text(if (lan) "ON" else "OFF", color = if (lan) Accent else Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                                                Text("${status?.lanPeers ?: 0} local peers", color = Dim, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace, style = TabularNumStyle)
-                                            }
-                                        }
-
-                                        // 2-HOP PRIVATE DHT Rocker Tile
-                                        val privShape = RoundedCornerShape(18.dp)
-                                        Column(
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .height(114.dp)
-                                                .cardSurface(privShape)
-                                                .then(
-                                                    if (privateRouting) Modifier.border(0.75.dp, Warn.copy(alpha = 0.55f), privShape)
-                                                    else Modifier,
-                                                )
-                                                .tactilePress { privateRouting = !privateRouting }
-                                                .padding(14.dp),
-                                            verticalArrangement = Arrangement.SpaceBetween,
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                            ) {
-                                                Text("2-HOP DHT", color = Dim, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
-                                                Box(Modifier.size(7.dp).clip(CircleShape).background(if (privateRouting) Warn else Line))
-                                            }
-                                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                                Text(if (privateRouting) "ARMED" else "DIRECT", color = if (privateRouting) Warn else Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                                                Text(
-                                                    text = if (privateRouting) "●─G1─G2─●" else "Public swarm",
-                                                    color = if (privateRouting) Warn else Dim,
-                                                    fontSize = 11.sp,
-                                                    fontFamily = FontFamily.Monospace,
-                                                )
-                                            }
-                                        }
+                                        NetworkRockerTile(
+                                            title = "LAN mDNS",
+                                            stateText = if (lan) "ON" else "OFF",
+                                            subtitle = "${status?.lanPeers ?: 0} local peers",
+                                            active = lan,
+                                            activeColor = Accent,
+                                            borderAlpha = 0.45f,
+                                            tabularSubtitle = true,
+                                            onClick = { lan = !lan },
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        NetworkRockerTile(
+                                            title = "2-HOP DHT",
+                                            stateText = if (privateRouting) "ARMED" else "DIRECT",
+                                            subtitle = if (privateRouting) "●─G1─G2─●" else "Public swarm",
+                                            active = privateRouting,
+                                            activeColor = Warn,
+                                            borderAlpha = 0.55f,
+                                            subtitleColor = if (privateRouting) Warn else Dim,
+                                            subtitleFontSp = 11f,
+                                            onClick = { privateRouting = !privateRouting },
+                                            modifier = Modifier.weight(1f),
+                                        )
                                     }
 
                                     // Explicit aviation-style interlock banner when 2-Hop is armed
@@ -813,22 +856,14 @@ fun SettingsScreen(model: AppModel) {
                                         statusText = if (effectiveP2pOnly) "P2P ONLY" else if (metaState.sources.isNotEmpty()) "${metaState.sources.size} CUSTOM" else null,
                                         statusColor = Accent,
                                     )
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .cardSurface(CardShape),
-                                    ) {
+                                    Column(Modifier.fillMaxWidth().cardSurface(CardShape)) {
                                         GroupedTrayRow(
                                             title = "P2P Metadata Sources",
                                             subtitle = if (metaState.sources.isNotEmpty()) "${metaState.sources.size} custom catalog${if (metaState.sources.size == 1) "" else "s"} added" else "Add peartube://meta/ catalogs",
                                             statusDot = if (metaState.sources.isNotEmpty()) Accent else Line,
                                             onClick = { activeTray = SettingsTray.MetaSources },
                                         )
-                                        HorizontalDivider(
-                                            modifier = Modifier.padding(horizontal = 16.dp),
-                                            thickness = 0.5.dp,
-                                            color = ListDivider,
-                                        )
+                                        SettingsGroupDivider()
                                         Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)) {
                                             HardwareToggleLine(
                                                 title = if (forcedByPrivate) "P2P-only metadata (Locked)" else "P2P-only metadata",
@@ -838,11 +873,7 @@ fun SettingsScreen(model: AppModel) {
                                                 onToggle = { model.setP2pOnlyMetadata(it) },
                                             )
                                         }
-                                        HorizontalDivider(
-                                            modifier = Modifier.padding(horizontal = 16.dp),
-                                            thickness = 0.5.dp,
-                                            color = ListDivider,
-                                        )
+                                        SettingsGroupDivider()
                                         Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)) {
                                             HardwareToggleLine(
                                                 title = "Seed full metadata catalog",
@@ -857,25 +888,16 @@ fun SettingsScreen(model: AppModel) {
                                     metaMessage?.let { Text(it, color = Accent, fontSize = 12.5.sp) }
                                 }
 
-                                // 03 · ADVANCED RELAYS & NODE SERVICES (Single Unified Hairline Plate)
                                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                     EngravedSectionHeader(index = "03", title = "Relays & Services")
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .cardSurface(CardShape),
-                                    ) {
+                                    Column(Modifier.fillMaxWidth().cardSurface(CardShape)) {
                                         GroupedTrayRow(
                                             title = "Blind Relays & Bootstrap",
                                             subtitle = if (relays.isNotBlank() || bootstrap.isNotBlank()) "Custom endpoints configured" else "Public Holepunch DHT",
                                             statusDot = if (relays.isNotBlank() || bootstrap.isNotBlank()) BrandHover else Line,
                                             onClick = { activeTray = SettingsTray.RelaysBootstrap },
                                         )
-                                        HorizontalDivider(
-                                            modifier = Modifier.padding(horizontal = 16.dp),
-                                            thickness = 0.5.dp,
-                                            color = ListDivider,
-                                        )
+                                        SettingsGroupDivider()
                                         GroupedTrayRow(
                                             title = "Full Relay Mode",
                                             subtitle = "Global search, directory, and channel replication",
@@ -977,19 +999,7 @@ fun SettingsScreen(model: AppModel) {
                                                             maxLines = 1,
                                                         )
                                                     }
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .cardSurface(PillShape)
-                                                            .tactilePress { model.unpinKey(pin.key) }
-                                                            .padding(horizontal = 13.dp, vertical = 7.dp),
-                                                    ) {
-                                                        Text(
-                                                            text = "Remove",
-                                                            color = Warn,
-                                                            fontSize = 12.sp,
-                                                            fontWeight = FontWeight.Medium,
-                                                        )
-                                                    }
+                                                    StorageActionPill("Remove", Warn) { model.unpinKey(pin.key) }
                                                 }
                                             }
                                             if (pinnedItems.size > shownPins.size) {
@@ -1058,57 +1068,23 @@ fun SettingsScreen(model: AppModel) {
                                         verticalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
                                         if (model.supportsStorageBreakdown) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .cardSurface(PillShape)
-                                                    .tactilePress(enabled = !storageBreakdownBusy) {
-                                                        model.inspectStorageBreakdown()
-                                                    }
-                                                    .padding(horizontal = 13.dp, vertical = 7.dp),
-                                            ) {
-                                                Text(
-                                                    text = if (storageBreakdownBusy) "Inspecting…" else "Inspect Storage",
-                                                    color = Ink,
-                                                    fontSize = 12.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                )
-                                            }
+                                            StorageActionPill(
+                                                label = if (storageBreakdownBusy) "Inspecting…" else "Inspect Storage",
+                                                color = Ink,
+                                                enabled = !storageBreakdownBusy,
+                                            ) { model.inspectStorageBreakdown() }
                                         }
-                                        Box(
-                                            modifier = Modifier
-                                                .cardSurface(PillShape)
-                                                .tactilePress(enabled = !storageBreakdownBusy) {
-                                                    model.clearCache(null)
-                                                }
-                                                .padding(horizontal = 13.dp, vertical = 7.dp),
-                                        ) {
-                                            Text(
-                                                text = "Clear Cache",
-                                                color = Warn,
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Medium,
-                                            )
+                                        StorageActionPill("Clear Cache", Warn, enabled = !storageBreakdownBusy) {
+                                            model.clearCache(null)
                                         }
                                         if (storageBreakdown != null) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .cardSurface(PillShape)
-                                                    .tactilePress {
-                                                        // Copy the totals that the model holds at the tap: a clear can drop
-                                                        // the shown ones before this screen draws again.
-                                                        val report = model.storageBreakdown.value ?: return@tactilePress
-                                                        val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-                                                        cm?.setPrimaryClip(android.content.ClipData.newPlainText("PearTube Storage Breakdown", report.rawJson))
-                                                        model.notice.value = "Copied storage breakdown JSON"
-                                                    }
-                                                    .padding(horizontal = 13.dp, vertical = 7.dp),
-                                            ) {
-                                                Text(
-                                                    text = "Copy JSON",
-                                                    color = Dim,
-                                                    fontSize = 12.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                )
+                                            StorageActionPill("Copy JSON", Dim) {
+                                                // Copy the totals that the model holds at the tap: a clear can drop
+                                                // the shown ones before this screen draws again.
+                                                val report = model.storageBreakdown.value ?: return@StorageActionPill
+                                                val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                                                cm?.setPrimaryClip(android.content.ClipData.newPlainText("PearTube Storage Breakdown", report.rawJson))
+                                                model.notice.value = "Copied storage breakdown JSON"
                                             }
                                         }
                                     }
@@ -1317,15 +1293,10 @@ fun SettingsScreen(model: AppModel) {
                     KeyField(sources, singleLine = false) { sources = it }
                 }
                 Hint("Your 12-word recovery phrase is shown only once during setup and is never stored on this device.")
-                HeroPrimaryButton(
-                    text = "Save Channels",
-                    shape = PillShape,
-                    onClick = {
-                        saveSettings(clearLegacyTracker = true)
-                        activeTray = null
-                    },
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
-                )
+                TraySubmitButton("Save Channels") {
+                    saveSettings(clearLegacyTracker = true)
+                    activeTray = null
+                }
             }
         }
 
@@ -1360,17 +1331,11 @@ fun SettingsScreen(model: AppModel) {
                 HardwareToggleLine("Share public music with Soulseek peers", slskShare, !soulseekBusy) { slskShare = it }
                 soulseekError?.let { Text(it, color = Danger, fontSize = 12.5.sp) }
                 soulseekMessage?.let { Text(it, color = Accent, fontSize = 12.5.sp) }
-                HeroPrimaryButton(
-                    text = if (soulseekBusy) "Saving…" else "Save Soulseek",
-                    enabled = !soulseekBusy,
-                    shape = PillShape,
-                    onClick = {
-                        model.saveSoulseekSettings(slskUser, slskPass.takeIf { it.isNotEmpty() }, slskShare)
-                        slskPass = ""
-                        activeTray = null
-                    },
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
-                )
+                TraySubmitButton(if (soulseekBusy) "Saving…" else "Save Soulseek", enabled = !soulseekBusy) {
+                    model.saveSoulseekSettings(slskUser, slskPass.takeIf { it.isNotEmpty() }, slskShare)
+                    slskPass = ""
+                    activeTray = null
+                }
             }
         }
 
@@ -1421,17 +1386,11 @@ fun SettingsScreen(model: AppModel) {
                 )
                 metaError?.let { Text(it, color = Danger, fontSize = 12.5.sp) }
                 metaMessage?.let { Text(it, color = Accent, fontSize = 12.5.sp) }
-                HeroPrimaryButton(
-                    text = if (metaBusy) "Adding…" else "Add Metadata Source",
-                    enabled = !metaBusy && metaInput.isNotBlank(),
-                    shape = PillShape,
-                    onClick = {
-                        val toAdd = metaInput.trim()
-                        metaInput = ""
-                        model.addMetaSource(toAdd)
-                    },
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
-                )
+                TraySubmitButton(if (metaBusy) "Adding…" else "Add Metadata Source", enabled = !metaBusy && metaInput.isNotBlank()) {
+                    val toAdd = metaInput.trim()
+                    metaInput = ""
+                    model.addMetaSource(toAdd)
+                }
             }
         }
 
@@ -1447,15 +1406,10 @@ fun SettingsScreen(model: AppModel) {
                 Field("DHT bootstrap", "Optional host:port list for a private DHT. Empty uses public DHT.") {
                     KeyField(bootstrap, singleLine = false) { bootstrap = it }
                 }
-                HeroPrimaryButton(
-                    text = "Apply Routing",
-                    shape = PillShape,
-                    onClick = {
-                        saveSettings()
-                        activeTray = null
-                    },
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
-                )
+                TraySubmitButton("Apply Routing") {
+                    saveSettings()
+                    activeTray = null
+                }
             }
         }
 
@@ -1478,31 +1432,25 @@ fun SettingsScreen(model: AppModel) {
                     relayDraft = relayDraft.copy(rechunk = it)
                 }
                 relayMessage?.let { Text(it, color = Accent, fontSize = 12.sp) }
-                HeroPrimaryButton(
-                    text = if (relayBusy) "Applying…" else "Apply Relay Settings",
-                    enabled = !relayBusy && apiBase.isNotEmpty(),
-                    shape = PillShape,
-                    onClick = {
-                        relayScope.launch {
-                            relayBusy = true
-                            relayMessage = null
-                            val payload = JSONObject()
-                                .put("globalSearch", relayDraft.globalSearch)
-                                .put("directory", relayDraft.directory)
-                                .put("replicate", relayDraft.replicate)
-                                .put("rechunk", relayDraft.rechunk)
-                            LoopbackApi { apiBase }.updateRelaySettings(payload)
-                                .onSuccess { updated ->
-                                    relayDraft = updated
-                                    relayMessage = if (updated.restartNeeded.isEmpty()) "Relay settings applied live."
-                                    else "Saved. Reconnect required for: ${updated.restartNeeded.joinToString(", ")}"
-                                }
-                                .onFailure { err -> relayMessage = err.message ?: "Could not update relay settings." }
-                            relayBusy = false
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
-                )
+                TraySubmitButton(if (relayBusy) "Applying…" else "Apply Relay Settings", enabled = !relayBusy && apiBase.isNotEmpty()) {
+                    relayScope.launch {
+                        relayBusy = true
+                        relayMessage = null
+                        val payload = JSONObject()
+                            .put("globalSearch", relayDraft.globalSearch)
+                            .put("directory", relayDraft.directory)
+                            .put("replicate", relayDraft.replicate)
+                            .put("rechunk", relayDraft.rechunk)
+                        LoopbackApi { apiBase }.updateRelaySettings(payload)
+                            .onSuccess { updated ->
+                                relayDraft = updated
+                                relayMessage = if (updated.restartNeeded.isEmpty()) "Relay settings applied live."
+                                else "Saved. Reconnect required for: ${updated.restartNeeded.joinToString(", ")}"
+                            }
+                            .onFailure { err -> relayMessage = err.message ?: "Could not update relay settings." }
+                        relayBusy = false
+                    }
+                }
             }
         }
 

@@ -7,8 +7,10 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
+use std::fs::File;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
@@ -297,27 +299,95 @@ fn downloads_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn unique_download_path(dir: &std::path::Path, filename: &str) -> PathBuf {
+/// The files that running downloads write, in lower case: a Mac disk takes `Film.mkv` and `film.mkv` as one file.
+static DOWNLOADS_IN_USE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// A file name that one running download has for itself, with its `.part` file. Dropping it makes the name free
+/// again, and deletes the `.part` file of a download that did not finish.
+pub struct DownloadName {
+    path: PathBuf,
+    part: PathBuf,
+    finished: bool,
+}
+
+impl DownloadName {
+    /// Takes the first of `names` that no running download has and whose `.part` file is new. The disk decides that:
+    /// a Mac takes two spellings of é as one file. A finished name never ends in `.part`, so it is never a `.part` file.
+    pub fn reserve(
+        dir: &Path,
+        names: impl Iterator<Item = String>,
+    ) -> Result<(Self, File), String> {
+        let mut in_use = DOWNLOADS_IN_USE.lock();
+        for mut name in names {
+            if name.to_lowercase().ends_with(".part") {
+                name.push_str(".mkv");
+            }
+            let (path, part) = (dir.join(&name), dir.join(format!("{name}.part")));
+            if in_use.contains(&Self::key(&path)) || path.exists() {
+                continue;
+            }
+            match File::create_new(&part) {
+                Ok(file) => {
+                    in_use.insert(Self::key(&path));
+                    let name = Self {
+                        path,
+                        part,
+                        finished: false,
+                    };
+                    return Ok((name, file));
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("Cannot create {}: {e}", part.display())),
+            }
+        }
+        Err("Downloads has too many files with this name".to_owned())
+    }
+
+    /// Gives the whole file its final name, under the lock, so that `reserve` sees either the `.part` file or this one.
+    pub fn finish(mut self) -> io::Result<PathBuf> {
+        let _in_use = DOWNLOADS_IN_USE.lock();
+        let name = self.path.file_name().unwrap_or_default().to_string_lossy();
+        let (stem, ext) = name.split_at(name.rfind('.').unwrap_or(name.len()));
+        let (mut path, mut n) = (self.path.clone(), 2);
+        while path.exists() {
+            path.set_file_name(format!("{stem} ({n}){ext}"));
+            n += 1;
+        }
+        std::fs::rename(&self.part, &path)?;
+        self.finished = true;
+        Ok(path)
+    }
+
+    fn key(path: &Path) -> String {
+        path.to_string_lossy().to_lowercase()
+    }
+}
+
+impl Drop for DownloadName {
+    fn drop(&mut self) {
+        let mut in_use = DOWNLOADS_IN_USE.lock();
+        if !self.finished
+            && let Err(e) = std::fs::remove_file(&self.part)
+        {
+            eprintln!("peartube: an unfinished download was not deleted: {e}");
+        }
+        in_use.remove(&Self::key(&self.path));
+    }
+}
+
+fn unique_download_path(dir: &Path, filename: &str) -> Result<(DownloadName, File), String> {
     let clean = filename.trim();
     let name = if clean.is_empty() { "media.mkv" } else { clean };
-    let first = dir.join(name);
-    if !first.exists() {
-        return first;
-    }
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
         _ => (name, None),
     };
-    for n in 2..10_000 {
-        let candidate = match ext {
-            Some(e) => dir.join(format!("{stem} ({n}).{e}")),
-            None => dir.join(format!("{stem} ({n})")),
-        };
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    first
+    let numbered = (2..10_000).map(|n| match ext {
+        Some(e) => format!("{stem} ({n}).{e}"),
+        None => format!("{stem} ({n})"),
+    });
+    let names = std::iter::once(name.to_owned()).chain(numbered);
+    DownloadName::reserve(dir, names)
 }
 
 /// Streams a P2P entry directly over HRPC `mediaOpen` + `mediaRead` into `~/Downloads/`.
@@ -327,6 +397,7 @@ pub fn download_p2p_entry(
     cancel: &Arc<AtomicBool>,
 ) -> Result<PathBuf, String> {
     let w = worker()?;
+    let dir = downloads_dir()?;
     let opened = w.media_open_blocking(MediaOpenReq {
         kind: "p2p".into(),
         key: entry.key.clone(),
@@ -334,66 +405,305 @@ pub fn download_p2p_entry(
         blob_spec: Bytes::new(),
         purpose: "download".into(),
     })?;
-    let dir = downloads_dir()?;
     let filename = if opened.suggested_filename.is_empty() {
         format!("{}.mkv", entry.title.trim())
     } else {
         opened.suggested_filename.clone()
     };
-    let final_path = unique_download_path(&dir, &filename);
-    let part_path = final_path.with_extension(format!(
-        "{}part",
-        final_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| format!("{e}."))
-            .unwrap_or_default()
-    ));
-
-    let mut file = std::fs::File::create(&part_path)
-        .map_err(|e| format!("Cannot create {}: {e}", part_path.display()))?;
-    let cancel_notify = Arc::new(tokio::sync::Notify::new());
-    let mut written = 0u64;
-    let res = w.media_read_stream_blocking(
-        MediaReadReq {
-            handle: opened.handle,
-            offset: 0,
-            length: if opened.size > 0 {
-                opened.size as u64
-            } else {
-                0
-            },
-        },
+    let res = save_download(
+        &dir,
+        &filename,
+        opened.size,
+        downloaded,
         cancel,
-        &cancel_notify,
-        |chunk| {
-            if cancel.load(Ordering::Acquire) {
-                return Err("cancelled".into());
-            }
-            file.write_all(chunk)
-                .map_err(|e| format!("Write download failed: {e}"))?;
-            written = written.saturating_add(chunk.len() as u64);
-            downloaded.store(written, Ordering::Relaxed);
-            Ok(true)
+        |on_chunk| {
+            w.media_read_stream_blocking(
+                MediaReadReq {
+                    handle: opened.handle,
+                    offset: 0,
+                    length: opened.size as u64,
+                },
+                cancel,
+                &Arc::new(tokio::sync::Notify::new()),
+                on_chunk,
+            )
         },
     );
     w.media_close_async(opened.handle);
-    drop(file);
+    res
+}
 
-    if let Err(err) = res {
-        let _ = std::fs::remove_file(&part_path);
-        return Err(err);
+/// Writes what `read` delivers to a `.part` file in `dir`, and gives it its final name when all `size` bytes came.
+fn save_download(
+    dir: &Path,
+    filename: &str,
+    size: i64,
+    downloaded: &AtomicU64,
+    cancel: &AtomicBool,
+    read: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<bool, String>) -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    if size <= 0 {
+        return Err("This title has no size, so it cannot be downloaded".into());
     }
-    std::fs::rename(&part_path, &final_path).map_err(|e| {
-        let _ = std::fs::remove_file(&part_path);
-        format!("Cannot save download {}: {e}", final_path.display())
+    let (name, mut file) = unique_download_path(dir, filename)?;
+    let mut written = 0u64;
+    read(&mut |chunk| {
+        if cancel.load(Ordering::Acquire) {
+            return Err("cancelled".into());
+        }
+        file.write_all(chunk)
+            .map_err(|e| format!("Write download failed: {e}"))?;
+        written = written.saturating_add(chunk.len() as u64);
+        downloaded.store(written, Ordering::Relaxed);
+        Ok(true)
     })?;
-    Ok(final_path)
+    // A stream that closes early can end without an error.
+    if written != size as u64 {
+        return Err(format!("Incomplete download ({written} of {size} bytes)"));
+    }
+    file.sync_all()
+        .and_then(|()| name.finish())
+        .map_err(|e| format!("Cannot save download {filename}: {e}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Saves `chunks` as a film of `size` bytes, from a stream that then closes without an error. Returns the result
+    /// and the files left in the folder.
+    fn save(
+        size: i64,
+        chunks: &[&[u8]],
+        cancel: bool,
+    ) -> (Result<PathBuf, String>, Vec<(String, Vec<u8>)>) {
+        let dir = crate::test_files::TestDir::new();
+        let cancelled = AtomicBool::new(false);
+        let res = save_download(
+            &dir.0,
+            "film.mkv",
+            size,
+            &AtomicU64::new(0),
+            &cancelled,
+            |on_chunk| {
+                for chunk in chunks {
+                    on_chunk(chunk)?;
+                    cancelled.store(cancel, Ordering::Release);
+                }
+                Ok(())
+            },
+        );
+        (res, files_in(&dir.0))
+    }
+
+    fn files_in(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|file| {
+                let path = file.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                (name, std::fs::read(path).unwrap())
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// Saves `bytes` as a film of 8 bytes, and calls `midway` after the first half.
+    fn save_as(
+        dir: &Path,
+        name: &str,
+        bytes: &[u8],
+        midway: impl FnOnce(),
+    ) -> Result<PathBuf, String> {
+        save_download(
+            dir,
+            name,
+            8,
+            &AtomicU64::new(0),
+            &AtomicBool::new(false),
+            |on_chunk| {
+                on_chunk(&bytes[..4])?;
+                midway();
+                on_chunk(&bytes[4..])?;
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn two_downloads_with_one_name_at_a_time_are_both_whole() {
+        for second_name in ["film.mkv", "Film.mkv"] {
+            let dir = crate::test_files::TestDir::new();
+            let mut second = None;
+            let first = save_as(&dir.0, "film.mkv", b"abcdefgh", || {
+                second = Some(save_as(&dir.0, second_name, b"ijklmnop", || {}));
+            });
+            let second_file = second_name.replace(".mkv", " (2).mkv");
+            let mut whole = vec![
+                ("film.mkv".to_owned(), b"abcdefgh".to_vec()),
+                (second_file.clone(), b"ijklmnop".to_vec()),
+            ];
+            whole.sort();
+            assert_eq!(files_in(&dir.0), whole);
+            assert_eq!(first, Ok(dir.0.join("film.mkv")));
+            assert_eq!(second, Some(Ok(dir.0.join(second_file))));
+        }
+    }
+
+    #[test]
+    fn a_finished_name_is_never_a_part_file() {
+        let dir = crate::test_files::TestDir::new();
+        let (web, mut file) = unique_download_path(&dir.0, "film.mkv.part").unwrap();
+        file.write_all(b"abcdefgh").unwrap();
+        let peer = save_as(&dir.0, "film.mkv", b"ijklmnop", || {
+            web.finish().unwrap();
+        });
+        assert_eq!(
+            files_in(&dir.0),
+            vec![
+                ("film.mkv".to_owned(), b"ijklmnop".to_vec()),
+                ("film.mkv.part.mkv".to_owned(), b"abcdefgh".to_vec()),
+            ]
+        );
+        assert_eq!(peer, Ok(dir.0.join("film.mkv")));
+    }
+
+    #[test]
+    fn a_changed_name_is_reserved_like_any_other() {
+        let dir = crate::test_files::TestDir::new();
+        let names = ["a.part.part", ".part", "b.PART", "b.PART.mkv", "b.PART"];
+        let taken = names.map(|name| unique_download_path(&dir.0, name).unwrap());
+        let taken = taken.each_ref().map(|(name, _)| {
+            let name = name.path.file_name().unwrap();
+            name.to_string_lossy().into_owned()
+        });
+        assert_eq!(
+            taken,
+            [
+                "a.part.part.mkv",
+                ".part.mkv",
+                "b.PART.mkv",
+                "b.PART (2).mkv",
+                "b (2).PART.mkv"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_file_that_appears_during_a_download_stays_whole() {
+        let dir = crate::test_files::TestDir::new();
+        let saved = save_as(&dir.0, "film.mkv", b"abcdefgh", || {
+            std::fs::write(dir.0.join("film.mkv"), b"theirs").unwrap();
+            std::fs::write(dir.0.join("film (2).mkv"), b"theirs").unwrap();
+        });
+        assert_eq!(
+            files_in(&dir.0),
+            vec![
+                ("film (2).mkv".to_owned(), b"theirs".to_vec()),
+                ("film (3).mkv".to_owned(), b"abcdefgh".to_vec()),
+                ("film.mkv".to_owned(), b"theirs".to_vec()),
+            ]
+        );
+        assert_eq!(saved, Ok(dir.0.join("film (3).mkv")));
+    }
+
+    /// A Mac disk takes the two spellings of é as one file. On a disk that takes them as two, as most Linux disks do,
+    /// this test cannot fail.
+    #[test]
+    fn two_spellings_of_one_name_at_a_time_are_both_whole() {
+        let dir = crate::test_files::TestDir::new();
+        let mut second = None;
+        let first = save_as(&dir.0, "Caf\u{e9}.mkv", b"abcdefgh", || {
+            second = save_as(&dir.0, "Cafe\u{301}.mkv", b"ijklmnop", || {}).ok();
+        });
+        let bytes = |path: Option<PathBuf>| path.and_then(|path| std::fs::read(path).ok());
+        assert_eq!(
+            (bytes(first.ok()), bytes(second), files_in(&dir.0).len()),
+            (Some(b"abcdefgh".to_vec()), Some(b"ijklmnop".to_vec()), 2)
+        );
+    }
+
+    #[test]
+    fn a_part_file_of_another_owner_is_never_touched() {
+        let dir = crate::test_files::TestDir::with("film.mkv.part", b"theirs");
+        let theirs = ("film.mkv.part".to_owned(), b"theirs".to_vec());
+        assert!(save_as(&dir.0, "film.mkv", b"abcdef", || {}).is_err());
+        assert_eq!(files_in(&dir.0), vec![theirs.clone()]);
+        assert_eq!(
+            save_as(&dir.0, "film.mkv", b"abcdefgh", || {}),
+            Ok(dir.0.join("film (2).mkv"))
+        );
+        assert_eq!(
+            files_in(&dir.0),
+            vec![("film (2).mkv".to_owned(), b"abcdefgh".to_vec()), theirs]
+        );
+    }
+
+    #[test]
+    fn a_failed_download_gives_its_name_back() {
+        let dir = crate::test_files::TestDir::new();
+        assert!(save_as(&dir.0, "film.mkv", b"abcdef", || {}).is_err());
+        let panicked = std::panic::catch_unwind(|| {
+            save_as(&dir.0, "film.mkv", b"abcdefgh", || panic!("stop"))
+        });
+        assert!(panicked.is_err());
+        assert_eq!(
+            save_as(&dir.0, "film.mkv", b"abcdefgh", || {}),
+            Ok(dir.0.join("film.mkv"))
+        );
+        assert_eq!(
+            files_in(&dir.0),
+            vec![("film.mkv".to_owned(), b"abcdefgh".to_vec())]
+        );
+    }
+
+    #[test]
+    fn a_download_that_closes_early_leaves_no_file() {
+        let (res, files) = save(8, &[b"abcd"], false);
+        assert_eq!(files, vec![]);
+        assert_eq!(res, Err("Incomplete download (4 of 8 bytes)".into()));
+    }
+
+    #[test]
+    fn a_download_that_closes_before_its_first_byte_leaves_no_file() {
+        let (res, files) = save(8, &[], false);
+        assert_eq!(files, vec![]);
+        assert_eq!(res, Err("Incomplete download (0 of 8 bytes)".into()));
+    }
+
+    #[test]
+    fn a_download_longer_than_its_film_leaves_no_file() {
+        let (res, files) = save(8, &[b"abcd", b"efghi"], false);
+        assert_eq!(files, vec![]);
+        assert_eq!(res, Err("Incomplete download (9 of 8 bytes)".into()));
+    }
+
+    #[test]
+    fn a_title_without_a_size_is_not_downloaded() {
+        for size in [0, -1] {
+            let (res, files) = save(size, &[], false);
+            assert_eq!(files, vec![]);
+            assert_eq!(
+                res,
+                Err("This title has no size, so it cannot be downloaded".into())
+            );
+        }
+    }
+
+    #[test]
+    fn a_whole_download_is_kept_under_its_final_name() {
+        let (res, files) = save(8, &[b"abcd", b"efgh"], false);
+        assert!(res.unwrap().ends_with("film.mkv"));
+        assert_eq!(files, vec![("film.mkv".to_owned(), b"abcdefgh".to_vec())]);
+    }
+
+    #[test]
+    fn a_cancelled_download_leaves_no_file() {
+        let (res, files) = save(8, &[b"abcd", b"efgh"], true);
+        assert_eq!(files, vec![]);
+        assert_eq!(res, Err("cancelled".into()));
+    }
 
     #[test]
     fn downloads_open_library_entries_by_key_without_a_stream_server() {

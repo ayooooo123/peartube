@@ -2493,9 +2493,10 @@ class TvModel(
                     _identity.value = identity
                     _accountSyncStatus.value = syncStatus
                     libraryLinking.onApplied(entries)
+                    linkMark = savedAccountMark()
                 }
                 override fun onVaultStatusUpdated(status: VaultStatus) {
-                    val ours = savedAccountMark() != null
+                    val ours = linkMark != null && savedAccountMark() == linkMark
                     takeVaultStatus(status, ours)
                     if (ours && status.configured) scrubLocalPersonalFiles()
                 }
@@ -3361,6 +3362,9 @@ class TvModel(
 
     /** The account mark with which the vault status of the saved account was read. */
     @Volatile private var vaultMark: Pair<Long, Long>? = null
+
+    /** The account mark before a finished link asks for its vault status. */
+    private var linkMark: Pair<Long, Long>? = null
     private var pairTurn = 0L
 
     // An event came and was not used yet. The refresh that finds the saved account reads the current state instead:
@@ -7963,6 +7967,7 @@ class TvModel(
             }.onSuccess { (st, rec) ->
                 _status.value = st
                 handleApiUrlCandidate(rec.apiUrl ?: st.apiUrl)
+                val mark = savedAccountMark()
                 var answer = runCatching { worker.vaultStatus() }.getOrNull()
                 val reopened = answer ?: _vaultStatus.value
                 if (hadUnlockedVault && reopened.configured && reopened.locked) {
@@ -7974,7 +7979,7 @@ class TvModel(
                 }
                 // If null, the refresh below reads the vault status once the node is on the saved account.
                 val latestVault = answer ?: _vaultStatus.value
-                if (answer != null) takeVaultStatus(latestVault, ours = savedAccountMark() != null)
+                if (answer != null) takeVaultStatus(latestVault, ours = mark != null && savedAccountMark() == mark)
                 val vaultOutcome = TvStateLogic.evaluatePostReopenVault(hadUnlockedVault, latestVault)
                 if (vaultOutcome.requiresManualUnlock) {
                     _vaultError.value = null

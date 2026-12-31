@@ -88,6 +88,9 @@ private class TwoAccountEngine : EngineTransport {
         held.clear()
     }
 
+    /** Answers the oldest held call. */
+    fun releaseOldest() = answer(held.removeAt(0))
+
     /** Answers the newest held call. */
     fun releaseNewest() = answer(held.removeAt(held.size - 1))
 
@@ -686,6 +689,46 @@ class TvAccountDetailsOwnerTest {
         settle()
         assertEquals(listOf("d".repeat(64)), savedSources())
         assertTrue("the progress on disk", historyFile.isFile && "film-2" in historyFile.readText())
+    }
+
+    @Test
+    fun aVaultAnswerFromBeforeALinkDeletesNothingAfterANetworkChange() {
+        engine.hold = "vaultStatus"
+        model.updateNetworkSettings(lanDiscovery = !model.settings.value.lanDiscovery)
+        waitFor("the vault call of the network change") { engine.heldCount == 1 }
+        linkFails()
+        userLeavesTheFailedLink()
+        engine.open = CHANNEL_A
+        engine.update()
+        waitFor("the library of A") { model.libraryLoad.value.loaded }
+        waitFor("the vault call of the refresh") { engine.heldCount > 1 }
+        // The first call is answered with what was true when it was asked: the vault is the one of A.
+        engine.vaults += CHANNEL_A
+        engine.releaseOldest()
+        settle()
+        engine.sourcesEvent("d".repeat(64))
+        settle()
+        assertEquals(listOf("d".repeat(64)), savedSources())
+        assertPlainFilesOfA()
+    }
+
+    @Test
+    fun noLinkStartsWhileAFinishedLinkWaitsForItsVault() {
+        engine.vaults += CHANNEL_B
+        linkStarts()
+        engine.hold = "vaultStatus"
+        engine.pairEvent("linked")
+        waitFor("the vault call of the link") { model.settings.value.tracker == CHANNEL_B && engine.heldCount > 0 }
+        model.startLinkCandidate()
+        model.cancelLinkCandidate()
+        settle()
+        assertEquals(TvAccountMode.Linked, firstRun.value.accountMode)
+        assertFalse("a second link", "pairStart" in engine.calls)
+        engine.release()
+        waitFor("the vault of B") { model.vaultStatus.value.configured }
+        settle()
+        model.startLinkCandidate()
+        waitFor("a link after it") { "pairStart" in engine.calls }
     }
 
     @Test

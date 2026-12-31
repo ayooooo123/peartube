@@ -10534,6 +10534,7 @@ class AppModel(private val app: Application) {
             check(migrateLocalPersonalState || account.isNotBlank()) {
                 "Could not read this phone's account. If the vault is locked, unlock it. If not, restart the app. Then link again."
             }
+            if (attempt != linkAttempt) return@oneLink
             linkAnswer.save(migrateLocalPersonalState, plain, held, account)
             if (!migrateLocalPersonalState) {
                 plain.copy(sources = emptyList()).save(dataDir)

@@ -158,7 +158,7 @@ class VaultStateKeptTest {
                 throw WorkerException("not in this test: $method")
             }
             "status" -> JSONObject().put("channel", statusChannel ?: throw WorkerException("not in this test: $method"))
-            "accountSyncStatus" -> JSONObject().put("open", true).put("accountKey", accountKey)
+            "accountSyncStatus" -> answer(method, JSONObject().put("open", true).put("accountKey", accountKey), continuation)
             "accountState" -> JSONObject().put("raw", JSONObject(account as Map<*, *>)).put("tombstones", JSONObject())
             else -> throw WorkerException("not in this test: $method")
         }
@@ -916,11 +916,29 @@ class VaultStateKeptTest {
         until("the link ends") { !model.pairBusy.value }
         settle()
         assertEquals("the words link the phone", LINKED, model.settings.value.tracker)
+        val claimsBefore = Engine.claims.get()
         Engine.release!!.invoke()
         settle()
+        assertEquals("the late approval claims nothing", claimsBefore, Engine.claims.get())
         assertNothingSent()
         assertEquals("the cancelled invite asks nothing", null, model.pendingLocalMigration.value)
         assertEquals("the approval alone changes no account", 0, claimsOfTheInvite)
+    }
+
+    @Test
+    fun aLinkThatIsGivenUpBeforeItsAnswerIsSavedChangesNothing() = replying(JSONObject().put("creators", JSONArray())) { url ->
+        val model = unlocked()
+        settle()
+        model.status.value = Status.from(JSONObject().put("apiUrl", url))
+        Engine.hold = "accountSyncStatus"
+        model.linkWithRecoveryPhrase(List(12) { "abandon" }.joinToString(" "), "Phone")
+        until("the link reads the account") { Engine.release != null }
+        model.closeLinkDeviceSheet()
+        Engine.release!!.invoke()
+        settle()
+        assertEquals("no claim", 0, Engine.claims.get())
+        assertFalse("no answer is saved", file("link-answer.json").exists())
+        assertEquals("the phone stays on its channel", OWN, model.settings.value.tracker)
     }
 
     /** A phone with something to ask about, whose invite waits for the approval on the other device. */

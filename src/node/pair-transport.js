@@ -1,16 +1,18 @@
-// Shared transport, verification, and secret-zeroization helpers for device pairing protocols
-// (peartube/pair/v1 and peartube/pair-candidate/v1).
 import b4a from 'b4a'
 import sodium from 'sodium-native'
+import { logger } from '#logger'
 import { openChannel } from '../control-channel.js'
 import { deriveIdentityFromSeed } from '../mnemonic.js'
 import {
   PAIR_CANDIDATE_MAX_CIPHERTEXT_BYTES,
   decryptPairPayload,
-  derivePairSessionKey
+  derivePairSessionKey,
+  encryptPairPayload
 } from '../pairing.js'
 import { HEX64, cleanName } from '../protocol.js'
 import { joinPeer } from './peer-refs.js'
+
+export const codedError = (code) => Object.assign(new Error(code), { code })
 
 export function zeroizeBuf(buf) {
   if (buf && buf.byteLength > 0) sodium.sodium_memzero(buf)
@@ -24,6 +26,81 @@ export function zeroizeKeys(keys) {
 
 export function lockedVaultError() {
   return Object.assign(new Error('vault_locked'), { code: 'vault_locked', status: 423 })
+}
+
+export function lanEndpointFor(ctx) {
+  return ctx.net.lan?.port && ctx.net.lan?.host
+    ? { lanHost: ctx.net.lan.host, lanPort: ctx.net.lan.port }
+    : { lanHost: '', lanPort: 0 }
+}
+
+export function destroyTopicSession(ctx, sess, label) {
+  if (sess && !ctx.life.closing) {
+    sess.destroy?.().catch((err) => logger.debug(`${label} topic destroy failed:`, err?.message || err))
+  }
+}
+
+export function unpairConnections(unpairFns) {
+  for (const unpair of unpairFns.values()) {
+    try {
+      unpair()
+    } catch (err) {
+      logger.debug('pair unpair failed:', err?.message || err)
+    }
+  }
+  unpairFns.clear()
+}
+
+export function trackUnpair(unpairFns, conn, unpair) {
+  unpairFns.set(conn, unpair)
+  conn.once('close', () => {
+    if (unpairFns.get(conn) === unpair) unpairFns.delete(conn)
+  })
+}
+
+export function safeEmitResult(ctrl, reason, { rolledBack = false, close = false } = {}) {
+  if (!ctrl) return
+  if (reason && !ctrl.closed) {
+    try {
+      ctrl.emit('result', { linked: false, reason, rolledBack })
+    } catch (err) {
+      logger.debug('pair result emit skipped:', err?.message || err)
+    }
+  }
+  if (close) {
+    try {
+      ctrl.close()
+    } catch (err) {
+      logger.debug('pair control close skipped:', err?.message || err)
+    }
+  }
+}
+
+export function encryptOwnerVaultPayload(
+  ctx,
+  { inviteEncKey, sessionId, candidatePub, nonceC, nonceO, inviterName }
+) {
+  const idVault = ctx.identity.idVault
+  const accountChannelKey = idVault.channelKey || ctx.channel?.primaryKey || ''
+  const sessionKey = derivePairSessionKey(inviteEncKey, {
+    sessionId,
+    candidatePub,
+    nonceC,
+    ...(nonceO ? { nonceO } : {})
+  })
+  try {
+    return {
+      accountChannelKey,
+      encrypted: encryptPairPayload(sessionKey, {
+        masterSeed: idVault.masterSeedHex(),
+        channelKey: accountChannelKey,
+        accountKey: idVault.accountKey || '',
+        inviterName
+      })
+    }
+  } finally {
+    zeroizeBuf(sessionKey)
+  }
 }
 
 export function isUsableConn(conn, targetKey, skipConns) {
@@ -47,11 +124,12 @@ export async function findPairConn(
   }
   return new Promise((resolve, reject) => {
     const onConn = (conn) => {
-      if (!isUsableConn(conn, targetKey, skipConns)) return
-      settle(null, conn)
+      if (isUsableConn(conn, targetKey, skipConns)) settle(null, conn)
     }
     const retryTimer = setInterval(() => {
-      topicSess?.refresh?.({ client: true }).catch(() => {})
+      topicSess
+        ?.refresh?.({ client: true })
+        .catch((err) => logger.debug('pair topic refresh failed:', err?.message || err))
     }, 1500)
     retryTimer.unref?.()
     const timer = setTimeout(() => settle(new Error(unreachableMessage)), timeoutMs)
@@ -65,10 +143,8 @@ export async function findPairConn(
     }
     ctx.net.connListeners.add(onConn)
     if (invite.peerKey) {
-      if (invite.lanHost && invite.lanPort > 0) {
+      if (invite.lanHost && invite.lanPort > 0)
         ctx.net.lan?.dialDirect?.(invite.peerKey, invite.lanHost, invite.lanPort)
-      }
-      // The dial joins its peer under its own name; its end leaves that join (`leavePeer`).
       joinPeer(ctx.net.swarm, lanTopicName, invite.peerKey)
     }
     ctx.net.joinLanTopic(lanTopicName, pairTopic)
@@ -91,9 +167,7 @@ export async function openPairProtoChannel(ctx, opts) {
     unreachableMessage,
     events = {},
     onClose = null,
-    // Returns the error to end with once the caller no longer wants a channel.
     ended = () => null,
-    // Takes each channel as it starts to open, so that the caller can close it before it opens.
     opening = null
   } = opts
   const hasTarget = Boolean(invite.peerKey)
@@ -146,9 +220,8 @@ export async function openPairProtoChannel(ctx, opts) {
 }
 
 export function decryptAndValidateDeliver(localPub, peer, req) {
-  if (!req.ciphertext || req.ciphertext.byteLength > PAIR_CANDIDATE_MAX_CIPHERTEXT_BYTES) {
+  if (!req.ciphertext || req.ciphertext.byteLength > PAIR_CANDIDATE_MAX_CIPHERTEXT_BYTES)
     return { ok: false, step: 'decrypt', reason: 'ciphertext_too_large' }
-  }
   const sessionKey = derivePairSessionKey(peer.matchedKeys.inviteEncKey, {
     sessionId: peer.matchedSessionId,
     candidatePub: localPub,
@@ -169,9 +242,8 @@ export function decryptAndValidateDeliver(localPub, peer, req) {
   const expectedAccountKey =
     typeof payload?.accountKey === 'string' ? payload.accountKey.trim().toLowerCase() : ''
   const inviterName = cleanName(payload?.inviterName || peer.phoneName, 'PearTube Phone')
-  if (!HEX64.test(masterSeedHex) || !HEX64.test(expectedChannelKey)) {
+  if (!HEX64.test(masterSeedHex) || !HEX64.test(expectedChannelKey))
     return { ok: false, step: 'decrypt', reason: 'invalid_payload' }
-  }
 
   const derived = deriveIdentityFromSeed(masterSeedHex)
   let derivedChannelKey = ''
@@ -182,27 +254,22 @@ export function decryptAndValidateDeliver(localPub, peer, req) {
   } finally {
     derived.zeroize()
   }
-  if (derivedChannelKey !== expectedChannelKey) {
+  if (derivedChannelKey !== expectedChannelKey)
     return { ok: false, step: 'verify', reason: 'channel_mismatch' }
-  }
-  if (expectedAccountKey && derivedAccountKey !== expectedAccountKey) {
+  if (expectedAccountKey && derivedAccountKey !== expectedAccountKey)
     return { ok: false, step: 'verify', reason: 'account_mismatch' }
-  }
   return { ok: true, masterSeedHex, expectedChannelKey, derivedAccountKey, inviterName }
 }
 
 export async function verifySwitchedIdentity(ctx, { cur, info, verifyCandidateLink, emitEvent }) {
   if (ctx.identity.isVaultLocked()) throw lockedVaultError()
-  // Always run built-in channel & account checks first; custom hooks run after and cannot bypass them.
-  if (ctx.identity.idVault?.channelKey !== info.expectedChannelKey) {
-    throw Object.assign(new Error('channel_mismatch'), { code: 'channel_mismatch' })
-  }
+  // Always run built-in channel & account checks first; custom hooks cannot bypass them.
+  if (ctx.identity.idVault?.channelKey !== info.expectedChannelKey) throw codedError('channel_mismatch')
   if (ctx.account?.open) {
     await ctx.account.open({ join: true })
     const accSt = await ctx.account.status?.()
-    if (accSt?.accountKey && accSt.accountKey !== info.derivedAccountKey) {
-      throw Object.assign(new Error('account_mismatch'), { code: 'account_mismatch' })
-    }
+    if (accSt?.accountKey && accSt.accountKey !== info.derivedAccountKey)
+      throw codedError('account_mismatch')
   }
   if (ctx.identity.isVaultLocked()) throw lockedVaultError()
 
@@ -215,10 +282,6 @@ export async function verifySwitchedIdentity(ctx, { cur, info, verifyCandidateLi
       sessionId: cur.sessionIdHex,
       emitProgress: (ev) => emitEvent({ sessionId: cur.sessionIdHex, ...ev })
     })
-    if (check && check.linked === false) {
-      throw Object.assign(new Error(check.reason || 'verification_failed'), {
-        code: check.reason || 'verification_failed'
-      })
-    }
+    if (check && check.linked === false) throw codedError(check.reason || 'verification_failed')
   }
 }

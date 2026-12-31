@@ -1,34 +1,23 @@
-// A device with a Home relay URL connects to that relay over the LAN, before any search:
-//   1. with the peer key from the relay's status, and the first search has the relay's file;
-//   2. without a key (an older relay): the keys on the search topic are tried at the relay's LAN endpoint alone;
-//   3. a wrong key is refused, and so is a status that names an address other than the relay's own;
-//   4. again after the relay restarts on another port;
-//   5. a relay that is down, or that answers slowly, holds up neither the public search nor its result;
-//   6. with no Home relay URL set, nothing is read and nothing is dialed;
-//   7. only the URL decides that: the switch beside it says where saves go, and an empty URL closes the connection;
-//   8. what answers at the URL and is not the relay gets no token and is asked less and less often;
-//   9. an older relay costs at most 16 dials, and none after the URL is gone;
-//  10. a channel that the device follows syncs on this connection, also when it replaces the public one.
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
-import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import test from 'node:test'
 import hypercoreCrypto from 'hypercore-crypto'
 import createTestnet from 'hyperdht/testnet.js'
+import * as homeRelayMod from '../src/external/home-relay.js'
 import { createExternalStreaming } from '../src/external/manager.js'
 import { createNode } from '../src/index.js'
 import { createLan } from '../src/lan.js'
 import * as relayHelpers from '../src/relay-helpers.js'
 import { SEARCH_TOPIC } from '../src/search.js'
+import { listenHttp, sleep } from './helpers/common.mjs'
 
 const TITLE = 'Harbour Light'
 const ID = 'imdb:tt0000101'
 const HOST = '127.0.0.1'
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 async function until(fn, label, ms = 15_000) {
   const end = Date.now() + ms
@@ -39,7 +28,6 @@ async function until(fn, label, ms = 15_000) {
   }
 }
 
-// mDNS that reaches nobody: the two devices are in different subnets.
 const silent = {
   advertise: () => ({ stop: async () => {} }),
   browse: () => ({ stop: async () => {} })
@@ -50,7 +38,7 @@ function scratch(t) {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-home-relay-'))
   const closers = []
   t.after(async () => {
-    for (const close of closers.reverse()) await close().catch(() => {})
+    await Promise.allSettled(closers.reverse().map((close) => close()))
     rmSync(dir, { recursive: true, force: true })
   })
   return { dir, defer: (fn) => closers.push(fn) }
@@ -67,10 +55,9 @@ async function addFilm(node, meta = { id: ID, title: TITLE }) {
   node.serveSearch({ isMedia: () => true })
 }
 
-// The relay's /v1/status. `status()` may return null, for a relay that takes the request and never answers.
 async function serveStatus(s, status) {
   const seen = { count: 0, saves: 0, headers: [] }
-  const server = createServer((req, res) => {
+  const srv = await listenHttp((req, res) => {
     if (req.url === '/v1/status') {
       seen.count++
       seen.headers.push(req.headers)
@@ -81,18 +68,13 @@ async function serveStatus(s, status) {
       req.resume()
       res.end(JSON.stringify({ jobId: 'relay-job' }))
     } else {
-      // The same server is the indexer of the save test.
       res.end(
         JSON.stringify({ streams: [{ title: `${TITLE} 1080p`, url: `${seen.url}/film.mp4` }] })
       )
     }
   })
-  await new Promise((resolve) => server.listen(0, HOST, resolve))
-  s.defer(async () => {
-    server.closeAllConnections()
-    server.close()
-  })
-  seen.url = `http://${HOST}:${server.address().port}`
+  s.defer(() => srv.close())
+  seen.url = srv.url
   return seen
 }
 
@@ -436,14 +418,13 @@ test(
       '/elsewhere': (res) => res.writeHead(302, { location: '/target' }).end(),
       '/hangup': (res) => res.destroy()
     }
-    const server = createServer((req, res) => {
+    const srv = await listenHttp((req, res) => {
       requests.push(req)
       strangers[req.url.replace('/v1/status', '')]?.(res)
     })
-    await new Promise((resolve) => server.listen(0, HOST, resolve))
-    s.defer(async () => server.close())
+    s.defer(() => srv.close())
 
-    const link = await import('../src/external/home-relay.js').catch(() => ({}))
+    const link = homeRelayMod
     assert.equal(typeof link.createHomeRelayLink, 'function', 'the node keeps a Home relay link')
     const dials = []
     let port = 4100
@@ -454,7 +435,7 @@ test(
     const links = Object.keys(strangers).map((path) => {
       const homeRelay = {
         enabled: true,
-        url: `http://${HOST}:${server.address().port}${path}`,
+        url: `${srv.url}${path}`,
         apiToken: 'owner-token'
       }
       const own = link.createHomeRelayLink({

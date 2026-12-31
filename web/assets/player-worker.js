@@ -1782,6 +1782,32 @@ function countActiveWorkerSockets () {
   return n
 }
 
+function launchBufferedStripes (ranges, startIdx, ctls, entry, bufs, isStopped, wd, httpLabel, checkLen, recordTtfb, onBufReady, onFail) {
+  for (let i = startIdx; i < ranges.length; i++) {
+    const ri = ranges[i]
+    const ctl = ctls[i]
+    const reqT0 = performance.now()
+    fetch(streamUrl, { headers: { Range: 'bytes=' + ri.start + '-' + ri.end }, priority: 'high', signal: ctl.signal })
+      .then(res => {
+        if (isStopped()) return null
+        if (!res || (!res.ok && res.status !== 206)) throw new Error(httpLabel + ' HTTP ' + (res?.status || 0))
+        if (recordTtfb) netEst.recordTtfb(performance.now() - reqT0)
+        wd?.touch()
+        return res.arrayBuffer()
+      })
+      .then(ab => {
+        if (!ab || isStopped()) return
+        if (checkLen && ab.byteLength < ri.len) throw new Error(httpLabel + ' incomplete')
+        wd?.touch()
+        netEst.recordBytes(ab.byteLength)
+        entry.activeSockets = Math.max(0, (entry.activeSockets || 1) - 1)
+        bufs[i] = (checkLen && ab.byteLength !== ri.len) ? new Uint8Array(ab, 0, ri.len) : new Uint8Array(ab)
+        onBufReady()
+      })
+      .catch(() => onFail(ctl.signal.aborted))
+  }
+}
+
 function startStripedMidTail (midBlockIdx, splitOff, blkEnd, seq, gen, st) {
   const key = 'tail:' + midBlockIdx
   if (closed || !streamUrl || splitOff >= blkEnd || workerInFlight.has(key)) return
@@ -1798,6 +1824,7 @@ function startStripedMidTail (midBlockIdx, splitOff, blkEnd, seq, gen, st) {
   let nextCommit = 0
   let headReady = false
   let finished = false
+  const isStopped = () => closed || seq !== activeSeq || gen !== fetchGen || finished
   const cleanup = () => {
     if (finished) return
     finished = true
@@ -1805,7 +1832,7 @@ function startStripedMidTail (midBlockIdx, splitOff, blkEnd, seq, gen, st) {
     if (gen === fetchGen && !workerInFlight.has(midBlockIdx)) wasm?.pt_cache_set_inflight?.(midBlockIdx >>> 0, 0)
   }
   const commitReady = () => {
-    if (finished || !headReady || closed || seq !== activeSeq || gen !== fetchGen) return
+    if (!headReady || isStopped()) return
     let committedAny = false
     while (nextCommit < ranges.length && bufs[nextCommit]) {
       const seg = bufs[nextCommit]
@@ -1830,37 +1857,15 @@ function startStripedMidTail (midBlockIdx, splitOff, blkEnd, seq, gen, st) {
     }
   }
   st.onSplitReached = () => { headReady = true; commitReady() }
-  const fail = (err) => {
+  launchBufferedStripes(ranges, 0, ctls, entry, bufs, isStopped, null, 'Mid-tail', false, true, () => {
+    commitReady()
+    if (!finished && configured && !eof) pumpParallelAheadBlocks(prefetchAnchorBlock)
+  }, (aborted) => {
     if (finished) return
     cancelInFlightEntry(entry)
     cleanup()
-    if (!closed && seq === activeSeq && gen === fetchGen && !err?.__aborted) {
-      pumpWorkerPrefetch(prefetchAnchorBlock)
-    }
-  }
-  for (let i = 0; i < ranges.length; i++) {
-    const r = ranges[i]
-    const ctl = ctls[i]
-    const reqT0 = performance.now()
-    fetch(streamUrl, { headers: { Range: 'bytes=' + r.start + '-' + r.end }, priority: 'high', signal: ctl.signal })
-      .then(res => {
-        if (closed || seq !== activeSeq || gen !== fetchGen || finished) return null
-        if (!res || (!res.ok && res.status !== 206)) throw new Error('Mid-tail HTTP ' + (res?.status || 0))
-        netEst.recordTtfb(performance.now() - reqT0)
-        return res.arrayBuffer()
-      })
-      .then(ab => {
-        if (!ab || closed || seq !== activeSeq || gen !== fetchGen || finished) return
-        netEst.recordBytes(ab.byteLength)
-        entry.activeSockets = Math.max(0, (entry.activeSockets || 1) - 1)
-        bufs[i] = new Uint8Array(ab)
-        commitReady()
-        if (!finished && configured && !eof) pumpParallelAheadBlocks(prefetchAnchorBlock)
-      })
-      .catch(() => {
-        fail({ __aborted: ctl.signal.aborted })
-      })
-  }
+    if (!closed && seq === activeSeq && gen === fetchGen && !aborted) pumpWorkerPrefetch(prefetchAnchorBlock)
+  })
 }
 
 async function drainWatchedResponse (res, { ctl, wd, entry, flushBytes, recordBytes, isStopped, stallErr, onChunk, onDone }) {
@@ -2020,28 +2025,10 @@ function startStripedWorkerBlockFetch (idx) {
     })
     .catch(() => failStripe(ctls[0].signal.aborted))
 
-  for (let i = 1; i < ranges.length; i++) {
-    const ri = ranges[i]
-    const ctl = ctls[i]
-    fetch(streamUrl, { headers: { Range: 'bytes=' + ri.start + '-' + ri.end }, priority: 'high', signal: ctl.signal })
-      .then(res => {
-        if (isStopped()) return null
-        if (!res || (!res.ok && res.status !== 206)) throw new Error('Stripe HTTP ' + (res?.status || 0))
-        wd.touch()
-        return res.arrayBuffer()
-      })
-      .then(ab => {
-        if (!ab || isStopped()) return
-        if (ab.byteLength < ri.len) throw new Error('Stripe incomplete')
-        wd.touch()
-        netEst.recordBytes(ab.byteLength)
-        entry.activeSockets = Math.max(0, (entry.activeSockets || 1) - 1)
-        bufs[i] = ab.byteLength === ri.len ? new Uint8Array(ab) : new Uint8Array(ab, 0, ri.len)
-        commitReady()
-        if (!finished && configured && !eof) pumpParallelAheadBlocks(prefetchAnchorBlock)
-      })
-      .catch(() => failStripe(ctl.signal.aborted))
-  }
+  launchBufferedStripes(ranges, 1, ctls, entry, bufs, isStopped, wd, 'Stripe', true, false, () => {
+    commitReady()
+    if (!finished && configured && !eof) pumpParallelAheadBlocks(prefetchAnchorBlock)
+  }, failStripe)
   return true
 }
 

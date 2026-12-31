@@ -10,11 +10,43 @@ import Hypercore from 'hypercore'
 import hypercoreCrypto from 'hypercore-crypto'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
-import { createPrivateGuard } from '../src/private-overlay.js'
 import { until } from './helpers/common.mjs'
+import { createPrivateGuardTestnet } from './helpers/p2p.mjs'
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'peartube-meta-test-'))
 const blake2bHex = buf => b4a.toString(hypercoreCrypto.hash(buf), 'hex')
+
+function watchPeerMux (peer, hostPeerKey) {
+  const seenAlpha = new Set()
+  const seenWakeup = new Set()
+  let connToHost = null
+  const watch = conn => {
+    if (conn.remotePublicKey && b4a.toString(conn.remotePublicKey, 'hex') === hostPeerKey) connToHost = conn
+    const mux = Hypercore.getProtocolMuxer(conn)
+    if (!mux) return
+    mux.watch({ protocol: 'hypercore/alpha' }, s => { if (s?.id) seenAlpha.add(b4a.toString(s.id, 'hex')) })
+    mux.watch({ protocol: 'wakeup' }, s => { if (s?.id) seenWakeup.add(b4a.toString(s.id, 'hex')) })
+  }
+  for (const conn of peer.peerConnections()) watch(conn)
+  peer.onConnection(watch)
+  return { seenAlpha, seenWakeup, getConn: () => connToHost }
+}
+
+async function probeAlphaOpen (conn, idBuf) {
+  const mux = Hypercore.getProtocolMuxer(conn)
+  let opened = false
+  const ch = mux.createChannel({
+    protocol: 'hypercore/alpha',
+    id: idBuf,
+    onopen () { opened = true }
+  })
+  if (ch) {
+    ch.open()
+    await new Promise(resolve => setTimeout(resolve, 500))
+    ch.close()
+  }
+  return opened
+}
 
 function makeMatchingShardBytes (size, targetShardIdx) {
   for (let i = 0; i < 512; i++) {
@@ -230,20 +262,10 @@ test('replication isolation: meta:<key> peer sees zero channel/video discoveryKe
   const metaShardDiscHex = b4a.toString(metaShardDiscBuf, 'hex')
   await hostShardCore.close()
 
-  // 1) Peer connected ONLY on meta:<key>: must sync metadata cleanly and see ZERO channel/video discoveryKeys.
   const metaPeer = await createNode({ storage: tmp(), bootstrap: testnet.bootstrap, worklet: true })
   t.after(() => metaPeer.close())
-  const metaSeenAlpha = new Set()
-  const metaSeenWakeup = new Set()
-  let metaConnToHost = null
-  const watchMetaConn = conn => {
-    if (conn.remotePublicKey && b4a.toString(conn.remotePublicKey, 'hex') === host.peerKey) metaConnToHost = conn
-    const mux = Hypercore.getProtocolMuxer(conn)
-    if (!mux) return
-    mux.watch({ protocol: 'hypercore/alpha' }, s => { if (s?.id) metaSeenAlpha.add(b4a.toString(s.id, 'hex')) })
-    mux.watch({ protocol: 'wakeup' }, s => { if (s?.id) metaSeenWakeup.add(b4a.toString(s.id, 'hex')) })
-  }
-  metaPeer.onConnection(watchMetaConn)
+  const metaWatch = watchPeerMux(metaPeer, host.peerKey)
+  const { seenAlpha: metaSeenAlpha, seenWakeup: metaSeenWakeup } = metaWatch
   await metaPeer.meta.addSource(metaCh.uri)
 
   const syncedCard = await until(() => metaPeer.meta.getCard('imdb:tt0111161'), 30_000, 'metaPeer syncs card')
@@ -256,37 +278,15 @@ test('replication isolation: meta:<key> peer sees zero channel/video discoveryKe
   assert.equal(metaSeenWakeup.has(hostChanDiscHex), false, 'meta peer must see ZERO channel discoveryKeys on wakeup')
   assert.equal(metaSeenAlpha.has(hostVidDiscHex), false, 'meta peer must see ZERO active video discoveryKeys')
 
-  // Hostile probe from metaPeer attempting to open host's active video core over the meta connection MUST be refused.
+  const metaConnToHost = metaWatch.getConn()
   assert.ok(metaConnToHost, 'metaPeer has live connection to host')
-  const metaMux = Hypercore.getProtocolMuxer(metaConnToHost)
-  let videoProbeOpened = false
-  const vidProbe = metaMux.createChannel({
-    protocol: 'hypercore/alpha',
-    id: hostVidDiscBuf,
-    onopen () { videoProbeOpened = true }
-  })
-  if (vidProbe) {
-    vidProbe.open()
-    await new Promise(resolve => setTimeout(resolve, 500))
-    vidProbe.close()
-  }
+  const videoProbeOpened = await probeAlphaOpen(metaConnToHost, hostVidDiscBuf)
   assert.equal(videoProbeOpened, false, 'host must refuse video core probe over a strict meta:<key> connection')
 
-  // 2) Peer connected ONLY on host's channel: must stream video cleanly and see ZERO meta:<key> discoveryKeys.
   const chanPeer = await createNode({ storage: tmp(), bootstrap: testnet.bootstrap, tracker: host.status().channel })
   t.after(() => chanPeer.close())
-  const chanSeenAlpha = new Set()
-  const chanSeenWakeup = new Set()
-  let chanConnToHost = null
-  const watchChanConn = conn => {
-    if (conn.remotePublicKey && b4a.toString(conn.remotePublicKey, 'hex') === host.peerKey) chanConnToHost = conn
-    const mux = Hypercore.getProtocolMuxer(conn)
-    if (!mux) return
-    mux.watch({ protocol: 'hypercore/alpha' }, s => { if (s?.id) chanSeenAlpha.add(b4a.toString(s.id, 'hex')) })
-    mux.watch({ protocol: 'wakeup' }, s => { if (s?.id) chanSeenWakeup.add(b4a.toString(s.id, 'hex')) })
-  }
-  for (const conn of chanPeer.peerConnections()) watchChanConn(conn)
-  chanPeer.onConnection(watchChanConn)
+  const chanWatch = watchPeerMux(chanPeer, host.peerKey)
+  const { seenAlpha: chanSeenAlpha, seenWakeup: chanSeenWakeup } = chanWatch
 
   const [hit] = await until(async () => {
     const res = await chanPeer.search('imdb:tt0903747')
@@ -300,20 +300,9 @@ test('replication isolation: meta:<key> peer sees zero channel/video discoveryKe
   assert.equal(chanSeenWakeup.has(metaChanDiscHex), false, 'channel peer must see ZERO meta discoveryKeys on wakeup')
   assert.equal(chanSeenAlpha.has(metaShardDiscHex), false, 'channel peer must see ZERO meta shard discoveryKeys')
 
-  // Hostile probe from chanPeer attempting to open the meta artwork shard over the channel connection MUST be refused.
+  const chanConnToHost = chanWatch.getConn()
   assert.ok(chanConnToHost, 'chanPeer has live connection to host')
-  const chanMux = Hypercore.getProtocolMuxer(chanConnToHost)
-  let metaProbeOpened = false
-  const metaProbe = chanMux.createChannel({
-    protocol: 'hypercore/alpha',
-    id: metaShardDiscBuf,
-    onopen () { metaProbeOpened = true }
-  })
-  if (metaProbe) {
-    metaProbe.open()
-    await new Promise(resolve => setTimeout(resolve, 500))
-    metaProbe.close()
-  }
+  const metaProbeOpened = await probeAlphaOpen(chanConnToHost, metaShardDiscBuf)
   assert.equal(metaProbeOpened, false, 'host must refuse meta shard core probe over a channel-only connection')
 })
 
@@ -396,22 +385,9 @@ test('corrupt artwork hash verification and flat disk LRU eviction under tight a
 })
 
 test('2-hop privateRouting metadata sync and artwork streaming over stateless guards with zero public fallback bytes', { timeout: 120_000 }, async t => {
-  const testnet = await createTestnet(4)
-  const guards = []
-  const nodes = []
-  t.after(async () => {
-    await Promise.allSettled(nodes.map(n => n.close()))
-    await Promise.allSettled(guards.map(g => g.close()))
-    await testnet.destroy()
-  })
-
-  guards.push(await createPrivateGuard({ host: '127.0.0.1', bootstrap: testnet.bootstrap }))
-  guards.push(await createPrivateGuard({ host: '127.0.0.1', bootstrap: testnet.bootstrap }))
-
-  const seeder = await createNode({ storage: tmp(), bootstrap: testnet.bootstrap, privateRouting: true })
-  nodes.push(seeder)
-  const reader = await createNode({ storage: tmp(), bootstrap: testnet.bootstrap, privateRouting: true, worklet: true })
-  nodes.push(reader)
+  const { addNode } = await createPrivateGuardTestnet(t)
+  const seeder = await addNode({ storage: tmp() })
+  const reader = await addNode({ storage: tmp(), worklet: true })
 
   assert.equal(typeof seeder.meta, 'object', 'node.meta API must exist on private seeder')
   assert.equal(typeof reader.meta, 'object', 'node.meta API must exist on private reader')

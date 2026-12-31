@@ -11,6 +11,7 @@ import Hyperswarm from 'hyperswarm'
 import Protomux from 'protomux'
 import sodium from 'sodium-native'
 import { createCastController, createReceiver } from '../../src/cast.js'
+import { createDiscover } from '../../src/discover.js'
 import {
   blake2bTopic,
   seedAcceptEncoding,
@@ -18,9 +19,11 @@ import {
   seedRequestEncoding,
   unseedRequestEncoding
 } from '../../src/hiverelay.js'
+import { createApi } from '../../src/http.js'
 import { createNode } from '../../src/index.js'
 import { createMediaSessionManager } from '../../src/media-session.js'
 import { createMirrorHost } from '../../src/mirror.js'
+import { createPrivateGuard } from '../../src/private-overlay.js'
 import { listenHttp, sendJson, until } from './common.mjs'
 
 export const sha256 = (buf) => createHash('sha256').update(buf).digest('hex')
@@ -461,4 +464,96 @@ export async function startMockHiveRelay({
     allFullyDownloaded,
     close
   }
+}
+
+export function makeFakeYoutube(
+  calls,
+  {
+    videoId = 'AbCdEfGh123',
+    title = 'Video',
+    lengthSeconds = '60',
+    shortDescription,
+    extraPlayer = {},
+    onOther
+  } = {}
+) {
+  return async (url) => {
+    calls.push(url)
+    if (url.includes('/youtubei/v1/player')) {
+      return {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+        body: b4a.from(
+          JSON.stringify({
+            playabilityStatus: { status: 'OK' },
+            videoDetails: {
+              videoId,
+              title,
+              author: 'Creator',
+              lengthSeconds,
+              ...(shortDescription ? { shortDescription } : {})
+            },
+            streamingData: {
+              formats: [
+                {
+                  itag: 18,
+                  height: 360,
+                  url: 'https://cdn.example/v.mp4',
+                  contentLength: '100',
+                  mimeType: 'video/mp4'
+                }
+              ]
+            },
+            ...extraPlayer
+          })
+        )
+      }
+    }
+    if (url.includes('/youtubei/v1/next'))
+      return { status: 200, headers: { 'content-type': 'application/json' }, body: b4a.from('{}') }
+    const handled = onOther?.(url)
+    if (handled) return handled
+    return { status: 404, headers: {}, body: b4a.alloc(0) }
+  }
+}
+
+export function createTempDiscover(t, prefix, fetchBytes, extra = {}) {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  return createDiscover({ storage: dir, fetchBytes, allowPrivateUrls: true, ...extra })
+}
+
+export async function serveDiscoverApi(t, state) {
+  const srv = await listenHttp(createApi({ node: null, fallbackStatus: { peers: 0 }, ...state }))
+  t.after(() => srv.close())
+  const postWatch = (body) =>
+    fetch(`${srv.url}/v1/discover/watch`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body)
+    }).then((r) => r.json())
+  return { base: srv.url, postWatch }
+}
+
+export async function createPrivateGuardTestnet(t, { testnetSize = 4, guardCount = 2 } = {}) {
+  const testnet = await createTestnet(testnetSize)
+  const guards = []
+  const nodes = []
+  t.after(async () => {
+    await Promise.allSettled(nodes.map((n) => n.close()))
+    await Promise.allSettled(guards.map((g) => g.close()))
+    await testnet.destroy()
+  })
+  for (let i = 0; i < guardCount; i++)
+    guards.push(await createPrivateGuard({ host: '127.0.0.1', bootstrap: testnet.bootstrap }))
+  const addNode = async (opts) => {
+    const node = await createNode({
+      bootstrap: testnet.bootstrap,
+      privateRouting: true,
+      ...opts
+    })
+    nodes.push(node)
+    return node
+  }
+  return { testnet, guards, nodes, addNode }
 }

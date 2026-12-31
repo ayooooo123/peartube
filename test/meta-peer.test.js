@@ -12,14 +12,14 @@ import hypercoreCrypto from 'hypercore-crypto'
 import c from 'compact-encoding'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
-import { createPrivateGuard } from '../src/private-overlay.js'
+import * as metaPeerMod from '../src/meta-peer.js'
 import { until } from './helpers/common.mjs'
+import { createPrivateGuardTestnet } from './helpers/p2p.mjs'
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'peartube-meta-peer-test-'))
 
 async function loadMetaPeer () {
-  let mod = null
-  try { mod = await import('../src/meta-peer.js') } catch (err) { void err }
+  const mod = metaPeerMod
   assert.ok(mod, 'src/meta-peer.js must exist')
   return mod
 }
@@ -237,21 +237,8 @@ test('cryptographic tamper rejection + fallback: hostile peer art rejected and h
 
 test('2-hop privateRouting zero-gatekeeper metadata exchange over stateless guards with zero public bytes', { timeout: 120_000 }, async t => {
   await loadMetaPeer()
-
-  const testnet = await createTestnet(4)
-  const guards = []
-  const nodes = []
-  t.after(async () => {
-    await Promise.allSettled(nodes.map(n => n.close()))
-    await Promise.allSettled(guards.map(g => g.close()))
-    await testnet.destroy()
-  })
-
-  guards.push(await createPrivateGuard({ host: '127.0.0.1', bootstrap: testnet.bootstrap }))
-  guards.push(await createPrivateGuard({ host: '127.0.0.1', bootstrap: testnet.bootstrap }))
-
-  const relayA = await createNode({ storage: tmp(), bootstrap: testnet.bootstrap, privateRouting: true })
-  nodes.push(relayA)
+  const { addNode } = await createPrivateGuardTestnet(t)
+  const relayA = await addNode({ storage: tmp() })
 
   await relayA.publish({ id: 'imdb:tt1375666', title: 'Inception 2010' }, Readable.from([randomBytes(32 * 1024)]))
   const metaCh = await relayA.meta.createChannel({ alias: 'Private Relay Meta' })
@@ -272,15 +259,7 @@ test('2-hop privateRouting zero-gatekeeper metadata exchange over stateless guar
     directors: ['Christopher Nolan']
   })
 
-  // Viewer B follows ONLY Relay A's video channel over 2-hop privateRouting with ZERO metaSources.
-  const viewerB = await createNode({
-    storage: tmp(),
-    bootstrap: testnet.bootstrap,
-    privateRouting: true,
-    worklet: true,
-    tracker: relayA.status().channel
-  })
-  nodes.push(viewerB)
+  const viewerB = await addNode({ storage: tmp(), worklet: true, tracker: relayA.status().channel })
 
   assert.equal(viewerB.meta.listSources().length, 0)
 

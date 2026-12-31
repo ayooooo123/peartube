@@ -164,7 +164,9 @@ class SongWithNoDeviceTest {
                 "status", "start" -> JSONObject()
                 "identity" -> JSONObject().put("channel", account ?: throw WorkerException("no account in this test"))
                 "openUri" -> JSONObject().put("action", "watch").put("entry", foundById.single())
-                "search" -> if (!holdLists) JSONArray(if (params.isNull("id")) library else library + foundById) else {
+                // The engine says false for a source that it does not have. The app then searches for the file's id.
+                "focusSource" -> JSONObject().put("ok", false)
+                "search" -> if (!holdLists) JSONArray(found(params.opt("id") as? String)) else {
                     heldLists += continuation
                     COROUTINE_SUSPENDED
                 }
@@ -177,6 +179,8 @@ class SongWithNoDeviceTest {
 
             /** Files that only a search for their id or a watch link finds: the full list does not hold them. */
             @Volatile var foundById: List<JSONObject> = emptyList()
+            private fun found(id: String?) =
+                if (id == null) library else (library + foundById).filter { it.getString("id") == id }
             val calls = CopyOnWriteArrayList<String>()
             @Volatile var account: String? = null
 

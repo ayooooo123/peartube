@@ -114,6 +114,8 @@ class SealedFile<T : Any>(
 class PlainRead<out T>(val value: T, private val state: State) {
     enum class State { Whole, Damaged, Unreadable }
 
+    val unreadable: Boolean get() = state == State.Unreadable
+
     /** Call once [value] is safe elsewhere. A damaged file is renamed, and an unreadable one stays for the next try. */
     fun retire(file: AtomicFile) {
         when (state) {

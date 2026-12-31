@@ -70,14 +70,14 @@ class TvLibraryLoader(
 
     // True from the start of an account change until a link settles it (apply) or a status confirms the node on the
     // account of this TV (recoverWith). No search publishes then: its list can be of an account that is not verified.
-    private var switching = false
+    @Volatile private var switching = false
 
     // True while the link flow of the account change runs. Only a status that started after the flow ended without
     // its list may confirm the saved account.
     private var settling = false
 
     // Changes at each account change; a status that started before the newest change confirms nothing.
-    private var epoch = 0L
+    @Volatile private var epoch = 0L
 
     // The newest list that a search gave while switching; apply() shows it if it is newer than the link list.
     private var withheld: Withheld? = null
@@ -160,6 +160,12 @@ class TvLibraryLoader(
      * `shown` with a number above it. Also the number to give apply() for a list whose fetch starts now.
      */
     fun mark(): Long = generation
+
+    /**
+     * A mark of the settled account; null while an account change runs or ended without its link. Another answer of
+     * the engine belongs to the account on screen only if this mark is the same, not null, before the call and after.
+     */
+    fun settledAccount(): Long? = if (switching) null else epoch
 
     /**
      * The list of a verified and saved link, whose fetch started at mark() `since`, after the node opened the

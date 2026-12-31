@@ -570,7 +570,7 @@ class VaultStateKeptTest {
         assertNothingSent()
         setLocked(model, false)
         assertInAccount()
-        until("the watched title arrives") { "watch:old" in Engine.account }
+        until("the watched title arrives") { Engine.account.containsKey("watch:old") }
         call(model, "syncMusicStateToAccount", queue(1, 2_000L))
         until("the queue arrives") { "music:state" in Engine.writes }
     }
@@ -733,7 +733,7 @@ class VaultStateKeptTest {
         until("the plain copies go") {
             !file("visited-shelves.json").exists() && !file("watch-history.json").exists() && channel !in file("settings.json").readText()
         }
-        assertTrue("watch:old" in Engine.account)
+        assertTrue(Engine.account.containsKey("watch:old"))
     }
 
     private fun movesNothing(vaultChannel: String, prepare: () -> Unit = {}) {

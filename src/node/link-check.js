@@ -38,26 +38,41 @@ export function createLinkCheck({ swarm, conns, stopped }) {
     timer = null
   }
 
-  // Asks the nodes heard last. One in the home network says nothing about the way to the internet.
+  // Asks the nodes heard last. One in the home network says nothing about the way to the internet. dht-rpc's retries
+  // stay on: with a single try no answer slower than 1 s counts, and the DHT can take a slow network for a dead one.
   function ping(onanswer) {
     const nodes = dht.nodes.toArray({ reverse: true }).filter(({ host }) => !PRIVATE.test(host))
     for (const node of nodes.slice(0, PINGS)) dht.ping(node).then(onanswer, () => {})
   }
 
-  function replaceable(conn) {
+  function inSession(conn) {
     const mux = Protomux.from(conn)
-    if ([CAST, PAIR, PAIR_CANDIDATE].some(({ protocol }) => mux.opened({ protocol }))) return false
-    const peer = swarm.peers.get(b4a.toString(conn.remotePublicKey, 'hex'))
+    return [CAST, PAIR, PAIR_CANDIDATE].some(({ protocol }) => mux.opened({ protocol }))
+  }
+
+  // The swarm still looks for this peer itself. A topic that is only announced finds nobody.
+  function wanted(peer) {
     if (!peer || peer.banned) return false
-    return peer.explicit || peer.topics.some((topic) => swarm.status(topic))
+    return (
+      peer.explicit ||
+      peer.topics.some((topic) => {
+        const discovery = swarm.status(topic)
+        return discovery?.isClient && !discovery.destroying
+      })
+    )
   }
 
   // One dial now, not after Hyperswarm's backoff. Leaving at once keeps the later retries as they were.
-  function redial(key) {
-    if (stopped()) return
-    const hex = b4a.toString(key, 'hex')
-    joinPeer(swarm, 'link-check', hex)
-    leavePeer(swarm, 'link-check', hex)
+  function replace(conn) {
+    const hex = b4a.toString(conn.remotePublicKey, 'hex')
+    const peer = swarm.peers.get(hex)
+    if (inSession(conn) || !wanted(peer)) return
+    conn.once('close', () => {
+      if (stopped() || !wanted(peer)) return
+      joinPeer(swarm, 'link-check', hex)
+      leavePeer(swarm, 'link-check', hex)
+    })
+    conn.destroy()
   }
 
   dht.on('network-change', () => {
@@ -77,9 +92,7 @@ export function createLinkCheck({ swarm, conns, stopped }) {
           conn.sendKeepAlive()
         } else {
           silent.delete(conn)
-          if (!replaceable(conn)) continue
-          conn.once('close', () => redial(conn.remotePublicKey))
-          conn.destroy()
+          replace(conn)
         }
       }
       if (!silent.size) return stop()

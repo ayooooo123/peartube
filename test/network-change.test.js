@@ -88,10 +88,12 @@ async function setup(t, conns) {
   // The DHT nodes this node knows, and how long each takes to answer a ping; null never answers.
   const nodes = { hosts: ['203.0.113.5'], answerMs: 20, pings: 0 }
   dht.nodes.toArray = () => nodes.hosts.map((host) => ({ host, port: 49737 }))
-  dht.ping = () => {
+  dht.ping = (node, { retry } = {}) => {
     nodes.pings++
     const { answerMs } = nodes
-    return { then: (onanswer) => answerMs !== null && setTimeout(onanswer, answerMs) }
+    // As in dht-rpc: up to four tries of 1 s each, or only one. A later reply is dropped.
+    const inTime = answerMs !== null && answerMs < (retry === false ? 1000 : 4000)
+    return new Promise((resolve) => inTime && setTimeout(resolve, answerMs))
   }
   const dialed = []
   const left = []
@@ -117,8 +119,11 @@ async function setup(t, conns) {
       dht.emit('network-change', interfaces)
       setTimeout(() => (udx.bytesReceived += 50), 640)
     },
-    wait(ms) {
-      for (let i = 0; i < ms; i += 100) t.mock.timers.tick(100)
+    async wait(ms) {
+      for (let i = 0; i < ms; i += 100) {
+        t.mock.timers.tick(100)
+        await new Promise(setImmediate) // the promises of this tick settle before the next one
+      }
     }
   }
 }
@@ -127,9 +132,9 @@ test('a dead connection is closed after 4.5 s and its peer is dialed at once', a
   const conn = fakeConn()
   const { change, wait, dialed, left } = await setup(t, [conn])
   change([LOOPBACK, CELL])
-  wait(4400)
+  await wait(4400)
   assert.equal(conn.destroying, false)
-  wait(200)
+  await wait(200)
   assert.equal(conn.destroying, true)
   assert.deepEqual(dialed, [conn.remotePublicKey.toString('hex')])
   assert.deepEqual(left, dialed) // one dial, not a standing order
@@ -138,7 +143,7 @@ test('a dead connection is closed after 4.5 s and its peer is dialed at once', a
 test('nothing is sent or closed while the network does not change', async (t) => {
   const conn = fakeConn()
   const { wait, nodes } = await setup(t, [conn])
-  wait(60_000)
+  await wait(60_000)
   assert.equal(conn.keepalives, 0)
   assert.equal(nodes.pings, 0)
   assert.equal(conn.destroying, false)
@@ -149,9 +154,9 @@ test('one answer ends the check of a connection, also when it takes 3 s', async 
   const slow = fakeConn({ answerMs: 3000 })
   const { change, wait } = await setup(t, [quick, slow])
   change([LOOPBACK, WIFI, CELL])
-  wait(4500)
+  await wait(4500)
   const sent = [quick.keepalives, slow.keepalives]
-  wait(60_000)
+  await wait(60_000)
   assert.deepEqual([quick.destroying, slow.destroying], [false, false])
   assert.deepEqual([quick.keepalives, slow.keepalives], sent)
 })
@@ -160,9 +165,9 @@ test('a connection with a long round trip gets eight of them', async (t) => {
   const conn = fakeConn({ rtt: 1000 })
   const { change, wait } = await setup(t, [conn])
   change([LOOPBACK, CELL])
-  wait(8400)
+  await wait(8400)
   assert.equal(conn.destroying, false)
-  wait(200)
+  await wait(200)
   assert.equal(conn.destroying, true)
 })
 
@@ -171,24 +176,24 @@ test('a late reply to an older DHT request is no proof: only answers to new ping
   const { change, wait, nodes } = await setup(t, [conn])
   nodes.answerMs = null
   change([LOOPBACK, CELL])
-  wait(10_000)
+  await wait(10_000)
   assert.equal(conn.destroying, false)
   nodes.answerMs = 20 // the network works from now on
-  wait(3900)
+  await wait(3900)
   assert.equal(conn.destroying, false)
-  wait(700)
+  await wait(700)
   assert.equal(conn.destroying, true)
 })
 
 test('answers to the pings of an earlier change do not count after a further one', async (t) => {
   const conn = fakeConn()
   const { change, wait, nodes } = await setup(t, [conn])
-  nodes.answerMs = 5000
+  nodes.answerMs = 3900
   change([LOOPBACK, WIFI])
-  wait(4800)
+  await wait(4300)
   nodes.answerMs = null
   change([LOOPBACK, CELL])
-  wait(60_000)
+  await wait(60_000)
   assert.equal(conn.destroying, false)
 })
 
@@ -196,9 +201,9 @@ test('a DHT that answers for one more second and then stops closes nothing', asy
   const conn = fakeConn()
   const { change, wait, nodes } = await setup(t, [conn])
   change([LOOPBACK, WIFI])
-  wait(1500)
+  await wait(1500)
   nodes.answerMs = null // out of reach of the old Wi-Fi
-  wait(60_000)
+  await wait(60_000)
   assert.equal(conn.destroying, false)
 })
 
@@ -207,9 +212,9 @@ test('a slow DHT delays the close', async (t) => {
   const { change, wait, nodes } = await setup(t, [conn])
   nodes.answerMs = 3000
   change([LOOPBACK, CELL])
-  wait(7000)
+  await wait(7000)
   assert.equal(conn.destroying, false)
-  wait(1000)
+  await wait(1000)
   assert.equal(conn.destroying, true)
 })
 
@@ -218,7 +223,7 @@ test('a DHT node in the home network is no proof of the internet', async (t) => 
   const { change, wait, nodes } = await setup(t, [conn])
   nodes.hosts = ['192.168.1.5', '10.0.0.7']
   change([LOOPBACK, WIFI])
-  wait(60_000)
+  await wait(60_000)
   assert.equal(conn.destroying, false)
 })
 
@@ -226,7 +231,7 @@ test('every peer silent for 3 s while the DHT answers: nothing closes', async (t
   const conns = [1, 2, 3].map(() => fakeConn({ answerMs: 3000 }))
   const { change, wait, dialed } = await setup(t, conns)
   change([LOOPBACK, CELL])
-  wait(60_000)
+  await wait(60_000)
   assert.equal(conns.filter((conn) => conn.destroying).length, 0)
   assert.deepEqual(dialed, [])
 })
@@ -235,7 +240,7 @@ test('a connection that loses the first keepalives stays when a later one is ans
   const conn = fakeConn({ answerMs: 20, lost: 5 })
   const { change, wait } = await setup(t, [conn])
   change([LOOPBACK, CELL])
-  wait(60_000)
+  await wait(60_000)
   assert.equal(conn.destroying, false)
 })
 
@@ -245,7 +250,7 @@ test('a home-network connection that answers stays while the internet works', as
   lan.rawStream.udx = {} // a home-network connection has a UDX of its own
   lan.receive = (bytes) => (lan.rawStream.bytesReceived += bytes)
   change([LOOPBACK, WIFI, CELL])
-  wait(60_000)
+  await wait(60_000)
   assert.equal(lan.destroying, false)
 })
 
@@ -254,14 +259,18 @@ test('late packets of the old network do not keep a dead connection', async (t) 
   const { change, wait } = await setup(t, [conn])
   change([LOOPBACK, CELL])
   conn.receive(1200)
-  wait(60_000)
+  await wait(60_000)
   assert.equal(conn.destroying, true)
 })
 
 const TOPIC = randomBytes(32)
-for (const [name, peer, closes] of [
+const ON_TOPIC = { explicit: false, banned: false, topics: [TOPIC] }
+const LOOKUP = { isClient: true, isServer: true, destroying: null }
+for (const [name, peer, closes, discovery = LOOKUP] of [
   ['with an owner', { explicit: true, banned: false, topics: [] }, true],
-  ['on a topic still looked up', { explicit: false, banned: false, topics: [TOPIC] }, true],
+  ['on a topic still looked up', ON_TOPIC, true],
+  ['on a topic only announced', ON_TOPIC, false, { ...LOOKUP, isClient: false }],
+  ['on a topic being left', ON_TOPIC, false, { ...LOOKUP, destroying: Promise.resolve() }],
   ['that only dialed us', { explicit: false, banned: false, topics: [] }, false],
   ['no longer followed', { explicit: false, banned: false, topics: [randomBytes(32)] }, false],
   ['that is banned', { explicit: true, banned: true, topics: [TOPIC] }, false],
@@ -270,9 +279,9 @@ for (const [name, peer, closes] of [
   test(`a silent peer ${name} is ${closes ? 'closed and dialed' : 'left alone'}`, async (t) => {
     const conn = Object.assign(fakeConn(), { peer })
     const { change, wait, swarm, dialed } = await setup(t, [conn])
-    swarm.status = (key) => (key === TOPIC ? {} : null)
+    swarm.status = (key) => (key === TOPIC ? discovery : null)
     change([LOOPBACK, CELL])
-    wait(60_000)
+    await wait(60_000)
     assert.deepEqual([conn.destroying, dialed.length], closes ? [true, 1] : [false, 0])
   })
 
@@ -280,10 +289,21 @@ test('a peer unfollowed during the check is left alone', async (t) => {
   const conn = fakeConn()
   const { change, wait } = await setup(t, [conn])
   change([LOOPBACK, CELL])
-  wait(4000)
+  await wait(4000)
   conn.peer.explicit = false
-  wait(60_000)
+  await wait(60_000)
   assert.equal(conn.destroying, false)
+})
+
+test('a peer unfollowed while its dead connection closes is not dialed', async (t) => {
+  const conn = fakeConn({ closeMs: 300 })
+  const { change, wait, dialed } = await setup(t, [conn])
+  change([LOOPBACK, CELL])
+  await wait(4600)
+  assert.equal(conn.destroying, true)
+  conn.peer.explicit = false
+  await wait(60_000)
+  assert.deepEqual(dialed, [])
 })
 
 test('the check ends with its last connection', async (t) => {
@@ -291,12 +311,12 @@ test('the check ends with its last connection', async (t) => {
   const { change, wait, nodes } = await setup(t, [conn])
   nodes.answerMs = null
   change([LOOPBACK, CELL])
-  wait(2000)
+  await wait(2000)
   assert.ok(nodes.pings > 0, 'no DHT node was asked')
   conn.destroy() // it timed out
-  wait(500)
+  await wait(500)
   const { pings } = nodes
-  wait(60_000)
+  await wait(60_000)
   assert.equal(nodes.pings, pings)
 })
 
@@ -305,12 +325,12 @@ test('there and back within 4 s: a live connection stays, a dead one is closed a
   const dead = fakeConn()
   const { change, wait, dialed } = await setup(t, [live, dead])
   change([LOOPBACK, WIFI, CELL])
-  wait(200)
+  await wait(200)
   change([LOOPBACK, CELL])
-  wait(2500)
+  await wait(2500)
   live.keepalives = 0 // it answers again after the next change
   change([LOOPBACK, WIFI])
-  wait(60_000)
+  await wait(60_000)
   assert.deepEqual([live.destroying, dead.destroying], [false, true])
   assert.deepEqual(dialed, [dead.remotePublicKey.toString('hex')])
 })
@@ -320,10 +340,10 @@ test('changes every 3 s start the check again: only a quiet 4.5 s closes', async
   const { change, wait } = await setup(t, [conn])
   for (const last of [WIFI, CELL, WIFI, CELL]) {
     change([LOOPBACK, last])
-    wait(3000)
+    await wait(3000)
   }
   assert.equal(conn.destroying, false)
-  wait(1600)
+  await wait(1600)
   assert.equal(conn.destroying, true)
 })
 
@@ -333,7 +353,7 @@ test('a connection that carries cast control stays; one that casts nothing to th
   cast.userData.opened = ({ protocol }) => protocol === CAST.protocol
   const { change, wait } = await setup(t, [cast, plain])
   change([LOOPBACK, CELL])
-  wait(10_000)
+  await wait(10_000)
   assert.deepEqual([cast.destroying, plain.destroying], [false, true])
 })
 
@@ -341,11 +361,11 @@ test('a suspend during the check ends it, and nothing is dialed', async (t) => {
   const conn = fakeConn()
   const { change, wait, dialed, life } = await setup(t, [conn])
   change([LOOPBACK, CELL])
-  wait(1000)
+  await wait(1000)
   life.suspended = true
-  wait(1000)
+  await wait(1000)
   life.suspended = false // resumed
-  wait(60_000)
+  await wait(60_000)
   assert.equal(conn.destroying, false)
   assert.deepEqual(dialed, [])
 })
@@ -354,10 +374,10 @@ test('a suspend while a dead connection closes: its peer is not dialed', async (
   const conn = fakeConn({ closeMs: 300 })
   const { change, wait, dialed, life } = await setup(t, [conn])
   change([LOOPBACK, CELL])
-  wait(4600)
+  await wait(4600)
   assert.equal(conn.destroying, true)
   life.suspended = true
-  wait(1000)
+  await wait(1000)
   assert.deepEqual(dialed, [])
 })
 

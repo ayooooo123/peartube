@@ -11,15 +11,16 @@ const isCreator = (c) =>
   typeof c.url === 'string'
 
 // Names are cut at a fixed length, which can leave half an emoji at the end. The Rust engine cannot read a follow file
-// with such a half in it, and then hides every follow. So every string is saved with a whole character in its place.
+// with such a half in it, and then hides every follow. So every string is saved and read with a whole character in its
+// place: an id in memory is always the id on disk.
 const wholeCharacters = (_key, value) => (typeof value === 'string' ? value.toWellFormed() : value)
 
 // `rejected`: records this version cannot show (damaged, or from a newer version). They are saved again, otherwise
 // unchanged.
-const splitRecords = (list) => ({
-  creators: list.filter(isCreator),
-  rejected: list.filter((c) => !isCreator(c))
-})
+function splitRecords(records) {
+  const list = JSON.parse(JSON.stringify(records, wholeCharacters))
+  return { creators: list.filter(isCreator), rejected: list.filter((c) => !isCreator(c)) }
+}
 
 function loadPlaintextCreators(file) {
   try {
@@ -160,8 +161,7 @@ export function createDiscoverStore({
   let encryptedBlocked = false
   // The rejected records of the files read so far, as JSON. Every save writes them behind the creators.
   const rejected = new Set()
-  const keepRejected = (list) =>
-    list.forEach((c) => rejected.add(JSON.stringify(c, wholeCharacters)))
+  const keepRejected = (list) => list.forEach((c) => rejected.add(JSON.stringify(c)))
   const withRejected = (creators) => [
     ...JSON.parse(JSON.stringify(creators, wholeCharacters)),
     ...[...rejected].map((c) => JSON.parse(c))

@@ -300,6 +300,8 @@ export function createDiscover({
           { status: 409 }
         )
     }
+    if (!record.id.isWellFormed())
+      throw Object.assign(new Error('Not followed: the creator id is damaged'), { status: 400 })
     creators = store.mergePlaintext(creators)
     const nextCreators = [...creators]
     const idx = nextCreators.findIndex((c) => c.id === record.id)

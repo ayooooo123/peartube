@@ -301,6 +301,87 @@ for (const kind of ['plain', 'sealed']) {
   })
 }
 
+const ids = (discover) => discover.listCreators().creators.map((c) => c.id)
+const brokenChannel = { name: 'half\ud83d', displayName: 'Half' }
+for (const [path, payload] of [
+  ['the app', { ...creator(1), id: 'youtube:half\ud83d', channelId: 'half\ud83d' }],
+  ['a PeerTube answer', { url: 'https://tube.example/c/half' }]
+]) {
+  test(`a new follow with a broken id from ${path} is refused and leaves nothing behind`, async (t) => {
+    const fetchBytes = async () => ({
+      status: 200,
+      body: Buffer.from(JSON.stringify(brokenChannel))
+    })
+    const app = openDiscover(t, { fetchBytes })
+    const [follow] = await Promise.allSettled([app.discover.followCreator(payload)])
+    app.discover.reloadFromVault()
+    const reloaded = ids(app.discover)
+    if (reloaded.length > 0) app.discover.unfollowCreator(reloaded[0])
+    const nextStart = ids(openDiscover(t, { dir: app.dir }).discover)
+    assert.deepEqual(
+      { status: follow.reason?.status ?? 200, reloaded, nextStart },
+      { status: 400, reloaded: [], nextStart: [] }
+    )
+  })
+}
+
+for (const kind of ['plain', 'sealed', 'plain beside a vault']) {
+  test(`a broken id in an old ${kind} list can be removed for good`, async (t) => {
+    const old = (half, n) => ({ ...creator(n), id: `youtube:old${half}` })
+    // The first two ids are the same once they are whole. With a vault the lists are merged and the first one stays.
+    // Without one both stay listed, and one unfollow removes both.
+    const before = { version: 1, creators: [old('\ud83d', 2), old('\ud83e', 1), creator(3)] }
+    const dir = tempDir(t)
+    if (kind !== 'sealed') writeFileSync(plainFile(dir), JSON.stringify(before))
+    const open = () =>
+      kind === 'plain' ? createDiscover({ storage: dir }) : openDiscover(t, { dir }).discover
+    if (kind === 'sealed') {
+      const app = openDiscover(t, { dir })
+      writeFileSync(sealedFile(dir), JSON.stringify(app.vault.encryptPayload(before)))
+    }
+    const discover = open()
+    const whole = 'youtube:old\uFFFD'
+    const same = kind === 'plain' ? [whole, whole] : [whole]
+    const loaded = discover.listCreators().creators.map((c) => [c.id, c.name])
+    await discover.followCreator(creator(4))
+    discover.reloadFromVault()
+    const reloaded = ids(discover)
+    discover.unfollowCreator(reloaded.find((id) => id.startsWith('youtube:old')))
+    assert.deepEqual(
+      { loaded, reloaded, nextStart: ids(open()) },
+      {
+        loaded: [
+          ...same.map((id, i) => [id, creator(2 - i).name]),
+          [creator(3).id, creator(3).name]
+        ],
+        reloaded: [creator(4).id, ...same, creator(3).id],
+        nextStart: [creator(4).id, creator(3).id]
+      }
+    )
+    assert.equal(existsSync(plainFile(dir)), kind === 'plain')
+  })
+}
+
+// Green on main too: guards that cleaning at the read does not change the merge of undamaged records.
+test('the same creator in the sealed and the plain list stays as it is in the sealed list', (t) => {
+  const { dir, vault } = openDiscover(t)
+  const sealed = { ...creator(1), name: 'Sealed name', followedAt: 5_000 }
+  writeFileSync(
+    sealedFile(dir),
+    JSON.stringify(vault.encryptPayload({ version: 1, creators: [sealed] }))
+  )
+  savePlain(dir, 1)
+  for (const start of ['first', 'next']) {
+    const { creators } = openDiscover(t, { dir }).discover.listCreators()
+    assert.deepEqual(
+      creators.map((c) => [c.id, c.name, c.followedAt]),
+      [[creator(1).id, 'Sealed name', 5_000]],
+      `${start} start`
+    )
+  }
+  assert.equal(existsSync(plainFile(dir)), false)
+})
+
 // `during` runs while the follow of creator 1 still waits for its site.
 async function followWhile(t, during) {
   const site = Promise.withResolvers()

@@ -912,14 +912,7 @@ fun WatchScreen(
 
             if (view.genreLoading) {
                 item(key = "watch-genre-loading") {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 24.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        CircularProgressIndicator(color = BrandHover, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                        Text("Loading ${filter.genre}…", color = Dim, fontSize = 14.sp)
-                    }
+                    InlineLoadingRow("Loading ${filter.genre}…", Modifier.padding(horizontal = 20.dp, vertical = 24.dp))
                 }
             }
             items(genreRows.size, key = { idx -> "watch-genre-row-$idx" }) { rowIdx ->
@@ -986,14 +979,7 @@ fun WatchScreen(
 
             if (view.loading) {
                 item(key = "watch-discover-loading") {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 24.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        CircularProgressIndicator(color = BrandHover, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                        Text("Loading movies & shows…", color = Dim, fontSize = 14.sp)
-                    }
+                    InlineLoadingRow("Loading movies & shows…", Modifier.padding(horizontal = 20.dp, vertical = 24.dp))
                 }
             }
             if (view.trending.isNotEmpty()) {
@@ -1391,49 +1377,25 @@ private fun WatchCreatorsBrowser(
         if (privateRouting) return@remember emptyList<WatchCreatorChannelCandidate>()
         val seen = LinkedHashSet<String>()
         val out = ArrayList<WatchCreatorChannelCandidate>()
-        // The bundle already kept only the creators that pass the filter.
-        bundle.discoveredCreators.forEach { c ->
-            val src = c.source.trim().lowercase(Locale.ROOT)
-            val urlKey = normalizeDiscoverUrlKey(c.url)
-            val nameKey = "$src:${c.displayName.lowercase(Locale.ROOT)}"
-            val key = if (urlKey.isNotEmpty()) "$src:$urlKey" else nameKey
-            if (seen.add(key)) {
+        fun addChannel(id: String, name: String, handle: String, url: String, rawSrc: String, avatar: String, subs: String, alreadyFollowed: Boolean) {
+            val src = rawSrc.trim().lowercase(Locale.ROOT)
+            val urlKey = normalizeDiscoverUrlKey(url)
+            val nameKey = "$src:${name.lowercase(Locale.ROOT)}"
+            if (seen.add(if (urlKey.isNotEmpty()) "$src:$urlKey" else nameKey)) {
                 out.add(
                     WatchCreatorChannelCandidate(
-                        id = c.id,
-                        name = c.displayName,
-                        handle = c.handle,
-                        url = c.url,
-                        source = src,
-                        avatar = c.avatar,
-                        subscribers = c.subscriberText,
-                        followed = c.followed || (c.id.isNotBlank() && c.id in followedIds) ||
-                            (urlKey.isNotEmpty() && urlKey in followedUrls) || nameKey in followedNames,
+                        id = id, name = name, handle = handle, url = url, source = src, avatar = avatar, subscribers = subs,
+                        followed = alreadyFollowed || (id.isNotBlank() && id in followedIds) || (urlKey.isNotEmpty() && urlKey in followedUrls) || nameKey in followedNames,
                     ),
                 )
             }
         }
+        bundle.discoveredCreators.forEach { c ->
+            addChannel(c.id, c.displayName, c.handle, c.url, c.source, c.avatar, c.subscriberText, c.followed)
+        }
         featured.forEach { s ->
-            val src = s.source.trim().lowercase(Locale.ROOT)
-            // Featured channels carry no topic.
-            if (!filter.shows(src, topic = "")) return@forEach
-            val urlKey = normalizeDiscoverUrlKey(s.url)
-            val nameKey = "$src:${s.name.lowercase(Locale.ROOT)}"
-            val key = if (urlKey.isNotEmpty()) "$src:$urlKey" else nameKey
-            if (seen.add(key)) {
-                out.add(
-                    WatchCreatorChannelCandidate(
-                        id = s.id,
-                        name = s.name,
-                        handle = s.handle,
-                        url = s.url,
-                        source = src,
-                        avatar = s.avatarUrl,
-                        subscribers = s.subscribers,
-                        followed = (s.id.isNotBlank() && s.id in followedIds) ||
-                            (urlKey.isNotEmpty() && urlKey in followedUrls) || nameKey in followedNames,
-                    ),
-                )
+            if (filter.shows(s.source.trim().lowercase(Locale.ROOT), topic = "")) {
+                addChannel(s.id, s.name, s.handle, s.url, s.source, s.avatarUrl, s.subscribers, false)
             }
         }
         out.take(16)
@@ -1700,21 +1662,9 @@ private fun WatchCreatorsBrowser(
                 }
             }
 
-            // Loading skeletons while Wave 1 HRPC browse resolves
             if (showSkeleton) {
                 item(key = "watch-creators-loading-head") {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        CircularProgressIndicator(color = BrandHover, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
-                        Text(
-                            text = "Loading recommended videos…",
-                            color = Dim,
-                            fontSize = 13.sp,
-                        )
-                    }
+                    InlineLoadingRow("Loading recommended videos…", Modifier.padding(horizontal = 16.dp))
                 }
                 items(2, key = { "watch-creators-skel-$it" }) {
                     WatchCreatorVideoCardSkeleton(modifier = Modifier.padding(horizontal = 16.dp))
@@ -1966,6 +1916,62 @@ private fun formatDiscoverVideoMeta(item: DiscoverItem, includeCreator: Boolean)
 }
 
 @Composable
+private fun DiscoverPlatformBadge(source: String, compact: Boolean, modifier: Modifier = Modifier) {
+    Row(
+        modifier = modifier
+            .padding(if (compact) 7.dp else 10.dp)
+            .clip(PillShape)
+            .background(Bg.copy(alpha = 0.78f))
+            .padding(horizontal = if (compact) 6.dp else 8.dp, vertical = if (compact) 3.dp else 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 5.dp),
+    ) {
+        Box(Modifier.size(if (compact) 5.dp else 6.dp).clip(CircleShape).background(sourceAccentColor(source)))
+        Text(sourceDisplayLabel(source), color = Ink, fontSize = if (compact) 9.5.sp else 10.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+    }
+}
+
+@Composable
+private fun DiscoverDurationBadge(isLive: Boolean, durationSec: Long?, compact: Boolean, modifier: Modifier = Modifier) {
+    val label = when {
+        isLive -> "LIVE"
+        durationSec != null && durationSec > 0L -> clock(durationSec * 1000L)
+        else -> return
+    }
+    Box(
+        modifier = modifier
+            .padding(if (compact) 7.dp else 10.dp)
+            .clip(RoundedCornerShape(if (compact) 5.dp else 6.dp))
+            .background(if (isLive) Danger else Bg.copy(alpha = 0.88f))
+            .padding(horizontal = if (compact) 6.dp else 7.dp, vertical = if (compact) 2.dp else 3.dp),
+    ) {
+        Text(label, color = if (isLive) PearlInk else Ink, fontSize = if (compact) 10.sp else 11.sp, fontWeight = FontWeight.Bold)
+    }
+}
+
+@Composable
+private fun DiscoverSaveIconButton(
+    inLibrary: Boolean,
+    isSaving: Boolean,
+    boxSize: Dp,
+    iconSize: Dp,
+    savedDesc: String,
+    onSave: () -> Unit,
+) {
+    when {
+        inLibrary -> Box(Modifier.size(boxSize), contentAlignment = Alignment.Center) {
+            Icon(CheckIcon, contentDescription = savedDesc, tint = Accent, modifier = Modifier.size(iconSize))
+        }
+        isSaving -> Box(Modifier.size(boxSize), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(color = BrandHover, strokeWidth = if (iconSize < 18.dp) 1.75.dp else 2.dp, modifier = Modifier.size(iconSize - 2.dp))
+        }
+        else -> Box(Modifier.size(boxSize).clip(CircleShape).clickable(onClick = onSave), contentAlignment = Alignment.Center) {
+            Icon(DownloadIcon, contentDescription = "Save to library", tint = Dim, modifier = Modifier.size(iconSize))
+        }
+    }
+}
+
+@Composable
 private fun WatchCreatorRecommendedCard(
     item: DiscoverItem,
     featured: Boolean,
@@ -1980,130 +1986,30 @@ private fun WatchCreatorRecommendedCard(
     modifier: Modifier = Modifier,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
-    val accent = sourceAccentColor(item.source)
     val canOpenChannel = item.creatorName.isNotBlank() &&
         (item.creatorUrl.isNotBlank() || item.creatorId.isNotBlank() || item.url.isNotBlank())
-    val subtitle = remember(
-        item.creatorName,
-        item.isLive,
-        item.watchingNow,
-        item.viewsText,
-        item.viewCount,
-        item.publishedText,
-        item.publishedAt,
-    ) {
+    val subtitle = remember(item.creatorName, item.isLive, item.watchingNow, item.viewsText, item.viewCount, item.publishedText, item.publishedAt) {
         formatDiscoverVideoMeta(item, includeCreator = true)
     }
 
     Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(CardShape)
-            .clickable(onClick = onPlay),
+        modifier = modifier.fillMaxWidth().clip(CardShape).clickable(onClick = onPlay),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        if (featured) Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(16f / 9f)
-                .clip(CardShape)
-                .opticalFrame(CardShape),
-        ) {
-            LoopbackThumbnail(
-                apiUrl = apiUrl,
-                path = item.thumbnail,
-                source = item.source,
-                audioOnly = item.audioOnly,
-                contentDescription = item.title,
-                webpageUrl = item.url,
-                modifier = Modifier.fillMaxSize(),
-            )
-            // Subtle bottom edge scrim for duration legibility
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp)
-                    .align(Alignment.BottomCenter)
-                    .background(
-                        Brush.verticalGradient(
-                            0.0f to Color.Transparent,
-                            1.0f to Bg.copy(alpha = 0.64f),
-                        ),
-                    ),
-            )
-            // Platform badge top-left
-            Row(
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(10.dp)
-                    .clip(PillShape)
-                    .background(Bg.copy(alpha = 0.78f))
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(6.dp)
-                        .clip(CircleShape)
-                        .background(accent),
-                )
-                Text(
-                    text = sourceDisplayLabel(item.source),
-                    color = Ink,
-                    fontSize = 10.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                )
-            }
-            // Resolution badge top-right
+        if (featured) Box(modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(CardShape).opticalFrame(CardShape)) {
+            LoopbackThumbnail(apiUrl, item.thumbnail, item.source, item.audioOnly, item.title, Modifier.fillMaxSize(), webpageUrl = item.url)
+            Box(Modifier.fillMaxWidth().height(48.dp).align(Alignment.BottomCenter).background(Brush.verticalGradient(0.0f to Color.Transparent, 1.0f to Bg.copy(alpha = 0.64f))))
+            DiscoverPlatformBadge(item.source, compact = false, modifier = Modifier.align(Alignment.TopStart))
             formatResolutionTag(item.height)?.let { resTag ->
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(10.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(Bg.copy(alpha = 0.80f))
-                        .padding(horizontal = 6.dp, vertical = 3.dp),
-                ) {
-                    Text(
-                        text = resTag,
-                        color = Pearl,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
+                Box(Modifier.align(Alignment.TopEnd).padding(10.dp).clip(RoundedCornerShape(6.dp)).background(Bg.copy(alpha = 0.80f)).padding(horizontal = 6.dp, vertical = 3.dp)) {
+                    Text(resTag, color = Pearl, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
-            // Duration / LIVE badge bottom-right
-            val durLabel = when {
-                item.isLive -> "LIVE"
-                item.durationSec != null && item.durationSec > 0L -> clock(item.durationSec * 1000L)
-                else -> null
-            }
-            durLabel?.let { label ->
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(10.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(if (item.isLive) Danger else Bg.copy(alpha = 0.88f))
-                        .padding(horizontal = 7.dp, vertical = 3.dp),
-                ) {
-                    Text(
-                        text = label,
-                        color = if (item.isLive) PearlInk else Ink,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-            }
+            DiscoverDurationBadge(item.isLive, item.durationSec, compact = false, modifier = Modifier.align(Alignment.BottomEnd))
         }
 
-        // YouTube / Rumble-style creator avatar + 2-line bold title + metadata + save/overflow
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 2.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
             verticalAlignment = Alignment.Top,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -2113,98 +2019,30 @@ private fun WatchCreatorRecommendedCard(
                     path = creatorAvatarPath,
                     name = item.creatorName.ifBlank { sourceDisplayLabel(item.source) },
                     source = item.source,
-                    modifier = Modifier
-                        .size(38.dp)
-                        .then(if (canOpenChannel) Modifier.clickable(onClick = onOpenChannel) else Modifier),
+                    modifier = Modifier.size(38.dp).then(if (canOpenChannel) Modifier.clickable(onClick = onOpenChannel) else Modifier),
                 )
             } else {
                 CreatorVideoThumb(item, apiUrl)
             }
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
-            ) {
-                Text(
-                    text = item.title,
-                    color = Ink,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    lineHeight = 20.sp,
-                    maxLines = if (featured) 3 else 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(item.title, color = Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, lineHeight = 20.sp, maxLines = if (featured) 3 else 2, overflow = TextOverflow.Ellipsis)
                 if (subtitle.isNotBlank()) {
                     Text(
-                        text = subtitle,
-                        color = Dim,
-                        fontSize = 12.5.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                        subtitle, color = Dim, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                         modifier = if (canOpenChannel) Modifier.clickable(onClick = onOpenChannel) else Modifier,
                     )
                 }
             }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                when {
-                    inLibrary -> {
-                        Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
-                            Icon(CheckIcon, contentDescription = "Saved in library", tint = Accent, modifier = Modifier.size(18.dp))
-                        }
-                    }
-                    isSaving -> {
-                        Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator(color = BrandHover, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
-                        }
-                    }
-                    else -> {
-                        Box(
-                            modifier = Modifier
-                                .size(32.dp)
-                                .clip(CircleShape)
-                                .clickable(onClick = onSaveVideo),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(DownloadIcon, contentDescription = "Save to library", tint = Dim, modifier = Modifier.size(18.dp))
-                        }
-                    }
-                }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                DiscoverSaveIconButton(inLibrary, isSaving, 32.dp, 18.dp, "Saved in library", onSaveVideo)
                 Box {
-                    Box(
-                        modifier = Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .clickable { menuOpen = true },
-                        contentAlignment = Alignment.Center,
-                    ) {
+                    Box(modifier = Modifier.size(32.dp).clip(CircleShape).clickable { menuOpen = true }, contentAlignment = Alignment.Center) {
                         Icon(MoreVertIcon, contentDescription = "More actions", tint = Dim, modifier = Modifier.size(18.dp))
                     }
                     DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                        if (canOpenChannel) {
-                            DropdownMenuItem(
-                                text = { Text("Open channel") },
-                                onClick = {
-                                    menuOpen = false
-                                    onOpenChannel()
-                                },
-                            )
-                        }
-                        DropdownMenuItem(
-                            text = { Text("Save video to library") },
-                            onClick = {
-                                menuOpen = false
-                                onSaveVideo()
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Save audio only") },
-                            onClick = {
-                                menuOpen = false
-                                onSaveAudio()
-                            },
-                        )
+                        if (canOpenChannel) DropdownMenuItem(text = { Text("Open channel") }, onClick = { menuOpen = false; onOpenChannel() })
+                        DropdownMenuItem(text = { Text("Save video to library") }, onClick = { menuOpen = false; onSaveVideo() })
+                        DropdownMenuItem(text = { Text("Save audio only") }, onClick = { menuOpen = false; onSaveAudio() })
                     }
                 }
             }
@@ -2227,61 +2065,19 @@ private fun WatchCreatorVideoShelfRow(
     val showPlatformPill = shelf.source.isBlank()
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (shelf.source.isNotBlank()) {
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(sourceAccentColor(shelf.source)),
-                )
-            }
-            Text(
-                text = shelf.title,
-                color = Ink,
-                fontSize = 17.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = (-0.2).sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
+            if (shelf.source.isNotBlank()) Box(Modifier.size(8.dp).clip(CircleShape).background(sourceAccentColor(shelf.source)))
+            Text(shelf.title, color = Ink, fontSize = 17.5.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.2).sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
             if (showPlatformAction) {
-                Text(
-                    text = "See all",
-                    color = Dim,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier
-                        .clip(PillShape)
-                        .clickable(onClick = onSeePlatform)
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                )
+                Text("See all", color = Dim, fontSize = 12.5.sp, fontWeight = FontWeight.Medium, modifier = Modifier.clip(PillShape).clickable(onClick = onSeePlatform).padding(horizontal = 8.dp, vertical = 4.dp))
             }
         }
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            items(
-                items = shelf.items,
-                key = { "wsi-${shelf.id}-${CreatorsShelfLogic.canonicalVideoKey(it).ifBlank { it.id }}" },
-            ) { item ->
-                WatchCreatorShelfCard(
-                    item = item,
-                    apiUrl = apiUrl,
-                    showPlatformBadge = showPlatformPill,
-                    inLibrary = isItemInLibrary(item),
-                    isSaving = isItemSaving(item),
-                    onPlay = { onPlay(item) },
-                    onOpenChannel = { onOpenChannel(item) },
-                    onSave = { onSave(item) },
-                )
+        LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            items(items = shelf.items, key = { "wsi-${shelf.id}-${CreatorsShelfLogic.canonicalVideoKey(it).ifBlank { it.id }}" }) { item ->
+                WatchCreatorShelfCard(item, apiUrl, showPlatformPill, isItemInLibrary(item), isItemSaving(item), { onPlay(item) }, { onOpenChannel(item) }, { onSave(item) })
             }
         }
     }
@@ -2301,150 +2097,28 @@ private fun WatchCreatorShelfCard(
     val thumbShape = RoundedCornerShape(12.dp)
     val canOpenChannel = item.creatorName.isNotBlank() &&
         (item.creatorUrl.isNotBlank() || item.creatorId.isNotBlank() || item.url.isNotBlank())
-    val metaLine = remember(
-        item.isLive,
-        item.watchingNow,
-        item.viewsText,
-        item.viewCount,
-        item.publishedText,
-        item.publishedAt,
-    ) {
+    val metaLine = remember(item.isLive, item.watchingNow, item.viewsText, item.viewCount, item.publishedText, item.publishedAt) {
         formatDiscoverVideoMeta(item, includeCreator = false)
     }
 
-    Column(
-        modifier = Modifier
-            .width(236.dp)
-            .clickable(onClick = onPlay),
-        verticalArrangement = Arrangement.spacedBy(7.dp),
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(16f / 9f)
-                .clip(thumbShape)
-                .opticalFrame(thumbShape),
-        ) {
-            LoopbackThumbnail(
-                apiUrl = apiUrl,
-                path = item.thumbnail,
-                source = item.source,
-                audioOnly = item.audioOnly,
-                contentDescription = item.title,
-                webpageUrl = item.url,
-                modifier = Modifier.fillMaxSize(),
-            )
-            if (showPlatformBadge) {
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(7.dp)
-                        .clip(PillShape)
-                        .background(Bg.copy(alpha = 0.78f))
-                        .padding(horizontal = 6.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(5.dp)
-                            .clip(CircleShape)
-                            .background(sourceAccentColor(item.source)),
-                    )
-                    Text(
-                        text = sourceDisplayLabel(item.source),
-                        color = Ink,
-                        fontSize = 9.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                    )
-                }
-            }
-            val durLabel = when {
-                item.isLive -> "LIVE"
-                item.durationSec != null && item.durationSec > 0L -> clock(item.durationSec * 1000L)
-                else -> null
-            }
-            durLabel?.let { label ->
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(7.dp)
-                        .clip(RoundedCornerShape(5.dp))
-                        .background(if (item.isLive) Danger else Bg.copy(alpha = 0.88f))
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
-                ) {
-                    Text(
-                        text = label,
-                        color = if (item.isLive) PearlInk else Ink,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-            }
+    Column(modifier = Modifier.width(236.dp).clickable(onClick = onPlay), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+        Box(modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(thumbShape).opticalFrame(thumbShape)) {
+            LoopbackThumbnail(apiUrl, item.thumbnail, item.source, item.audioOnly, item.title, Modifier.fillMaxSize(), webpageUrl = item.url)
+            if (showPlatformBadge) DiscoverPlatformBadge(item.source, compact = true, modifier = Modifier.align(Alignment.TopStart))
+            DiscoverDurationBadge(item.isLive, item.durationSec, compact = true, modifier = Modifier.align(Alignment.BottomEnd))
         }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.Top,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                Text(
-                    text = item.title,
-                    color = Ink,
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    lineHeight = 18.sp,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(item.title, color = Ink, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, lineHeight = 18.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (item.creatorName.isNotBlank()) {
                     Text(
-                        text = item.creatorName,
-                        color = Dim,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                        item.creatorName, color = Dim, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis,
                         modifier = if (canOpenChannel) Modifier.clickable(onClick = onOpenChannel) else Modifier,
                     )
                 }
-                if (metaLine.isNotBlank()) {
-                    Text(
-                        text = metaLine,
-                        color = Dim.copy(alpha = 0.80f),
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+                if (metaLine.isNotBlank()) Text(metaLine, color = Dim.copy(alpha = 0.80f), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            when {
-                inLibrary -> {
-                    Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
-                        Icon(CheckIcon, contentDescription = "Saved", tint = Accent, modifier = Modifier.size(16.dp))
-                    }
-                }
-                isSaving -> {
-                    Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator(color = BrandHover, strokeWidth = 1.75.dp, modifier = Modifier.size(14.dp))
-                    }
-                }
-                else -> {
-                    Box(
-                        modifier = Modifier
-                            .size(28.dp)
-                            .clip(CircleShape)
-                            .clickable(onClick = onSave),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(DownloadIcon, contentDescription = "Save to library", tint = Dim, modifier = Modifier.size(16.dp))
-                    }
-                }
-            }
+            DiscoverSaveIconButton(inLibrary, isSaving, 28.dp, 16.dp, "Saved", onSave)
         }
     }
 }
@@ -2715,77 +2389,30 @@ internal fun CatalogPosterImage(
     ) {
         value = if (effectiveUrl.isNotBlank()) ExternalImageCache.load(effectiveUrl, 320, 480) else null
     }
-    Box(
-        modifier = modifier
-            .clip(shape)
-            .background(CardElevated)
-            .opticalFrame(shape),
-        contentAlignment = Alignment.Center,
-    ) {
-        val loaded = bitmap
-        if (loaded != null) {
-            Image(
-                bitmap = loaded,
-                contentDescription = title,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            )
-        } else {
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.padding(horizontal = 8.dp),
-            ) {
-                Icon(
-                    imageVector = WatchIcon,
-                    contentDescription = null,
-                    tint = Dim.copy(alpha = 0.6f),
-                    modifier = Modifier.size(22.dp),
-                )
-                Text(
-                    text = title,
-                    color = Dim,
-                    fontSize = 11.sp,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    textAlign = TextAlign.Center,
-                )
-            }
+    AsyncBitmapBox(bitmap, title, modifier.clip(shape).background(CardElevated).opticalFrame(shape)) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.padding(horizontal = 8.dp),
+        ) {
+            Icon(WatchIcon, null, tint = Dim.copy(alpha = 0.6f), modifier = Modifier.size(22.dp))
+            Text(title, color = Dim, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
         }
     }
 }
 
 @Composable
-private fun WatchEditorialHeroBanner(
-    item: CinemaDiscoverItem,
-    onOpen: () -> Unit,
-) {
+private fun WatchEditorialHeroBanner(item: CinemaDiscoverItem, onOpen: () -> Unit) {
     val heroCandidates = remember(item.imdbId, item.backdropUrl, item.posterUrl) {
-        resolveCinemaHeroImageCandidates(
-            imdbId = item.imdbId,
-            explicitBackdrop = item.backdropUrl,
-            explicitPoster = item.posterUrl,
-        )
+        resolveCinemaHeroImageCandidates(item.imdbId, item.backdropUrl, item.posterUrl)
     }
-    val logoUrl = remember(item.imdbId) { imdbLogoUrl(item.imdbId) }
     val heroArt by produceState<ImageBitmap?>(
         initialValue = heroCandidates.firstNotNullOfOrNull { ExternalImageCache.get(it) },
         key1 = heroCandidates,
     ) {
-        var resolved: ImageBitmap? = null
-        for (url in heroCandidates) {
-            resolved = ExternalImageCache.load(url)
-            if (resolved != null) break
-        }
-        value = resolved
+        value = heroCandidates.firstNotNullOfOrNull { ExternalImageCache.load(it) }
     }
-    val logoArt by produceState<ImageBitmap?>(
-        initialValue = logoUrl?.let { ExternalImageCache.get(it) },
-        key1 = logoUrl,
-    ) {
-        value = if (!logoUrl.isNullOrBlank()) ExternalImageCache.load(logoUrl) else null
-    }
-
+    val logoArt = rememberExternalBitmap(remember(item.imdbId) { imdbLogoUrl(item.imdbId) })
     val meta = listOf(
         item.year,
         item.runtime,
@@ -2793,80 +2420,33 @@ private fun WatchEditorialHeroBanner(
         item.genres.firstOrNull().orEmpty(),
     ).filter { it.isNotBlank() }.joinToString(" · ")
 
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(276.dp)
-            .clickable(onClick = onOpen),
-    ) {
-        val art = heroArt
-        if (art != null) {
-            Image(
-                bitmap = art,
-                contentDescription = item.title,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            )
-        } else {
+    Box(modifier = Modifier.fillMaxWidth().height(276.dp).clickable(onClick = onOpen)) {
+        AsyncBitmapBox(heroArt, item.title, Modifier.fillMaxSize()) {
             Box(Modifier.fillMaxSize().background(CardBg))
         }
         Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
-                        0.0f to Bg.copy(alpha = 0.25f),
-                        0.48f to Bg.copy(alpha = 0.50f),
-                        0.82f to Bg.copy(alpha = 0.90f),
-                        1.0f to Bg,
-                    ),
+            Modifier.fillMaxSize().background(
+                Brush.verticalGradient(
+                    0.0f to Bg.copy(alpha = 0.25f),
+                    0.48f to Bg.copy(alpha = 0.50f),
+                    0.82f to Bg.copy(alpha = 0.90f),
+                    1.0f to Bg,
                 ),
+            ),
         )
         Column(
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 14.dp),
+            modifier = Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            val resolvedLogo = logoArt
-            if (resolvedLogo != null) {
-                Image(
-                    bitmap = resolvedLogo,
-                    contentDescription = item.title,
-                    contentScale = ContentScale.Fit,
-                    alignment = Alignment.CenterStart,
-                    modifier = Modifier.heightIn(max = 46.dp).widthIn(max = 220.dp),
-                )
+            if (logoArt != null) {
+                Image(logoArt, item.title, contentScale = ContentScale.Fit, alignment = Alignment.CenterStart, modifier = Modifier.heightIn(max = 46.dp).widthIn(max = 220.dp))
             } else {
-                Text(
-                    text = item.title,
-                    color = Ink,
-                    fontSize = 26.sp,
-                    lineHeight = 29.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = (-0.7).sp,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Text(item.title, color = Ink, fontSize = 26.sp, lineHeight = 29.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.7).sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
             if (meta.isNotBlank()) {
-                Text(
-                    text = meta,
-                    color = Ink.copy(alpha = 0.80f),
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Text(meta, color = Ink.copy(alpha = 0.80f), fontSize = 12.5.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            HeroPrimaryButton(
-                text = "Watch",
-                icon = PlayIcon,
-                shape = PillShape,
-                onClick = onOpen,
-                modifier = Modifier.padding(top = 2.dp),
-            )
+            HeroPrimaryButton("Watch", icon = PlayIcon, shape = PillShape, onClick = onOpen, modifier = Modifier.padding(top = 2.dp))
         }
     }
 }
@@ -3694,21 +3274,10 @@ fun TitleDetailScreen(
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val isSeries = tile.kind == LibraryKind.Series
 
-    val titleMeta by produceState<CinemaTitleMeta?>(
-        initialValue = tile.imdb?.let { ExternalDiscoveryApi.cachedTitleMeta(it, isSeries = isSeries) },
-        key1 = tile.key,
-        key2 = tile.imdb,
-    ) {
-        if (tile.kind == LibraryKind.Movie || tile.kind == LibraryKind.Series) {
-            val resolvedImdb = tile.imdb
-                ?: ExternalDiscoveryApi.resolveTitleImdb(tile.title, isSeries = isSeries)
-            value = if (resolvedImdb != null) {
-                ExternalDiscoveryApi.loadTitleMeta(resolvedImdb, isSeries = isSeries)
-            } else {
-                null
-            }
-        }
-    }
+    val isMovieOrSeries = tile.kind == LibraryKind.Movie || tile.kind == LibraryKind.Series
+    val titleMeta = if (isMovieOrSeries) {
+        rememberTitleMeta(imdbId = tile.imdb, fallbackTitle = tile.title, isSeries = isSeries, key = tile.key)
+    } else null
 
     val episodes = remember(tile) {
         if (tile.kind == LibraryKind.Series) {
@@ -3796,29 +3365,18 @@ fun TitleDetailScreen(
         ?: catalogDetail?.year?.toString()?.takeIf { it.isNotBlank() }
         ?: tile.year
     val displayYearInt = remember(displayYear) { displayYear?.take(4)?.toIntOrNull() }
-    val isSimilarEligible = tile.kind == LibraryKind.Movie || tile.kind == LibraryKind.Series
+    val isSimilarEligible = isMovieOrSeries
     val similarGenres = catalogDetail?.genres?.takeIf { it.isNotEmpty() } ?: titleMeta?.genres.orEmpty()
-    val similarState by produceState(
-        initialValue = emptyList<CatalogBrowseItem>() to false,
-        key1 = "${tile.key}:${effectiveImdb.orEmpty()}:$isSeries",
-        key2 = similarGenres,
-        key3 = displayYearInt,
-    ) {
-        val imdb = effectiveImdb?.takeIf { it.isNotBlank() }
-        if (!isSimilarEligible || (imdb == null && similarGenres.isEmpty())) {
-            value = emptyList<CatalogBrowseItem>() to false
-            return@produceState
-        }
-        value = value.first to true
-        val loaded = model.loadSimilarTitles(
-            imdbId = imdb.orEmpty(),
-            mediaType = if (isSeries) "series" else "movie",
-            title = tile.title,
-            genres = similarGenres,
-            year = displayYearInt,
-        )
-        value = loaded to false
-    }
+    val similarState = rememberSimilarTitles(
+        model = model,
+        key = "${tile.key}:${effectiveImdb.orEmpty()}:$isSeries",
+        imdbId = effectiveImdb,
+        isSeries = isSeries,
+        title = tile.title,
+        genres = similarGenres,
+        year = displayYearInt,
+        enabled = isSimilarEligible,
+    )
     val libBySeasonEp = remember(episodes) {
         episodes.mapNotNull { ep ->
             val s = ep.season ?: return@mapNotNull null
@@ -3827,29 +3385,8 @@ fun TitleDetailScreen(
         }.toMap()
     }
     val extraCatalogEpisodes = remember(isSeries, catalogDetail, titleMeta, libBySeasonEp, effectiveImdb) {
-        if (!isSeries || effectiveImdb.isNullOrBlank()) {
-            emptyList()
-        } else {
-            val fromCatalog = catalogDetail?.episodes.orEmpty()
-            val allCatalog = if (fromCatalog.isNotEmpty()) {
-                fromCatalog
-            } else {
-                titleMeta?.episodes?.values.orEmpty()
-                    .sortedWith(compareBy({ it.season }, { it.episode }))
-                    .map { ep ->
-                        CatalogEpisode(
-                            id = "imdb:$effectiveImdb:s%02de%02d".format(Locale.ROOT, ep.season, ep.episode),
-                            season = ep.season,
-                            episode = ep.episode,
-                            title = ep.name.ifBlank { "Episode ${ep.episode}" },
-                            overview = ep.overview,
-                            thumbnail = ep.thumbnailUrl,
-                            inLibrary = false,
-                        )
-                    }
-            }
-            allCatalog.filter { (it.season to it.episode) !in libBySeasonEp }
-        }
+        if (!isSeries || effectiveImdb.isNullOrBlank()) emptyList()
+        else mergeDetailEpisodes(catalogDetail, titleMeta, effectiveImdb).filter { (it.season to it.episode) !in libBySeasonEp }
     }
     val allSeasons = remember(seasons, extraCatalogEpisodes) {
         val merged = LinkedHashSet<String>()
@@ -3862,50 +3399,19 @@ fun TitleDetailScreen(
     var selectedCatalogSeason by remember(tile.key, allSeasons) {
         mutableStateOf(allSeasons.firstOrNull() ?: selectedSeason)
     }
-    val seriesQueueItems = remember(
-        tile,
-        episodes,
-        extraCatalogEpisodes,
-        titleMeta,
-        effectiveImdb,
-        displayYearInt,
-        posterFallbackUrl,
-    ) {
-        if (tile.kind != LibraryKind.Series) {
-            emptyList()
-        } else {
+    val seriesQueueItems = remember(tile, episodes, extraCatalogEpisodes, titleMeta, effectiveImdb, displayYearInt, posterFallbackUrl) {
+        if (tile.kind != LibraryKind.Series) emptyList()
+        else {
             val libItems = buildSeriesQueueItems(tile, episodes, titleMeta, effectiveImdb, posterFallbackUrl)
             val catItems = if (!effectiveImdb.isNullOrBlank()) {
                 extraCatalogEpisodes.filter { it.season > 0 }.map { ep ->
-                    VideoQueueItem.fromCatalogEpisode(
-                        imdbId = effectiveImdb,
-                        showTitle = tile.title,
-                        year = displayYearInt,
-                        ep = ep,
-                        posterUrl = ep.thumbnail.ifBlank { posterFallbackUrl.orEmpty() },
-                    )
+                    VideoQueueItem.fromCatalogEpisode(effectiveImdb, tile.title, displayYearInt, ep, ep.thumbnail.ifBlank { posterFallbackUrl.orEmpty() })
                 }
-            } else {
-                emptyList()
-            }
-            (libItems + catItems).sortedWith(
-                compareBy({ it.season ?: Int.MAX_VALUE }, { it.episode ?: Int.MAX_VALUE }, { it.title }),
-            )
+            } else emptyList()
+            (libItems + catItems).sortedWith(compareBy({ it.season ?: Int.MAX_VALUE }, { it.episode ?: Int.MAX_VALUE }, { it.title }))
         }
     }
-    val heroArt by produceState<ImageBitmap?>(
-        initialValue = backdropUrl?.let { ExternalImageCache.get(it) }
-            ?: posterFallbackUrl?.let { ExternalImageCache.get(it) },
-        key1 = backdropUrl,
-        key2 = posterFallbackUrl,
-    ) {
-        value = when {
-            backdropUrl != null -> ExternalImageCache.load(backdropUrl)
-                ?: posterFallbackUrl?.let { ExternalImageCache.load(it) }
-            posterFallbackUrl != null -> ExternalImageCache.load(posterFallbackUrl)
-            else -> null
-        }
-    }
+    val heroArt = rememberExternalBitmap(backdropUrl, posterFallbackUrl)
 
     val displayRuntime = titleMeta?.runtime?.takeIf { it.isNotBlank() }
         ?: catalogDetail?.runtime?.takeIf { it.isNotBlank() }
@@ -4093,131 +3599,37 @@ fun TitleDetailScreen(
                                 modifier = Modifier.weight(1f, fill = false).height(50.dp),
                             )
                             if (!primaryEntry.locked && titlePinEntries.any { !it.local && !it.pinned }) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(50.dp)
-                                        .cardSurface(CircleShape)
-                                        .semantics { contentDescription = if (isSeriesTile) "Download all episodes" else "Download" }
-                                        .clickable {
-                                            if (isSeriesTile) model.pinEntries(titlePinEntries, on = true) else model.pinEntry(primaryEntry)
-                                        },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(DownloadIcon, null, tint = Ink, modifier = Modifier.size(20.dp))
+                                TitleCircleActionButton(DownloadIcon, if (isSeriesTile) "Download all episodes" else "Download") {
+                                    if (isSeriesTile) model.pinEntries(titlePinEntries, on = true) else model.pinEntry(primaryEntry)
                                 }
                             }
                             if (!primaryEntry.locked) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(50.dp)
-                                        .cardSurface(CircleShape)
-                                        .semantics { contentDescription = "Cast to TV" }
-                                        .clickable {
-                                            model.openTvsPickerForEntry(
-                                                primaryEntry,
-                                                history[primaryEntry.key]?.takeIf { it.partial }?.positionMs ?: 0L,
-                                            )
-                                        },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(CastIcon, null, tint = Ink, modifier = Modifier.size(20.dp))
+                                TitleCircleActionButton(CastIcon, "Cast to TV") {
+                                    model.openTvsPickerForEntry(primaryEntry, history[primaryEntry.key]?.takeIf { it.partial }?.positionMs ?: 0L)
                                 }
                             }
                             Box {
-                                Box(
-                                    modifier = Modifier
-                                        .size(50.dp)
-                                        .cardSurface(CircleShape)
-                                        .semantics { contentDescription = "More options" }
-                                        .clickable { primaryMenuOpen = true },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(MoreVertIcon, null, tint = Ink, modifier = Modifier.size(20.dp))
-                                }
-                                DropdownMenu(
+                                TitleCircleActionButton(MoreVertIcon, "More options") { primaryMenuOpen = true }
+                                EntryActionDropdownMenu(
                                     expanded = primaryMenuOpen,
-                                    onDismissRequest = { primaryMenuOpen = false },
-                                ) {
-                                    if (!primaryEntry.locked) {
-                                        DropdownMenuItem(
-                                            text = { Text("Add to queue") },
-                                            onClick = {
-                                                primaryMenuOpen = false
-                                                model.enqueueVideo(primaryQueueItem)
-                                            },
-                                        )
-                                        if (activeVideo != null) {
-                                            DropdownMenuItem(
-                                                text = { Text("Play next") },
-                                                onClick = {
-                                                    primaryMenuOpen = false
-                                                    model.enqueueVideo(primaryQueueItem, playNext = true)
-                                                },
-                                            )
-                                        }
-                                        if (titleDownloading.isNotEmpty()) {
-                                            DropdownMenuItem(
-                                                text = { Text(downloadingLabel(titleDownloading)) },
-                                                onClick = {},
-                                                enabled = false,
-                                            )
-                                        }
-                                        if (titlePinEntries.any { it.pinned }) {
-                                            DropdownMenuItem(
-                                                text = { Text("Remove download") },
-                                                onClick = {
-                                                    primaryMenuOpen = false
-                                                    if (isSeriesTile) model.pinEntries(titlePinEntries, on = false) else model.pinEntry(primaryEntry, on = false)
-                                                },
-                                            )
-                                        }
-                                        if (primaryDownload != null) {
-                                            DropdownMenuItem(
-                                                text = { Text("Stop saving to Downloads") },
-                                                onClick = {
-                                                    primaryMenuOpen = false
-                                                    model.cancelDownload(primaryEntry.key)
-                                                },
-                                            )
-                                        } else {
-                                            DropdownMenuItem(
-                                                text = { Text("Save file to Downloads") },
-                                                onClick = {
-                                                    primaryMenuOpen = false
-                                                    model.exportEntryToDownloads(primaryEntry, primaryEntry.title)
-                                                },
-                                            )
-                                        }
-                                    }
-                                    if (primaryEntry.magnetUrl.isNotBlank()) {
-                                        DropdownMenuItem(
-                                            text = { Text("Copy link") },
-                                            onClick = {
-                                                primaryMenuOpen = false
-                                                copyText(primaryEntry.magnetUrl)
-                                                model.notice.value = "Link copied"
-                                            },
-                                        )
-                                    }
-                                    if (!primaryEntry.local && primaryEntry.cachedBytes > 0L) {
-                                        DropdownMenuItem(
-                                            text = { Text("Free up cache") },
-                                            onClick = {
-                                                primaryMenuOpen = false
-                                                model.clearCache(primaryEntry.key)
-                                            },
-                                        )
-                                    }
-                                    if (primaryCanDelete) {
-                                        DropdownMenuItem(
-                                            text = { Text("Delete", color = Danger) },
-                                            onClick = {
-                                                primaryMenuOpen = false
-                                                model.removeChannelEntry(primaryEntry.key)
-                                            },
-                                        )
-                                    }
-                                }
+                                    onDismiss = { primaryMenuOpen = false },
+                                    model = model,
+                                    entry = primaryEntry,
+                                    progress = primaryResume,
+                                    download = primaryDownload,
+                                    downloadName = primaryEntry.title,
+                                    canDelete = primaryCanDelete,
+                                    copyText = copyText,
+                                    includeCast = false,
+                                    includeDownload = false,
+                                    downloadingNotice = titleDownloading.takeIf { it.isNotEmpty() }?.let(::downloadingLabel),
+                                    canRemoveDownload = titlePinEntries.any { it.pinned },
+                                    onRemoveDownload = {
+                                        if (isSeriesTile) model.pinEntries(titlePinEntries, on = false) else model.pinEntry(primaryEntry, on = false)
+                                    },
+                                    onAddToQueue = { model.enqueueVideo(primaryQueueItem) },
+                                    onPlayNext = if (activeVideo != null) { { model.enqueueVideo(primaryQueueItem, playNext = true) } } else null,
+                                )
                             }
                         }
 
@@ -4616,6 +4028,84 @@ fun TitleDetailScreen(
 }
 
 @Composable
+private fun TitleCircleActionButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    description: String,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier.size(50.dp).cardSurface(CircleShape).semantics { contentDescription = description }.clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(icon, null, tint = Ink, modifier = Modifier.size(20.dp))
+    }
+}
+
+@Composable
+private fun EntryActionDropdownMenu(
+    expanded: Boolean,
+    onDismiss: () -> Unit,
+    model: AppModel,
+    entry: Entry,
+    progress: WatchProgress?,
+    download: DownloadProgress?,
+    downloadName: String,
+    canDelete: Boolean,
+    copyText: (String) -> Unit,
+    onSources: (() -> Unit)? = null,
+    onAddToQueue: (() -> Unit)? = null,
+    onPlayNext: (() -> Unit)? = null,
+    includeCast: Boolean = true,
+    includeDownload: Boolean = true,
+    downloadingNotice: String? = null,
+    canRemoveDownload: Boolean = entry.pinned,
+    onRemoveDownload: () -> Unit = { model.pinEntry(entry, on = false) },
+) {
+    DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
+        if (onSources != null) {
+            DropdownMenuItem(text = { Text("Choose source") }, onClick = { onDismiss(); onSources() })
+        }
+        if (!entry.locked) {
+            if (onAddToQueue != null) {
+                DropdownMenuItem(text = { Text("Add to queue") }, onClick = { onDismiss(); onAddToQueue() })
+            }
+            if (onPlayNext != null) {
+                DropdownMenuItem(text = { Text("Play next") }, onClick = { onDismiss(); onPlayNext() })
+            }
+            if (includeCast) {
+                DropdownMenuItem(
+                    text = { Text("Cast to TV") },
+                    onClick = { onDismiss(); model.openTvsPickerForEntry(entry, progress?.takeIf { it.partial }?.positionMs ?: 0L) },
+                )
+            }
+            if (downloadingNotice != null) {
+                DropdownMenuItem(text = { Text(downloadingNotice) }, onClick = {}, enabled = false)
+            }
+            if (includeDownload && !entry.local && !entry.pinned) {
+                DropdownMenuItem(text = { Text("Download") }, onClick = { onDismiss(); model.pinEntry(entry) })
+            }
+            if (canRemoveDownload) {
+                DropdownMenuItem(text = { Text("Remove download") }, onClick = { onDismiss(); onRemoveDownload() })
+            }
+            if (download != null) {
+                DropdownMenuItem(text = { Text("Stop saving to Downloads") }, onClick = { onDismiss(); model.cancelDownload(entry.key) })
+            } else {
+                DropdownMenuItem(text = { Text("Save file to Downloads") }, onClick = { onDismiss(); model.exportEntryToDownloads(entry, downloadName) })
+            }
+        }
+        if (entry.magnetUrl.isNotBlank()) {
+            DropdownMenuItem(text = { Text("Copy link") }, onClick = { onDismiss(); copyText(entry.magnetUrl); model.notice.value = "Link copied" })
+        }
+        if (!entry.local && entry.cachedBytes > 0L) {
+            DropdownMenuItem(text = { Text("Free up cache") }, onClick = { onDismiss(); model.clearCache(entry.key) })
+        }
+        if (canDelete) {
+            DropdownMenuItem(text = { Text("Delete", color = Danger) }, onClick = { onDismiss(); model.removeChannelEntry(entry.key) })
+        }
+    }
+}
+
+@Composable
 private fun CleanEpisodeRow(
     model: AppModel,
     entry: Entry,
@@ -4636,101 +4126,38 @@ private fun CleanEpisodeRow(
     val savedHere = isSaved(entry)
     val watched = progress != null && !progress.partial && progress.positionMs > 0L
     val shortBadge = entry.episode?.let { "E$it" } ?: epCode
-    val thumbUrl = episodeMeta?.thumbnailUrl?.takeIf { it.isNotBlank() }
-    val thumbBitmap by produceState<ImageBitmap?>(
-        initialValue = thumbUrl?.let { ExternalImageCache.get(it) },
-        key1 = thumbUrl,
-    ) {
-        value = if (thumbUrl != null) ExternalImageCache.load(thumbUrl) else null
-    }
+    val thumbBitmap = rememberExternalBitmap(episodeMeta?.thumbnailUrl)
     val watchFrac = if (progress?.partial == true && progress.durationMs > 0L) {
         (progress.positionMs.toFloat() / progress.durationMs.toFloat()).coerceIn(0.04f, 1f)
-    } else {
-        0f
-    }
+    } else 0f
 
     Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 20.dp)
-            .cardSurface(CardShape)
-            .clickable { onPlay() },
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).cardSurface(CardShape).clickable { onPlay() },
     ) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 10.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
+            modifier = Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // Crisp 16:9 episode still thumbnail (112x63dp) with bottom watch progress bar
             val thumbShape = RoundedCornerShape(8.dp)
             Box(
-                modifier = Modifier
-                    .width(112.dp)
-                    .height(63.dp)
-                    .clip(thumbShape)
-                    .background(CardElevated)
-                    .opticalFrame(thumbShape),
+                modifier = Modifier.width(112.dp).height(63.dp).clip(thumbShape).background(CardElevated).opticalFrame(thumbShape),
                 contentAlignment = Alignment.Center,
             ) {
-                val loadedStill = thumbBitmap
-                if (loadedStill != null) {
-                    Image(
-                        bitmap = loadedStill,
-                        contentDescription = title,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                } else {
-                    Text(
-                        text = shortBadge,
-                        color = Dim,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        fontFamily = FontFamily.Monospace,
-                    )
+                AsyncBitmapBox(thumbBitmap, title, Modifier.fillMaxSize()) {
+                    Text(shortBadge, color = Dim, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace)
                 }
                 if (watchFrac > 0f) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomStart)
-                            .fillMaxWidth()
-                            .height(2.5.dp)
-                            .background(Bg.copy(alpha = 0.65f)),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .fillMaxWidth(watchFrac)
-                                .background(Pearl),
-                        )
+                    Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(2.5.dp).background(Bg.copy(alpha = 0.65f))) {
+                        Box(Modifier.fillMaxHeight().fillMaxWidth(watchFrac).background(Pearl))
                     }
                 }
             }
-
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        text = shortBadge,
-                        color = Dim,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                    if (watched) {
-                        Icon(CheckIcon, "Watched", tint = Accent, modifier = Modifier.size(13.dp))
-                    } else if (savedHere && !entry.locked) {
-                        Box(
-                            modifier = Modifier
-                                .size(5.dp)
-                                .clip(CircleShape)
-                                .background(Accent),
-                        )
-                    }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(shortBadge, color = Dim, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace)
+                    if (watched) Icon(CheckIcon, "Watched", tint = Accent, modifier = Modifier.size(13.dp))
+                    else if (savedHere && !entry.locked) Box(Modifier.size(5.dp).clip(CircleShape).background(Accent))
                     val statusSub = when {
                         entry.locked -> "Pass needed"
                         download != null && download.total > 0L -> "${(download.bytes * 100L / download.total).coerceIn(0L, 100L)}%"
@@ -4740,125 +4167,34 @@ private fun CleanEpisodeRow(
                         else -> ""
                     }
                     if (statusSub.isNotBlank()) {
-                        Text(
-                            text = "· $statusSub",
-                            color = if (entry.locked) Danger else Dim,
-                            fontSize = 11.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        Text("· $statusSub", color = if (entry.locked) Danger else Dim, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
-                Text(
-                    text = title,
-                    color = Ink,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                val overview = episodeMeta?.overview?.takeIf { it.isNotBlank() }
-                if (overview != null) {
-                    Text(
-                        text = overview,
-                        color = Dim,
-                        fontSize = 11.5.sp,
-                        lineHeight = 15.sp,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                Text(title, color = Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                episodeMeta?.overview?.takeIf { it.isNotBlank() }?.let { overview ->
+                    Text(overview, color = Dim, fontSize = 11.5.sp, lineHeight = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
             }
-
-            if (onSources != null) {
-                CinemaIcon(GlobeIcon, "Sources", Dim) { onSources() }
-            }
+            if (onSources != null) CinemaIcon(GlobeIcon, "Sources", Dim) { onSources() }
             Box {
                 CinemaIcon(MoreVertIcon, "Episode options", Dim) { menu = true }
-                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    if (onSources != null) {
-                        DropdownMenuItem(
-                            text = { Text("Choose source") },
-                            onClick = {
-                                menu = false
-                                onSources()
-                            },
-                        )
-                    }
-                    if (!entry.locked) {
-                        if (onAddToQueue != null) {
-                            DropdownMenuItem(
-                                text = { Text("Add to queue") },
-                                onClick = {
-                                    menu = false
-                                    onAddToQueue()
-                                },
-                            )
-                        }
-                        if (onPlayNext != null) {
-                            DropdownMenuItem(
-                                text = { Text("Play next") },
-                                onClick = {
-                                    menu = false
-                                    onPlayNext()
-                                },
-                            )
-                        }
-                        DropdownMenuItem(
-                            text = { Text("Cast to TV") },
-                            onClick = {
-                                menu = false
-                                model.openTvsPickerForEntry(entry, progress?.takeIf { it.partial }?.positionMs ?: 0L)
-                            },
-                        )
-                        if (!entry.local && !entry.pinned) {
-                            DropdownMenuItem(
-                                text = { Text("Download") },
-                                onClick = { menu = false; model.pinEntry(entry) },
-                            )
-                        }
-                        if (entry.pinned) {
-                            DropdownMenuItem(
-                                text = { Text("Remove download") },
-                                onClick = { menu = false; model.pinEntry(entry, on = false) },
-                            )
-                        }
-                        if (download != null) {
-                            DropdownMenuItem(
-                                text = { Text("Stop saving to Downloads") },
-                                onClick = { menu = false; model.cancelDownload(entry.key) },
-                            )
-                        } else {
-                            DropdownMenuItem(
-                                text = { Text("Save file to Downloads") },
-                                onClick = { menu = false; model.exportEntryToDownloads(entry, downloadName) },
-                            )
-                        }
-                    }
-                    if (entry.magnetUrl.isNotBlank()) {
-                        DropdownMenuItem(
-                            text = { Text("Copy link") },
-                            onClick = { menu = false; copyText(entry.magnetUrl); model.notice.value = "Link copied" },
-                        )
-                    }
-                    if (!entry.local && entry.cachedBytes > 0L) {
-                        DropdownMenuItem(
-                            text = { Text("Free up cache") },
-                            onClick = { menu = false; model.clearCache(entry.key) },
-                        )
-                    }
-                    if (canDelete) {
-                        DropdownMenuItem(
-                            text = { Text("Delete", color = Danger) },
-                            onClick = { menu = false; model.removeChannelEntry(entry.key) },
-                        )
-                    }
-                }
+                EntryActionDropdownMenu(
+                    expanded = menu,
+                    onDismiss = { menu = false },
+                    model = model,
+                    entry = entry,
+                    progress = progress,
+                    download = download,
+                    downloadName = downloadName,
+                    canDelete = canDelete,
+                    copyText = copyText,
+                    onSources = onSources,
+                    onAddToQueue = onAddToQueue,
+                    onPlayNext = onPlayNext,
+                )
             }
         }
-        if (download != null || isDownloading(entry)) {
-            EntryProgressBar(entry, progress, download)
-        }
+        if (download != null || isDownloading(entry)) EntryProgressBar(entry, progress, download)
     }
 }
 
@@ -4889,21 +4225,12 @@ private fun FileVersionRow(
     }
 
     Column(
-        Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 20.dp)
-            .cardSurface(CardShape)
-            .clickable { model.playEntry(entry) },
+        Modifier.fillMaxWidth().padding(horizontal = 20.dp).cardSurface(CardShape).clickable { model.playEntry(entry) },
     ) {
-        Row(
-            Modifier.padding(start = 14.dp, end = 4.dp, top = 11.dp, bottom = 11.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+        Row(Modifier.padding(start = 14.dp, end = 4.dp, top = 11.dp, bottom = 11.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(label, color = Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                if (!subTitle.isNullOrBlank()) {
-                    Text(subTitle, color = Dim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
+                if (!subTitle.isNullOrBlank()) Text(subTitle, color = Dim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (savedHere && !entry.locked) Box(Modifier.size(5.dp).background(Accent, CircleShape))
                     Text(
@@ -4921,76 +4248,19 @@ private fun FileVersionRow(
             }
             Box {
                 CinemaIcon(MoreVertIcon, "Version options", Dim) { menu = true }
-                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    if (!entry.locked) {
-                        if (onAddToQueue != null) {
-                            DropdownMenuItem(
-                                text = { Text("Add to queue") },
-                                onClick = {
-                                    menu = false
-                                    onAddToQueue()
-                                },
-                            )
-                        }
-                        if (onPlayNext != null) {
-                            DropdownMenuItem(
-                                text = { Text("Play next") },
-                                onClick = {
-                                    menu = false
-                                    onPlayNext()
-                                },
-                            )
-                        }
-                        DropdownMenuItem(
-                            text = { Text("Cast to TV") },
-                            onClick = {
-                                menu = false
-                                model.openTvsPickerForEntry(entry, progress?.takeIf { it.partial }?.positionMs ?: 0L)
-                            },
-                        )
-                        if (!entry.local && !entry.pinned) {
-                            DropdownMenuItem(
-                                text = { Text("Download") },
-                                onClick = { menu = false; model.pinEntry(entry) },
-                            )
-                        }
-                        if (entry.pinned) {
-                            DropdownMenuItem(
-                                text = { Text("Remove download") },
-                                onClick = { menu = false; model.pinEntry(entry, on = false) },
-                            )
-                        }
-                        if (download != null) {
-                            DropdownMenuItem(
-                                text = { Text("Stop saving to Downloads") },
-                                onClick = { menu = false; model.cancelDownload(entry.key) },
-                            )
-                        } else {
-                            DropdownMenuItem(
-                                text = { Text("Save file to Downloads") },
-                                onClick = { menu = false; model.exportEntryToDownloads(entry, downloadName) },
-                            )
-                        }
-                    }
-                    if (entry.magnetUrl.isNotBlank()) {
-                        DropdownMenuItem(
-                            text = { Text("Copy link") },
-                            onClick = { menu = false; copyText(entry.magnetUrl); model.notice.value = "Link copied" },
-                        )
-                    }
-                    if (!entry.local && entry.cachedBytes > 0L) {
-                        DropdownMenuItem(
-                            text = { Text("Free up cache") },
-                            onClick = { menu = false; model.clearCache(entry.key) },
-                        )
-                    }
-                    if (canDelete) {
-                        DropdownMenuItem(
-                            text = { Text("Delete", color = Danger) },
-                            onClick = { menu = false; model.removeChannelEntry(entry.key) },
-                        )
-                    }
-                }
+                EntryActionDropdownMenu(
+                    expanded = menu,
+                    onDismiss = { menu = false },
+                    model = model,
+                    entry = entry,
+                    progress = progress,
+                    download = download,
+                    downloadName = downloadName,
+                    canDelete = canDelete,
+                    copyText = copyText,
+                    onAddToQueue = onAddToQueue,
+                    onPlayNext = onPlayNext,
+                )
             }
         }
         EntryProgressBar(entry, progress, download)

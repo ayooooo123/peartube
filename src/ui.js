@@ -1,13 +1,15 @@
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { rankKit } from './search-rank.js'
 
 const ASSET_VER = (() => {
-  try {
-    const lock = readFileSync(new URL('../web/assets/peartube_web.inputs.sha256', import.meta.url), 'utf8').trim()
-    const wrk = readFileSync(new URL('../web/assets/player-worker.js', import.meta.url))
-    let h = 0x811c9dc5
-    for (let i = 0; i < wrk.length; i++) h = Math.imul(h ^ wrk[i], 0x01000193) >>> 0
-    for (const rel of [
+  const lockUrl = new URL('../web/assets/peartube_web.inputs.sha256', import.meta.url)
+  const wrkUrl = new URL('../web/assets/player-worker.js', import.meta.url)
+  if (!existsSync(lockUrl) || !existsSync(wrkUrl)) return ''
+  const lock = readFileSync(lockUrl, 'utf8').trim()
+  const wrk = readFileSync(wrkUrl)
+  let h = 0x811c9dc5
+  for (let i = 0; i < wrk.length; i++) h = Math.imul(h ^ wrk[i], 0x01000193) >>> 0
+  for (const rel of [
     '../web/assets/peartube_web.wasm',
     '../web/assets/peartube_web_lite.wasm',
     '../web/assets/peartube_web_h264.wasm',
@@ -15,20 +17,14 @@ const ASSET_VER = (() => {
     '../web/assets/peartube_web_vp9.wasm',
     '../web/assets/peartube_web_av1.wasm'
   ]) {
-      try {
-        const b = readFileSync(new URL(rel, import.meta.url))
-        h = Math.imul(h ^ (b.length >>> 0), 0x01000193) >>> 0
-        const step = Math.max(1, (b.length / 1024) | 0)
-        for (let i = 0; i < b.length; i += step) h = Math.imul(h ^ b[i], 0x01000193) >>> 0
-      } catch (err) {
-        void err
-      }
-    }
-    return lock ? '?v=' + lock.slice(0, 12) + h.toString(16).padStart(8, '0') : ''
-  } catch (err) {
-    void err
+    const u = new URL(rel, import.meta.url)
+    if (!existsSync(u)) continue
+    const b = readFileSync(u)
+    h = Math.imul(h ^ (b.length >>> 0), 0x01000193) >>> 0
+    const step = Math.max(1, (b.length / 1024) | 0)
+    for (let i = 0; i < b.length; i += step) h = Math.imul(h ^ b[i], 0x01000193) >>> 0
   }
-  return ''
+  return lock ? '?v=' + lock.slice(0, 12) + h.toString(16).padStart(8, '0') : ''
 })()
 
 // Single-page dashboard for relays & local client daemons; textContent guards every peer string.
@@ -11156,27 +11152,20 @@ function getYuvGl () {
     c.addEventListener('webglcontextlost', ev => { ev.preventDefault(); yuvGl = null })
     c.addEventListener('webglcontextrestored', () => { yuvGl = null })
   }
-  const gl = c.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: false }) ||
-    c.getContext('webgl', { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: false })
-  if (!gl) { yuvGl = false; return false }
+  const opts = { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: false }
+  const gl = c.getContext('webgl2', opts) || c.getContext('webgl', opts)
+  if (!gl) return (yuvGl = false)
   const isGl2 = typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext
-  const texInternalFmt = isGl2 ? gl.R8 : gl.LUMINANCE
-  const texFmt = isGl2 ? gl.RED : gl.LUMINANCE
-  const vs = gl.createShader(gl.VERTEX_SHADER)
-  gl.shaderSource(vs, 'precision highp float;attribute vec2 a_pos;varying vec2 v_uv;uniform vec4 u_crop;void main(){vec2 uv=vec2(a_pos.x*0.5+0.5,0.5-a_pos.y*0.5);v_uv=mix(u_crop.xy,u_crop.zw,uv);gl_Position=vec4(a_pos,0.0,1.0);}')
-  gl.compileShader(vs)
-  const fs = gl.createShader(gl.FRAGMENT_SHADER)
+  const mkSh = (t, src) => { const s = gl.createShader(t); gl.shaderSource(s, src); gl.compileShader(s); return s }
   const fsPrec = gl.getShaderPrecisionFormat?.(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT)?.precision ? 'precision highp float;' : 'precision mediump float;'
-  gl.shaderSource(fs, fsPrec + 'varying vec2 v_uv;uniform int u_mode;uniform int u_matrix;uniform int u_full;uniform sampler2D u_y;uniform sampler2D u_u;uniform sampler2D u_v;void main(){if(u_mode==1){gl_FragColor=vec4(texture2D(u_y,v_uv).rgb,1.0);return;}float y=texture2D(u_y,v_uv).r;float u=texture2D(u_u,v_uv).r-(128.0/255.0);float v=texture2D(u_v,v_uv).r-(128.0/255.0);if(u_full==0){y=(y-(16.0/255.0))*(255.0/219.0);u*=255.0/224.0;v*=255.0/224.0;}vec3 rgb;if(u_matrix==1){rgb=vec3(y+1.402*v,y-0.34413629*u-0.71413629*v,y+1.772*u);}else if(u_matrix==2){rgb=vec3(y+1.4746*v,y-0.16455313*u-0.57135313*v,y+1.8814*u);}else{rgb=vec3(y+1.5748*v,y-0.18732427*u-0.46812427*v,y+1.8556*u);}gl_FragColor=vec4(clamp(rgb,0.0,1.0),1.0);}')
-  gl.compileShader(fs)
   const prog = gl.createProgram()
-  gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog); gl.useProgram(prog)
-  const quad = gl.createBuffer()
-  gl.bindBuffer(gl.ARRAY_BUFFER, quad)
+  gl.attachShader(prog, mkSh(gl.VERTEX_SHADER, 'precision highp float;attribute vec2 a_pos;varying vec2 v_uv;uniform vec4 u_crop;void main(){vec2 uv=vec2(a_pos.x*0.5+0.5,0.5-a_pos.y*0.5);v_uv=mix(u_crop.xy,u_crop.zw,uv);gl_Position=vec4(a_pos,0.0,1.0);}'))
+  gl.attachShader(prog, mkSh(gl.FRAGMENT_SHADER, fsPrec + 'varying vec2 v_uv;uniform int u_mode;uniform int u_matrix;uniform int u_full;uniform sampler2D u_y;uniform sampler2D u_u;uniform sampler2D u_v;void main(){if(u_mode==1){gl_FragColor=vec4(texture2D(u_y,v_uv).rgb,1.0);return;}float y=texture2D(u_y,v_uv).r;float u=texture2D(u_u,v_uv).r-(128.0/255.0);float v=texture2D(u_v,v_uv).r-(128.0/255.0);if(u_full==0){y=(y-(16.0/255.0))*(255.0/219.0);u*=255.0/224.0;v*=255.0/224.0;}vec3 rgb;if(u_matrix==1){rgb=vec3(y+1.402*v,y-0.34413629*u-0.71413629*v,y+1.772*u);}else if(u_matrix==2){rgb=vec3(y+1.4746*v,y-0.16455313*u-0.57135313*v,y+1.8814*u);}else{rgb=vec3(y+1.5748*v,y-0.18732427*u-0.46812427*v,y+1.8556*u);}gl_FragColor=vec4(clamp(rgb,0.0,1.0),1.0);}'))
+  gl.linkProgram(prog); gl.useProgram(prog)
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer())
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW)
   const loc = gl.getAttribLocation(prog, 'a_pos')
-  gl.enableVertexAttribArray(loc)
-  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0)
+  gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0)
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
   const mkTex = unit => {
     gl.activeTexture(gl.TEXTURE0 + unit)
@@ -11188,20 +11177,11 @@ function getYuvGl () {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
     return t
   }
-  const texY = mkTex(0), texU = mkTex(1), texV = mkTex(2)
-  gl.uniform1i(gl.getUniformLocation(prog, 'u_y'), 0)
-  gl.uniform1i(gl.getUniformLocation(prog, 'u_u'), 1)
-  gl.uniform1i(gl.getUniformLocation(prog, 'u_v'), 2)
-  const modeLoc = gl.getUniformLocation(prog, 'u_mode')
-  const matrixLoc = gl.getUniformLocation(prog, 'u_matrix')
-  const fullLoc = gl.getUniformLocation(prog, 'u_full')
-  const cropLoc = gl.getUniformLocation(prog, 'u_crop')
-  gl.uniform1i(modeLoc, 0)
-  gl.uniform1i(matrixLoc, 0)
-  gl.uniform1i(fullLoc, 0)
-  gl.uniform4f(cropLoc, 0, 0, 1, 1)
-  yuvGl = { gl, canvas: c, texY, texU, texV, texInternalFmt, texFmt, modeLoc, matrixLoc, fullLoc, cropLoc, mode: 0, matrix: 0, full: 0, cs: 'srgb', w: 0, h: 0 }
-  return yuvGl
+  const [texY, texU, texV] = [0, 1, 2].map(mkTex)
+  ;['u_y', 'u_u', 'u_v'].forEach((n, i) => gl.uniform1i(gl.getUniformLocation(prog, n), i))
+  const [modeLoc, matrixLoc, fullLoc, cropLoc] = ['u_mode', 'u_matrix', 'u_full', 'u_crop'].map(n => gl.getUniformLocation(prog, n))
+  gl.uniform1i(modeLoc, 0); gl.uniform1i(matrixLoc, 0); gl.uniform1i(fullLoc, 0); gl.uniform4f(cropLoc, 0, 0, 1, 1)
+  return (yuvGl = { gl, canvas: c, texY, texU, texV, texInternalFmt: isGl2 ? gl.R8 : gl.LUMINANCE, texFmt: isGl2 ? gl.RED : gl.LUMINANCE, modeLoc, matrixLoc, fullLoc, cropLoc, mode: 0, matrix: 0, full: 0, cs: 'srgb', w: 0, h: 0 })
 }
 
 // Dolby Vision profile 5 colour pass. Profile 5 has no compatible base layer: the HEVC picture holds reshaped
@@ -11498,55 +11478,26 @@ function createDoviP5Frames (video) {
   }
 }
 
-// Draws each presented MSE frame keyed by requestVideoFrameCallback mediaTime: WebGPU with extended range on an HDR
-// screen, WebGL2 SDR otherwise or when WebGPU fails. It switches when the window moves between SDR and HDR screens.
-// onFail(err) runs once if the pass cannot draw any more (no WebGL2, or its context is lost).
+// Draws each presented MSE frame keyed by requestVideoFrameCallback mediaTime: WebGPU HDR or WebGL2 SDR.
 function createDoviP5 (video, onFail) {
   if (typeof video.requestVideoFrameCallback !== 'function') throw new Error('no requestVideoFrameCallback')
-  const frames = createDoviP5Frames(video)
-  const hdrQuery = window.matchMedia('(dynamic-range: high)')
-  let out = null
-  let gen = 0
-  let cb = 0
-  let lastTime = -1
-  let stopped = false
+  const frames = createDoviP5Frames(video), hdrQuery = window.matchMedia('(dynamic-range: high)')
+  let out = null, gen = 0, cb = 0, lastTime = -1, stopped = false
   const fail = err => { if (!stopped) onFail(err) }
-  const draw = t => {
-    const set = frames.pick(t)
-    if (!set || !out || !out.draw(set)) return false
-    lastTime = t
-    return true
-  }
-  const use = r => {
-    out?.stop()
-    out = r
-    if (lastTime >= 0) draw(lastTime)
-  }
+  const draw = t => { const set = frames.pick(t); if (!set || !out || !out.draw(set)) return false; lastTime = t; return true }
+  const use = r => { out?.stop(); out = r; if (lastTime >= 0) draw(lastTime) }
   const useGl = () => use(createDoviP5Gl(video, $('pDoviCanvas'), () => fail(new Error('WebGL context lost'))))
   const choose = () => {
     const g = ++gen
-    if (!hdrQuery.matches || !navigator.gpu) {
-      if (!out || out.hdr) useGl()
-      return
-    }
-    // WebGPU trouble (setup or a lost device) costs HDR only: the pass carries on in SDR.
+    if (!hdrQuery.matches || !navigator.gpu) { if (!out || out.hdr) useGl(); return }
     const toSdr = err => {
       if (stopped || g !== gen) return
-      gen++
-      console.warn('[peartube] dolby vision HDR pass, using SDR', err)
+      gen++; console.warn('[peartube] dolby vision HDR pass, using SDR', err)
       try { useGl() } catch (e) { fail(e) }
     }
-    createDoviP5Gpu(video, $('pDoviHdrCanvas'), toSdr, () => !stopped && g === gen).then(r => {
-      if (!r) return
-      if (stopped || g !== gen) r.stop()
-      else use(r)
-    }, toSdr)
+    createDoviP5Gpu(video, $('pDoviHdrCanvas'), toSdr, () => !stopped && g === gen).then(r => { if (r) { if (stopped || g !== gen) r.stop(); else use(r) } }, toSdr)
   }
-  const onFrame = (now, meta) => {
-    cb = video.requestVideoFrameCallback(onFrame)
-    draw(meta.mediaTime)
-  }
-  // On an SDR screen a missing WebGL2 throws here, so the caller hears about it at once.
+  const onFrame = (now, meta) => { cb = video.requestVideoFrameCallback(onFrame); draw(meta.mediaTime) }
   choose()
   const onRange = () => { try { choose() } catch (e) { fail(e) } }
   hdrQuery.addEventListener('change', onRange)
@@ -11554,55 +11505,40 @@ function createDoviP5 (video, onFail) {
   return {
     ingest (buf) { frames.ingest(buf) },
     stop () {
-      stopped = true
-      gen++
-      hdrQuery.removeEventListener('change', onRange)
+      stopped = true; gen++; hdrQuery.removeEventListener('change', onRange)
       if (cb) { try { video.cancelVideoFrameCallback(cb) } catch {} cb = 0 }
-      out?.stop()
-      out = null
+      out?.stop(); out = null
     }
   }
 }
 
-// HDR renderer: imports the frame as an external texture each draw and writes extended linear BT.709.
-// Every player shares the canvas, so the setup touches it only while current() says it still belongs to the pass
-// that asked; a setup that a stop or a newer setup replaced resolves to null and leaves the canvas alone.
 async function createDoviP5Gpu (video, canvas, onLost, current) {
   const adapter = await navigator.gpu.requestAdapter()
   if (!adapter) throw new Error('no WebGPU adapter')
   const device = await adapter.requestDevice()
-  let stopped = false
-  let ctx = null
+  let stopped = false, ctx = null
   try {
     const module = device.createShaderModule({ code: DOVI_P5_WGSL })
     const errors = (await module.getCompilationInfo()).messages.filter(m => m.type === 'error')
     if (errors.length) throw new Error('dovi wgsl: ' + errors.map(m => m.lineNum + ': ' + m.message).join('; '))
     const pipeline = await device.createRenderPipelineAsync({
-      layout: 'auto',
-      vertex: { module, entryPoint: 'vs' },
+      layout: 'auto', vertex: { module, entryPoint: 'vs' },
       fragment: { module, entryPoint: 'fs', targets: [{ format: 'rgba16float' }] },
       primitive: { topology: 'triangle-list' }
     })
-    if (!current()) {
-      stopped = true
-      device.destroy()
-      return null
-    }
+    if (!current()) { stopped = true; device.destroy(); return null }
     ctx = canvas.getContext('webgpu')
     if (!ctx) throw new Error('no WebGPU canvas context')
-    // Extended tone mapping keeps values above 1 (SDR white) up to the screen's HDR headroom.
     ctx.configure({ device, format: 'rgba16float', colorSpace: 'srgb-linear', toneMapping: { mode: 'extended' }, alphaMode: 'opaque' })
     if (ctx.getConfiguration?.().toneMapping?.mode !== 'extended') throw new Error('no extended-range canvas')
     const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' })
     const ubuf = device.createBuffer({ size: DOVI_P5_WGSL_FLOATS * 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
-    const packed = new WeakMap()
-    let bound = null
+    const packed = new WeakMap(); let bound = null
     device.lost.then(info => { if (!stopped) onLost(new Error('WebGPU device lost: ' + info.message)) })
     return {
       hdr: true,
       draw (set) {
-        const w = video.videoWidth
-        const h = video.videoHeight
+        const w = video.videoWidth, h = video.videoHeight
         if (!w || !h) return false
         if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h }
         let f = packed.get(set)
@@ -11610,56 +11546,32 @@ async function createDoviP5Gpu (video, canvas, onLost, current) {
         if (f !== bound) { device.queue.writeBuffer(ubuf, 0, f); bound = f }
         const bindGroup = device.createBindGroup({
           layout: pipeline.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: sampler },
-            { binding: 1, resource: device.importExternalTexture({ source: video }) },
-            { binding: 2, resource: { buffer: ubuf } }
-          ]
+          entries: [{ binding: 0, resource: sampler }, { binding: 1, resource: device.importExternalTexture({ source: video }) }, { binding: 2, resource: { buffer: ubuf } }]
         })
         const enc = device.createCommandEncoder()
         const pass = enc.beginRenderPass({ colorAttachments: [{ view: ctx.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }] })
-        pass.setPipeline(pipeline)
-        pass.setBindGroup(0, bindGroup)
-        pass.draw(3)
-        pass.end()
+        pass.setPipeline(pipeline); pass.setBindGroup(0, bindGroup); pass.draw(3); pass.end()
         device.queue.submit([enc.finish()])
         canvas.style.display = 'block'
         return true
       },
-      stop () {
-        stopped = true
-        canvas.style.display = 'none'
-        ctx.unconfigure()
-        device.destroy()
-      }
+      stop () { stopped = true; canvas.style.display = 'none'; ctx.unconfigure(); device.destroy() }
     }
-  } catch (err) {
-    stopped = true
-    ctx?.unconfigure()
-    device.destroy()
-    throw err
-  }
+  } catch (err) { stopped = true; ctx?.unconfigure(); device.destroy(); throw err }
 }
 
-// SDR renderer: DOVI_P5_FS on a WebGL2 canvas, the frame uploaded as RGBA16F.
 function createDoviP5Gl (video, canvas, onLost) {
   const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: false })
   if (!gl || gl.isContextLost()) throw new Error('no WebGL2 context')
   const compile = (type, src) => {
-    const s = gl.createShader(type)
-    gl.shaderSource(s, src)
-    gl.compileShader(s)
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s)
     if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error('dovi shader: ' + gl.getShaderInfoLog(s))
     return s
   }
   const prog = gl.createProgram()
-  const shaders = [
-    compile(gl.VERTEX_SHADER, '#version 300 es' + String.fromCharCode(10) + 'in vec2 a_pos;out vec2 v_uv;void main(){v_uv=vec2(a_pos.x*0.5+0.5,0.5-a_pos.y*0.5);gl_Position=vec4(a_pos,0.0,1.0);}'),
-    compile(gl.FRAGMENT_SHADER, DOVI_P5_FS)
-  ]
+  const shaders = [compile(gl.VERTEX_SHADER, '#version 300 es' + String.fromCharCode(10) + 'in vec2 a_pos;out vec2 v_uv;void main(){v_uv=vec2(a_pos.x*0.5+0.5,0.5-a_pos.y*0.5);gl_Position=vec4(a_pos,0.0,1.0);}'), compile(gl.FRAGMENT_SHADER, DOVI_P5_FS)]
   for (const s of shaders) gl.attachShader(prog, s)
   gl.linkProgram(prog)
-  // The linked program keeps the code; the shader objects are not needed after the link.
   for (const s of shaders) { gl.detachShader(prog, s); gl.deleteShader(s) }
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error('dovi link: ' + gl.getProgramInfoLog(prog))
   gl.useProgram(prog)
@@ -11667,60 +11579,39 @@ function createDoviP5Gl (video, canvas, onLost) {
   gl.bindBuffer(gl.ARRAY_BUFFER, quad)
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW)
   const aPos = gl.getAttribLocation(prog, 'a_pos')
-  gl.enableVertexAttribArray(aPos)
-  gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0)
+  gl.enableVertexAttribArray(aPos); gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0)
   const tex = gl.createTexture()
-  gl.activeTexture(gl.TEXTURE0)
-  gl.bindTexture(gl.TEXTURE_2D, tex)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-  const loc = {}
-  for (const n of ['u_tex', 'u_scale', 'u_piv', 'u_rng', 'u_coef', 'u_mmr', 'u_nl', 'u_off', 'u_lms2rgb', 'u_tone', 'u_knee', 'u_gain']) loc[n] = gl.getUniformLocation(prog, n)
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex)
+  for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v)
+  const loc = Object.fromEntries(['u_tex', 'u_scale', 'u_piv', 'u_rng', 'u_coef', 'u_mmr', 'u_nl', 'u_off', 'u_lms2rgb', 'u_tone', 'u_knee', 'u_gain'].map(n => [n, gl.getUniformLocation(prog, n)]))
   gl.uniform1i(loc.u_tex, 0)
-  const uniformsOf = new WeakMap()
-  let bound = null
+  const uniformsOf = new WeakMap(); let bound = null
   const bind = set => {
     let u = uniformsOf.get(set)
     if (!u) { u = doviP5Uniforms(set); uniformsOf.set(set, u) }
     if (u === bound) return
     bound = u
-    gl.uniform1f(loc.u_scale, u.scale)
-    gl.uniform4fv(loc.u_piv, u.piv)
-    gl.uniform2fv(loc.u_rng, u.rng)
-    gl.uniform4fv(loc.u_coef, u.coef)
-    gl.uniform4fv(loc.u_mmr, u.mmr)
-    gl.uniformMatrix3fv(loc.u_nl, true, u.nl)
-    gl.uniform3fv(loc.u_off, u.off)
-    gl.uniformMatrix3fv(loc.u_lms2rgb, true, u.lms2rgb)
-    gl.uniform4fv(loc.u_tone, u.tone)
-    gl.uniform4fv(loc.u_knee, u.knee)
-    gl.uniform1f(loc.u_gain, u.gain)
+    gl.uniform1f(loc.u_scale, u.scale); gl.uniform4fv(loc.u_piv, u.piv); gl.uniform2fv(loc.u_rng, u.rng)
+    gl.uniform4fv(loc.u_coef, u.coef); gl.uniform4fv(loc.u_mmr, u.mmr); gl.uniformMatrix3fv(loc.u_nl, true, u.nl)
+    gl.uniform3fv(loc.u_off, u.off); gl.uniformMatrix3fv(loc.u_lms2rgb, true, u.lms2rgb)
+    gl.uniform4fv(loc.u_tone, u.tone); gl.uniform4fv(loc.u_knee, u.knee); gl.uniform1f(loc.u_gain, u.gain)
   }
   const lost = () => onLost()
   canvas.addEventListener('webglcontextlost', lost, { once: true })
   return {
     draw (set) {
-      const w = video.videoWidth
-      const h = video.videoHeight
+      const w = video.videoWidth, h = video.videoHeight
       if (!w || !h) return false
       if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h }
-      gl.viewport(0, 0, w, h)
-      bind(set)
-      // A float texture keeps the 10-bit carrier codes; an 8-bit upload bands the IPT signal.
+      gl.viewport(0, 0, w, h); bind(set)
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, video)
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
       canvas.style.display = 'block'
       return true
     },
     stop () {
-      canvas.removeEventListener('webglcontextlost', lost)
-      bound = null
-      canvas.style.display = 'none'
-      gl.deleteTexture(tex)
-      gl.deleteBuffer(quad)
-      gl.deleteProgram(prog)
+      canvas.removeEventListener('webglcontextlost', lost); bound = null; canvas.style.display = 'none'
+      gl.deleteTexture(tex); gl.deleteBuffer(quad); gl.deleteProgram(prog)
     }
   }
 }
@@ -12156,15 +12047,22 @@ function chapterTitleLine (ch) {
   const tag = chapterTag(ch.title)
   return h('div', { class: 'p-ch-title', title: ch.title }, (ch.index + 1) + ' ' + ch.title, tag ? h('span', { class: 'p-ch-tag' }, tag) : null)
 }
-// mode is NOW inside a chapter; in uncovered time the card names the next chapter (UP NEXT) or the last (ENDED).
+function chapterBtnAttrs (cls, ch, curIdx, done, extra) {
+  return {
+    class: cls + (ch.index === curIdx ? ' cur' : '') + (done ? ' done' : ''),
+    'data-ch': ch.index,
+    onpointerenter: () => prewarmSeek(ch.start, false),
+    onpointerdown: () => prewarmSeek(ch.start, true),
+    onclick: () => seekTo(ch.start),
+    ...extra
+  }
+}
 function renderChapterPanel (p, list, idx, far, mode) {
-  const cur = list[idx]
-  const next = list[cur.index + 1]
-  const pill = mode + ' · '
+  const cur = list[idx], next = list[cur.index + 1]
   const now = h('div', { class: 'p-ch-now' },
     chapterFrameEl(p, cur, false),
     h('div', { style: 'display:grid;gap:4px;min-width:0' },
-      h('div', null, h('span', { class: 'p-ch-pill' }, pill + (cur.index + 1) + ' of ' + list.length)),
+      h('div', null, h('span', { class: 'p-ch-pill' }, mode + ' · ' + (cur.index + 1) + ' of ' + list.length)),
       chapterTitleLine(cur),
       h('div', { class: 'p-ch-prog' }, h('i', { 'data-ch-prog': cur.index })),
       h('div', { class: 'p-ch-sub', 'data-ch-left': cur.index, 'data-ch-ends': '1' })),
@@ -12172,9 +12070,8 @@ function renderChapterPanel (p, list, idx, far, mode) {
   const strip = h('div', { class: 'p-ch-strip', role: 'list', 'aria-label': 'Chapters' },
     list.map(ch => {
       const done = ch.index !== cur.index && chapterWatched(ch, far)
-      return h('button', { class: 'p-ch-card' + (ch.index === cur.index ? ' cur' : '') + (done ? ' done' : ''), role: 'listitem', 'data-ch': ch.index, onpointerenter: () => prewarmSeek(ch.start, false), onpointerdown: () => prewarmSeek(ch.start, true), onclick: () => seekTo(ch.start) },
-        chapterFrameEl(p, ch, done),
-        chapterTitleLine(ch),
+      return h('button', chapterBtnAttrs('p-ch-card', ch, cur.index, done, { role: 'listitem' }),
+        chapterFrameEl(p, ch, done), chapterTitleLine(ch),
         ch.index === cur.index
           ? [h('div', { class: 'p-ch-sub', 'data-ch-left': ch.index }), h('div', { class: 'p-ch-prog' }, h('i', { 'data-ch-prog': ch.index }))]
           : h('div', { class: 'p-ch-sub' }, fmtClock(ch.end - ch.start)))
@@ -12191,11 +12088,9 @@ function renderChapterSheet (p, list, idx, far, now) {
   const fold = watchedLead >= 2 && !p.chapterSheetUnfold
   const longest = Math.max(...list.map(ch => ch.end - ch.start))
   const rows = list.filter(ch => !fold || ch.index >= watchedLead).map(ch => {
-    const done = ch.index !== cur.index && chapterWatched(ch, far)
-    const len = ch.end - ch.start
-    const lenBar = h('i')
-    lenBar.style.width = Math.max(4, (len / longest) * 100) + '%'
-    return h('button', { class: 'p-cs-row' + (ch.index === cur.index ? ' cur' : '') + (done ? ' done' : ''), 'data-ch': ch.index, onpointerenter: () => prewarmSeek(ch.start, false), onpointerdown: () => prewarmSeek(ch.start, true), onclick: () => seekTo(ch.start) },
+    const done = ch.index !== cur.index && chapterWatched(ch, far), len = ch.end - ch.start
+    const lenBar = h('i'); lenBar.style.width = Math.max(4, (len / longest) * 100) + '%'
+    return h('button', chapterBtnAttrs('p-cs-row', ch, cur.index, done),
       chapterFrameEl(p, ch, done),
       h('div', { style: 'min-width:0' },
         chapterTitleLine(ch),
@@ -12209,10 +12104,8 @@ function renderChapterSheet (p, list, idx, far, now) {
       h('div', null, h('h3', null, 'Chapters'),
         h('div', { class: 'p-ch-sub' }, plural(list.length, 'chapter', 'chapters') + ' · ' + timeLeft(p.duration).replace(/ left$/, '') + ' · ' + fmtClock(Math.max(0, p.duration - now)) + ' left')),
       h('button', { class: 'btn quiet', 'aria-label': 'Close chapters', onclick: () => closeChapterSheet() }, '×')),
-    fold
-      ? h('div', { class: 'p-cs-fold' }, 'Chapters 1–' + watchedLead + ' watched',
-        h('button', { class: 'btn quiet', onclick: () => { p.chapterSheetUnfold = true; p.chapterUiKey = ''; updateChapterUi(p, p.currentMediaTime()) } }, 'Show'))
-      : null,
+    fold ? h('div', { class: 'p-cs-fold' }, 'Chapters 1–' + watchedLead + ' watched',
+      h('button', { class: 'btn quiet', onclick: () => { p.chapterSheetUnfold = true; p.chapterUiKey = ''; updateChapterUi(p, p.currentMediaTime()) } }, 'Show')) : null,
     rows)
 }
 // Runs once a second from the player tick: a full redraw only when the chapter or the watched set changes.
@@ -12632,13 +12525,18 @@ function armAudioUnderrunGuard (p, nowCtx, endCtx, startCtx) {
   } catch {}
 }
 
+function holdAndRampGain (g, now, target, dur, fallbackVal) {
+  try {
+    if (typeof g.cancelAndHoldAtTime === 'function') g.cancelAndHoldAtTime(now)
+    else { g.cancelScheduledValues?.(now); g.setValueAtTime(fallbackVal, now) }
+    g.linearRampToValueAtTime(target, now + dur)
+  } catch {}
+}
+
 function rotateAudioGenGain (p, fadeInNew = true) {
   const oldNodes = p.audioNodes ? p.audioNodes.splice(0, p.audioNodes.length) : []
   const oldGen = p.audioGenGain
-  p.audioGenGain = null
-  p.audioGuardStart = 0
-  p.audioGuardEnd = 0
-  p.audioRecoverEnd = 0
+  p.audioGenGain = null; p.audioGuardStart = 0; p.audioGuardEnd = 0; p.audioRecoverEnd = 0
   const ctx = p.audioCtx
   if (!ctx || !p.gainNode || typeof ctx.createGain !== 'function') {
     for (const s of oldNodes) { try { s.node.stop(); s.node.disconnect() } catch {} }
@@ -12646,26 +12544,11 @@ function rotateAudioGenGain (p, fadeInNew = true) {
   }
   const now = ctx.currentTime
   if (oldGen && oldNodes.length > 0 && ctx.state === 'running') {
-    try {
-      if (typeof oldGen.gain.cancelAndHoldAtTime === 'function') oldGen.gain.cancelAndHoldAtTime(now)
-      else {
-        oldGen.gain.cancelScheduledValues?.(now)
-        oldGen.gain.setValueAtTime(oldGen.gain.value, now)
-      }
-      oldGen.gain.linearRampToValueAtTime(0, now + 0.008)
-    } catch {}
-    for (const s of oldNodes) {
-      try { s.node.stop(now + 0.01) } catch { try { s.node.stop() } catch {} }
-    }
-    if (typeof setTimeout === 'function') {
-      setTimeout(() => {
-        for (const s of oldNodes) { try { s.node.disconnect() } catch {} }
-        try { oldGen.disconnect() } catch {}
-      }, 25)
-    } else {
-      for (const s of oldNodes) { try { s.node.disconnect() } catch {} }
-      try { oldGen.disconnect() } catch {}
-    }
+    holdAndRampGain(oldGen.gain, now, 0, 0.008, oldGen.gain.value)
+    for (const s of oldNodes) { try { s.node.stop(now + 0.01) } catch { try { s.node.stop() } catch {} } }
+    const cleanup = () => { for (const s of oldNodes) { try { s.node.disconnect() } catch {} } try { oldGen.disconnect() } catch {} }
+    if (typeof setTimeout === 'function') setTimeout(cleanup, 25)
+    else cleanup()
   } else {
     for (const s of oldNodes) { try { s.node.stop(); s.node.disconnect() } catch {} }
     try { oldGen?.disconnect?.() } catch {}
@@ -12673,43 +12556,21 @@ function rotateAudioGenGain (p, fadeInNew = true) {
   if (!fadeInNew) return null
   const nextGen = ctx.createGain()
   if (typeof nextGen.gain.linearRampToValueAtTime === 'function') {
-    try {
-      nextGen.gain.setValueAtTime(0, now)
-      nextGen.gain.linearRampToValueAtTime(1, now + 0.008)
-      p.audioRecoverEnd = now + 0.008
-    } catch {
-      nextGen.gain.value = 1
-    }
-  } else {
-    nextGen.gain.value = 1
-  }
+    try { nextGen.gain.setValueAtTime(0, now); nextGen.gain.linearRampToValueAtTime(1, now + 0.008); p.audioRecoverEnd = now + 0.008 }
+    catch { nextGen.gain.value = 1 }
+  } else nextGen.gain.value = 1
   nextGen.connect(p.gainNode)
-  p.audioGenGain = nextGen
-  return nextGen
+  return (p.audioGenGain = nextGen)
 }
 
 function rampAndSuspendAudio (p) {
   if (!p?.audioCtx) return
   p.audioResuming = false
-  const gen = (p.audioFadeGen = (p.audioFadeGen || 0) + 1)
-  const ctx = p.audioCtx
-  const g = p.gainNode?.gain
+  const gen = (p.audioFadeGen = (p.audioFadeGen || 0) + 1), ctx = p.audioCtx, g = p.gainNode?.gain
   if (g && typeof g.linearRampToValueAtTime === 'function' && ctx.state === 'running') {
-    const now = ctx.currentTime
-    try {
-      if (typeof g.cancelAndHoldAtTime === 'function') g.cancelAndHoldAtTime(now)
-      else {
-        g.cancelScheduledValues?.(now)
-        g.setValueAtTime(g.value, now)
-      }
-      g.linearRampToValueAtTime(0, now + 0.006)
-    } catch {}
+    holdAndRampGain(g, ctx.currentTime, 0, 0.006, g.value)
     if (typeof setTimeout === 'function') {
-      setTimeout(() => {
-        if (p.audioFadeGen === gen && p.audioCtx === ctx && ctx.state === 'running') {
-          ctx.suspend?.().catch(() => {})
-        }
-      }, 9)
+      setTimeout(() => { if (p.audioFadeGen === gen && p.audioCtx === ctx && ctx.state === 'running') ctx.suspend?.().catch(() => {}) }, 9)
       return
     }
   }
@@ -12718,42 +12579,18 @@ function rampAndSuspendAudio (p) {
 
 function resumeAndRampAudio (p, targetVol, onResumed) {
   if (!p?.audioCtx) return
-  const gen = (p.audioFadeGen = (p.audioFadeGen || 0) + 1)
-  const ctx = p.audioCtx
-  const g = p.gainNode?.gain
+  const gen = (p.audioFadeGen = (p.audioFadeGen || 0) + 1), ctx = p.audioCtx, g = p.gainNode?.gain
   p.audioResuming = true
   const applyRamp = () => {
     if (p.audioFadeGen !== gen || p.audioCtx !== ctx) return
     p.audioResuming = false
-    if (g && typeof g.linearRampToValueAtTime === 'function') {
-      const now = ctx.currentTime
-      try {
-        if (typeof g.cancelAndHoldAtTime === 'function') g.cancelAndHoldAtTime(now)
-        else {
-          g.cancelScheduledValues?.(now)
-          g.setValueAtTime(0, now)
-        }
-        g.linearRampToValueAtTime(targetVol, now + 0.01)
-      } catch {}
-    } else if (g) {
-      g.value = targetVol
-    }
+    if (g && typeof g.linearRampToValueAtTime === 'function') holdAndRampGain(g, ctx.currentTime, targetVol, 0.01, 0)
+    else if (g) g.value = targetVol
     if (onResumed) onResumed()
   }
-  if (ctx.state === 'running') {
-    applyRamp()
-    return
-  }
-  if (g && typeof g.setValueAtTime === 'function') {
-    const now = ctx.currentTime
-    try {
-      g.cancelScheduledValues?.(now)
-      g.setValueAtTime(0, now)
-    } catch {}
-  }
-  ctx.resume?.().then(applyRamp).catch(() => {
-    if (p.audioFadeGen === gen) p.audioResuming = false
-  })
+  if (ctx.state === 'running') { applyRamp(); return }
+  if (g && typeof g.setValueAtTime === 'function') { try { g.cancelScheduledValues?.(ctx.currentTime); g.setValueAtTime(0, ctx.currentTime) } catch {} }
+  ctx.resume?.().then(applyRamp).catch(() => { if (p.audioFadeGen === gen) p.audioResuming = false })
 }
 
 function classifyAudioContextForChunk (ctx, paused, rebuffering) {
@@ -13734,10 +13571,8 @@ function openPlayer (entry, at = 0, savedOnly = false) {
   function applyRebufferExit (snapTo) {
     if (!p.rebuffering || player !== p) return
     p.rebuffering = false
-    p.rebufLastExitWall = performance.now()
+    p.rebufLastExitWall = p.freeBasePerf = p.lastMseAdvanceWall = performance.now()
     hideStatus()
-    p.freeBasePerf = performance.now()
-    p.lastMseAdvanceWall = p.freeBasePerf
     if (typeof snapTo === 'number' && snapTo >= 0) {
       try { video.currentTime = snapTo; p.freeBaseMedia = snapTo; p.lastMseTime = snapTo } catch {}
     }
@@ -13749,108 +13584,68 @@ function openPlayer (entry, at = 0, savedOnly = false) {
           try {
             const nowC = p.audioCtx.currentTime
             if (typeof gg.gain.cancelAndHoldAtTime === 'function') gg.gain.cancelAndHoldAtTime(nowC)
-            else {
-              gg.gain.cancelScheduledValues?.(nowC)
-              gg.gain.setValueAtTime(1, nowC)
-            }
-            if (typeof gg.gain.linearRampToValueAtTime === 'function') {
-              gg.gain.linearRampToValueAtTime(1, nowC + 0.008)
-              p.audioRecoverEnd = nowC + 0.008
-            } else {
-              gg.gain.setValueAtTime(1, nowC)
-            }
+            else { gg.gain.cancelScheduledValues?.(nowC); gg.gain.setValueAtTime(1, nowC) }
+            if (typeof gg.gain.linearRampToValueAtTime === 'function') { gg.gain.linearRampToValueAtTime(1, nowC + 0.008); p.audioRecoverEnd = nowC + 0.008 }
+            else gg.gain.setValueAtTime(1, nowC)
           } catch {}
         }
-        p.audioGuardStart = 0
-        p.audioGuardEnd = 0
+        p.audioGuardStart = 0; p.audioGuardEnd = 0
         let videoStarted = false
-        const startVid = () => {
-          if (videoStarted || player !== p || p.paused || p.rebuffering) return
-          videoStarted = true
-          video.play().catch(() => {})
-        }
+        const startVid = () => { if (!videoStarted && player === p && !p.paused && !p.rebuffering) { videoStarted = true; video.play().catch(() => {}) } }
         const vidFallback = typeof setTimeout === 'function' ? setTimeout(startVid, 40) : 0
         resumeAndRampAudio(p, targetAudioVolume(), () => {
-          clearTimeout(vidFallback)
-          startVid()
-          if (player === p && !p.paused && !p.rebuffering) {
-            const curA = p.audioStarted ? (p.audioBaseMedia + (p.audioCtx.currentTime - p.audioBaseCtx)) : resumeAt
-            if (p.audioNodes.length === 0 && resyncAudioToVideo(Math.max(resumeAt, curA))) {
-              const tail = p.pendingAudio.splice(0, p.pendingAudio.length)
-              for (const chunk of tail) {
-                if ((chunk.pts || 0) >= p.lastAudioPts - 0.02) scheduleAudioChunk(chunk)
-                else recycleAudioBuf(chunk)
-              }
-            } else {
-              if (p.useMse && p.audioNodes.length > 0 && Math.abs(curA - resumeAt) > 0.18) {
-                const { b0, bEnd } = mseActiveRange(resumeAt)
-                if (bEnd > 0 && curA >= b0 && curA <= bEnd - 0.15) {
-                  try { video.currentTime = curA; p.lastMseTime = curA } catch {}
-                }
-              }
-              if (p.audioNodes.length === 0) {
-                p.audioBaseMedia = resumeAt
-                p.audioBaseCtx = p.audioCtx.currentTime
-              }
-              const batch = p.pendingAudio.splice(0, p.pendingAudio.length)
-              for (const chunk of batch) scheduleAudioChunk(chunk)
+          clearTimeout(vidFallback); startVid()
+          if (player !== p || p.paused || p.rebuffering) return
+          const curA = p.audioStarted ? (p.audioBaseMedia + (p.audioCtx.currentTime - p.audioBaseCtx)) : resumeAt
+          if (p.audioNodes.length === 0 && resyncAudioToVideo(Math.max(resumeAt, curA))) {
+            for (const chunk of p.pendingAudio.splice(0)) {
+              if ((chunk.pts || 0) >= p.lastAudioPts - 0.02) scheduleAudioChunk(chunk)
+              else recycleAudioBuf(chunk)
             }
-            syncWorkerClock(currentMediaTime(), true)
+          } else {
+            if (p.useMse && p.audioNodes.length > 0 && Math.abs(curA - resumeAt) > 0.18) {
+              const { b0, bEnd } = mseActiveRange(resumeAt)
+              if (bEnd > 0 && curA >= b0 && curA <= bEnd - 0.15) { try { video.currentTime = curA; p.lastMseTime = curA } catch {} }
+            }
+            if (p.audioNodes.length === 0) { p.audioBaseMedia = resumeAt; p.audioBaseCtx = p.audioCtx.currentTime }
+            for (const chunk of p.pendingAudio.splice(0)) scheduleAudioChunk(chunk)
           }
+          syncWorkerClock(currentMediaTime(), true)
         })
-      } else {
-        video.play().catch(() => {})
-      }
+      } else video.play().catch(() => {})
       syncWorkerClock(resumeAt, true)
     }
   }
 
   function tryPrime () {
     if (p.primed || !p.manifest) return
-    const rules = p.manifest.rules
-    const minSwFrames = rules?.minSwPrimeFrames ?? 2
-    const totalBytes = p.entry?.size || 0
-    const dur = p.duration || p.manifest?.duration || 0
+    const rules = p.manifest.rules, minSwFrames = rules?.minSwPrimeFrames ?? 2
+    const totalBytes = p.entry?.size || 0, dur = p.duration || p.manifest?.duration || 0
     const mediaBps = (totalBytes > 0 && dur > 0) ? (totalBytes / dur) : 0
-    const netBps = p.measuredNetBps > 0 ? p.measuredNetBps : 8_000_000
-    const pressure = mediaBps > 0 ? (mediaBps / netBps) : 0
+    const pressure = mediaBps > 0 ? (mediaBps / (p.measuredNetBps > 0 ? p.measuredNetBps : 8_000_000)) : 0
     const baseAudioSec = rules?.minAudioPrimeSec ?? 0.01
-    const minAudioSec = pressure > 0.2
-      ? Math.min(0.35, Math.max(baseAudioSec, pressure * 0.3))
-      : baseAudioSec
+    const minAudioSec = pressure > 0.2 ? Math.min(0.35, Math.max(baseAudioSec, pressure * 0.3)) : baseAudioSec
     const mseReadyWaitMs = p.mseReadyAt ? (performance.now() - p.mseReadyAt) : 0
     const mseDecReady = p.mseReady && (video.readyState >= 3 || (video.readyState >= 2 && mseReadyWaitMs >= 120))
     if (p.useMse && p.mseReady && video.readyState === 2 && !p.mseDecodeReadyTimer && !p.eof) {
-      p.mseDecodeReadyTimer = setTimeout(() => {
-        p.mseDecodeReadyTimer = 0
-        if (player === p && !p.primed) tryPrime()
-      }, 125)
+      p.mseDecodeReadyTimer = setTimeout(() => { p.mseDecodeReadyTimer = 0; if (player === p && !p.primed) tryPrime() }, 125)
     }
     const vReady = p.videoStream < 0 || (p.useMse ? mseDecReady : (p.workerGlPrimed || p.drawnFrames >= 1 || p.swFrames.length >= minSwFrames)) || p.eof
     const aReady = p.audioStream < 0 || (p.useMseAudio ? p.mseReady : pendingAudioSec() >= minAudioSec) || p.eof
     if (!vReady || !aReady) return
     if (p.mseDecodeReadyTimer) { clearTimeout(p.mseDecodeReadyTimer); p.mseDecodeReadyTimer = 0 }
-    p.primed = true
-    p.trackRevert = null
-    p.primedAt = performance.now()
+    p.primed = true; p.trackRevert = null
+    p.primedAt = p.freeBasePerf = p.lastMseAdvanceWall = performance.now()
     hideStatus()
-    p.freeBasePerf = p.primedAt
-    p.lastMseAdvanceWall = p.primedAt
     const flushPrimedAudio = () => {
       p.primingAudioFlush = false
       if (player !== p || p.paused || p.rebuffering || p.useMseAudio) return
-      const batch = p.pendingAudio.splice(0, p.pendingAudio.length)
-      for (const chunk of batch) scheduleAudioChunk(chunk)
+      for (const chunk of p.pendingAudio.splice(0)) scheduleAudioChunk(chunk)
     }
     if (p.useMse && !p.paused) {
       p.lastMseTime = video.currentTime
       if (p.useMseAudio) {
-        const playP = video.play()
-        if (playP && typeof playP.catch === 'function') {
-          playP.catch(err => {
-            if (player === p && !p.paused && err?.name === 'NotAllowedError') showAudioUnlockPrompt(p)
-          })
-        }
+        video.play()?.catch?.(err => { if (player === p && !p.paused && err?.name === 'NotAllowedError') showAudioUnlockPrompt(p) })
       } else {
         p.primingAudioFlush = true
         let playP = null
@@ -13860,13 +13655,9 @@ function openPlayer (entry, at = 0, savedOnly = false) {
           const once = () => { if (!flushed) { flushed = true; flushPrimedAudio() } }
           playP.then(once, once)
           if (typeof setTimeout === 'function') setTimeout(once, 80)
-        } else {
-          flushPrimedAudio()
-        }
+        } else flushPrimedAudio()
       }
-    } else {
-      flushPrimedAudio()
-    }
+    } else flushPrimedAudio()
     syncWorkerClock(currentMediaTime(), !p.paused)
     if (p.useMse && (p.staleMseRange || (p.sb && p.sb.buffered.length > 1))) drainMseQueue()
     if (p.useMseAudio && (p.staleMseAudioRange || (p.audioSb && p.audioSb.buffered.length > 1))) drainMseAudioQueue()
@@ -14018,103 +13809,56 @@ function openPlayer (entry, at = 0, savedOnly = false) {
   p.resetMediaOutputs = resetMediaOutputs
 
   function finalizeMsePrimeIfReady () {
-    if (!p.useMse || p.mseReady || !p.sb || p.ms?.readyState !== 'open' || p.sb.buffered.length === 0) return
-    if (!p.mseSeekAppended) return
+    if (!p.useMse || p.mseReady || !p.sb || p.ms?.readyState !== 'open' || p.sb.buffered.length === 0 || !p.mseSeekAppended) return
     const pickActiveRange = (sb, newStart, newEnd, staleRange) => {
       const hasNew = typeof newStart === 'number' && typeof newEnd === 'number'
       for (let i = 0; i < sb.buffered.length; i++) {
-        const rs = sb.buffered.start(i)
-        const re = sb.buffered.end(i)
-        if (hasNew) {
-          if (re < newStart - 0.15 || rs > newEnd + 0.15) continue
-          const isPureStale = Boolean(
-            staleRange &&
-            rs >= staleRange.start - 0.05 &&
-            re <= staleRange.end + 0.05 &&
-            (newEnd > staleRange.end + 0.15 || newStart < staleRange.start - 0.15)
-          )
-          if (isPureStale) continue
-          return { start: rs, end: re }
-        }
-        if (p.mseStartAt >= rs - 1.5 && p.mseStartAt <= re + 1.5) {
-          const isPureStale = Boolean(
-            staleRange &&
-            rs >= staleRange.start - 0.05 &&
-            re <= staleRange.end + 0.05 &&
-            (p.mseStartAt < staleRange.start - 0.15 || p.mseStartAt > staleRange.end + 0.15)
-          )
-          if (isPureStale) continue
-          return { start: rs, end: re }
-        }
+        const rs = sb.buffered.start(i), re = sb.buffered.end(i)
+        const matches = hasNew ? !(re < newStart - 0.15 || rs > newEnd + 0.15) : (p.mseStartAt >= rs - 1.5 && p.mseStartAt <= re + 1.5)
+        if (!matches) continue
+        const outOfStale = hasNew ? (newEnd > staleRange?.end + 0.15 || newStart < staleRange?.start - 0.15) : (p.mseStartAt < staleRange?.start - 0.15 || p.mseStartAt > staleRange?.end + 0.15)
+        if (staleRange && rs >= staleRange.start - 0.05 && re <= staleRange.end + 0.05 && outOfStale) continue
+        return { start: rs, end: re }
       }
       return null
     }
     const vRange = pickActiveRange(p.sb, p.mseNewStart, p.mseNewEnd, p.staleMseRange)
     if (!vRange) return
-    const bStart = vRange.start
-    const bEnd = vRange.end
-    const baseMseLead = p.manifest?.rules?.minMsePrimeLeadSec ?? 0.04
+    const bStart = vRange.start, bEnd = vRange.end, baseMseLead = p.manifest?.rules?.minMsePrimeLeadSec ?? 0.04
     const eofDone = p.eof && !p.sb.updating && p.mseQueue.length === 0 && (!p.useMseAudio || (!p.audioSb?.updating && (!p.mseAudioQueue || p.mseAudioQueue.length === 0)))
     if (bEnd < p.mseStartAt + baseMseLead && !eofDone) return
-    // Paint the seek/open target frame immediately when Seg 0 covers p.mseStartAt so visuals respond
-    // on the first segment while the physical bitrate-vs-throughput runway builds before unpausing.
     const vSnap = Math.max(bStart, Math.min(p.mseStartAt, bEnd > bStart + 0.02 ? bEnd - 0.02 : bStart))
-    if (!p.msePaintedSeek) {
-      p.msePaintedSeek = true
-      p.msePaintedAt = performance.now()
-      video.currentTime = vSnap
-      p.lastMseTime = vSnap
-    }
-    let jointStart = Math.max(bStart, p.mseStartAt)
-    let jointEnd = bEnd
+    if (!p.msePaintedSeek) { p.msePaintedSeek = true; p.msePaintedAt = performance.now(); video.currentTime = vSnap; p.lastMseTime = vSnap }
+    let jointStart = Math.max(bStart, p.mseStartAt), jointEnd = bEnd
     if (p.useMseAudio && p.audioStream >= 0) {
-      if (!p.audioSb || p.audioSb.buffered.length === 0 || !p.mseAudioSeekAppended) {
-        if (!eofDone) return
-      } else {
+      if (!p.audioSb || p.audioSb.buffered.length === 0 || !p.mseAudioSeekAppended) { if (!eofDone) return }
+      else {
         const aRange = pickActiveRange(p.audioSb, p.mseAudioNewStart, p.mseAudioNewEnd, p.staleMseAudioRange)
-        if (!aRange) {
-          if (!eofDone) return
-        } else {
-          jointStart = Math.max(bStart, aRange.start, p.mseStartAt)
-          jointEnd = Math.min(bEnd, aRange.end)
-          // Align currentTime to the playable intersection of video + audio so Chromium MSE never
-          // waits on a tiny leading audio offset (e.g. 20-50 ms MKV interleave skew after a seek).
-          if (jointStart > video.currentTime + 0.005 && jointStart < jointEnd - 0.02) {
-            video.currentTime = jointStart
-            p.lastMseTime = jointStart
-          }
+        if (!aRange) { if (!eofDone) return }
+        else {
+          jointStart = Math.max(bStart, aRange.start, p.mseStartAt); jointEnd = Math.min(bEnd, aRange.end)
+          if (jointStart > video.currentTime + 0.005 && jointStart < jointEnd - 0.02) { video.currentTime = jointStart; p.lastMseTime = jointStart }
         }
       }
     }
     const waitElapsed = p.msePaintedAt ? (performance.now() - p.msePaintedAt) : 0
-    // Physical start gate: derive required pre-unpause runway from media bitrate vs measured link
-    // throughput and RTT, eliminating file-size and duration magic thresholds.
-    const totalBytes = p.entry?.size || 0
-    const dur = p.duration || p.manifest?.duration || 0
+    const totalBytes = p.entry?.size || 0, dur = p.duration || p.manifest?.duration || 0
     const mediaBps = (totalBytes > 0 && dur > 0) ? (totalBytes / dur) : 0
     const netBps = p.measuredNetBps > 0 ? p.measuredNetBps : 8_000_000
-    const rttSec = p.measuredSrttMs > 0 ? (p.measuredSrttMs / 1000) : 0
     const pressure = mediaBps > 0 ? (mediaBps / netBps) : 0
-    let targetLead = baseMseLead
-    let capMs = 0
+    const rttSec = p.measuredSrttMs > 0 ? (p.measuredSrttMs / 1000) : 0
+    let targetLead = baseMseLead, capMs = 0
     if (pressure > 0.2 || rttSec >= 0.15) {
       const idealLead = Math.min(1.25, Math.max(baseMseLead, baseMseLead + pressure * 0.85 + rttSec * 2))
       capMs = Math.round(Math.max(400, idealLead * 1650))
       targetLead = waitElapsed >= capMs ? Math.max(baseMseLead, idealLead * 0.55) : idealLead
     }
-    const anchorT = Math.min(jointStart, jointEnd)
-    if (jointEnd >= anchorT + targetLead || eofDone) {
+    if (jointEnd >= Math.min(jointStart, jointEnd) + targetLead || eofDone) {
       if (p.msePrimeWaitTimer) { clearTimeout(p.msePrimeWaitTimer); p.msePrimeWaitTimer = 0 }
-      p.mseReady = true
-      p.mseReadyAt = performance.now()
-      p.lastHardSync = 0
+      p.mseReady = true; p.mseReadyAt = performance.now(); p.lastHardSync = 0
       tryPrime()
     } else if (capMs > 0 && !p.msePrimeWaitTimer) {
-      const rem = Math.max(16, Math.round(capMs - waitElapsed + 5))
-      p.msePrimeWaitTimer = setTimeout(() => {
-        p.msePrimeWaitTimer = 0
-        if (player === p) finalizeMsePrimeIfReady()
-      }, rem)
+      p.msePrimeWaitTimer = setTimeout(() => { p.msePrimeWaitTimer = 0; if (player === p) finalizeMsePrimeIfReady() }, Math.max(16, Math.round(capMs - waitElapsed + 5)))
     }
   }
 
@@ -14202,69 +13946,35 @@ function openPlayer (entry, at = 0, savedOnly = false) {
 
   function takeMseBatch (queue, segType, seq, maxBytes, allowBatch) {
     let first = null
-    while (queue.length > 0) {
-      const cand = queue.shift()
-      if (!cand || (cand.seq && cand.seq !== seq)) continue
-      first = cand
-      break
-    }
+    while (queue.length > 0) { const cand = queue.shift(); if (cand && (!cand.seq || cand.seq === seq)) { first = cand; break } }
     if (!first) return null
-    if (!allowBatch || !first.buf || first.type !== segType || queue.length === 0) {
-      return { item: first, batch: [first] }
-    }
-    const getByteLen = (it) => {
-      if (typeof it.byteLen === 'number') return it.byteLen
-      if (it.buf) return it.buf.byteLength || 0
-      return 0
-    }
+    if (!allowBatch || !first.buf || first.type !== segType || queue.length === 0) return { item: first, batch: [first] }
+    const lenOf = it => typeof it.byteLen === 'number' ? it.byteLen : (it.buf?.byteLength || 0)
     const batch = [first]
-    let totalBytes = getByteLen(first)
-    let curEnd = typeof first.end === 'number' && Number.isFinite(first.end) ? first.end : null
+    let totalBytes = lenOf(first), curEnd = typeof first.end === 'number' && Number.isFinite(first.end) ? first.end : null
     while (queue.length > 0) {
       const nxt = queue[0]
-      if (!nxt || !nxt.buf || nxt.type !== segType) break
-      if (nxt.seq && nxt.seq !== first.seq) break
-      const nxtBytes = getByteLen(nxt)
+      if (!nxt || !nxt.buf || nxt.type !== segType || (nxt.seq && nxt.seq !== first.seq)) break
+      const nxtBytes = lenOf(nxt)
       if (nxtBytes <= 0 || totalBytes + nxtBytes > maxBytes) break
-      if (curEnd !== null && typeof nxt.start === 'number' && Number.isFinite(nxt.start) && Math.abs(nxt.start - curEnd) > 0.15) {
-        break
-      }
-      queue.shift()
-      batch.push(nxt)
-      totalBytes += nxtBytes
+      if (curEnd !== null && typeof nxt.start === 'number' && Number.isFinite(nxt.start) && Math.abs(nxt.start - curEnd) > 0.15) break
+      queue.shift(); batch.push(nxt); totalBytes += nxtBytes
       if (typeof nxt.end === 'number' && Number.isFinite(nxt.end)) curEnd = nxt.end
     }
     if (batch.length === 1) return { item: first, batch }
     const merged = new Uint8Array(totalBytes)
     let off = 0
-    for (let i = 0; i < batch.length; i++) {
-      const len = getByteLen(batch[i])
-      const view = batch[i].buf instanceof Uint8Array
-        ? batch[i].buf.subarray(0, len)
-        : new Uint8Array(batch[i].buf, 0, len)
-      merged.set(view, off)
-      off += view.byteLength
+    for (const it of batch) {
+      const len = lenOf(it)
+      const view = it.buf instanceof Uint8Array ? it.buf.subarray(0, len) : new Uint8Array(it.buf, 0, len)
+      merged.set(view, off); off += view.byteLength
     }
-    const last = batch[batch.length - 1]
-    return {
-      item: {
-        type: segType,
-        seq: first.seq,
-        start: first.start,
-        end: last.end,
-        buf: merged.buffer,
-        byteLen: totalBytes,
-        merged: true,
-        retries: first.retries || 0
-      },
-      batch
-    }
+    return { item: { type: segType, seq: first.seq, start: first.start, end: batch[batch.length - 1].end, buf: merged.buffer, byteLen: totalBytes, merged: true, retries: first.retries || 0 }, batch }
   }
 
   function safeMseEvictCut (now, keepBehind) {
     if (!p.sb || p.sb.buffered.length === 0) return 0
-    const b0 = p.sb.buffered.start(0)
-    const bEnd = p.sb.buffered.end(p.sb.buffered.length - 1)
+    const b0 = p.sb.buffered.start(0), bEnd = p.sb.buffered.end(p.sb.buffered.length - 1)
     const maxSafe = (typeof p.rustMaxEvictCap === 'number' && p.rustMaxEvictCap > 0) ? p.rustMaxEvictCap : (now - Math.max(keepBehind, 10))
     const cut = Math.min(bEnd - 0.5, now - keepBehind, maxSafe)
     return cut > b0 + 0.2 ? cut : 0
@@ -14273,13 +13983,10 @@ function openPlayer (entry, at = 0, savedOnly = false) {
 
   function applyMseEvict (cut) {
     if (!p.sb || p.ms?.readyState !== 'open' || p.sb.updating || p.sb.buffered.length === 0 || !(cut > 0)) return false
-    const b0 = p.sb.buffered.start(0)
-    const bEnd = p.sb.buffered.end(p.sb.buffered.length - 1)
+    const b0 = p.sb.buffered.start(0), bEnd = p.sb.buffered.end(p.sb.buffered.length - 1)
     if (cut <= b0 + 0.2) return false
     const now = p.primed ? currentMediaTime() : p.mseStartAt
-    if (video.currentTime < cut + 0.5) {
-      try { video.currentTime = Math.min(Math.max(b0, bEnd - 0.25), Math.max(cut + 0.5, now - 0.5)) } catch {}
-    }
+    if (video.currentTime < cut + 0.5) { try { video.currentTime = Math.min(Math.max(b0, bEnd - 0.25), Math.max(cut + 0.5, now - 0.5)) } catch {} }
     try { p.sb.remove(0, cut); return true } catch { return false }
   }
 
@@ -14287,11 +13994,8 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     if (!p.sb || p.ms?.readyState !== 'open' || p.sb.updating || p.sb.buffered.length <= 1) return false
     let best = null
     for (let i = 0; i < p.sb.buffered.length; i++) {
-      const bs = p.sb.buffered.start(i), be = p.sb.buffered.end(i)
-      if (be < now - 2 || bs > now + 6) {
-        const span = be - bs
-        if (!best || span > best.span) best = { bs, be, span }
-      }
+      const bs = p.sb.buffered.start(i), be = p.sb.buffered.end(i), span = be - bs
+      if ((be < now - 2 || bs > now + 6) && (!best || span > best.span)) best = { bs, be, span }
     }
     if (!best) return false
     try { p.sb.remove(best.bs, best.be); return true } catch { return false }
@@ -14302,59 +14006,31 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     const now = p.primed ? currentMediaTime() : p.mseStartAt
     if (!force && (!p.primed || p.mseQueue.length > 0 || (mseBufferedAhead(now) < 2.0 && !p.eof))) return false
     if (p.staleMseRange) {
-      const { start, end } = p.staleMseRange
-      p.staleMseRange = null
-      if (end <= now - 2 || start >= now + 6) {
-        try { p.sb.remove(start, end); return true } catch {}
-      } else if (start < now - 2) {
-        try { p.sb.remove(start, now - 2); return true } catch {}
-      }
+      const { start, end } = p.staleMseRange; p.staleMseRange = null
+      if (end <= now - 2 || start >= now + 6) { try { p.sb.remove(start, end); return true } catch {} }
+      else if (start < now - 2) { try { p.sb.remove(start, now - 2); return true } catch {} }
     }
     return removeDisjointMseRange(now)
   }
 
   function drainMseQueue () {
     if (!p.sb || p.ms?.readyState !== 'open' || p.sb.updating || p.pendingClearAll) return
-    if (p.pendingEvictTo > 0) {
-      const cut = p.pendingEvictTo
-      p.pendingEvictTo = 0
-      if (applyMseEvict(cut)) return
-    }
-    if (p.primed && p.sb.buffered.length > 0 && typeof evictMseVideoRange === 'function') {
-      if (evictMseVideoRange(currentMediaTime())) return
-    }
+    if (p.pendingEvictTo > 0) { const cut = p.pendingEvictTo; p.pendingEvictTo = 0; if (applyMseEvict(cut)) return }
+    if (p.primed && p.sb.buffered.length > 0 && typeof evictMseVideoRange === 'function' && evictMseVideoRange(currentMediaTime())) return
     while (p.mseQueue.length > 0) {
       const taken = takeMseBatch(p.mseQueue, 'mseSeg', p.seq, 4 * 1024 * 1024, !p.mseQuotaBackpressure)
       if (!taken) break
-      const { item, batch } = taken
-      const rawBuf = (item && item.buf) ? item.buf : item
-      let appendBuf = rawBuf
-      if (
-        rawBuf instanceof ArrayBuffer &&
-        item &&
-        typeof item.byteLen === 'number' &&
-        item.byteLen >= 0 &&
-        item.byteLen < rawBuf.byteLength
-      ) {
-        appendBuf = new Uint8Array(rawBuf, 0, item.byteLen)
-      }
+      const { item, batch } = taken, rawBuf = item?.buf || item
+      const appendBuf = rawBuf instanceof ArrayBuffer && typeof item?.byteLen === 'number' && item.byteLen >= 0 && item.byteLen < rawBuf.byteLength
+        ? new Uint8Array(rawBuf, 0, item.byteLen) : rawBuf
       try {
-        p.mseInFlightItem = (item && item.buf) ? item : null
+        p.mseInFlightItem = item?.buf ? item : null
         p.sb.appendBuffer(appendBuf)
       } catch (err) {
         p.mseInFlightItem = null
-        // High-bitrate 4K remuxes can brush SourceBuffer QuotaExceededError on bitrate spikes; ask Rust
-        // (pt_ctrl_evict_cut / rustMaxEvictCap) for the keyframe-safe cutoff instead of removing activeKf.
         if (err?.name === 'QuotaExceededError') {
-          let retries = 0
           const lead = batch[0]
-          if (lead && lead.buf) {
-            lead.retries = (lead.retries || 0) + 1
-            retries = lead.retries
-          } else {
-            rawBuf.__retries = (rawBuf.__retries || 0) + 1
-            retries = rawBuf.__retries
-          }
+          const retries = lead?.buf ? (lead.retries = (lead.retries || 0) + 1) : (rawBuf.__retries = (rawBuf.__retries || 0) + 1)
           p.mseQuotaBackpressure = true
           if (p.staleMseRange || p.sb.buffered.length > 1) {
             p.mseQueue.unshift(...batch)
@@ -14362,11 +14038,8 @@ function openPlayer (entry, at = 0, savedOnly = false) {
             p.mseQueue.splice(0, batch.length)
           }
           if (p.sb.buffered.length > 0 && retries <= 6) {
-            const now = p.primed ? currentMediaTime() : p.mseStartAt
-            const keepBehind = Math.max(1.5, 5 - retries)
-            const b0 = p.sb.buffered.start(0)
-            const bEnd = p.sb.buffered.end(p.sb.buffered.length - 1)
-            p.worker?.postMessage({ cmd: 'evictCut', now, keepBehind, b0, bEnd })
+            const now = p.primed ? currentMediaTime() : p.mseStartAt, keepBehind = Math.max(1.5, 5 - retries)
+            p.worker?.postMessage({ cmd: 'evictCut', now, keepBehind, b0: p.sb.buffered.start(0), bEnd: p.sb.buffered.end(p.sb.buffered.length - 1) })
             const cut = safeMseEvictCut(now, keepBehind)
             if (cut > 0) {
               p.mseQueue.unshift(...batch)
@@ -14390,100 +14063,39 @@ function openPlayer (entry, at = 0, savedOnly = false) {
   p.drainMseQueue = drainMseQueue
 
   function evictMseVideoRange (now) {
-    if (!p.sb || p.ms?.readyState !== 'open' || p.sb.updating || p.sb.buffered.length === 0) return false
-    if (!Number.isFinite(now)) return false
-    const dur = p.duration || p.manifest?.duration || 0
-    const totalBytes = p.entry?.size || 0
-    const mediaBps = (totalBytes > 0 && dur > 0) ? (totalBytes / dur) : 0
-    const highBitrate = mediaBps >= 5_000_000
-    const triggerSec = highBitrate ? 3.0 : 6.0
-    const keepBehind = highBitrate ? 1.5 : 3.0
+    if (!p.sb || p.ms?.readyState !== 'open' || p.sb.updating || p.sb.buffered.length === 0 || !Number.isFinite(now)) return false
+    const dur = p.duration || p.manifest?.duration || 0, totalBytes = p.entry?.size || 0
+    const highBitrate = totalBytes > 0 && dur > 0 && (totalBytes / dur) >= 5_000_000
     const b0 = p.sb.buffered.start(0)
-    if (now - b0 <= triggerSec) return false
-    const cut = safeMseEvictCut(now, keepBehind)
-    const safeCut = (typeof video !== 'undefined' && video && Number.isFinite(video.currentTime) && video.currentTime > 0)
-      ? Math.min(cut, video.currentTime - 0.5)
-      : cut
-    if (safeCut > b0 + 0.5) {
-      try {
-        p.sb.remove(0, safeCut)
-        return true
-      } catch (err) {
-        console.debug('evictMseVideoRange remove failed:', err)
-      }
-    }
+    if (now - b0 <= (highBitrate ? 3.0 : 6.0)) return false
+    const cut = safeMseEvictCut(now, highBitrate ? 1.5 : 3.0)
+    const safeCut = (typeof video !== 'undefined' && video && Number.isFinite(video.currentTime) && video.currentTime > 0) ? Math.min(cut, video.currentTime - 0.5) : cut
+    if (safeCut > b0 + 0.5) { try { p.sb.remove(0, safeCut); return true } catch (err) { console.debug('evictMseVideoRange remove failed:', err) } }
     return false
   }
 
   function evictMseAudioRange (now, force = false) {
     if (!p.audioSb || p.ms?.readyState !== 'open' || p.audioSb.updating || p.audioSb.buffered.length === 0) return false
+    const tryRemove = (s, e, label) => { try { p.audioSb.remove(s, e); return true } catch (err) { console.debug('evictMseAudioRange ' + label + ' failed:', err); return false } }
     if (p.staleMseAudioRange) {
-      const { start, end } = p.staleMseAudioRange
-      p.staleMseAudioRange = null
-      if (end <= now - 2 || start >= now + 6) {
-        try {
-          p.audioSb.remove(start, end)
-          return true
-        } catch (err) {
-          console.debug('evictMseAudioRange stale remove failed:', err)
-        }
-      } else if (start < now - 2) {
-        try {
-          p.audioSb.remove(start, now - 2)
-          return true
-        } catch (err) {
-          console.debug('evictMseAudioRange stale trim failed:', err)
-        }
-      }
+      const { start, end } = p.staleMseAudioRange; p.staleMseAudioRange = null
+      if (end <= now - 2 || start >= now + 6) { if (tryRemove(start, end, 'stale remove')) return true }
+      else if (start < now - 2 && tryRemove(start, now - 2, 'stale trim')) return true
     }
     if (p.audioSb.buffered.length > 1) {
       for (let i = 0; i < p.audioSb.buffered.length; i++) {
         const bs = p.audioSb.buffered.start(i), be = p.audioSb.buffered.end(i)
-        if (be < now - 2 || bs > now + 6 || (force && bs > now + 2)) {
-          try {
-            p.audioSb.remove(bs, be)
-            return true
-          } catch (err) {
-            console.debug('evictMseAudioRange disjoint remove failed:', err)
-          }
-        }
+        if ((be < now - 2 || bs > now + 6 || (force && bs > now + 2)) && tryRemove(bs, be, 'disjoint remove')) return true
       }
     }
-    const b0 = p.audioSb.buffered.start(0)
-    const dur = p.duration || p.manifest?.duration || 0
-    const totalBytes = p.entry?.size || 0
+    const b0 = p.audioSb.buffered.start(0), dur = p.duration || p.manifest?.duration || 0, totalBytes = p.entry?.size || 0
     const highBitrate = totalBytes > 0 && dur > 0 && (totalBytes / dur) >= 5_000_000
-    let audioTrigger = 6.0
-    let audioKeep = 4.0
-    if (highBitrate) {
-      audioTrigger = force ? 2.5 : 3.5
-      audioKeep = 1.5
-    } else if (force) {
-      audioTrigger = 4.0
-    }
+    const audioTrigger = highBitrate ? (force ? 2.5 : 3.5) : (force ? 4.0 : 6.0), audioKeep = highBitrate ? 1.5 : 4.0
     if (now - b0 > audioTrigger) {
       const cut = Math.max(b0 + 0.5, now - audioKeep)
-      if (cut > b0 + 0.2 && cut < now - 0.5) {
-        try {
-          p.audioSb.remove(0, cut)
-          return true
-        } catch (err) {
-          console.debug('evictMseAudioRange trim failed:', err)
-        }
-      }
+      if (cut > b0 + 0.2 && cut < now - 0.5 && tryRemove(0, cut, 'trim')) return true
     }
-    if (force && now - b0 > 1.5) {
-      const cut = now - 1.0
-      if (cut > b0 + 0.2) {
-        try {
-          p.audioSb.remove(0, cut)
-          return true
-        } catch (err) {
-          console.debug('evictMseAudioRange force trim failed:', err)
-        }
-      }
-    }
-    return false
+    return Boolean(force && now - b0 > 1.5 && now - 1.0 > b0 + 0.2 && tryRemove(0, now - 1.0, 'force trim'))
   }
 
   function drainMseAudioQueue () {
@@ -14494,30 +14106,21 @@ function openPlayer (entry, at = 0, savedOnly = false) {
       const taken = takeMseBatch(p.mseAudioQueue, 'mseAudioSeg', p.seq, 512 * 1024, true)
       if (!taken) break
       const { item, batch } = taken
-      try {
-        p.mseAudioInFlightItem = item
-        p.audioSb.appendBuffer(item.buf)
-      } catch (err) {
+      try { p.mseAudioInFlightItem = item; p.audioSb.appendBuffer(item.buf) }
+      catch (err) {
         p.mseAudioInFlightItem = null
         if (err?.name === 'QuotaExceededError' && p.audioSb.buffered.length > 0) {
-          const lead = batch[0]
-          lead.retries = (lead.retries || 0) + 1
+          const lead = batch[0]; lead.retries = (lead.retries || 0) + 1
           if (lead.retries <= 6) {
             p.mseAudioQueue.unshift(...batch)
-            if (p.mseAudioQueue.length > 64) {
-              syncWorkerClock(now, !p.paused, { setAudioQueued: Math.max(queuedAudioAheadSec(), 30) })
-            }
+            if (p.mseAudioQueue.length > 64) syncWorkerClock(now, !p.paused, { setAudioQueued: Math.max(queuedAudioAheadSec(), 30) })
             if (evictMseAudioRange(now, true)) return
             syncWorkerClock(now, !p.paused, { setAudioQueued: Math.max(queuedAudioAheadSec(), 30) })
             setTimeout(() => { if (player === p) drainMseAudioQueue() }, 200)
             return
           }
         }
-        p.useMseAudio = false
-        p.audioSb = null
-        video.muted = true
-        ensureFallbackAudio()
-        seekTo(currentMediaTime(), { forceFull: true })
+        p.useMseAudio = false; p.audioSb = null; video.muted = true; ensureFallbackAudio(); seekTo(currentMediaTime(), { forceFull: true })
       }
       return
     }
@@ -14541,65 +14144,39 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     resetMediaOutputs(atSecs)
     p.worker.postMessage({ cmd: 'seek', seq: p.seq, time: atSecs, videoStream: p.videoStream, audioStream: p.audioStream, subStream: p.subStream, useMse: false, useMseAudio: false, allowWebCodecs: p.allowWebCodecs })
   }
-  // An MSE decode or append failure never switches engines: the full codec pack is chosen at open only. Hardware
-  // WebCodecs downloads nothing, so it may take over; otherwise rebuild the SourceBuffer and resume at the next
-  // keyframe, at most MSE_RECOVER_MAX times per 30 s of playback, then stop with a clear error.
   function recoverMse (atSecs) {
     if (player !== p || !p.useMse) return
-    if (p.videoStream >= 0 && p.manifest?.webCodecs && p.webCodecsSupported) {
-      fallbackSw(atSecs)
-      return
-    }
+    if (p.videoStream >= 0 && p.manifest?.webCodecs && p.webCodecsSupported) { fallbackSw(atSecs); return }
     if (p.mseRecoverTries > 0 && Math.abs(atSecs - p.mseRecoverAt) > 30) p.mseRecoverTries = 0
     if (p.mseRecoverTries >= MSE_RECOVER_MAX) {
-      p.useMse = false
-      p.paused = true
-      p.playbackFailed = true
-      $('pPlayBtn').textContent = 'Play'
-      $('pMiniPlay').textContent = 'Play'
-      teardownMse()
-      syncWorkerClock(atSecs, false)
-      rampAndSuspendAudio(p)
+      p.useMse = false; p.paused = true; p.playbackFailed = true
+      $('pPlayBtn').textContent = $('pMiniPlay').textContent = 'Play'
+      teardownMse(); syncWorkerClock(atSecs, false); rampAndSuspendAudio(p)
       showStatus('Playback error: this video keeps failing to decode in this browser', true)
       $('pBadge').textContent = 'Can’t play this file'
       return
     }
-    // A repeat failure at or past the last resume point skips that keyframe; one before it (after a seek back) does not.
     const from = p.mseRecoverTries > 0 && atSecs >= p.mseRecoverAt - 0.05 ? Math.max(atSecs, p.mseRecoverAt + 0.05) : atSecs
     p.mseRecoverTries++
-    const kf = p.mseKeyframes.find(k => k >= from - 0.001)
-    const target = kf ?? from
-    p.mseRecoverAt = target
-    teardownMse()
+    const target = p.mseKeyframes.find(k => k >= from - 0.001) ?? from
+    p.mseRecoverAt = target; teardownMse()
     seekTo(target, { forceFull: true, snapKeyframe: true })
   }
   p.recoverMse = recoverMse
 
-  // Keyframe times of appended segments, ascending, so MSE recovery can resume at the next IDR.
   function noteMseKeyframe (pts) {
-    const kfs = p.mseKeyframes
-    const last = kfs.length > 0 ? kfs[kfs.length - 1] : -1
+    const kfs = p.mseKeyframes, last = kfs.length > 0 ? kfs[kfs.length - 1] : -1
     if (Math.abs(pts - last) < 0.001) return
     if (pts > last) kfs.push(pts)
-    else {
-      const at = kfs.findIndex(k => k >= pts)
-      if (Math.abs(kfs[at] - pts) >= 0.001) kfs.splice(at, 0, pts)
-    }
+    else { const at = kfs.findIndex(k => k >= pts); if (Math.abs(kfs[at] - pts) >= 0.001) kfs.splice(at, 0, pts) }
     if (kfs.length > 512) kfs.shift()
   }
 
   function teardownMse () {
-    p.sb = null
-    p.audioSb = null
-    p.ms = null
-    p.preOpenedMs = false
-    p.mseQueue.length = 0
+    p.sb = p.audioSb = p.ms = p.mseInFlightItem = p.mseAudioInFlightItem = null
+    p.preOpenedMs = false; p.mseQueue.length = 0
     if (p.mseAudioQueue) p.mseAudioQueue.length = 0
-    p.mseInFlightItem = null
-    p.mseAudioInFlightItem = null
-    video.pause()
-    video.removeAttribute('src')
-    video.load()
+    video.pause(); video.removeAttribute('src'); video.load()
     if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch {} p.msUrl = '' }
   }
 
@@ -14607,288 +14184,126 @@ function openPlayer (entry, at = 0, savedOnly = false) {
 
   function updateBadge () {
     if (!p.manifest) return
-    const vt = p.manifest.tracks.find(t => t.stream === p.videoStream)
-    const at = p.manifest.tracks.find(t => t.stream === p.audioStream)
+    const vt = p.manifest.tracks.find(t => t.stream === p.videoStream), at = p.manifest.tracks.find(t => t.stream === p.audioStream)
     const parts = [p.manifest.container]
-    if (vt) {
-      let tag = ' (WASM)'
-      if (p.useMse) {
-        tag = ' (MSE+WASM)'
-      } else if (p.usingWebCodecs) {
-        tag = ' (WebCodecs+WASM)'
-      } else if (getYuvGl()) {
-        tag = ' (WASM+GPU)'
-      }
-      parts.push(vt.codec + tag)
-    }
+    if (vt) parts.push(vt.codec + (p.useMse ? ' (MSE+WASM)' : p.usingWebCodecs ? ' (WebCodecs+WASM)' : getYuvGl() ? ' (WASM+GPU)' : ' (WASM)'))
     if (at) parts.push(at.codec)
     if (p.doviP5Failed) parts.push('Dolby Vision colours off')
     $('pBadge').textContent = parts.join(' \\u00b7 ')
   }
   p.updateBadge = updateBadge
 
-  worker.onerror = err => {
-    if (player !== p) return
-    showStatus('Worker error: ' + (err?.message || 'failed'), true)
+  const closeMsgMedia = m => { try { m.hwFrame?.close?.() } catch {} try { m.bitmap?.close?.() } catch {} }
+  const noteNetStats = m => {
+    if (typeof m.maxEvictCap === 'number' && m.maxEvictCap > 0) p.rustMaxEvictCap = m.maxEvictCap
+    if (typeof m.netBps === 'number' && m.netBps > 0) p.measuredNetBps = m.netBps
+    if (typeof m.srttMs === 'number' && m.srttMs > 0) p.measuredSrttMs = m.srttMs
   }
+  worker.onerror = err => { if (player === p) showStatus('Worker error: ' + (err?.message || 'failed'), true) }
   worker.onmessage = ev => {
     const m = ev.data || {}
     if (typeof m.wasmBytes === 'number' && m.wasmBytes > 0) lastWorkerWasmBytes = m.wasmBytes
     if (m.type === 'mem' && typeof m.wasm === 'number' && m.wasm > 0) lastWorkerWasmBytes = m.wasm
-    if (player !== p) {
-      try { m.hwFrame?.close?.() } catch (err) { void err }
-      try { m.bitmap?.close?.() } catch (err) { void err }
-      return
-    }
+    if (player !== p) { closeMsgMedia(m); return }
     if (m.type === 'warm') {
       workerWarm = true
       if (m.streamBlock) streamBlockBytes = m.streamBlock
       if (m.limits?.maxCacheBlocks > 0) maxCacheBlocks = m.limits.maxCacheBlocks
       return
     }
-    if (m.seq && m.seq !== p.seq) {
-      try { m.hwFrame?.close?.() } catch (err) { void err }
-      try { m.bitmap?.close?.() } catch (err) { void err }
-      return
-    }
-    if (m.type === 'stage') {
-      if (!p.primed && m.status) showStatus(m.status)
-      return
-    }
-    if (m.type === 'error') {
-      showStatus('Playback error: ' + m.error, true)
-      $('pBadge').textContent = 'Can’t play this file'
-      return
-    }
+    if (m.seq && m.seq !== p.seq) { closeMsgMedia(m); return }
+    if (m.type === 'stage') { if (!p.primed && m.status) showStatus(m.status); return }
+    if (m.type === 'error') { showStatus('Playback error: ' + m.error, true); $('pBadge').textContent = 'Can’t play this file'; return }
     if (m.type === 'manifest') {
       if (m.streamBlock) streamBlockBytes = m.streamBlock
       if (m.limits?.maxCacheBlocks > 0) maxCacheBlocks = m.limits.maxCacheBlocks
-      if (typeof m.netBps === 'number' && m.netBps > 0) p.measuredNetBps = m.netBps
-      if (typeof m.srttMs === 'number' && m.srttMs > 0) p.measuredSrttMs = m.srttMs
-      p.workerPrefetch = Boolean(m.workerPrefetch)
-      p.fileBlocks = Math.ceil(m.byteLength / streamBlockBytes)
-      const mf = m.manifest
-      p.manifest = mf
+      noteNetStats(m)
+      p.workerPrefetch = Boolean(m.workerPrefetch); p.fileBlocks = Math.ceil(m.byteLength / streamBlockBytes)
+      const mf = p.manifest = m.manifest
       p.duration = mf.duration || p.entry?.duration || 0
-      // Playback has started: a chaptered entry added from Discover YouTube asks for its storyboard now.
       if (playerChapters(p).length >= 2) loadEntryStoryboard(p, () => refreshChapterFrames(p))
-      if (p.duration > 0) {
-        const initClk = fmtClock(p.startAt) + ' / ' + fmtClock(p.duration)
-        $('pClock').textContent = initClk
-        $('pMiniClock').textContent = initClk
-      }
+      if (p.duration > 0) $('pClock').textContent = $('pMiniClock').textContent = fmtClock(p.startAt) + ' / ' + fmtClock(p.duration)
       if (!p.primed) showStatus('Starting playback…')
-      p.videoStream = mf.defaultVideo ?? -1
-      p.audioStream = mf.defaultAudio ?? -1
-      const subs = mf.tracks.filter(t => t.kind === 'subtitle')
-      const auds = mf.tracks.filter(t => t.kind === 'audio')
-      p.subStream = -1
-
+      p.videoStream = mf.defaultVideo ?? -1; p.audioStream = mf.defaultAudio ?? -1; p.subStream = -1
+      const subs = mf.tracks.filter(t => t.kind === 'subtitle'), auds = mf.tracks.filter(t => t.kind === 'audio')
+      const audLabels = trackLabels(auds, 'audio'), subLabels = trackLabels(subs, 'subtitle')
+      const mkOpt = (val, text, sel) => Object.assign(el('option', null, text), { value: String(val), selected: Boolean(sel) })
       const aSel = $('pAudioSel')
-      const audLabels = trackLabels(auds, 'audio')
-      const subLabels = trackLabels(subs, 'subtitle')
-      aSel.replaceChildren(...(auds.length ? auds.map((t, i) => {
-        const o = el('option', null, audLabels[i])
-        o.value = String(t.stream)
-        if (t.stream === p.audioStream) o.selected = true
-        return o
-      }) : [Object.assign(el('option', null, 'No Audio'), { value: '-1' })]))
-      aSel.disabled = auds.length <= 1
-      aSel.title = aSel.disabled ? 'This file has one audio track.' : 'Pick the audio track.'
-
+      aSel.replaceChildren(...(auds.length ? auds.map((t, i) => mkOpt(t.stream, audLabels[i], t.stream === p.audioStream)) : [mkOpt(-1, 'No Audio')]))
+      aSel.disabled = auds.length <= 1; aSel.title = aSel.disabled ? 'This file has one audio track.' : 'Pick the audio track.'
       const sSel = $('pSubSel')
-      const offOpt = el('option', null, 'Subtitles off'); offOpt.value = '-1'
-      sSel.replaceChildren(offOpt, ...subs.map((t, i) => {
-        const o = el('option', null, subLabels[i])
-        o.value = String(t.stream)
-        return o
-      }))
-      sSel.disabled = subs.length === 0
-      sSel.title = sSel.disabled ? 'This file has no subtitles.' : 'Pick subtitles.'
-
+      sSel.replaceChildren(mkOpt(-1, 'Subtitles off'), ...subs.map((t, i) => mkOpt(t.stream, subLabels[i])))
+      sSel.disabled = subs.length === 0; sSel.title = sSel.disabled ? 'This file has no subtitles.' : 'Pick subtitles.'
       p.webCodecsSupported = Boolean(m.webCodecsSupported)
       const MS = window.MediaSource || window.ManagedMediaSource
-      // A music file has no video track, so the fast path is gated on the manifest's own MIME type, not on a
-      // video stream: an audio-only manifest still plays through MSE, while a video one needs its video track.
       p.mseSupported = Boolean(mf.mseType && MS && MS.isTypeSupported(mf.mseType) && (p.videoStream >= 0 || mf.defaultAudio >= 0))
-      // Prefer MSE (<video>) first whenever supported so macOS/iOS promote directly to AVSampleBufferDisplayLayer
-      // (native BT.709/BT.1886 colors, 10-bit P010/HDR, zero per-frame JS copy). Fall back to WebCodecs -> WASM+GPU.
       p.useMse = Boolean(p.mseSupported)
       p.useMseAudio = Boolean(p.useMse && p.mseAudioSupported && p.audioStream >= 0)
       p.allowWebCodecs = Boolean(!p.useMse && p.videoStream >= 0 && p.webCodecsSupported)
       p.usingWebCodecs = p.allowWebCodecs
       if (!p.useMseAudio) ensureFallbackAudio()
-      if (p.useMse) {
-        setupMse(p.startAt)
-      } else {
-        video.style.display = 'none'
-        stopDoviP5(p)
-        if (p.msUrl) {
-          video.pause()
-          video.muted = true
-          video.removeAttribute('src')
-          video.load()
-          try { URL.revokeObjectURL(p.msUrl) } catch (err) { void err }
-          p.ms = null
-          p.msUrl = ''
-          p.preOpenedMs = false
-        }
-        glCanvas.style.display = Boolean(getYuvGl()) ? 'block' : 'none'
-        canvas.style.display = 'none'
+      if (p.useMse) { setupMse(p.startAt) } else {
+        video.style.display = 'none'; stopDoviP5(p)
+        if (p.msUrl) { video.pause(); video.muted = true; video.removeAttribute('src'); video.load(); try { URL.revokeObjectURL(p.msUrl) } catch {} p.ms = null; p.msUrl = ''; p.preOpenedMs = false }
+        glCanvas.style.display = Boolean(getYuvGl()) ? 'block' : 'none'; canvas.style.display = 'none'
       }
-      syncFrameTimer()
-      updateBadge()
-      if (p.startAt > 0) {
-        for (const ctl of p.prefetchInFlight.values()) { try { ctl.abort() } catch {} }
-        p.prefetchInFlight.clear()
-        p.prefetchDone.clear()
-        p.lastReadBlock = -1
-      } else {
-        // probeStream already cached block 0 without HTTP/1.1 socket contention; now stream blocks 1..N ahead while start runs.
-        p.prefetchDone.add(0)
-        p.lastReadBlock = 1
-        if (!p.workerPrefetch) pumpPrefetch(p)
-      }
+      syncFrameTimer(); updateBadge()
+      if (p.startAt > 0) { abortPrefetch(p); p.prefetchDone.clear(); p.lastReadBlock = -1 }
+      else { p.prefetchDone.add(0); p.lastReadBlock = 1; if (!p.workerPrefetch) pumpPrefetch(p) }
       const fullPack = startNeedsFullPack(mf, p)
-      const autoMatched = Boolean(
-        m.autoStarted &&
-        Math.abs((m.autoStarted.time || 0) - (p.startAt || 0)) < 0.01 &&
-        m.autoStarted.videoStream === p.videoStream &&
-        m.autoStarted.audioStream === p.audioStream &&
-        m.autoStarted.subStream === p.subStream &&
-        Boolean(m.autoStarted.useMse) === Boolean(p.useMse) &&
-        Boolean(m.autoStarted.useMseAudio) === Boolean(p.useMseAudio)
-      ) && !fullPack
-      if (!autoMatched) {
-        worker.postMessage({ cmd: 'start', seq: p.seq, time: p.startAt, videoStream: p.videoStream, audioStream: p.audioStream, subStream: p.subStream, useMse: p.useMse, useMseAudio: p.useMseAudio, allowWebCodecs: p.allowWebCodecs, ...(fullPack ? { fullPack: true } : {}) })
-      }
+      const autoMatched = Boolean(m.autoStarted && Math.abs((m.autoStarted.time || 0) - (p.startAt || 0)) < 0.01 &&
+        m.autoStarted.videoStream === p.videoStream && m.autoStarted.audioStream === p.audioStream && m.autoStarted.subStream === p.subStream &&
+        Boolean(m.autoStarted.useMse) === Boolean(p.useMse) && Boolean(m.autoStarted.useMseAudio) === Boolean(p.useMseAudio)) && !fullPack
+      if (!autoMatched) worker.postMessage({ cmd: 'start', seq: p.seq, time: p.startAt, videoStream: p.videoStream, audioStream: p.audioStream, subStream: p.subStream, useMse: p.useMse, useMseAudio: p.useMseAudio, allowWebCodecs: p.allowWebCodecs, ...(fullPack ? { fullPack: true } : {}) })
     } else if (m.type === 'webCodecsError') {
-      p.webCodecsSupported = false
-      p.allowWebCodecs = false
-      p.usingWebCodecs = false
-      p.useMse = Boolean(p.mseSupported)
-      p.useMseAudio = Boolean(p.useMse && p.mseAudioSupported && p.audioStream >= 0)
-      updateBadge()
-      seekTo(currentMediaTime(), { forceFull: true })
+      p.webCodecsSupported = p.allowWebCodecs = p.usingWebCodecs = false
+      p.useMse = Boolean(p.mseSupported); p.useMseAudio = Boolean(p.useMse && p.mseAudioSupported && p.audioStream >= 0)
+      updateBadge(); seekTo(currentMediaTime(), { forceFull: true })
     } else if (m.type === 'doviP5') {
       tellDoviP5Failure(p)
-      if (!p.doviP5 && !p.doviP5Failed) {
-        try {
-          p.doviP5 = createDoviP5(video, err => { if (player === p) failDoviP5(p, err) })
-        } catch (err) {
-          failDoviP5(p, err)
-        }
-      }
-      p.doviP5AwaitParams = false
-      p.doviP5?.ingest(m.buf)
+      if (!p.doviP5 && !p.doviP5Failed) { try { p.doviP5 = createDoviP5(video, err => { if (player === p) failDoviP5(p, err) }) } catch (err) { failDoviP5(p, err) } }
+      p.doviP5AwaitParams = false; p.doviP5?.ingest(m.buf)
     } else if (m.type === 'mseInit' || m.type === 'mseSeg') {
-      if (m.type === 'mseInit') {
-        p.mseInitSentStream = p.videoStream
-        // The worker sends Dolby Vision parameters before every profile 5 segment; a segment without them after a
-        // new init means the stream is not profile 5.
-        p.doviP5AwaitParams = true
-      } else if (p.doviP5AwaitParams) {
-        p.doviP5AwaitParams = false
-        stopDoviP5(p)
-      }
-      if (m.type === 'mseSeg') {
-        if (typeof m.keyPts === 'number' && Number.isFinite(m.keyPts)) noteMseKeyframe(m.keyPts)
-        if (typeof m.maxEvictCap === 'number' && m.maxEvictCap > 0) p.rustMaxEvictCap = m.maxEvictCap
-        if (typeof m.netBps === 'number' && m.netBps > 0) p.measuredNetBps = m.netBps
-        if (typeof m.srttMs === 'number' && m.srttMs > 0) p.measuredSrttMs = m.srttMs
-      }
-      let segByteLen = 0
-      if (typeof m.byteLen === 'number') segByteLen = m.byteLen
-      else if (m.buf) segByteLen = m.buf.byteLength
-      p.mseQueue.push({
-        type: m.type,
-        seq: m.seq || p.seq,
-        start: typeof m.start === 'number' ? m.start : null,
-        end: typeof m.end === 'number' ? m.end : null,
-        buf: m.buf,
-        byteLen: segByteLen,
-        retries: 0
-      })
+      if (m.type === 'mseInit') { p.mseInitSentStream = p.videoStream; p.doviP5AwaitParams = true }
+      else if (p.doviP5AwaitParams) { p.doviP5AwaitParams = false; stopDoviP5(p) }
+      if (m.type === 'mseSeg') { if (typeof m.keyPts === 'number' && Number.isFinite(m.keyPts)) noteMseKeyframe(m.keyPts); noteNetStats(m) }
+      p.mseQueue.push({ type: m.type, seq: m.seq || p.seq, start: typeof m.start === 'number' ? m.start : null, end: typeof m.end === 'number' ? m.end : null, buf: m.buf, byteLen: typeof m.byteLen === 'number' ? m.byteLen : (m.buf?.byteLength || 0), retries: 0 })
       drainMseQueue()
     } else if (m.type === 'mseAudioInit' || m.type === 'mseAudioSeg') {
-      p.mseAudioQueue.push({
-        type: m.type,
-        seq: m.seq || p.seq,
-        start: typeof m.start === 'number' ? m.start : null,
-        end: typeof m.end === 'number' ? m.end : null,
-        buf: m.buf
-      })
+      p.mseAudioQueue.push({ type: m.type, seq: m.seq || p.seq, start: typeof m.start === 'number' ? m.start : null, end: typeof m.end === 'number' ? m.end : null, buf: m.buf })
       drainMseAudioQueue()
     } else if (m.type === 'mseCtrl') {
-      if (typeof m.maxEvictCap === 'number' && m.maxEvictCap > 0) p.rustMaxEvictCap = m.maxEvictCap
-      if (typeof m.netBps === 'number' && m.netBps > 0) p.measuredNetBps = m.netBps
-      if (typeof m.srttMs === 'number' && m.srttMs > 0) p.measuredSrttMs = m.srttMs
-      if (m.exitRebuffer && p.rebuffering) {
-        const needSec = computeRebufferExitSec(p)
-        const ahead = mseBufferedAhead(p.freeBaseMedia)
-        if (p.eof || ahead >= needSec) applyRebufferExit(m.snapTo)
-      }
-      if (m.evictTo > 0 && p.useMse) {
-        if (!applyMseEvict(m.evictTo)) p.pendingEvictTo = m.evictTo
-      }
-      if (p.useMse && !p.useMseAudio && p.primed && !p.paused && !p.rebuffering && !video.seeking) {
-        // enforceMseAvSync is the sole owner of playbackRate nudging (preventing dual-controller
-        // 1.05 <-> 1.00 ping-ponging); mseCtrl only performs catastrophic hard-sync snaps when
-        // the target has >=0.50 s buffered ahead so it never seeks into HAVE_METADATA (rs=1).
-        if (m.snapTo >= 0 && Math.abs(video.currentTime - m.snapTo) > 1.2 && mseBufferedAhead(m.snapTo) >= 0.5) {
-          p.drainMseQueue?.()
-          p.lastHardSync = performance.now()
-          p.lastMseTime = m.snapTo
-          p.lastMseAdvanceWall = p.lastHardSync
-          try { video.currentTime = m.snapTo } catch {}
-          if (video.paused) video.play().catch(() => {})
-        }
+      noteNetStats(m)
+      if (m.exitRebuffer && p.rebuffering && (p.eof || mseBufferedAhead(p.freeBaseMedia) >= computeRebufferExitSec(p))) applyRebufferExit(m.snapTo)
+      if (m.evictTo > 0 && p.useMse && !applyMseEvict(m.evictTo)) p.pendingEvictTo = m.evictTo
+      if (p.useMse && !p.useMseAudio && p.primed && !p.paused && !p.rebuffering && !video.seeking && m.snapTo >= 0 && Math.abs(video.currentTime - m.snapTo) > 1.2 && mseBufferedAhead(m.snapTo) >= 0.5) {
+        p.drainMseQueue?.(); p.lastHardSync = p.lastMseAdvanceWall = performance.now(); p.lastMseTime = m.snapTo
+        try { video.currentTime = m.snapTo } catch {}
+        if (video.paused) video.play().catch(() => {})
       }
     } else if (m.type === 'returnCtrl') {
       p.returnSyncPending = false
       if (p.paused || !p.primed || p.seeking) return
-      if (m.mode === 1) {
-        p.pendingReturnSnap = true
-      } else if (m.mode === 2) {
-        p.pendingReturnSnap = false
-        try { video.currentTime = m.target } catch {}
-        p.lastMseTime = m.target
-        p.lastHardSync = performance.now()
-      } else if (m.mode === 3) {
+      if (m.mode === 1) p.pendingReturnSnap = true
+      else if (m.mode === 2) { p.pendingReturnSnap = false; try { video.currentTime = m.target } catch {} p.lastMseTime = m.target; p.lastHardSync = performance.now() }
+      else if (m.mode === 3) {
         p.pendingReturnSnap = false
         if (p.useMse) {
           const pf = performance.now()
-          if (p.mseQueue.length > 0 || p.sb?.updating || mseBufferedAhead(m.target) > 0.05) {
-            p.pendingReturnSnap = true
-          } else if ((pf - (p.lastReturnSeekWall || 0)) > 8000) {
-            p.lastReturnSeekWall = pf
-            seekTo(m.target, { forceFull: true })
-          }
-        } else {
-          seekTo(m.target, { forceFull: true })
-        }
+          if (p.mseQueue.length > 0 || p.sb?.updating || mseBufferedAhead(m.target) > 0.05) p.pendingReturnSnap = true
+          else if ((pf - (p.lastReturnSeekWall || 0)) > 8000) { p.lastReturnSeekWall = pf; seekTo(m.target, { forceFull: true }) }
+        } else seekTo(m.target, { forceFull: true })
       } else {
         p.pendingReturnSnap = false
-        if (p.useMse) {
-          p.lastMseTime = m.target
-          p.lastHardSync = performance.now()
-        } else {
-          p.lastDrawWall = performance.now()
-          p.lastSwPts = null
-        }
+        if (p.useMse) { p.lastMseTime = m.target; p.lastHardSync = performance.now() }
+        else { p.lastDrawWall = performance.now(); p.lastSwPts = null }
       }
     } else if (m.type === 'videoPrimed') {
-      p.workerGlPrimed = true
-      p.usingWebCodecs = Boolean(m.hw)
+      p.workerGlPrimed = true; p.usingWebCodecs = Boolean(m.hw)
       if (!p.useMse) { glCanvas.style.display = 'block'; canvas.style.display = 'none' }
-      updateBadge()
-      tryPrime()
+      updateBadge(); tryPrime()
     } else if (m.type === 'videoFrame') {
-      if (m.hwFrame && !p.usingWebCodecs) {
-        p.usingWebCodecs = true
-        updateBadge()
-      }
-      // Worker MAX_WC_ACTIVE paces future frames; here only trim already-past-due frames when hidden, and keep PTS sorted across B-frames.
+      if (m.hwFrame && !p.usingWebCodecs) { p.usingWebCodecs = true; updateBadge() }
       if (effectiveHidden() && p.swFrames.length >= (m.hwFrame ? 6 : 72)) {
         const now = currentMediaTime()
         while (p.swFrames.length > 0 && p.swFrames[0].pts <= now) releaseFrame(p.swFrames.shift())
@@ -14899,85 +14314,50 @@ function openPlayer (entry, at = 0, savedOnly = false) {
       if (p.drawnFrames === 0) drawSwFrame(p.swFrames[0])
       tryPrime()
     } else if (m.type === 'audioChunk' && m.samples > 0) {
-      if (p.useMseAudio) {
-        recycleAudioBuf(m)
-      } else {
+      if (p.useMseAudio) recycleAudioBuf(m)
+      else {
         ensureFallbackAudio()
-        if (!p.primed || p.primingAudioFlush || p.audioResuming || p.pendingAudio.length > 0) {
-          p.pendingAudio.push(m)
-          if (!p.primed) tryPrime()
-        } else {
-          scheduleAudioChunk(m)
-          if (p.rebuffering) maybeExitRebuffer()
-        }
+        if (!p.primed || p.primingAudioFlush || p.audioResuming || p.pendingAudio.length > 0) { p.pendingAudio.push(m); if (!p.primed) tryPrime() }
+        else { scheduleAudioChunk(m); if (p.rebuffering) maybeExitRebuffer() }
       }
     } else if (m.type === 'subText') {
       p.subCues.push({ kind: 'text', start: m.start, end: m.end, text: m.text })
     } else if (m.type === 'subBitmap') {
-      const now = currentMediaTime()
-      pruneExpiredSubCues(p, now)
+      const now = currentMediaTime(); pruneExpiredSubCues(p, now)
       const clearPts = typeof m.start === 'number' ? m.start : m.pts
       const isClear = !(m.w > 0 && m.h > 0) || (!m.bitmap && (!m.buf || m.buf.byteLength === 0))
-      if (isClear) {
-        try { m.bitmap?.close?.() } catch (err) { void err }
-        applyPgsClearCue(p, clearPts, now)
-        return
-      }
-      if (effectiveHidden() || (typeof m.end === 'number' && m.end < now - 2)) {
-        try { m.bitmap?.close?.() } catch (err) { void err }
-        return
-      }
-      if (m.bitmap) {
-        const cue = { kind: 'bitmap', start: m.start, end: m.end, x: m.x, y: m.y, w: m.w, h: m.h, cw: m.cw, ch: m.ch, buf: null, bitmap: m.bitmap, closed: false }
-        p.subCues.push(cue)
-        pruneExpiredSubCues(p, now)
-        return
-      }
-      if (!m.normalized) normalizeBitmapSubRgba(m.buf, (m.end || 0) - (m.start || 0))
-      const cue = { kind: 'bitmap', start: m.start, end: m.end, x: m.x, y: m.y, w: m.w, h: m.h, cw: m.cw, ch: m.ch, buf: m.buf, bitmap: null, closed: false }
-      if (m.w > 0 && m.h > 0 && m.buf && typeof createImageBitmap === 'function' && typeof ImageData === 'function') {
+      if (isClear) { closeMsgMedia(m); applyPgsClearCue(p, clearPts, now); return }
+      if (effectiveHidden() || (typeof m.end === 'number' && m.end < now - 2)) { closeMsgMedia(m); return }
+      if (!m.bitmap && !m.normalized) normalizeBitmapSubRgba(m.buf, (m.end || 0) - (m.start || 0))
+      const cue = { kind: 'bitmap', start: m.start, end: m.end, x: m.x, y: m.y, w: m.w, h: m.h, cw: m.cw, ch: m.ch, buf: m.bitmap ? null : m.buf, bitmap: m.bitmap || null, closed: false }
+      if (!m.bitmap && m.w > 0 && m.h > 0 && m.buf && typeof createImageBitmap === 'function' && typeof ImageData === 'function') {
         try {
           createImageBitmap(new ImageData(new Uint8ClampedArray(m.buf), m.w, m.h)).then(bmp => {
-            if (cue.closed || player !== p) { try { bmp.close() } catch (err) { void err } return }
-            cue.bitmap = bmp
-            cue.buf = null
+            if (cue.closed || player !== p) { try { bmp.close() } catch {} return }
+            cue.bitmap = bmp; cue.buf = null
           }).catch(() => {})
-        } catch (err) { void err }
+        } catch {}
       }
-      p.subCues.push(cue)
-      pruneExpiredSubCues(p, now)
+      p.subCues.push(cue); pruneExpiredSubCues(p, now)
     } else if (m.type === 'subNeedsFull') {
-      // The engine is fixed at open; this subtitle codec is not in it, so keep playing without subtitles.
-      p.subStream = -1
-      $('pSubSel').value = '-1'
-      showStatus('These subtitles cannot play here')
+      p.subStream = -1; $('pSubSel').value = '-1'; showStatus('These subtitles cannot play here')
     } else if (m.type === 'trackNeedsFull') {
-      // A track picked mid-stream needs a codec the engine chosen at open lacks: go back to the tracks that played.
-      const back = p.trackRevert
-      p.trackRevert = null
+      const back = p.trackRevert; p.trackRevert = null
       if (back && (back.audioStream !== p.audioStream || back.subStream !== p.subStream)) {
         const audioChanged = back.audioStream !== p.audioStream
-        p.audioStream = back.audioStream
-        p.subStream = back.subStream
+        p.audioStream = back.audioStream; p.subStream = back.subStream
         p.useMseAudio = Boolean(p.useMse && p.mseAudioSupported && p.audioStream >= 0)
-        $('pAudioSel').value = String(p.audioStream)
-        $('pSubSel').value = String(p.subStream)
+        $('pAudioSel').value = String(p.audioStream); $('pSubSel').value = String(p.subStream)
         seekTo(currentMediaTime(), { forceFull: true })
         showStatus(audioChanged ? 'This audio track can’t play here' : 'These subtitles cannot play here')
-      } else {
-        showStatus('Playback error: this video needs a codec the player did not load', true)
-        $('pBadge').textContent = 'Can’t play this file'
-      }
+      } else { showStatus('Playback error: this video needs a codec the player did not load', true); $('pBadge').textContent = 'Can’t play this file' }
     } else if (m.type === 'subReady') {
-      p.lastSubReadyAt = performance.now()
-      p.subBackfillPending = Boolean(m.backfillPending)
+      p.lastSubReadyAt = performance.now(); p.subBackfillPending = Boolean(m.backfillPending)
     } else if (m.type === 'readBlock') {
       p.lastReadBlock = m.block
       if (typeof m.endBlock === 'number') p.prefetchEndBlock = m.endBlock
       if (typeof m.evictBefore === 'number') p.prefetchEvictBefore = m.evictBefore
       if (typeof m.maxInFlight === 'number' && m.maxInFlight > 0) p.prefetchMaxInFlight = m.maxInFlight
-      // When force is true, the Worker's own sync XHR is already fetching m.block to blockEnd;
-      // mark m.block done here so pumpPrefetch puts full P2P bandwidth onto m.block + 1..N instead of duplicating it.
       if (m.force && !p.prefetchInFlight.has(m.block)) p.prefetchDone.add(m.block)
       if (!p.workerPrefetch) pumpPrefetch(p)
     } else if (m.type === 'cacheEvict') {
@@ -14985,18 +14365,10 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     } else if (m.type === 'videoCrop') {
       p.videoCrop = m.full ? null : { x: m.left, y: m.top, w: m.right - m.left, h: m.bottom - m.top, cw: m.w, ch: m.h }
     } else if (m.type === 'flushed') {
-      if (typeof m.time === 'number' && Number.isFinite(m.time) && Math.abs(m.time - p.mseStartAt) > 0.05) {
-        p.mseStartAt = m.time
-        p.freeBaseMedia = m.time
-        p.audioBaseMedia = m.time
-      }
-      // Only clear Seeking… if already primed; otherwise tryPrime() clears it once target audio+video land.
+      if (typeof m.time === 'number' && Number.isFinite(m.time) && Math.abs(m.time - p.mseStartAt) > 0.05) p.mseStartAt = p.freeBaseMedia = p.audioBaseMedia = m.time
       if (player === p && p.primed) $('pStatus').style.display = 'none'
     } else if (m.type === 'eof') {
-      p.eof = true
-      finalizeMsePrimeIfReady()
-      maybeExitRebuffer()
-      tryPrime()
+      p.eof = true; finalizeMsePrimeIfReady(); maybeExitRebuffer(); tryPrime()
     }
   }
 
@@ -15052,100 +14424,60 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     p.lastDrawWall = performance.now()
     if (isResumeClearedStatus($('pStatus').textContent)) hideStatus()
     const r = (f.yuv || f.hwFrame) ? getYuvGl() : false
-    if (f.hwFrame) {
-      const fw = f.w || f.hwFrame.displayWidth || f.hwFrame.codedWidth || 0
-      const fh = f.h || f.hwFrame.displayHeight || f.hwFrame.codedHeight || 0
-      if (fw <= 0 || fh <= 0) return
-      const crop = p.videoCrop && p.videoCrop.w > 0 && p.videoCrop.cw === fw && p.videoCrop.ch === fh ? p.videoCrop : null
-      const ow = crop ? crop.w : fw, oh = crop ? crop.h : fh
-      if (r) {
-        if (glCanvas.style.display !== 'block') { glCanvas.style.display = 'block'; canvas.style.display = 'none' }
-        const { gl } = r
-        const framePrim = f.hwFrame.colorSpace?.primaries || p.manifest?.videoColor?.primaries || ''
-        const targetCs = (framePrim === 'bt2020' || framePrim === 'smpte432') ? 'display-p3' : 'srgb'
-        if (r.cs !== targetCs) {
-          r.cs = targetCs
-          try {
-            if ('drawingBufferColorSpace' in gl) gl.drawingBufferColorSpace = targetCs
-            if ('unpackColorSpace' in gl) gl.unpackColorSpace = targetCs
-          } catch {}
-        }
-        if (r.w !== ow || r.h !== oh) {
-          r.w = ow; r.h = oh
-          glCanvas.width = ow; glCanvas.height = oh
-          gl.viewport(0, 0, ow, oh)
-        }
-        if (r.mode !== 1) { r.mode = 1; gl.uniform1i(r.modeLoc, 1) }
-        gl.uniform4f(r.cropLoc, crop ? crop.x / fw : 0, crop ? crop.y / fh : 0,
-          crop ? (crop.x + crop.w) / fw : 1, crop ? (crop.y + crop.h) / fh : 1)
-        gl.activeTexture(gl.TEXTURE0)
-        gl.bindTexture(gl.TEXTURE_2D, r.texY)
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, f.hwFrame)
-        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
-      } else {
-        if (canvas.style.display !== 'block') { canvas.style.display = 'block'; glCanvas.style.display = 'none' }
-        if (canvas.width !== ow || canvas.height !== oh) { canvas.width = ow; canvas.height = oh }
-        ctx2d.drawImage(f.hwFrame, crop ? crop.x : 0, crop ? crop.y : 0, ow, oh, 0, 0, ow, oh)
-      }
-      p.drawnFrames++
-      return
-    }
-    const crop = p.videoCrop && p.videoCrop.w > 0 && p.videoCrop.cw === f.w && p.videoCrop.ch === f.h ? p.videoCrop : null
-    const ow = crop ? crop.w : f.w, oh = crop ? crop.h : f.h
+    const fw = f.hwFrame ? (f.w || f.hwFrame.displayWidth || f.hwFrame.codedWidth || 0) : f.w
+    const fh = f.hwFrame ? (f.h || f.hwFrame.displayHeight || f.hwFrame.codedHeight || 0) : f.h
+    if (f.hwFrame && (fw <= 0 || fh <= 0)) return
+    const crop = p.videoCrop && p.videoCrop.w > 0 && p.videoCrop.cw === fw && p.videoCrop.ch === fh ? p.videoCrop : null
+    const ow = crop ? crop.w : fw, oh = crop ? crop.h : fh
     if (r) {
       if (glCanvas.style.display !== 'block') { glCanvas.style.display = 'block'; canvas.style.display = 'none' }
       const { gl } = r
-      if (r.cs !== 'srgb') {
-        r.cs = 'srgb'
+      const framePrim = f.hwFrame ? (f.hwFrame.colorSpace?.primaries || p.manifest?.videoColor?.primaries || '') : ''
+      const targetCs = (framePrim === 'bt2020' || framePrim === 'smpte432') ? 'display-p3' : 'srgb'
+      if (r.cs !== targetCs) {
+        r.cs = targetCs
         try {
-          if ('drawingBufferColorSpace' in gl) gl.drawingBufferColorSpace = 'srgb'
-          if ('unpackColorSpace' in gl) gl.unpackColorSpace = 'srgb'
+          if ('drawingBufferColorSpace' in gl) gl.drawingBufferColorSpace = targetCs
+          if ('unpackColorSpace' in gl) gl.unpackColorSpace = targetCs
         } catch {}
       }
-      const modeChanged = r.mode !== 0
-      if (modeChanged) { r.mode = 0; gl.uniform1i(r.modeLoc, 0) }
-      const nextMat = typeof f.matrix === 'number' ? f.matrix : (p.manifest?.videoColor?.matrix || 0)
-      const nextFull = (typeof f.full === 'boolean' ? f.full : Boolean(p.manifest?.videoColor?.fullRange)) ? 1 : 0
-      if (r.matrix !== nextMat) { r.matrix = nextMat; gl.uniform1i(r.matrixLoc, nextMat) }
-      if (r.full !== nextFull) { r.full = nextFull; gl.uniform1i(r.fullLoc, nextFull) }
-      const cw = (f.w + 1) >> 1, ch = (f.h + 1) >> 1
-      const u8 = new Uint8Array(f.buf, 0, f.byteLen || f.buf.byteLength)
-      const yLen = f.w * f.h, cLen = cw * ch
-      const ySub = u8.subarray(0, yLen)
-      const uSub = u8.subarray(yLen, yLen + cLen)
-      const vSub = u8.subarray(yLen + cLen, yLen + cLen * 2)
+      const nextMode = f.hwFrame ? 1 : 0, modeChanged = r.mode !== nextMode
+      if (modeChanged) { r.mode = nextMode; gl.uniform1i(r.modeLoc, nextMode) }
       const resized = (r.w !== ow || r.h !== oh) || modeChanged
-      if (r.w !== ow || r.h !== oh) {
-        r.w = ow; r.h = oh
-        glCanvas.width = ow; glCanvas.height = oh
-        gl.viewport(0, 0, ow, oh)
+      if (r.w !== ow || r.h !== oh) { r.w = ow; r.h = oh; glCanvas.width = ow; glCanvas.height = oh; gl.viewport(0, 0, ow, oh) }
+      gl.uniform4f(r.cropLoc, crop ? crop.x / fw : 0, crop ? crop.y / fh : 0, crop ? (crop.x + crop.w) / fw : 1, crop ? (crop.y + crop.h) / fh : 1)
+      if (f.hwFrame) {
+        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, r.texY)
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, f.hwFrame)
+      } else {
+        const nextMat = typeof f.matrix === 'number' ? f.matrix : (p.manifest?.videoColor?.matrix || 0)
+        const nextFull = (typeof f.full === 'boolean' ? f.full : Boolean(p.manifest?.videoColor?.fullRange)) ? 1 : 0
+        if (r.matrix !== nextMat) { r.matrix = nextMat; gl.uniform1i(r.matrixLoc, nextMat) }
+        if (r.full !== nextFull) { r.full = nextFull; gl.uniform1i(r.fullLoc, nextFull) }
+        const cw = (f.w + 1) >> 1, ch = (f.h + 1) >> 1, u8 = new Uint8Array(f.buf, 0, f.byteLen || f.buf.byteLength)
+        const yLen = f.w * f.h, cLen = cw * ch, intFmt = r.texInternalFmt ?? gl.LUMINANCE, fmt = r.texFmt ?? gl.LUMINANCE
+        const up = (unit, tex, tw, th, data) => {
+          gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex)
+          if (resized) gl.texImage2D(gl.TEXTURE_2D, 0, intFmt, tw, th, 0, fmt, gl.UNSIGNED_BYTE, data)
+          else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, tw, th, fmt, gl.UNSIGNED_BYTE, data)
+        }
+        up(0, r.texY, f.w, f.h, u8.subarray(0, yLen))
+        up(1, r.texU, cw, ch, u8.subarray(yLen, yLen + cLen))
+        up(2, r.texV, cw, ch, u8.subarray(yLen + cLen, yLen + cLen * 2))
       }
-      const u0 = crop ? crop.x / f.w : 0, u1 = crop ? (crop.x + crop.w) / f.w : 1
-      const v0 = crop ? crop.y / f.h : 0, v1 = crop ? (crop.y + crop.h) / f.h : 1
-      gl.uniform4f(r.cropLoc, u0, v0, u1, v1)
-      const up = (unit, tex, tw, th, data) => {
-        gl.activeTexture(gl.TEXTURE0 + unit)
-        gl.bindTexture(gl.TEXTURE_2D, tex)
-        const intFmt = r.texInternalFmt ?? gl.LUMINANCE
-        const fmt = r.texFmt ?? gl.LUMINANCE
-        if (resized) gl.texImage2D(gl.TEXTURE_2D, 0, intFmt, tw, th, 0, fmt, gl.UNSIGNED_BYTE, data)
-        else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, tw, th, fmt, gl.UNSIGNED_BYTE, data)
-      }
-      up(0, r.texY, f.w, f.h, ySub)
-      up(1, r.texU, cw, ch, uSub)
-      up(2, r.texV, cw, ch, vSub)
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
       p.drawnFrames++
       return
     }
     if (canvas.style.display !== 'block') { canvas.style.display = 'block'; glCanvas.style.display = 'none' }
-    if (canvas.width !== f.w || canvas.height !== f.h || !p.imgData) {
-      canvas.width = f.w
-      canvas.height = f.h
-      p.imgData = ctx2d.createImageData(f.w, f.h)
+    if (f.hwFrame) {
+      if (canvas.width !== ow || canvas.height !== oh) { canvas.width = ow; canvas.height = oh }
+      ctx2d.drawImage(f.hwFrame, crop ? crop.x : 0, crop ? crop.y : 0, ow, oh, 0, 0, ow, oh)
+    } else {
+      if (canvas.width !== f.w || canvas.height !== f.h || !p.imgData) { canvas.width = f.w; canvas.height = f.h; p.imgData = ctx2d.createImageData(f.w, f.h) }
+      p.imgData.data.set(new Uint8ClampedArray(f.buf, 0, f.w * f.h * 4))
+      ctx2d.putImageData(p.imgData, 0, 0)
     }
-    p.imgData.data.set(new Uint8ClampedArray(f.buf, 0, f.w * f.h * 4))
-    ctx2d.putImageData(p.imgData, 0, 0)
     p.drawnFrames++
   }
   function tick () {
@@ -15154,262 +14486,145 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     if (!p.primed) tryPrime()
     let now = currentMediaTime()
     const pf = performance.now()
-    // The demuxer has delivered everything: stop at the end instead of letting the free clock run past it.
-    if (p.eof && p.primed && !p.paused) {
-      const drained = p.audioNodes.length === 0 && p.swFrames.length === 0
-      if (p.duration > 0 ? now >= p.duration - 0.25 : drained) {
-        now = p.duration > 0 ? p.duration : now
-        p.paused = true
-        p.ended = true
-        p.freeBaseMedia = now
-        rampAndSuspendAudio(p)
-        if (p.useMse) video.pause()
-        syncWorkerClock(now, false)
-        $('pPlayBtn').textContent = 'Replay'
-        $('pMiniPlay').textContent = 'Replay'
-        hideSkipPrompt()
-        hideStatus()
-        showPlayerChrome()
-        const next = nextQueuedVideo()
-        if (next) startVideoAutoAdvance(p, next.title || 'Next episode')
-      }
+    if (p.eof && p.primed && !p.paused && (p.duration > 0 ? now >= p.duration - 0.25 : (p.audioNodes.length === 0 && p.swFrames.length === 0))) {
+      now = p.duration > 0 ? p.duration : now
+      p.paused = p.ended = true; p.freeBaseMedia = now
+      rampAndSuspendAudio(p)
+      if (p.useMse) video.pause()
+      syncWorkerClock(now, false)
+      $('pPlayBtn').textContent = $('pMiniPlay').textContent = 'Replay'
+      hideSkipPrompt(); hideStatus(); showPlayerChrome()
+      const next = nextQueuedVideo()
+      if (next) startVideoAutoAdvance(p, next.title || 'Next episode')
     }
-
-    if (p.rebuffering && pf - (p.lastRebufCheckWall || 0) >= 100) {
-      p.lastRebufCheckWall = pf
-      maybeExitRebuffer()
-    }
+    if (p.rebuffering && pf - (p.lastRebufCheckWall || 0) >= 100) { p.lastRebufCheckWall = pf; maybeExitRebuffer() }
     if (p.primed && p.useMse && p.mseReady && !p.paused && !p.rebuffering) {
       const vt = video.currentTime
       if (vt > p.lastMseTime) {
         const dt = Math.min(1.0, vt - p.lastMseTime)
         p.consumedVideoSec += dt
         if (p.useMseAudio) p.consumedAudioSec += dt
-        p.lastMseTime = vt
-        p.lastMseAdvanceWall = pf
-        if (p.rebufStreak > 0 && p.rebufLastExitWall > 0 && (pf - p.rebufLastExitWall) >= 30000) {
-          p.rebufStreak = 0
-        }
-        if (!video.seeking && video.readyState >= 2 && domStatus.textContent === 'Buffering…') {
-          domStatus.style.display = 'none'
-        }
+        p.lastMseTime = vt; p.lastMseAdvanceWall = pf
+        if (p.rebufStreak > 0 && p.rebufLastExitWall > 0 && (pf - p.rebufLastExitWall) >= 30000) p.rebufStreak = 0
+        if (!video.seeking && video.readyState >= 2 && domStatus.textContent === 'Buffering…') domStatus.style.display = 'none'
       }
-    } else if (p.primed && !p.useMse && p.swFrames.length > 0 && !p.paused) {
-      stepCanvasFrames(now, true)
-    }
+    } else if (p.primed && !p.useMse && p.swFrames.length > 0 && !p.paused) stepCanvasFrames(now, true)
     let activeBmp = null
     if (p.subCues.length > 0) {
       pruneExpiredSubCues(p, now)
       let activeTexts = null
-      for (let i = 0; i < p.subCues.length; i++) {
-        const c = p.subCues[i]
+      for (const c of p.subCues) {
         if (now >= c.start && now <= c.end) {
-          if (c.kind === 'text') {
-            if (!activeTexts) activeTexts = [c.text]
-            else activeTexts.push(c.text)
-          } else {
-            activeBmp = c
-          }
+          if (c.kind === 'text') (activeTexts || (activeTexts = [])).push(c.text)
+          else activeBmp = c
         }
       }
       const joined = activeTexts ? activeTexts.join('\\n') : ''
       if (domSubText.textContent !== joined) domSubText.textContent = joined
-    } else if (domSubText.textContent) {
-      domSubText.textContent = ''
-    }
+    } else if (domSubText.textContent) domSubText.textContent = ''
     if (activeBmp !== p.lastSubBmp) {
       p.lastSubBmp = activeBmp
-      const hasPixels = Boolean(activeBmp && activeBmp.w > 0 && activeBmp.h > 0)
-      if (hasPixels) {
+      if (activeBmp && activeBmp.w > 0 && activeBmp.h > 0) {
         p.subIdleSinceMs = 0
         const dims = clampSubCanvasDims(activeBmp.cw, activeBmp.ch)
         let resized = false
-        if (subCanvas.width !== dims.w || subCanvas.height !== dims.h) {
-          subCanvas.width = dims.w
-          subCanvas.height = dims.h
-          p.lastSubRect = null
-          resized = true
-        }
-        if (!resized && p.lastSubRect) {
-          subCtx.clearRect(p.lastSubRect.x, p.lastSubRect.y, p.lastSubRect.w, p.lastSubRect.h)
-        }
+        if (subCanvas.width !== dims.w || subCanvas.height !== dims.h) { subCanvas.width = dims.w; subCanvas.height = dims.h; p.lastSubRect = null; resized = true }
+        if (!resized && p.lastSubRect) subCtx.clearRect(p.lastSubRect.x, p.lastSubRect.y, p.lastSubRect.w, p.lastSubRect.h)
         const scaled = dims.scale < 1
-        const dx = scaled ? Math.round(activeBmp.x * dims.scale) : activeBmp.x
-        const dy = scaled ? Math.round(activeBmp.y * dims.scale) : activeBmp.y
-        const dw = scaled ? Math.max(1, Math.round(activeBmp.w * dims.scale)) : activeBmp.w
-        const dh = scaled ? Math.max(1, Math.round(activeBmp.h * dims.scale)) : activeBmp.h
-        if (scaled && activeBmp.bitmap) {
-          subCtx.drawImage(activeBmp.bitmap, dx, dy, dw, dh)
-        } else if (activeBmp.bitmap) {
-          subCtx.drawImage(activeBmp.bitmap, activeBmp.x, activeBmp.y)
-        } else if (activeBmp.buf) {
+        const dx = scaled ? Math.round(activeBmp.x * dims.scale) : activeBmp.x, dy = scaled ? Math.round(activeBmp.y * dims.scale) : activeBmp.y
+        const dw = scaled ? Math.max(1, Math.round(activeBmp.w * dims.scale)) : activeBmp.w, dh = scaled ? Math.max(1, Math.round(activeBmp.h * dims.scale)) : activeBmp.h
+        if (scaled && activeBmp.bitmap) subCtx.drawImage(activeBmp.bitmap, dx, dy, dw, dh)
+        else if (activeBmp.bitmap) { subCtx.drawImage(activeBmp.bitmap, activeBmp.x, activeBmp.y) }
+        else if (activeBmp.buf) {
           const imgData = new ImageData(new Uint8ClampedArray(activeBmp.buf), activeBmp.w, activeBmp.h)
           if (scaled && typeof document !== 'undefined' && typeof document.createElement === 'function') {
-            const tmp = document.createElement('canvas')
-            tmp.width = activeBmp.w
-            tmp.height = activeBmp.h
-            tmp.getContext('2d')?.putImageData(imgData, 0, 0)
-            subCtx.drawImage(tmp, dx, dy, dw, dh)
-            tmp.width = 0
-            tmp.height = 0
-          } else {
-            subCtx.putImageData(imgData, activeBmp.x, activeBmp.y)
-          }
+            const tmp = document.createElement('canvas'); tmp.width = activeBmp.w; tmp.height = activeBmp.h
+            tmp.getContext('2d')?.putImageData(imgData, 0, 0); subCtx.drawImage(tmp, dx, dy, dw, dh); tmp.width = tmp.height = 0
+          } else subCtx.putImageData(imgData, activeBmp.x, activeBmp.y)
         }
         p.lastSubRect = { x: dx, y: dy, w: dw, h: dh }
         if (subCanvas.style && subCanvas.style.visibility !== 'visible') subCanvas.style.visibility = 'visible'
       } else {
-        if (p.lastSubRect && subCanvas.width > 0 && subCanvas.height > 0) {
-          subCtx.clearRect(p.lastSubRect.x, p.lastSubRect.y, p.lastSubRect.w, p.lastSubRect.h)
-        }
+        if (p.lastSubRect && subCanvas.width > 0 && subCanvas.height > 0) subCtx.clearRect(p.lastSubRect.x, p.lastSubRect.y, p.lastSubRect.w, p.lastSubRect.h)
         p.lastSubRect = null
         if (subCanvas.style && subCanvas.style.visibility !== 'hidden') subCanvas.style.visibility = 'hidden'
-        if (typeof performance !== 'undefined' && subCanvas.width > 0 && subCanvas.height > 0) {
-          p.subIdleSinceMs = performance.now()
-        }
+        if (typeof performance !== 'undefined' && subCanvas.width > 0 && subCanvas.height > 0) p.subIdleSinceMs = performance.now()
       }
-    } else if (!activeBmp && p.subIdleSinceMs > 0 && subCanvas.width > 0 && subCanvas.height > 0) {
-      if (typeof performance !== 'undefined' && (performance.now() - p.subIdleSinceMs) > 2000) {
-        subCanvas.width = 0
-        subCanvas.height = 0
-        p.lastSubRect = null
-        p.subIdleSinceMs = 0
-      }
+    } else if (!activeBmp && p.subIdleSinceMs > 0 && subCanvas.width > 0 && subCanvas.height > 0 && typeof performance !== 'undefined' && (performance.now() - p.subIdleSinceMs) > 2000) {
+      subCanvas.width = subCanvas.height = 0; p.lastSubRect = null; p.subIdleSinceMs = 0
     }
-
     if (!p.seeking && p.duration > 0) {
-      // The furthest position is captured every frame; the resume write below only stores it.
       if (now > (p.furthest || 0)) p.furthest = now
       const seekVal = String(Math.min(1000, Math.round((now / p.duration) * 1000)))
-      if (seekVal !== p.lastSeekVal) { p.lastSeekVal = seekVal; domSeek.value = seekVal; domMiniSeek.value = seekVal }
+      if (seekVal !== p.lastSeekVal) { p.lastSeekVal = domSeek.value = domMiniSeek.value = seekVal }
     }
-    // Rewriting the same text node every frame makes the clock shimmer; only recompute clock/skip
-    // UI when the whole second changes (1 Hz instead of 120 Hz).
     const clockSec = Math.floor(now)
     if (clockSec !== p.lastClockSec || p.duration !== p.lastClockDur) {
-      p.lastClockSec = clockSec
-      p.lastClockDur = p.duration
+      p.lastClockSec = clockSec; p.lastClockDur = p.duration
       const clockText = fmtClock(now) + ' / ' + fmtClock(p.duration)
-      if (clockText !== p.lastClockText) {
-        p.lastClockText = clockText
-        domClock.textContent = clockText
-        domMiniClock.textContent = clockText
-        updateChapterUi(p, now)
-      }
+      if (clockText !== p.lastClockText) { p.lastClockText = domClock.textContent = domMiniClock.textContent = clockText; updateChapterUi(p, now) }
       updateSkipPrompt(p, now)
     }
-    if (domStatus && domStatus.style.display !== 'none' && domStatus.dataset.persistent !== '1' &&
-        p.primed && !p.buffering && !p.rebuffering && !p.ended && !p.paused &&
-        Date.now() - Number(domStatus.dataset.shownAt || 0) >= 4500) {
-      hideStatus()
-    }
-    if (p.duration > 0 && playerEntry && Date.now() - lastResumeSave > 4000) {
-      lastResumeSave = Date.now()
-      saveResume(playerEntry, now, p.duration, p.furthest)
-    }
+    if (domStatus && domStatus.style.display !== 'none' && domStatus.dataset.persistent !== '1' && p.primed && !p.buffering && !p.rebuffering && !p.ended && !p.paused && Date.now() - Number(domStatus.dataset.shownAt || 0) >= 4500) hideStatus()
+    if (p.duration > 0 && playerEntry && Date.now() - lastResumeSave > 4000) { lastResumeSave = Date.now(); saveResume(playerEntry, now, p.duration, p.furthest) }
     const prevTickGap = p.lastTickWall ? (pf - p.lastTickWall) : 0
-    if (prevTickGap > 200) {
-      p.lastDrawWall = pf
-    }
+    if (prevTickGap > 200) p.lastDrawWall = pf
     p.lastTickWall = pf
-    // macOS throttles covered windows to ~0.5 Hz rAF (~1.8 s gap); only clear occlusion on real 60 Hz cadence or focus.
-    if (p.windowOccluded && (document.hasFocus() || (prevTickGap > 0 && prevTickGap < (p.useMse ? 60 : 250)))) {
-      resyncOnReturn(true)
-    }
-    if (p.primed && !p.paused && !p.seeking && !p.useMse && !p.eof && p.swFrames.length === 0 &&
-        document.visibilityState === 'visible' && !p.windowOccluded &&
-        p.lastDrawWall && pf - p.lastDrawWall > 1500 &&
-        domStatus.style.display === 'none') {
-      showStatus('Buffering…')
-    }
+    if (p.windowOccluded && (document.hasFocus() || (prevTickGap > 0 && prevTickGap < (p.useMse ? 60 : 250)))) resyncOnReturn(true)
+    if (p.primed && !p.paused && !p.seeking && !p.useMse && !p.eof && p.swFrames.length === 0 && document.visibilityState === 'visible' && !p.windowOccluded && p.lastDrawWall && pf - p.lastDrawWall > 1500 && domStatus.style.display === 'none') showStatus('Buffering…')
   }
   function stepCanvasFrames (now, draw) {
     let pick = null
     while (p.swFrames.length > 0 && p.swFrames[0].pts <= now + 0.015) {
       const f = p.swFrames.shift()
       if (pick) releaseFrame(pick)
-      const step = p.lastSwPts !== null ? Math.max(0.01, Math.min(0.2, f.pts - p.lastSwPts)) : (1 / 30)
-      p.lastSwPts = f.pts
-      p.consumedVideoSec += step
-      pick = f
+      p.consumedVideoSec += p.lastSwPts !== null ? Math.max(0.01, Math.min(0.2, f.pts - p.lastSwPts)) : (1 / 30)
+      p.lastSwPts = f.pts; pick = f
     }
-    if (pick) {
-      if (draw) drawSwFrame(pick)
-      releaseFrame(pick)
-    }
+    if (pick) { if (draw) drawSwFrame(pick); releaseFrame(pick) }
   }
   p.lastTickWall = performance.now()
   p.raf = requestAnimationFrame(tick)
-  // Backup 50 ms frame stepper ONLY for non-MSE (WebCodecs/WASM) canvas playback during macOS window drags.
-  // MSE paints natively via the browser compositor; creditTimer (250 ms) handles occlusion, PGS pruning, and clock sync.
   function syncFrameTimer () {
-    if (p.useMse) {
-      if (p.frameTimer) {
-        clearInterval(p.frameTimer)
-        p.frameTimer = 0
-      }
-      return
-    }
+    if (p.useMse) { if (p.frameTimer) { clearInterval(p.frameTimer); p.frameTimer = 0 } return }
     if (p.frameTimer) return
     p.frameTimer = setInterval(() => {
       if (player !== p) { clearInterval(p.frameTimer); p.frameTimer = 0; return }
       if (!p.primed || p.paused) return
-      const pf = performance.now()
-      const rafGap = pf - (p.lastTickWall || pf)
+      const pf = performance.now(), rafGap = pf - (p.lastTickWall || pf)
       if (rafGap <= 65) return
       p.lastDrawWall = pf
       const now = currentMediaTime()
-      if (!p.useMse && p.swFrames.length > 0) {
-        const shouldDraw = document.visibilityState === 'visible' && rafGap < 1500
-        stepCanvasFrames(now, shouldDraw)
-      }
-      if (rafGap >= 1500 && !p.windowOccluded) {
-        p.windowOccluded = true
-        syncWorkerClock(now, true)
-      }
+      if (!p.useMse && p.swFrames.length > 0) stepCanvasFrames(now, document.visibilityState === 'visible' && rafGap < 1500)
+      if (rafGap >= 1500 && !p.windowOccluded) { p.windowOccluded = true; syncWorkerClock(now, true) }
     }, 50)
   }
   p.syncFrameTimer = syncFrameTimer
   p.creditTimer = setInterval(() => {
     if (player !== p) { clearInterval(p.creditTimer); return }
     if (!p.primed || !p.worker) return
-    const now = currentMediaTime()
+    const now = currentMediaTime(), pf = performance.now()
     pruneExpiredSubCues(p, now)
-    const pf = performance.now()
-    if (!p.paused && p.lastTickWall && (pf - p.lastTickWall) >= 1500 && !p.windowOccluded) {
-      p.windowOccluded = true
-    }
+    if (!p.paused && p.lastTickWall && (pf - p.lastTickWall) >= 1500 && !p.windowOccluded) p.windowOccluded = true
     const holdVideoCredit = Boolean(p.mseQuotaBackpressure || p.mseQueue.length >= 16)
-    const vSec = holdVideoCredit ? 0 : p.consumedVideoSec
-    const aSec = p.consumedAudioSec
+    const vSec = holdVideoCredit ? 0 : p.consumedVideoSec, aSec = p.consumedAudioSec
     if (!holdVideoCredit) p.consumedVideoSec = 0
     p.consumedAudioSec = 0
-    syncWorkerClock(now, !p.paused, {
-      cmd: 'consumed',
-      videoSec: vSec,
-      audioSec: aSec,
-      ...(holdVideoCredit ? { credit: 0 } : {})
-    })
+    syncWorkerClock(now, !p.paused, { cmd: 'consumed', videoSec: vSec, audioSec: aSec, ...(holdVideoCredit ? { credit: 0 } : {}) })
     enforceMseAvSync()
   }, 250)
 
   const vid = $('pVideo')
   if (vid) {
+    const mseIdleForRebuf = () => !(p.mseQueue.length > 0 || p.sb?.updating || p.mseInFlightItem || (p.useMseAudio && (p.mseAudioQueue.length > 0 || p.audioSb?.updating || p.mseAudioInFlightItem)))
     vid.addEventListener('waiting', () => {
-      if (player !== p || !p.useMse || document.hidden || effectiveHidden() || vid.seeking || p.mseQueue.length > 0 || p.sb?.updating || p.mseInFlightItem) return
-      if (p.useMseAudio && (p.mseAudioQueue.length > 0 || p.audioSb?.updating || p.mseAudioInFlightItem)) return
-      if (p.primedAt && (performance.now() - p.primedAt) < 350) return
-      if (p.lastTickWall && performance.now() - p.lastTickWall > 200) return
-      const checkAt = video.currentTime > 0 ? video.currentTime : currentMediaTime()
-      if (mseBufferedAhead(checkAt) >= 0.06) return
-      if (p.rebufferDebounceTimer) return
+      if (player !== p || !p.useMse || document.hidden || effectiveHidden() || vid.seeking || !mseIdleForRebuf()) return
+      if ((p.primedAt && (performance.now() - p.primedAt) < 350) || (p.lastTickWall && performance.now() - p.lastTickWall > 200)) return
+      if (mseBufferedAhead(video.currentTime > 0 ? video.currentTime : currentMediaTime()) >= 0.06 || p.rebufferDebounceTimer) return
       p.rebufferDebounceTimer = setTimeout(() => {
         p.rebufferDebounceTimer = 0
-        if (player !== p || !p.useMse || p.paused || p.rebuffering || p.seeking || p.eof || document.hidden || effectiveHidden() || vid.seeking) return
-        if (p.mseQueue.length > 0 || p.sb?.updating || p.mseInFlightItem) return
-        if (p.useMseAudio && (p.mseAudioQueue.length > 0 || p.audioSb?.updating || p.mseAudioInFlightItem)) return
-        const nowAt = video.currentTime > 0 ? video.currentTime : currentMediaTime()
-        if (mseBufferedAhead(nowAt) >= 0.08 || video.readyState >= 3) return
+        if (player !== p || !p.useMse || p.paused || p.rebuffering || p.seeking || p.eof || document.hidden || effectiveHidden() || vid.seeking || !mseIdleForRebuf()) return
+        if (mseBufferedAhead(video.currentTime > 0 ? video.currentTime : currentMediaTime()) >= 0.08 || video.readyState >= 3) return
         enterRebuffer()
       }, 180)
     }, { signal: p.domAbort.signal })

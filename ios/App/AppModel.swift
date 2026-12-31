@@ -6171,11 +6171,12 @@ final class AppModel: ObservableObject {
         defer { DownloadNames.shared.release(fileName) }
         let finalURL = docs.appendingPathComponent(fileName)
         let partURL = docs.appendingPathComponent(".\(fileName).part")
-        try? FileManager.default.removeItem(at: partURL)
-        FileManager.default.createFile(atPath: partURL.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: partURL)
         var written: Int64 = 0
         do {
+            try? FileManager.default.removeItem(at: partURL)
+            guard FileManager.default.createFile(atPath: partURL.path, contents: nil) else { throw AppFailure("Cannot create the download file") }
+            let handle = try FileHandle(forWritingTo: partURL)
+            defer { try? handle.close() }
             var buf = Data()
             buf.reserveCapacity(262_144)
             var lastUpdate = Date.distantPast
@@ -6206,7 +6207,6 @@ final class AppModel: ObservableObject {
             try FileManager.default.moveItem(at: partURL, to: finalURL)
             return fileName
         } catch {
-            try? handle.close()
             try? FileManager.default.removeItem(at: partURL)
             throw error
         }
@@ -6251,7 +6251,7 @@ final class AppModel: ObservableObject {
         let stream = try await transport.mediaRead(handle: opened.handle, offset: 0, length: UInt(targetSize))
         do {
             try? FileManager.default.removeItem(at: partURL)
-            FileManager.default.createFile(atPath: partURL.path, contents: nil)
+            guard FileManager.default.createFile(atPath: partURL.path, contents: nil) else { throw AppFailure("Cannot create the download file") }
             let handle = try FileHandle(forWritingTo: partURL)
             defer { try? handle.close() }
             var lastUpdate = Date.distantPast

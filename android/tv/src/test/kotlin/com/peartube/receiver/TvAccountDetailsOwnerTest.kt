@@ -11,12 +11,14 @@ import com.peartube.app.VaultStatus
 import com.peartube.app.WatchProgress
 import com.peartube.shared.EngineTransport
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -29,9 +31,12 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.io.File
+import java.security.Security
 import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 private val CHANNEL_A = "a".repeat(64)
 private val CHANNEL_B = "b".repeat(64)
@@ -48,6 +53,9 @@ private class TwoAccountEngine : EngineTransport {
 
     /** The followed channel in the status; empty: none. */
     @Volatile var follows = ""
+
+    /** The node of a TV without an account: it names no channel. */
+    @Volatile var guest = false
 
     /** How many of the next status calls fail. */
     @Volatile var failStatus = 0
@@ -123,7 +131,7 @@ private class TwoAccountEngine : EngineTransport {
             .put("channelKey", if (vaultNamesItsOwner) owner else "")
     }
 
-    private fun status() = JSONObject().put("channel", open).put(
+    private fun status() = JSONObject().put("guest", guest).put("channel", open).put(
         "sources",
         JSONArray().put(JSONObject().put("key", open).put("primary", true).put("writable", true)).apply {
             if (follows.isNotEmpty()) put(JSONObject().put("key", follows).put("kind", "channel"))
@@ -154,6 +162,7 @@ private class TwoAccountEngine : EngineTransport {
             "vaultUnlock" -> JSONObject().put("status", vault())
             "accountSyncStatus" -> JSONObject().put("open", true).put("accountKey", "account-$open")
             "accountState" -> JSONObject().put("sources", JSONArray().put(JSONObject().put("key", "c".repeat(64))))
+                .put("watchHistory", JSONObject().put("film-of-b", JSONObject().put("positionMs", 5_000).put("updatedAt", 2)))
             "pairStatus" -> pair()
             "search", "searchGlobal" -> JSONArray()
             else -> JSONObject()
@@ -198,6 +207,14 @@ class TvAccountDetailsOwnerTest {
     }
 
     private fun main(ms: Long) = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))
+
+    /** Holds every file write of the TV until the result is counted down. */
+    private fun holdTheDisk(): CountDownLatch {
+        val gate = CountDownLatch(1)
+        val disk = TvModel::class.java.getDeclaredField("diskIo").apply { isAccessible = true }.get(model) as CoroutineDispatcher
+        CoroutineScope(disk).launch { gate.await(60, TimeUnit.SECONDS) }
+        return gate
+    }
 
     private fun waitFor(what: String, done: () -> Boolean) {
         repeat(1_000) {
@@ -268,6 +285,7 @@ class TvAccountDetailsOwnerTest {
     private fun assertAllOfA(vault: Boolean = false) {
         settle()
         assertTrue("the watch history file of A", historyFile.isFile && "film-of-a" in historyFile.readText())
+        assertFalse("a film of B", "film-of-b" in historyFile.readText())
         val saved = Settings.load(castDir)
         assertEquals("saved channel", CHANNEL_A, saved.tracker)
         assertEquals("saved relay", listOf("relay-of-a"), saved.relayThrough)
@@ -590,8 +608,8 @@ class TvAccountDetailsOwnerTest {
         assertPlainFilesOfA()
     }
 
-    @Test
-    fun aLockOfTheOtherAccountLosesNoChapterMarks() {
+    /** A lock of B hides the marks of A, which stay in the plain file. */
+    private fun aLockOfBHidesTheMarksOfA() {
         chapterFile.writeText("""{"film-of-a":45000}""")
         restart { vaults += CHANNEL_B }
         engine.update()
@@ -601,16 +619,149 @@ class TvAccountDetailsOwnerTest {
         engine.locked = true
         engine.vaultEvent()
         waitFor("the lock") { model.vaultStatus.value.locked }
+        settle()
+        assertEquals("hidden marks", emptyMap<String, Long>(), model.chapterFurthest.value)
+    }
+
+    private fun theEngineIsBackOnAWithoutAVault() {
         engine.open = CHANNEL_A
         engine.update()
         waitFor("no vault on A") { !model.vaultStatus.value.locked }
+    }
+
+    private fun assertOldAndNewMarks() {
+        assertEquals(setOf("film-of-a", "film-2"), model.chapterFurthest.value.keys)
+        assertTrue("the old mark on disk", "film-of-a" in chapterFile.readText())
+        assertTrue("the new mark on disk", "film-2" in chapterFile.readText())
+    }
+
+    @Test
+    fun aLockOfTheOtherAccountLosesNoChapterMarks() {
+        aLockOfBHidesTheMarksOfA()
+        theEngineIsBackOnAWithoutAVault()
         settle()
         model.recordChapterFurthest("film-2", 50_000L)
         model.persistChapterFurthest()
         settle()
-        assertEquals(setOf("film-of-a", "film-2"), model.chapterFurthest.value.keys)
+        assertOldAndNewMarks()
+    }
+
+    @Test
+    fun aMarksFileThatCannotBeReadAfterALockIsNotOverwritten() {
+        aLockOfBHidesTheMarksOfA()
+        chapterFile.setReadable(false, false)
+        assertFalse("this test needs a user whom file permissions bind", chapterFile.canRead())
+        theEngineIsBackOnAWithoutAVault()
+        settle()
+        model.recordChapterFurthest("film-2", 50_000L)
+        model.persistChapterFurthest()
+        settle()
+        chapterFile.setReadable(true)
         assertTrue("the old mark on disk", "film-of-a" in chapterFile.readText())
-        assertTrue("the new mark on disk", "film-2" in chapterFile.readText())
+        model.persistChapterFurthest()
+        settle()
+        assertOldAndNewMarks()
+    }
+
+    @Test
+    fun aClearWhileTheMarksAreReadAfterALockKeepsThemCleared() {
+        aLockOfBHidesTheMarksOfA()
+        val disk = holdTheDisk()
+        theEngineIsBackOnAWithoutAVault()
+        main(1)
+        // The file is read, and the result waits for the main thread.
+        disk.countDown()
+        model.drainChapterFurthestIoForTest()
+        model.clearRecentWatchHistory()
+        settle()
+        model.persistChapterFurthest()
+        settle()
+        assertEquals("marks", emptyMap<String, Long>(), model.chapterFurthest.value)
+        assertFalse("a cleared mark on disk", chapterFile.isFile && "film-of-a" in chapterFile.readText())
+    }
+
+    @Test
+    fun theOpenVaultOfTheOtherAccountLeavesTheMarksFileAlone() {
+        // With a key store the marks could move into the sealed file.
+        TvWatchedMarksKeptTest.FakeKeyStore.down = false
+        Security.addProvider(TvWatchedMarksKeptTest.FakeKeyStoreProvider())
+        try {
+            chapterFile.writeText("""{"film-of-a":45000}""")
+            restartOnAWithTheVaultOfB()
+            settle()
+            assertTrue("the marks file", chapterFile.isFile && "film-of-a" in chapterFile.readText())
+            assertEquals("marks", setOf("film-of-a"), model.chapterFurthest.value.keys)
+        } finally {
+            Security.removeProvider("FakeAndroidKeyStore")
+        }
+    }
+
+    private fun assertNothingOfBWasImported() {
+        assertPlainFilesOfA()
+        assertFalse("a film of B on disk", "film-of-b" in historyFile.readText())
+        assertEquals("films", setOf("film-of-a"), model.watchHistory.value.keys)
+        assertEquals("followed channels on disk", emptyList<String>(), savedSources())
+        assertEquals("followed channels", emptyList<String>(), model.settings.value.sources.map { it.key })
+    }
+
+    @Test
+    fun theAccountOfTheOtherVaultIsNotImportedAfterARestart() {
+        restartOnAWithTheVaultOfB()
+        engine.accountEvent()
+        assertNothingOfBWasImported()
+    }
+
+    @Test
+    fun theAccountOfTheOtherVaultIsNotImportedBeforeTheVaultIsKnown() {
+        restart {
+            vaultOwner = CHANNEL_B
+            vaults += CHANNEL_B
+        }
+        engine.accountEvent()
+        assertNothingOfBWasImported()
+    }
+
+    @Test
+    fun theAccountOfTheOwnVaultIsStillImported() {
+        aVaultOnA()
+        engine.accountEvent()
+        waitFor("the film of the account") { "film-of-b" in model.watchHistory.value }
+        assertPlainFilesAreRemoved()
+    }
+
+    @Test
+    fun aCancelledLinkBringsNoPlainFilesBackBesideTheOwnVault() {
+        aVaultOnA()
+        assertPlainFilesAreRemoved()
+        model.startLinkCandidate()
+        waitFor("the link") { "pairStart" in engine.calls }
+        engine.hold = "vaultStatus"
+        model.cancelLinkCandidate()
+        settle()
+        assertEquals(TvAccountMode.Linked, firstRun.value.accountMode)
+        watch("film-2")
+        engine.sourcesEvent("d".repeat(64))
+        settle()
+        assertFalse("a plain history file", historyFile.exists())
+        assertEquals("saved relay", emptyList<String>(), Settings.load(castDir).relayThrough)
+        assertEquals("saved follows", emptyList<String>(), savedSources())
+    }
+
+    @Test
+    fun aScrubThatRunsAfterALinkStartedWritesNoPlainSettings() {
+        aVaultOnA()
+        assertPlainFilesAreRemoved()
+        settle()
+        val disk = holdTheDisk()
+        engine.calls.clear()
+        engine.update()
+        // The refresh asks for it after it used the vault status.
+        waitFor("the queued scrub") { "pairStatus" in engine.calls }
+        linkStarts()
+        disk.countDown()
+        settle()
+        assertEquals("saved relay", emptyList<String>(), Settings.load(castDir).relayThrough)
+        assertFalse("a plain history file", historyFile.exists())
     }
 
     @Test
@@ -641,17 +792,17 @@ class TvAccountDetailsOwnerTest {
         model.setVaultStatusForTest(VaultStatus(configured = true, channelKey = CHANNEL_B))
         engine.sourcesEvent("d".repeat(64))
         settle()
-        assertEquals(listOf("d".repeat(64)), savedSources())
+        assertEquals("in memory", listOf("d".repeat(64)), model.settings.value.sources.map { it.key })
+        assertEquals("no new plain data", emptyList<String>(), savedSources())
         assertPlainFilesOfA()
     }
 
     @Test
-    fun progressBesideTheVaultOfTheOtherAccountIsThereAfterAnotherRestart() {
+    fun progressBesideTheVaultOfTheOtherAccountIsNotWrittenInPlainText() {
         restartOnAWithTheVaultOfB()
         watch("film-2")
-        settle()
-        restart {}
-        assertEquals(setOf("film-of-a", "film-2"), model.watchHistory.value.keys)
+        assertPlainFilesOfA()
+        assertFalse("new progress on disk", "film-2" in historyFile.readText())
     }
 
     private fun assertPlainFilesAreRemoved() {
@@ -680,6 +831,7 @@ class TvAccountDetailsOwnerTest {
         waitFor("the history file is gone") { !historyFile.exists() }
         linkFails()
         userLeavesTheFailedLink()
+        Settings(tracker = CHANNEL_A, relayThrough = listOf("relay-of-a")).save(castDir)
         // Back on A, with the seed of B in the vault, which the TV has not read yet.
         engine.open = CHANNEL_A
         engine.vaultOwner = CHANNEL_B
@@ -690,8 +842,9 @@ class TvAccountDetailsOwnerTest {
         engine.sourcesEvent("d".repeat(64))
         watch("film-2")
         settle()
-        assertEquals(listOf("d".repeat(64)), savedSources())
-        assertTrue("the progress on disk", historyFile.isFile && "film-2" in historyFile.readText())
+        assertEquals("nothing is removed", listOf("relay-of-a"), Settings.load(castDir).relayThrough)
+        assertEquals("nothing is added", emptyList<String>(), savedSources())
+        assertFalse("a plain history file", historyFile.exists())
     }
 
     @Test
@@ -778,6 +931,28 @@ class TvAccountDetailsOwnerTest {
         engine.update()
         settle()
         assertEquals("only the refresh itself reads the status", 1, engine.calls.count { it == "status" })
+    }
+
+    @Test
+    fun aFollowOfAGuestWhoseStatusFailedIsSavedByTheNextRefresh() {
+        Settings().save(castDir)
+        TvPersistedAccountChoice.save(castDir, TvPersistedAccountChoice(TvAccountMode.Guest))
+        restart {
+            guest = true
+            open = ""
+        }
+        engine.update()
+        waitFor("the guest node") { model.status.value?.guest == true }
+        settle()
+        forgetStatus()
+        engine.failStatus = 2
+        engine.follows = "d".repeat(64)
+        engine.sourcesEvent("e".repeat(64))
+        settle()
+        assertEquals("both status calls failed", 0, engine.failStatus)
+        engine.update()
+        settle()
+        assertEquals(listOf("d".repeat(64)), savedSources())
     }
 
     @Test

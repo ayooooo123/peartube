@@ -2285,7 +2285,9 @@ class TvModel(
     private val _chapterFurthest = MutableStateFlow(readPlainFurthest().value)
     val chapterFurthest: StateFlow<Map<String, Long>> = _chapterFurthest.asStateFlow()
     @Volatile private var chapterFurthestDirty = false
+    /** The plain file holds marks that memory lacks, so it must not be written. */
     private var plainFurthestHidden = false
+    private var plainFurthestRestore: Job? = null
 
     /**
      * With a vault the map lives sealed on this device ([SealedFile]). Its disk work runs on [diskIo] in order;
@@ -2443,7 +2445,7 @@ class TvModel(
                 }
                 override fun onWatchHistoryUpdated(next: Map<String, WatchProgress>) {
                     _watchHistory.value = next
-                    if (!ownsVault()) saveLocalWatchHistory(next)
+                    if (!_vaultStatus.value.configured) saveLocalWatchHistory(next)
                 }
                 override fun onNetworkPrefsAppliedLocally(next: Settings) {
                     _settings.value = next
@@ -3359,8 +3361,8 @@ class TvModel(
     private var sourcesTurn = 0L
     private var vaultTurn = 0L
 
-    /** The account mark with which the vault status of the saved account was read. */
-    @Volatile private var vaultMark: Pair<Long, Long>? = null
+    /** The last vault status of the saved account, with the account mark at that time. */
+    @Volatile private var vaultProof: Pair<VaultStatus, Pair<Long, Long>>? = null
     private var pairTurn = 0L
 
     // An event came and was not used yet. The refresh that finds the saved account reads the current state instead:
@@ -3379,7 +3381,7 @@ class TvModel(
         if (!ours && !status.locked) return
         vaultTurn++
         if (status.locked) vaultOpenForLink = false
-        if (ours) vaultMark = savedAccountMark()
+        if (ours) vaultProof = savedAccountMark()?.let { status to it }
         _vaultStatus.value = if (ours) status else _vaultStatus.value.copy(configured = true, locked = true)
     }
 
@@ -3422,8 +3424,10 @@ class TvModel(
         if (!sourcesMissed) return
         val sourcesAt = sourcesTurn
         read({ worker.status() }) { st ->
-            // An engine without an open node lists no sources and names no channel.
-            if (sourcesAt == sourcesTurn && st.channel.isNotBlank() && st.channel == _status.value?.channel) {
+            // An engine without an open node lists no sources and names no channel. A guest node names none either.
+            val guest = st.guest && _firstRunState.value.accountMode.isGuestLike
+            val open = guest || st.channel.isNotBlank() && st.channel == _status.value?.channel
+            if (sourcesAt == sourcesTurn && open) {
                 // As followedSources() in src/index.js, which makes the list of the event.
                 takeSources(
                     st.sources.filter { !it.writable && (!it.primary || it.alias.isNotEmpty()) }
@@ -6494,6 +6498,8 @@ class TvModel(
     fun clearRecentWatchHistory() {
         _recentlyWatched.value = emptyList()
         saveRecentlyWatched(emptyList())
+        plainFurthestRestore?.cancel()
+        plainFurthestHidden = false
         _chapterFurthest.value = emptyMap()
         sealedFurthest.clear()
         scope.launch(diskIo) {
@@ -6662,7 +6668,7 @@ class TvModel(
         )
         val next = _watchHistory.value.toMutableMap().apply { put(entry.key, prog) }
         _watchHistory.value = next
-        if (!ownsVault()) {
+        if (!_vaultStatus.value.configured) {
             saveLocalWatchHistory(next)
         }
         if (!_vaultStatus.value.locked && _accountSyncStatus.value.open && _accountSyncStatus.value.writable) {
@@ -7763,7 +7769,10 @@ class TvModel(
 
     private suspend fun syncFromAccountInternal(unlockVaultKey: String? = null) {
         // After a link that failed, the engine can still answer for the other account.
-        if (readSavedAccountMark() == null) return
+        val mark = readSavedAccountMark() ?: return
+        // The engine picks the account by the seed in its vault, not by the channel that is open.
+        val vault = runCatching { worker.vaultStatus() }.getOrNull() ?: return
+        if (namesOtherAccount(vault) || savedAccountMark() != mark) return
         remoteAccountSyncCoordinator.syncFromAccount(unlockVaultKey)
     }
 
@@ -8012,26 +8021,49 @@ class TvModel(
      * True only if the open vault is proven to be of the account that this TV saved: the vault names the saved
      * channel, and its status was read since the last account change. Only then may personal data leave the plain
      * files. After a link that broke off, the engine can open the saved channel beside the vault of the other
-     * account. No name on either side is no proof.
+     * account. No name on either side is no proof. A "no" does not permit new plain data: that needs a TV without
+     * a vault.
      */
-    private fun ownsVault(tracker: String = _settings.value.tracker): Boolean {
-        val vault = _vaultStatus.value
+    private fun ownsVault(tracker: String): Boolean {
+        val (vault, mark) = vaultProof ?: return false
         val own = tracker.trim()
-        val mark = vaultMark ?: return false
-        return vault.configured && own.isNotEmpty() && vault.channelKey.trim().equals(own, ignoreCase = true) &&
-            mark == savedAccountMark()
+        return vault == _vaultStatus.value && vault.configured && own.isNotEmpty() &&
+            vault.channelKey.trim().equals(own, ignoreCase = true) && mark == savedAccountMark()
+    }
+
+    private fun namesOtherAccount(vault: VaultStatus): Boolean {
+        val named = vault.channelKey.trim()
+        val own = _settings.value.tracker.trim()
+        return named.isNotEmpty() && own.isNotEmpty() && !named.equals(own, ignoreCase = true)
     }
 
     private fun saveSettingsToDisk(next: Settings) {
+        val withoutVault = !_vaultStatus.value.configured
         scope.launch(diskIo) {
-            runCatching { next.withoutMnemonic().forDisk(ownsVault(next.tracker)).save(castDir) }
+            runCatching {
+                val clean = next.withoutMnemonic()
+                val disk = when {
+                    withoutVault -> clean
+                    ownsVault(next.tracker) -> clean.forDisk(true)
+                    // Not Settings.load(): it takes a file that it cannot read for an empty one.
+                    else -> File(castDir, "settings.json").let {
+                        val kept = if (it.exists()) Settings.fromJson(JSONObject(it.readText())) else Settings()
+                        clean.copy(sources = kept.sources, relayThrough = kept.relayThrough, bootstrap = kept.bootstrap)
+                    }
+                }
+                disk.save(castDir)
+            }
         }
     }
 
     private fun scrubLocalPersonalFiles() {
-        saveSettingsToDisk(_settings.value)
+        val snapshot = _settings.value
         scope.launch(diskIo) {
-            runCatching { if (ownsVault() && watchHistoryFile.exists()) watchHistoryFile.delete() }
+            if (!ownsVault(snapshot.tracker)) return@launch
+            runCatching {
+                snapshot.withoutMnemonic().forDisk(true).save(castDir)
+                if (watchHistoryFile.exists()) watchHistoryFile.delete()
+            }
         }
     }
 
@@ -8092,6 +8124,7 @@ class TvModel(
      */
     fun persistChapterFurthest() {
         val vault = _vaultStatus.value
+        if (plainFurthestHidden && keepsPlainFurthest(vault)) return restorePlainFurthest()
         if (vault.configured) {
             if (!vault.locked) scope.launch(diskIo) { sealedFurthest.flush() }
             return
@@ -8121,7 +8154,7 @@ class TvModel(
      * for the next unlock.
      */
     private fun followVaultForChapterFurthest(vault: VaultStatus) {
-        if (!vault.configured) {
+        if (keepsPlainFurthest(vault)) {
             if (plainFurthestHidden) restorePlainFurthest()
             return
         }
@@ -8158,14 +8191,24 @@ class TvModel(
         }
     }
 
-    /** The lock was of another account, and the saved one has no vault: its marks are still in the plain file. */
+    /** Without a vault, and beside the open vault of another account, the marks stay in the plain file. */
+    private fun keepsPlainFurthest(vault: VaultStatus) =
+        !vault.configured || !vault.locked && namesOtherAccount(vault)
+
+    /**
+     * Shows the marks of the plain file again after a lock of another account. If the file cannot be read now, the
+     * next [persistChapterFurthest] tries again.
+     */
     private fun restorePlainFurthest() {
-        plainFurthestHidden = false
-        scope.launch {
-            val plain = withContext(diskIo) { readPlainFurthest() }.value
-            if (_vaultStatus.value.configured) return@launch
-            _chapterFurthest.value = SealedFurthest.merge(plain, _chapterFurthest.value)
-            chapterFurthestDirty = true
+        val mark = savedAccountMark() ?: return
+        if (plainFurthestRestore?.isActive == true) return
+        plainFurthestRestore = scope.launch {
+            val plain = withContext(diskIo) { readPlainFurthest() }
+            if (plain.unreadable || savedAccountMark() != mark || !keepsPlainFurthest(_vaultStatus.value)) return@launch
+            plainFurthestHidden = false
+            _chapterFurthest.value = SealedFurthest.merge(plain.value, _chapterFurthest.value)
+            // Marks made while the file was hidden.
+            if (chapterFurthestDirty) persistChapterFurthest()
         }
     }
 

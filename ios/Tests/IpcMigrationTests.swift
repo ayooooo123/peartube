@@ -165,6 +165,25 @@ final class IpcMigrationTests: XCTestCase {
         XCTAssertFalse(isP2PEntry(uiSeed))
     }
 
+    func testRunningDownloadsNeverShareAName() {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let names = DownloadNames()
+        XCTAssertEqual(names.reserve("film.mkv", in: folder), "film.mkv")
+        XCTAssertEqual(names.reserve("Film.mkv", in: folder), "Film (2).mkv")
+        names.release("film.mkv")
+        XCTAssertEqual(names.reserve("film.mkv", in: folder), "film.mkv")
+        XCTAssertEqual(names.reserve(".film.mkv.PART", in: folder), ".film.mkv.PART.mkv")
+        XCTAssertEqual(names.reserve(".film.mkv.PART.mkv", in: folder), ".film.mkv.PART (2).mkv")
+    }
+
+    func testDownloadNeedsAKnownSize() throws {
+        XCTAssertEqual(try AppModel.downloadSize(opened: 8, expected: 5), 8)
+        XCTAssertEqual(try AppModel.downloadSize(opened: 0, expected: 5), 5)
+        XCTAssertThrowsError(try AppModel.downloadSize(opened: 0, expected: 0)) { error in
+            XCTAssertEqual(error.localizedDescription, "This title has no size, so it cannot be downloaded")
+        }
+    }
+
     func testParseIpcArtRequest() {
         let hex = String(repeating: "a", count: 64)
         let p2p = parseIpcArtRequest(url: URL(string: "http://127.0.0.1:8174/v1/art/\(hex)")!)

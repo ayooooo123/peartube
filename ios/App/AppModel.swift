@@ -6160,20 +6160,23 @@ final class AppModel: ObservableObject {
         let fallback = clean.isEmpty ? "PearTube Video.mkv" : (clean.hasSuffix(".mkv") ? clean : "\(clean).mkv")
         let disposition = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition")
         let rawName = filenameFromDisposition(disposition) ?? fallback
-        let fileName = rawName.replacingOccurrences(of: "[/\\\\:*?\"<>|\\x00-\\x1f]+", with: " ", options: .regularExpression)
+        let cleanName = rawName.replacingOccurrences(of: "[/\\\\:*?\"<>|\\x00-\\x1f]+", with: " ", options: .regularExpression)
             .split(whereSeparator: \.isWhitespace).joined(separator: " ")
         guard let docDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
             throw AppFailure("Documents directory unavailable")
         }
         let docs = docDir.appendingPathComponent("Downloads", isDirectory: true)
         try FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+        let fileName = DownloadNames.shared.reserve(cleanName, in: docs)
+        defer { DownloadNames.shared.release(fileName) }
         let finalURL = docs.appendingPathComponent(fileName)
         let partURL = docs.appendingPathComponent(".\(fileName).part")
-        try? FileManager.default.removeItem(at: partURL)
-        FileManager.default.createFile(atPath: partURL.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: partURL)
         var written: Int64 = 0
         do {
+            try? FileManager.default.removeItem(at: partURL)
+            guard FileManager.default.createFile(atPath: partURL.path, contents: nil) else { throw AppFailure("Cannot create the download file") }
+            let handle = try FileHandle(forWritingTo: partURL)
+            defer { try? handle.close() }
             var buf = Data()
             buf.reserveCapacity(262_144)
             var lastUpdate = Date.distantPast
@@ -6204,10 +6207,15 @@ final class AppModel: ObservableObject {
             try FileManager.default.moveItem(at: partURL, to: finalURL)
             return fileName
         } catch {
-            try? handle.close()
             try? FileManager.default.removeItem(at: partURL)
             throw error
         }
+    }
+    /// The bytes a P2P download must have: the engine's size, or else the size in the list.
+    nonisolated static func downloadSize(opened: Int, expected: Int64) throws -> Int64 {
+        let size = opened > 0 ? Int64(opened) : expected
+        guard size > 0 else { throw AppFailure("This title has no size, so it cannot be downloaded") }
+        return size
     }
     nonisolated private static func streamIpcToDocuments(
         transport: WorkerRPCTransport,
@@ -6222,28 +6230,30 @@ final class AppModel: ObservableObject {
                 try? await transport.mediaClose(handle: opened.handle)
             }
         }
-        let targetSize = opened.size > 0 ? Int64(opened.size) : expectedSize
+        let targetSize = try downloadSize(opened: opened.size, expected: expectedSize)
         let cleanFallback = fallbackTitle.replacingOccurrences(of: "[/\\\\:*?\"<>|\\x00-\\x1f]+", with: " ", options: .regularExpression)
             .split(whereSeparator: \.isWhitespace).joined(separator: " ")
         let ext = opened.ext.isEmpty ? "mkv" : opened.ext
         let fallback = cleanFallback.isEmpty ? "PearTube Video.\(ext)" : (cleanFallback.contains(".") ? cleanFallback : "\(cleanFallback).\(ext)")
         let rawName = opened.suggestedFilename.isEmpty ? fallback : opened.suggestedFilename
-        let fileName = rawName.replacingOccurrences(of: "[/\\\\:*?\"<>|\\x00-\\x1f]+", with: " ", options: .regularExpression)
+        let cleanName = rawName.replacingOccurrences(of: "[/\\\\:*?\"<>|\\x00-\\x1f]+", with: " ", options: .regularExpression)
             .split(whereSeparator: \.isWhitespace).joined(separator: " ")
         guard let docDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
             throw AppFailure("Documents directory unavailable")
         }
         let docs = docDir.appendingPathComponent("Downloads", isDirectory: true)
         try FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+        let fileName = DownloadNames.shared.reserve(cleanName, in: docs)
+        defer { DownloadNames.shared.release(fileName) }
         let finalURL = docs.appendingPathComponent(fileName)
         let partURL = docs.appendingPathComponent(".\(fileName).part")
-        try? FileManager.default.removeItem(at: partURL)
-        FileManager.default.createFile(atPath: partURL.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: partURL)
         var written: Int64 = 0
-        let readLen: UInt = targetSize > 0 ? UInt(targetSize) : UInt.max
-        let stream = try await transport.mediaRead(handle: opened.handle, offset: 0, length: readLen)
+        let stream = try await transport.mediaRead(handle: opened.handle, offset: 0, length: UInt(targetSize))
         do {
+            try? FileManager.default.removeItem(at: partURL)
+            guard FileManager.default.createFile(atPath: partURL.path, contents: nil) else { throw AppFailure("Cannot create the download file") }
+            let handle = try FileHandle(forWritingTo: partURL)
+            defer { try? handle.close() }
             var lastUpdate = Date.distantPast
             for try await chunk in stream {
                 if Task.isCancelled {
@@ -6261,7 +6271,7 @@ final class AppModel: ObservableObject {
             }
             try handle.synchronize()
             try handle.close()
-            if targetSize > 0 && written != targetSize {
+            if written != targetSize {
                 throw AppFailure("Incomplete download (\(written) of \(targetSize) bytes)")
             }
             if FileManager.default.fileExists(atPath: finalURL.path) { try FileManager.default.removeItem(at: finalURL) }
@@ -6269,7 +6279,6 @@ final class AppModel: ObservableObject {
             return fileName
         } catch {
             await stream.destroy()
-            try? handle.close()
             try? FileManager.default.removeItem(at: partURL)
             throw error
         }
@@ -6317,6 +6326,35 @@ final class AppModel: ObservableObject {
             return text.replacingOccurrences(of: "(?i)(token|apiToken|pairCode|seed|secretKey|privateKey)=([^&\\s]+)", with: "$1=[REDACTED]", options: .regularExpression)
         }
         return value
+    }
+}
+
+/// The file names that running downloads use, so that no two of them write one file.
+final class DownloadNames: @unchecked Sendable {
+    static let shared = DownloadNames()
+    private let lock = NSLock()
+    private var inUse = Set<String>()
+
+    /// Takes `name`, or "name (2)" and so on while another download has it. Only `name` itself may replace an older file.
+    func reserve(_ name: String, in folder: URL) -> String {
+        lock.withLock {
+            // A finished name never ends in .part, so it is never another download's .part file.
+            let name = name.lowercased().hasSuffix(".part") ? name + ".mkv" : name
+            let base = name as NSString
+            let ext = base.pathExtension.isEmpty ? "" : ".\(base.pathExtension)"
+            var (free, number) = (name, 1)
+            while inUse.contains(free.lowercased())
+                || (number > 1 && FileManager.default.fileExists(atPath: folder.appendingPathComponent(free).path)) {
+                number += 1
+                free = "\(base.deletingPathExtension) (\(number))\(ext)"
+            }
+            inUse.insert(free.lowercased())
+            return free
+        }
+    }
+
+    func release(_ name: String) {
+        _ = lock.withLock { inUse.remove(name.lowercased()) }
     }
 }
 

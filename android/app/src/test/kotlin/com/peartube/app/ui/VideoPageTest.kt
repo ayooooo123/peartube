@@ -11,8 +11,13 @@ import android.view.View
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.runtime.CompositionContext
+import androidx.compose.runtime.MonotonicFrameClock
+import androidx.compose.runtime.Recomposer
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
@@ -21,15 +26,19 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import com.peartube.app.ActiveExternalPlayback
 import com.peartube.app.ActiveVideo
 import com.peartube.app.AppModel
 import com.peartube.app.ERROR_BANNER_AUTO_DISMISS_MS
 import com.peartube.app.Entry
 import com.peartube.app.ExternalDiscoveryApi
+import com.peartube.app.MediaAction
 import com.peartube.app.Room
 import com.peartube.app.SourceSpec
 import com.peartube.app.VideoQualityOption
+import com.peartube.app.VideoQueueItem
+import com.peartube.app.VideoQueueState
 import com.peartube.app.ShadowNoEngineBridge
 import com.peartube.app.VideoDisplayMode
 import com.peartube.app.VideoRecoveryState
@@ -38,7 +47,11 @@ import com.peartube.app.player.PlayerHost
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -57,6 +70,7 @@ import org.robolectric.util.ReflectionHelpers
 import org.robolectric.util.ReflectionHelpers.ClassParameter
 import java.io.File
 import java.time.Duration
+import kotlin.coroutines.CoroutineContext
 import kotlin.math.abs
 
 /** A synthetic paused video. Only the JNI boundary and the offline worker are shadowed. */
@@ -85,8 +99,12 @@ class VideoPageTest {
             @Volatile var error: String? = null
             @Volatile var hasPicture = true
             @Volatile var stalled = false
+            @Volatile var ended = false
+            /** Whether a seek after the end plays the film again. In an older player it only moves the clock. */
+            @Volatile var playsAgain = true
             @Volatile var opened = 0L
             @Volatile var read = 0L
+            @Volatile var reads = 0
 
             @JvmStatic @Implementation fun __staticinitialize__() {}
             // The proof also exercises the old five-argument call.
@@ -101,14 +119,18 @@ class VideoPageTest {
             @JvmStatic @Implementation fun setBackgroundAudio(handle: Long, enabled: Boolean) { background = enabled }
             @JvmStatic @Implementation fun selectAudio(handle: Long, stream: Int) { if (handle == opened) audio = stream }
             @JvmStatic @Implementation fun selectSubtitle(handle: Long, stream: Int) { subtitle = stream }
-            @JvmStatic @Implementation fun seek(handle: Long, ms: Long) { position = ms }
+            @JvmStatic @Implementation fun seek(handle: Long, ms: Long) {
+                position = ms
+                if (playsAgain) ended = false
+            }
             // Leave aspect unknown: Robolectric's SurfaceHolder has no decoded frame for PixelCopy.
             @JvmStatic @Implementation fun state(handle: Long): String {
                 read = handle
+                reads++
                 return if (position == 0L && error == null) {
                     """{"positionMs":0,"playing":false,"buffering":true,"ended":false,"tracks":[]}"""
                 } else """{
-                "positionMs":$position,"durationMs":120000,"playing":false,"buffering":$stalled,"ended":false,
+                "positionMs":$position,"durationMs":120000,"playing":false,"buffering":$stalled,"ended":$ended,
                 ${if (hasPicture) "\"videoWidth\":1280," else ""}${error?.let { "\"error\":\"$it\"," }.orEmpty()}
                 "audio":$audio,"subtitle":$subtitle,
                 "tracks":[{"kind":"audio","stream":3,"title":"Main","codec":"aac"},
@@ -133,7 +155,10 @@ class VideoPageTest {
         ExternalDiscoveryApi.clearnetRequestHook = null
     }
 
-    private fun show(current: ActiveVideo = video, library: List<Entry> = emptyList(), buffering: Boolean = false) {
+    private fun show(
+        current: ActiveVideo = video, library: List<Entry> = emptyList(), buffering: Boolean = false,
+        parent: CompositionContext? = null,
+    ) {
         activity.actionBar?.hide()
         Player.audio = 5
         Player.subtitle = -1
@@ -142,6 +167,8 @@ class VideoPageTest {
         Player.error = null
         Player.hasPicture = true
         Player.stalled = false
+        Player.ended = false
+        Player.playsAgain = true
         model.activeVideo.value = current
         model.videoMode.value = VideoDisplayMode.Fullscreen
         if (library.isNotEmpty()) {
@@ -153,7 +180,7 @@ class VideoPageTest {
             model.selectRoomTab(Room.Watch, 1)
             activity.setContent { App(model, host) }
         } else {
-            activity.setContent {
+            activity.setContent(parent) {
                 val mode = model.videoMode.collectAsState().value
                 if (mode != VideoDisplayMode.Closed) VideoSessionHost(model, host, current.entry, playbackId = current.playbackId, mode = mode)
             }
@@ -317,6 +344,148 @@ class VideoPageTest {
 
         open("river", 3L)
         assertEquals("Another file keeps its own track", 5, Player.audio)
+    }
+
+    private fun settle(ms: Long) {
+        rule.mainClock.advanceTimeBy(ms)
+        rule.waitForIdle()
+    }
+
+    /** Plays the first of two films to its end, then picks a chapter while the next film is offered. */
+    private fun endThenPickAChapter(playsAgain: Boolean) {
+        endWithANextFilm(playsAgain)
+        action("2 Second part").performSemanticsAction(SemanticsActions.OnClick)
+        assertEquals(60_000L, Player.position)
+        settle(8_000)
+    }
+
+    /** Plays the first of two films to its end, with the chapters open. */
+    private fun endWithANextFilm(playsAgain: Boolean = true, parent: CompositionContext? = null) {
+        show(parent = parent)
+        Player.playsAgain = playsAgain
+        ReflectionHelpers.getField<MutableStateFlow<VideoQueueState>>(model, "_videoQueue").value = VideoQueueState(
+            items = listOf(
+                VideoQueueItem(entry = video.entry, title = "Sample film"),
+                VideoQueueItem(entry = Entry("test", "next", "Next film", 0L, "", false, streamUrl = ""), title = "Next film"),
+            ),
+            currentIndex = 0,
+        )
+        action("Chapters").performClick()
+        Player.position = 120_000L
+        Player.ended = true
+        settle(600)
+        rule.onNode(hasText("Play Now")).assertExists()
+    }
+
+    /** Runs the clock until the app reads the player once more. Returns the time that took. */
+    private fun stepToTheNextRead(): Int {
+        val before = Player.reads
+        var ms = 0
+        while (Player.reads == before && ms < 300) {
+            rule.mainClock.advanceTimeBy(1, ignoreFrameDuration = true)
+            ms++
+        }
+        assertEquals("The app must read the player once", before + 1, Player.reads)
+        return ms
+    }
+
+    @Test fun aReplayThatOnlyTheEndOfTheCountdownSeesStillEndsAgain() {
+        endWithANextFilm()
+        rule.mainClock.autoAdvance = false
+        val last = rule.onNode(hasText("UP NEXT IN 1s"))
+        repeat(500) { if (runCatching { last.assertExists() }.isFailure) rule.mainClock.advanceTimeByFrame() }
+        last.assertExists()
+        rule.mainClock.advanceTimeBy(800, ignoreFrameDuration = true)
+        // The film plays between a sample and the last check of the countdown, and ends before the next sample.
+        stepToTheNextRead()
+        Player.ended = false
+        assertTrue("The countdown must check before the next sample", stepToTheNextRead() < 250)
+        Player.ended = true
+        assertEquals("The film that plays again must stay", 0, model.videoQueue.value.currentIndex)
+        rule.mainClock.autoAdvance = true
+        settle(10_000)
+        assertEquals("The second end must offer the next film too", 1, model.videoQueue.value.currentIndex)
+    }
+
+    @Test fun aSeekAfterTheEndKeepsTheFilmUntilItEndsAgain() {
+        endThenPickAChapter(playsAgain = true)
+        assertEquals("The film that plays again must stay", 0, model.videoQueue.value.currentIndex)
+        rule.onNode(hasText("Play Now")).assertDoesNotExist()
+
+        Player.position = 120_000L
+        Player.ended = true
+        settle(600)
+        rule.onNode(hasText("Play Now")).assertExists()
+        settle(8_000)
+        assertEquals("The second end must offer the next film too", 1, model.videoQueue.value.currentIndex)
+    }
+
+    @Test fun aShortReplayAfterACancelledOfferOffersTheNextFilmAgain() {
+        endWithANextFilm()
+        rule.onNode(hasText("Cancel") and hasClickAction()).performSemanticsAction(SemanticsActions.OnClick)
+        settle(600)
+        rule.onNode(hasText("Play Now")).assertDoesNotExist()
+        // The clock stands still: the film plays and ends again before the app can take a sample.
+        rule.mainClock.autoAdvance = false
+        action("2 Second part").performSemanticsAction(SemanticsActions.OnClick)
+        assertFalse("The seek must play the film again", Player.ended)
+        Player.position = 120_000L
+        Player.ended = true
+        rule.mainClock.autoAdvance = true
+        settle(600)
+        rule.onNode(hasText("Play Now")).assertExists("The second end must offer the next film")
+        settle(8_000)
+        assertEquals(1, model.videoQueue.value.currentIndex)
+    }
+
+    /** Gives no frame while [held]: timers run on, but nothing recomposes, as while the app is stopped. */
+    private class HeldFrames(private val frames: MonotonicFrameClock) : MonotonicFrameClock {
+        val held = MutableStateFlow(false)
+        override suspend fun <R> withFrameNanos(onFrame: (Long) -> R): R {
+            held.first { !it }
+            return frames.withFrameNanos(onFrame)
+        }
+    }
+
+    // The rule's own recomposer does not follow the activity, so stopping the activity would not hold the frames.
+    @Test fun aSecondEndWhileNothingRecomposesOffersTheNextFilmAfterwards() {
+        lateinit var ruleContext: CoroutineContext
+        activity.setContent { ruleContext = rememberCoroutineScope().coroutineContext }
+        rule.waitForIdle()
+        val frames = HeldFrames(ruleContext[MonotonicFrameClock]!!)
+        val context = ruleContext.minusKey(Job) + frames
+        val recomposer = Recomposer(context)
+        val scope = CoroutineScope(context + Job())
+        scope.launch { recomposer.runRecomposeAndApplyChanges() }
+        try {
+            endWithANextFilm(parent = recomposer)
+            frames.held.value = true
+            settle(100)
+
+            model.dispatchVideoMediaAction(MediaAction.SkipBack)
+            assertFalse("The seek must play the film again", Player.ended)
+            settle(5_500)
+            assertEquals("The film that plays again must stay", 0, model.videoQueue.value.currentIndex)
+            Player.position = 120_000L
+            Player.ended = true
+            settle(600)
+            rule.onNode(hasText("Play Now")).assertExists("The screen must still show its old frame")
+            assertEquals("The first offer must not go on", 0, model.videoQueue.value.currentIndex)
+
+            frames.held.value = false
+            settle(600)
+            rule.onNode(hasText("Play Now")).assertExists("The second end must offer the next film")
+            settle(8_000)
+            assertEquals("The second offer must count down", 1, model.videoQueue.value.currentIndex)
+        } finally {
+            recomposer.cancel()
+            scope.cancel()
+        }
+    }
+
+    @Test fun aFilmThatStaysAtItsEndGoesToTheNextOne() {
+        endThenPickAChapter(playsAgain = false)
+        assertEquals(1, model.videoQueue.value.currentIndex)
     }
 
     @Test fun chapterSelectionSeeksAndSoundOnlyKeepsTheSession() {

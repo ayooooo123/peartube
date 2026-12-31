@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -24,7 +25,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use peartube::keychain;
 use peartube::library_reload::draw_each;
-use peartube::media_source::{DownloadSource, download_source};
+use peartube::media_source::{DownloadName, DownloadSource, download_source};
 use peartube::personal_files::{self, AccountCopy, normalize_meta_key, normalize_ts_ms};
 use peartube::refresh_pace::{RefreshPace, Usage};
 use peartube::settings::{Settings, SourceSpec};
@@ -10533,7 +10534,7 @@ fn sanitize_download_stem(raw: &str) -> String {
     }
 }
 
-fn unique_download_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+fn unique_download_path(dir: &Path, stem: &str, ext: &str) -> Result<(DownloadName, File), String> {
     let lower = stem.to_ascii_lowercase();
     let known = [".mkv", ".mp4", ".webm", ".mov", ".avi", ".m4v", ".ts", ".ogv", ".ogg", ".flac", ".mp3"];
     let (base, suffix) = known
@@ -10541,17 +10542,11 @@ fn unique_download_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
         .find(|e| lower.ends_with(*e))
         .map(|e| (&stem[..stem.len() - e.len()], *e))
         .unwrap_or((stem, ext));
-    let first = dir.join(format!("{base}{suffix}"));
-    if !first.exists() && !dir.join(format!("{base}{suffix}.part")).exists() {
-        return first;
-    }
-    for n in 2..1000 {
-        let candidate = dir.join(format!("{base} ({n}){suffix}"));
-        if !candidate.exists() && !dir.join(format!("{base} ({n}){suffix}.part")).exists() {
-            return candidate;
-        }
-    }
-    dir.join(format!("{base}-{}{suffix}", std::process::id()))
+    let last = format!("{base}-{}{suffix}", std::process::id());
+    let names = std::iter::once(format!("{base}{suffix}"))
+        .chain((2..1000).map(|n| format!("{base} ({n}){suffix}")))
+        .chain(std::iter::once(last));
+    DownloadName::reserve(dir, names)
 }
 
 fn stream_entry_to_downloads(
@@ -10613,15 +10608,10 @@ fn stream_entry_to_downloads(
     } else {
         ext
     };
-    let final_path = unique_download_path(&downloads_dir, &stem, &ext);
-    let part_path = downloads_dir.join(format!(
-        "{}.part",
-        final_path.file_name().and_then(|s| s.to_str()).unwrap_or("media.mkv")
-    ));
+    let (name, file) = unique_download_path(&downloads_dir, &stem, &ext)?;
 
     let mut chunk = vec![0u8; 256 * 1024];
     let write_res = (|| -> Result<u64, String> {
-        let file = std::fs::File::create(&part_path).map_err(|e| format!("Create {}: {e}", part_path.display()))?;
         let mut out = BufWriter::with_capacity(512 * 1024, file);
         let mut total_written = 0u64;
         loop {
@@ -10642,23 +10632,11 @@ fn stream_entry_to_downloads(
         Ok(total_written)
     })();
 
-    match write_res {
-        Ok(written) => {
-            if expected_size > 0 && written != expected_size {
-                let _ = std::fs::remove_file(&part_path);
-                return Err(format!("Incomplete transfer ({written} of {expected_size} bytes)"));
-            }
-            std::fs::rename(&part_path, &final_path).map_err(|e| {
-                let _ = std::fs::remove_file(&part_path);
-                format!("Finalize download: {e}")
-            })?;
-            Ok(final_path)
-        }
-        Err(err) => {
-            let _ = std::fs::remove_file(&part_path);
-            Err(err)
-        }
+    let written = write_res?;
+    if expected_size > 0 && written != expected_size {
+        return Err(format!("Incomplete transfer ({written} of {expected_size} bytes)"));
     }
+    name.finish().map_err(|e| format!("Finalize download: {e}"))
 }
 
 fn collect_discover_thumbs(creators: &[DiscoverCreator], items: &[DiscoverItem]) -> Vec<String> {

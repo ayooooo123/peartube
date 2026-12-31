@@ -1479,7 +1479,7 @@ test(
     // and (d) the concurrent live write stayed byte-for-byte intact.
     viewer = await createNode({ storage: viewerDir, bootstrap: testnet.bootstrap })
     const liveWriteSession = viewer.openStoreSession()
-    const liveWriteCore = liveWriteSession.get({ name: 'meta:concurrent-live-write' })
+    const liveWriteCore = liveWriteSession.get({ name: 'video:concurrent-live-write' })
     await liveWriteCore.ready()
     const concurrentPayload = randomBytes(32 * 1024)
     try {

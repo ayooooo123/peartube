@@ -8,6 +8,7 @@ import c from 'compact-encoding'
 import ByteStream from 'hypercore-byte-stream'
 import { BLOB_BLOCK_SIZE, HEX64, MEDIA_FILE, isUniform512, mediaFormat } from './protocol.js'
 import { createStallGuard } from './media-stall.js'
+import { isTailProbe } from './stream-trim.js'
 
 // Verified in PR-0 benchmark: 60 KiB fits inside one 64 KiB bare-kit ipcRead buffer,
 // yielding 788 MiB/s throughput, 0.18 ms control p50, and 1.0x copy amplification.
@@ -313,15 +314,8 @@ export function createMediaSessionManager(opts = {}) {
     const length = reqLen > 0 ? Math.min(reqLen, total - start) : total - start
     if (length <= 0) return
 
-    const prevPos = session.lastByte || 0
-    const tailZone = Math.min(16 * 1024 * 1024, Math.floor(total * 0.1))
-    const isTailProbe =
-      total >= 4 * 1024 * 1024 &&
-      start > 0 &&
-      start >= total - tailZone &&
-      length <= tailZone &&
-      prevPos < total * 0.25
-    const trackPlayhead = !probe && !isTailProbe
+    const place = session.lastByte || 0
+    const trackPlayhead = !probe && !isTailProbe({ total, start, length, place })
 
     const chunkBytes = Math.max(4096, Number(range.chunkBytes) || MEDIA_CHUNK_BYTES)
     const blobEnd = blob.blockOffset + blob.blockLength

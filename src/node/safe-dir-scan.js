@@ -310,6 +310,23 @@ export const safeDirStats = defaultScanner.safeDirStats
 export const listDirectSubdirs = defaultScanner.listDirectSubdirs
 export const scanDbDir = defaultScanner.scanDbDir
 
+/** Bytes of the regular files at [path] and below it, without following symlinks. Works on every platform. */
+export function dirBytesSafe(path) {
+  let names
+  try {
+    const stat = lstatSync(path)
+    if (stat.isFile()) return stat.size
+    if (!stat.isDirectory()) return 0
+    names = readdirSync(path)
+  } catch (err) {
+    if (!IGNORABLE_FS_CODES.has(err?.code)) {
+      logger.debug('safe-dir-scan size failed:', err?.code || err?.message || err)
+    }
+    return 0
+  }
+  return names.reduce((bytes, name) => bytes + dirBytesSafe(join(path, name)), 0)
+}
+
 /**
  * Deletes regular files and real subdirectories inside [dir] without following symlinks
  * and without removing [dir] itself. Returns total bytes of regular files deleted.

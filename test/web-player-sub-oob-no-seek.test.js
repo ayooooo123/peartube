@@ -96,7 +96,9 @@ test('worker runs async out-of-band Range backfill on STEP_NEED_BYTES during set
   assert.ok(startIdx >= 0, 'abortSubBackfill must exist')
   const endIdx = WORKER_SRC.indexOf('function ensureBinaryCueCache (', startIdx)
   assert.ok(endIdx > startIdx, 'runAsyncSubBackfill slice bounds must exist')
-  const helperSrc = WORKER_SRC.slice(startIdx, endIdx)
+  const helperSrc =
+    sliceBetween(WORKER_SRC, 'function asideHeaders (', 'function startDeferredTailFetch (') +
+    WORKER_SRC.slice(startIdx, endIdx)
 
   const posted = []
   const drained = []

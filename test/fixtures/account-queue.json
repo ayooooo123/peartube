@@ -1,0 +1,310 @@
+{
+  "about": "Rules for account writes that wait on a device, and for Clear History. The app (test/account-queue-rules.test.js) and peartube-native run the same cases. Times are ms. 1800000000000 is 'now'.",
+  "stamp": [
+    { "name": "nothing known: the entry keeps its time", "at": 1800000000000, "floor": 0, "now": 1800000000000, "expect": 1800000000000 },
+    { "name": "a device a year ahead wrote the known entry: a write made now comes after it", "at": 1800000000000, "floor": 1831536000000, "now": 1800000000000, "expect": 1831536000001 },
+    { "name": "this device is a year behind: a write made now comes after the known entry", "at": 1768464000000, "floor": 1800000000000, "now": 1768464000000, "expect": 1800000000001 },
+    { "name": "an entry made long ago keeps its time and loses", "at": 1799990000000, "floor": 1831536000000, "now": 1800000000000, "expect": 1799990000000 },
+    { "name": "an entry older than a normal known one keeps its time", "at": 1799999999000, "floor": 1799999999500, "now": 1800000000000, "expect": 1799999999000 },
+    { "name": "a delete comes after what it deletes", "deleted": true, "at": 1800000000000, "floor": 1831536000000, "now": 1800000000000, "expect": 1831536000001 }
+  ],
+  "send": [
+    {
+      "name": "an edit made while it waited beats an entry from a clock a day ahead",
+      "key": "watch:a",
+      "row": { "at": 1799996400000, "queuedAt": 1799996401000, "value": { "positionMs": 700, "updatedAt": 1799996400000 } },
+      "held": { "at": 1800086400000, "value": { "positionMs": 5000, "updatedAt": 1800086400000 } },
+      "now": 1800000000000,
+      "expect": 1800086400001
+    },
+    {
+      "name": "so does an edit of a follow, which has its own time field",
+      "key": "discover:youtube:UC1",
+      "row": { "at": 1799996400000, "queuedAt": 1799996400000, "value": { "source": "youtube", "id": "UC1", "name": "Two", "addedAt": 1799996400000 } },
+      "held": { "at": 1800086400000, "value": { "source": "youtube", "id": "UC1", "name": "One", "addedAt": 1800086400000 } },
+      "now": 1800000000000,
+      "expect": 1800086400001
+    },
+    {
+      "name": "so does a delete",
+      "key": "watch:a",
+      "row": { "at": 1799996400000, "queuedAt": 1799996400000, "deleted": true },
+      "held": { "at": 1800086400000, "value": { "positionMs": 5000, "updatedAt": 1800086400000 } },
+      "now": 1800000000000,
+      "expect": 1800086400001
+    },
+    {
+      "name": "so does a new entry after a delete",
+      "key": "watch:a",
+      "row": { "at": 1799996400000, "queuedAt": 1799996400000, "value": { "positionMs": 700, "updatedAt": 1799996400000 } },
+      "held": { "at": 1800086400000, "deleted": true },
+      "now": 1800000000000,
+      "expect": 1800086400001
+    },
+    {
+      "name": "an old copy that was queued later loses",
+      "key": "watch:a",
+      "row": { "at": 1799996340000, "queuedAt": 1799996400000, "value": { "positionMs": 700, "updatedAt": 1799996340000 } },
+      "held": { "at": 1800086400000, "value": { "positionMs": 5000, "updatedAt": 1800086400000 } },
+      "now": 1800000000000,
+      "expect": null
+    },
+    {
+      "name": "an old copy of what the clock ahead wrote loses to its next entry",
+      "key": "watch:a",
+      "row": { "at": 1800086395000, "queuedAt": 1799996400000, "value": { "positionMs": 700, "updatedAt": 1800086395000 } },
+      "held": { "at": 1800086400000, "value": { "positionMs": 5000, "updatedAt": 1800086400000 } },
+      "now": 1800000000000,
+      "expect": null
+    },
+    {
+      "name": "an edit that the account took before the app stopped is not written again",
+      "key": "watch:a",
+      "row": { "at": 1799996400000, "queuedAt": 1799996400000, "value": { "positionMs": 700, "updatedAt": 1799996400000 } },
+      "held": { "at": 1800086400001, "value": { "positionMs": 700, "updatedAt": 1800086400001 } },
+      "now": 1800000000000,
+      "expect": null
+    },
+    {
+      "name": "nor is a delete that the account took",
+      "key": "watch:a",
+      "row": { "at": 1799996400000, "queuedAt": 1799996400000, "deleted": true },
+      "held": { "at": 1800086400001, "deleted": true },
+      "now": 1800000000000,
+      "expect": null
+    },
+    {
+      "name": "a later time that has passed counts as newer",
+      "key": "watch:a",
+      "row": { "at": 1799996400000, "queuedAt": 1799996400000, "value": { "positionMs": 700, "updatedAt": 1799996400000 } },
+      "held": { "at": 1799999999000, "value": { "positionMs": 5000, "updatedAt": 1799999999000 } },
+      "now": 1800000000000,
+      "expect": null
+    },
+    {
+      "name": "a newer row keeps its own time",
+      "key": "watch:a",
+      "row": { "at": 1799996400000, "queuedAt": 1799996400000, "value": { "positionMs": 700, "updatedAt": 1799996400000 } },
+      "held": { "at": 1799996399000, "value": { "positionMs": 5000, "updatedAt": 1799996399000 } },
+      "now": 1800000000000,
+      "expect": 1799996400000
+    }
+  ],
+  "clear": [
+    {
+      "name": "clocks agree: every row up to the clear goes, also one the clearing device did not know",
+      "clears": { "watch-cleared:1799999000000": { "at": 1799999000000, "seen": [1799990000000] } },
+      "now": 1800000000000, "firstSeen": {},
+      "rows": [1799990000000, 1799995000000, 1799999000001], "gone": [1799990000000, 1799995000000],
+      "clearedAt": 1799999000000, "keeps": {}
+    },
+    {
+      "name": "the clearing clock is a year ahead: what it knew goes, what was watched after the clear stays",
+      "clears": { "watch-cleared:1831536000000": { "at": 1831536000000, "seen": [1831535000000, 1799990000000] } },
+      "now": 1800000000000, "firstSeen": {},
+      "rows": [1799980000000, 1799990000000, 1799999000000, 1800000000000, 1831535000000],
+      "gone": [1799980000000, 1799990000000, 1831535000000],
+      "clearedAt": 1799990000000, "keeps": { "1831536000000": 1800000000000 }
+    },
+    {
+      "name": "the same clear when its date has come: the answer stays the same",
+      "clears": { "watch-cleared:1831536000000": { "at": 1831536000000, "seen": [1831535000000, 1799990000000] } },
+      "now": 1840000000000, "firstSeen": { "1831536000000": 1800000000000 },
+      "rows": [1799990000000, 1800000000000, 1831535000000, 1831535500000], "gone": [1799990000000, 1831535000000],
+      "clearedAt": 1799990000000, "keeps": { "1831536000000": 1800000000000 }
+    },
+    {
+      "name": "the receiving clock is more than a week behind: what the clearing device knew goes, later rows stay",
+      "clears": { "watch-cleared:1800000000000": { "at": 1800000000000, "seen": [1799999000000, 1799000000000] } },
+      "now": 1799200000000, "firstSeen": {},
+      "rows": [1799000000000, 1799200000000, 1799999000000, 1799999500000, 1800000000001],
+      "gone": [1799000000000, 1799999000000],
+      "clearedAt": 1799000000000, "keeps": { "1800000000000": 1799200000000 }
+    },
+    {
+      "name": "a clock that is not set yet gives an answer that is not kept",
+      "clears": { "watch-cleared:1800000000000": { "at": 1800000000000, "seen": [1799999000000] } },
+      "now": 1000, "firstSeen": {},
+      "rows": [1799999000000, 1799999500000], "gone": [1799999000000],
+      "clearedAt": 0, "keeps": {}
+    },
+    {
+      "name": "the first receipt after the wrong date: this device takes the clear at its word",
+      "clears": { "watch-cleared:1831536000000": { "at": 1831536000000, "seen": [1799990000000] } },
+      "now": 1840000000000, "firstSeen": {},
+      "rows": [1799990000000, 1800000000000, 1831536000001], "gone": [1799990000000, 1800000000000],
+      "clearedAt": 1831536000000, "keeps": {}
+    },
+    {
+      "name": "the clearing clock is far behind: the app dates the clear at the newest row it knows, later rows stay",
+      "clears": { "watch-cleared:1799990000000": { "at": 1799990000000, "seen": [1799990000000, 1799980000000] } },
+      "now": 1800000000000, "firstSeen": {},
+      "rows": [1799980000000, 1799990000000, 1799999000000], "gone": [1799980000000, 1799990000000],
+      "clearedAt": 1799990000000, "keeps": {}
+    },
+    {
+      "name": "a second clear dated after a first one a year ahead: rows that stayed go, a row watched later stays",
+      "clears": {
+        "watch-cleared:1831536000000": { "at": 1831536000000, "seen": [1799990000000] },
+        "watch-cleared:1831536000001": { "at": 1831536000001, "seen": [1799999000000] }
+      },
+      "now": 1800000000000, "firstSeen": { "1831536000000": 1799995000000 },
+      "rows": [1799990000000, 1799999000000, 1800000000000], "gone": [1799990000000, 1799999000000],
+      "clearedAt": 1799999000000, "keeps": { "1831536000000": 1799995000000, "1831536000001": 1800000000000 }
+    },
+    {
+      "name": "a normal clear after one from a clock ahead still clears up to its own time",
+      "clears": {
+        "watch-cleared:1831536000000": { "at": 1831536000000, "seen": [1799990000000] },
+        "watch-cleared:1800000000000": { "at": 1800000000000, "seen": [1799999000000] }
+      },
+      "now": 1800000000000, "firstSeen": {},
+      "rows": [1799999000000, 1799999500000, 1800000000001], "gone": [1799999000000, 1799999500000],
+      "clearedAt": 1800000000000, "keeps": { "1831536000000": 1800000000000 }
+    }
+  ],
+  "waiting": [
+    {
+      "name": "a followed channel with no known time keeps the date 1",
+      "items": [
+        {
+          "line": "a",
+          "ts": 1000000000005,
+          "record": {
+            "type": "put",
+            "key": "source:abababababababababababababababababababababababababababababababab",
+            "value": { "kind": "channel", "alias": "Copy", "addedAt": 1 }
+          }
+        }
+      ],
+      "clear": 0,
+      "rows": [
+        {
+          "line": "a",
+          "key": "source:abababababababababababababababababababababababababababababababab",
+          "at": 1,
+          "deleted": false
+        }
+      ],
+      "gone": [],
+      "clearedAt": 0,
+      "clearWaiting": false
+    },
+    {
+      "name": "one row per key, the newest by entry time; a shelf row of an earlier build and an unknown row stay",
+      "items": [
+        { "line": "a", "ts": 1000000000001, "record": { "type": "put", "key": "watch:film", "value": { "positionMs": 1, "updatedAt": 1000000000001 } } },
+        { "line": "b", "ts": 1000000000009, "record": { "type": "watchProgress", "key": "film", "positionMs": 9, "updatedAt": 1000000000009 } },
+        { "line": "c", "ts": 1000000000010, "record": { "type": "put", "key": "watch:film", "value": { "positionMs": 5, "updatedAt": 1000000000005 } } },
+        { "line": "d", "ts": 1000000000011, "record": { "type": "visitedShelf", "key": "shelf:peer-1", "peer": "peer-1", "label": "Shelf", "folderCount": 2, "visitedAt": 1000000000007 } },
+        { "line": "e", "ts": 1000000000012, "record": { "type": "later-build", "key": "watch:film" } },
+        { "line": "f", "ts": 1000000000013, "record": { "type": "del", "key": "discover:youtube:UC1" } }
+      ],
+      "clear": 0,
+      "rows": [
+        { "line": "b", "key": "watch:film", "at": 1000000000009, "deleted": false },
+        { "line": "d", "key": "shelf:peer-1", "at": 1000000000007, "deleted": false },
+        { "line": "f", "key": "discover:youtube:UC1", "at": 1000000000013, "deleted": true }
+      ],
+      "gone": ["a", "c"],
+      "clearedAt": 0,
+      "clearWaiting": false
+    },
+    {
+      "name": "a waiting clear removes the watch rows at or before it, deletes too, and nothing else",
+      "items": [
+        { "line": "a", "ts": 1000000000001, "record": { "type": "put", "key": "watch:old", "value": { "positionMs": 1, "updatedAt": 1000000000001 } } },
+        { "line": "b", "ts": 1000000000002, "record": { "type": "del", "key": "watch:gone", "ts": 1000000000002 } },
+        { "line": "c", "ts": 1000000000003, "record": { "type": "put", "key": "discover:youtube:UC1", "value": { "source": "youtube", "id": "UC1", "addedAt": 1000000000003 } } },
+        { "line": "d", "ts": 1000000000005, "record": { "type": "put", "key": "watch-cleared:1000000000005", "value": { "at": 1000000000005 } } },
+        { "line": "e", "ts": 1000000000006, "record": { "type": "put", "key": "watch:new", "value": { "positionMs": 1, "updatedAt": 1000000000006 } } }
+      ],
+      "clear": 0,
+      "rows": [
+        { "line": "c", "key": "discover:youtube:UC1", "at": 1000000000003, "deleted": false },
+        { "line": "d", "key": "watch-cleared:1000000000005", "at": 1000000000005, "deleted": false },
+        { "line": "e", "key": "watch:new", "at": 1000000000006, "deleted": false }
+      ],
+      "gone": ["a", "b"],
+      "clearedAt": 1000000000005,
+      "clearWaiting": true
+    },
+    {
+      "name": "a clear of another device removes waiting rows too",
+      "items": [
+        { "line": "a", "ts": 1000000000001, "record": { "type": "put", "key": "watch:old", "value": { "positionMs": 1, "updatedAt": 1000000000001 } } }
+      ],
+      "clear": 1000000000005,
+      "rows": [],
+      "gone": ["a"],
+      "clearedAt": 1000000000005,
+      "clearWaiting": false
+    }
+  ],
+  "plan": [
+    {
+      "name": "a waiting row shows over an older account entry and a newer account entry stays",
+      "account": {
+        "watch:moved": { "value": { "positionMs": 5000, "updatedAt": 1000000000009 }, "ts": 1000000000009 },
+        "watch:behind": { "value": { "positionMs": 100, "updatedAt": 1000000000001 }, "ts": 1000000000001 }
+      },
+      "deleted": { "watch:deleted": 1000000000009 },
+      "rows": [
+        { "key": "watch:moved", "at": 1000000000002, "deleted": false, "value": { "positionMs": 200, "updatedAt": 1000000000002 } },
+        { "key": "watch:behind", "at": 1000000000002, "deleted": false, "value": { "positionMs": 200, "updatedAt": 1000000000002 } },
+        { "key": "watch:deleted", "at": 1000000000002, "deleted": false, "value": { "positionMs": 200, "updatedAt": 1000000000002 } }
+      ],
+      "local": {},
+      "put": { "behind": 200, "moved": 5000 },
+      "remove": []
+    },
+    {
+      "name": "at the same time a waiting row with another value shows, and a delete stays",
+      "account": { "watch:edited": { "value": { "positionMs": 100, "updatedAt": 1000000000002 }, "ts": 1000000000002 } },
+      "deleted": { "watch:deleted": 1000000000002 },
+      "rows": [
+        { "key": "watch:edited", "at": 1000000000002, "deleted": false, "value": { "positionMs": 200, "updatedAt": 1000000000002 } },
+        { "key": "watch:deleted", "at": 1000000000002, "deleted": false, "value": { "positionMs": 200, "updatedAt": 1000000000002 } }
+      ],
+      "local": {},
+      "put": { "edited": 200 },
+      "remove": []
+    },
+    {
+      "name": "at the same time a waiting delete does not remove an entry",
+      "account": { "watch:film": { "value": { "positionMs": 100, "updatedAt": 1000000000002 }, "ts": 1000000000002 } },
+      "deleted": {},
+      "rows": [{ "key": "watch:film", "at": 1000000000002, "deleted": true }],
+      "local": {},
+      "put": { "film": 100 },
+      "remove": []
+    },
+    {
+      "name": "a waiting delete removes the entry",
+      "account": { "watch:film": { "value": { "positionMs": 100, "updatedAt": 1000000000001 }, "ts": 1000000000001 } },
+      "deleted": {},
+      "rows": [{ "key": "watch:film", "at": 1000000000002, "deleted": true }],
+      "local": { "film": { "positionMs": 100, "updatedAt": 1000000000001 } },
+      "put": {},
+      "remove": ["film"]
+    },
+    {
+      "name": "the newest clear counts; rows watched after it stay",
+      "account": {
+        "watch-cleared:1000000000003": { "value": { "at": 1000000000003 }, "ts": 1000000000003 },
+        "watch-cleared:1000000000005": { "value": { "at": 1000000000005 }, "ts": 1000000000005 },
+        "watch:old": { "value": { "positionMs": 1, "updatedAt": 1000000000005 }, "ts": 1000000000005 },
+        "watch:new": { "value": { "positionMs": 7, "updatedAt": 1000000000006 }, "ts": 1000000000006 }
+      },
+      "deleted": {},
+      "rows": [],
+      "local": {
+        "old": { "positionMs": 1, "updatedAt": 1000000000005 },
+        "local-old": { "positionMs": 1, "updatedAt": 1000000000004 },
+        "local-new": { "positionMs": 1, "updatedAt": 1000000000006 }
+      },
+      "put": { "new": 7 },
+      "remove": ["local-old", "old"]
+    }
+  ]
+}

@@ -303,7 +303,6 @@ export async function reconcileRelaySourcesWithAccount(
     const shouldBackfill = !backfilledAccounts || !backfilledAccounts.has(st.accountKey)
     if (shouldBackfill) {
       backfilledAccounts?.add(st.accountKey)
-      const now = Date.now()
       for (const [key, src] of localByKey.entries()) {
         if (remoteByKey.has(key) || Object.hasOwn(tombstones, `source:${key}`)) continue
         await node
@@ -311,7 +310,8 @@ export async function reconcileRelaySourcesWithAccount(
             key,
             kind: String(src?.kind || '').trim() || 'channel',
             alias: String(src?.alias || '').trim(),
-            addedAt: now
+            // The account's own record may not have arrived yet. The oldest time only fills a gap.
+            addedAt: 1
           })
           .catch(() => {})
       }

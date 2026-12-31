@@ -2784,7 +2784,7 @@ class AppModel(private val app: Application) {
                     entries.value.map { if (it.id == current.id && it.sha256 == current.sha256) current else it },
                 )
             }
-            return current
+            return noDevice.shown(listOf(current)).single()
         }
         // Never hand a stale loopback URL from a previous app session to NativePlayer.
         return if (isLoopbackStreamUrl(entry.streamUrl) && status.value == null) {

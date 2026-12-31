@@ -163,7 +163,7 @@ class SongWithNoDeviceTest {
             return when (method) {
                 "status", "start" -> JSONObject()
                 "identity" -> JSONObject().put("channel", account ?: throw WorkerException("no account in this test"))
-                "search" -> if (!holdLists) JSONArray(library) else {
+                "search" -> if (!holdLists) JSONArray(if (params.isNull("id")) library else library + foundById) else {
                     heldLists += continuation
                     COROUTINE_SUSPENDED
                 }
@@ -173,6 +173,9 @@ class SongWithNoDeviceTest {
 
         companion object {
             @Volatile var library: List<JSONObject> = emptyList()
+
+            /** Files that only a search for their id finds: the full list does not hold them. */
+            @Volatile var foundById: List<JSONObject> = emptyList()
             val calls = CopyOnWriteArrayList<String>()
             @Volatile var account: String? = null
 
@@ -239,7 +242,7 @@ class SongWithNoDeviceTest {
             when (dec.uint()) {
                 PearTubeIpcCommands.MEDIA_OPEN -> {
                     val request = String(data, Charsets.ISO_8859_1)
-                    opened += Engine.library.map { it.getString("key") }.first { it in request }
+                    opened += (Engine.library + Engine.foundById).map { it.getString("key") }.first { it in request }
                     enc.uint(BareRpcWire.TYPE_RESPONSE)
                     enc.uint(id)
                     enc.bool(false)
@@ -275,6 +278,7 @@ class SongWithNoDeviceTest {
         ExternalDiscoveryApi.clearnetRequestHook = null
         FreshSessionNetwork.connectionFactoryForTesting = null
         Engine.library = emptyList()
+        Engine.foundById = emptyList()
         Engine.calls.clear()
         Engine.warmed.clear()
         Engine.account = null
@@ -289,6 +293,8 @@ class SongWithNoDeviceTest {
     private fun nobodyHasIt(n: Int, album: String = "A") =
         song(n, album, open = true, swarm = "settled", seeders = 0).put("lookedUpAt", System.currentTimeMillis())
     private fun devicesHaveIt(n: Int, seeders: Int) = song(n, "A", open = true, swarm = "settled", seeders = seeders)
+    /** As an engine that does not say when it looked: its lookup may be from before the network changed. */
+    private fun nobodyHasItUntimed(n: Int) = devicesHaveIt(n, seeders = 0)
     private fun saved(n: Int) = notLookedUp(n).put("local", true).put("cachedBytes", 1_000_000L).put("playable", true)
 
     private fun song(n: Int, album: String, open: Boolean, swarm: String, seeders: Int) = JSONObject()
@@ -406,6 +412,39 @@ class SongWithNoDeviceTest {
         assertTrue("two songs were looked up and not found", exists(hasText("2 with no device right now")))
         library(saved(1), devicesHaveIt(2, 1), devicesHaveIt(3, 1), notLookedUp(4), lookupRuns(5))
         assertFalse("no such song is left", exists(hasText("with no device right now", substring = true)))
+    }
+
+    @Test fun aLookupWithoutATimeMarksAndCountsNoSong() {
+        start(nobodyHasItUntimed(1), nobodyHasItUntimed(2), notLookedUp(3))
+        assertEquals("every song is listed", listOf("Song 1", "Song 2", "Song 3"), titles())
+        val marked = (1..3).filter { exists(row(it, noDevice)) }
+        val counted = exists(hasText("with no device right now", substring = true))
+        assertEquals("no song is marked or counted", emptyList<Int>() to false, marked to counted)
+    }
+
+    @Test fun shufflePlaysSongsWhoseLookupHasNoTime() {
+        holders += listOf("A-1", "A-2")
+        start(nobodyHasItUntimed(1), nobodyHasItUntimed(2))
+        press("Shuffle all", hasTestTag("library.shuffleAll"))
+        assertFalse("Shuffle does not say that nobody has them", model.notice.value == noneHere)
+        await("a song plays") { opened.size == 1 && playing(opened.single()) }
+        Player.endSong()
+        await("the other one follows") { opened.size == 2 && playing(opened.last()) }
+        assertEquals(setOf("A-1", "A-2"), opened.toSet())
+    }
+
+    @Test fun aLookupWithoutATimeIsNotTheReasonOfAFailure() {
+        holders += "A-1"
+        // A list keeps a queued song that it does not hold when it holds nothing of the song's source.
+        start(notLookedUp(1), notLookedUp(2).put("source", "elsewhere"))
+        tapSong(1)
+        await("Song 1 plays") { playing("A-1") }
+        library(notLookedUp(1))
+        Engine.foundById = listOf(nobodyHasItUntimed(2).put("source", "elsewhere").put("key", "copy-2"))
+        model.music.next()
+        await("the player asks for the file under its other key") { opened.last() == "copy-2" }
+        await("the song fails", seconds = 40, speed = 5) { model.musicState.value.error != null }
+        assertEquals("the reason names no device", "Could not read this song in time", model.musicState.value.error)
     }
 
     @Test fun aSongThatNobodyHasKeepsItsPlaceInTheLibrary() {

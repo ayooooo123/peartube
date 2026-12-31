@@ -10,9 +10,12 @@ import androidx.biometric.BiometricPrompt
 import androidx.fragment.app.FragmentActivity
 import com.peartube.shared.EngineBridge
 import com.peartube.shared.WorkerException
+import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.job
+import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
@@ -54,6 +57,8 @@ import javax.crypto.KeyGeneratorSpi
 import javax.crypto.SecretKey
 import javax.crypto.spec.SecretKeySpec
 import kotlin.coroutines.Continuation
+import kotlin.coroutines.intrinsics.startCoroutineUninterceptedOrReturn
+import kotlin.coroutines.resume
 
 /**
  * The key of an existing vault stays on the phone until another key has opened the vault. The tests drive the real
@@ -74,7 +79,18 @@ class VaultKeyKeptTest {
         @Suppress("UNUSED_PARAMETER")
         fun call(method: String, params: JSONObject, continuation: Continuation<Any?>): Any? {
             calls += method
+            if (method == holds) {
+                holds = ""
+                val wait: suspend () -> Any? = { suspendCancellableCoroutine<Any?> { late += it } }
+                return wait.startCoroutineUninterceptedOrReturn(continuation)
+            }
             return when (method) {
+                "accountMergePlan" -> {
+                    if (!newPrefs) throw WorkerException("not in this test: $method")
+                    // Each plan has other network settings: the sync that has no key must not use up the change.
+                    val prefs = AccountNetworkPrefs(relayThrough = listOf("relay-${calls.size}"))
+                    JSONObject().put("networkPrefs", JSONObject().put("apply", prefs.toJson()))
+                }
                 "vaultStatus" -> if (statusFails) throw WorkerException("no answer") else status()
                 "vaultSetup" -> {
                     record("the engine is about to save")
@@ -117,6 +133,20 @@ class VaultKeyKeptTest {
             @Volatile var refuses = false
             @Volatile var losesReply = false
             @Volatile var notStarted = false
+            /** The account has other network settings than this phone. */
+            @Volatile var newPrefs = false
+            /** The next call of this method has no answer until [openLate]. */
+            @Volatile var holds = ""
+            private val late = CopyOnWriteArrayList<CancellableContinuation<Any?>>()
+
+            /** The held unlock or start opens the vault now, and its answer is a success. */
+            fun openLate() {
+                notStarted = false
+                locked = false
+                val reply = JSONObject().put("status", status()).put("pending", JSONArray()).put("channel", "c".repeat(64))
+                late.forEach { it.resume(reply) }
+                late.clear()
+            }
 
             fun status(): JSONObject {
                 val configured = vaultKey.isNotEmpty() && !damaged
@@ -132,6 +162,9 @@ class VaultKeyKeptTest {
                 refuses = false
                 losesReply = false
                 notStarted = false
+                newPrefs = false
+                holds = ""
+                late.clear()
             }
         }
     }
@@ -467,18 +500,20 @@ class VaultKeyKeptTest {
         }
     }
 
+    private fun screenGoesOff(model: AppModel) {
+        // The model registers its receiver before that field is set, so without this it never hears the screen.
+        AppModel::class.java.getDeclaredField("screenOffReceiverRegistered").apply { isAccessible = true }
+            .setBoolean(model, false)
+        AppModel::class.java.getDeclaredMethod("registerScreenOffReceiver").apply { isAccessible = true }
+            .invoke(model)
+        app.sendBroadcast(Intent(Intent.ACTION_SCREEN_OFF))
+    }
+
     /** The ways in which the app locked an open vault without being asked. */
     private fun automaticLocks(): Set<String> {
         val keyguard = shadowOf(app.getSystemService(KeyguardManager::class.java))
         val ways = mapOf<String, (AppModel) -> Unit>(
-            "the screen goes off" to {
-                // The model registers its receiver before that field is set, so without this it never hears the screen.
-                AppModel::class.java.getDeclaredField("screenOffReceiverRegistered").apply { isAccessible = true }
-                    .setBoolean(it, false)
-                AppModel::class.java.getDeclaredMethod("registerScreenOffReceiver").apply { isAccessible = true }
-                    .invoke(it)
-                app.sendBroadcast(Intent(Intent.ACTION_SCREEN_OFF))
-            },
+            "the screen goes off" to { screenGoesOff(it) },
             "the app leaves a locked phone's screen" to {
                 keyguard.setIsDeviceLocked(true)
                 it.onBackground()
@@ -520,6 +555,92 @@ class VaultKeyKeptTest {
         assertEquals("the Keystore key is gone", emptySet<String>(), automaticLocks())
         oldFile.delete()
         assertEquals("no key was ever here", emptySet<String>(), automaticLocks())
+    }
+
+    /** A phone with a locked vault whose engine does not answer the next [method], after the tap on Unlock. */
+    private fun unlockThatWaitsFor(method: String): AppModel {
+        wipe()
+        Engine.reset()
+        phoneWithOldVault(locked = true)
+        Engine.notStarted = method == "start"
+        val model = start()
+        model.inForeground = true
+        model.vaultStatus.value = VaultStatus(configured = true, locked = true)
+        Engine.holds = method
+        model.unlockVaultWithBiometrics(activity)
+        until("the engine gets $method") { method in Engine.calls }
+        return model
+    }
+
+    private fun lockAndWait(model: AppModel, lock: (AppModel) -> Unit) {
+        lock(model)
+        until("the lock reaches the engine") { "vaultLock" in Engine.calls }
+    }
+
+    private fun assertStaysLocked(why: String, model: AppModel) {
+        repeat(400) {
+            if (Engine.locked && !model.vaultBusy.value) return@repeat
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(2)
+        }
+        assertTrue("$why: the engine is open on a locked phone", Engine.locked)
+        assertTrue("$why: the app shows an open vault", model.vaultStatus.value.locked)
+        shutDown(model)
+    }
+
+    @Test
+    fun anUnlockWithoutAnAnswerIsNotTriedAgainAfterTheScreenWentOff() {
+        val model = unlockThatWaitsFor("vaultUnlock")
+        lockAndWait(model, ::screenGoesOff)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(16))
+        until("the unlock ends") { !model.vaultBusy.value }
+        assertEquals("the key was used again", 1, Engine.calls.count { it == "vaultUnlock" })
+        assertStaysLocked("no answer", model)
+    }
+
+    @Test
+    fun anUnlockThatEndsAfterTheScreenWentOffLeavesTheVaultLocked() {
+        listOf("vaultUnlock", "start").forEach { method ->
+            val model = unlockThatWaitsFor(method)
+            lockAndWait(model, ::screenGoesOff)
+            Engine.openLate()
+            assertStaysLocked("late $method", model)
+        }
+    }
+
+    @Test
+    fun aRestartWithTheKeyThatEndsAfterALockLeavesTheVaultLocked() {
+        val locks = mapOf<String, (AppModel) -> Unit>(
+            "the screen goes off" to { screenGoesOff(it) },
+            "Lock Vault Now" to { it.lockVaultNow() },
+        )
+        locks.forEach { (why, lock) ->
+            val model = unlockThatWaitsFor("vaultUnlock")
+            // The app restarts the engine with the key of this unlock.
+            Engine.newPrefs = true
+            Engine.holds = "start"
+            Engine.openLate()
+            until("the engine restarts") { "start" in Engine.calls && Engine.holds.isEmpty() }
+            assertFalse("control: the vault is open", model.vaultStatus.value.locked)
+            lockAndWait(model, lock)
+            Engine.openLate()
+            assertStaysLocked(why, model)
+        }
+    }
+
+    @Test
+    fun theEnginesOwnNewsOfAnUnlockDoesNotCountAsALock() {
+        val model = unlockThatWaitsFor("vaultUnlock")
+        @Suppress("UNCHECKED_CAST")
+        val events = field(model.worker, "_events") as MutableSharedFlow<Worker.Event>
+        assertTrue(events.tryEmit(Worker.Event.Vault(VaultStatus(configured = true, locked = false))))
+        until("the app hears it") { !model.vaultStatus.value.locked }
+        Engine.openLate()
+        until("the unlock ends") { !model.vaultBusy.value }
+        assertFalse("the engine was locked again", Engine.locked)
+        assertFalse("the app shows a locked vault", model.vaultStatus.value.locked)
+        assertEquals(null, model.vaultError.value)
+        shutDown(model)
     }
 
     @Test

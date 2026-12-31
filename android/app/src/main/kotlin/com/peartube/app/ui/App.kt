@@ -471,197 +471,123 @@ fun App(model: AppModel, player: PlayerHost) {
                                         )
                                 }
                             }
-                            is Screen.AlbumDetail -> {
-                                Column(Modifier.fillMaxSize().navigationBarsPadding()) {
-                                    Box(Modifier.weight(1f).fillMaxWidth()) {
-                                        AlbumDetailScreen(
-                                            model = model,
-                                            album = catalog.albumByKey(current.albumKey),
-                                            catalog = catalog,
-                                            onBack = { model.popScreen() },
-                                            onOpenArtist = { model.pushScreen(Screen.ArtistDetail(it)) },
-                                            onOpenAlbum = { model.pushScreen(Screen.AlbumDetail(it)) },
-                                        )
-                                    }
-                                    FloatingStatusStack(model, companion, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
-                                }
-                            }
-                            is Screen.ArtistDetail -> {
-                                Column(Modifier.fillMaxSize().navigationBarsPadding()) {
-                                    Box(Modifier.weight(1f).fillMaxWidth()) {
-                                        ArtistDetailScreen(
-                                            model = model,
-                                            artistKey = current.artistKey,
-                                            onBack = { model.popScreen() },
-                                            onOpenAlbum = { model.pushScreen(Screen.AlbumDetail(it)) },
-                                        )
-                                    }
-                                    FloatingStatusStack(model, companion, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
-                                }
-                            }
-                            is Screen.ExternalArtistDetail -> {
-                                Column(Modifier.fillMaxSize().navigationBarsPadding()) {
-                                    Box(Modifier.weight(1f).fillMaxWidth()) {
-                                        ExternalArtistDetailScreen(
-                                            model = model,
-                                            catalog = catalog,
-                                            browseId = current.browseId,
-                                            initialName = current.name,
-                                            initialArtUrl = current.artUrl,
-                                            onBack = { model.popScreen() },
-                                            onOpenLocalAlbum = { model.pushScreen(Screen.AlbumDetail(it)) },
-                                            onOpenExternalAlbum = { bid, title, artist, art ->
-                                                model.openExternalAlbum(bid, title, artist, art)
-                                            },
-                                            onOpenExternalArtist = { bid, name, art ->
-                                                model.openExternalArtist(bid, name, art)
-                                            },
-                                        )
-                                    }
-                                    FloatingStatusStack(model, companion, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
-                                }
-                            }
-                            is Screen.ExternalAlbumDetail -> {
-                                Column(Modifier.fillMaxSize().navigationBarsPadding()) {
-                                    Box(Modifier.weight(1f).fillMaxWidth()) {
-                                        ExternalAlbumDetailScreen(
-                                            model = model,
-                                            catalog = catalog,
-                                            browseId = current.browseId,
-                                            initialTitle = current.title,
-                                            initialArtist = current.artist,
-                                            initialArtUrl = current.artUrl,
-                                            onBack = { model.popScreen() },
-                                            onOpenExternalArtist = { bid, name, art ->
-                                                model.openExternalArtist(bid, name, art)
-                                            },
-                                        )
-                                    }
-                                    FloatingStatusStack(model, companion, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
-                                }
-                            }
-                            is Screen.TitleDetail -> {
-                                Column(Modifier.fillMaxSize().navigationBarsPadding()) {
-                                    Box(Modifier.weight(1f).fillMaxWidth()) {
-                                        TitleDetailScreen(
-                                            model = model,
-                                            tile = catalog.tileByKey(current.titleKey),
-                                            onBack = { model.popScreen() },
-                                        )
-                                    }
-                                    FloatingStatusStack(model, companion, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
-                                }
-                            }
-                            is Screen.ShelfDetail -> {
-                                Column(Modifier.fillMaxSize().navigationBarsPadding()) {
-                                    Box(Modifier.weight(1f).fillMaxWidth()) {
-                                        ShelfDetailScreen(
-                                            model = model,
-                                            peer = current.peer,
-                                            onBack = { model.popScreen() },
-                                        )
-                                    }
-                                    FloatingStatusStack(model, companion, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
-                                }
-                            }
-                            is Screen.SoulseekBrowser -> {
-                                Column(Modifier.fillMaxSize().navigationBarsPadding()) {
-                                    Box(Modifier.weight(1f).fillMaxWidth()) {
-                                        SoulseekBrowserScreen(
-                                            model = model,
-                                            initialQuery = current.initialQuery,
-                                            onBack = { model.popScreen() },
-                                        )
-                                    }
-                                    FloatingStatusStack(model, companion, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
-                                }
-                            }
-                            is Screen.ExternalVideo -> {
-                                Column(Modifier.fillMaxSize().navigationBarsPadding()) {
-                                    Box(Modifier.weight(1f).fillMaxWidth()) {
-                                        ExternalVideoWatchScreen(
-                                            model = model,
-                                            url = current.url,
-                                            source = current.source,
-                                            initialTitle = current.title,
-                                            onBack = { model.popScreen() },
-                                        )
-                                    }
-                                    FloatingStatusStack(model, companion, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
-                                }
-                            }
-                            is Screen.CreatorChannel -> {
-                                Column(Modifier.fillMaxSize().navigationBarsPadding()) {
-                                    Box(Modifier.weight(1f).fillMaxWidth()) {
-                                        CreatorChannelScreen(
-                                            model = model,
-                                            url = current.url,
-                                            source = current.source,
-                                            initialName = current.name,
-                                            creatorId = current.creatorId,
-                                            onBack = { model.popScreen() },
-                                        )
-                                    }
-                                    FloatingStatusStack(model, companion, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
-                                }
-                            }
-                            is Screen.WatchSeeAll -> {
-                                Column(Modifier.fillMaxSize().navigationBarsPadding()) {
-                                    Box(Modifier.weight(1f).fillMaxWidth()) {
-                                        WatchSeeAllScreen(
-                                            model = model,
-                                            catalog = catalog,
-                                            kind = current.kind,
-                                            memory = watchSeeAll.of(current),
-                                            onOpenTitle = { key -> model.pushScreen(Screen.TitleDetail(key)) },
-                                            onBack = { model.popScreen() },
-                                        )
-                                    }
-                                    FloatingStatusStack(model, companion, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
-                                }
-                            }
-                            is Screen.CatalogShelfBrowse -> {
-                                Column(Modifier.fillMaxSize().navigationBarsPadding()) {
-                                    Box(Modifier.weight(1f).fillMaxWidth()) {
-                                        CatalogShelfBrowseScreen(
-                                            model = model,
-                                            shelfId = current.shelfId,
-                                            title = current.title,
-                                            type = current.type,
-                                            list = current.list,
-                                            genre = current.genre,
-                                            onBack = { model.popScreen() },
-                                        )
-                                    }
-                                    FloatingStatusStack(model, companion, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
+                            is Screen.AlbumDetail,
+                            is Screen.ArtistDetail,
+                            is Screen.ExternalArtistDetail,
+                            is Screen.ExternalAlbumDetail,
+                            is Screen.TitleDetail,
+                            is Screen.ShelfDetail,
+                            is Screen.SoulseekBrowser,
+                            is Screen.ExternalVideo,
+                            is Screen.CreatorChannel,
+                            is Screen.WatchSeeAll,
+                            is Screen.CatalogShelfBrowse,
+                            Screen.LikedSongs,
+                            Screen.Network,
+                            -> DetailScreenShell(
+                                model = model,
+                                companion = companion,
+                                onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) },
+                                onHeightChanged = { statusStackPx[current] = it },
+                            ) {
+                                val onBack = { model.popScreen() }
+                                val onOpenAlbum = { key: String -> model.pushScreen(Screen.AlbumDetail(key)) }
+                                val onOpenArtist = { key: String -> model.pushScreen(Screen.ArtistDetail(key)) }
+                                when (current) {
+                                    is Screen.AlbumDetail -> AlbumDetailScreen(
+                                        model = model,
+                                        album = catalog.albumByKey(current.albumKey),
+                                        catalog = catalog,
+                                        onBack = onBack,
+                                        onOpenArtist = onOpenArtist,
+                                        onOpenAlbum = onOpenAlbum,
+                                    )
+                                    is Screen.ArtistDetail -> ArtistDetailScreen(
+                                        model = model,
+                                        artistKey = current.artistKey,
+                                        onBack = onBack,
+                                        onOpenAlbum = onOpenAlbum,
+                                    )
+                                    is Screen.ExternalArtistDetail -> ExternalArtistDetailScreen(
+                                        model = model,
+                                        catalog = catalog,
+                                        browseId = current.browseId,
+                                        initialName = current.name,
+                                        initialArtUrl = current.artUrl,
+                                        onBack = onBack,
+                                        onOpenLocalAlbum = onOpenAlbum,
+                                        onOpenExternalAlbum = model::openExternalAlbum,
+                                        onOpenExternalArtist = model::openExternalArtist,
+                                    )
+                                    is Screen.ExternalAlbumDetail -> ExternalAlbumDetailScreen(
+                                        model = model,
+                                        catalog = catalog,
+                                        browseId = current.browseId,
+                                        initialTitle = current.title,
+                                        initialArtist = current.artist,
+                                        initialArtUrl = current.artUrl,
+                                        onBack = onBack,
+                                        onOpenExternalArtist = model::openExternalArtist,
+                                    )
+                                    is Screen.TitleDetail -> TitleDetailScreen(
+                                        model = model,
+                                        tile = catalog.tileByKey(current.titleKey),
+                                        onBack = onBack,
+                                    )
+                                    is Screen.ShelfDetail -> ShelfDetailScreen(
+                                        model = model,
+                                        peer = current.peer,
+                                        onBack = onBack,
+                                    )
+                                    is Screen.SoulseekBrowser -> SoulseekBrowserScreen(
+                                        model = model,
+                                        initialQuery = current.initialQuery,
+                                        onBack = onBack,
+                                    )
+                                    is Screen.ExternalVideo -> ExternalVideoWatchScreen(
+                                        model = model,
+                                        url = current.url,
+                                        source = current.source,
+                                        initialTitle = current.title,
+                                        onBack = onBack,
+                                    )
+                                    is Screen.CreatorChannel -> CreatorChannelScreen(
+                                        model = model,
+                                        url = current.url,
+                                        source = current.source,
+                                        initialName = current.name,
+                                        creatorId = current.creatorId,
+                                        onBack = onBack,
+                                    )
+                                    is Screen.WatchSeeAll -> WatchSeeAllScreen(
+                                        model = model,
+                                        catalog = catalog,
+                                        kind = current.kind,
+                                        memory = watchSeeAll.of(current),
+                                        onOpenTitle = { key -> model.pushScreen(Screen.TitleDetail(key)) },
+                                        onBack = onBack,
+                                    )
+                                    is Screen.CatalogShelfBrowse -> CatalogShelfBrowseScreen(
+                                        model = model,
+                                        shelfId = current.shelfId,
+                                        title = current.title,
+                                        type = current.type,
+                                        list = current.list,
+                                        genre = current.genre,
+                                        onBack = onBack,
+                                    )
+                                    Screen.LikedSongs -> LikedSongsScreen(
+                                        model = model,
+                                        catalog = catalog,
+                                        onBack = onBack,
+                                        onOpenAlbum = onOpenAlbum,
+                                        onOpenArtist = onOpenArtist,
+                                    )
+                                    Screen.Network -> NetworkScreen(model = model, onBack = onBack)
+                                    else -> Unit
                                 }
                             }
                             Screen.MusicPlayerFull -> Box(Modifier.fillMaxSize().background(Bg))
-                            Screen.LikedSongs -> {
-                                Column(Modifier.fillMaxSize().navigationBarsPadding()) {
-                                    Box(Modifier.weight(1f).fillMaxWidth()) {
-                                        LikedSongsScreen(
-                                            model = model,
-                                            catalog = catalog,
-                                            onBack = { model.popScreen() },
-                                            onOpenAlbum = { model.pushScreen(Screen.AlbumDetail(it)) },
-                                            onOpenArtist = { model.pushScreen(Screen.ArtistDetail(it)) },
-                                        )
-                                    }
-                                    FloatingStatusStack(model, companion, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
-                                }
-                            }
-                            Screen.Network -> {
-                                Column(Modifier.fillMaxSize().navigationBarsPadding()) {
-                                    Box(Modifier.weight(1f).fillMaxWidth()) {
-                                        NetworkScreen(
-                                            model = model,
-                                            onBack = { model.popScreen() },
-                                        )
-                                    }
-                                    FloatingStatusStack(model, companion, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
-                                }
-                            }
                             Screen.Settings -> SettingsScreen(model)
                             is Screen.Play -> Box(Modifier.fillMaxSize().background(Bg))
                         }
@@ -1169,6 +1095,20 @@ internal fun miniPlayerBottomClearance(mainDockRow: Dp?, statusStack: Dp): Dp =
     }
 
 @Composable
+private fun DetailScreenShell(
+    model: AppModel,
+    companion: BottomCompanion,
+    onOpenFull: () -> Unit,
+    onHeightChanged: (Int) -> Unit,
+    content: @Composable () -> Unit,
+) {
+    Column(Modifier.fillMaxSize().navigationBarsPadding()) {
+        Box(Modifier.weight(1f).fillMaxWidth()) { content() }
+        FloatingStatusStack(model, companion, onOpenFull = onOpenFull, onHeightChanged = onHeightChanged)
+    }
+}
+
+@Composable
 private fun FloatingStatusStack(
     model: AppModel,
     companion: BottomCompanion,
@@ -1314,39 +1254,31 @@ private fun AutoAcquireToastBar(model: AppModel) {
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Box(
-                    modifier = Modifier
-                        .clip(PillShape)
-                        .background(CardBg)
-                        .clickable { model.flipAutoAcquireFormat() }
-                        .padding(horizontal = 11.dp, vertical = 5.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "Flip to ${if (plan.audioOnly) "Video" else "Audio"}",
-                        color = Ink,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                    )
+                AutoAcquireActionPill("Flip to ${if (plan.audioOnly) "Video" else "Audio"}") {
+                    model.flipAutoAcquireFormat()
                 }
-                Box(
-                    modifier = Modifier
-                        .clip(PillShape)
-                        .background(CardBg)
-                        .clickable { model.editAutoAcquire() }
-                        .padding(horizontal = 11.dp, vertical = 5.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "Edit",
-                        color = Ink,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                    )
-                }
+                AutoAcquireActionPill("Edit") { model.editAutoAcquire() }
             }
         }
+    }
+}
+
+@Composable
+private fun AutoAcquireActionPill(label: String, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .clip(PillShape)
+            .background(CardBg)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 11.dp, vertical = 5.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = Ink,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+        )
     }
 }

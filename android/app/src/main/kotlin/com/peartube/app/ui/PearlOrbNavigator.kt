@@ -218,34 +218,10 @@ private fun OpticalLoupeNavigator(
             limit = Int.MAX_VALUE,
         )
     }
-    val scrimAlpha by animateFloatAsState(
-        targetValue = if (expanded) 1f else 0f,
-        animationSpec = tween(180),
-        label = "loupeScrim",
-    )
-
     Box(modifier = Modifier.fillMaxSize()) {
-        if (scrimAlpha > 0.01f) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Bg.copy(alpha = 0.62f * scrimAlpha))
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = { onExpandedChange(false) },
-                    ),
-            )
-        }
-
+        NavigatorScrim(expanded = expanded, maxAlpha = 0.62f, label = "loupeScrim", onDismiss = { onExpandedChange(false) })
         if (!expanded) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .height(92.dp)
-                    .background(Brush.verticalGradient(0.0f to Color.Transparent, 1.0f to Bg.copy(alpha = 0.88f))),
-            )
+            NavigatorBottomFade(alpha = 0.88f, modifier = Modifier.align(Alignment.BottomCenter))
         }
 
         Column(
@@ -729,11 +705,6 @@ private fun HiFiMonolithNavigator(
         }
     }
 
-    val scrimAlpha by animateFloatAsState(
-        targetValue = if (expanded) 1f else 0f,
-        animationSpec = tween(180),
-        label = "monolithScrim",
-    )
     val monolithShape = RoundedCornerShape(26.dp)
     val liveProgress = if (companion == BottomCompanion.Music) {
         stageView(companion, musicState, VideoTransport())?.progress ?: 0f
@@ -742,27 +713,9 @@ private fun HiFiMonolithNavigator(
     val durationMs = musicState.durationMs ?: 0L
 
     Box(modifier = Modifier.fillMaxSize()) {
-        if (scrimAlpha > 0.01f) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Bg.copy(alpha = 0.62f * scrimAlpha))
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = { onExpandedChange(false) },
-                    ),
-            )
-        }
-
+        NavigatorScrim(expanded = expanded, maxAlpha = 0.62f, label = "monolithScrim", onDismiss = { onExpandedChange(false) })
         if (!expanded) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .height(92.dp)
-                    .background(Brush.verticalGradient(0.0f to Color.Transparent, 1.0f to Bg.copy(alpha = 0.90f))),
-            )
+            NavigatorBottomFade(alpha = 0.90f, modifier = Modifier.align(Alignment.BottomCenter))
         }
 
         // Single bezel-concentric matte-obsidian Monolith
@@ -1094,25 +1047,8 @@ private fun KineticPendulumNavigator(
     val currentIndex = ISLAND_ROOMS.indexOfFirst { it.room == current }.coerceAtLeast(0)
     val activeRoom = ISLAND_ROOMS[currentIndex]
 
-    val scrimAlpha by animateFloatAsState(
-        targetValue = if (expanded) 1f else 0f,
-        animationSpec = tween(180),
-        label = "pendulumScrim",
-    )
-
     Box(modifier = Modifier.fillMaxSize()) {
-        if (scrimAlpha > 0.01f) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Bg.copy(alpha = 0.64f * scrimAlpha))
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = { onExpandedChange(false) },
-                    ),
-            )
-        }
+        NavigatorScrim(expanded = expanded, maxAlpha = 0.64f, label = "pendulumScrim", onDismiss = { onExpandedChange(false) })
 
         Column(
             modifier = Modifier
@@ -1122,7 +1058,6 @@ private fun KineticPendulumNavigator(
             horizontalAlignment = if (onRight) Alignment.End else Alignment.Start,
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            // Two-Stage Kinetic Command Fan anchored to the thumb corner
             AnimatedVisibility(
                 visible = expanded,
                 enter = fadeIn(tween(140)) + slideInVertically(spring(dampingRatio = 0.78f, stiffness = 520f)) { it / 3 },
@@ -1136,32 +1071,19 @@ private fun KineticPendulumNavigator(
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    // Stage 1: Rooms (2x2 high-speed thumb pads)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ISLAND_ROOMS.take(2).forEachIndexed { idx, slot ->
-                            PendulumRoomPad(
-                                slot = slot,
-                                selected = currentIndex == idx,
-                                onClick = {
-                                    onExpandedChange(false)
-                                    onSelect(slot.room)
-                                },
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ISLAND_ROOMS.drop(2).forEachIndexed { offset, slot ->
-                            val idx = offset + 2
-                            PendulumRoomPad(
-                                slot = slot,
-                                selected = currentIndex == idx,
-                                onClick = {
-                                    onExpandedChange(false)
-                                    onSelect(slot.room)
-                                },
-                                modifier = Modifier.weight(1f),
-                            )
+                    ISLAND_ROOMS.chunked(2).forEachIndexed { rowIdx, pair ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            pair.forEachIndexed { colIdx, slot ->
+                                PendulumRoomPad(
+                                    slot = slot,
+                                    selected = currentIndex == rowIdx * 2 + colIdx,
+                                    onClick = {
+                                        onExpandedChange(false)
+                                        onSelect(slot.room)
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
                         }
                     }
                     HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
@@ -1350,9 +1272,44 @@ private fun PendulumUtilityChip(
     }
 }
 
-// ============================================================================
-// SHARED FUSED UTILITIES & MINI-PLAYER / CAST STRIPS
-// ============================================================================
+@Composable
+private fun NavigatorScrim(
+    expanded: Boolean,
+    maxAlpha: Float,
+    label: String,
+    onDismiss: () -> Unit,
+) {
+    val scrimAlpha by animateFloatAsState(
+        targetValue = if (expanded) 1f else 0f,
+        animationSpec = tween(180),
+        label = label,
+    )
+    if (scrimAlpha > 0.01f) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Bg.copy(alpha = maxAlpha * scrimAlpha))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismiss,
+                ),
+        )
+    }
+}
+
+@Composable
+private fun NavigatorBottomFade(
+    alpha: Float,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(92.dp)
+            .background(Brush.verticalGradient(0.0f to Color.Transparent, 1.0f to Bg.copy(alpha = alpha))),
+    )
+}
 
 @Composable
 private fun UtilityFourUpRow(

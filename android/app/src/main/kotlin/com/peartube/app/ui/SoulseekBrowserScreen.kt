@@ -714,25 +714,11 @@ private fun SoulseekActiveDownloadsCard(
                 }
                 if (job.isActive) {
                     val frac = job.progressFraction
+                    val barMod = Modifier.fillMaxWidth().height(3.dp).clip(PillShape)
                     if (frac != null) {
-                        LinearProgressIndicator(
-                            progress = { frac.coerceIn(0f, 1f) },
-                            color = Accent,
-                            trackColor = Line,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(3.dp)
-                                .clip(PillShape),
-                        )
+                        LinearProgressIndicator(progress = { frac.coerceIn(0f, 1f) }, color = Accent, trackColor = Line, modifier = barMod)
                     } else {
-                        LinearProgressIndicator(
-                            color = Accent,
-                            trackColor = Line,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(3.dp)
-                                .clip(PillShape),
-                        )
+                        LinearProgressIndicator(color = Accent, trackColor = Line, modifier = barMod)
                     }
                 }
             }

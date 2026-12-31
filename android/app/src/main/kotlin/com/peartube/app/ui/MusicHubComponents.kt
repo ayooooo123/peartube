@@ -338,16 +338,10 @@ internal fun QuickPicksPagerSection(
         }
 
         if (loading && tracks.isEmpty()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                CircularProgressIndicator(color = BrandHover, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
-                Text("Loading quick picks…", color = Dim, fontSize = 13.5.sp)
-            }
+            InlineLoadingRow(
+                label = "Loading quick picks…",
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
+            )
         } else {
             val columns = remember(tracks) { tracks.chunked(4) }
             LazyRow(

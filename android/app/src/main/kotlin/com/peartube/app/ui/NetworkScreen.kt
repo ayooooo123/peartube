@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -266,7 +267,9 @@ fun NetworkScreen(
         }
 
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-            if (maxWidth >= 720.dp) {
+            val turnsProvider: (Int) -> Float = { k -> when (k) { 0 -> turn0; 1 -> turn1; else -> turn2 } }
+            val wide = maxWidth >= 720.dp
+            if (wide) {
                 Row(
                     Modifier
                         .fillMaxSize()
@@ -280,7 +283,7 @@ fun NetworkScreen(
                         cachedBytes = cachedBytes,
                         cacheMaxBytes = cacheMaxBytes,
                         spin = { spin },
-                        turns = { k -> when (k) { 0 -> turn0; 1 -> turn1; else -> turn2 } },
+                        turns = turnsProvider,
                         dashPhase = { dashPhase },
                         sceneDesc = sceneDesc,
                         caption = caption,
@@ -291,37 +294,7 @@ fun NetworkScreen(
                         contentPadding = PaddingValues(bottom = 16.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        item(key = "rates") {
-                            Row(
-                                Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            ) {
-                                RateSparkCard(
-                                    label = "Receiving",
-                                    rateText = formatRate(downBps),
-                                    samples = history.down,
-                                    accentColor = BrandHover,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                RateSparkCard(
-                                    label = "Sharing",
-                                    rateText = formatRate(upBps),
-                                    samples = history.up,
-                                    accentColor = Accent,
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-                        }
-                        item(key = "reciprocity") {
-                            ReciprocityCard(rxBytes = rxBytes, txBytes = txBytes, ratio = ratio)
-                        }
-                        item(key = "routes") {
-                            RoutesCard(
-                                routes = routeList,
-                                cachedBytes = cachedBytes,
-                                cacheMaxBytes = cacheMaxBytes,
-                            )
-                        }
+                        networkMetricCards(downBps, upBps, history, rxBytes, txBytes, ratio, routeList, cachedBytes, cacheMaxBytes)
                     }
                 }
             } else {
@@ -337,50 +310,61 @@ fun NetworkScreen(
                             cachedBytes = cachedBytes,
                             cacheMaxBytes = cacheMaxBytes,
                             spin = { spin },
-                            turns = { k -> when (k) { 0 -> turn0; 1 -> turn1; else -> turn2 } },
+                            turns = turnsProvider,
                             dashPhase = { dashPhase },
                             sceneDesc = sceneDesc,
                             caption = caption,
                             modifier = Modifier.fillMaxWidth().height(276.dp),
                         )
                     }
-
-                    item(key = "rates") {
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            RateSparkCard(
-                                label = "Receiving",
-                                rateText = formatRate(downBps),
-                                samples = history.down,
-                                accentColor = BrandHover,
-                                modifier = Modifier.weight(1f),
-                            )
-                            RateSparkCard(
-                                label = "Sharing",
-                                rateText = formatRate(upBps),
-                                samples = history.up,
-                                accentColor = Accent,
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                    }
-
-                    item(key = "reciprocity") {
-                        ReciprocityCard(rxBytes = rxBytes, txBytes = txBytes, ratio = ratio)
-                    }
-
-                    item(key = "routes") {
-                        RoutesCard(
-                            routes = routeList,
-                            cachedBytes = cachedBytes,
-                            cacheMaxBytes = cacheMaxBytes,
-                        )
-                    }
+                    networkMetricCards(downBps, upBps, history, rxBytes, txBytes, ratio, routeList, cachedBytes, cacheMaxBytes)
                 }
             }
         }
+    }
+}
+
+private fun LazyListScope.networkMetricCards(
+    downBps: Long,
+    upBps: Long,
+    history: com.peartube.app.NetworkHistory,
+    rxBytes: Long,
+    txBytes: Long,
+    ratio: Double,
+    routeList: List<RouteMeta>,
+    cachedBytes: Long,
+    cacheMaxBytes: Long,
+) {
+    item(key = "rates") {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            RateSparkCard(
+                label = "Receiving",
+                rateText = formatRate(downBps),
+                samples = history.down,
+                accentColor = BrandHover,
+                modifier = Modifier.weight(1f),
+            )
+            RateSparkCard(
+                label = "Sharing",
+                rateText = formatRate(upBps),
+                samples = history.up,
+                accentColor = Accent,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+    item(key = "reciprocity") {
+        ReciprocityCard(rxBytes = rxBytes, txBytes = txBytes, ratio = ratio)
+    }
+    item(key = "routes") {
+        RoutesCard(
+            routes = routeList,
+            cachedBytes = cachedBytes,
+            cacheMaxBytes = cacheMaxBytes,
+        )
     }
 }
 
@@ -680,52 +664,24 @@ private fun FlowScene(
             val phase = dashPhase()
             val dashEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 14f), -phase)
 
+            fun drawRibbon(x0: Float, y0: Float, x1: Float, y1: Float, width: Float, color: Color) {
+                val midX = (x0 + x1) * 0.5f
+                val p = Path().apply {
+                    moveTo(x0, y0)
+                    cubicTo(midX, y0, midX, y1, x1, y1)
+                }
+                if (width > 0f) {
+                    drawPath(p, color = color.copy(alpha = 0.55f), style = Stroke(width = width, cap = StrokeCap.Round))
+                    drawPath(p, color = Color.White.copy(alpha = 0.55f), style = Stroke(width = 1.5.dp.toPx(), pathEffect = dashEffect))
+                } else {
+                    drawPath(p, color = Line.copy(alpha = 0.45f), style = Stroke(width = 1.dp.toPx()))
+                }
+            }
+
             for (k in 0..2) {
                 val color = routes[k].color
-                if (inW[k] > 0f) {
-                    val p = Path().apply {
-                        moveTo(leftStart, ys[k])
-                        cubicTo(
-                            (leftStart + tankLeft) * 0.5f, ys[k],
-                            (leftStart + tankLeft) * 0.5f, inY[k],
-                            tankLeft, inY[k],
-                        )
-                    }
-                    drawPath(p, color = color.copy(alpha = 0.55f), style = Stroke(width = inW[k], cap = StrokeCap.Round))
-                    drawPath(p, color = Color.White.copy(alpha = 0.55f), style = Stroke(width = 1.5.dp.toPx(), pathEffect = dashEffect))
-                } else {
-                    val p = Path().apply {
-                        moveTo(leftStart, ys[k])
-                        cubicTo(
-                            (leftStart + tankLeft) * 0.5f, ys[k],
-                            (leftStart + tankLeft) * 0.5f, h * 0.54f,
-                            tankLeft, h * 0.54f,
-                        )
-                    }
-                    drawPath(p, color = Line.copy(alpha = 0.45f), style = Stroke(width = 1.dp.toPx()))
-                }
-                if (outW[k] > 0f) {
-                    val p = Path().apply {
-                        moveTo(tankRight, outY[k])
-                        cubicTo(
-                            (tankRight + rightEnd) * 0.5f, outY[k],
-                            (tankRight + rightEnd) * 0.5f, ys[k],
-                            rightEnd, ys[k],
-                        )
-                    }
-                    drawPath(p, color = color.copy(alpha = 0.55f), style = Stroke(width = outW[k], cap = StrokeCap.Round))
-                    drawPath(p, color = Color.White.copy(alpha = 0.55f), style = Stroke(width = 1.5.dp.toPx(), pathEffect = dashEffect))
-                } else {
-                    val p = Path().apply {
-                        moveTo(tankRight, h * 0.54f)
-                        cubicTo(
-                            (tankRight + rightEnd) * 0.5f, h * 0.54f,
-                            (tankRight + rightEnd) * 0.5f, ys[k],
-                            rightEnd, ys[k],
-                        )
-                    }
-                    drawPath(p, color = Line.copy(alpha = 0.45f), style = Stroke(width = 1.dp.toPx()))
-                }
+                drawRibbon(leftStart, ys[k], tankLeft, if (inW[k] > 0f) inY[k] else h * 0.54f, inW[k], color)
+                drawRibbon(tankRight, if (outW[k] > 0f) outY[k] else h * 0.54f, rightEnd, ys[k], outW[k], color)
             }
 
             // Center storage tank
@@ -765,38 +721,13 @@ private fun FlowScene(
             Text("Shared", color = Dim, fontSize = 11.sp, fontWeight = FontWeight.Medium)
         }
 
-        // Left route labels
-        Column(
-            Modifier
-                .align(Alignment.CenterStart)
-                .fillMaxWidth(0.26f)
-                .fillMaxHeight()
-                .padding(top = 24.dp, bottom = 8.dp),
-            verticalArrangement = Arrangement.SpaceEvenly,
-        ) {
-            routes.forEach { r ->
-                val active = r.traffic.peers > 0L
-                Column {
-                    Text(
-                        text = r.label.replace("Home network", "Home"),
-                        color = if (active) Ink else Dim,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = if (active) formatRate(r.traffic.downBps) else "no peers",
-                        color = if (active) r.color else Dim.copy(alpha = 0.7f),
-                        fontSize = 10.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-        }
+        FlowRouteLabels(
+            routes = routes,
+            rateOf = { it.downBps },
+            alignEnd = false,
+            modifier = Modifier.align(Alignment.CenterStart),
+        )
 
-        // Center device label
         Column(
             Modifier
                 .align(Alignment.Center)
@@ -807,35 +738,49 @@ private fun FlowScene(
             Text("${formatBytes(cachedBytes)} kept", color = Dim, fontSize = 10.sp)
         }
 
-        // Right route labels
-        Column(
-            Modifier
-                .align(Alignment.CenterEnd)
-                .fillMaxWidth(0.26f)
-                .fillMaxHeight()
-                .padding(top = 24.dp, bottom = 8.dp),
-            verticalArrangement = Arrangement.SpaceEvenly,
-            horizontalAlignment = Alignment.End,
-        ) {
-            routes.forEach { r ->
-                val active = r.traffic.peers > 0L
-                Column(horizontalAlignment = Alignment.End) {
-                    Text(
-                        text = r.label.replace("Home network", "Home"),
-                        color = if (active) Ink else Dim,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = if (active) formatRate(r.traffic.upBps) else "no peers",
-                        color = if (active) r.color else Dim.copy(alpha = 0.7f),
-                        fontSize = 10.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+        FlowRouteLabels(
+            routes = routes,
+            rateOf = { it.upBps },
+            alignEnd = true,
+            modifier = Modifier.align(Alignment.CenterEnd),
+        )
+    }
+}
+
+@Composable
+private fun FlowRouteLabels(
+    routes: List<RouteMeta>,
+    rateOf: (RouteTraffic) -> Long,
+    alignEnd: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val horiz = if (alignEnd) Alignment.End else Alignment.Start
+    Column(
+        modifier
+            .fillMaxWidth(0.26f)
+            .fillMaxHeight()
+            .padding(top = 24.dp, bottom = 8.dp),
+        verticalArrangement = Arrangement.SpaceEvenly,
+        horizontalAlignment = horiz,
+    ) {
+        routes.forEach { r ->
+            val active = r.traffic.peers > 0L
+            Column(horizontalAlignment = horiz) {
+                Text(
+                    text = r.label.replace("Home network", "Home"),
+                    color = if (active) Ink else Dim,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = if (active) formatRate(rateOf(r.traffic)) else "no peers",
+                    color = if (active) r.color else Dim.copy(alpha = 0.7f),
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }

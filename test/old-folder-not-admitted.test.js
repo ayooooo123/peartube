@@ -19,8 +19,9 @@ import { makeApply, makeIsTrusted } from '../src/apply.js'
 import { createDiscover } from '../src/discover.js'
 import { createNode } from '../src/index.js'
 import { LOCAL_DB_CF } from '../src/node/local-db.js'
-import { entryFingerprint, readStoreStamp } from '../src/node/migrate-helpers.js'
+import * as migrateHelpers from '../src/node/migrate-helpers.js'
 
+const { entryFingerprint, readStoreStamp } = migrateHelpers
 // Synthetic account seed.
 const ACCOUNT = '44'.repeat(32)
 const FILMS = ['imdb:tt9500001', 'imdb:tt9500002']
@@ -93,7 +94,9 @@ async function creatorStore(t, use = async () => {}) {
 // One device that can be started again. Follows go to a list of its own.
 function device(t, opts) {
   const discover = discoverIn(tmp(t, 'discover'))
-  const self = { node: null, imports: 0, follows: () => discover.listCreators().creators.length }
+  const { storage } = opts
+  const follows = () => discover.listCreators().creators.length
+  const self = { node: null, storage, imports: 0, follows }
   t.after(() => self.node?.close().catch(() => {}))
   self.start = async (more = {}) => {
     await self.node?.close()
@@ -991,6 +994,307 @@ for (const [name, opts, killed] of [
     assert.deepEqual(await titlesOf(self.node), [1, 1])
   })
 }
+
+// An old folder has no peers, so a block that it lacks never comes. The limits of these reads, for one test.
+function shortLimits(t, step, entry) {
+  const limits = migrateHelpers.OLD_READ_LIMITS ?? {}
+  const before = { ...limits }
+  Object.assign(limits, { step, entry })
+  t.after(() => Object.assign(limits, before))
+}
+const openOldStore = async (dir) => {
+  const path = join(dir, 'corestore')
+  const store = new Corestore(new CoreStorage(path, { columnFamilies: [LOCAL_DB_CF] }))
+  await store.ready()
+  return store
+}
+// Takes blocks out of the channel in `dir`, so that its `step` waits: the system log for the open, or the last block of
+// the writer's own log for the update.
+async function loseBlock(dir, step) {
+  let store = await openOldStore(dir)
+  const { founded } = migrateHelpers.readLegacyIdentity(dir)
+  const found = await migrateHelpers.discoverCandidateChannels(store, [founded], '')
+  assert.equal(found.length, 1, 'control: the folder holds one channel')
+  const [{ nsName, keyHex }] = found
+  const channelIn = (ns) =>
+    new Autobee(ns, b4a.from(keyHex, 'hex'), {
+      apply: makeApply(() => keyHex),
+      optimistic: false,
+      isTrusted: makeIsTrusted(() => keyHex)
+    })
+  const ns = store.namespace(nsName)
+  const bee = channelIn(ns)
+  await bee.ready()
+  const { key, length } = step === 'open' ? bee.system.bee.core : bee.local
+  await bee.close()
+  await ns.close()
+  const core = store.get({ key, active: false })
+  await core.ready()
+  await core.clear(step === 'open' ? 0 : length - 1, length)
+  assert.equal(await core.has(0, length), false, 'control: a block is gone')
+  assert.equal(core.length, length, 'control: the log is not shorter')
+  await core.close()
+  await store.close()
+
+  store = await openOldStore(dir)
+  const lossy = channelIn(store.namespace(nsName))
+  const open = await bounded(
+    lossy.ready().then(
+      () => 'opens',
+      () => 'fails'
+    ),
+    3000
+  )
+  assert.equal(open, step === 'open' ? 'waits' : 'opens', 'control: the step that waits')
+  // An Autobee that is not closing throws when its store closes. This close can wait like the open.
+  await bounded(lossy.close(), 1000)
+  await store.close()
+}
+// `entries(list)` replaces the title list of each channel that opens from `dir`.
+function replaceList(t, dir, entries) {
+  const { update } = Autobee.prototype
+  t.after(() => (Autobee.prototype.update = update))
+  const self = { lists: 0 }
+  Autobee.prototype.update = async function (...args) {
+    const res = await update.apply(this, args)
+    if (this.store?.storage?.path !== join(dir, 'corestore')) return res
+    const { view } = this
+    const read = view.createReadStream.bind(view)
+    view.createReadStream = (opts) => {
+      self.lists++
+      return entries(read(opts))
+    }
+    return res
+  }
+  return self
+}
+
+for (const [step, lose] of [
+  ['open', (t, dir) => loseBlock(dir, 'open')],
+  ['update', (t, dir) => loseBlock(dir, 'update')],
+  [
+    'list',
+    (t, dir) =>
+      replaceList(t, dir, () => ({
+        [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) })
+      }))
+  ]
+]) {
+  test(
+    `a folder whose channel cannot ${step} without a lost block does not hold the run up`,
+    { timeout: 120_000 },
+    async (t) => {
+      shortLimits(t, 4000, 1500)
+      const { self } = await admittedDevice(t)
+      const broken = await oldFolder(t, [FILMS[0]])
+      const good = await oldFolder(t, [FILMS[1]], 'b')
+      await lose(t, broken.dir)
+      const dirs = [broken.dir, good.dir]
+      const tooLong = ({ errors, ...rest }) => {
+        assert.equal(errors.length, 1)
+        assert.match(errors[0], /^legacy channel .* the read took too long$/)
+        return rest
+      }
+
+      const first = await bounded(self.migrate(dirs), 30_000)
+      assert.notEqual(first, 'waits', 'the run ended')
+      assert.deepEqual(tooLong(first), { migrated: 1, complete: [false, true] })
+      assert.deepEqual(await titlesOf(self.node), [0, 1])
+
+      const importDiscoverFollows = () => ++self.imports > 0
+      const reclaim = self.node.reclaimLegacyStorage({ legacyDirs: dirs, importDiscoverFollows })
+      assert.equal((await bounded(reclaim, 30_000)).kept, 2)
+      assert.equal(self.imports, 2, 'the follows of both folders')
+
+      await self.start()
+      const next = await bounded(self.migrate(dirs), 30_000)
+      assert.deepEqual(tooLong(next), { migrated: 0, complete: [false, true] })
+      const store = await openOldStore(broken.dir)
+      await store.close()
+    }
+  )
+}
+
+// The app asks for the open account's Discover list at the time of the import, so a reclaim that outlives its account
+// would find the next one's.
+for (const switched of [false, true]) {
+  test(
+    `a reclaim that waits for a lost block ${switched ? 'imports nothing after an account switch' : 'imports once'}`,
+    { timeout: 120_000 },
+    async (t) => {
+      shortLimits(t, 5000, 1500)
+      const { channel, self } = await admittedDevice(t)
+      const { dir } = await oldFolder(t, [FILMS[0]])
+      await loseBlock(dir, 'update')
+      const lists = { a: discoverIn(tmp(t, 'discover-a')), b: discoverIn(tmp(t, 'discover-b')) }
+      const counts = () => [lists.a, lists.b].map((list) => list.listCreators().creators.length)
+      const imports = []
+      let open = 'a'
+      const reclaim = () =>
+        self.node.reclaimLegacyStorage({
+          legacyDirs: [dir],
+          importDiscoverFollows: (from) => {
+            imports.push(open)
+            return lists[open].importLegacyFollows(from)
+          }
+        })
+      const marked = () => {
+        const path = markerPath(dir, channel)
+        return fs.existsSync(path) && JSON.parse(readFileSync(path, 'utf8')).follows === true
+      }
+      const { update } = Autobee.prototype
+      t.after(() => (Autobee.prototype.update = update))
+      let reading
+      const waits = new Promise((resolve) => (reading = resolve))
+      Autobee.prototype.update = function (...args) {
+        if (this.store?.storage?.path === join(dir, 'corestore')) reading()
+        return update.apply(this, args)
+      }
+
+      let ended = false
+      const first = reclaim().finally(() => (ended = true))
+      await waits
+      if (switched) {
+        await self.node.close()
+        self.node = await createNode({
+          storage: tmp(t, 'account-b'),
+          bootstrap: [],
+          masterSeed: '66'.repeat(32),
+          found: true
+        })
+        open = 'b'
+        assert.equal(ended, false, 'control: the reclaim of A outlives its account')
+      }
+      assert.notEqual(await bounded(first, 30_000), 'waits', 'the run ended')
+      assert.deepEqual(imports, switched ? [] : ['a'])
+      assert.deepEqual(counts(), switched ? [0, 0] : [1, 0])
+      assert.equal(marked(), !switched, 'the mark says what was imported')
+
+      await self.start()
+      open = 'a'
+      await bounded(reclaim(), 30_000)
+      assert.deepEqual(imports, ['a'], 'imported once in all')
+      assert.deepEqual(counts(), [1, 0])
+      assert.equal(marked(), true)
+    }
+  )
+}
+
+test('a long list has the limit for each entry, not for all', { timeout: 120_000 }, async (t) => {
+  const ids = [...FILMS, EARLIER, LISTED]
+  shortLimits(t, 20_000, 2500)
+  const { self } = await admittedDevice(t)
+  const { dir } = await oldFolder(t, ids)
+  const list = replaceList(t, dir, async function* (nodes) {
+    for await (const node of nodes) {
+      await wait(1000)
+      yield node
+    }
+  })
+  assert.deepEqual(await bounded(self.migrate([dir]), 60_000), done(4))
+  assert.equal(list.lists, 1, 'control: the list was slow')
+  assert.deepEqual(await titlesOf(self.node, ids), [1, 1, 1, 1])
+})
+
+function refuseMarker(t, path) {
+  const { renameSync } = fs
+  const allow = () => {
+    fs.renameSync = renameSync
+    syncBuiltinESMExports()
+  }
+  t.after(allow)
+  fs.renameSync = (from, to) => {
+    if (String(to) === path) throw new Error('marker refused')
+    return renameSync(from, to)
+  }
+  syncBuiltinESMExports()
+  return allow
+}
+
+test(
+  'a history that cannot be read once at a save of the copy keeps the follows out of the run',
+  { timeout: 120_000 },
+  async (t) => {
+    const { storage, channel, self } = await admittedDevice(t)
+    const { dir } = await oldFolder(t)
+    const path = join(storage, HISTORY)
+    const history = JSON.stringify({ version: 1, to: channel, at: 1, titles: ['x'], follows: [] })
+    writeFileSync(path, history)
+    const allow = refuseMarker(t, markerPath(dir, channel))
+    // The copy reads the history before it starts, and again to save its first title there.
+    const reads = failReads(t, path, (n) => n === 2)
+    const { migrated } = await self.reclaim([dir])
+    reads.restore()
+    allow()
+    assert.equal(reads.failed, 1, 'control: the read failed')
+    assert.equal(migrated, 1)
+    assert.deepEqual([self.imports, self.follows()], [0, 0])
+    assert.deepEqual(markersOf(dir), [])
+    assert.equal(readFileSync(path, 'utf8'), history)
+
+    await self.start()
+    assert.deepEqual(await self.reclaim([dir]), { migrated: 1, kept: 1 })
+    assert.deepEqual(await titlesOf(self.node), [1, 1])
+    assert.deepEqual([self.imports, self.follows()], [1, 1])
+  }
+)
+
+test(
+  'a history that cannot be read once at a save of a stopped run keeps the follows out of the run',
+  { timeout: 200_000 },
+  async (t) => {
+    const first = await oldFolder(t, [FILMS[0]])
+    const later = await oldFolder(t, [LISTED], 'b')
+    const { linked, channel } = await waitingDevice(t, later.ops[0])
+    const path = join(linked.storage, HISTORY)
+    const history = JSON.stringify({ version: 1, to: channel, at: 1, titles: ['x'], follows: [] })
+    writeFileSync(path, history)
+    const allow = refuseMarker(t, markerPath(later.dir, channel))
+    // One read for each folder, then the save of the title of the later folder, which the library lists.
+    const reads = failReads(t, path, (n) => n === 3)
+    assert.deepEqual(await linked.reclaim([first.dir, later.dir]), { migrated: 0, kept: 2 })
+    reads.restore()
+    allow()
+    assert.equal(reads.failed, 1, 'control: the read failed')
+    assert.deepEqual([linked.imports, linked.follows()], [1, 1], 'only the first folder')
+    assert.deepEqual(markersOf(later.dir), [])
+    assert.equal(readFileSync(path, 'utf8'), history)
+  }
+)
+
+test(
+  'a folder whose store cannot be checked once stays out of the run',
+  { timeout: 120_000 },
+  async (t) => {
+    const { self } = await admittedDevice(t)
+    const { dir } = await oldFolder(t)
+    const { statSync, existsSync } = fs
+    const restore = () => {
+      Object.assign(fs, { statSync, existsSync })
+      syncBuiltinESMExports()
+    }
+    t.after(restore)
+    let checks = 0
+    const fails = (path) => String(path) === join(dir, 'corestore') && checks++ === 0
+    fs.statSync = (path, ...rest) => {
+      if (fails(path))
+        throw Object.assign(new Error('the store cannot be checked'), { code: 'EIO' })
+      return statSync(path, ...rest)
+    }
+    // It answers a check that failed with false.
+    fs.existsSync = (path) => !fails(path) && existsSync(path)
+    syncBuiltinESMExports()
+    assert.deepEqual(await self.reclaim([dir]), { migrated: 0, kept: 1 })
+    restore()
+    assert.ok(checks > 0, 'control: the check failed')
+    assert.deepEqual([self.imports, self.follows()], [0, 0])
+    assert.deepEqual(markersOf(dir), [])
+
+    await self.start()
+    assert.deepEqual(await self.reclaim([dir]), { migrated: 2, kept: 1 })
+    assert.deepEqual([self.imports, self.follows()], [1, 1])
+  }
+)
 
 test('an admitted linked device copies an old folder', { timeout: 120_000 }, async (t) => {
   const { storage, channel } = await creatorStore(t)

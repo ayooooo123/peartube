@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { lstatSync, readdirSync } from 'node:fs'
+import { lstatSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { decodeOplog } from 'autobee/lib/encoding.js'
 import b4a from 'b4a'
@@ -9,6 +9,7 @@ import { normalizeMnemonic, validateMnemonic } from '../mnemonic.js'
 import { seedHexFromMnemonic } from './identity.js'
 import { HEX64, decodeOp, str } from '../protocol.js'
 import { clearStateFileBlock, readJsonState, writeJsonState } from '../state-file.js'
+import { withTimeout } from './meta-helpers.js'
 import { logger } from '#logger'
 
 const VAULT_VERSION = 1
@@ -153,6 +154,29 @@ export function readStoreStamp(dir) {
 
 export const isUnreadable = (err) => err?.code === 'STATE_FILE_UNREADABLE'
 
+// Adds an error to the report of an old folder. After a file that could not be read, the run may not import the
+// follows of the folder either.
+export function noteFailure(report, what, err) {
+  report.errors.push(`${what}: ${err?.message || err}`)
+  if (isUnreadable(err)) report.unread = true
+}
+
+// The store of an old folder has no peers, so a block that it lacks never comes: each step of a read there must end.
+// `entry` is for each entry, so a long list has the time that it needs.
+export const OLD_READ_LIMITS = { step: 5 * 60_000, entry: 60_000 }
+export const within = (read, ms) => (ms ? withTimeout(read, ms, 'the read took too long') : read)
+
+// False only when the old folder has no store. A check that failed is no answer, like a record that cannot be read.
+export function hasStore(csDir) {
+  try {
+    statSync(csDir)
+    return true
+  } catch (err) {
+    if (err?.code === 'ENOENT') return false
+    throw Object.assign(err, { code: 'STATE_FILE_UNREADABLE' })
+  }
+}
+
 // A marker or a history. Null when the file is not there or is damaged. Throws when the read failed: such a file can
 // name titles that the user deleted, so it must not count as empty, and its write block stays until a good read.
 function readRecord(path) {
@@ -254,6 +278,7 @@ export function readReclaimHistory(storageDir, to) {
 
 // Writes the old folder's marker. When that folder refuses the write, keeps the same history beside the active store
 // instead, so a later start still knows which titles were in the library, and whose follows were imported.
+// Returns why the marker was not saved, or that the history cannot be read: it is then left as it is.
 export function saveMarkerOrHistory(marker, storageDir, keep) {
   try {
     saveMarker(marker)
@@ -276,6 +301,7 @@ export function saveMarkerOrHistory(marker, storageDir, keep) {
       )
     } catch (err2) {
       logger.warn('reclaim history not saved:', err2?.message || err2)
+      if (isUnreadable(err2)) return err2
     }
     return err
   }

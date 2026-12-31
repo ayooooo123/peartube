@@ -6,18 +6,21 @@ import Autobee from 'autobee'
 import Corestore from 'corestore'
 import CoreStorage from 'hypercore-storage'
 import b4a from 'b4a'
-import { existsSync, statfsSync } from 'node:fs'
+import { statfsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { makeApply, makeIsTrusted } from '../apply.js'
 import { HEX64, decodeOp, isSystemViewKey } from '../protocol.js'
 import { publishState, untilMayPublish } from './admission.js'
 import { LOCAL_DB_CF } from './local-db.js'
 import {
+  OLD_READ_LIMITS,
   WORKLET_READ_STORAGE_OPTS,
   dirBytes,
   discoverCandidateChannels,
   entryFingerprint,
+  hasStore,
   isUnreadable,
+  noteFailure,
   readLegacyIdentity,
   readMarker,
   readPrimaryAnnounceHistory,
@@ -25,7 +28,8 @@ import {
   readStoreStamp,
   saveMarkerOrHistory,
   sortTitles,
-  streamCoreRange
+  streamCoreRange,
+  within
 } from './migrate-helpers.js'
 import { readsStorageFormat } from './storage-format.js'
 import { logger } from '#logger'
@@ -33,10 +37,12 @@ import { logger } from '#logger'
 // Space a copy leaves free: the store still needs room for its log and its compaction.
 const COPY_FREE_MARGIN = 512 * 1024 * 1024
 
-async function viewAnnounces(bee) {
+async function viewAnnounces(bee, { step, entry } = {}) {
   const ops = []
-  await bee.update()
-  for await (const node of bee.view.createReadStream()) {
+  await within(bee.update(), step)
+  const nodes = bee.view.createReadStream()[Symbol.asyncIterator]()
+  for (let next; !(next = await within(nodes.next(), entry)).done;) {
+    const node = next.value
     const k = b4a.toString(node.key)
     if (isSystemViewKey(k) || k.startsWith('source/')) continue
     const op = decodeOp(node.value)
@@ -45,7 +51,7 @@ async function viewAnnounces(bee) {
   return ops
 }
 
-async function readChannelAnnounces(store, nsName, keyHex) {
+async function readChannelAnnounces(store, nsName, keyHex, limits = {}) {
   const ns = store.namespace(nsName)
   const bee = new Autobee(ns, b4a.from(keyHex, 'hex'), {
     apply: makeApply(() => keyHex),
@@ -53,10 +59,11 @@ async function readChannelAnnounces(store, nsName, keyHex) {
     isTrusted: makeIsTrusted(() => keyHex)
   })
   try {
-    await bee.ready()
-    return await viewAnnounces(bee)
+    await within(bee.ready(), limits.step)
+    return await viewAnnounces(bee, limits)
   } finally {
-    await bee.close().catch(() => {})
+    // The close waits for an open that waits for a block. Only the close of the store ends that one.
+    await within(bee.close(), limits.entry).catch(() => {})
     await ns.close().catch(() => {})
   }
 }
@@ -206,7 +213,7 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, { fo
   if (marker.finished) return { ...report, complete: true }
 
   const csDir = join(legacyDir, 'corestore')
-  if (!existsSync(csDir)) return report
+  if (!hasStore(csDir)) return report
 
   // Opening a store writes in it, so a full disk stops here.
   if (freeDiskBytes(ctx.opts.storage) < COPY_FREE_MARGIN) {
@@ -276,11 +283,9 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, { fo
       if (own) channels.add(keyHex)
       let ops
       try {
-        ops = await readChannelAnnounces(oldStore, nsName, keyHex)
+        ops = await readChannelAnnounces(oldStore, nsName, keyHex, OLD_READ_LIMITS)
       } catch (err) {
-        report.errors.push(
-          `legacy channel ${keyHex.slice(0, 12)} read failed: ${err?.message || err}`
-        )
+        noteFailure(report, `legacy channel ${keyHex.slice(0, 12)} read failed`, err)
         continue
       }
       await sortTitles(oldStore, keyHex, ops, existing, work)
@@ -299,7 +304,7 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, { fo
         // A refused write leaves the old marker, so only what this scan saw goes beside the active store. A `force`
         // that goes on after the admission reads that list, and would skip the titles that it must forget.
         const err = saveMarkerOrHistory(kept, ctx.opts.storage, { titles: seen })
-        if (err) report.errors.push(`legacy dir ${legacyDir}: ${err?.message || err}`)
+        if (err) noteFailure(report, `legacy dir ${legacyDir}`, err)
       }
       return { ...report, stop: state }
     }
@@ -360,7 +365,7 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, { fo
       }
     }
   } catch (err) {
-    report.errors.push(`legacy dir ${legacyDir}: ${err?.message || err}`)
+    noteFailure(report, `legacy dir ${legacyDir}`, err)
   } finally {
     // A Corestore that failed to open leaves its storage open, and a second run would then find the folder locked.
     for (const part of [oldStore, oldStorage]) {
@@ -381,7 +386,7 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, { fo
     marker.store = stamp?.hash || null
     const err = saveMarkerOrHistory(marker, ctx.opts.storage, { titles: [...titles] })
     if (err) {
-      report.errors.push(`legacy dir ${legacyDir}: ${err?.message || err}`)
+      noteFailure(report, `legacy dir ${legacyDir}`, err)
     } else {
       report.complete = finish.unmigrated === 0 && marker.store !== null
       for (const keyHex of channels) if (!unclean.has(keyHex)) migratedChannels.add(keyHex)
@@ -410,7 +415,8 @@ async function importFollowsOnce(ctx, dir, importDiscoverFollows) {
     const marker = readMarker(dir, ctx.channel.primaryKey)
     if (marker.follows) return
     const history = readReclaimHistory(ctx.opts.storage, ctx.channel.primaryKey)
-    if (history.follows.has(dir)) return
+    // After a close the host's Discover list can be another account's. No await may come between this and the import.
+    if (ctx.life.closing || history.follows.has(dir)) return
     marker.follows = (await importDiscoverFollows(dir)) === true
     if (!marker.follows) return
     const err = saveMarkerOrHistory(marker, ctx.opts.storage, { follows: [dir] })

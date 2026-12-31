@@ -10327,7 +10327,6 @@ class AppModel(private val app: Application) {
                     masterSeed = seed,
                     mnemonic = legacyPhrase,
                     channelKey = res.channelKey,
-                    accountKey = res.accountKey,
                     deviceName = deviceName,
                     importLocalChannelKey = null,
                     migrateLocalPersonalState = true,
@@ -10374,7 +10373,6 @@ class AppModel(private val app: Application) {
                     masterSeed = "",
                     mnemonic = cleaned,
                     channelKey = "",
-                    accountKey = "",
                     deviceName = deviceName,
                     importLocalChannelKey = null,
                     migrateLocalPersonalState = true,
@@ -10399,7 +10397,6 @@ class AppModel(private val app: Application) {
                     masterSeed = pending.masterSeed,
                     mnemonic = pending.mnemonic,
                     channelKey = pending.channelKey,
-                    accountKey = pending.accountKey,
                     deviceName = pending.deviceName.ifBlank { defaultDeviceName() },
                     importLocalChannelKey = pending.localChannelKey.takeIf { importLocalItems && pending.localEntryCount > 0 && it.isNotBlank() },
                     migrateLocalPersonalState = importLocalItems,
@@ -10444,12 +10441,17 @@ class AppModel(private val app: Application) {
     /**
      * When the account of before [link] is still open, the link did not happen: its declined follows and the former
      * answer come back. Only for an engine that has just started or unlocked: a claim saves the new seed while the old
-     * account stays open, and the status still names the old channel.
+     * account stays open, and the status still names the old channel. Without the account of before, the engine's saved
+     * identity must be that of the channel of before.
      */
     private suspend fun undoFailedLink(link: JSONObject?) {
         if (link == null) return
-        val account = runCatching { worker.accountSyncStatus().accountKey }.getOrNull()
-        if (account != link.getString("account") || linkAnswer.openLink !== link) return
+        val account = link.getString("account")
+        val isBefore = runCatching {
+            if (account.isNotBlank()) worker.accountSyncStatus().accountKey == account
+            else worker.ensureVault().getString("channelKey") == link.getString("tracker")
+        }.getOrDefault(false)
+        if (!isBefore || linkAnswer.openLink !== link) return
         val follows = link.getJSONArray("follows").let { list -> List(list.length()) { SourceSpec.from(list.getJSONObject(it)) } }
         fun Settings.undone() =
             copy(tracker = link.getString("tracker"), sources = (sources + follows).distinctBy { it.key.lowercase(Locale.ROOT) })
@@ -10463,7 +10465,6 @@ class AppModel(private val app: Application) {
         masterSeed: String,
         mnemonic: String,
         channelKey: String,
-        accountKey: String,
         deviceName: String,
         importLocalChannelKey: String?,
         migrateLocalPersonalState: Boolean,
@@ -10478,21 +10479,19 @@ class AppModel(private val app: Application) {
         // Saved before the first account call, so that a start after a kill knows the answer. The engine sends the
         // follows that it starts with, so declined ones leave the settings and stay in the answer file. A move of the
         // plain files that already runs ends first: its next writes would go to the new account.
-        val channelBefore = status.value?.channel.orEmpty().ifBlank { settings.value.tracker }
-        val accountBefore = vaultMove.withLock {
+        vaultMove.withLock {
             val plain = Settings.load(dataDir)
             val held = settings.value.networkItems() + musicState.value.queue.map { it.key }
             val account = runCatching { worker.accountSyncStatus().accountKey }.getOrDefault("")
             // Without the account of before, a link that fails could not give the follows back.
             check(migrateLocalPersonalState || account.isNotBlank()) {
-                "Could not read this phone's account. Unlock the vault, then link again."
+                "Could not read this phone's account. If the vault is locked, unlock it. If not, restart the app. Then link again."
             }
             linkAnswer.save(migrateLocalPersonalState, plain, held, account)
             if (!migrateLocalPersonalState) {
                 plain.copy(sources = emptyList()).save(dataDir)
                 settings.value = settings.value.copy(sources = emptyList())
             }
-            account
         }
 
         val initialClaim = runCatching {
@@ -10513,6 +10512,7 @@ class AppModel(private val app: Application) {
             sources = updatedSources,
         )
 
+        var claim = initialClaim
         val needsReopen = initialClaim == null || initialClaim.reopenNeeded ||
             (resolvedChannel.isNotBlank() && status.value?.channel != resolvedChannel)
         if (needsReopen) {
@@ -10523,7 +10523,7 @@ class AppModel(private val app: Application) {
                     nextSettings = nextSettings.copy(tracker = resolvedChannel)
                     worker.start(nextSettings, masterSeed = masterSeed)
                 }
-                runCatching { worker.claimDevice(masterSeed = masterSeed, alias = deviceName) }
+                runCatching { worker.claimDevice(masterSeed = masterSeed, alias = deviceName) }.onSuccess { claim = it }
             } else {
                 val started = worker.start(nextSettings.copy(mnemonic = mnemonic))
                 if (resolvedChannel.isBlank() && started.channel.isNotBlank()) {
@@ -10531,16 +10531,19 @@ class AppModel(private val app: Application) {
                     nextSettings = nextSettings.copy(tracker = resolvedChannel)
                     worker.start(nextSettings.copy(mnemonic = mnemonic))
                 }
-                runCatching { worker.claimDevice(mnemonic = mnemonic, alias = deviceName) }
+                runCatching { worker.claimDevice(mnemonic = mnemonic, alias = deviceName) }.onSuccess { claim = it }
             }
         }
         saveSettingsToDisk(nextSettings)
         settings.value = nextSettings
-        // Any other account, or none, keeps the note, and the next start can still undo the link. An invite names its
-        // account. With the 12 words, the account changes exactly when the channel does.
+        // A claim names the channel of its words. The engine's saved identity must have that channel, and its account
+        // must be the open one. Anything else keeps the note, and the next start can still undo the link.
+        val identity = runCatching { worker.ensureVault() }.getOrNull()
         val opened = runCatching { worker.accountSyncStatus().accountKey }.getOrDefault("")
-        val linked = if (accountKey.isNotBlank()) opened == accountKey else (opened != accountBefore) == (resolvedChannel != channelBefore)
-        if (opened.isNotBlank() && linked) linkAnswer.finishLink()
+        check(opened.isNotBlank() && opened == identity?.optString("accountKey") && claim?.channel == identity?.optString("channelKey")) {
+            "Could not confirm the linked account. Restart the app, then link again."
+        }
+        linkAnswer.finishLink()
         markOnboardingCompleted()
 
         if (importLocalChannelKey != null && importLocalChannelKey != resolvedChannel) {

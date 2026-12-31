@@ -98,6 +98,8 @@ class VaultStateKeptTest {
             @Volatile var release: (() -> Unit)? = null
             /** An engine that starts with the words of another account, but opens the old one. */
             @Volatile var keepsAccount = false
+            /** The channel of the words that a claim gets. */
+            @Volatile var claimedChannel = LINKED
             /** How many engine starts fail from now on. */
             val startsToFail = AtomicInteger()
             /** The channel in the engine's status, when a test needs one. */
@@ -137,7 +139,11 @@ class VaultStateKeptTest {
             "claimDevice" -> {
                 claims.incrementAndGet()
                 onClaim()
-                JSONObject().put("claimed", true).put("channel", LINKED)
+                JSONObject().put("claimed", true).put("channel", claimedChannel)
+            }
+            "ensureVault" -> {
+                if (accountKey.isEmpty()) throw WorkerException("vault_locked")
+                JSONObject().put("accountKey", accountKey).put("channelKey", if (accountKey == LINKED_ACCOUNT) LINKED else OWN)
             }
             "start" -> {
                 if (startsToFail.get() > 0 && startsToFail.getAndDecrement() > 0) throw WorkerException("no network")
@@ -204,6 +210,7 @@ class VaultStateKeptTest {
         Engine.hold = false
         Engine.release = null
         Engine.keepsAccount = false
+        Engine.claimedChannel = LINKED
         Engine.startsToFail.set(0)
         Engine.statusChannel = null
         Engine.starts.clear()
@@ -742,14 +749,71 @@ class VaultStateKeptTest {
     }
 
     @Test
-    fun aLinkThatOpensTheOldAccountIsUndoneAtTheNextStart() {
+    fun aLinkThatOpensTheOldAccountIsUndone() {
         Engine.keepsAccount = true
-        shutDown(link(yes = false))
+        val model = enterWords()
+        answerAndFail(model, yes = false)
+        shutDown(model)
         val again = AppModel(app).also { models += it }
         settle()
         assertFollowIsBack(again)
         assertEquals("the phone is on its own channel", OWN, again.settings.value.tracker)
         assertOwnVaultGetsEverything(again)
+    }
+
+    private fun answerAndFail(model: AppModel, yes: Boolean) {
+        model.error.value = null
+        model.resolveLocalMigration(importLocalItems = yes)
+        until("the link ends") { !model.pairBusy.value }
+        settle()
+        assertTrue("the person sees an error", !model.error.value.isNullOrBlank())
+        assertTrue("no message of success", model.notice.value != "Linked to account")
+    }
+
+    /** Declined for one account, then "yes" for a third one, which fails. The first account must still get nothing. */
+    private fun aFailedYesKeepsTheNo(prepare: () -> Unit) {
+        shutDown(link(yes = false))
+        val again = enterWords(again = true)
+        Engine.claimedChannel = "cd".repeat(32)
+        prepare()
+        answerAndFail(again, yes = true)
+        Engine.accountKey = LINKED_ACCOUNT
+        assertEquals("the phone stays with the first account", LINKED, again.settings.value.tracker)
+        relock(again)
+        call(again, "syncMusicStateToAccount", queue(1, 2_000L))
+        settle()
+        assertNothingSent()
+    }
+
+    @Test
+    fun aYesThatFailsWithoutAReadableAccountKeepsTheNo() = aFailedYesKeepsTheNo {
+        Engine.accountKey = ""
+        Engine.startsToFail.set(1)
+    }
+
+    @Test
+    fun aYesThatDoesNotOpenItsAccountKeepsTheNo() = aFailedYesKeepsTheNo { Engine.keepsAccount = true }
+
+    @Test
+    fun theWordsEnteredAgainAfterAKillFinishTheLink() {
+        killedLink()
+        // Killed after the new seed was saved, and before the new channel was.
+        Engine.accountKey = LINKED_ACCOUNT
+        shutDown(link(yes = false, again = true))
+        assertFalse("the link is finished", "\"before\"" in file("link-answer.json").readText())
+        val again = AppModel(app).also { models += it }
+        settle()
+        assertEquals("the next start does not undo it", LINKED, again.settings.value.tracker)
+    }
+
+    @Test
+    fun aSecondNoThatFailsLeavesTheFirstAnswerAsItWas() {
+        shutDown(link(yes = false))
+        val first = file("link-answer.json").readText()
+        val again = enterWords(again = true)
+        Engine.startsToFail.set(1)
+        answerAndFail(again, yes = false)
+        assertEquals(first, file("link-answer.json").readText())
     }
 
     @Test

@@ -91,8 +91,14 @@ class LinkAnswer(dir: File) {
         JSONObject()
     }
 
-    /** False without an answer: a phone that was never linked, or was linked before the app saved one. */
-    val declined get() = saved != null && saved?.optString("answer") != "yes"
+    /**
+     * False without an answer: a phone that was never linked, or was linked before the app saved one. A "yes" ends an
+     * earlier "no" only when its link has finished.
+     */
+    val declined get() = declines(saved)
+
+    private fun declines(note: JSONObject?): Boolean = note != null &&
+        (note.optString("answer") != "yes" || declines(note.optJSONObject("link")?.optJSONObject("before")))
 
     /** True when one of [items] was on this phone before a link that the person declined to import into. */
     fun holdsBack(items: List<String>): Boolean {
@@ -102,27 +108,32 @@ class LinkAnswer(dir: File) {
     }
 
     /**
-     * A link that has begun and has not finished: the account of before it, its declined follows, the answer before.
-     * A finished one has no account and no answer before, and keeps the declined follows of the earlier links too.
+     * A link that has begun and has not finished: the account (blank when it could not be read), the channel, the
+     * follows and the answer of before it. A finished one keeps only the declined follows, of the earlier links too.
      */
-    val openLink get() = saved?.optJSONObject("link")?.takeIf { it.optString("account").isNotEmpty() }
+    val openLink get() = saved?.optJSONObject("link")?.takeIf { it.has("tracker") }
 
     /** [before] and [account] are the settings file and the open account of before the link. */
     fun save(yes: Boolean, before: Settings, items: List<String>, account: String) {
-        val held = if (yes) JSONArray() else saved?.optJSONArray("held") ?: JSONArray()
-        if (!yes) items.forEach { held.put(it.hashCode()) }
-        val declined = JSONArray(if (yes) emptyList<JSONObject>() else before.sources.map { it.toJson() })
-        val link = JSONObject().put("account", account).put("tracker", before.tracker).put("follows", declined).put("before", saved)
+        // A copy, because the answer of before must come back unchanged. A damaged one has no list and holds back all.
+        val held = if (saved == null) JSONArray() else saved?.optJSONArray("held")?.let { JSONArray(it.toString()) }
+        if (!yes) items.forEach { held?.put(it.hashCode()) }
+        val follows = JSONArray(before.sources.map { it.toJson() })
+        val link = JSONObject().put("account", account).put("tracker", before.tracker).put("follows", follows).put("before", saved)
         write(JSONObject().put("answer", if (yes) "yes" else "no").put("held", held).put("link", link))
     }
 
-    fun finishLink() =
-        write(JSONObject(saved.toString()).put("link", JSONObject().put("follows", JSONArray(declinedFollows(saved)))))
+    fun finishLink() {
+        val done = JSONObject(saved.toString())
+        if (done.optString("answer") == "yes") done.put("held", JSONArray())
+        write(done.put("link", JSONObject().put("follows", JSONArray(declinedFollows(done)))))
+    }
 
     private fun declinedFollows(note: JSONObject?): List<Any> {
         val link = note?.optJSONObject("link") ?: return emptyList()
         val follows = link.getJSONArray("follows")
-        return declinedFollows(link.optJSONObject("before")) + List(follows.length()) { follows[it] }
+        val own = if (note?.optString("answer") == "yes" && link.has("tracker")) 0 else follows.length()
+        return declinedFollows(link.optJSONObject("before")) + List(own) { follows[it] }
     }
 
     fun undoLink() = write(openLink?.optJSONObject("before"))

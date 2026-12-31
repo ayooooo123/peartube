@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url'
 import b4a from 'b4a'
 import c from 'compact-encoding'
 import { Duplex } from 'streamx'
+import { logger } from '#logger'
+import HRPC from '../spec/ipc-hrpc/index.js'
 import { attachHrpcServer } from '../worklet/hrpc-server.js'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
@@ -327,7 +329,8 @@ test('hrpc-server honors bare-rpc STREAM_PAUSE and STREAM_RESUME backpressure wi
   }
 })
 
-test('media reads that a suspend ends close for their reader and raise no uncaught error', async (t) => {
+// Media reads over real frames. `answers[id]` is what the reader of request `id` got: its bytes, then how the read ended.
+function mediaReader(t, readStream) {
   const uncaught = []
   const onUncaught = (err) => uncaught.push(err.message)
   process.on('uncaughtException', onUncaught)
@@ -345,17 +348,14 @@ test('media reads that a suspend ends close for their reader and raise no uncaug
       cb(null)
     }
   })
-  const suspends = []
   attachHrpcServer(serverSide, {
     workerMethods: {},
     getPeerCommands: () => null,
-    getMediaSessions: () => ({
-      readStream: () => new Promise((_resolve, reject) => suspends.push(reject))
-    }),
+    getMediaSessions: () => (readStream ? { readStream } : null),
     onHostEvent: () => {}
   })
 
-  const closed = []
+  const answers = {}
   let rx = b4a.alloc(0)
   clientSide.on('data', (chunk) => {
     rx = b4a.concat([rx, chunk])
@@ -364,23 +364,150 @@ test('media reads that a suspend ends close for their reader and raise no uncaug
       const st = { start: 4, end, buffer: rx }
       const type = c.uint.decode(st)
       const id = c.uint.decode(st)
-      if (type === 2) clientSide.write(encStreamFlags(id, 0x201, false))
-      // STREAM_CLOSE (0x02)
-      if (type === 3 && (c.uint.decode(st) & 0x02) !== 0) closed.push(id)
+      if (type === 2) {
+        answers[id] = { bytes: '', ends: [] }
+        clientSide.write(encStreamFlags(id, 0x201, false))
+      } else if (type === 3) {
+        const flags = c.uint.decode(st)
+        if (flags & 0x10) answers[id].bytes += b4a.toString(c.buffer.decode(st))
+        else if (flags & 0x80) answers[id].ends.push([flags, c.utf8.decode(st), c.utf8.decode(st)])
+        else if (flags & 0x22) answers[id].ends.push([flags])
+      }
       rx = rx.subarray(end)
     }
   })
-
-  for (const id of [1, 2, 3]) {
-    clientSide.write(encReq(id, 1, encMediaReadReq(1, id * 1000, 1000)))
+  return {
+    answers,
+    uncaught,
+    read: (id) => clientSide.write(encReq(id, 1, encMediaReadReq(1, id * 1000, 1000))),
+    cancel: (id, withErr) => clientSide.write(encStreamFlags(id, withErr ? 0x2c0 : 0x240, withErr))
   }
-  await new Promise((resolve) => setTimeout(resolve, 40))
+}
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 40))
+const suspending = () =>
+  Object.assign(new Error('the node is suspending'), { code: 'MEDIA_SUSPENDED' })
+const CLOSE = 0x202
+const CLOSE_ERROR = 0x282
+const END = 0x220
+
+test('a suspend ends every open media read with its error and code', async (t) => {
+  const suspends = []
+  const { answers, uncaught, read } = mediaReader(
+    t,
+    () => new Promise((_resolve, reject) => suspends.push(reject))
+  )
+  for (const id of [1, 2, 3]) read(id)
+  await settle()
   assert.equal(suspends.length, 3, 'three reads are open')
-  for (const reject of suspends) {
-    reject(Object.assign(new Error('the node is suspending'), { code: 'MEDIA_SUSPENDED' }))
-  }
-  await new Promise((resolve) => setTimeout(resolve, 40))
+  for (const reject of suspends) reject(suspending())
+  await settle()
 
-  assert.deepEqual(closed, [1, 2, 3], 'no reader is left waiting')
+  const ended = { bytes: '', ends: [[CLOSE_ERROR, 'the node is suspending', 'MEDIA_SUSPENDED']] }
+  assert.deepEqual(answers, { 1: ended, 2: ended, 3: ended })
   assert.deepEqual(uncaught, [], 'nothing reaches the app as a fatal error')
+})
+
+test('a failed media read raises no uncaught error', async (t) => {
+  const { uncaught, read } = mediaReader(t, async () => {
+    throw suspending()
+  })
+  read(1)
+  await settle()
+  assert.deepEqual(uncaught, [])
+})
+
+test('a media read that fails after some bytes gives those bytes and the error, not a clean end', async (t) => {
+  const { answers, read } = mediaReader(t, async (_req, emit) => {
+    await emit(b4a.from('film'))
+    await settle()
+    throw suspending()
+  })
+  read(1)
+  await settle()
+  await settle()
+
+  assert.deepEqual(answers[1], {
+    bytes: 'film',
+    ends: [[CLOSE_ERROR, 'the node is suspending', 'MEDIA_SUSPENDED']]
+  })
+})
+
+test('a media read that can never work fails for its reader', async (t) => {
+  const { answers, read } = mediaReader(t, async () => {
+    throw new Error('Unknown media handle')
+  })
+  read(1)
+  await settle()
+
+  assert.deepEqual(answers[1], { bytes: '', ends: [[CLOSE_ERROR, 'Unknown media handle', '']] })
+})
+
+test('a media read before the engine has media sessions fails for its reader', async (t) => {
+  const { answers, uncaught, read } = mediaReader(t, null)
+  read(1)
+  await settle()
+
+  assert.deepEqual(answers[1], {
+    bytes: '',
+    ends: [[CLOSE_ERROR, 'Media sessions not started', '']]
+  })
+  assert.deepEqual(uncaught, [])
+})
+
+test('a normal end, a closed handle and a cancelled media read carry no error of the engine', async (t) => {
+  const stops = {}
+  const { answers, uncaught, read, cancel } = mediaReader(t, async (req, emit, signal) => {
+    await emit(b4a.from('film'))
+    if (req.offset === 1000) return
+    await new Promise((resolve) => {
+      stops[req.offset] = resolve
+      signal.addEventListener('abort', resolve)
+    })
+  })
+  for (const id of [1, 2, 3, 4]) read(id)
+  await settle()
+  // The app closes the handle: the media manager stops the read without an error.
+  stops[2000]()
+  // A seek or a stop: the reader cancels.
+  cancel(3, false)
+  cancel(4, true)
+  await settle()
+
+  assert.deepEqual(answers[1], { bytes: 'film', ends: [[END]] }, 'the end of the film')
+  assert.deepEqual(answers[2], { bytes: 'film', ends: [[END]] }, 'closed by the app')
+  assert.deepEqual(answers[3], { bytes: 'film', ends: [[CLOSE]] }, 'cancelled')
+  // bare-rpc hands the reader its own words back.
+  assert.deepEqual(answers[4], { bytes: 'film', ends: [[CLOSE_ERROR, 'Cancelled', 'CANCELLED']] })
+  assert.deepEqual(uncaught, [])
+})
+
+test('with an hrpc that has no writeStream a failed media read still closes, and the log says so', async (t) => {
+  const onMediaRead = HRPC.prototype.onMediaRead
+  t.mock.method(HRPC.prototype, 'onMediaRead', function (handler) {
+    return onMediaRead.call(this, (outStream) =>
+      handler(
+        new Proxy(outStream, {
+          get(target, name) {
+            if (name === 'writeStream') return undefined
+            const value = target[name]
+            return typeof value === 'function' ? value.bind(target) : value
+          }
+        })
+      )
+    )
+  })
+  const log = t.mock.method(logger, 'event', () => {})
+  const { answers, uncaught, read } = mediaReader(t, async () => {
+    throw suspending()
+  })
+  read(1)
+  await settle()
+
+  assert.deepEqual(answers[1], { bytes: '', ends: [[CLOSE]] })
+  assert.deepEqual(uncaught, [])
+  assert.deepEqual(
+    log.mock.calls.map((call) => call.arguments[2]),
+    ['media read error not sent']
+  )
 })

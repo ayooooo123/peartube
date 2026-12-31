@@ -96,6 +96,15 @@ function writeStreamChunk(stream, chunk) {
   })
 }
 
+// `hrpc` drops the error of a stream it destroys, and the reader would take the bare close for the end of the film. So the
+// error goes to the bare-rpc stream below it, which sends it with its code.
+function failMediaRead(outStream, err) {
+  if (outStream.destroyed) return
+  if (outStream.writeStream) return outStream.writeStream.destroy(err)
+  logger.event('warn', 'rpc', 'media read error not sent', { error: err })
+  outStream.destroy(err)
+}
+
 export function attachHrpcServer(stream, handlers) {
   const { workerMethods, getPeerCommands, getMediaSessions, onHostEvent } = handlers
 
@@ -109,9 +118,11 @@ export function attachHrpcServer(stream, handlers) {
 
   hrpc.onMediaRead(async (outStream) => {
     const req = outStream.data
+    // The reader gets the error. Without a listener it would also be uncaught, which the app gets as `fatal`.
+    outStream.on('error', () => {})
     const media = getMediaSessions()
     if (!media) {
-      outStream.destroy(new Error('Media sessions not started'))
+      failMediaRead(outStream, new Error('Media sessions not started'))
       return
     }
     const ac = createAbortController()
@@ -129,9 +140,7 @@ export function attachHrpcServer(stream, handlers) {
       )
       if (!outStream.destroyed) outStream.end()
     } catch (err) {
-      // A suspend ends every open read. The reader sees the same close either way, but with an error each read
-      // would also raise an uncaught one, which the app gets as `fatal`.
-      if (!outStream.destroyed) outStream.destroy(err?.code === 'MEDIA_SUSPENDED' ? null : err)
+      failMediaRead(outStream, err)
     } finally {
       outStream.removeListener('close', abort)
       outStream.removeListener('error', abort)

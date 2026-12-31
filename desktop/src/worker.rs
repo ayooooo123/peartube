@@ -275,13 +275,6 @@ pub struct VaultUnlockResult {
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-pub struct VaultSealResult {
-    pub queued: bool,
-    pub pending_count: u64,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
 pub struct AccountSyncStatus {
     pub open: bool,
     pub writable: bool,
@@ -1313,9 +1306,6 @@ impl Worker {
     pub async fn vault_lock(&self) -> Result<VaultStatus, String> {
         self.call_as("vaultLock", json!({})).await
     }
-    pub async fn vault_seal_pending(&self, record: Value) -> Result<VaultSealResult, String> {
-        self.call_as("vaultSealPending", json!({ "record": record })).await
-    }
     pub async fn account_sync_status(&self) -> Result<AccountSyncStatus, String> {
         self.call_as("accountSyncStatus", json!({})).await
     }
@@ -1397,19 +1387,6 @@ impl Worker {
 
     pub async fn cast_remove(&self, id: &str) -> Result<CastStatus, String> {
         self.call_as("castRemove", json!({ "id": id })).await
-    }
-
-    pub async fn cast_play(&self, receiver_id: &str, key: &str, prefer_mode: &str, start_position_ms: u64) -> Result<CastStatus, String> {
-        self.cast_play_target(
-            receiver_id,
-            &CastPlayTarget {
-                key: key.to_string(),
-                start_pos_ms: start_position_ms,
-                ..CastPlayTarget::default()
-            },
-            prefer_mode,
-        )
-        .await
     }
 
     pub async fn cast_play_target(

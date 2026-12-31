@@ -47,11 +47,6 @@ pub fn card_surface() -> Div {
     div().bg(rgb(CARD_ELEVATED))
 }
 
-#[allow(dead_code)]
-pub fn glass_pill_bg() -> Hsla {
-    hsla(0., 0., 1., 0.06)
-}
-
 /// 1px top specular catch line giving obsidian-glass panels machined edge depth.
 pub fn specular_top_edge() -> impl IntoElement {
     div().absolute().top_0().left_4().right_4().h(px(1.)).bg(

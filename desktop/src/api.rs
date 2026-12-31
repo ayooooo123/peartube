@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -639,13 +639,6 @@ impl ApiClient {
 
     // ---- Discover v2 endpoints ----
 
-    #[allow(dead_code)]
-    pub fn list_discover_creators(&self) -> Result<Vec<DiscoverCreator>, String> {
-        let val = self.get("/v1/discover/creators")?;
-        let arr = val.get("creators").cloned().unwrap_or(Value::Array(Vec::new()));
-        serde_json::from_value(arr).map_err(|e| format!("Parse discover creators: {e}"))
-    }
-
     pub fn follow_discover_creator(&self, req: &DiscoverFollowRequest) -> Result<DiscoverFollowResponse, String> {
         let mut map = serde_json::Map::new();
         map.insert("url".into(), Value::String(req.url.trim().to_string()));
@@ -826,15 +819,6 @@ impl ApiClient {
         serde_json::from_value(val).map_err(|e| format!("Parse discover watch reply: {e}"))
     }
 
-    pub fn get_discover_channel(
-        &self,
-        url: Option<&str>,
-        source: Option<&str>,
-        creator_id: Option<&str>,
-    ) -> Result<DiscoverChannelResult, String> {
-        self.get_discover_channel_page(url, source, creator_id, None, None)
-    }
-
     pub fn get_discover_channel_page(
         &self,
         url: Option<&str>,
@@ -867,15 +851,6 @@ pub fn fetch_discover_watch(
     audio_only: bool,
 ) -> Result<DiscoverWatchResult, String> {
     ApiClient::local_ipc(api_url).watch_discover_video(url, source, quality, audio_only)
-}
-
-pub fn fetch_discover_channel(
-    api_url: &str,
-    url: Option<&str>,
-    source: Option<&str>,
-    creator_id: Option<&str>,
-) -> Result<DiscoverChannelResult, String> {
-    ApiClient::local_ipc(api_url).get_discover_channel(url, source, creator_id)
 }
 
 pub fn fetch_discover_channel_page(
@@ -2996,8 +2971,6 @@ const ALLOWED_IMAGE_HOSTS: &[&str] = &[
     "musicbrainz.org",
 ];
 
-const ALLOWED_PREVIEW_HOSTS: &[&str] = &["mzstatic.com", "apple.com", "itunes.apple.com"];
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CreatorSuggestion {
     pub source: String,
@@ -3103,10 +3076,6 @@ pub fn imdb_logo_url(imdb: &str) -> Option<String> {
 /// Resolves video poster + backdrop URLs P2P-first through the local peer's `/v1/meta/card`
 /// (and `/v1/meta/detail` if backdrop is needed and only on detail), falling back to Metahub ONLY
 /// when `!p2p_only`. When `p2p_only` (or Private Routing) is enabled, fails closed with zero clearnet URLs.
-pub fn resolve_video_art(imdb: &str, client: Option<&ApiClient>, p2p_only: bool) -> ResolvedVideoArt {
-    resolve_video_art_with_options(imdb, client, p2p_only, true)
-}
-
 pub fn resolve_video_art_with_options(
     imdb: &str,
     client: Option<&ApiClient>,
@@ -4263,10 +4232,6 @@ pub fn fetch_art_bytes(url: &str, client: Option<&ApiClient>, p2p_only: bool) ->
 
 pub fn is_allowed_image_url(url: &str) -> bool {
     url_host_matches(url, ALLOWED_IMAGE_HOSTS)
-}
-
-pub fn is_allowed_preview_url(url: &str) -> bool {
-    url_host_matches(url, ALLOWED_PREVIEW_HOSTS)
 }
 
 /// Fast pre-flight spelling correction via public YouTube/Google Suggest autocomplete.
@@ -5731,129 +5696,6 @@ pub fn fetch_music_discover(mood: &str, query: &str, seed_artists: &[String]) ->
     result
 }
 
-/// P2P-aware wrapper for external 30-second audio previews: fails closed when `p2p_only` is true.
-pub fn download_preview_m4a_with_policy(url: &str, id: &str, p2p_only: bool) -> Result<PathBuf, String> {
-    if p2p_only {
-        return Err("External audio previews are disabled in P2P-only / Private Routing mode.".into());
-    }
-    download_preview_m4a(url, id)
-}
-
-/// Downloads an allowlisted 30-second `.m4a` preview to a temporary file for native `/usr/bin/afplay`.
-pub fn download_preview_m4a(url: &str, id: &str) -> Result<PathBuf, String> {
-    let clean = normalize_https_url(url);
-    if !is_allowed_preview_url(&clean) {
-        return Err("Preview host not in allowlist".into());
-    }
-    let safe_id: String = id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-        .take(32)
-        .collect();
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let path = std::env::temp_dir().join(format!(
-        "peartube-preview-{}-{}-{stamp}.m4a",
-        std::process::id(),
-        if safe_id.is_empty() { "track" } else { &safe_id }
-    ));
-    let output = Command::new("/usr/bin/curl")
-        .arg("-fsSL")
-        .arg("--max-time")
-        .arg("6")
-        .arg("--max-filesize")
-        .arg("4194304")
-        .arg("-A")
-        .arg(BROWSER_UA)
-        .arg("-o")
-        .arg(&path)
-        .arg("--")
-        .arg(&clean)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("Download preview: {e}"))?;
-    if !output.status.success() {
-        let _ = std::fs::remove_file(&path);
-        return Err("Could not download audio preview".into());
-    }
-    Ok(path)
-}
-
-/// Lightweight macOS 30-second song preview player using `/usr/bin/afplay`.
-/// Always kills the child process and removes its temp `.m4a` file on stop or drop.
-#[derive(Default)]
-pub struct PreviewPlayer {
-    active_id: Option<String>,
-    child: Option<Child>,
-    temp_file: Option<PathBuf>,
-}
-
-impl Drop for PreviewPlayer {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-impl PreviewPlayer {
-    pub fn active_id(&self) -> Option<&str> {
-        self.active_id.as_deref()
-    }
-
-    pub fn is_playing_id(&self, id: &str) -> bool {
-        self.active_id.as_deref() == Some(id)
-    }
-
-    pub fn stop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        if let Some(path) = self.temp_file.take() {
-            let _ = std::fs::remove_file(path);
-        }
-        self.active_id = None;
-    }
-
-    pub fn play_file(&mut self, id: String, path: PathBuf) -> Result<(), String> {
-        self.stop();
-        let child = Command::new("/usr/bin/afplay")
-            .arg(&path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&path);
-                format!("Start afplay: {e}")
-            })?;
-        self.active_id = Some(id);
-        self.child = Some(child);
-        self.temp_file = Some(path);
-        Ok(())
-    }
-
-    /// Returns `true` if a previously playing preview has finished naturally and was cleaned up.
-    pub fn poll_finished(&mut self) -> bool {
-        let finished = match &mut self.child {
-            Some(child) => matches!(child.try_wait(), Ok(Some(_)) | Err(_)),
-            None => false,
-        };
-        if finished {
-            self.child = None;
-            if let Some(path) = self.temp_file.take() {
-                let _ = std::fs::remove_file(path);
-            }
-            self.active_id = None;
-            true
-        } else {
-            false
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6637,10 +6479,6 @@ mod tests {
         assert!(!is_allowed_image_url("https://evil.example.com/mzstatic.com/a.jpg"));
         assert!(!is_allowed_image_url("https://user@ytimg.com/a.jpg"));
 
-        assert!(is_allowed_preview_url("https://audio-ssl.itunes.apple.com/itunes-assets/x.m4a"));
-        assert!(is_allowed_preview_url("https://a1.mzstatic.com/preview.m4a"));
-        assert!(!is_allowed_preview_url("https://example.com/preview.m4a"));
-
         assert_eq!(
             imdb_poster_url("tt0133093").as_deref(),
             Some("https://images.metahub.space/poster/medium/tt0133093/img")
@@ -7053,10 +6891,9 @@ mod tests {
         assert_eq!(resolve_video_poster_url("tt9999999", Some(&client), true), None);
         assert_eq!(resolve_video_backdrop_url("tt9999999", None, true), None);
 
-        // Fail-closed: direct clearnet art/typeahead/preview calls are refused without network IO.
+        // Fail-closed: direct clearnet art/typeahead calls are refused without network IO.
         assert!(fetch_art_bytes("https://images.metahub.space/poster/medium/tt0133093/img", Some(&client), true).is_err());
         assert!(search_creators_typeahead_with_policy("veritasium", Some(&client), true).is_empty());
-        assert!(download_preview_m4a_with_policy("https://a1.mzstatic.com/preview.m4a", "1", true).is_err());
 
         // Fallback when p2p_only=false: P2P miss falls back to Metahub.
         assert_eq!(

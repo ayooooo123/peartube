@@ -384,13 +384,6 @@ pub fn video_art_with_poster(
         .child(optical_inner_frame(14.))
 }
 
-/// Shared rich `.hero` backdrop surface: 120° deep hue gradient, optional glowing
-/// orb on the right, subtle 118° diagonal pinstripes, and left readability scrim.
-#[allow(dead_code)]
-pub fn hero_surface(hue_deg: u32, show_orb: bool) -> Div {
-    hero_surface_with_backdrop(hue_deg, show_orb, None)
-}
-
 /// Hero backdrop surface with an optional real movie/series backdrop image layered
 /// beneath a rich cinematic readability scrim.
 pub fn hero_surface_with_backdrop(hue_deg: u32, show_orb: bool, backdrop: Option<Arc<RenderImage>>) -> Div {

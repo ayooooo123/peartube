@@ -9362,28 +9362,6 @@ impl PearTube {
         cx.notify();
     }
 
-    pub fn dock_existing_play_in_app_mini(
-        &mut self,
-        play: Entity<PlayScreen>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.settings.pip_bound_to_app = true;
-        let _ = self.settings.save_for_vault(self.vault.configured);
-        self.close_floating_pip(cx);
-        play.update(cx, |p, cx| p.set_minimized(true, cx));
-        let sub = cx.subscribe_in(&play, window, |this, _, event: &PlayEvent, window, cx| {
-            this.handle_play_event(event, window, cx);
-        });
-        let obs = cx.observe(&play, |_, _, cx| cx.notify());
-        self.player_events = Some(sub);
-        self.player_observer = Some(obs);
-        self.minimized_video = Some(play);
-        window.set_background_appearance(WindowBackgroundAppearance::Opaque);
-        keychain::set_video_view_in_app_mini(true, 0.0, false);
-        cx.notify();
-    }
-
     fn open_floating_pip_from_existing(
         &mut self,
         play: Entity<PlayScreen>,
@@ -9471,112 +9449,6 @@ impl PearTube {
         self.player_observer = Some(obs);
         self.screen = Screen::Play(play);
         window.set_background_appearance(WindowBackgroundAppearance::Transparent);
-        cx.notify();
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn open_floating_pip_with(
-        &mut self,
-        entry: Entry,
-        pos_ms: u64,
-        episodes: Vec<Entry>,
-        formats: Vec<Entry>,
-        external_ctx: Option<ExternalPlayContext>,
-        bound_to_app: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.close_floating_pip(cx);
-        let queue_snapshot = self.video_queue_snapshot();
-
-        // Bound PiP stays a sleek floating 16:9 PiP contained cleanly inside the app window;
-        // unbound PiP floats freely anywhere across the desktop.
-        let (pip_w, pip_h) = if bound_to_app {
-            (px(384.), px(216.))
-        } else {
-            (px(416.), px(234.))
-        };
-        let main_bounds = window.bounds();
-        let bottom_inset = if bound_to_app && self.music_queue.current().is_some() {
-            px(98.)
-        } else {
-            px(24.)
-        };
-        let min_x = main_bounds.origin.x + px(16.);
-        let min_y = main_bounds.origin.y + px(48.);
-        let origin_x = (main_bounds.origin.x + main_bounds.size.width - pip_w - px(24.)).max(min_x);
-        let origin_y = (main_bounds.origin.y + main_bounds.size.height - pip_h - bottom_inset).max(min_y);
-        let pip_bounds = Bounds::new(point(origin_x, origin_y), size(pip_w, pip_h));
-        let main_window = window.window_handle();
-        let parent_weak = cx.entity().downgrade();
-
-        let pip_options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(pip_bounds)),
-            titlebar: None,
-            focus: false,
-            show: true,
-            kind: if bound_to_app { WindowKind::Normal } else { WindowKind::Floating },
-            is_movable: true,
-            app_owns_titlebar_drag: true,
-            is_resizable: !bound_to_app,
-            is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Transparent,
-            window_min_size: Some(size(px(288.), px(162.))),
-            app_id: Some("com.peartube.app.pip".into()),
-            ..Default::default()
-        };
-
-        let mut created_view: Option<Entity<FloatingPipPlayer>> = None;
-        if let Ok(pip_win) = cx.open_window(pip_options, |pip_window, cx| {
-            let pip_view = cx.new(|cx| {
-                FloatingPipPlayer::new(
-                    entry,
-                    pos_ms,
-                    episodes,
-                    formats,
-                    external_ctx,
-                    queue_snapshot,
-                    bound_to_app,
-                    parent_weak,
-                    main_window,
-                    pip_window,
-                    cx,
-                )
-            });
-            created_view = Some(pip_view.clone());
-            cx.new(|cx| gpui_kit::base::Root::new(pip_view, pip_window, cx).bg(transparent_black()))
-        }) && let Some(view) = created_view
-        {
-            self.floating_pip = Some(FloatingPipHandle { window: pip_win, view });
-            if bound_to_app {
-                // Attach the floating PiP window as an AppKit child of the main PearTube window
-                // at NSNormalWindowLevel so minimizing/hiding/moving PearTube moves/minimizes the PiP
-                // with it and disables system-wide floating PiP.
-                cx.spawn(async move |_, cx| {
-                    cx.background_executor().timer(Duration::from_millis(25)).await;
-                    let _ = cx.update(|_| keychain::bind_pip_window_to_app());
-                })
-                .detach();
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn reopen_pip_with_bind_mode(
-        &mut self,
-        entry: Entry,
-        pos_ms: u64,
-        episodes: Vec<Entry>,
-        formats: Vec<Entry>,
-        external_ctx: Option<ExternalPlayContext>,
-        bound_to_app: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.settings.pip_bound_to_app = bound_to_app;
-        let _ = self.settings.save_for_vault(self.vault.configured);
-        self.close_minimized_video(window, cx);
-        self.open_floating_pip_with(entry, pos_ms, episodes, formats, external_ctx, bound_to_app, window, cx);
         cx.notify();
     }
 
@@ -9887,17 +9759,6 @@ impl PearTube {
                     )
                     .child(div().text_xs().text_color(rgb(DIM)).child(time_txt)),
             )
-    }
-
-    pub fn restore_from_floating_pip(
-        &mut self,
-        entry: Entry,
-        start_pos_ms: u64,
-        launch: ExternalPlayLaunch,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.play_with_external_formats(entry, start_pos_ms, launch, window, cx);
     }
 
     pub fn notify_pip_closed(&mut self, cx: &mut Context<Self>) {

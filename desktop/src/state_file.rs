@@ -186,11 +186,6 @@ fn next_quarantine_path(path: &Path, timestamp_ms: u128) -> io::Result<PathBuf> 
     ))
 }
 
-/// Moves a corrupt state file aside to `<name>.corrupt-<unix_ms>` in the same directory.
-pub fn quarantine_corrupt_file(path: &Path) -> io::Result<PathBuf> {
-    quarantine_corrupt_file_at(path, unix_timestamp_ms())
-}
-
 fn quarantine_corrupt_file_at(path: &Path, timestamp_ms: u128) -> io::Result<PathBuf> {
     let dest = next_quarantine_path(path, timestamp_ms)?;
     fs::rename(path, &dest)?;

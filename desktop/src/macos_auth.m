@@ -345,11 +345,6 @@ void pt_configure_pip_window(int bound_to_app, int defer_for_fullscreen) {
     else dispatch_async(dispatch_get_main_queue(), work);
 }
 
-// Physically binds the PiP NSWindow to the main PearTube NSWindow as an AppKit child window.
-void pt_bind_pip_window_to_app(void) {
-    pt_configure_pip_window(1, 0);
-}
-
 // Detaches any child PiP windows cleanly before closing or unbinding back to system floating PiP.
 void pt_unbind_pip_windows(void) {
     dispatch_block_t work = ^{

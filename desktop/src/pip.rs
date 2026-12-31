@@ -16,11 +16,9 @@ use peartube::playback::clock;
 use peartube::worker::Entry;
 
 use crate::app::PearTube;
-use crate::external_api::ExternalPlayContext;
 use crate::list::label;
 use crate::play::{PlayEvent, PlayScreen};
 use crate::theme::{BRAND, BRAND_HOVER, PEARL, PEARL_INK, float_edge, over_video_edge};
-use crate::video_queue::VideoQueueSnapshot;
 
 pub struct FloatingPipHandle {
     pub window: WindowHandle<Root>,
@@ -39,33 +37,6 @@ pub struct FloatingPipPlayer {
 }
 
 impl FloatingPipPlayer {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        entry: Entry,
-        start_pos_ms: u64,
-        episodes: Vec<Entry>,
-        formats: Vec<Entry>,
-        external_ctx: Option<ExternalPlayContext>,
-        queue_snapshot: VideoQueueSnapshot,
-        bound_to_app: bool,
-        parent: WeakEntity<PearTube>,
-        main_window: AnyWindowHandle,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        window.set_background_appearance(WindowBackgroundAppearance::Transparent);
-        let play = cx.new(|cx| {
-            let mut p = PlayScreen::new(entry, start_pos_ms, episodes, formats, window, cx);
-            if let Some(ext) = external_ctx {
-                p.set_external_ctx(Some(ext), cx);
-            }
-            p.set_queue_snapshot(queue_snapshot, cx);
-            p.set_minimized(true, cx);
-            p
-        });
-        Self::from_existing(play, bound_to_app, parent, main_window, window, cx)
-    }
-
     pub fn from_existing(
         play: Entity<PlayScreen>,
         bound_to_app: bool,
@@ -136,20 +107,6 @@ impl FloatingPipPlayer {
 
     pub fn pause_playback(&mut self, cx: &mut Context<Self>) {
         self.play.update(cx, |p, cx| p.pause_playback(cx));
-    }
-
-    pub fn snapshot_for_bind(
-        &self,
-        cx: &App,
-    ) -> (Entry, u64, Vec<Entry>, Vec<Entry>, Option<ExternalPlayContext>) {
-        let st = self.play.read(cx);
-        (
-            st.entry().clone(),
-            st.current_position_ms(),
-            st.episodes().to_vec(),
-            st.formats().to_vec(),
-            st.external_ctx().cloned(),
-        )
     }
 
     fn expand_to_main(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -4458,87 +4458,49 @@ function trackQualityInfo (e) {
   return { label: parts.filter(Boolean).join(' '), rank }
 }
 function sortedTrackPairs (list) {
-  if (!trackSort.key) return list
   const k = trackSort.key
-  const dir = trackSort.up ? 1 : -1
-  const known = []
-  const unknown = []
-  for (let idx = 0; idx < list.length; idx++) {
-    const p = list[idx]
-    const e = p.i.e
-    if (k === 'quality') {
-      const q = trackQualityInfo(e)
-      if (q.rank > 0) known.push([q.rank, idx, p])
-      else unknown.push(p)
-    } else if (k === 'size') {
-      if (e.size > 0) known.push([e.size, idx, p])
-      else unknown.push(p)
-    } else if (k === 'time') {
-      const secs = trackSecs(infoData.get(e.key))
-      if (secs > 0) known.push([secs, idx, p])
-      else unknown.push(p)
-    } else if (k === 'title') {
-      known.push([trackName(e), idx, p])
-    } else if (k === 'artist') {
-      known.push([(e.music && e.music.artist) || p.t.artist || '', idx, p])
-    } else if (k === 'album') {
-      known.push([p.t.album || p.t.title || '', idx, p])
-    } else {
-      known.push([idx, idx, p])
-    }
-  }
-  known.sort((a, b) => {
-    let cmp = 0
-    if (typeof a[0] === 'number') cmp = (b[0] - a[0]) * dir
-    else cmp = String(a[0]).localeCompare(String(b[0])) * dir
-    return cmp !== 0 ? cmp : a[1] - b[1]
+  if (!k) return list
+  const dir = trackSort.up ? 1 : -1, known = [], unknown = []
+  const getVal = (p, e, idx) =>
+    k === 'quality' ? (trackQualityInfo(e).rank || null)
+      : k === 'size' ? (e.size > 0 ? e.size : null)
+      : k === 'time' ? (trackSecs(infoData.get(e.key)) || null)
+      : k === 'title' ? trackName(e)
+      : k === 'artist' ? ((e.music && e.music.artist) || p.t.artist || '')
+      : k === 'album' ? (p.t.album || p.t.title || '') : idx
+  list.forEach((p, idx) => {
+    const v = getVal(p, p.i.e, idx)
+    if (v === null) unknown.push(p)
+    else known.push([v, idx, p])
   })
+  known.sort((a, b) => (typeof a[0] === 'number' ? (b[0] - a[0]) * dir : String(a[0]).localeCompare(String(b[0])) * dir) || (a[1] - b[1]))
   return known.map(x => x[2]).concat(unknown)
 }
-function setTrackSort (key) {
-  if (!key) trackSort = { key: '', up: true }
-  else if (trackSort.key === key) trackSort = { key, up: !trackSort.up }
-  else trackSort = { key, up: true }
-  try { sessionStorage.setItem('peartube-track-sort', JSON.stringify(trackSort)) } catch (err) { /* ignore storage errors */ }
+function saveTrackSort (next) {
+  trackSort = next
+  try { sessionStorage.setItem('peartube-track-sort', JSON.stringify(trackSort)) } catch {}
   renderMusic(true)
 }
+const setTrackSort = key => saveTrackSort(!key ? { key: '', up: true } : trackSort.key === key ? { key, up: !trackSort.up } : { key, up: true })
 function renderTracksTable (rows, label) {
-  const ordered = sortedTrackPairs(rows)
-  const queueEntries = ordered.map(p => p.i.e).filter(canQueue)
-  const shown = ordered.slice(0, tracksShown)
-  const narrow = narrowScreen()
-  const parts = []
-  if (narrow) {
+  const ordered = sortedTrackPairs(rows), queueEntries = ordered.map(p => p.i.e).filter(canQueue), shown = ordered.slice(0, tracksShown), parts = []
+  if (narrowScreen()) {
     const picks = [['', 'Library order'], ['title', 'Title'], ['artist', 'Artist'], ['album', 'Album'], ['quality', 'Best quality first'], ['size', 'Largest first']]
-    const sel = h('select', { 'aria-label': 'Sort tracks' }, ...picks.map(([val, text]) => h('option', { value: val, selected: trackSort.key === val }, text)))
-    sel.onchange = () => { trackSort = { key: sel.value, up: true }; try { sessionStorage.setItem('peartube-track-sort', JSON.stringify(trackSort)) } catch (err) { /* ignore storage errors */ } renderMusic(true) }
+    const sel = h('select', { 'aria-label': 'Sort tracks', onchange: ev => saveTrackSort({ key: ev.target.value, up: true }) }, ...picks.map(([val, text]) => h('option', { value: val, selected: trackSort.key === val }, text)))
     parts.push(h('div', { class: 't-sort-pick' }, h('span', { class: 'meta' }, 'Sort'), sel))
   }
   const headBtn = (key, text, right) => {
     const on = trackSort.key === key
-    let ariaSort = 'none'
-    if (on) ariaSort = trackSort.up ? 'ascending' : 'descending'
-    const arrow = on ? (trackSort.up ? ' ↑' : ' ↓') : ''
-    return h('div', { role: 'columnheader', 'aria-sort': ariaSort },
-      h('button', { type: 'button', class: 'th-btn' + (right ? ' right' : ''), onclick: () => setTrackSort(key) }, text + arrow))
+    return h('div', { role: 'columnheader', 'aria-sort': on ? (trackSort.up ? 'ascending' : 'descending') : 'none' },
+      h('button', { type: 'button', class: 'th-btn' + (right ? ' right' : ''), onclick: () => setTrackSort(key) }, text + (on ? (trackSort.up ? ' ↑' : ' ↓') : '')))
   }
   const tblRows = shown.map((p, idx) => {
-    const e = p.i.e
-    const name = trackName(e)
-    const by = (e.music && e.music.artist) || p.t.artist || ''
-    const q = trackQualityInfo(e)
-    const secs = trackSecs(infoData.get(e.key))
-    const go = () => {
-      if (!canQueue(e)) return
-      if (isCurrent(e)) musicToggle('selection')
-      else startQueue(queueEntries, e, label)
-    }
+    const e = p.i.e, name = trackName(e), by = (e.music && e.music.artist) || p.t.artist || '', q = trackQualityInfo(e), secs = trackSecs(infoData.get(e.key))
+    const go = () => { if (canQueue(e)) isCurrent(e) ? musicToggle('selection') : startQueue(queueEntries, e, label) }
     return h('div', { class: 'tracks-trow' + (isCurrent(e) ? ' is-playing' : ''), role: 'row', 'data-track': e.key, 'data-name': name },
       rowHit('Play ' + name, go),
       h('div', { role: 'cell', class: 'c-hide-sm t-right meta' }, String(idx + 1)),
-      h('div', { role: 'cell' },
-        h('button', { type: 'button', class: 't-play-btn', disabled: !canQueue(e), title: cannotQueue(e), 'aria-label': 'Play ' + name, onclick: ev => { ev.stopPropagation(); go() } },
-          h('span', { class: 't-title' }, name))),
+      h('div', { role: 'cell' }, h('button', { type: 'button', class: 't-play-btn', disabled: !canQueue(e), title: cannotQueue(e), 'aria-label': 'Play ' + name, onclick: ev => { ev.stopPropagation(); go() } }, h('span', { class: 't-title' }, name))),
       h('div', { role: 'cell', class: 't-cell c-hide-sm' }, by ? h('a', { href: '#artist/' + encodeURIComponent(by) }, by) : ''),
       h('div', { role: 'cell', class: 't-cell c-hide-sm' }, h('a', { href: '#album/' + encodeURIComponent(p.t.key) }, p.t.album)),
       h('div', { role: 'cell', class: 't-cell c-hide-sm' }, q.label),
@@ -4547,19 +4509,11 @@ function renderTracksTable (rows, label) {
       h('div', { role: 'cell' }, moreMenu('More', queueOptions([e], p.t.title))))
   })
   const head = h('div', { class: 'tracks-thead', role: 'row' },
-    h('div', { role: 'columnheader', 'aria-sort': trackSort.key ? 'none' : 'ascending' },
-      h('button', { type: 'button', class: 'th-btn right', 'aria-label': 'Library order', onclick: () => setTrackSort('') }, '#')),
-    headBtn('title', 'Title', false),
-    headBtn('artist', 'Artist', false),
-    headBtn('album', 'Album', false),
-    headBtn('quality', 'Quality', false),
-    headBtn('time', 'Time', true),
-    h('div', { role: 'columnheader' }, h('span', { class: 'vh' }, 'Like')),
-    h('div', { role: 'columnheader' }, h('span', { class: 'vh' }, 'More')))
+    h('div', { role: 'columnheader', 'aria-sort': trackSort.key ? 'none' : 'ascending' }, h('button', { type: 'button', class: 'th-btn right', 'aria-label': 'Library order', onclick: () => setTrackSort('') }, '#')),
+    headBtn('title', 'Title', false), headBtn('artist', 'Artist', false), headBtn('album', 'Album', false), headBtn('quality', 'Quality', false), headBtn('time', 'Time', true),
+    h('div', { role: 'columnheader' }, h('span', { class: 'vh' }, 'Like')), h('div', { role: 'columnheader' }, h('span', { class: 'vh' }, 'More')))
   parts.push(h('div', { class: 'tracks-tbl', role: 'table', 'aria-label': label }, head, ...tblRows))
-  if (ordered.length > tracksShown) {
-    parts.push(h('div', { class: 'more' }, h('button', { class: 'btn', onclick: () => { tracksShown += TRACKS_PAGE; renderMusic(true) } }, 'Show more')))
-  }
+  if (ordered.length > tracksShown) parts.push(h('div', { class: 'more' }, h('button', { class: 'btn', onclick: () => { tracksShown += TRACKS_PAGE; renderMusic(true) } }, 'Show more')))
   return parts
 }
 // What Shuffle all plays: every playable track the page lists, after Saved here and the track filter.
@@ -5287,50 +5241,37 @@ function focusSrcHead (name) {
 const SRC_GLYPH = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4.6l2 2h8.4A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>'
 // The relay's own reason, without repeating the source's name in front of it.
 const srcReason = (name, err) => String(err.message || '').replace(new RegExp('^' + sourceLabel(name) + ' search failed: ', 'i'), '')
+const SRC_MEDIA_META = {
+  youtube: { noun: ['video', 'videos'], listId: 'ytResults', rowFn: r => ytRow(r) },
+  soundcloud: { noun: ['track', 'tracks'], listId: 'scResults', rowFn: r => scRow(r), tail: () => scPickBar() },
+  rumble: { noun: ['video', 'videos'], listId: 'rmbResults', rowFn: r => rmbRow(r) }
+}
 function fillSrcGroup (name, sec) {
-  const g = srcRun.groups.get(name)
-  const label = sourceLabel(name)
-  const secs = Math.max(1, Math.round((g.ms || 0) / 1000)) + ' s'
+  const g = srcRun.groups.get(name), label = sourceLabel(name), secs = Math.max(1, Math.round((g.ms || 0) / 1000)) + ' s', mm = SRC_MEDIA_META[name]
   let count
   if (g.state === 'pending') {
     count = [h('span', { class: 'slsk-spin', 'aria-hidden': 'true' }), name === 'soulseek' ? 'Searching peers… ' : 'Searching ' + label + '… ', h('span', { 'data-secs': '', 'aria-hidden': 'true' }, Math.round((Date.now() - g.started) / 1000) + ' s')]
   } else if (g.state === 'done' && g.results.length) {
-    count = (name === 'youtube' || name === 'rumble') ? plural(g.results.length, 'video', 'videos') + ' · ' + secs
-      : name === 'soundcloud' ? plural(g.results.length, 'track', 'tracks') + ' · ' + secs
-        : [slskCount(g.results, ' · '), plural(new Set(g.results.map(r => r.username)).size, 'peer', 'peers'), secs].join(' · ')
+    count = mm ? plural(g.results.length, mm.noun[0], mm.noun[1]) + ' · ' + secs
+      : [slskCount(g.results, ' · '), plural(new Set(g.results.map(r => r.username)).size, 'peer', 'peers'), secs].join(' · ')
   }
-  const head = h('div', { class: 'src-head' },
+  const kids = [h('div', { class: 'src-head' },
     h('h3', { id: 'srcHead-' + name, tabindex: '-1' }, label, (name === 'youtube' || name === 'soundcloud') ? h('span', { class: 'tag' }, 'Lossy') : null),
-    count ? h('span', { class: 'count' }, count) : null)
-  const again = h('button', { class: 'btn quiet', onclick: () => searchSources(srcRun.query, [name]) }, 'Try again')
-  const kids = [head]
+    count ? h('span', { class: 'count' }, count) : null)]
   if (name === 'youtube') kids.push(h('div', { class: 'src-note', id: 'ytNote' }))
   if (g.state === 'pending') {
     if (name === 'soulseek') kids.push(h('div', { class: 'meta' }, 'Peers answer within a few seconds.'))
   } else if (g.state === 'error') {
     const setup = name === 'soulseek' && g.error.status === 400 && /not configured|not set up/i.test(g.error.message)
     const text = setup ? label + ' is not set up.' : g.error.status === 504 ? label + ' did not answer in ' + secs + '.' : label + ' search failed: ' + srcReason(name, g.error)
-    kids.push(h('div', { class: 'msg err', role: 'alert' }, h('span', null, text), setup ? h('button', { class: 'btn', onclick: openSourceSetup }, 'Open Settings') : again))
+    kids.push(h('div', { class: 'msg err', role: 'alert' }, h('span', null, text), setup ? h('button', { class: 'btn', onclick: openSourceSetup }, 'Open Settings') : h('button', { class: 'btn quiet', onclick: () => searchSources(srcRun.query, [name]) }, 'Try again')))
   } else if (!g.results.length) {
-    if (name === 'youtube') {
-      kids.push(h('div', { class: 'msg' }, 'No videos found for “' + srcRun.query + '”.' + (sourceState('youtube').degraded ? ' YouTube search may be out of date.' : '')))
-    } else if (name === 'soundcloud') {
-      kids.push(h('div', { class: 'msg' }, 'No tracks found for “' + srcRun.query + '”.'))
-    } else if (name === 'rumble') {
-      kids.push(h('div', { class: 'msg' }, 'No videos found for “' + srcRun.query + '”.'))
-    } else {
-      kids.push(h('div', { class: 'msg' }, 'No matching albums found in ' + secs + '.'), h('div', { class: 'meta' }, 'Try fewer words, such as the album name.'))
-    }
-  } else if (name === 'youtube') {
-    if (g.truncated) kids.push(h('div', { class: 'meta wrap' }, 'Showing the first ' + g.results.length + ' videos. Add a word to narrow it.'))
-    kids.push(h('div', { class: 'list', id: 'ytResults' }, g.results.map(ytRow)))
-  } else if (name === 'soundcloud') {
-    if (g.truncated) kids.push(h('div', { class: 'meta wrap' }, 'Showing the first ' + g.results.length + ' tracks. Add a word to narrow it.'))
-    kids.push(h('div', { class: 'list', id: 'scResults' }, g.results.map(scRow)))
-    kids.push(scPickBar())
-  } else if (name === 'rumble') {
-    if (g.truncated) kids.push(h('div', { class: 'meta wrap' }, 'Showing the first ' + g.results.length + ' videos. Add a word to narrow it.'))
-    kids.push(h('div', { class: 'list', id: 'rmbResults' }, g.results.map(rmbRow)))
+    if (mm) kids.push(h('div', { class: 'msg' }, 'No ' + mm.noun[1] + ' found for “' + srcRun.query + '”.' + (name === 'youtube' && sourceState('youtube').degraded ? ' YouTube search may be out of date.' : '')))
+    else kids.push(h('div', { class: 'msg' }, 'No matching albums found in ' + secs + '.'), h('div', { class: 'meta' }, 'Try fewer words, such as the album name.'))
+  } else if (mm) {
+    if (g.truncated) kids.push(h('div', { class: 'meta wrap' }, 'Showing the first ' + g.results.length + ' ' + mm.noun[1] + '. Add a word to narrow it.'))
+    kids.push(h('div', { class: 'list', id: mm.listId }, g.results.map(mm.rowFn)))
+    if (mm.tail) kids.push(mm.tail())
   } else {
     if (g.truncated) kids.push(h('div', { class: 'meta wrap' }, 'Showing the first results. Add a word to narrow it.'))
     kids.push(...renderSlskResults(g))
@@ -5845,9 +5786,7 @@ const ytNotesSoon = () => { clearTimeout(ytNoteTimer); ytNoteTimer = setTimeout(
 for (const id of ['ytArtist', 'ytAlbum']) $(id).addEventListener('input', ytNotesSoon)
 $('ytSaveForm').onsubmit = async ev => {
   ev.preventDefault()
-  const artist = $('ytArtist').value.trim()
-  const album = $('ytAlbum').value.trim()
-  const year = $('ytYear').value.trim()
+  const artist = $('ytArtist').value.trim(), album = $('ytAlbum').value.trim(), year = $('ytYear').value.trim()
   const fail = (id, text) => { say('ytSaveMsg', text, true); $(id).focus() }
   if (!artist) return fail('ytArtist', 'Add the artist, e.g. Miles Davis.')
   if (!album) return fail('ytAlbum', 'Add the album name, e.g. Kind of Blue.')
@@ -5861,31 +5800,21 @@ $('ytSaveForm').onsubmit = async ev => {
     return $('ytTracks').querySelector('.yt-dup input').focus()
   }
   say('ytSaveMsg', '')
-  const btn = $('ytSaveBtn')
-  const label = btn.textContent
-  btn.textContent = 'Saving…'
-  // The dialog this save belongs to: Cancel, Close and Esc still work while the relay answers, so by then
-  // another save may be on screen, and its selection and form are not this one's to touch.
-  const mine = ytSave
-  const isScSave = mine.provider === 'soundcloud'
-  const body = isScSave
-    ? { artist, album, ...(year ? { year } : {}), tracks: plan.send.map(t => ({ trackId: t.r.trackId, url: t.r.url, title: t.title.trim(), track: plan.nums[mine.tracks.indexOf(t)] })) }
-    : { artist, album, ...(year ? { year } : {}), tracks: plan.send.map(t => ({ videoId: t.r.videoId, title: t.title.trim(), track: plan.nums[mine.tracks.indexOf(t)] })) }
-  const endpoint = isScSave ? '/v1/providers/soundcloud/mirror' : '/v1/providers/youtube/mirror'
-  // A refusal the owner can act on (the album folder holds other files) leads; the relay's words stay as detail.
+  const btn = $('ytSaveBtn'), label = btn.textContent, mine = ytSave, isScSave = mine.provider === 'soundcloud'
+  btn.textContent = 'Saving…'; btn.disabled = true; btn.title = 'Saving this album.'
+  const body = {
+    artist, album, ...(year ? { year } : {}),
+    tracks: plan.send.map(t => ({ ...(isScSave ? { trackId: t.r.trackId, url: t.r.url } : { videoId: t.r.videoId }), title: t.title.trim(), track: plan.nums[mine.tracks.indexOf(t)] }))
+  }
   let r = null
-  btn.disabled = true
-  btn.title = 'Saving this album.'
-  try { r = await api(endpoint, { body }) } catch (err) { if (ytSave === mine) ytSayFail('ytSaveMsg', err.message); else toast('Could not save “' + album + '”: ' + err.message) } finally { btn.disabled = false }
+  try { r = await api(isScSave ? '/v1/providers/soundcloud/mirror' : '/v1/providers/youtube/mirror', { body }) }
+  catch (err) { if (ytSave === mine) ytSayFail('ytSaveMsg', err.message); else toast('Could not save “' + album + '”: ' + err.message) }
+  finally { btn.disabled = false }
   if (ytSave === mine) btn.textContent = label
   if (!r || !r.job) return
-  if (isScSave) {
-    for (const t of mine.tracks) scPicked.delete(t.r.trackId)
-    for (const t of plan.send) scStarted.set(t.r.trackId, { id: r.job.jobId, at: Date.now() })
-  } else {
-    for (const t of mine.tracks) ytPicked.delete(t.r.videoId)
-    for (const t of plan.send) ytStarted.set(t.r.videoId, { id: r.job.jobId, at: Date.now() })
-  }
+  const [pickedMap, startedMap, idKey] = isScSave ? [scPicked, scStarted, 'trackId'] : [ytPicked, ytStarted, 'videoId']
+  for (const t of mine.tracks) pickedMap.delete(t.r[idKey])
+  for (const t of plan.send) startedMap.set(t.r[idKey], { id: r.job.jobId, at: Date.now() })
   mine.done = true
   if (ytSave === mine) closeYtSave()
   if (!S.jobs.some(j => j.jobId === r.job.jobId)) S.jobs.unshift(r.job)
@@ -5894,8 +5823,7 @@ $('ytSaveForm').onsubmit = async ev => {
   else { renderYtRows(); renderYtPick() }
   pollMirrors()
   toast('Saving “' + (body.tracks.length === 1 ? body.tracks[0].title : album) + '” from ' + (isScSave ? 'SoundCloud' : 'YouTube'))
-  const name = document.querySelector('[data-job="' + r.job.jobId + '"] .name')
-  if (name) name.focus()
+  document.querySelector('[data-job="' + r.job.jobId + '"] .name')?.focus()
 }
 // Cancel (data-cancel) and Close (data-close) are the overlay rules' own: Close asks about typed text, Cancel does not.
 const closeYtSave = () => overlay && overlay.el === $('ytSave') ? closeOverlay('ui') : Promise.resolve()
@@ -6254,21 +6182,16 @@ async function changeFollows (path, opts) {
 async function loadDiscoverFeed (forceRefresh) {
   if (discState.unavailable) return
   if (!discState.creators.length) {
-    discState.feedItems = []
-    discState.feedErrors = []
-    discState.feedLoading = false
+    Object.assign(discState, { feedItems: [], feedErrors: [], feedLoading: false })
     renderDiscoverV2(true)
     return
   }
-  const seq = ++discState.feedSeq
-  const news = vaultNews
-  discState.feedLoading = true
-  renderDiscoverV2(true)
-  const qs = new URLSearchParams()
+  const seq = ++discState.feedSeq, news = vaultNews
+  discState.feedLoading = true; renderDiscoverV2(true)
+  const qs = new URLSearchParams({ limit: '40' })
   if (discState.filterSource) qs.set('source', discState.filterSource)
   if (discState.filterCreator) qs.set('creator', discState.filterCreator)
   if (forceRefresh) qs.set('refresh', '1')
-  qs.set('limit', '40')
   try {
     const res = await api('/v1/discover/feed?' + qs.toString())
     if (seq !== discState.feedSeq) return
@@ -6279,42 +6202,28 @@ async function loadDiscoverFeed (forceRefresh) {
     if (!discState.feedItems.length && !discState.feedErrors.length && askEmptyAgain(news)) reloadDiscover()
   } catch (err) {
     if (seq !== discState.feedSeq) return
-    if (err.status === 404) {
-      discState.unavailable = true
-    } else {
-      discState.feedErrors = [{ name: 'Feed', message: err.message }]
-    }
+    if (err.status === 404) discState.unavailable = true
+    else discState.feedErrors = [{ name: 'Feed', message: err.message }]
   } finally {
-    if (seq === discState.feedSeq) {
-      discState.feedLoading = false
-      renderDiscoverV2(true)
-    }
+    if (seq === discState.feedSeq) { discState.feedLoading = false; renderDiscoverV2(true) }
   }
 }
 
 async function loadDiscoverInitial () {
-  if (discState.loaded || discState.loadingCreators || discState.unavailable || vaultLocked()) return
-  if (needsToken && !token) return
-  const turn = discState.turn
-  const news = vaultNews
-  discState.loadingCreators = true
-  renderDiscoverV2(true)
+  if (discState.loaded || discState.loadingCreators || discState.unavailable || vaultLocked() || (needsToken && !token)) return
+  const turn = discState.turn, news = vaultNews
+  discState.loadingCreators = true; renderDiscoverV2(true)
   try {
     const res = await api('/v1/discover/creators')
     if (turn !== discState.turn) return
     discState.creators = Array.isArray(res.creators) ? res.creators : []
     if (!discState.creators.length && askEmptyAgain(news)) return reloadDiscover()
-    discState.loaded = true
-    discState.loadingCreators = false
-    // Draws the creators too: drawn before it, the page would say for a moment that there are no films.
+    discState.loaded = true; discState.loadingCreators = false
     await loadDiscoverFeed(false)
   } catch (err) {
     if (turn !== discState.turn) return
     discState.loadingCreators = false
-    if (err.status === 404) {
-      discState.unavailable = true
-      discState.loaded = true
-    }
+    if (err.status === 404) { discState.unavailable = true; discState.loaded = true }
     renderDiscoverV2(true)
   }
 }
@@ -6323,23 +6232,13 @@ async function browseDiscoverTopic (topic) {
   const q = String(topic || '').trim()
   if (!q) return
   if (discState.mode === 'browse' && discState.browseQuery === q && !discState.browseLoading) {
-    discState.mode = 'feed'
-    discState.browseQuery = ''
-    if (discState.feedDirty) {
-      discState.feedDirty = false
-      loadDiscoverFeed(false)
-    } else {
-      renderDiscoverV2(true)
-    }
+    discState.mode = 'feed'; discState.browseQuery = ''
+    if (discState.feedDirty) { discState.feedDirty = false; loadDiscoverFeed(false) }
+    else renderDiscoverV2(true)
     return
   }
   const seq = ++discState.browseSeq
-  discState.mode = 'browse'
-  discState.browseQuery = q
-  discState.browseLoading = true
-  discState.browseItems = []
-  discState.browseCreators = []
-  discState.browseErrors = []
+  Object.assign(discState, { mode: 'browse', browseQuery: q, browseLoading: true, browseItems: [], browseCreators: [], browseErrors: [] })
   renderDiscoverV2(true)
   try {
     const res = await api('/v1/discover/browse', { body: { query: q, sources: DISC_BROWSE_SOURCES, limit: 12 } })
@@ -6351,10 +6250,7 @@ async function browseDiscoverTopic (topic) {
     if (seq !== discState.browseSeq) return
     discState.browseErrors = [{ name: 'Browse', message: err.message }]
   } finally {
-    if (seq === discState.browseSeq) {
-      discState.browseLoading = false
-      renderDiscoverV2(true)
-    }
+    if (seq === discState.browseSeq) { discState.browseLoading = false; renderDiscoverV2(true) }
   }
 }
 
@@ -6369,18 +6265,12 @@ async function followDiscoverCreator (payload, btn, msgId) {
     else toast('Following ' + who)
     if (discState.mode === 'browse') {
       discState.feedDirty = true
-      const followedUrls = new Set(discState.creators.map(c => String(c.url || '').toLowerCase()))
-      const followedIds = new Set(discState.creators.map(c => c.id))
+      const followedUrls = new Set(discState.creators.map(c => String(c.url || '').toLowerCase())), followedIds = new Set(discState.creators.map(c => c.id))
       for (const bc of discState.browseCreators) {
-        if (followedIds.has(bc.id) || (bc.url && followedUrls.has(bc.url.toLowerCase())) || (res.creator && bc.source === res.creator.source && bc.name === res.creator.name)) {
-          bc.followed = true
-        }
+        if (followedIds.has(bc.id) || (bc.url && followedUrls.has(bc.url.toLowerCase())) || (res.creator && bc.source === res.creator.source && bc.name === res.creator.name)) bc.followed = true
       }
       renderDiscoverV2(true)
-    } else {
-      discState.feedDirty = false
-      await loadDiscoverFeed(false)
-    }
+    } else { discState.feedDirty = false; await loadDiscoverFeed(false) }
   }, msgId)
 }
 
@@ -6391,46 +6281,29 @@ async function unfollowDiscoverCreator (creator, btn) {
     discState.creators = Array.isArray(res.creators) ? res.creators : discState.creators.filter(c => c.id !== creator.id)
     if (discState.filterCreator === creator.id) discState.filterCreator = ''
     toast('Unfollowed ' + (creator.name || creator.id))
-    if (discState.mode === 'feed') {
-      discState.feedDirty = false
-      await loadDiscoverFeed(false)
-    } else {
-      discState.feedDirty = true
-      renderDiscoverV2(true)
-    }
+    if (discState.mode === 'feed') { discState.feedDirty = false; await loadDiscoverFeed(false) }
+    else { discState.feedDirty = true; renderDiscoverV2(true) }
   })
 }
 
 async function acquireDiscoverItem (item, audioOnly, btn) {
   const useAudio = Boolean(audioOnly || item.audioOnly)
-  const payload = {
-    id: item.acquireId,
-    title: item.title,
-    source: { url: item.url, page: true, audio: useAudio }
-  }
-  if (audioOnly && !item.audioOnly) {
-    payload.music = { title: item.title, artist: item.creatorName }
-  } else if (item.music) {
-    payload.music = item.music
-  }
+  const payload = { id: item.acquireId, title: item.title, source: { url: item.url, page: true, audio: useAudio } }
+  if (audioOnly && !item.audioOnly) payload.music = { title: item.title, artist: item.creatorName }
+  else if (item.music) payload.music = item.music
   const locks = vaultLocks
-  discState.pendingAcquire.add(item.acquireId)
-  renderDiscoverV2(true)
+  discState.pendingAcquire.add(item.acquireId); renderDiscoverV2(true)
   try {
     await act(btn, async () => {
       let job = null
-      try { job = await api('/v1/acquire', { body: payload }) } catch (err) {
-        throw locks === vaultLocks ? err : new Error('A video could not be added.')
-      }
+      try { job = await api('/v1/acquire', { body: payload }) }
+      catch (err) { throw locks === vaultLocks ? err : new Error('A video could not be added.') }
       if (!useAudio && item.source === 'youtube') rememberEntrySource(item.acquireId, item.url)
-      if (job && job.jobId && !S.jobs.some(j => j.jobId === job.jobId)) S.jobs.unshift(job)
+      if (job?.jobId && !S.jobs.some(j => j.jobId === job.jobId)) S.jobs.unshift(job)
       if (locks === vaultLocks) toast('Adding “' + item.title + '” to PearTube')
       refresh()
     })
-  } finally {
-    discState.pendingAcquire.delete(item.acquireId)
-    renderDiscoverV2(true)
-  }
+  } finally { discState.pendingAcquire.delete(item.acquireId); renderDiscoverV2(true) }
 }
 
 let discoverWatchSeq = 0
@@ -6438,70 +6311,33 @@ async function openDiscoverWatch (url, meta = {}, startAt = 0, qualityId = '', o
   const targetUrl = String(url || '').trim()
   if (!targetUrl) return
   if (!opts.fromQueue) primeAudioGesture()
-  const reqSeq = ++discoverWatchSeq
-  const locks = vaultLocks
-  // A newer press, or a lock since: the answer opens nothing. The film or queue that already plays goes on.
+  const reqSeq = ++discoverWatchSeq, locks = vaultLocks
   const late = () => reqSeq !== discoverWatchSeq || (locks !== vaultLocks && !opts.fromQueue && !opts.keepQueue)
+  const notifyErr = msg => { if (player) showStatus(msg, true); toast(msg) }
   if (player) showStatus('Loading video…')
   else toast('Loading video…')
   let w
-  try {
-    w = await api('/v1/discover/watch', { body: { url: targetUrl, ...(qualityId ? { quality: qualityId } : {}) } })
-  } catch (err) {
-    if (late()) return
-    const msg = (err && err.message) || 'Could not load video.'
-    if (player) showStatus(msg, true)
-    toast(msg)
-    return
-  }
+  try { w = await api('/v1/discover/watch', { body: { url: targetUrl, ...(qualityId ? { quality: qualityId } : {}) } }) }
+  catch (err) { if (!late()) notifyErr((err && err.message) || 'Could not load video.'); return }
   if (late()) return
-  if (!w || !w.streamUrl) {
-    const msg = 'No playable stream found.'
-    if (player) showStatus(msg, true)
-    toast(msg)
-    return
-  }
-  const watchUrl = w.webpageUrl || targetUrl
-  const title = w.title || meta.title || 'Video'
-  const dur = Number(w.duration) || Number(meta.duration) || 0
-  const chapters = Array.isArray(w.chapters) ? w.chapters : []
+  if (!w || !w.streamUrl) return notifyErr('No playable stream found.')
+  const watchUrl = w.webpageUrl || targetUrl, title = w.title || meta.title || 'Video', dur = Number(w.duration) || Number(meta.duration) || 0
+  const srcName = w.source || meta.source || '', creator = w.creator?.name || meta.creatorName || ''
   const synthEntry = {
-    id: w.id || watchUrl,
-    title,
-    streamUrl: w.streamUrl,
-    duration: dur,
-    size: 0,
-    chapters,
+    id: w.id || watchUrl, title, streamUrl: w.streamUrl, duration: dur, size: 0,
+    chapters: Array.isArray(w.chapters) ? w.chapters : [],
     ...(w.storyboard ? { storyboard: w.storyboard } : {}),
-    _discoverWatch: { ...w, webpageUrl: watchUrl, _meta: meta },
-    _externalStream: true
+    _discoverWatch: { ...w, webpageUrl: watchUrl, _meta: meta }, _externalStream: true
   }
   if (!opts.keepQueue && !opts.fromQueue) {
     const related = Array.isArray(w.related) ? w.related.filter(r => r && r.url) : []
     if (related.length) {
-      const curItem = {
-        kind: 'discover',
-        url: watchUrl,
-        meta: { title, duration: dur, creatorName: w.creator?.name || meta.creatorName || '', source: w.source || meta.source || '' },
-        title,
-        sub: [w.creator?.name || meta.creatorName || '', discSourceName(w.source || meta.source)].filter(Boolean).join(' · ') || 'Now playing',
-        id: synthEntry.id
-      }
-      const nextItems = related.map(rel => ({
-        kind: 'discover',
-        url: rel.url,
-        meta: { title: rel.title || rel.url, duration: Number(rel.duration) || 0, creatorName: rel.creator || '', thumbnail: rel.thumb || '', source: w.source || meta.source || '' },
-        title: rel.title || rel.url,
-        sub: [rel.creator || '', rel.duration > 0 ? duration(rel.duration) : ''].filter(Boolean).join(' · ') || discSourceName(w.source || meta.source),
-        id: rel.url
-      }))
-      videoQueue = [curItem, ...nextItems]
-      videoQueueIdx = 0
-      videoQueueShuffle = false
-      videoQueueLabel = w.creator?.name || discSourceName(w.source || meta.source) || 'Up next'
-    } else {
-      clearVideoQueue()
-    }
+      videoQueue = [
+        { kind: 'discover', url: watchUrl, meta: { title, duration: dur, creatorName: creator, source: srcName }, title, sub: [creator, discSourceName(srcName)].filter(Boolean).join(' · ') || 'Now playing', id: synthEntry.id },
+        ...related.map(rel => ({ kind: 'discover', url: rel.url, meta: { title: rel.title || rel.url, duration: Number(rel.duration) || 0, creatorName: rel.creator || '', thumbnail: rel.thumb || '', source: srcName }, title: rel.title || rel.url, sub: [rel.creator || '', rel.duration > 0 ? duration(rel.duration) : ''].filter(Boolean).join(' · ') || discSourceName(srcName), id: rel.url }))
+      ]
+      videoQueueIdx = 0; videoQueueShuffle = false; videoQueueLabel = creator || discSourceName(srcName) || 'Up next'
+    } else clearVideoQueue()
   }
   openPlayer(synthEntry, startAt)
 }
@@ -6711,34 +6547,33 @@ const slskPct = j => j.total ? Math.min(j.status === 'done' ? 100 : 99, Math.flo
 const isPageSource = j => j.plugin === 'youtube' || j.plugin === 'soundcloud' || j.plugin === 'rumble'
 // What a job is doing: a sentence for its card and a word or two for the button that started it.
 const jobState = j => isPageSource(j) ? ytJobState(j) : slskJobState(j)
-function ytJobState (j) {
-  const n = j.fileCount || 1
-  const skipped = (j.skipped || []).length
-  const label = sourceLabel(j.plugin)
-  const isVideo = j.plugin === 'rumble' && !j.audio
-  const unit = isVideo ? ['video', 'videos'] : ['track', 'tracks']
-  const what = j.plugin === 'youtube' ? YT_LABEL : j.plugin === 'soundcloud' ? SC_LABEL : ''
-  if (j.status === 'done' && skipped) return { tone: 'warn', text: 'Saved ' + (n - skipped) + ' of ' + plural(n, unit[0], unit[1]), short: 'Saved ' + (n - skipped) + ' of ' + n }
-  if (j.status === 'done') return { tone: 'ok', text: 'Saved · ' + plural(n, unit[0], unit[1]) + ' · ' + size(j.size || j.bytes || 0), ...(what ? { what } : {}), short: 'Saved' }
+function commonJobState (j) {
   if (j.status === 'failed') return { tone: 'bad', text: 'Failed', short: 'Failed' }
   if (j.status === 'cancelled') return { tone: '', text: 'Cancelled', short: 'Cancelled' }
   if (j.status === 'announcing') return j.phase === 'waiting' ? { tone: '', text: 'Waiting for another import to finish', short: 'Waiting' } : { tone: '', text: 'Adding to your library', short: 'Adding' }
-  if (j.status === 'transferring') return n > 1 ? { tone: '', text: 'Downloading ' + unit[0] + ' ' + j.fileIndex + ' of ' + n + ' from ' + label, short: 'Track ' + j.fileIndex + ' of ' + n } : { tone: '', text: 'Downloading from ' + label, short: 'Saving' }
-  return { tone: '', text: 'Waiting to start', short: 'Waiting' }
+  return null
+}
+function ytJobState (j) {
+  const n = j.fileCount || 1, skipped = (j.skipped || []).length, label = sourceLabel(j.plugin)
+  const unit = j.plugin === 'rumble' && !j.audio ? ['video', 'videos'] : ['track', 'tracks']
+  const what = j.plugin === 'youtube' ? YT_LABEL : j.plugin === 'soundcloud' ? SC_LABEL : ''
+  if (j.status === 'done') return skipped
+    ? { tone: 'warn', text: 'Saved ' + (n - skipped) + ' of ' + plural(n, unit[0], unit[1]), short: 'Saved ' + (n - skipped) + ' of ' + n }
+    : { tone: 'ok', text: 'Saved · ' + plural(n, unit[0], unit[1]) + ' · ' + size(j.size || j.bytes || 0), ...(what ? { what } : {}), short: 'Saved' }
+  return commonJobState(j) || (j.status === 'transferring'
+    ? (n > 1 ? { tone: '', text: 'Downloading ' + unit[0] + ' ' + j.fileIndex + ' of ' + n + ' from ' + label, short: 'Track ' + j.fileIndex + ' of ' + n } : { tone: '', text: 'Downloading from ' + label, short: 'Saving' })
+    : { tone: '', text: 'Waiting to start', short: 'Waiting' })
 }
 function slskJobState (j) {
   const pct = slskPct(j)
   if (j.status === 'done') return { tone: 'ok', text: 'Saved · ' + plural(j.fileCount || 1, 'track', 'tracks') + ' · ' + size(j.size || j.bytes || 0), short: 'Saved' }
-  if (j.status === 'failed') return { tone: 'bad', text: 'Failed', short: 'Failed' }
-  if (j.status === 'cancelled') return { tone: '', text: 'Cancelled', short: 'Cancelled' }
-  if (j.status === 'announcing') return j.phase === 'waiting' ? { tone: '', text: 'Waiting for another import to finish', short: 'Waiting' } : { tone: '', text: 'Adding to your library', short: 'Adding' }
-  if (j.status === 'transferring') return { tone: '', text: 'Downloading from ' + j.peer + (pct != null ? ' · ' + pct + '%' : ''), short: pct != null ? pct + '%' : 'Downloading' }
-  if (j.phase === 'retrying') return { tone: 'warn', text: j.note || 'Connection paused — retrying…', short: 'Retrying' }
-  if (j.phase === 'connecting') return { tone: '', text: 'Connecting to ' + j.peer, short: 'Connecting' }
-  if (j.queuePlace > 0) return { tone: '', text: 'Queued at ' + j.queuePlace + ' on ' + j.peer, short: 'Queued at ' + j.queuePlace }
-  if (j.queuePlace === 0) return { tone: '', text: 'Next in line on ' + j.peer, short: 'Next in line' }
-  if (j.idleMs > 60_000) return { tone: 'warn', text: 'No answer from ' + j.peer + ' for ' + slskFor(j.idleMs), short: 'No answer' }
-  return { tone: '', text: 'Asking ' + j.peer + ' to send', short: 'Asking' }
+  return commonJobState(j) || (j.status === 'transferring' ? { tone: '', text: 'Downloading from ' + j.peer + (pct != null ? ' · ' + pct + '%' : ''), short: pct != null ? pct + '%' : 'Downloading' }
+    : j.phase === 'retrying' ? { tone: 'warn', text: j.note || 'Connection paused — retrying…', short: 'Retrying' }
+    : j.phase === 'connecting' ? { tone: '', text: 'Connecting to ' + j.peer, short: 'Connecting' }
+    : j.queuePlace > 0 ? { tone: '', text: 'Queued at ' + j.queuePlace + ' on ' + j.peer, short: 'Queued at ' + j.queuePlace }
+    : j.queuePlace === 0 ? { tone: '', text: 'Next in line on ' + j.peer, short: 'Next in line' }
+    : j.idleMs > 60_000 ? { tone: 'warn', text: 'No answer from ' + j.peer + ' for ' + slskFor(j.idleMs), short: 'No answer' }
+    : { tone: '', text: 'Asking ' + j.peer + ' to send', short: 'Asking' })
 }
 // The amount line: bytes of the whole album, the speed while bytes move, and how long nothing has changed.
 function slskAmount (j) {
@@ -7734,67 +7569,40 @@ function renderQueue () {
   list.replaceChildren(rows)
 }
 function paintBar () {
-  const e = queue[queueIndex]
-  const full = tab === 'playing'
+  const e = queue[queueIndex], full = tab === 'playing'
   $('np').hidden = !e || full
   document.body.classList.toggle('at-playing', full)
   document.body.classList.toggle('np-on', Boolean(e) && !full)
-  $('fpEmpty').hidden = Boolean(e)
-  $('fpBody').hidden = !e
-  renderQueue()
-  paintRows()
-  paintHearts()
+  $('fpEmpty').hidden = Boolean(e); $('fpBody').hidden = !e
+  renderQueue(); paintRows(); paintHearts()
   if (tab === 'home') renderHome()
   if (tab === 'listen') renderMusic()
-  if (!e) {
-    document.title = 'PearTube'
-    if (navigator.mediaSession) navigator.mediaSession.metadata = null
-    return
-  }
-  const playing = Boolean(audioEl && !audioEl.paused && !heldForVideo)
-  const label = playing ? 'Pause' : 'Play'
-  const t = tileOf(e)
-  const name = e.music?.artist || t?.artist || 'Unknown artist'
-  const album = t?.album || albumName(e.title)
-  const albumLink = t ? musicHref('album', t.key) : '#listen'
-  const artistLink = musicHref('artist', t?.artist || name)
+  if (!e) { document.title = 'PearTube'; if (navigator.mediaSession) navigator.mediaSession.metadata = null; return }
+  const playing = Boolean(audioEl && !audioEl.paused && !heldForVideo), label = playing ? 'Pause' : 'Play', t = tileOf(e)
+  const name = e.music?.artist || t?.artist || 'Unknown artist', album = t?.album || albumName(e.title)
+  const albumLink = t ? musicHref('album', t.key) : '#listen', artistLink = musicHref('artist', t?.artist || name)
   const status = heldForVideo ? 'Paused for a video' : npState === 'loading' ? (npSlow ? 'Still looking for this file on the network…' : 'Loading…') : npState === 'error' ? npError : npState === 'done' ? 'Finished' : ''
-  const last = queueIndex + 1 === queue.length
+  const last = queueIndex + 1 === queue.length, few = queue.length - queueIndex < 3
   for (const prefix of ['np', 'fp']) {
     const play = $(prefix + 'Play')
-    play.classList.toggle('on', playing)
-    play.setAttribute('aria-label', label)
-    play.title = label
+    play.classList.toggle('on', playing); play.setAttribute('aria-label', label); play.title = label
     $(prefix + 'Repeat').setAttribute('aria-pressed', String(repeatList))
-    const few = queue.length - queueIndex < 3
-    $(prefix + 'Shuffle').disabled = few
-    $(prefix + 'Shuffle').title = few ? 'Needs three tracks after this one.' : 'Shuffle the coming tracks.'
-    $(prefix + 'Next').disabled = last && !repeatList
-    $(prefix + 'Next').title = last && !repeatList ? 'Nothing after this track.' : 'Next track.'
+    $(prefix + 'Shuffle').disabled = few; $(prefix + 'Shuffle').title = few ? 'Needs three tracks after this one.' : 'Shuffle the coming tracks.'
+    $(prefix + 'Next').disabled = last && !repeatList; $(prefix + 'Next').title = last && !repeatList ? 'Nothing after this track.' : 'Next track.'
     $(prefix + 'Vol').value = String(Math.round((audioEl?.volume ?? 1) * 100))
   }
-  musicArt('npArt', t, e)
-  musicText($('npTitle'), trackName(e))
-  musicText($('npQText'), (queueIndex + 1) + ' of ' + queue.length)
+  musicArt('npArt', t, e); musicText($('npTitle'), trackName(e)); musicText($('npQText'), (queueIndex + 1) + ' of ' + queue.length)
   const meta = $('npMeta')
   if (status) { musicText(meta, status); delete meta.dataset.track }
-  else if (meta.dataset.track !== e.key) {
-    meta.replaceChildren(h('a', { href: artistLink }, t?.artist || name), ' · ', h('a', { href: albumLink }, album))
-    meta.dataset.track = e.key
-  }
+  else if (meta.dataset.track !== e.key) { meta.replaceChildren(h('a', { href: artistLink }, t?.artist || name), ' · ', h('a', { href: albumLink }, album)); meta.dataset.track = e.key }
   meta.classList.toggle('bad', npState === 'error')
   if (full) {
-    musicArt('fpArt', t, e)
-    musicText($('fpName'), trackName(e))
-    musicText($('fpArtist'), name)
-    $('fpArtist').href = artistLink
-    musicText($('fpQuality'), copyQuality(e, infoData.get(e.key)))
-    musicText($('fpStatus'), status)
+    musicArt('fpArt', t, e); musicText($('fpName'), trackName(e)); musicText($('fpArtist'), name); $('fpArtist').href = artistLink
+    musicText($('fpQuality'), copyQuality(e, infoData.get(e.key))); musicText($('fpStatus'), status)
     const first = tileOf(queue[0])
     musicText($('fpFrom'), albumName(queueTitle))
     $('fpFrom').href = first && queueTitle === first.title ? musicHref('album', first.key) : musicHref('artist', first?.artist || name)
-    $('npClear').disabled = last
-    $('npClear').title = last ? 'Nothing after this track.' : 'Remove the tracks after this one.'
+    $('npClear').disabled = last; $('npClear').title = last ? 'Nothing after this track.' : 'Remove the tracks after this one.'
   }
   document.title = trackName(e) + ' · ' + album
   paintTime()
@@ -7995,46 +7803,40 @@ function hideScrubLoupe (prefix) {
   if (wrap) wrap.classList.remove('scrubbing')
 }
 function wireSignalScrubber (prefix) {
-  const seek = $(prefix + 'Seek')
-  const wrap = $(prefix + 'Progress')
+  const seek = $(prefix + 'Seek'), wrap = $(prefix + 'Progress')
   const scrub = { active: false, pointerId: -1, startY: 0, lastX: 0, val: 0, prevPos: 0, inputPrevPos: null, rect: null }
+  const endScrub = (commit) => {
+    scrub.active = false; scrub.inputPrevPos = null; seekDragging = false; hideScrubLoupe(prefix)
+    if (commit) commitUserSeek(prefix, scrub.val, scrub.prevPos)
+    else paintTime()
+  }
+  const nudgeStep = (delta, fineLabel) => {
+    const dur = musicLength() || 0
+    if (!(dur > 0)) return false
+    const next = Math.min(dur, Math.max(0, musicPosition() + delta))
+    musicSeek(next); showScrubLoupe(prefix, next, dur, fineLabel, 900)
+    return true
+  }
   seek.oninput = () => {
     if (scrub.active) return
     if (scrub.inputPrevPos === null) scrub.inputPrevPos = musicPosition()
-    hideSeekUndo()
-    seekDragging = seek
+    hideSeekUndo(); seekDragging = seek; paintTime()
     const dur = musicLength() || 0
-    paintTime()
     if (dur > 0) showScrubLoupe(prefix, Number(seek.value), dur, '', 0)
   }
   seek.onchange = () => {
     if (scrub.active) return
-    const prev = scrub.inputPrevPos !== null ? scrub.inputPrevPos : musicPosition()
-    scrub.inputPrevPos = null
-    seekDragging = false
-    hideScrubLoupe(prefix)
-    commitUserSeek(prefix, Number(seek.value), prev)
+    const prev = scrub.inputPrevPos ?? musicPosition()
+    scrub.inputPrevPos = null; seekDragging = false; hideScrubLoupe(prefix); commitUserSeek(prefix, Number(seek.value), prev)
   }
   seek.addEventListener('pointerdown', ev => {
     const dur = musicLength() || 0
     if (!(dur > 0) || (ev.pointerType === 'mouse' && ev.button !== 0)) return
-    ev.preventDefault()
-    hideSeekUndo()
-    const rect = (wrap || seek).getBoundingClientRect()
-    const pct = Math.min(1, Math.max(0, (ev.clientX - rect.left) / Math.max(1, rect.width)))
-    const prevPos = musicPosition()
-    scrub.active = true
-    scrub.pointerId = ev.pointerId
-    scrub.startY = ev.clientY
-    scrub.lastX = ev.clientX
-    scrub.rect = rect
-    scrub.prevPos = prevPos
-    scrub.val = ev.shiftKey ? prevPos : pct * dur
-    try { seek.setPointerCapture(ev.pointerId) } catch (err) { /* ignore pointer capture errors */ }
-    seekDragging = seek
-    seek.max = String(dur)
-    seek.value = String(scrub.val)
-    paintTime()
+    ev.preventDefault(); hideSeekUndo()
+    const rect = (wrap || seek).getBoundingClientRect(), pct = Math.min(1, Math.max(0, (ev.clientX - rect.left) / Math.max(1, rect.width))), prevPos = musicPosition()
+    Object.assign(scrub, { active: true, pointerId: ev.pointerId, startY: ev.clientY, lastX: ev.clientX, rect, prevPos, val: ev.shiftKey ? prevPos : pct * dur })
+    try { seek.setPointerCapture(ev.pointerId) } catch {}
+    seekDragging = seek; seek.max = String(dur); seek.value = String(scrub.val); paintTime()
     showScrubLoupe(prefix, scrub.val, dur, ev.shiftKey ? '0.25×' : '', 0)
   })
   seek.addEventListener('pointermove', ev => {
@@ -8042,60 +7844,21 @@ function wireSignalScrubber (prefix) {
     const dur = musicLength() || 0
     if (!(dur > 0)) return
     const lift = scrub.startY - ev.clientY
-    let factor = 1
-    let fineLabel = ''
-    if (ev.shiftKey) { factor = 0.25; fineLabel = '0.25×' }
-    else if (lift > 36) { factor = 0.25; fineLabel = '0.25×' }
-    else if (lift > 18) { factor = 0.5; fineLabel = '0.5×' }
-    if (factor < 1) {
-      const dx = ev.clientX - scrub.lastX
-      scrub.val = Math.min(dur, Math.max(0, scrub.val + (dx / Math.max(1, scrub.rect.width)) * dur * factor))
-    } else {
-      const pct = Math.min(1, Math.max(0, (ev.clientX - scrub.rect.left) / Math.max(1, scrub.rect.width)))
-      scrub.val = pct * dur
-    }
-    scrub.lastX = ev.clientX
-    seek.value = String(scrub.val)
-    paintTime()
+    const [factor, fineLabel] = ev.shiftKey || lift > 36 ? [0.25, '0.25×'] : lift > 18 ? [0.5, '0.5×'] : [1, '']
+    scrub.val = factor < 1
+      ? Math.min(dur, Math.max(0, scrub.val + ((ev.clientX - scrub.lastX) / Math.max(1, scrub.rect.width)) * dur * factor))
+      : Math.min(1, Math.max(0, (ev.clientX - scrub.rect.left) / Math.max(1, scrub.rect.width))) * dur
+    scrub.lastX = ev.clientX; seek.value = String(scrub.val); paintTime()
     showScrubLoupe(prefix, scrub.val, dur, fineLabel, 0)
   })
-  seek.addEventListener('pointerup', ev => {
-    if (!scrub.active || ev.pointerId !== scrub.pointerId) return
-    scrub.active = false
-    const target = scrub.val
-    const prev = scrub.prevPos
-    seekDragging = false
-    hideScrubLoupe(prefix)
-    commitUserSeek(prefix, target, prev)
-  })
-  seek.addEventListener('pointercancel', ev => {
-    if (scrub.active && ev.pointerId === scrub.pointerId) scrub.active = false
-    scrub.inputPrevPos = null
-    seekDragging = false
-    hideScrubLoupe(prefix)
-    paintTime()
-  })
+  seek.addEventListener('pointerup', ev => { if (scrub.active && ev.pointerId === scrub.pointerId) endScrub(true) })
+  seek.addEventListener('pointercancel', ev => { if (scrub.active && ev.pointerId === scrub.pointerId) endScrub(false); else { scrub.inputPrevPos = null; seekDragging = false; hideScrubLoupe(prefix); paintTime() } })
   seek.addEventListener('keydown', ev => {
-    if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight' && ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp') return
-    const dur = musicLength() || 0
-    if (!(dur > 0)) return
-    ev.preventDefault()
+    if (!['ArrowLeft', 'ArrowRight', 'ArrowDown', 'ArrowUp'].includes(ev.key)) return
     const back = ev.key === 'ArrowLeft' || ev.key === 'ArrowDown'
-    const step = ev.shiftKey ? 1 : 5
-    const next = Math.min(dur, Math.max(0, musicPosition() + (back ? -step : step)))
-    musicSeek(next)
-    showScrubLoupe(prefix, next, dur, ev.shiftKey ? '1s' : '', 900)
+    if (nudgeStep((back ? -1 : 1) * (ev.shiftKey ? 1 : 5), ev.shiftKey ? '1s' : '')) ev.preventDefault()
   })
-  seek.addEventListener('wheel', ev => {
-    if (!ev.shiftKey) return
-    const dur = musicLength() || 0
-    if (!(dur > 0)) return
-    ev.preventDefault()
-    const step = ev.deltaY > 0 ? -1 : 1
-    const next = Math.min(dur, Math.max(0, musicPosition() + step))
-    musicSeek(next)
-    showScrubLoupe(prefix, next, dur, '1s', 900)
-  }, { passive: false })
+  seek.addEventListener('wheel', ev => { if (ev.shiftKey && nudgeStep(ev.deltaY > 0 ? -1 : 1, '1s')) ev.preventDefault() }, { passive: false })
 }
 for (const prefix of ['np', 'fp']) {
   wireSignalScrubber(prefix)
@@ -8334,107 +8097,52 @@ function renderDetail (force = false) {
 
 // ---- Calm Provenance Truth Line (Wave 1 #1): zero background probes; reads local metadata and already-cached infoData only.
 function provenanceData (t, selected) {
-  const items = t.items || []
-  // Albums describe the whole release. Video details describe the file
-  // behind Play, with availability still counted across the entire title.
-  const bytes = selected ? selected.size : items.reduce((sum, i) => sum + (i.e.size || 0), 0)
-  const sizeText = bytes ? size(bytes) : ''
+  const items = t.items || [], bytes = selected ? selected.size : items.reduce((sum, i) => sum + (i.e.size || 0), 0), sizeText = bytes ? size(bytes) : ''
   const from = sourceName(selected ? selected.source : items[0]?.e.source)
-  const ytAll = t.kind === 'album' && items.length > 0 && allYt(t)
-  const ytMix = t.kind === 'album' && !ytAll && hasYt(t)
+  const ytAll = t.kind === 'album' && items.length > 0 && allYt(t), ytMix = t.kind === 'album' && !ytAll && hasYt(t)
   const scAll = selected ? isSc(selected) : items.length > 0 && items.every(i => isSc(i.e))
   const allLocal = selected ? selected.local : items.length > 0 && items.every(i => i.e.local)
-  let summary = ''
-  let originRow = ''
-  if (ytAll) {
-    summary = ['YouTube · AAC 128', sizeText].filter(Boolean).join(' · ')
-    originRow = 'YouTube copy'
-  } else if (scAll) {
-    summary = ['SoundCloud · 128 kbps', sizeText].filter(Boolean).join(' · ')
-    originRow = 'SoundCloud copy'
-  } else if (ytMix) {
-    const ytCount = items.filter(i => isYt(i.e)).length
-    summary = [t.saved + ' saved', ytCount + ' YouTube', sizeText].filter(Boolean).join(' · ')
-    originRow = from ? from + ' · mixed with YouTube' : 'At Home · mixed with YouTube'
-  } else if (selected) {
+  const join = (...xs) => xs.filter(Boolean).join(' · ')
+  let summary = '', originRow = ''
+  if (ytAll) { summary = join('YouTube · AAC 128', sizeText); originRow = 'YouTube copy' }
+  else if (scAll) { summary = join('SoundCloud · 128 kbps', sizeText); originRow = 'SoundCloud copy' }
+  else if (ytMix) { summary = join(t.saved + ' saved', items.filter(i => isYt(i.e)).length + ' YouTube', sizeText); originRow = (from || 'At Home') + ' · mixed with YouTube' }
+  else if (selected) {
     const here = saved(selected)
-    const location = allLocal ? 'At Home' : here ? 'On device' : heldBytes(selected) > 0 ? 'Partly saved' : 'On the network'
-    summary = [from, location, sizeText].filter(Boolean).join(' · ')
+    summary = join(from, allLocal ? 'At Home' : here ? 'On device' : heldBytes(selected) > 0 ? 'Partly saved' : 'On the network', sizeText)
     originRow = from ? from + ' (followed channel)' : allLocal ? 'This relay (At Home)' : here ? 'Cached on this relay' : heldBytes(selected) > 0 ? 'This relay and peers' : 'Peer network'
   } else if (t.saved === items.length) {
-    if (from) {
-      summary = [from, 'On device', sizeText].filter(Boolean).join(' · ')
-      originRow = from + ' (followed channel)'
-    } else if (allLocal) {
-      summary = ['At Home', sizeText].filter(Boolean).join(' · ')
-      originRow = 'This relay (At Home)'
-    } else {
-      summary = ['On device', sizeText].filter(Boolean).join(' · ')
-      originRow = 'Cached on this relay'
-    }
+    summary = from ? join(from, 'On device', sizeText) : join(allLocal ? 'At Home' : 'On device', sizeText)
+    originRow = from ? from + ' (followed channel)' : allLocal ? 'This relay (At Home)' : 'Cached on this relay'
   } else if (t.saved > 0 || t.partial) {
-    summary = [from || 'At Home', t.saved + ' of ' + items.length + ' saved', sizeText].filter(Boolean).join(' · ')
+    summary = join(from || 'At Home', t.saved + ' of ' + items.length + ' saved', sizeText)
     originRow = from ? from + ' (followed channel)' : 'This relay and peers'
   } else {
-    summary = [from || 'On the network', sizeText].filter(Boolean).join(' · ')
+    summary = join(from || 'On the network', sizeText)
     originRow = from ? from + ' (followed channel)' : 'Peer network'
   }
-  let availRow = ''
-  if (t.saved === items.length) availRow = items.length === 1 ? 'Saved here · ready to play' : 'All ' + items.length + ' files saved here'
-  else if (t.saved > 0 || t.partial) availRow = t.saved + ' of ' + items.length + ' saved · streams rest on demand'
-  else availRow = 'Streams on demand · no background probes'
+  const availRow = t.saved === items.length ? (items.length === 1 ? 'Saved here · ready to play' : 'All ' + items.length + ' files saved here')
+    : (t.saved > 0 || t.partial) ? t.saved + ' of ' + items.length + ' saved · streams rest on demand' : 'Streams on demand · no background probes'
   let formatRow = ''
-  if (ytAll) {
-    formatRow = ['AAC 128 kbps', sizeText].filter(Boolean).join(' · ')
-  } else if (scAll) {
-    formatRow = ['128 kbps', sizeText].filter(Boolean).join(' · ')
-  } else if (t.kind === 'album') {
-    const common = commonQuality(t)
-    formatRow = [common || 'Audio file', sizeText].filter(Boolean).join(' · ')
-  } else if (selected) {
-    const cached = infoData.get(selected.key)
-    const m = cached && cached.media
-    const v = m && m.video && m.video[0]
-    const a = m && m.audio && m.audio[0]
-    const mediaDesc = [resLabel(v), v && v.codec, a && a.codec].filter(Boolean).join(' · ')
-    formatRow = [mediaDesc || (m && m.container ? m.container.toUpperCase() : 'Read on Play'), sizeText].filter(Boolean).join(' · ')
+  if (ytAll) formatRow = join('AAC 128 kbps', sizeText)
+  else if (scAll) formatRow = join('128 kbps', sizeText)
+  else if (t.kind === 'album') formatRow = join(commonQuality(t) || 'Audio file', sizeText)
+  else if (selected) {
+    const m = infoData.get(selected.key)?.media, v = m?.video?.[0], a = m?.audio?.[0]
+    formatRow = join(join(resLabel(v), v?.codec, a?.codec) || (m?.container ? m.container.toUpperCase() : 'Read on Play'), sizeText)
   }
-  return {
-    summary: summary || 'On device',
-    rows: [
-      ['Origin', originRow || 'This relay'],
-      ['Availability', availRow],
-      ['Format', formatRow || 'Read on Play']
-    ]
-  }
+  return { summary: summary || 'On device', rows: [['Origin', originRow || 'This relay'], ['Availability', availRow], ['Format', formatRow || 'Read on Play']] }
 }
+const provRowEls = rows => rows.map(([k, v]) => h('div', { class: 'prov-row' }, h('span', { class: 'pk' }, k), h('span', { class: 'pv' }, v)))
 function paintProvenanceBlock (wrap, t, selected) {
-  const data = provenanceData(t, selected)
-  const label = wrap.querySelector('.prov-text')
+  const data = provenanceData(t, selected), label = wrap.querySelector('.prov-text'), panel = wrap.querySelector('.prov-panel')
   if (label) label.textContent = data.summary
-  const panel = wrap.querySelector('.prov-panel')
-  if (panel) {
-    panel.replaceChildren(...data.rows.map(([k, v]) => h('div', { class: 'prov-row' },
-      h('span', { class: 'pk' }, k),
-      h('span', { class: 'pv' }, v))))
-  }
+  if (panel) panel.replaceChildren(...provRowEls(data.rows))
 }
 function provenanceBlock (t, selected) {
-  const data = provenanceData(t, selected)
-  const panel = h('div', { class: 'prov-panel', hidden: true },
-    ...data.rows.map(([k, v]) => h('div', { class: 'prov-row' },
-      h('span', { class: 'pk' }, k),
-      h('span', { class: 'pv' }, v))))
-  const btn = h('button', {
-    class: 'prov-trigger',
-    type: 'button',
-    'aria-expanded': 'false',
-    onclick: () => {
-      const next = panel.hidden
-      panel.hidden = !next
-      btn.setAttribute('aria-expanded', String(next))
-    }
-  }, h('span', { class: 'prov-text' }, data.summary), h('span', { class: 'prov-chev', 'aria-hidden': 'true' }, '▾'))
+  const data = provenanceData(t, selected), panel = h('div', { class: 'prov-panel', hidden: true }, ...provRowEls(data.rows))
+  const btn = h('button', { class: 'prov-trigger', type: 'button', 'aria-expanded': 'false', onclick: () => { const next = panel.hidden; panel.hidden = !next; btn.setAttribute('aria-expanded', String(next)) } },
+    h('span', { class: 'prov-text' }, data.summary), h('span', { class: 'prov-chev', 'aria-hidden': 'true' }, '▾'))
   return h('div', { class: 'prov-wrap', 'data-prov': t.key, 'data-entry': selected?.key }, btn, panel)
 }
 // ---- An album: its cover stays in view beside the tracks, and what the album is sits above them. What it holds
@@ -8630,74 +8338,48 @@ function cinemaBackdropEl (imdb, pageEl) {
 }
 function renderTitlePage (box, t) {
   $('placeName').textContent = t.title
-  const kindWord = t.kind === 'movie' ? 'Movie' : t.kind === 'show' ? 'Series' : 'Clip'
-  const candidates = watchCandidates(t)
-  if (!candidates.items.length) {
-    box.replaceChildren(h('div', { class: 'empty', id: 'detailTitle' }, t.title + ' is no longer saved here.'))
-    return
-  }
-  const up = nextUp(candidates)
-  const e = up.i.e
-  prewarmEntry(e)
-  const from = sourceName(e.source)
+  const kindWord = t.kind === 'movie' ? 'Movie' : t.kind === 'show' ? 'Series' : 'Clip', candidates = watchCandidates(t)
+  if (!candidates.items.length) return box.replaceChildren(h('div', { class: 'empty', id: 'detailTitle' }, t.title + ' is no longer saved here.'))
+  const up = nextUp(candidates), e = up.i.e, from = sourceName(e.source), srcTarget = entrySourcesTarget(e, t)
   const accessNote = e.locked ? 'Subscriber pass needed' : (e.private ? 'Subscribers only' : '')
-  const srcTarget = entrySourcesTarget(e, t)
+  prewarmEntry(e)
   const pageEl = h('div', { class: 'page title-page' + (t.imdb ? ' has-backdrop' : '') })
   const hero = cinemaBackdropEl(t.imdb, pageEl)
   if (hero) pageEl.append(hero)
   pageEl.append(
     h('div', { class: 'page-art' }, posterBox(t.imdb ? '/v1/poster/' + t.imdb : null, t.title, '', t.kind)),
     h('div', { class: 'page-head' },
-      h('div', { class: 'eyebrow' }, kindWord),
-      detailTitleEl(t.imdb, t.title),
+      h('div', { class: 'eyebrow' }, kindWord), detailTitleEl(t.imdb, t.title),
       h('div', { class: 'facts' }, [tileLine(t), tileState(t)[0], accessNote, from && 'from ' + from].filter(Boolean).join(' · '))),
     h('div', { class: 'page-acts' },
       !playable(e)
         ? h('span', { class: 'tag warn' }, e.locked ? 'Subscriber pass needed' : 'No playable file')
-        : h('button', { class: 'btn primary', 'data-play': true, onpointerenter: () => prewarmEntry(e), onpointerdown: () => prewarmEntry(e), onclick: ev => (t.kind === 'show' ? startShowQueue(candidates, up.i, false) : playOrCascade(e, t, ev.currentTarget)) }, playIcon(),
-          h('span', null, up.verb + (t.kind === 'show' ? ' ' + epWords(up.i) : ''))),
-      t.kind === 'show' && candidates.items.filter(i => playable(i.e)).length > 1
-        ? h('button', { class: 'btn', 'data-shuffle': true, onclick: () => startShowQueue(candidates, null, true) }, heroIcon('shuffle'), 'Shuffle')
-        : null,
-      playable(e) && t.kind !== 'show'
-        ? h('button', { class: 'btn', onclick: () => enqueueVideo(videoEntry(e, t.title, kindWord)) }, 'Add to queue')
-        : null,
-      srcTarget
-        ? h('button', { class: 'btn', onclick: ev => openExternalSources(srcTarget, ev.currentTarget) }, 'Sources')
-        : null,
+        : h('button', { class: 'btn primary', 'data-play': true, onpointerenter: () => prewarmEntry(e), onpointerdown: () => prewarmEntry(e), onclick: ev => (t.kind === 'show' ? startShowQueue(candidates, up.i, false) : playOrCascade(e, t, ev.currentTarget)) }, playIcon(), h('span', null, up.verb + (t.kind === 'show' ? ' ' + epWords(up.i) : ''))),
+      t.kind === 'show' && candidates.items.filter(i => playable(i.e)).length > 1 ? h('button', { class: 'btn', 'data-shuffle': true, onclick: () => startShowQueue(candidates, null, true) }, heroIcon('shuffle'), 'Shuffle') : null,
+      playable(e) && t.kind !== 'show' ? h('button', { class: 'btn', onclick: () => enqueueVideo(videoEntry(e, t.title, kindWord)) }, 'Add to queue') : null,
+      srcTarget ? h('button', { class: 'btn', onclick: ev => openExternalSources(srcTarget, ev.currentTarget) }, 'Sources') : null,
       up.w ? h('span', { class: 'facts quiet' }, timeLeft(up.w.dur - up.w.at)) : null,
-      e.locked ? null : castButton(e),
-      e.locked ? null : downloadBtn(e),
+      e.locked ? null : castButton(e), e.locked ? null : downloadBtn(e),
       moreMenu('More actions', [copyBtn('Copy link', e.magnetUrl), deleteBtn(e, false)])),
     provenanceBlock(t, e),
     h('div', { class: 'page-body' }, titleBody(candidates)))
   let simHost = null
   if ((t.kind === 'movie' || t.kind === 'show') && !(S.status && S.status.privateRouting)) {
     const mediaType = t.kind === 'show' ? 'series' : 'movie'
-    const baseTarget = { imdbId: t.imdb || '', title: t.title, type: mediaType, year: t.year || null, genres: [] }
-    const simKey = similarCacheKey(baseTarget)
+    const baseTarget = { imdbId: t.imdb || '', title: t.title, type: mediaType, year: t.year || null, genres: [] }, simKey = similarCacheKey(baseTarget)
     const existingSim = box.querySelector('.page-similar')
-    if (existingSim && existingSim.dataset.simKey === simKey && existingSim.childElementCount > 0) {
-      simHost = existingSim
-    } else {
+    if (existingSim && existingSim.dataset.simKey === simKey && existingSim.childElementCount > 0) simHost = existingSim
+    else {
       simHost = h('div', { class: 'page-similar', 'data-sim-key': simKey })
+      const paintSim = (items, tgt) => { const sec = renderSimilarSection(items, mediaType, 'h3', tgt); if (sec) simHost.replaceChildren(sec) }
       const cachedSim = similarTitlesCache.get(simKey)
-      if (cachedSim && cachedSim.length) {
-        const sec = renderSimilarSection(cachedSim, mediaType, 'h3', baseTarget)
-        if (sec) simHost.replaceChildren(sec)
-      } else {
-        ;(async () => {
-          let target = baseTarget
-          if (t.imdb) {
-            const det = await api('/v1/catalog/title/' + encodeURIComponent(t.imdb) + '?optional=1&type=' + encodeURIComponent(mediaType)).catch(() => null)
-            if (det) target = { ...baseTarget, ...det, type: mediaType }
-          }
-          const sim = await loadSimilarTitles(target).catch(() => [])
-          if (!simHost.isConnected || !sim.length) return
-          const sec = renderSimilarSection(sim, mediaType, 'h3', target)
-          if (sec) simHost.replaceChildren(sec)
-        })()
-      }
+      if (cachedSim?.length) paintSim(cachedSim, baseTarget)
+      else (async () => {
+        const det = t.imdb ? await api('/v1/catalog/title/' + encodeURIComponent(t.imdb) + '?optional=1&type=' + encodeURIComponent(mediaType)).catch(() => null) : null
+        const target = det ? { ...baseTarget, ...det, type: mediaType } : baseTarget
+        const sim = await loadSimilarTitles(target).catch(() => [])
+        if (simHost.isConnected && sim.length) paintSim(sim, target)
+      })()
     }
   }
   box.replaceChildren(...(simHost ? [pageEl, simHost] : [pageEl]))
@@ -8706,51 +8388,25 @@ function titleBody (t) {
   if (t.kind === 'show') {
     const seasons = [...new Set(t.items.map(i => i.season))]
     if (detailSeason == null || !seasons.includes(detailSeason)) detailSeason = seasons[0]
-    const seasonItems = t.items.filter(i => i.season === detailSeason)
-    const multiEp = t.items.length > 1
-    const spoilerToggle = multiEp
-      ? h('button', {
-        class: 'chip',
-        id: 'spoilerBlurBtn',
-        type: 'button',
-        'aria-pressed': String(blurSpoilers),
-        onclick: () => {
-          blurSpoilers = !blurSpoilers
-          try { localStorage.setItem(SPOILER_KEY, blurSpoilers ? '1' : '0') } catch (err) { /* ignore storage errors */ }
-          renderDetail(true)
-        }
-      }, 'Blur unwatched spoilers')
-      : null
+    const seasonItems = t.items.filter(i => i.season === detailSeason), multiEp = t.items.length > 1
+    const spoilerToggle = multiEp ? h('button', { class: 'chip', id: 'spoilerBlurBtn', type: 'button', 'aria-pressed': String(blurSpoilers), onclick: () => { blurSpoilers = !blurSpoilers; try { localStorage.setItem(SPOILER_KEY, blurSpoilers ? '1' : '0') } catch {} renderDetail(true) } }, 'Blur unwatched spoilers') : null
     const epRows = seasonItems.map(i => {
       const row = fileRow(epLabel(i, t), i.e, false, epCode(i), () => startShowQueue(t, i, false))
       if (multiEp && blurSpoilers && !isEpisodeWatched(i.e)) {
-        row.classList.add('spoiler-row')
-        row.dataset.spoiler = '1'
-        row.addEventListener('click', ev => {
-          if (ev.target.closest('button, a')) return
-          row.classList.toggle('revealed')
-        })
+        row.classList.add('spoiler-row'); row.dataset.spoiler = '1'
+        row.addEventListener('click', ev => { if (!ev.target.closest('button, a')) row.classList.toggle('revealed') })
       }
       return row
     })
     return [
-      seasons.length > 1
-        ? h('div', { class: 'seasons', role: 'group', 'aria-label': 'Season' }, seasons.map(s => h('button', {
-          class: 'chip',
-          'aria-pressed': String(s === detailSeason),
-          onclick: () => { detailSeason = s; renderDetail(true) }
-        }, 'Season ' + s)))
-        : null,
-      h('div', { class: 'sec-bar' },
-        h('h3', { class: 'sec-head' }, plural(seasonItems.length, 'episode', 'episodes')),
-        spoilerToggle),
-      h('div', { class: 'rows' }, epRows)]
+      seasons.length > 1 ? h('div', { class: 'seasons', role: 'group', 'aria-label': 'Season' }, seasons.map(s => h('button', { class: 'chip', 'aria-pressed': String(s === detailSeason), onclick: () => { detailSeason = s; renderDetail(true) } }, 'Season ' + s))) : null,
+      h('div', { class: 'sec-bar' }, h('h3', { class: 'sec-head' }, plural(seasonItems.length, 'episode', 'episodes')), spoilerToggle),
+      h('div', { class: 'rows' }, epRows)
+    ]
   }
   if (t.items.length > 1) {
-    // A film's versions are few, so each row shows its verdict; a show's episodes check only under File info.
     return [h('h3', { class: 'sec-head' }, plural(t.items.length, 'version', 'versions')),
-      h('div', { class: 'rows' }, t.items.map((i, n) => fileRow(
-        h('span', { 'data-vlabel': i.e.key, 'data-vnum': String(n + 1) }, versionLabel(i.e, n + 1)), i.e, n < 8, 'Version ' + (n + 1))))]
+      h('div', { class: 'rows' }, t.items.map((i, n) => fileRow(h('span', { 'data-vlabel': i.e.key, 'data-vnum': String(n + 1) }, versionLabel(i.e, n + 1)), i.e, n < 8, 'Version ' + (n + 1))))]
   }
   return [infoPanel(t.items[0].e)]
 }
@@ -9192,25 +8848,16 @@ function peersSummaryNote (routes, totalPeers) {
   return parts.length ? parts.join(' · ') : plural(totalPeers, 'connection', 'connections')
 }
 function mountNetCanvas (kind, getStatus) {
-  const canvas = h('canvas', { class: 'net-canvas', role: 'img' })
-  const c = canvas.getContext('2d')
+  const canvas = h('canvas', { class: 'net-canvas', role: 'img' }), c = canvas.getContext('2d')
   let W = 0, H = 0, raf = 0, then = 0, spin = 0.6
   const turn = [0.3, 1.9, 4.1]
-  const pts = Array.from({ length: 380 }, (_, i) => {
-    const y = 1 - (i + 0.5) / 190
-    const r = Math.sqrt(Math.max(0, 1 - y * y))
-    const a = i * 2.399963
-    return [Math.cos(a) * r, y, Math.sin(a) * r]
-  })
+  const pts = Array.from({ length: 380 }, (_, i) => { const y = 1 - (i + 0.5) / 190, r = Math.sqrt(Math.max(0, 1 - y * y)), a = i * 2.399963; return [Math.cos(a) * r, y, Math.sin(a) * r] })
   const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches
   const speedOf = r => 0.07 + 0.85 * Math.min(1, (r.downBps + r.upBps) / 4.2e6)
   const fit = () => {
-    const box = canvas.getBoundingClientRect()
-    const dpr = Math.min(2, devicePixelRatio || 1)
-    W = Math.max(10, Math.round(box.width))
-    H = Math.max(10, Math.round(box.height))
-    canvas.width = W * dpr
-    canvas.height = H * dpr
+    const box = canvas.getBoundingClientRect(), dpr = Math.min(2, devicePixelRatio || 1)
+    W = Math.max(10, Math.round(box.width)); H = Math.max(10, Math.round(box.height))
+    canvas.width = W * dpr; canvas.height = H * dpr
     if (c) c.setTransform(dpr, 0, 0, dpr, 0, 0)
   }
   const dot = (x, y, r, color, alpha) => { c.globalAlpha = alpha; c.fillStyle = color; c.beginPath(); c.arc(x, y, r, 0, 6.2832); c.fill() }
@@ -9220,68 +8867,41 @@ function mountNetCanvas (kind, getStatus) {
     const col = { text: netCss('--text'), line: netCss('--line'), surface: netCss('--surface'), brand: netCss('--brand'), r: NET_ROUTES.map(x => netCss(x[2])) }
     c.clearRect(0, 0, W, H)
     if (kind === 'globe') {
-      const cx = W / 2, cy = H * 0.48, R = Math.min(W, H * 1.2) * 0.22
-      const squash = 0.36, roll = [-0.2, 0.13, -0.34], reach = [1.42, 1.86, 2.3]
-      const at = (k, a) => {
-        const x = Math.cos(a) * R * reach[k]
-        const y = Math.sin(a) * R * reach[k] * squash
-        const s = Math.sin(roll[k]), q = Math.cos(roll[k])
-        return [cx + x * q - y * s, cy + x * s + y * q, Math.sin(a) > 0]
-      }
+      const cx = W / 2, cy = H * 0.48, R = Math.min(W, H * 1.2) * 0.22, roll = [-0.2, 0.13, -0.34], reach = [1.42, 1.86, 2.3]
+      const at = (k, a) => { const x = Math.cos(a) * R * reach[k], y = Math.sin(a) * R * reach[k] * 0.36, s = Math.sin(roll[k]), q = Math.cos(roll[k]); return [cx + x * q - y * s, cy + x * s + y * q, Math.sin(a) > 0] }
       const band = (k, front) => {
         const rv = routes[NET_ROUTES[k][0]]
-        c.globalAlpha = front ? 0.5 : 0.22
-        c.strokeStyle = rv.peers ? col.r[k] : col.line
-        c.lineWidth = 1.2
-        c.beginPath()
-        for (let i = 0; i <= 40; i++) {
-          const [x, y] = at(k, (front ? 0 : Math.PI) + (i / 40) * Math.PI)
-          if (i) c.lineTo(x, y); else c.moveTo(x, y)
-        }
+        c.globalAlpha = front ? 0.5 : 0.22; c.strokeStyle = rv.peers ? col.r[k] : col.line; c.lineWidth = 1.2; c.beginPath()
+        for (let i = 0; i <= 40; i++) { const [x, y] = at(k, (front ? 0 : Math.PI) + (i / 40) * Math.PI); if (i) c.lineTo(x, y); else c.moveTo(x, y) }
         c.stroke()
-        const n = Math.min(rv.peers, 36)
-        const tail = speedOf(rv) * 0.55
+        const n = Math.min(rv.peers, 36), tail = speedOf(rv) * 0.55
         for (let i = 0; i < n; i++) {
-          const a = turn[k] + (i / n) * 6.2832
-          const [x, y, near] = at(k, a)
+          const a = turn[k] + (i / n) * 6.2832, [x, y, near] = at(k, a)
           if (near !== front) continue
-          for (let j = 1; j <= 6; j++) {
-            const [tx, ty, tn] = at(k, a - (tail * j) / 6)
-            if (tn === front) dot(tx, ty, (front ? 4.4 : 3.2) * (1 - j / 8), col.r[k], (front ? 0.5 : 0.22) * (1 - j / 7))
-          }
+          for (let j = 1; j <= 6; j++) { const [tx, ty, tn] = at(k, a - (tail * j) / 6); if (tn === front) dot(tx, ty, (front ? 4.4 : 3.2) * (1 - j / 8), col.r[k], (front ? 0.5 : 0.22) * (1 - j / 7)) }
           dot(x, y, front ? 5.4 : 3.8, col.r[k], front ? 1 : 0.45)
         }
       }
       for (let k = 2; k >= 0; k--) band(k, false)
       const g = c.createRadialGradient(cx - R * 0.35, cy - R * 0.4, R * 0.1, cx, cy, R * 1.05)
       g.addColorStop(0, col.brand); g.addColorStop(1, col.surface)
-      c.globalAlpha = 0.94; c.fillStyle = col.surface; c.beginPath(); c.arc(cx, cy, R, 0, 6.2832); c.fill()
-      c.globalAlpha = 0.34; c.fillStyle = g; c.beginPath(); c.arc(cx, cy, R, 0, 6.2832); c.fill()
-      const s = Math.sin(spin), q = Math.cos(spin), tilt = 0.38, ts = Math.sin(tilt), tq = Math.cos(tilt)
+      dot(cx, cy, R, col.surface, 0.94); dot(cx, cy, R, g, 0.34)
+      const s = Math.sin(spin), q = Math.cos(spin), ts = Math.sin(0.38), tq = Math.cos(0.38)
       for (const [px, py, pz] of pts) {
-        const x = px * q + pz * s
-        const z0 = -px * s + pz * q
-        const y = py * tq - z0 * ts
-        const z = py * ts + z0 * tq
-        if (z < -0.05) continue
-        dot(cx + x * R, cy - y * R, 0.7 + z * 0.9, col.text, 0.16 + z * 0.5)
+        const x = px * q + pz * s, z0 = -px * s + pz * q, y = py * tq - z0 * ts, z = py * ts + z0 * tq
+        if (z >= -0.05) dot(cx + x * R, cy - y * R, 0.7 + z * 0.9, col.text, 0.16 + z * 0.5)
       }
       for (let k = 0; k < 3; k++) band(k, true)
     } else {
-      const cx = W / 2, cy = H * 0.5, top = Math.min(W, H) * 0.42
-      const rings = [0.42, 0.7, 0.98]
+      const cx = W / 2, cy = H * 0.5, top = Math.min(W, H) * 0.42, rings = [0.42, 0.7, 0.98]
       for (let k = 2; k >= 0; k--) {
-        const rv = routes[NET_ROUTES[k][0]]
-        const rad = top * rings[k]
-        c.globalAlpha = rv.peers ? 0.55 : 0.3
-        c.strokeStyle = rv.peers ? col.r[k] : col.line
+        const rv = routes[NET_ROUTES[k][0]], rad = top * rings[k]
+        c.globalAlpha = rv.peers ? 0.55 : 0.3; c.strokeStyle = rv.peers ? col.r[k] : col.line
         c.lineWidth = rv.peers ? 1 + 5 * Math.min(1, (rv.downBps + rv.upBps) / 4.2e6) : 1
-        c.setLineDash(rv.peers ? [] : [4, 7])
-        c.beginPath(); c.arc(cx, cy, rad, 0, 6.2832); c.stroke(); c.setLineDash([])
+        c.setLineDash(rv.peers ? [] : [4, 7]); c.beginPath(); c.arc(cx, cy, rad, 0, 6.2832); c.stroke(); c.setLineDash([])
         const n = Math.min(rv.peers, 36)
         for (let i = 0; i < n; i++) {
-          const a = turn[k] * 0.35 + (i / n) * 6.2832 + k
-          const x = cx + Math.cos(a) * rad, y = cy + Math.sin(a) * rad
+          const a = turn[k] * 0.35 + (i / n) * 6.2832 + k, x = cx + Math.cos(a) * rad, y = cy + Math.sin(a) * rad
           c.globalAlpha = 0.22; c.strokeStyle = col.r[k]; c.lineWidth = 1; c.beginPath(); c.moveTo(cx, cy); c.lineTo(x, y); c.stroke()
           const f = ((turn[k] * 0.9 + i * 0.37) % 1 + 1) % 1
           if (rv.downBps + rv.upBps > 0) dot(x + (cx - x) * f, y + (cy - y) * f, 2.2, col.r[k], 0.75)
@@ -9294,8 +8914,7 @@ function mountNetCanvas (kind, getStatus) {
   }
   const frame = now => {
     raf = requestAnimationFrame(frame)
-    const dt = Math.min(0.1, (now - then) / 1000)
-    then = now
+    const dt = Math.min(0.1, (now - then) / 1000); then = now
     if (document.hidden) return
     const routes = normRoutes(getStatus())
     spin += dt * 0.11
@@ -9303,11 +8922,7 @@ function mountNetCanvas (kind, getStatus) {
     paint()
   }
   const motion = matchMedia('(prefers-reduced-motion: reduce)')
-  const go = () => {
-    cancelAnimationFrame(raf); raf = 0
-    if (calm()) paint()
-    else { then = performance.now(); raf = requestAnimationFrame(frame) }
-  }
+  const go = () => { cancelAnimationFrame(raf); raf = 0; if (calm()) paint(); else { then = performance.now(); raf = requestAnimationFrame(frame) } }
   const ro = new ResizeObserver(() => { fit(); paint() })
   return {
     el: canvas,
@@ -9487,63 +9102,42 @@ function renderNetworkViz () {
 const stat = (v, k) => h('div', { class: 'stat' }, h('div', { class: 'v' }, v), h('div', { class: 'k' }, k))
 function renderSharing () {
   renderNetworkViz()
-  const st = S.status
-  const lan = st.lan
-  const details = []
-  if (lan && lan.host) details.push(stat(lan.host, 'LAN address'))
-  if (st.privateGuard) details.push(stat(String(st.privateGuard.activeCircuits || 0), 'guard circuits'))
+  const st = S.status, lan = st.lan, signInHint = h('div', { class: 'hint' }, 'Sign in to change sharing.')
+  const details = [lan?.host ? stat(lan.host, 'LAN address') : null, st.privateGuard ? stat(String(st.privateGuard.activeCircuits || 0), 'guard circuits') : null].filter(Boolean)
   const localRows = [
     details.length ? h('div', { class: 'stats' }, ...details) : null,
     S.settings ? h('div', { style: details.length ? 'margin-top:12px' : '' }, switchRow('Find peers on this network', sval('lan'), on => saveSettings({ lan: on }), { note: envNote('lan'), fk: 'lan' })) : null
   ].filter(Boolean)
-  $('localDiscoveryHead').hidden = !localRows.length
-  $('netCard').hidden = !localRows.length
+  $('localDiscoveryHead').hidden = $('netCard').hidden = !localRows.length
   redrawKeepingFocus($('netCard'), localRows)
 
-  const rep = plugin('p2p-replicate')
-  const only = sval('replicateSources') || []
-  const copyLines = []
-  if (rep.enabled) {
-    copyLines.push(h('div', { class: 'stats' },
-      stat(String(rep.replicatedEntries || 0) + ' / ' + (rep.totalEntries || 0), 'videos copied'),
-      stat(size(rep.replicatedBytes || 0), 'of ' + size(rep.targetBytes || 0)),
-      stat(size(rep.freeDiskBytes), 'disk free')))
-    if (rep.waitingForViewers) copyLines.push(h('div', { class: 'msg' }, h('span', { class: 'tag warn' }, 'Paused while viewers watch')))
-    else if (rep.activeTitles && rep.activeTitles.length) copyLines.push(h('div', { class: 'meta', style: 'margin-top:10px' }, 'Copying ' + rep.activeTitles.map(t => t.split(' · ').slice(1).join(' · ')).join(', ')))
-    if (rep.skippedDiskFull) copyLines.push(h('div', { class: 'meta' }, plural(rep.skippedDiskFull, 'video', 'videos') + ' skipped to keep disk space free'))
-  }
+  const rep = plugin('p2p-replicate'), only = sval('replicateSources') || []
+  const copyLines = rep.enabled ? [
+    h('div', { class: 'stats' }, stat((rep.replicatedEntries || 0) + ' / ' + (rep.totalEntries || 0), 'videos copied'), stat(size(rep.replicatedBytes || 0), 'of ' + size(rep.targetBytes || 0)), stat(size(rep.freeDiskBytes), 'disk free')),
+    rep.waitingForViewers ? h('div', { class: 'msg' }, h('span', { class: 'tag warn' }, 'Paused while viewers watch'))
+      : rep.activeTitles?.length ? h('div', { class: 'meta', style: 'margin-top:10px' }, 'Copying ' + rep.activeTitles.map(t => t.split(' · ').slice(1).join(' · ')).join(', ')) : null,
+    rep.skippedDiskFull ? h('div', { class: 'meta' }, plural(rep.skippedDiskFull, 'video', 'videos') + ' skipped to keep disk space free') : null
+  ] : []
   redrawKeepingFocus($('copiesCard'), [
-    S.settings
-      ? switchRow(only.length ? 'Keep copies of ' + plural(only.length, 'followed source', 'followed sources') : 'Keep copies of everything I follow', sval('replicate'), on => saveSettings({ replicate: on, replicateSources: on ? only : [] }), { note: envNote('replicate'), fk: 'replicate' })
-      : h('div', { class: 'hint' }, 'Sign in to change sharing.'),
-    ...copyLines,
-    h('div', { class: 'hint', style: 'margin-top:8px' }, 'Disk and speed limits are in ', h('a', { href: '#settings' }, 'Settings'), '.')])
+    S.settings ? switchRow(only.length ? 'Keep copies of ' + plural(only.length, 'followed source', 'followed sources') : 'Keep copies of everything I follow', sval('replicate'), on => saveSettings({ replicate: on, replicateSources: on ? only : [] }), { note: envNote('replicate'), fk: 'replicate' }) : signInHint.cloneNode(true),
+    ...copyLines, h('div', { class: 'hint', style: 'margin-top:8px' }, 'Disk and speed limits are in ', h('a', { href: '#settings' }, 'Settings'), '.')])
 
   const mc = plugin('media-check')
   redrawKeepingFocus($('globalCard'), [
-    S.settings
-      ? switchRow('Answer searches from other nodes', sval('globalSearch'), on => saveSettings({ globalSearch: on }), { note: envNote('globalSearch'), disabled: Boolean(st.privateRouting), fk: 'globalSearch' })
-      : h('div', { class: 'hint' }, 'Sign in to change sharing.'),
-    mc.enabled && !st.privateRouting
-      ? h('div', { class: 'stats' }, stat(String(mc.mediaFiles || 0), 'files offered'), stat(String(mc.checkedFiles || 0), 'files checked'))
-      : null,
+    S.settings ? switchRow('Answer searches from other nodes', sval('globalSearch'), on => saveSettings({ globalSearch: on }), { note: envNote('globalSearch'), disabled: Boolean(st.privateRouting), fk: 'globalSearch' }) : signInHint.cloneNode(true),
+    mc.enabled && !st.privateRouting ? h('div', { class: 'stats' }, stat(String(mc.mediaFiles || 0), 'files offered'), stat(String(mc.checkedFiles || 0), 'files checked')) : null,
     st.privateRouting ? h('div', { class: 'hint' }, 'Off while private routing is on.') : null,
     h('div', { class: 'hint', style: 'margin-top:8px' }, 'Offers media this relay holds; each file is checked once.')])
 
-  const hr = plugin('hiverelay-seed')
-  const relays = sval('hiverelays') || []
-  const lines = []
+  const hr = plugin('hiverelay-seed'), relays = sval('hiverelays') || [], lines = []
   if (S.settings) lines.push(switchRow('Find HiveRelays automatically', sval('hiverelayDiscover'), on => saveSettings({ hiverelayDiscover: on }), { note: envNote('hiverelayDiscover'), fk: 'hiverelayDiscover' }))
   if (hr.enabled) {
     lines.push(h('div', { class: 'stats' },
       stat(String((hr.p2pAcceptedRelays || []).length + (hr.configuredRelays || []).filter(r => r.pubkey && !r.refused).length), 'HiveRelays seeding'),
-      stat(String(hr.httpPinnedCores || 0), 'videos pinned'),
-      stat(String(hr.bulkPeers || 0), 'relays copying from you')))
-    if (hr.servingViewers) lines.push(h('div', { class: 'msg' }, h('span', { class: 'tag ok' }, 'Serving viewers first')))
-    if (hr.bulkPaused) lines.push(h('div', { class: 'msg' }, h('span', { class: 'tag warn' }, 'Seeding paused at the upload limit')))
-  } else if (st.privateRouting) {
-    lines.push(h('div', { class: 'hint' }, 'Off while private routing is on.'))
-  }
+      stat(String(hr.httpPinnedCores || 0), 'videos pinned'), stat(String(hr.bulkPeers || 0), 'relays copying from you')),
+      hr.servingViewers ? h('div', { class: 'msg' }, h('span', { class: 'tag ok' }, 'Serving viewers first')) : null,
+      hr.bulkPaused ? h('div', { class: 'msg' }, h('span', { class: 'tag warn' }, 'Seeding paused at the upload limit')) : null)
+  } else if (st.privateRouting) lines.push(h('div', { class: 'hint' }, 'Off while private routing is on.'))
   if (relays.length) {
     const running = new Map((hr.configuredRelays || []).map(r => [r.url.replace(/^https?:[/][/]/, '').replace(/[/]+$/, ''), r]))
     const later = S.settings.restartNeeded.includes('hiverelays')
@@ -9555,11 +9149,10 @@ function renderSharing () {
   }
   redrawKeepingFocus($('hiveStatus'), lines)
   $('hiveForm').hidden = !S.settings
-
-  const origin = location.origin
   redrawKeepingFocus($('appsCard'), [
-    h('div', { class: 'setting' }, h('div', { class: 'what' }, h('span', { class: 'label' }, 'Stremio add-on'), h('span', { class: 'hint' }, 'Install this address in Stremio.')), copyBtn('Copy address', origin + '/manifest.json', 'stremio')),
-    h('div', { class: 'setting' }, h('div', { class: 'what' }, h('span', { class: 'label' }, 'M3U playlist'), h('span', { class: 'hint' }, 'For VLC, Kodi and IPTV players.')), copyBtn('Copy address', origin + '/v1/playlist.m3u', 'm3u'))])
+    ['Stremio add-on', 'Install this address in Stremio.', '/manifest.json', 'stremio'],
+    ['M3U playlist', 'For VLC, Kodi and IPTV players.', '/v1/playlist.m3u', 'm3u']
+  ].map(([lbl, hint, path, fk]) => h('div', { class: 'setting' }, h('div', { class: 'what' }, h('span', { class: 'label' }, lbl), h('span', { class: 'hint' }, hint)), copyBtn('Copy address', location.origin + path, fk))))
 }
 $('hiveForm').onsubmit = async ev => {
   ev.preventDefault()
@@ -9675,57 +9268,39 @@ function fmtSummaryLine (f) {
   return parts.join(' · ') || 'unknown format'
 }
 function renderChromecast () {
-  const st = S.chromecast && S.chromecast.status
-  const active = Boolean(st && st.active && st.device)
-  const p2pSession = S.cast && S.cast.session
-  if (!p2pSession) {
+  const st = S.chromecast?.status, active = Boolean(st?.active && st.device)
+  if (!(S.cast && S.cast.session)) {
     $('tvDot').hidden = !active
     const label = active ? 'TVs: casting to ' + (st.device.name || st.device.host) : 'TVs'
-    $('tvBtn').setAttribute('aria-label', label)
-    $('tvBtn').title = label
+    $('tvBtn').setAttribute('aria-label', label); $('tvBtn').title = label
   }
   if (!tvsOpen()) return
   $('ccNow').hidden = !active
   if (active) {
     const pct = st.duration > 0 ? Math.max(0, Math.min(100, ((st.currentTime || 0) / st.duration) * 100)) : 0
     const clock = st.duration ? fmtClock(st.currentTime || 0) + ' / ' + fmtClock(st.duration) : fmtClock(st.currentTime || 0)
-    const pName = (st.device.profile && st.device.profile.name) || st.device.model || 'Chromecast'
     redrawKeepingFocus($('ccNow'), [
-      h('div', { class: 'label' }, 'Casting on ' + (st.device.name || st.device.host), h('span', { class: 'cc-badge' }, pName)),
+      h('div', { class: 'label' }, 'Casting on ' + (st.device.name || st.device.host), h('span', { class: 'cc-badge' }, st.device.profile?.name || st.device.model || 'Chromecast')),
       h('strong', null, st.title || 'PearTube Stream'),
       h('div', { class: 'meta' }, (st.playerState || 'PLAYING') + ' · ' + clock),
       st.duration > 0 ? h('div', { class: 'cc-bar' }, h('i', { style: 'width:' + pct.toFixed(1) + '%' })) : null,
       h('div', { class: 'row', style: 'margin-top:10px' }, ccButtons(st))
     ])
   } else $('ccNow').replaceChildren()
-
-  const fc = S.chromecast && S.chromecast.failClosed
-  const showErr = fc || (st && st.error ? { error: st.error, formats: st.formats || [], deviceName: st.device ? st.device.name : '' } : null)
+  const showErr = S.chromecast?.failClosed || (st?.error ? { error: st.error, formats: st.formats || [], deviceName: st.device?.name || '' } : null)
   $('ccErr').hidden = !showErr
-  if (showErr) {
-    const title = showErr.deviceName ? (showErr.deviceName + ': ' + showErr.error) : showErr.error
-    const kids = [h('strong', null, title)]
-    if (showErr.profile && showErr.profile.name) kids.push(h('span', { class: 'cc-badge' }, showErr.profile.name))
-    if (showErr.formats && showErr.formats.length) {
-      kids.push(h('div', { class: 'meta', style: 'margin-top:4px' }, 'Available formats on this source:'))
-      kids.push(h('ul', null, showErr.formats.slice(0, 8).map(f => h('li', null, fmtSummaryLine(f)))))
-    }
-    $('ccErr').replaceChildren(...kids)
-  } else $('ccErr').replaceChildren()
-
-  const devs = ccList()
-  const sig = JSON.stringify([active && st.device ? st.device.id : '', devs.map(d => [d.id, d.name, d.model, d.profile && d.profile.id])])
+  $('ccErr').replaceChildren(...(showErr ? [
+    h('strong', null, showErr.deviceName ? (showErr.deviceName + ': ' + showErr.error) : showErr.error),
+    showErr.profile?.name ? h('span', { class: 'cc-badge' }, showErr.profile.name) : null,
+    ...(showErr.formats?.length ? [h('div', { class: 'meta', style: 'margin-top:4px' }, 'Available formats on this source:'), h('ul', null, showErr.formats.slice(0, 8).map(f => h('li', null, fmtSummaryLine(f))))] : [])
+  ].filter(Boolean) : []))
+  const devs = ccList(), sig = JSON.stringify([active && st.device ? st.device.id : '', devs.map(d => [d.id, d.name, d.model, d.profile?.id])])
   if (sig === ccShown) return
   ccShown = sig
-  redrawKeepingFocus($('ccDevices'), devs.length ? devs.map(dev => {
-    const isPlaying = active && st.device && st.device.id === dev.id
-    const pName = (dev.profile && dev.profile.name) || 'Chromecast'
-    return h('div', { class: 'tv-row' },
-      h('span', { class: 'tv-state ' + (isPlaying ? 'playing' : 'ready'), 'aria-hidden': 'true' }),
-      h('div', { class: 'text' },
-        h('strong', null, dev.name || dev.host, h('span', { class: 'cc-badge' }, pName)),
-        h('small', null, (dev.model || 'Chromecast') + ' · ' + dev.host)))
-  }) : [h('p', { class: 'empty' }, 'No Chromecasts discovered yet. Click Scan TVs or add an IP.')])
+  redrawKeepingFocus($('ccDevices'), devs.length ? devs.map(dev => h('div', { class: 'tv-row' },
+    h('span', { class: 'tv-state ' + (active && st.device?.id === dev.id ? 'playing' : 'ready'), 'aria-hidden': 'true' }),
+    h('div', { class: 'text' }, h('strong', null, dev.name || dev.host, h('span', { class: 'cc-badge' }, dev.profile?.name || 'Chromecast')), h('small', null, (dev.model || 'Chromecast') + ' · ' + dev.host))))
+    : [h('p', { class: 'empty' }, 'No Chromecasts discovered yet. Click Scan TVs or add an IP.')])
 }
 $('ccDiscoverBtn').onclick = ev => act(ev.currentTarget, async () => {
   say('ccMsg', 'Scanning LAN for Chromecasts…')
@@ -9757,100 +9332,43 @@ const CAST_SVG_PATHS = {
   subs: 'M4 6h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1zM7 13h4M13 13h4M7 10h2M11 10h6'
 }
 function castSvg (name, filled = false) {
-  const ns = 'http://www.w3.org/2000/svg'
-  const s = document.createElementNS(ns, 'svg')
-  s.setAttribute('viewBox', '0 0 24 24')
-  s.setAttribute('aria-hidden', 'true')
-  const p = document.createElementNS(ns, 'path')
-  p.setAttribute('d', CAST_SVG_PATHS[name] || '')
-  if (filled) {
-    p.setAttribute('fill', 'currentColor')
-    p.setAttribute('stroke', 'none')
-  } else {
-    p.setAttribute('fill', 'none')
-    p.setAttribute('stroke', 'currentColor')
-    p.setAttribute('stroke-width', '1.65')
-    p.setAttribute('stroke-linecap', 'round')
-    p.setAttribute('stroke-linejoin', 'round')
-  }
-  s.appendChild(p)
-  return s
+  return netSvg('svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' },
+    netSvg('path', filled
+      ? { d: CAST_SVG_PATHS[name] || '', fill: 'currentColor', stroke: 'none' }
+      : { d: CAST_SVG_PATHS[name] || '', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.65', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }))
 }
-function castTrackShort (t, idx) {
-  if (!t) return 'Off'
-  if (t.language) return t.language.slice(0, 10)
-  if (t.title) return t.title.slice(0, 10)
-  return 'Track ' + (idx + 1)
-}
+const castTrackShort = (t, idx) => !t ? 'Off' : (t.language || t.title || ('Track ' + (idx + 1))).slice(0, 10)
 function cycleCastAudio (state, audioTracks) {
   if (!audioTracks.length) return
-  const curIdx = audioTracks.findIndex(t => t.stream === state.audio)
-  const next = audioTracks[(curIdx + 1) % audioTracks.length]
-  castControl({ action: 'selectAudio', stream: next.stream })
+  castControl({ action: 'selectAudio', stream: audioTracks[(audioTracks.findIndex(t => t.stream === state.audio) + 1) % audioTracks.length].stream })
 }
 function cycleCastSub (state, subTracks) {
   if (!subTracks.length) return
   const curIdx = subTracks.findIndex(t => t.stream === state.subtitle)
-  if (curIdx === -1) castControl({ action: 'selectSubtitle', stream: subTracks[0].stream })
-  else if (curIdx + 1 < subTracks.length) castControl({ action: 'selectSubtitle', stream: subTracks[curIdx + 1].stream })
-  else castControl({ action: 'selectSubtitle', stream: -1 })
+  castControl({ action: 'selectSubtitle', stream: curIdx === -1 ? subTracks[0].stream : curIdx + 1 < subTracks.length ? subTracks[curIdx + 1].stream : -1 })
 }
-function castStatusBadge (state) {
-  if (state.buffering) return 'Buffering'
-  if (state.playing) return 'Playing on TV'
-  return 'Paused on TV'
-}
+const castStatusBadge = state => state.buffering ? 'Buffering' : state.playing ? 'Playing on TV' : 'Paused on TV'
 function renderCast () {
-  const c = S.cast
-  const session = c && c.session
-  const label = session ? 'TVs: playing on ' + session.receiverName : 'TVs'
+  const c = S.cast, session = c && c.session, label = session ? 'TVs: playing on ' + session.receiverName : 'TVs'
   $('tvDot').hidden = !session
-  $('tvBtn').setAttribute('aria-label', label)
-  $('tvBtn').title = label
+  $('tvBtn').setAttribute('aria-label', label); $('tvBtn').title = label
   renderCastBar()
   if (!tvsOpen()) return
   $('castNow').hidden = !session
   if (session) {
-    const state = session.state || {}
-    const paused = state.paused === true || state.playing === false
-    const posSec = Math.max(0, (Number(state.positionMs) || 0) / 1000)
-    const durSec = Math.max(0, (Number(state.durationMs) || 0) / 1000)
-    const title = (state.entry && state.entry.title) || state.title || 'A film'
-    const stopBtn = h('button', {
-      class: 'cast-stop-ic',
-      'data-fk': 'cast-stop',
-      'aria-label': 'Stop TV playback',
-      title: 'Stop',
-      onclick: e => act(e.currentTarget, async () => { S.cast = await api('/v1/cast/stop', { body: {} }); renderCast() })
-    }, castSvg('stop', true))
+    const state = session.state || {}, paused = state.paused === true || state.playing === false
+    const posSec = Math.max(0, (Number(state.positionMs) || 0) / 1000), durSec = Math.max(0, (Number(state.durationMs) || 0) / 1000)
     const kids = [
       h('div', { class: 'cast-head' },
-        h('div', { class: 'cast-head-meta' },
-          h('span', { class: paused ? 'cast-dot paused' : 'cast-dot', 'aria-hidden': 'true' }),
-          h('span', { class: 'cast-where' }, (session.receiverName || 'TV') + ' · ' + castStatusBadge(state))),
-        stopBtn),
-      h('div', { class: 'cast-now-title' }, title)
+        h('div', { class: 'cast-head-meta' }, h('span', { class: paused ? 'cast-dot paused' : 'cast-dot', 'aria-hidden': 'true' }), h('span', { class: 'cast-where' }, (session.receiverName || 'TV') + ' · ' + castStatusBadge(state))),
+        h('button', { class: 'cast-stop-ic', 'data-fk': 'cast-stop', 'aria-label': 'Stop TV playback', title: 'Stop', onclick: e => act(e.currentTarget, async () => { S.cast = await api('/v1/cast/stop', { body: {} }); renderCast() }) }, castSvg('stop', true))),
+      h('div', { class: 'cast-now-title' }, (state.entry && state.entry.title) || state.title || 'A film')
     ]
     if (durSec > 0) {
-      const remainSec = Math.max(0, durSec - posSec)
-      const scrub = h('input', {
-        type: 'range',
-        min: '0',
-        max: String(Math.round(durSec)),
-        value: String(Math.min(Math.round(durSec), Math.round(posSec))),
-        'data-fk': 'cast-seek',
-        'aria-label': 'TV playback position',
-        onchange: ev => castControl({ action: 'seek', positionMs: Math.round(Number(ev.currentTarget.value) * 1000) })
-      })
       kids.push(h('div', { class: 'cast-scrub' },
-        scrub,
-        h('div', { class: 'cast-times' },
-          h('span', null, fmtClock(posSec)),
-          h('strong', null, 'Ends at ' + fmtEndsAtClock(remainSec)),
-          h('span', null, fmtClock(durSec)))))
-    } else if (posSec > 0) {
-      kids.push(h('div', { class: 'meta' }, fmtClock(posSec)))
-    }
+        h('input', { type: 'range', min: '0', max: String(Math.round(durSec)), value: String(Math.min(Math.round(durSec), Math.round(posSec))), 'data-fk': 'cast-seek', 'aria-label': 'TV playback position', onchange: ev => castControl({ action: 'seek', positionMs: Math.round(Number(ev.currentTarget.value) * 1000) }) }),
+        h('div', { class: 'cast-times' }, h('span', null, fmtClock(posSec)), h('strong', null, 'Ends at ' + fmtEndsAtClock(Math.max(0, durSec - posSec))), h('span', null, fmtClock(durSec)))))
+    } else if (posSec > 0) kids.push(h('div', { class: 'meta' }, fmtClock(posSec)))
     const tracks = Array.isArray(state.tracks) ? state.tracks : []
     const trackBtn = (kind, fk, aria, icon, fallback, curId, onCycle) => {
       const list = tracks.filter(t => t.kind === kind)
@@ -9866,9 +9384,7 @@ function renderCast () {
       trackBtn('subtitle', 'cast-sub', 'Switch subtitles', 'subs', 'Off', state.subtitle, cycleCastSub)))
     redrawKeepingFocus($('castNow'), kids)
   } else $('castNow').replaceChildren()
-  // The list is drawn again only when a TV or its state changes, so a Forget that waits for its second press stays.
-  const tvs = tvList()
-  const sig = JSON.stringify([Boolean(c), tvs.map(tv => [tv.id, tv.name, tvState(tv).word])])
+  const tvs = tvList(), sig = JSON.stringify([Boolean(c), tvs.map(tv => [tv.id, tv.name, tvState(tv).word])])
   if (sig === tvsShown) return
   tvsShown = sig
   $('pairForm').hidden = !c
@@ -9979,82 +9495,40 @@ function settingRow (item, draft) {
   const s = setting(item.key)
   if (!s) return null
   const id = 'set-' + item.key
-  const changed = el => {
-    const card = el.closest('.card')
-    dirtyCards.add(card.dataset.group)
-    const save = card.querySelector('.save')
-    save.disabled = false
-    save.removeAttribute('title')
-  }
+  const changed = el => { const card = el.closest('.card'); dirtyCards.add(card.dataset.group); const save = card.querySelector('.save'); save.disabled = false; save.removeAttribute('title') }
   const tags = [h('span', { class: 'tag ok' }, s.live ? 'Applies on save' : 'Applies on save, reconnects peers')]
-  // A pending "Use PEARTUBE_…" is undone by any later edit of the same setting: the newest edit is what Save sends.
   let cancelReset = () => {}
   if (s.source === 'env') tags.push(h('span', { class: 'tag' }, 'From ' + s.env))
   else if (s.envSet) {
     tags.push(h('span', { class: 'tag' }, 'Overrides ' + s.env))
-    const reset = h('button', { class: 'btn quiet' }, 'Use ' + s.env)
-    const pending = h('span', { class: 'tag warn' }, 'Uses ' + s.env + ' after saving')
-    reset.onclick = () => {
-      draft.set(item.key, null)
-      reset.replaceWith(pending)
-      changed(what)
-    }
-    cancelReset = () => {
-      if (draft.get(item.key) !== null) return
-      draft.delete(item.key)
-      pending.replaceWith(reset)
-    }
+    const reset = h('button', { class: 'btn quiet' }, 'Use ' + s.env), pending = h('span', { class: 'tag warn' }, 'Uses ' + s.env + ' after saving')
+    reset.onclick = () => { draft.set(item.key, null); reset.replaceWith(pending); changed(what) }
+    cancelReset = () => { if (draft.get(item.key) === null) { draft.delete(item.key); pending.replaceWith(reset) } }
     tags.push(reset)
   }
   if (item.key === 'privateGuard' && S.status.privateGuard) tags.push(h('span', { class: 'tag ok' }, 'Guarding on port ' + S.status.privateGuard.port))
   const what = h('div', { class: 'what' }, h('label', { for: id }, item.label), item.hint ? h('div', { class: 'hint' }, item.hint) : null, h('div', { class: 'row' }, tags))
   if (s.type === 'bool') {
-    const input = h('input', { id, type: 'checkbox', role: 'switch', checked: Boolean(s.value) })
-    input.onchange = () => {
-      cancelReset()
-      if (input.checked === Boolean(s.value)) draft.delete(item.key)
-      else draft.set(item.key, input.checked)
-      changed(input)
-    }
+    const input = h('input', { id, type: 'checkbox', role: 'switch', checked: Boolean(s.value), onchange: () => { cancelReset(); if (input.checked === Boolean(s.value)) draft.delete(item.key); else draft.set(item.key, input.checked); changed(input) } })
     return h('div', { class: 'setting' }, what, h('div', { class: 'control narrow' }, h('label', { class: 'switch' }, input)))
   }
   if (s.type === 'keys' || s.type === 'hosts' || s.type === 'urls') {
-    const shown = v => s.type === 'urls' ? v.label : v
-    const kept = v => s.type === 'urls' ? v.ref : v
+    const isUrls = s.type === 'urls'
     let working = [...(s.value || [])]
     const entries = h('div')
-    const draw = () => entries.replaceChildren(...working.map(v => h('div', { class: 'entry' }, h('span', null, shown(v)),
+    const draw = () => entries.replaceChildren(...working.map(v => h('div', { class: 'entry' }, h('span', null, isUrls ? v.label : v),
       h('button', { class: 'btn quiet', onclick: e => { working = working.filter(x => x !== v); edited(e.currentTarget) } }, 'Remove'))))
-    const edited = el => {
-      cancelReset()
-      draft.set(item.key, working.map(kept))
-      changed(el)
-      draw()
-    }
+    const edited = el => { cancelReset(); draft.set(item.key, working.map(v => isUrls ? v.ref : v)); changed(el); draw() }
     draw()
-    const input = h('input', { id, type: s.type === 'urls' ? 'url' : 'text', spellcheck: 'false', placeholder: item.ph })
-    const add = h('button', { class: 'btn' }, 'Add')
-    add.onclick = () => {
-      const v = input.value.trim()
-      if (!v) return
-      working.push(s.type === 'urls' ? { ref: v, label: v } : v)
-      input.value = ''
-      edited(add)
-    }
-    // Enter adds the entry and saves the card, since a card is a form and Enter in it saves.
+    const input = h('input', { id, type: isUrls ? 'url' : 'text', spellcheck: 'false', placeholder: item.ph })
+    const add = h('button', { class: 'btn', onclick: () => { const v = input.value.trim(); if (!v) return; working.push(isUrls ? { ref: v, label: v } : v); input.value = ''; edited(add) } }, 'Add')
     input.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); add.click(); input.closest('form')?.requestSubmit() } }
-    return h('div', { class: 'setting' }, what, h('div', { class: 'control listedit' }, entries,
-      h('div', { class: 'row' }, h('span', { class: 'grow' }, input), add)))
+    return h('div', { class: 'setting' }, what, h('div', { class: 'control listedit' }, entries, h('div', { class: 'row' }, h('span', { class: 'grow' }, input), add)))
   }
   const detected = item.key === 'lanHost' && S.status.lan ? S.status.lan.host : ''
-  const input = h('input', { id, type: INPUT_TYPE[s.type] || 'text', placeholder: detected || item.ph, spellcheck: 'false', value: s.type === 'secret' ? '' : String(s.value ?? '') })
+  const input = h('input', { id, type: INPUT_TYPE[s.type] || 'text', placeholder: s.type === 'secret' && s.set ? 'Saved. Type to replace.' : (detected || item.ph), spellcheck: 'false', value: s.type === 'secret' ? '' : String(s.value ?? ''), oninput: () => { cancelReset(); changed(input) } })
   if (s.type === 'port' || s.type === 'number') { input.min = '0'; input.step = 'any'; input.inputMode = 'numeric' }
-  if (s.type === 'secret' && s.set) input.placeholder = 'Saved. Type to replace.'
   input.dataset.key = item.key
-  input.oninput = () => {
-    cancelReset()
-    changed(input)
-  }
   return h('div', { class: 'setting' }, what, h('div', { class: 'control' }, input))
 }
 
@@ -10113,42 +9587,29 @@ function metaSourceLabel (src) {
 }
 
 function fillMetaCard (box) {
-  const st = S.status || {}
-  const ms = S.metaSources
-  const pm = ms && ms.peerMesh
-  const peers = Number(pm && (pm.peers ?? pm.connectedPeers)) || 0
-  const peerHits = Number(pm && (pm.peerHits ?? pm.hits)) || 0
-  const priv = Boolean(st.privateRouting)
-  const p2pOnly = Boolean(setting('p2pOnlyMetadata') ? sval('p2pOnlyMetadata') : (ms && ms.p2pOnlyMetadata))
-  const seedFull = Boolean(setting('seedFullMetadata') ? sval('seedFullMetadata') : (ms && ms.seedFullMetadata))
-  const autoMirror = Boolean(sval('autoMirrorMetadata'))
-  const list = (ms && ms.sources) || []
-  const p2pNote = envNote('p2pOnlyMetadata') || (priv ? 'Independent of private routing; enable to block clearnet metadata and IntroDB lookups' : '')
-  let mirrorNote = envNote('autoMirrorMetadata')
-  if (priv) mirrorNote = 'Off with private routing'
-  else if (p2pOnly) mirrorNote = 'Off in P2P-only mode'
-  const rows = [
+  const st = S.status || {}, ms = S.metaSources, pm = ms?.peerMesh, priv = Boolean(st.privateRouting)
+  const peers = Number(pm && (pm.peers ?? pm.connectedPeers)) || 0, peerHits = Number(pm && (pm.peerHits ?? pm.hits)) || 0
+  const p2pOnly = Boolean(setting('p2pOnlyMetadata') ? sval('p2pOnlyMetadata') : ms?.p2pOnlyMetadata)
+  const seedFull = Boolean(setting('seedFullMetadata') ? sval('seedFullMetadata') : ms?.seedFullMetadata)
+  const list = ms?.sources || []
+  const metaToggle = (lbl, key, val, reload, opts) => h('div', { style: 'margin-top:8px' }, switchRow(lbl, val, on => saveSettings({ [key]: on }).then(() => {
+    if (reload) { if (S.metaSources) S.metaSources[key] = on; return loadMetaSources(true) }
+  }).catch(err => { renderMetaCard(); throw err }), { ...opts, fk: key }))
+  redrawKeepingFocus(box, [
     h('div', { class: 'meta wrap', style: 'margin:8px 0 10px' }, 'Peer metadata mesh: ' + peers + ' connected peers · ' + peerHits + ' peer hits'),
-    h('div', { style: 'margin-top:8px' }, switchRow('P2P-only metadata', p2pOnly, on => saveSettings({ p2pOnlyMetadata: on }).then(() => { if (S.metaSources) S.metaSources.p2pOnlyMetadata = on; return loadMetaSources(true) }).catch(err => { renderMetaCard(); throw err }), { note: p2pNote, fk: 'p2pOnlyMetadata' })),
-    h('div', { style: 'margin-top:8px' }, switchRow('Seed full metadata catalog', seedFull, on => saveSettings({ seedFullMetadata: on }).then(() => { if (S.metaSources) S.metaSources.seedFullMetadata = on; return loadMetaSources(true) }).catch(err => { renderMetaCard(); throw err }), { note: envNote('seedFullMetadata'), fk: 'seedFullMetadata' })),
-    h('div', { style: 'margin-top:8px' }, switchRow('Auto-mirror library metadata', autoMirror, on => saveSettings({ autoMirrorMetadata: on }).catch(err => { renderMetaCard(); throw err }), { disabled: priv || p2pOnly, note: mirrorNote, fk: 'autoMirrorMetadata' })),
+    metaToggle('P2P-only metadata', 'p2pOnlyMetadata', p2pOnly, true, { note: envNote('p2pOnlyMetadata') || (priv ? 'Independent of private routing; enable to block clearnet metadata and IntroDB lookups' : '') }),
+    metaToggle('Seed full metadata catalog', 'seedFullMetadata', seedFull, true, { note: envNote('seedFullMetadata') }),
+    metaToggle('Auto-mirror library metadata', 'autoMirrorMetadata', Boolean(sval('autoMirrorMetadata')), false, { disabled: priv || p2pOnly, note: priv ? 'Off with private routing' : p2pOnly ? 'Off in P2P-only mode' : envNote('autoMirrorMetadata') }),
     list.length
       ? h('div', { class: 'listedit', style: 'margin-top:12px' }, list.map(src => h('div', { class: 'entry' },
         h('span', null, metaSourceLabel(src), src.writable ? [' ', h('span', { class: 'tag ok' }, 'Yours')] : null),
-        h('button', {
-          class: 'btn quiet',
-          'data-fk': 'meta-rm-' + src.key,
-          onclick: e => act(e.currentTarget, async () => {
-            const r = await api('/v1/meta/sources/' + encodeURIComponent(src.key), { method: 'DELETE' })
-            S.metaSources = { ...(S.metaSources || {}), ...r, sources: r.sources || [] }
-            renderMetaCard()
-            toast('Removed metadata channel')
-            refresh()
-          })
-        }, 'Remove'))))
+        h('button', { class: 'btn quiet', 'data-fk': 'meta-rm-' + src.key, onclick: e => act(e.currentTarget, async () => {
+          const r = await api('/v1/meta/sources/' + encodeURIComponent(src.key), { method: 'DELETE' })
+          S.metaSources = { ...(S.metaSources || {}), ...r, sources: r.sources || [] }
+          renderMetaCard(); toast('Removed metadata channel'); refresh()
+        }) }, 'Remove'))))
       : h('div', { class: 'hint', style: 'margin-top:10px' }, ms ? 'No metadata channels yet. Add a link or use connected peers.' : 'Loading metadata sources…')
-  ]
-  redrawKeepingFocus(box, rows)
+  ])
 }
 
 function renderMetaCard () {

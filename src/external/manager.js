@@ -5,6 +5,7 @@
 //   - Directed PearTube ingestion (`saveToPearTube`: local acquirer or paired home-relay handoff)
 //   - Encrypted Account Sync push/pull (`external:config`)
 import { createHash } from 'node:crypto'
+import { logger } from '#logger'
 import { ID, str } from '../protocol.js'
 import { privateUrlsAllowed } from '../ssrf.js'
 import { createCatalogService } from './catalog.js'
@@ -73,7 +74,9 @@ export function createExternalStreaming({
   const sessions = createStreamSessions({
     onRelease(entry) {
       if (entry?.resolved?.kind === 'torrent' && entry.resolved.sessionId) {
-        Promise.resolve(torrent.releaseSession?.(entry.resolved.sessionId)).catch(() => {})
+        Promise.resolve(torrent.releaseSession?.(entry.resolved.sessionId)).catch((err) => {
+          logger.debug('external torrent releaseSession failed:', err?.message || err)
+        })
       }
       releaseProxiedStreamSession(entry?.resolved)
     }
@@ -115,7 +118,7 @@ export function createExternalStreaming({
     const node = getNode?.()
     if (!node?.accountPut || node.vaultStatus?.()?.locked) return
     await node.accountPut('external:config', store.exportForSync()).catch((err) => {
-      void err
+      logger.debug('external pushConfigToAccountSync failed:', err?.message || err)
     })
   }
 
@@ -123,7 +126,10 @@ export function createExternalStreaming({
     const node = getNode?.()
     if (!node?.accountState) return false
     if (node.vaultStatus?.()?.locked) return false
-    const acc = await node.accountState().catch(() => null)
+    const acc = await node.accountState().catch((err) => {
+      logger.debug('external syncFromAccount failed:', err?.message || err)
+      return null
+    })
     const remote = acc?.externalConfig || acc?.raw?.['external:config']?.value
     if (!remote) return false
     const changed = store.importFromSync(remote)
@@ -257,7 +263,10 @@ export function createExternalStreaming({
     const canFallbackExternal =
       capabilities().ready && !(node?.privateRouting && !store.get().allowExternalOverClearnet)
     if (!req.preferExternal && node && parsed.id) {
-      const localHits = await node.search(parsed.id).catch(() => [])
+      const localHits = await node.search(parsed.id).catch((err) => {
+        logger.debug('external resolvePlay local search failed:', err?.message || err)
+        return []
+      })
       const preferred = await pickPlayableLibraryEntry(node, localHits, canFallbackExternal)
       if (preferred) {
         return formatPlayResponse({
@@ -338,7 +347,10 @@ export function createExternalStreaming({
     const existing = sessions.getPrewarmed(cacheKey)
     if (existing) return { ok: true, id: parsed.id, mode: existing.mode, cached: true }
     if (prewarmInFlight.has(cacheKey)) {
-      const res = await prewarmInFlight.get(cacheKey).catch(() => null)
+      const res = await prewarmInFlight.get(cacheKey).catch((err) => {
+        logger.debug('external prewarm wait failed:', err?.message || err)
+        return null
+      })
       return res
         ? { ok: true, id: parsed.id, mode: res.mode, cached: true }
         : { ok: false, id: parsed.id }
@@ -521,6 +533,7 @@ export function createExternalStreaming({
     },
     browseCatalog: catalog.browse,
     titleDetail: catalog.titleDetail,
-    similarCatalog: catalog.similar
+    similarCatalog: catalog.similar,
+    shelvesCatalog: catalog.shelves
   }
 }

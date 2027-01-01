@@ -747,7 +747,31 @@ export function createApi(state) {
           list: url.searchParams.get('list') || 'top',
           genre: url.searchParams.get('genre') || '',
           query: url.searchParams.get('q') || '',
-          skip: Number(url.searchParams.get('skip')) || 0
+          skip: Number(url.searchParams.get('skip')) || 0,
+          seed: url.searchParams.get('seed') || '',
+          scope: url.searchParams.get('scope') || ''
+        })
+      }
+      if ((req.method === 'GET' || req.method === 'POST') && path === '/v1/catalog/shelves') {
+        if (req.method === 'POST') {
+          return state.external.shelvesCatalog(await body(req))
+        }
+        const excludeParam = url.searchParams.get('exclude') || ''
+        return state.external.shelvesCatalog({
+          surface: url.searchParams.get('surface') || 'home',
+          seed: url.searchParams.get('seed') || '',
+          offset: Number(url.searchParams.get('offset')) || 0,
+          limit: Number(url.searchParams.get('limit')) || 5,
+          shelfId: url.searchParams.get('shelfId') || '',
+          skip: Number(url.searchParams.get('skip')) || 0,
+          itemLimit: Number(url.searchParams.get('itemLimit')) || 60,
+          type: url.searchParams.get('type') || '',
+          list: url.searchParams.get('list') || 'top',
+          genre: url.searchParams.get('genre') || '',
+          title: url.searchParams.get('title') || '',
+          seedImdb: url.searchParams.get('seedImdb') || '',
+          exclude: excludeParam ? excludeParam.split(',').filter(Boolean) : [],
+          specsOnly: url.searchParams.get('specsOnly') === '1'
         })
       }
       const titleMatch = path.match(/^\/v1\/catalog\/title\/([^/]+)$/)
@@ -763,10 +787,15 @@ export function createApi(state) {
       }
       const similarMatch = path.match(/^\/v1\/catalog\/similar\/([^/]+)$/)
       if (similarMatch && req.method === 'GET') {
+        const genresParam = url.searchParams.get('genres') || ''
         return state.external.similarCatalog(decodeURIComponent(similarMatch[1]), {
           type: url.searchParams.get('type') || '',
           skip: Number(url.searchParams.get('skip')) || 0,
-          limit: Number(url.searchParams.get('limit')) || 24
+          limit: Number(url.searchParams.get('limit')) || 24,
+          genres: genresParam ? genresParam.split(',').filter(Boolean) : [],
+          title: url.searchParams.get('title') || '',
+          year: url.searchParams.get('year') ? Number(url.searchParams.get('year')) : null,
+          seed: url.searchParams.get('seed') || ''
         })
       }
     }

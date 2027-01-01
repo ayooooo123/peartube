@@ -1,9 +1,12 @@
 // Unified movie & series catalog discovery and metadata details.
 // Checks PearTube P2P metadata mesh (`node.meta`) first, then Cinemeta (zero-key default)
 // and optional TMDB enrichment, strictly honoring `p2pOnlyMetadata` and `privateRouting`.
+import { logger } from '#logger'
 import { CINEMETA_URL } from '../art.js'
 import { httpFetch, httpJson } from './http-client.js'
 import { createSimilarEngine } from './similar.js'
+import { shuffleForSession } from './shelves.js'
+import { createShelvesService } from './shelves-service.js'
 
 const CATALOG_TTL_MS = 10 * 60_000
 const CATALOG_PAGE_SIZE = 60
@@ -43,7 +46,8 @@ function mapWireEpisodes(items) {
       title: String(it?.label || `Episode ${episode}`),
       overview: '',
       released: '',
-      thumbnail: ''
+      thumbnail: '',
+      rating: ''
     })
   }
   out.sort((a, b) => a.season - b.season || a.episode - b.episode)
@@ -96,11 +100,35 @@ function normalizeEpisodes(videos) {
       title: String(v?.name || v?.title || `Episode ${episode}`),
       overview: String(v?.overview || v?.description || '').slice(0, 600),
       released: String(v?.released || ''),
-      thumbnail: typeof v?.thumbnail === 'string' ? v.thumbnail : ''
+      thumbnail: typeof v?.thumbnail === 'string' ? v.thumbnail : '',
+      rating: v?.rating || v?.imdbRating ? String(v.rating ?? v.imdbRating) : ''
     })
   }
   out.sort((a, b) => a.season - b.season || a.episode - b.episode)
   return out
+}
+
+function normalizeStringList(raw, cap = 8) {
+  let list = []
+  if (Array.isArray(raw)) list = raw
+  else if (typeof raw === 'string') list = raw.split(',')
+  return list
+    .map((v) => String(v || '').trim())
+    .filter(Boolean)
+    .slice(0, cap)
+}
+
+const normalizeTrailers = (raw) =>
+  Array.isArray(raw)
+    ? raw
+        .map((tr) => (typeof tr === 'string' ? tr.trim() : String(tr?.source || '').trim()))
+        .filter(Boolean)
+        .slice(0, 8)
+    : []
+
+const logCatch = (label, fallback) => (err) => {
+  logger.debug(`${label}:`, err?.message || err)
+  return fallback
 }
 
 function libraryIndex(entries) {
@@ -153,7 +181,7 @@ export function createCatalogService({
         genres: Array.isArray(item.genres) ? item.genres : []
       })
     } catch (err) {
-      void err
+      logger.debug('catalog writeThroughCard failed:', err?.message || err)
     }
   }
 
@@ -178,7 +206,7 @@ export function createCatalogService({
         }
       })
     } catch (err) {
-      void err
+      logger.debug('catalog writeThroughTitle failed:', err?.message || err)
     }
   }
 
@@ -222,14 +250,14 @@ export function createCatalogService({
           })
         })
         .catch((err) => {
-          void err
+          logger.debug('catalog art write-through failed:', err?.message || err)
         })
     }
   }
 
   async function annotate(items) {
     const node = getNode?.()
-    const entries = node ? await node.search(null).catch(() => []) : []
+    const entries = node ? await node.search(null).catch(logCatch('catalog annotate search', [])) : []
     const idx = libraryIndex(entries)
     return items.map((item) => {
       const hit = idx.get(item.imdbId)
@@ -242,8 +270,23 @@ export function createCatalogService({
     })
   }
 
-  async function browse({ type = 'movie', list = 'top', genre = '', query = '', skip = 0 } = {}) {
+  async function browse({
+    type = 'movie',
+    list = 'top',
+    genre = '',
+    query = '',
+    skip = 0,
+    seed = '',
+    scope = ''
+  } = {}) {
     const mediaType = type === 'series' ? 'series' : 'movie'
+    const catalogId = list === 'popular' ? 'top' : list || 'top'
+    const applySeed = (items) => {
+      if (!seed && seed !== 0) return items
+      const scopeKey =
+        String(scope || '').trim() || `${mediaType}:${catalogId}:${genre}:${query}:skip:${skip}`
+      return shuffleForSession(items, seed, scopeKey)
+    }
     // Check the current policy before reading results cached while clearnet was allowed.
     const base = clearnetBase()
     if (!base) {
@@ -275,14 +318,14 @@ export function createCatalogService({
         if (item) items.push(item)
         if (items.length === CATALOG_PAGE_SIZE) break
       }
-      return { items: items.length ? await annotate(items) : [], source: 'p2p' }
+      const annotated = items.length ? await annotate(items) : []
+      return { items: applySeed(annotated), source: 'p2p' }
     }
 
-    const catalogId = list === 'popular' ? 'top' : list || 'top'
     const key = `${mediaType}:${catalogId}:${genre}:${query}:${skip}`
     const cached = catalogCache.get(key)
     if (cached && Date.now() - cached.at < CATALOG_TTL_MS) {
-      return { items: await annotate(cached.items), source: cached.source }
+      return { items: applySeed(await annotate(cached.items)), source: cached.source }
     }
 
     const extra = []
@@ -305,7 +348,7 @@ export function createCatalogService({
     if (node?.meta?.cacheLocal) {
       for (const item of items) writeThroughCard(node, item)
     }
-    return { items: await annotate(items), source: 'cinemeta' }
+    return { items: applySeed(await annotate(items)), source: 'cinemeta' }
   }
 
   async function titleDetail(rawId, { type = '' } = {}) {
@@ -315,7 +358,7 @@ export function createCatalogService({
       .trim()
     if (!IMDB_RE.test(imdbId)) throw Object.assign(new Error('Invalid IMDb id'), { status: 400 })
     const node = getNode?.()
-    const entries = node ? await node.search(null).catch(() => []) : []
+    const entries = node ? await node.search(null).catch(logCatch('catalog titleDetail search', [])) : []
     const idx = libraryIndex(entries)
     const libHit = idx.get(imdbId)
 
@@ -325,8 +368,8 @@ export function createCatalogService({
     let p2pDetail = null
     if (node?.meta?.getDetail || node?.meta?.getCard) {
       const [card, detail] = await Promise.all([
-        node.meta.getCard?.(`imdb:${imdbId}`).catch(() => null),
-        node.meta.getDetail?.(`imdb:${imdbId}`).catch(() => null)
+        node.meta.getCard?.(`imdb:${imdbId}`).catch(logCatch('catalog getCard', null)),
+        node.meta.getDetail?.(`imdb:${imdbId}`).catch(logCatch('catalog getDetail', null))
       ])
       p2pCard = card
       p2pDetail = detail
@@ -347,6 +390,12 @@ export function createCatalogService({
           description: detail?.synopsis || card?.subtitle || '',
           cast: Array.isArray(detail?.cast) ? detail.cast : [],
           director: Array.isArray(detail?.directors) ? detail.directors : [],
+          writer: [],
+          awards: '',
+          country: '',
+          status: '',
+          releaseInfo: card?.year ? String(card.year) : '',
+          trailers: [],
           poster: card?.posterHash ? `/v1/art/${card.posterHash}` : `/v1/poster/${imdbId}`,
           backdrop: backdropHash ? `/v1/art/${backdropHash}` : `/v1/backdrop/${imdbId}`,
           episodes: mapWireEpisodes(detail?.items)
@@ -410,7 +459,13 @@ export function createCatalogService({
         const enriched = {
           ...normalized,
           cast: Array.isArray(m.cast) ? m.cast.slice(0, 12) : [],
-          director: Array.isArray(m.director) ? m.director.slice(0, 4) : [],
+          director: normalizeStringList(m.director, 4),
+          writer: normalizeStringList(m.writer, 8),
+          awards: typeof m.awards === 'string' ? m.awards.trim() : '',
+          country: typeof m.country === 'string' ? m.country.trim() : '',
+          status: typeof m.status === 'string' ? m.status.trim() : '',
+          releaseInfo: m.releaseInfo != null ? String(m.releaseInfo).trim() : '',
+          trailers: normalizeTrailers(m.trailers),
           episodes: normalizeEpisodes(m.videos)
         }
         writeThroughTitle(node, enriched)
@@ -456,11 +511,14 @@ export function createCatalogService({
     }
   }
 
-  async function similar(rawId, opts = {}) {
-    const res = await similarEngine.similar(rawId, opts)
-    const items = Array.isArray(res.items) && res.items.length ? await annotate(res.items) : []
-    return { ...res, items }
-  }
+  const { similar, shelves } = createShelvesService({
+    getNode,
+    isClearnetBlocked,
+    browse,
+    similarEngine,
+    annotate,
+    normalizeCatalogItem
+  })
 
-  return { browse, titleDetail, similar }
+  return { browse, titleDetail, similar, shelves }
 }

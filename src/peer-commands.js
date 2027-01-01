@@ -224,15 +224,32 @@ function buildHandlers(getState, { ensureHttpBridge = null, notify = null } = {}
         list: params.list || 'top',
         genre: params.genre || '',
         query: params.query ?? params.q ?? '',
-        skip: Number(params.skip) || 0
+        skip: Number(params.skip) || 0,
+        seed: params.seed ?? '',
+        scope: params.scope || ''
       }),
+    'catalog.shelves': async (params = {}) =>
+      requireFeature(S().external, 'Catalog').shelvesCatalog(params || {}),
     'catalog.title': async ({ id, type = '' } = {}) =>
       requireFeature(S().external, 'Catalog').titleDetail(id, { type }),
-    'catalog.similar': async ({ id, type = '', skip = 0, limit = 24 } = {}) =>
+    'catalog.similar': async ({
+      id,
+      type = '',
+      skip = 0,
+      limit = 24,
+      genres = [],
+      title = '',
+      year = null,
+      seed = ''
+    } = {}) =>
       requireFeature(S().external, 'Catalog').similarCatalog(id, {
         type,
         skip: Number(skip) || 0,
-        limit: Number(limit) || 24
+        limit: Number(limit) || 24,
+        genres,
+        title,
+        year,
+        seed
       }),
 
     // P2P Metadata

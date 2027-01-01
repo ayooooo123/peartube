@@ -219,18 +219,12 @@ function scoreGenreAlignment(seedProfile, candGenreSet, inter) {
   return score
 }
 
-function scoreFranchiseLineage(
-  seedProfile,
-  candTitle,
-  hasCreatorOrCast,
-  countryMatch,
-  primaryGenreMatch
-) {
-  const candTitleNorm = normTitle(candTitle)
+function matchFranchiseKind(seedProfile, candidateTitle) {
+  const candTitleNorm = normTitle(candidateTitle)
   const candNoArticle = candTitleNorm.replace(/^(the|a|an)\s+/, '').trim()
   const fr = seedProfile.franchise
   if (fr.fullNorm && (candTitleNorm === fr.fullNorm || candNoArticle === fr.fullNoArticle)) {
-    return 24
+    return 'exact'
   }
   if (
     fr.fullNoArticle.length >= 4 &&
@@ -238,16 +232,36 @@ function scoreFranchiseLineage(
     (candTitleNorm.startsWith(`${fr.fullNorm} `) ||
       candNoArticle.startsWith(`${fr.fullNoArticle} `))
   ) {
-    return 24
+    return 'prefix'
   }
   if (
     fr.hasSubtitle &&
     fr.rootNorm.length >= 4 &&
     new RegExp(`\\b${escapeRegExp(fr.rootNorm)}\\b`).test(candTitleNorm)
   ) {
+    return 'root'
+  }
+  return null
+}
+
+function scoreFranchiseLineage(
+  seedProfile,
+  candTitle,
+  hasCreatorOrCast,
+  countryMatch,
+  primaryGenreMatch
+) {
+  const kind = matchFranchiseKind(seedProfile, candTitle)
+  if (kind === 'exact' || kind === 'prefix') return 24
+  if (kind === 'root') {
     if (hasCreatorOrCast) return 24
-    if (countryMatch !== false && primaryGenreMatch && !GENERIC_SINGLE_TITLES.has(fr.rootNorm))
+    if (
+      countryMatch !== false &&
+      primaryGenreMatch &&
+      !GENERIC_SINGLE_TITLES.has(seedProfile.franchise.rootNorm)
+    ) {
       return 18
+    }
   }
   return 0
 }
@@ -419,29 +433,9 @@ export function scoreSimilarCandidate(seedProfile, candidateMeta, ctx = {}) {
 }
 
 function isFranchiseMatch(seedProfile, candidateMeta) {
-  const candTitleNorm = normTitle(candidateMeta?.name || candidateMeta?.title || '')
-  const candNoArticle = candTitleNorm.replace(/^(the|a|an)\s+/, '').trim()
-  const fr = seedProfile.franchise
-  if (fr.fullNorm && (candTitleNorm === fr.fullNorm || candNoArticle === fr.fullNoArticle)) {
-    return true
-  }
-  if (
-    fr.fullNoArticle.length >= 4 &&
-    !GENERIC_SINGLE_TITLES.has(fr.fullNoArticle) &&
-    (candTitleNorm.startsWith(`${fr.fullNorm} `) ||
-      candNoArticle.startsWith(`${fr.fullNoArticle} `))
-  ) {
-    return true
-  }
-  if (
-    fr.hasSubtitle &&
-    fr.rootNorm.length >= 4 &&
-    !GENERIC_SINGLE_TITLES.has(fr.rootNorm) &&
-    new RegExp(`\\b${escapeRegExp(fr.rootNorm)}\\b`).test(candTitleNorm)
-  ) {
-    return true
-  }
-  return false
+  const kind = matchFranchiseKind(seedProfile, candidateMeta?.name || candidateMeta?.title || '')
+  if (kind === 'exact' || kind === 'prefix') return true
+  return kind === 'root' && !GENERIC_SINGLE_TITLES.has(seedProfile.franchise.rootNorm)
 }
 
 export function rankSimilarCandidates(seed, candidates, ctx = {}) {

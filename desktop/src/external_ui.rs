@@ -22,10 +22,8 @@ use crate::app::{
 };
 use crate::catalog::{monogram, plural};
 use crate::catalog_shelves::{
-    ShelfData, ShelfSpec, build_recommendation_shelves, collect_sibling_keys, discover_genres,
-    discover_movie_shelf_specs, discover_series_shelf_specs, home_shelf_specs, merge_page_items,
-    normalize_imdb_key, rank_similar_titles, recompute_surface_dedup, shuffle_for_session,
-    similar_query_specs, watched_imdb_set,
+    CatalogShelvesRequest, ShelfData, ShelfSpec, collect_sibling_keys, discover_genres,
+    merge_page_items, normalize_imdb_key, recompute_surface_dedup, watched_imdb_set,
 };
 use crate::external_api::{
     CatalogBrowseItem, CatalogEpisode, CatalogTitleDetail, ExternalCandidate,
@@ -111,14 +109,17 @@ pub struct ExternalCatalogState {
     pub home_shelves_loaded: bool,
     pub home_shelves_loading: bool,
     pub home_shelves_next_idx: usize,
+    pub home_shelves_total: Option<usize>,
     pub movie_shelves: Vec<ShelfData>,
     pub movie_shelves_loaded: bool,
     pub movie_shelves_loading: bool,
     pub movie_shelves_next_idx: usize,
+    pub movie_shelves_total: Option<usize>,
     pub series_shelves: Vec<ShelfData>,
     pub series_shelves_loaded: bool,
     pub series_shelves_loading: bool,
     pub series_shelves_next_idx: usize,
+    pub series_shelves_total: Option<usize>,
     pub because_you_watched_shelves: Vec<ShelfData>,
     pub recommendations_sig: String,
     pub recommendations_loading: bool,
@@ -175,14 +176,17 @@ impl Default for ExternalCatalogState {
             home_shelves_loaded: false,
             home_shelves_loading: false,
             home_shelves_next_idx: 0,
+            home_shelves_total: None,
             movie_shelves: Vec::new(),
             movie_shelves_loaded: false,
             movie_shelves_loading: false,
             movie_shelves_next_idx: 0,
+            movie_shelves_total: None,
             series_shelves: Vec::new(),
             series_shelves_loaded: false,
             series_shelves_loading: false,
             series_shelves_next_idx: 0,
+            series_shelves_total: None,
             because_you_watched_shelves: Vec::new(),
             recommendations_sig: String::new(),
             recommendations_loading: false,
@@ -688,17 +692,14 @@ fn append_catalog_page(
     items: &mut Vec<CatalogBrowseItem>,
     next_skip: &mut u32,
     has_more: &mut bool,
-    mut incoming: Vec<CatalogBrowseItem>,
+    incoming: Vec<CatalogBrowseItem>,
     excluded: &HashSet<String>,
-    shuffle_scope: Option<(u64, &str)>,
+    explicit_next_skip: Option<u32>,
 ) -> Vec<(String, String)> {
     let incoming_len = incoming.len() as u32;
-    if incoming_len == 0 {
+    if incoming_len == 0 && explicit_next_skip.is_none_or(|s| s <= *next_skip) {
         *has_more = false;
         return Vec::new();
-    }
-    if let Some((seed, scope)) = shuffle_scope {
-        shuffle_for_session(&mut incoming, seed, scope);
     }
     let before = items.len();
     let merged = merge_page_items(items, &incoming, excluded);
@@ -708,7 +709,7 @@ fn append_catalog_page(
         .map(|it| (it.imdb_id.clone(), it.poster.clone()))
         .collect();
     *items = merged;
-    *next_skip = next_skip.saturating_add(incoming_len);
+    *next_skip = explicit_next_skip.unwrap_or_else(|| next_skip.saturating_add(incoming_len));
     if added == 0 && incoming_len < 10 {
         *has_more = false;
     }
@@ -827,63 +828,43 @@ fn fetch_and_rank_similar_titles(
     client: &crate::api::ApiClient,
     input: SimilarFetchInput,
 ) -> Vec<CatalogBrowseItem> {
-    if let Some(code) = normalize_imdb_code(&input.imdb_id)
-        && let Ok(reply) = client.catalog_similar(&code, Some(&input.media_type), 0, 18)
-        && !reply.items.is_empty()
+    if let Ok(reply) = client.catalog_similar_with_hints(
+        &input.imdb_id,
+        Some(&input.media_type),
+        0,
+        18,
+        &input.genres,
+        &input.title,
+        input.year,
+        Some(input.session_seed),
+    ) && !reply.items.is_empty()
     {
         return reply.items;
     }
 
-    let mut resolved_genres = input.genres;
-    let mut resolved_year = input.year;
-    let mut resolved_title = input.title;
-
-    if resolved_genres.is_empty()
+    if input.genres.is_empty()
         && let Some(code) = normalize_imdb_code(&input.imdb_id)
         && let Ok(det) = client.catalog_title(&code, Some(&input.media_type))
+        && !det.genres.is_empty()
+        && let Ok(reply) = client.catalog_similar_with_hints(
+            &code,
+            Some(&input.media_type),
+            0,
+            18,
+            &det.genres,
+            if input.title.trim().is_empty() {
+                &det.title
+            } else {
+                &input.title
+            },
+            input.year.or(det.year),
+            Some(input.session_seed),
+        )
     {
-        resolved_genres = det.genres;
-        if resolved_year.is_none() {
-            resolved_year = det.year;
-        }
-        if resolved_title.trim().is_empty() {
-            resolved_title = det.title;
-        }
+        return reply.items;
     }
 
-    let queries = similar_query_specs(&input.media_type, &resolved_genres);
-    let candidates: Vec<CatalogBrowseItem> = std::thread::scope(|scope| {
-        let handles: Vec<_> = queries
-            .iter()
-            .map(|q| {
-                scope.spawn(move || {
-                    let genre_opt = (!q.genre.is_empty()).then_some(q.genre.as_str());
-                    client
-                        .catalog_browse_with_genre(&q.media_type, &q.list, genre_opt, None, 0)
-                        .map(|r| r.items)
-                        .unwrap_or_default()
-                })
-            })
-            .collect();
-        let mut all = Vec::new();
-        for handle in handles {
-            if let Ok(items) = handle.join() {
-                all.extend(items);
-            }
-        }
-        all
-    });
-
-    rank_similar_titles(
-        &input.imdb_id,
-        &resolved_title,
-        &input.media_type,
-        &resolved_genres,
-        resolved_year,
-        &candidates,
-        input.session_seed,
-        18,
-    )
+    Vec::new()
 }
 
 impl PearTube {
@@ -1063,32 +1044,47 @@ impl PearTube {
         }
     }
 
-    fn fetch_shelf_spec_batch(
-        specs: &[ShelfSpec],
-        client: &crate::api::ApiClient,
-    ) -> Vec<(String, Result<crate::external_api::CatalogBrowseResult, String>)> {
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = specs
-                .iter()
-                .map(|spec| {
-                    let spec = spec.clone();
-                    let c = client.clone();
-                    scope.spawn(move || {
-                        let genre = (!spec.genre.is_empty()).then_some(spec.genre.as_str());
-                        let res = if !spec.seed_imdb.is_empty() {
-                            match c.catalog_similar(&spec.seed_imdb, Some(&spec.media_type), 0, 24) {
-                                Ok(reply) if !reply.items.is_empty() || genre.is_none() => Ok(reply),
-                                _ => c.catalog_browse_with_genre(&spec.media_type, &spec.list, genre, None, 0),
-                            }
-                        } else {
-                            c.catalog_browse_with_genre(&spec.media_type, &spec.list, genre, None, 0)
-                        };
-                        (spec.id, res)
-                    })
-                })
-                .collect();
-            handles.into_iter().filter_map(|h| h.join().ok()).collect()
-        })
+    fn surface_api_name(surface: ShelfSurface) -> &'static str {
+        match surface {
+            ShelfSurface::Home => "home",
+            ShelfSurface::Movies => "movies",
+            ShelfSurface::Series => "series",
+            ShelfSurface::Recommendations => "recommendations",
+        }
+    }
+
+    fn collect_surface_exclude_list(&self, surface: ShelfSurface) -> Vec<String> {
+        let mut excluded: HashSet<String> = match surface {
+            ShelfSurface::Recommendations => watched_imdb_set(&self.recent_watched_titles(32)),
+            ShelfSurface::Movies => self.collect_rec_visible_keys(Some("movie")),
+            ShelfSurface::Series => self.collect_rec_visible_keys(Some("series")),
+            ShelfSurface::Home => self.collect_rec_visible_keys(None),
+        };
+        if let Some(h) = self.active_home_hero_imdb() {
+            excluded.insert(h);
+        }
+        if let Some(h) = self.active_watch_hero_imdb(&WatchKind::All) {
+            excluded.insert(h);
+        }
+        if surface == ShelfSurface::Movies
+            && let Some(h) = self.active_watch_hero_imdb(&WatchKind::Movies)
+        {
+            excluded.insert(h);
+        }
+        if surface == ShelfSurface::Series
+            && let Some(h) = self.active_watch_hero_imdb(&WatchKind::Series)
+        {
+            excluded.insert(h);
+        }
+        for shelf in self.external_catalog.shelves(surface) {
+            for item in &shelf.visible_items {
+                let k = normalize_imdb_key(item);
+                if !k.is_empty() {
+                    excluded.insert(k);
+                }
+            }
+        }
+        excluded.into_iter().collect()
     }
 
     pub fn ensure_recommendation_shelves(&mut self, cx: &mut Context<Self>) {
@@ -1096,8 +1092,11 @@ impl PearTube {
             return;
         }
         let recent = self.recent_watched_titles(16);
-        let specs = build_recommendation_shelves(&recent, None, 3);
-        if specs.is_empty() {
+        let eligible: Vec<_> = recent
+            .iter()
+            .filter(|w| !w.title.trim().is_empty() && !w.genres.is_empty())
+            .collect();
+        if eligible.is_empty() {
             if !self.external_catalog.because_you_watched_shelves.is_empty() {
                 self.external_catalog.because_you_watched_shelves.clear();
                 self.external_catalog.recommendations_sig.clear();
@@ -1106,9 +1105,17 @@ impl PearTube {
             }
             return;
         }
-        let sig = specs
+        let sig = eligible
             .iter()
-            .map(|s| format!("{}:{}:{}:{}", s.id, s.seed_imdb, s.title, s.genre))
+            .map(|w| {
+                format!(
+                    "{}:{}:{}:{}",
+                    w.imdb_id,
+                    w.media_type,
+                    w.title,
+                    w.genres.first().map(String::as_str).unwrap_or("")
+                )
+            })
             .collect::<Vec<_>>()
             .join("|");
         if self.external_catalog.recommendations_sig == sig {
@@ -1118,26 +1125,26 @@ impl PearTube {
         let Some(client) = self.api_client() else {
             return;
         };
+        let session_seed = self.external_catalog.shelf_session_seed;
+        let exclude = self.collect_surface_exclude_list(ShelfSurface::Recommendations);
         self.external_catalog.recommendations_sig = sig.clone();
         self.external_catalog.recommendations_loading = true;
-        self.external_catalog
-            .ensure_scroll_handles(ShelfSurface::Recommendations, &specs);
-        self.external_catalog.because_you_watched_shelves = specs
-            .iter()
-            .cloned()
-            .map(|spec| {
-                let mut d = ShelfData::from_spec(spec);
-                d.loading = true;
-                d
-            })
-            .collect();
         cx.notify();
 
+        let req = CatalogShelvesRequest {
+            surface: Some("recommendations".into()),
+            seed: Some(session_seed.to_string()),
+            offset: Some(0),
+            limit: Some(3),
+            item_limit: Some(24),
+            exclude,
+            watched: recent,
+            max_recommendations: Some(3),
+            ..Default::default()
+        };
         cx.spawn(async move |this, cx| {
-            let batch_specs = specs;
-            let fetched = run_blocking(move || Self::fetch_shelf_spec_batch(&batch_specs, &client)).await;
-
-            let Ok(results) = fetched else {
+            let fetched = run_blocking(move || client.catalog_shelves(&req)).await;
+            let Ok(res) = fetched else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
@@ -1145,43 +1152,26 @@ impl PearTube {
                     return;
                 }
                 this.external_catalog.recommendations_loading = false;
-                let session_seed = this.external_catalog.shelf_session_seed;
-                for (id, res) in results {
-                    if let Some(shelf) = this
+                if let Ok(reply) = res {
+                    let shelves: Vec<ShelfData> = reply
+                        .shelves
+                        .into_iter()
+                        .map(ShelfData::from_engine_shelf)
+                        .collect();
+                    let specs: Vec<ShelfSpec> = shelves.iter().map(|s| s.spec.clone()).collect();
+                    this.external_catalog
+                        .ensure_scroll_handles(ShelfSurface::Recommendations, &specs);
+                    this.external_catalog.because_you_watched_shelves = shelves;
+                    this.recompute_all_surface_dedups();
+                    let posters: Vec<(String, String)> = this
                         .external_catalog
                         .because_you_watched_shelves
-                        .iter_mut()
-                        .find(|s| s.spec.id == id)
-                    {
-                        shelf.loading = false;
-                        match res {
-                            Ok(mut reply) => {
-                                if shelf.spec.seed_imdb.is_empty() {
-                                    let scope = format!("{}:p0", shelf.spec.id);
-                                    shuffle_for_session(&mut reply.items, session_seed, &scope);
-                                }
-                                let n = reply.items.len() as u32;
-                                shelf.next_skip = n;
-                                shelf.has_more = n > 0;
-                                shelf.raw_items = reply.items;
-                                shelf.error = reply.error;
-                            }
-                            Err(err) => {
-                                shelf.has_more = false;
-                                shelf.error = Some(err);
-                            }
-                        }
-                    }
+                        .iter()
+                        .flat_map(|s| s.visible_items.iter().take(14))
+                        .map(|it| (it.imdb_id.clone(), it.poster.clone()))
+                        .collect();
+                    this.prefetch_catalog_item_posters(&posters, cx);
                 }
-                this.recompute_all_surface_dedups();
-                let posters: Vec<(String, String)> = this
-                    .external_catalog
-                    .because_you_watched_shelves
-                    .iter()
-                    .flat_map(|s| s.visible_items.iter().take(14))
-                    .map(|it| (it.imdb_id.clone(), it.poster.clone()))
-                    .collect();
-                this.prefetch_catalog_item_posters(&posters, cx);
                 cx.notify();
             });
         })
@@ -1281,39 +1271,60 @@ impl PearTube {
         }
     }
 
-    fn apply_wave_results(
+    fn surface_total(&self, surface: ShelfSurface) -> Option<usize> {
+        match surface {
+            ShelfSurface::Home => self.external_catalog.home_shelves_total,
+            ShelfSurface::Movies => self.external_catalog.movie_shelves_total,
+            ShelfSurface::Series => self.external_catalog.series_shelves_total,
+            ShelfSurface::Recommendations => Some(0),
+        }
+    }
+
+    fn set_surface_total(&mut self, surface: ShelfSurface, total: Option<usize>) {
+        match surface {
+            ShelfSurface::Home => self.external_catalog.home_shelves_total = total,
+            ShelfSurface::Movies => self.external_catalog.movie_shelves_total = total,
+            ShelfSurface::Series => self.external_catalog.series_shelves_total = total,
+            ShelfSurface::Recommendations => {}
+        }
+    }
+
+    fn apply_engine_wave_results(
         &mut self,
         surface: ShelfSurface,
-        results: Vec<(String, Result<crate::external_api::CatalogBrowseResult, String>)>,
+        reply: crate::catalog_shelves::CatalogShelvesResponse,
         wave_idx: usize,
         cx: &mut Context<Self>,
-    ) {
-        let mut wave_ids: Vec<String> = Vec::with_capacity(results.len());
-        let session_seed = self.external_catalog.shelf_session_seed;
+    ) -> bool {
+        let mut wave_ids: Vec<String> = Vec::with_capacity(reply.shelves.len());
+        let any_ok = reply.shelves.iter().any(|s| !s.items.is_empty());
+        let new_shelves: Vec<ShelfData> = reply
+            .shelves
+            .into_iter()
+            .map(ShelfData::from_engine_shelf)
+            .collect();
+        let new_specs: Vec<ShelfSpec> = new_shelves.iter().map(|s| s.spec.clone()).collect();
+        self.external_catalog
+            .ensure_scroll_handles(surface, &new_specs);
         {
             let shelves = self.external_catalog.shelves_mut(surface);
-            for (id, res) in results {
-                wave_ids.push(id.clone());
-                if let Some(shelf) = shelves.iter_mut().find(|s| s.spec.id == id) {
-                    shelf.loading = false;
-                    match res {
-                        Ok(mut reply) => {
-                            let scope = format!("{}:p0", shelf.spec.id);
-                            shuffle_for_session(&mut reply.items, session_seed, &scope);
-                            let n = reply.items.len() as u32;
-                            shelf.next_skip = n;
-                            shelf.has_more = n > 0;
-                            shelf.raw_items = reply.items;
-                            shelf.error = reply.error;
-                        }
-                        Err(err) => {
-                            shelf.has_more = false;
-                            shelf.error = Some(err);
-                        }
-                    }
+            for shelf in new_shelves {
+                wave_ids.push(shelf.spec.id.clone());
+                if let Some(existing) = shelves.iter_mut().find(|s| s.spec.id == shelf.spec.id) {
+                    *existing = shelf;
+                } else {
+                    shelves.push(shelf);
                 }
             }
         }
+        let next_idx = if reply.has_more_shelves {
+            self.external_catalog.shelves(surface).len()
+        } else {
+            reply.total_shelves
+        };
+        self.set_surface_total(surface, Some(reply.total_shelves));
+        self.set_surface_next_idx(surface, next_idx);
+
         if surface == ShelfSurface::Home && wave_idx == 0 {
             self.sync_home_hero_cache_from_shelves(cx);
         }
@@ -1329,6 +1340,7 @@ impl PearTube {
             .collect();
         self.prefetch_catalog_item_posters(&posters, cx);
         cx.notify();
+        any_ok
     }
 
     pub fn ensure_surface_shelves(&mut self, surface: ShelfSurface, cx: &mut Context<Self>) {
@@ -1339,24 +1351,17 @@ impl PearTube {
         if loaded || loading {
             return;
         }
-        if self.api_client().is_none() {
+        if self.api_client().is_none() || surface == ShelfSurface::Recommendations {
             return;
         }
-        let specs = match surface {
-            ShelfSurface::Home => home_shelf_specs(),
-            ShelfSurface::Movies => discover_movie_shelf_specs(),
-            ShelfSurface::Series => discover_series_shelf_specs(),
-            ShelfSurface::Recommendations => return,
-        };
-        self.external_catalog.ensure_scroll_handles(surface, &specs);
-        let initial: Vec<ShelfData> = specs.into_iter().map(ShelfData::from_spec).collect();
-        *self.external_catalog.shelves_mut(surface) = initial;
+        self.external_catalog.shelves_mut(surface).clear();
         self.set_surface_next_idx(surface, 0);
+        self.set_surface_total(surface, None);
         self.load_next_shelf_wave(surface, cx);
     }
 
-    /// Progressively loads one small wave of curated shelves (2 on initial boot, 3 on scroll)
-    /// so idle RAM & MetalAtlas GPU textures stay lean until the user scrolls deeper.
+    /// Progressively loads one wave of curated shelves from `/v1/catalog/shelves`
+    /// (4 on initial boot, remaining on Wave 1) so idle RAM & MetalAtlas GPU textures stay lean.
     pub fn load_next_shelf_wave(&mut self, surface: ShelfSurface, cx: &mut Context<Self>) {
         if self.is_p2p_only_metadata() || surface == ShelfSurface::Recommendations {
             return;
@@ -1366,48 +1371,49 @@ impl PearTube {
             return;
         }
         let start = self.surface_next_idx(surface);
-        let total = self.external_catalog.shelves(surface).len();
-        if start >= total {
+        if let Some(total) = self.surface_total(surface)
+            && start >= total
+        {
             return;
         }
         let Some(client) = self.api_client() else {
             return;
         };
-        // Wave 0 loads the top 4 shelves immediately for fast first paint; Wave 1 loads all
-        // remaining shelves right after so dedup stabilizes once and never shuffles cards on scroll.
-        let wave_size = if start == 0 { 4 } else { total.saturating_sub(start) };
-        let end = (start + wave_size).min(total);
-        let wave_idx = if start == 0 { 0 } else { 1 };
-        let wave: Vec<ShelfSpec> = {
-            let shelves = self.external_catalog.shelves_mut(surface);
-            for s in &mut shelves[start..end] {
-                s.loading = true;
-            }
-            shelves[start..end].iter().map(|s| s.spec.clone()).collect()
+        let wave_size = if start == 0 {
+            4
+        } else {
+            self.surface_total(surface)
+                .map(|t| t.saturating_sub(start).clamp(1, 20))
+                .unwrap_or(16)
         };
-        self.set_surface_next_idx(surface, end);
+        let wave_idx = if start == 0 { 0 } else { 1 };
         let already_loaded = start > 0;
+        let session_seed = self.external_catalog.shelf_session_seed;
+        let exclude = self.collect_surface_exclude_list(surface);
         self.set_surface_flags(surface, already_loaded, true);
         cx.notify();
 
+        let req = CatalogShelvesRequest {
+            surface: Some(Self::surface_api_name(surface).into()),
+            seed: Some(session_seed.to_string()),
+            offset: Some(start),
+            limit: Some(wave_size),
+            exclude,
+            ..Default::default()
+        };
         cx.spawn(async move |this, cx| {
-            let c_wave = client.clone();
-            let wave_res = run_blocking(move || Self::fetch_shelf_spec_batch(&wave, &c_wave)).await;
+            let wave_res = run_blocking(move || client.catalog_shelves(&req)).await;
 
             let _ = this.update(cx, |this, cx| {
                 let any_ok = match wave_res {
-                    Ok(results) => {
-                        let ok = results.iter().any(|(_, r)| r.as_ref().is_ok_and(|b| !b.items.is_empty()));
-                        this.apply_wave_results(surface, results, wave_idx, cx);
-                        ok
-                    }
-                    Err(_) => false,
+                    Ok(Ok(reply)) => this.apply_engine_wave_results(surface, reply, wave_idx, cx),
+                    _ => false,
                 };
                 this.set_surface_flags(surface, already_loaded || any_ok, false);
                 cx.notify();
-                // Proactively preload the next shelf wave in the background after a short yield
-                // so scrolling down hits populated shelves with zero empty gaps or spinners.
-                if this.surface_next_idx(surface) < this.external_catalog.shelves(surface).len() {
+                if let Some(total) = this.surface_total(surface)
+                    && this.surface_next_idx(surface) < total
+                {
                     cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
                         let _ = this.update(cx, |this, cx| {
@@ -1472,22 +1478,43 @@ impl PearTube {
             shelf.error = None;
             (shelf.spec.clone(), shelf.next_skip)
         };
+        let session_seed = self.external_catalog.shelf_session_seed;
+        let mut req_excluded = HashSet::new();
+        if surface == ShelfSurface::Recommendations {
+            req_excluded.extend(watched_imdb_set(&self.recent_watched_titles(32)));
+        } else {
+            let filter = match surface {
+                ShelfSurface::Movies => Some("movie"),
+                ShelfSurface::Series => Some("series"),
+                _ => None,
+            };
+            req_excluded.extend(self.collect_rec_visible_keys(filter));
+        }
+        if let Some(h) = self.active_home_hero_imdb() {
+            req_excluded.insert(h);
+        }
+        let req_exclude: Vec<String> =
+            collect_sibling_keys(self.external_catalog.shelves(surface), &shelf_id, &req_excluded)
+                .into_iter()
+                .collect();
         cx.notify();
 
+        let req = CatalogShelvesRequest {
+            surface: Some(Self::surface_api_name(surface).into()),
+            seed: Some(session_seed.to_string()),
+            shelf_id: Some(spec.id.clone()),
+            skip: Some(skip),
+            item_limit: Some(if spec.seed_imdb.is_empty() { 60 } else { 24 }),
+            exclude: req_exclude,
+            media_type: Some(spec.media_type.clone()),
+            list: Some(spec.list.clone()),
+            genre: (!spec.genre.is_empty()).then(|| spec.genre.clone()),
+            title: Some(spec.title.clone()),
+            seed_imdb: (!spec.seed_imdb.is_empty()).then(|| spec.seed_imdb.clone()),
+            ..Default::default()
+        };
         cx.spawn(async move |this, cx| {
-            let spec_req = spec.clone();
-            let res = run_blocking(move || {
-                let genre = (!spec_req.genre.is_empty()).then_some(spec_req.genre.as_str());
-                if !spec_req.seed_imdb.is_empty() {
-                    match client.catalog_similar(&spec_req.seed_imdb, Some(&spec_req.media_type), skip, 24) {
-                        Ok(reply) => Ok(reply),
-                        Err(_) => client.catalog_browse_with_genre(&spec_req.media_type, &spec_req.list, genre, None, skip),
-                    }
-                } else {
-                    client.catalog_browse_with_genre(&spec_req.media_type, &spec_req.list, genre, None, skip)
-                }
-            })
-            .await;
+            let res = run_blocking(move || client.catalog_shelves(&req)).await;
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),
@@ -1514,7 +1541,6 @@ impl PearTube {
                 );
 
                 let mut new_posters: Vec<(String, String)> = Vec::new();
-                let session_seed = this.external_catalog.shelf_session_seed;
                 if let Some(shelf) = this
                     .external_catalog
                     .shelves_mut(surface)
@@ -1524,16 +1550,24 @@ impl PearTube {
                     shelf.loading_more = false;
                     match outcome {
                         Ok(reply) => {
-                            let scope = format!("{shelf_id}:skip:{skip}");
-                            let shuf = shelf.spec.seed_imdb.is_empty().then_some((session_seed, scope.as_str()));
-                            new_posters = append_catalog_page(
-                                &mut shelf.raw_items,
-                                &mut shelf.next_skip,
-                                &mut shelf.has_more,
-                                reply.items,
-                                &sibling_excluded,
-                                shuf,
-                            );
+                            if let Some(engine_shelf) = reply.shelves.into_iter().next() {
+                                if !engine_shelf.has_more {
+                                    shelf.has_more = false;
+                                }
+                                new_posters = append_catalog_page(
+                                    &mut shelf.raw_items,
+                                    &mut shelf.next_skip,
+                                    &mut shelf.has_more,
+                                    engine_shelf.items,
+                                    &sibling_excluded,
+                                    Some(engine_shelf.next_skip),
+                                );
+                                if let Some(err) = engine_shelf.error {
+                                    shelf.error = Some(err);
+                                }
+                            } else {
+                                shelf.has_more = false;
+                            }
                         }
                         Err(err) => {
                             shelf.error = Some(err);
@@ -1586,11 +1620,21 @@ impl PearTube {
         self.external_catalog.watch_grid_error = None;
         cx.notify();
 
+        let seed = self.external_catalog.shelf_session_seed;
         cx.spawn(async move |this, cx| {
             let mt_req = mt.clone();
             let g_req = g.clone();
+            let scope = format!("watch_grid:{mt_req}:{g_req}:skip:0");
             let res = run_blocking(move || {
-                client.catalog_browse_with_genre(&mt_req, "top", Some(&g_req), None, 0)
+                client.catalog_browse_seeded(
+                    &mt_req,
+                    "top",
+                    Some(&g_req),
+                    None,
+                    0,
+                    Some(seed),
+                    Some(&scope),
+                )
             })
             .await;
             let outcome = match res {
@@ -1603,13 +1647,7 @@ impl PearTube {
                 }
                 this.external_catalog.watch_grid_loading = false;
                 match outcome {
-                    Ok(mut reply) => {
-                        let scope = format!("watch_grid:{mt}:{g}:skip:0");
-                        shuffle_for_session(
-                            &mut reply.items,
-                            this.external_catalog.shelf_session_seed,
-                            &scope,
-                        );
+                    Ok(reply) => {
                         let incoming_len = reply.items.len() as u32;
                         let deduped = merge_page_items(&[], &reply.items, &HashSet::new());
                         let posters: Vec<(String, String)> = deduped
@@ -1652,11 +1690,21 @@ impl PearTube {
         self.external_catalog.watch_grid_loading_more = true;
         cx.notify();
 
+        let seed = self.external_catalog.shelf_session_seed;
         cx.spawn(async move |this, cx| {
             let mt_req = mt.clone();
             let genre_req = genre.clone();
+            let scope = format!("watch_grid:{mt_req}:{genre_req}:skip:{skip}");
             let res = run_blocking(move || {
-                client.catalog_browse_with_genre(&mt_req, "top", Some(&genre_req), None, skip)
+                client.catalog_browse_seeded(
+                    &mt_req,
+                    "top",
+                    Some(&genre_req),
+                    None,
+                    skip,
+                    Some(seed),
+                    Some(&scope),
+                )
             })
             .await;
             let outcome = match res {
@@ -1670,15 +1718,13 @@ impl PearTube {
                 this.external_catalog.watch_grid_loading_more = false;
                 match outcome {
                     Ok(reply) => {
-                        let scope = format!("watch_grid:{mt}:{genre}:skip:{skip}");
-                        let seed = this.external_catalog.shelf_session_seed;
                         let posters = append_catalog_page(
                             &mut this.external_catalog.watch_grid_items,
                             &mut this.external_catalog.watch_grid_next_skip,
                             &mut this.external_catalog.watch_grid_has_more,
                             reply.items,
                             &HashSet::new(),
-                            Some((seed, scope.as_str())),
+                            None,
                         );
                         if !posters.is_empty() {
                             this.prefetch_catalog_item_posters(&posters, cx);
@@ -1786,18 +1832,33 @@ impl PearTube {
         let seq = self.external_catalog.browse_shelf_seq;
         cx.notify();
 
+        let session_seed = self.external_catalog.shelf_session_seed;
         cx.spawn(async move |this, cx| {
-            let shelf_id_scope = spec.id.clone();
-            let list_scope = list_mode.clone();
+            let scope = format!("browse:{}:{}:skip:{skip}", spec.id, list_mode);
             let res = run_blocking(move || {
                 let genre = (!spec.genre.is_empty()).then_some(spec.genre.as_str());
                 if !spec.seed_imdb.is_empty() {
-                    match client.catalog_similar(&spec.seed_imdb, Some(&spec.media_type), skip, 24) {
-                        Ok(reply) => Ok(reply),
-                        Err(_) => client.catalog_browse_with_genre(&spec.media_type, &list_mode, genre, None, skip),
-                    }
+                    let genres: Vec<String> = genre.map(|g| vec![g.to_string()]).unwrap_or_default();
+                    client.catalog_similar_with_hints(
+                        &spec.seed_imdb,
+                        Some(&spec.media_type),
+                        skip,
+                        24,
+                        &genres,
+                        &spec.title,
+                        None,
+                        Some(session_seed),
+                    )
                 } else {
-                    client.catalog_browse_with_genre(&spec.media_type, &list_mode, genre, None, skip)
+                    client.catalog_browse_seeded(
+                        &spec.media_type,
+                        &list_mode,
+                        genre,
+                        None,
+                        skip,
+                        Some(session_seed),
+                        Some(&scope),
+                    )
                 }
             })
             .await;
@@ -1810,21 +1871,18 @@ impl PearTube {
                     return;
                 }
                 let mut new_posters = Vec::new();
-                let session_seed = this.external_catalog.shelf_session_seed;
                 if let Some(browse) = this.external_catalog.browse_shelf.as_mut() {
                     browse.loading = false;
                     browse.loading_more = false;
                     match outcome {
                         Ok(reply) => {
-                            let scope = format!("browse:{shelf_id_scope}:{list_scope}:skip:{skip}");
-                            let shuf = browse.spec.seed_imdb.is_empty().then_some((session_seed, scope.as_str()));
                             new_posters = append_catalog_page(
                                 &mut browse.items,
                                 &mut browse.next_skip,
                                 &mut browse.has_more,
                                 reply.items,
                                 &HashSet::new(),
-                                shuf,
+                                None,
                             );
                             if let Some(err) = reply.error {
                                 browse.error = Some(err.into());
@@ -1943,14 +2001,21 @@ impl PearTube {
         self.external_catalog.note = None;
         cx.notify();
 
+        let seed = self.external_catalog.shelf_session_seed;
         cx.spawn(async move |this, cx| {
             let mt_req = mt.clone();
             let q_req = q.clone();
             let g_req = genre.clone();
+            let scope = format!("cinema:{mt_req}:{g_req}:skip:0");
             let res = run_blocking(move || {
                 let q_opt = (!q_req.is_empty()).then_some(q_req.as_str());
                 let g_opt = (!g_req.is_empty()).then_some(g_req.as_str());
-                client.catalog_browse_with_genre(&mt_req, "top", g_opt, q_opt, 0)
+                let (seed_opt, scope_opt) = if q_opt.is_none() {
+                    (Some(seed), Some(scope.as_str()))
+                } else {
+                    (None, None)
+                };
+                client.catalog_browse_seeded(&mt_req, "top", g_opt, q_opt, 0, seed_opt, scope_opt)
             })
             .await;
             let outcome = match res {
@@ -1964,15 +2029,7 @@ impl PearTube {
                 this.external_catalog.loading = false;
                 this.external_catalog.loaded = true;
                 match outcome {
-                    Ok(mut reply) => {
-                        if q.trim().is_empty() {
-                            let scope = format!("cinema:{mt}:{genre}:skip:0");
-                            shuffle_for_session(
-                                &mut reply.items,
-                                this.external_catalog.shelf_session_seed,
-                                &scope,
-                            );
-                        }
+                    Ok(reply) => {
                         let incoming_len = reply.items.len() as u32;
                         let deduped = merge_page_items(&[], &reply.items, &HashSet::new());
                         let poster_pairs: Vec<(String, String)> = deduped
@@ -2015,12 +2072,22 @@ impl PearTube {
         self.external_catalog.loading_more = true;
         cx.notify();
 
+        let seed = self.external_catalog.shelf_session_seed;
         cx.spawn(async move |this, cx| {
             let mt_req = mt.clone();
             let genre_req = genre.clone();
+            let scope = format!("cinema:{mt_req}:{genre_req}:skip:{skip}");
             let res = run_blocking(move || {
                 let g_opt = (!genre_req.is_empty()).then_some(genre_req.as_str());
-                client.catalog_browse_with_genre(&mt_req, "top", g_opt, None, skip)
+                client.catalog_browse_seeded(
+                    &mt_req,
+                    "top",
+                    g_opt,
+                    None,
+                    skip,
+                    Some(seed),
+                    Some(&scope),
+                )
             })
             .await;
             let outcome = match res {
@@ -2034,16 +2101,13 @@ impl PearTube {
                 this.external_catalog.loading_more = false;
                 match outcome {
                     Ok(reply) => {
-                        let scope = format!("cinema:{mt}:{genre}:skip:{skip}");
-                        let seed = this.external_catalog.shelf_session_seed;
-                        let shuf = this.external_catalog.query.trim().is_empty().then_some((seed, scope.as_str()));
                         let posters = append_catalog_page(
                             &mut this.external_catalog.items,
                             &mut this.external_catalog.next_skip,
                             &mut this.external_catalog.has_more,
                             reply.items,
                             &HashSet::new(),
-                            shuf,
+                            None,
                         );
                         if !posters.is_empty() {
                             this.prefetch_catalog_item_posters(&posters, cx);

@@ -35,7 +35,6 @@ import com.peartube.shared.ActiveEngineBridge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
-import java.net.URI
 import java.util.Locale
 
 object TvImageCache {
@@ -48,47 +47,16 @@ object TvImageCache {
     const val BACKDROP_MAX_W = 1280
     const val BACKDROP_MAX_H = 720
 
-    private val YT_VIDEO_ID_RE = Regex("^[A-Za-z0-9_-]{11}$")
-
     fun init(context: Context) = ExternalImageCache.init(context)
 
-    fun resolveLoopbackImageUrl(rawUrl: String?, apiUrl: String?): String {
-        val clean = rawUrl?.trim().orEmpty()
-        if (clean.isEmpty()) return ""
-        val base = apiUrl?.trim()?.trimEnd('/').orEmpty()
-        if (clean.startsWith("http://", ignoreCase = true) || clean.startsWith("https://", ignoreCase = true)) {
-            if (base.isNotEmpty() && ExternalImageCache.isLoopbackUrl(clean)) {
-                val pathStart = clean.indexOf('/', startIndex = clean.indexOf("://") + 3)
-                if (pathStart >= 0) return "$base${clean.substring(pathStart)}"
-            }
-            return clean
-        }
-        if (base.isEmpty()) return clean
-        return if (clean.startsWith("/")) "$base$clean" else "$base/$clean"
-    }
+    fun resolveLoopbackImageUrl(rawUrl: String?, apiUrl: String?): String =
+        ExternalImageCache.resolveLoopbackImageUrl(rawUrl, apiUrl)
 
     /** Whether an image can fill an open 16:9 card (backdrop route answers with a poster when wide art is missing). */
     fun isWideArt(width: Int, height: Int): Boolean = height > 0 && width >= height * 1.3f
 
-    internal fun extractYouTubeVideoId(externalUrl: String?): String? {
-        val clean = externalUrl?.trim().orEmpty()
-        if (clean.isEmpty()) return null
-        val uri = runCatching { URI(clean) }.getOrNull() ?: return null
-        val host = uri.host?.lowercase(Locale.ROOT).orEmpty().removePrefix("www.")
-        val path = uri.path.orEmpty().trim('/')
-        val candidate = when {
-            host == "youtu.be" -> path.substringBefore('/')
-            host in setOf("youtube.com", "m.youtube.com", "music.youtube.com") -> when {
-                path == "watch" -> uri.rawQuery.orEmpty().split('&').firstOrNull { it.startsWith("v=") }?.removePrefix("v=")?.substringBefore('&').orEmpty()
-                path.startsWith("shorts/") -> path.removePrefix("shorts/").substringBefore('/')
-                path.startsWith("live/") -> path.removePrefix("live/").substringBefore('/')
-                path.startsWith("embed/") -> path.removePrefix("embed/").substringBefore('/')
-                else -> ""
-            }
-            else -> ""
-        }
-        return candidate.takeIf { YT_VIDEO_ID_RE.matches(it) }
-    }
+    internal fun extractYouTubeVideoId(externalUrl: String?): String? =
+        ExternalImageCache.extractYouTubeVideoId(externalUrl)
 
     fun youtubeThumbnailFallbackUrl(externalUrl: String?): String =
         extractYouTubeVideoId(externalUrl)?.let { "https://i.ytimg.com/vi/$it/hqdefault.jpg" }.orEmpty()

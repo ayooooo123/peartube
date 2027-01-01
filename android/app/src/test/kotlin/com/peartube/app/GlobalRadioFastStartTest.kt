@@ -187,6 +187,8 @@ class GlobalRadioFastStartTest {
     @Test
     fun searchYouTubeMusicWithSkipLocalMetaBypassesLocalMetaAndP2pOnlyCache() = runBlocking {
         val localHits = AtomicInteger(0)
+        val engineMusicHits = AtomicInteger(0)
+        val engineMusicBodies = CopyOnWriteArrayList<String>()
         val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
         val running = AtomicBoolean(true)
         val acceptThread = Thread {
@@ -197,14 +199,36 @@ class GlobalRadioFastStartTest {
                         conn.soTimeout = 2_000
                         val reader = BufferedReader(InputStreamReader(conn.getInputStream(), Charsets.UTF_8))
                         val requestLine = reader.readLine() ?: return@use
+                        var contentLength = 0
                         while (true) {
                             val line = reader.readLine()
                             if (line.isNullOrEmpty()) break
+                            if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                                contentLength = line.substringAfter(':').trim().toIntOrNull() ?: 0
+                            }
                         }
-                        if (requestLine.contains("/v1/meta/search")) {
-                            localHits.incrementAndGet()
+                        val reqBody = if (contentLength > 0) {
+                            val chars = CharArray(contentLength)
+                            var read = 0
+                            while (read < contentLength) {
+                                val n = reader.read(chars, read, contentLength - read)
+                                if (n <= 0) break
+                                read += n
+                            }
+                            String(chars, 0, read)
+                        } else {
+                            ""
                         }
-                        val body = """{"hits":[{"id":"mbid-artist-1","title":"Radiohead","subtitle":"Artist"}]}"""
+                        val body = if (requestLine.contains("/v1/discover/music")) {
+                            engineMusicHits.incrementAndGet()
+                            engineMusicBodies.add(reqBody)
+                            """{"mood":"featured","query":"Radiohead","artists":[{"browseId":"UCradiohead","name":"Radiohead"}],"songs":[{"id":"AbCdEf12345","videoId":"AbCdEf12345","title":"Nude","artist":"Radiohead","durationSecs":255}],"albums":[]}"""
+                        } else {
+                            if (requestLine.contains("/v1/meta/search")) {
+                                localHits.incrementAndGet()
+                            }
+                            """{"hits":[{"id":"mbid-artist-1","title":"Radiohead","subtitle":"Artist"}]}"""
+                        }
                         val bodyBytes = body.toByteArray(Charsets.UTF_8)
                         val response = "HTTP/1.1 200 OK\r\n" +
                             "Content-Type: application/json; charset=utf-8\r\n" +
@@ -234,21 +258,15 @@ class GlobalRadioFastStartTest {
             assertTrue("Expected local /v1/meta/search calls, got $hitsAfterDefault", hitsAfterDefault >= 2)
 
             // Step 2: skipLocalMeta=true must bypass both the P2P-only cache and /v1/meta/search,
-            // going straight to YouTube Music clearnet search (intercepted offline by hook).
+            // routing straight to engine POST /v1/discover/music with zero clearnet traffic.
             val clearnetUrls = CopyOnWriteArrayList<String>()
-            ExternalDiscoveryApi.clearnetRequestHook = { url ->
-                clearnetUrls.add(url)
-                throw CancellationException("offline intercept")
-            }
-            val caughtCancel = runCatching {
-                ExternalDiscoveryApi.searchYouTubeMusic("Radiohead", skipLocalMeta = true)
-            }.exceptionOrNull()
-            assertTrue("Expected clearnet hook cancellation", caughtCancel is CancellationException)
+            ExternalDiscoveryApi.clearnetRequestHook = { url -> clearnetUrls.add(url) }
+            val engineResult = ExternalDiscoveryApi.searchYouTubeMusic("Radiohead", skipLocalMeta = true)
             assertEquals("skipLocalMeta=true must not call local /v1/meta/search", hitsAfterDefault, localHits.get())
-            assertTrue(
-                "Expected direct YouTube Music search request, got $clearnetUrls",
-                clearnetUrls.any { it.startsWith("https://music.youtube.com/youtubei/v1/search") },
-            )
+            assertEquals("Expected engine POST /v1/discover/music call", 1, engineMusicHits.get())
+            assertTrue("Expected skipLocalMeta:true in payload, got $engineMusicBodies", engineMusicBodies.single().contains("\"skipLocalMeta\":true"))
+            assertEquals("AbCdEf12345", engineResult.songs.singleOrNull()?.videoId)
+            assertTrue("Expected zero clearnet requests, got $clearnetUrls", clearnetUrls.isEmpty())
         } finally {
             running.set(false)
             runCatching { server.close() }
@@ -483,11 +501,40 @@ class GlobalRadioFastStartTest {
         val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
         val running = AtomicBoolean(true)
         val openSockets = CopyOnWriteArrayList<java.net.Socket>()
+        val engineMusicHits = AtomicInteger(0)
         val acceptThread = Thread {
             while (running.get()) {
                 val client = runCatching { server.accept() }.getOrNull() ?: break
                 openSockets.add(client)
-                // Intentionally hold connection open without replying to simulate a stalled P2P meta list query.
+                Thread {
+                    val reader = BufferedReader(InputStreamReader(client.getInputStream(), Charsets.UTF_8))
+                    val reqLine = runCatching { reader.readLine() }.getOrNull().orEmpty()
+                    if (reqLine.contains("/v1/discover/music")) {
+                        engineMusicHits.incrementAndGet()
+                        var cl = 0
+                        while (true) {
+                            val line = runCatching { reader.readLine() }.getOrNull()
+                            if (line.isNullOrEmpty()) break
+                            if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                                cl = line.substringAfter(':').trim().toIntOrNull() ?: 0
+                            }
+                        }
+                        if (cl > 0) runCatching { reader.skip(cl.toLong()) }
+                        val body = """{"mood":"featured","query":"","artists":[{"name":"Miles Davis","genre":"Jazz","artUrl":""}],"songs":[],"albums":[]}"""
+                        val bytes = body.toByteArray(Charsets.UTF_8)
+                        val hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+                        runCatching {
+                            client.getOutputStream().write(hdr.toByteArray(Charsets.UTF_8))
+                            client.getOutputStream().write(bytes)
+                            client.getOutputStream().flush()
+                            client.close()
+                        }
+                    }
+                    // Otherwise intentionally hold connection open without replying to simulate a stalled P2P meta list query.
+                }.apply {
+                    isDaemon = true
+                    start()
+                }
             }
         }.apply {
             isDaemon = true
@@ -497,18 +544,14 @@ class GlobalRadioFastStartTest {
         try {
             ExternalDiscoveryApi.configureLocalMeta("http://127.0.0.1:${server.localPort}", failClosed = false)
             val clearnetUrls = CopyOnWriteArrayList<String>()
-            ExternalDiscoveryApi.clearnetRequestHook = { url ->
-                clearnetUrls.add(url)
-                throw CancellationException("offline intercept")
-            }
+            ExternalDiscoveryApi.clearnetRequestHook = { url -> clearnetUrls.add(url) }
             val startMs = System.currentTimeMillis()
-            val err = runCatching {
-                ExternalDiscoveryApi.discoverMusic("featured")
-            }.exceptionOrNull()
+            val result = ExternalDiscoveryApi.discoverMusic("featured")
             val elapsedMs = System.currentTimeMillis() - startMs
 
-            assertTrue("Expected clearnet fallback interception, got $err", err is CancellationException)
-            assertTrue("Expected clearnet music discovery fallback, got $clearnetUrls", clearnetUrls.isNotEmpty())
+            assertEquals("Expected engine POST /v1/discover/music fallback after stalled meta list", 1, engineMusicHits.get())
+            assertEquals("Miles Davis", result.artists.singleOrNull()?.name)
+            assertTrue("Expected zero clearnet requests, got $clearnetUrls", clearnetUrls.isEmpty())
             assertTrue(
                 "Expected bounded P2P meta list timeout (~1.2s) instead of 10s stall, took ${elapsedMs}ms",
                 elapsedMs < 4_000L,

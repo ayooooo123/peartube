@@ -7,18 +7,6 @@ import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 
-/**
- * Zero-model, offline smart search & popularity ranking engine for PearTube Mobile.
- *
- * Combines:
- * - Diacritic/punctuation folding + possessive stripping
- * - Damerau-Levenshtein edit distance (catches typos & adjacent transpositions)
- * - Compact Metaphone-style phonetic key (catches sound-alike misspellings)
- * - Character trigram Dice similarity (catches partial / merged / split words)
- * - Weighted BM25-style token coverage + title/subtitle field weights
- * - Popularity signals (IMDb rating, subscriber count, poster/thumb quality, in-library boost)
- * - Dynamic section ordering & cross-category Top Result selection
- */
 object SearchRanking {
 
     private val DIACRITICS = Regex("\\p{Mn}+")
@@ -26,21 +14,15 @@ object SearchRanking {
     private val POSSESSIVE = Regex("['\u2019]s\\b")
     private val LEADING_ARTICLE = Regex("^(?:the|a|an)\\s+")
 
-    /**
-     * Words so common that a title holding them says nothing about the query. They never count as a match by
-     * themselves when the query also has a meaningful word: "the waltons" must not find "Dark of the Moon".
-     */
+    // Stop words alone must not match a query that also has meaningful words.
     private val STOP_WORDS = setOf("the", "a", "an", "of", "and", "in", "to")
 
-    /** Lowest text relevance at which a title counts as a search match. */
     const val MATCH_THRESHOLD = 28.0
 
-    /** What the Movies & TV results say while the catalog searches, after it failed or when it is off. */
     const val CATALOG_SEARCHING = "Searching movies & TV…"
     const val CATALOG_METADATA_OFF = "Movies and shows search is off while 2-Hop Private routing or P2P-only metadata is on."
     private const val CLEARNET_METADATA_DISABLED = "Clearnet metadata disabled"
 
-    /** Lightweight domain + nickname synonyms so casual queries match real titles/creators cleanly. */
     private val SYNONYMS: Map<String, List<String>> = mapOf(
         "scifi" to listOf("sci", "fi", "science", "fiction"),
         "sci" to listOf("science", "scifi"),
@@ -90,12 +72,9 @@ object SearchRanking {
     fun tokenize(raw: String): List<String> =
         normalize(raw).split(' ').filter { it.isNotEmpty() }
 
-    /**
-     * Compact English phonetic key (Metaphone-inspired) so sound-alike typos such as
-     * "fuentas"/"fuentes", "fantom"/"phantom", "kris"/"chris", "mikel"/"michael" collide.
-     */
-    fun phoneticKey(token: String): String {
-        val s = normalize(token).replace(" ", "")
+    fun phoneticKey(token: String): String = normalizedPhoneticKey(normalize(token).replace(" ", ""))
+
+    private fun normalizedPhoneticKey(s: String): String {
         if (s.length < 3) return s
         var work = s
             .replace("ph", "f")
@@ -190,7 +169,6 @@ object SearchRanking {
         else -> 2
     }
 
-    /** Score of one query token against candidate tokens in [0.0, 1.0]. */
     private fun tokenScore(qTok: String, qPhon: String, candTokens: List<String>, candPhons: List<String>): Double {
         var best = 0.0
         val maxDist = maxEditsFor(qTok.length)
@@ -212,7 +190,6 @@ object SearchRanking {
                     best = max(best, (0.68 + sim * 0.22).coerceAtMost(0.90))
                     continue
                 }
-                // Prefix fuzzy match (e.g. "interstel" vs "interstellar")
                 if (cTok.length > qTok.length && qTok.length >= 4) {
                     val prefix = cTok.substring(0, qTok.length)
                     val pDist = damerauLevenshtein(qTok, prefix, 1)
@@ -236,24 +213,28 @@ object SearchRanking {
         return best
     }
 
-    /**
-     * Computes a relevance score in [0.0, 140.0] for a candidate's [primary] title and optional
-     * [secondary] subtitle/artist/channel text against [query]. Returns 0.0 if unrelated.
-     */
-    fun textRelevance(query: String, primary: String, secondary: String = ""): Double {
-        val qNorm = normalize(query)
+    internal class Query(query: String) {
+        val normalized = normalize(query)
+        val stripped = LEADING_ARTICLE.replace(normalized, "")
+        val compact = normalized.replace(" ", "")
+        val tokens = normalized.split(' ').filter { it.isNotEmpty() }
+        val phonetics = tokens.map { normalizedPhoneticKey(it) }
+    }
+
+    fun textRelevance(query: String, primary: String, secondary: String = ""): Double =
+        score(Query(query), primary, secondary)
+
+    internal fun score(query: Query, primary: String, secondary: String = ""): Double {
+        val qNorm = query.normalized
         if (qNorm.isEmpty()) return 0.0
         val pNorm = normalize(primary)
         val sNorm = normalize(secondary)
         if (pNorm.isEmpty() && sNorm.isEmpty()) return 0.0
 
-        val qStrip = LEADING_ARTICLE.replace(qNorm, "")
+        val qStrip = query.stripped
         val pStrip = LEADING_ARTICLE.replace(pNorm, "")
-
-        val qCompact = qNorm.replace(" ", "")
+        val qCompact = query.compact
         val pCompact = pNorm.replace(" ", "")
-
-        // Fast exact / prefix / compact (space-insensitive) boosts on primary title
         var base = 0.0
         when {
             pNorm == qNorm || (qStrip.length >= 3 && pStrip == qStrip) -> base = 100.0
@@ -265,23 +246,23 @@ object SearchRanking {
             qCompact.length >= 5 && pCompact.contains(qCompact) -> base = 72.0
         }
 
-        val qTokens = qNorm.split(' ').filter { it.isNotEmpty() }
+        val qTokens = query.tokens
         val pTokens = pNorm.split(' ').filter { it.isNotEmpty() }
         val sTokens = sNorm.split(' ').filter { it.isNotEmpty() }
         val allTokens = if (sTokens.isEmpty()) pTokens else pTokens + sTokens
         if (qTokens.isEmpty() || allTokens.isEmpty()) return base
 
-        val pPhons = pTokens.map { phoneticKey(it) }
-        val allPhons = allTokens.map { phoneticKey(it) }
+        val allPhons = allTokens.map { normalizedPhoneticKey(it) }
 
         var primarySum = 0.0
         var combinedSum = 0.0
         var matchedTokens = 0
         var meaningfulTokens = 0
         var meaningfulMatched = 0
-        for (qt in qTokens) {
-            val qp = phoneticKey(qt)
-            val pScore = tokenScore(qt, qp, pTokens, pPhons)
+        for (index in qTokens.indices) {
+            val qt = qTokens[index]
+            val qp = query.phonetics[index]
+            val pScore = tokenScore(qt, qp, pTokens, allPhons)
             val cScore = if (sTokens.isEmpty()) pScore else max(pScore, tokenScore(qt, qp, allTokens, allPhons) * 0.90)
             primarySum += pScore
             combinedSum += cScore
@@ -297,18 +278,15 @@ object SearchRanking {
         val combinedAvg = combinedSum / qTokens.size
         val coverage = matchedTokens.toDouble() / qTokens.size
 
-        // Whole-string trigram similarity catches merged/split typos ("nickfuentas" vs "nick fuentes")
         val triSim = max(trigramSimilarity(qNorm, pNorm), trigramSimilarity(qCompact, pCompact))
 
-        // Stop words alone never match a query that has a meaningful word; merged or split typos of the
-        // meaningful words ("waltns", "lordoftherings") still pass through the trigram check on those words.
+        // Merged and split words can still match by trigram even if no meaningful token matched.
         if (base == 0.0 && meaningfulTokens > 0 && meaningfulMatched == 0 &&
             meaningfulTrigramSimilarity(qTokens, pTokens) < 0.52
         ) {
             return 0.0
         }
 
-        // Require meaningful match so unrelated items stay at 0
         val minCoverage = if (qTokens.size == 1) 1.0 else if (qTokens.size == 2) 0.5 else 0.6
         if (base == 0.0 && coverage < minCoverage && triSim < 0.52) {
             return 0.0
@@ -321,7 +299,6 @@ object SearchRanking {
             tokenBased *= (0.55 + 0.45 * coverage)
         }
         val trigramFloor = if (triSim >= 0.52) triSim * 76.0 else 0.0
-        // Slight conciseness preference when titles match equally (exact short title > bloated title)
         val lengthPenalty = if (pTokens.size > qTokens.size + 4) {
             min(8.0, (pTokens.size - qTokens.size - 4) * 1.1)
         } else {
@@ -338,43 +315,32 @@ object SearchRanking {
         return trigramSimilarity(q, p)
     }
 
-    /** True if [primary] + [secondary] matches [query] with typo/phonetic tolerance. */
     fun matches(query: String, primary: String, secondary: String = ""): Boolean =
         textRelevance(query, primary, secondary) >= MATCH_THRESHOLD
 
-    /**
-     * One Movies & TV result list for [query]: the library films and shows that match it and the catalog titles
-     * in [rankedCatalog] order, sorted by text relevance. A library copy goes first on equal relevance, and a
-     * catalog title the library already holds (same IMDb id) is left out. Catalog popularity orders only
-     * catalog titles of equal relevance; catalog titles with no text match stay last, in catalog order.
-     */
     fun watchSearchHits(
         query: String,
         libraryTitles: List<LibraryTile>,
         rankedCatalog: List<CatalogBrowseItem>,
     ): List<WatchSearchHit> {
+        val prepared = Query(query)
         val hits = ArrayList<WatchSearchHit>(libraryTitles.size + rankedCatalog.size)
         val libraryImdb = HashSet<String>()
         for (tile in libraryTitles) {
-            val rel = textRelevance(query, tile.title, tile.year.orEmpty())
+            val rel = score(prepared, tile.title, tile.year.orEmpty())
             if (rel < MATCH_THRESHOLD) continue
             hits += WatchSearchHit.Library(tile, rel)
             tile.imdb?.takeIf { it.isNotBlank() }?.let { libraryImdb += it.lowercase(Locale.ROOT) }
         }
         for (item in rankedCatalog) {
             if (item.imdbId.isNotBlank() && item.imdbId.lowercase(Locale.ROOT) in libraryImdb) continue
-            hits += WatchSearchHit.Catalog(item, textRelevance(query, item.title, item.year?.toString().orEmpty()))
+            hits += WatchSearchHit.Catalog(item, score(prepared, item.title, item.year?.toString().orEmpty()))
         }
         // Stable: library hits precede catalog hits of equal relevance, and catalog hits keep their order.
         hits.sortByDescending { it.relevance }
         return hits
     }
 
-    /**
-     * The catalog's state line under Movies & TV search results, or null when there is nothing to say. It shows
-     * beside library matches too: a library hit must not hide that the catalog is still searching, failed or is off.
-     * [error] and [note] belong to the current query only; [hasCatalogTitles] counts catalog titles for it.
-     */
     fun catalogSearchStatus(
         query: String,
         busy: Boolean,
@@ -391,7 +357,6 @@ object SearchRanking {
         else -> null
     }
 
-    /** Parses compact counts like "21.5M subscribers", "450K", "1.2B" into approximate count. */
     fun parseCompactCount(raw: String): Long {
         val m = Regex("([0-9]+(?:\\.[0-9]+)?)\\s*([kmbKMB])?").find(raw.replace(",", "")) ?: return 0L
         val num = m.groupValues[1].toDoubleOrNull() ?: return 0L
@@ -404,7 +369,6 @@ object SearchRanking {
         return (num * mult).toLong().coerceAtLeast(0L)
     }
 
-    /** Detects explicit category intent from lightweight structural query cues. */
     fun detectQueryIntent(query: String): QueryIntent {
         val trimmed = query.trim()
         if (trimmed.startsWith("@")) return QueryIntent.Creator
@@ -433,13 +397,11 @@ object SearchRanking {
         return QueryIntent.General
     }
 
-    /** True for auto-generated YouTube "- Topic" stub channels (e.g. "Nick Fuentes - Topic"). */
     fun isAutoTopicChannel(name: String): Boolean {
         val low = name.trim().lowercase(Locale.ROOT)
         return low.endsWith(" - topic") || low.endsWith(" \u2013 topic") || low.endsWith(" \u2014 topic")
     }
 
-    /** True for secondary fan, clip, updates, archive, or reaction channels unless the query asked for it. */
     fun isSecondaryFanChannel(query: String, name: String, handle: String): Boolean {
         val qLow = normalize(query)
         val combined = "${normalize(name)} ${normalize(handle)}"
@@ -461,7 +423,6 @@ object SearchRanking {
         return markers.any { m -> m in combined && m !in qLow }
     }
 
-    /** Demotes movie/game soundtrack tracks ("Stay (From 'Interstellar')", "Main Theme", "OST") unless Music intent. */
     fun soundtrackPenalty(query: String, title: String, subtitle: String = ""): Double {
         if (detectQueryIntent(query) == QueryIntent.Music) return 0.0
         val low = "${title.lowercase(Locale.ROOT)} ${subtitle.lowercase(Locale.ROOT)}"
@@ -478,11 +439,6 @@ object SearchRanking {
         }
     }
 
-    /**
-     * True when [candidate] from autocomplete/spellcheck is a genuine typo correction of [rawQuery]
-     * (e.g. "nivk fuentes" -> "nick fuentes", "interstelar" -> "interstellar"), and NOT merely a
-     * longer query completion ("nick fuentes" -> "nick fuentes debate").
-     */
     fun isSpellingCorrection(rawQuery: String, candidate: String): Boolean {
         val qNorm = normalize(rawQuery)
         val cNorm = normalize(candidate)
@@ -509,19 +465,15 @@ object SearchRanking {
         return false
     }
 
-    /** Popularity & authority bonus for a movie/TV catalog item in [-16.0, 46.0]. */
     fun catalogPopularityBonus(item: CatalogBrowseItem, inLibrary: Boolean): Double {
         var bonus = 0.0
         val rating = item.rating.trim().toDoubleOrNull() ?: 0.0
         if (rating > 0.0) {
-            // Reward well-rated mainstream titles (e.g. 8.5 -> +18, 7.0 -> +12, 5.0 -> +4)
             bonus += ((rating - 4.0).coerceAtLeast(0.0) * 4.0).coerceAtMost(20.0)
             if (rating >= 6.0 && item.poster.isNotBlank()) {
-                // Mainstream Movie/TV authority over soundtrack songs and random video clips
                 bonus += 12.0
             }
         } else if (!inLibrary && !item.inLibrary) {
-            // Penalize unrated stub catalog entries so they don't bury real creators & videos
             bonus -= if (item.poster.isBlank()) 16.0 else 6.0
         }
         if (item.poster.isNotBlank()) bonus += 5.0
@@ -533,7 +485,6 @@ object SearchRanking {
         return bonus
     }
 
-    /** Popularity adjustment for a music artist's subscriber count, demoting tiny meme/spam pages. */
     private fun musicArtistPopularityBonus(subscribersText: String): Double {
         val subs = parseCompactCount(subscribersText)
         return when {
@@ -545,7 +496,6 @@ object SearchRanking {
         }
     }
 
-    /** Popularity adjustment for a music song's play/view count, demoting obscure low-play uploads. */
     private fun musicSongPopularityBonus(playsText: String): Double {
         val plays = parseCompactCount(playsText)
         return when {
@@ -556,11 +506,6 @@ object SearchRanking {
         }
     }
 
-    /**
-     * Popularity & authority bonus for a creator suggestion in [-46.0, 56.0].
-     * Demotes YouTube auto-generated "- Topic" channels and secondary clip/updates/fan pages,
-     * and gives verified / well-followed official creator channels authority over commentary videos.
-     */
     fun creatorPopularityBonus(suggestion: CreatorSuggestion, followed: Boolean, query: String = ""): Double {
         var bonus = 0.0
         val isTopic = isAutoTopicChannel(suggestion.name)
@@ -597,7 +542,6 @@ object SearchRanking {
         return bonus
     }
 
-    /** Popularity/quality bonus for a music item, penalizing karaoke/tribute/cover/soundtrack noise. */
     fun musicQualityBonus(
         title: String,
         subtitle: String = "",
@@ -614,21 +558,20 @@ object SearchRanking {
         return bonus
     }
 
-    /** Ranks Movies & TV catalog items by query relevance + IMDb rating/popularity + library presence. */
     fun rankCatalogItems(
         query: String,
         items: List<CatalogBrowseItem>,
         libraryImdbIds: Set<String>,
     ): List<CatalogBrowseItem> {
         if (items.size <= 1) return items
+        val prepared = Query(query)
         val scored = items.mapIndexed { idx, item ->
-            val rel = textRelevance(query, item.title, item.year?.toString().orEmpty())
+            val rel = score(prepared, item.title, item.year?.toString().orEmpty())
             val inLib = item.inLibrary || item.imdbId.lowercase(Locale.ROOT) in libraryImdbIds
             val baseRel = if (rel > 0.0) rel else max(10.0, 22.0 - idx * 2.0)
             val score = baseRel + catalogPopularityBonus(item, inLib) - (idx * 0.45)
             Triple(item, rel, score)
         }
-        // Drop unrelated unrated noise (e.g. Cinemeta false-positive foreign titles) when real matches exist
         val hasRealMatch = scored.any { it.second > 0.0 }
         val filtered = if (hasRealMatch) {
             scored.filter { (item, rel, _) -> rel > 0.0 || item.rating.isNotBlank() || item.inLibrary }
@@ -638,7 +581,6 @@ object SearchRanking {
         return filtered.sortedByDescending { it.third }.map { it.first }
     }
 
-    /** Ranks creators by query relevance + verified/follower authority + follow status. */
     fun rankCreators(
         query: String,
         creators: List<CreatorSuggestion>,
@@ -646,10 +588,11 @@ object SearchRanking {
         followedUrls: Set<String>,
     ): List<CreatorSuggestion> {
         if (creators.size <= 1) return creators
+        val prepared = Query(query)
         return creators.mapIndexed { idx, c ->
             val rel = max(
-                textRelevance(query, c.name, c.handle),
-                textRelevance(query, c.handle.removePrefix("@"), c.name),
+                score(prepared, c.name, c.handle),
+                score(prepared, c.handle.removePrefix("@"), c.name),
             )
             val baseRel = if (rel > 0.0) rel else max(14.0, 28.0 - idx * 2.0)
             val followed = c.id in followedIds || c.url.lowercase(Locale.ROOT) in followedUrls
@@ -657,11 +600,11 @@ object SearchRanking {
         }.sortedByDescending { it.second }.map { it.first }
     }
 
-    /** Ranks external video results (YouTube, Rumble, Odysee, PeerTube) by relevance + quality. */
     fun rankVideos(query: String, items: List<DiscoverItem>): List<DiscoverItem> {
         if (items.size <= 1) return items
+        val prepared = Query(query)
         return items.mapIndexed { idx, item ->
-            val rel = textRelevance(query, item.title, item.creatorName)
+            val rel = score(prepared, item.title, item.creatorName)
             val baseRel = if (rel > 0.0) rel else max(16.0, 32.0 - idx * 1.5)
             var bonus = soundtrackPenalty(query, item.title, item.creatorName)
             if (item.thumbnail.isNotBlank()) bonus += 4.0
@@ -671,14 +614,14 @@ object SearchRanking {
         }.sortedByDescending { it.second }.map { it.first }
     }
 
-    /** Ranks YTM Music search results by relevance + plays/subscribers + demoting karaoke/tribute/soundtrack noise. */
     fun rankMusicResult(query: String, result: YtmSearchResult): YtmSearchResult {
         if (result.isEmpty) return result
+        val prepared = Query(query)
         val rankedArtists = if (result.artists.size <= 1) {
             result.artists
         } else {
             result.artists.mapIndexed { idx, a ->
-                val rel = textRelevance(query, a.name, a.subscribers)
+                val rel = score(prepared, a.name, a.subscribers)
                 val baseRel = if (rel > 0.0) rel else max(16.0, 32.0 - idx * 2.0)
                 val pop = musicArtistPopularityBonus(a.subscribers)
                 val qual = musicQualityBonus(a.name, hasArt = a.artUrl.isNotBlank(), query = query)
@@ -689,7 +632,7 @@ object SearchRanking {
             result.songs
         } else {
             result.songs.mapIndexed { idx, s ->
-                val rel = textRelevance(query, s.title, "${s.artist} ${s.album}")
+                val rel = score(prepared, s.title, "${s.artist} ${s.album}")
                 val baseRel = if (rel > 0.0) rel else max(16.0, 32.0 - idx * 1.5)
                 val pop = musicSongPopularityBonus(s.playsText)
                 val qual = musicQualityBonus(s.title, s.artist, hasArt = s.artUrl.isNotBlank(), query = query)
@@ -700,7 +643,7 @@ object SearchRanking {
             result.albums
         } else {
             result.albums.mapIndexed { idx, alb ->
-                val rel = textRelevance(query, alb.title, alb.artist)
+                val rel = score(prepared, alb.title, alb.artist)
                 val baseRel = if (rel > 0.0) rel else max(16.0, 32.0 - idx * 1.5)
                 val qual = musicQualityBonus(alb.title, alb.artist, hasArt = alb.artUrl.isNotBlank(), query = query)
                 alb to (baseRel + qual - idx * 0.35)
@@ -709,7 +652,6 @@ object SearchRanking {
         return result.copy(artists = rankedArtists, songs = rankedSongs, albums = rankedAlbums)
     }
 
-    /** Computes section scores so the All tab dynamically shows the most relevant category first. */
     fun rankTopSections(
         query: String,
         matchedFilms: List<LibraryTile>,
@@ -784,7 +726,6 @@ object SearchRanking {
         return TopSectionKind.entries.sortedByDescending { scores[it] ?: 0.0 }
     }
 
-    /** Picks the single strongest cross-category Best Match hero card for [query]. */
     fun selectTopResult(
         query: String,
         matchedFilms: List<LibraryTile>,
@@ -859,22 +800,19 @@ object SearchRanking {
         return candidates.maxByOrNull { it.score }
     }
 
-    /**
-     * Suggests a likely spelling correction when [query] has a strong fuzzy/phonetic match
-     * against one of [candidates] whose normalized text differs from [query].
-     */
     fun didYouMean(query: String, candidates: List<String>): String? {
         val qNorm = normalize(query)
         if (qNorm.length < 4) return null
-        if (candidates.any { normalize(it) == qNorm }) return null
+        val qPhon = normalizedPhoneticKey(qNorm.replace(" ", ""))
         var bestTitle: String? = null
         var bestScore = 0.0
         for (raw in candidates) {
             val cNorm = normalize(raw)
-            if (cNorm.isEmpty() || cNorm == qNorm || cNorm.contains(qNorm) || qNorm.contains(cNorm)) continue
+            if (cNorm == qNorm) return null
+            if (cNorm.isEmpty() || cNorm.contains(qNorm) || qNorm.contains(cNorm)) continue
             val dist = damerauLevenshtein(qNorm, cNorm, 2)
             val tri = trigramSimilarity(qNorm, cNorm)
-            val phonMatch = phoneticKey(qNorm) == phoneticKey(cNorm) && qNorm.length >= 4
+            val phonMatch = qPhon == normalizedPhoneticKey(cNorm.replace(" ", ""))
             if (dist <= 2 || (tri >= 0.62 && abs(qNorm.length - cNorm.length) <= 3) || phonMatch) {
                 val score = (if (dist <= 2) 100.0 - dist * 15.0 else 0.0) + tri * 50.0 + (if (phonMatch) 20.0 else 0.0)
                 if (score > bestScore) {
@@ -887,7 +825,6 @@ object SearchRanking {
     }
 }
 
-/** One Movies & TV search result: a library copy or a catalog title, with its text relevance to the query. */
 sealed class WatchSearchHit {
     abstract val title: String
     abstract val relevance: Double
@@ -918,7 +855,6 @@ enum class TopSectionKind {
     Videos,
 }
 
-/** Unified cross-category Top Result hero item shown at the top of Mobile Search. */
 sealed class UnifiedTopResult(val score: Double) {
     class LibraryTitle(val tile: LibraryTile, score: Double) : UnifiedTopResult(score)
     class LibraryAlbum(val album: LibraryTile, score: Double) : UnifiedTopResult(score)

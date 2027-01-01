@@ -37,10 +37,6 @@ enum class SearchSource(val id: String, val label: String) {
     Rumble("rumble", "Rumble"),
 }
 
-/**
- * Extracts a `peartube://…` URI, a 64-hex channel key, or the first `https?://…` URL
- * (trimming trailing punctuation) from Android Share Sheet text or pasted input.
- */
 fun extractSharedUrl(text: String): String? {
     val trimmed = text.trim()
     if (trimmed.isEmpty()) return null
@@ -66,10 +62,6 @@ fun extractSharedUrl(text: String): String? {
     return null
 }
 
-/**
- * Parses `peartube://add?url=<encoded>` and returns the decoded `http(s)://` target URL,
- * or `null` if [uri] is not an add deep link.
- */
 fun parsePeartubeAddUrl(uri: String): String? {
     val trimmed = uri.trim()
     if (!trimmed.startsWith("peartube://add", ignoreCase = true)) return null
@@ -211,7 +203,6 @@ data class AcquireJob(
     val tracksDone: Int? = null,
     val tracksTotal: Int? = null,
     val idleMs: Long = 0L,
-    // The music tags of an audio save. The engine keeps them on the job and on the library item.
     val music: MusicMeta? = null,
 ) {
     val isActive: Boolean get() = status.lowercase(Locale.ROOT) !in TERMINAL_JOB_STATUSES
@@ -223,7 +214,6 @@ data class AcquireJob(
     val canRetry: Boolean
         get() = isFailed && !saved && (retryable || plugin.equals("soulseek", ignoreCase = true))
 
-    /** Why a Retry reply did not start the job again, or null when it runs again. */
     fun retryRefusal(): String? =
         if (isActive) null else error?.takeIf { it.isNotBlank() } ?: "This download cannot be retried."
 
@@ -1079,13 +1069,7 @@ private val IMDB_META_ID = Regex("^imdb:(tt\\d{5,10})$")
 
 private val LOCAL_ART_HASH_URL = Regex("^(.*)/v1/art/([0-9a-f]{64})$")
 
-/**
- * App-side art path for a metadata record. An IMDb title's art goes through `/v1/<kind>/<tt>?hash=<hash>`: the
- * engine serves that hash when this device holds it and falls back to the title's art otherwise. A bare
- * `/v1/art/<hash>` link has no fallback, so the poster stays blank when the peers that seed the bytes are
- * offline. Other records keep the engine's URL, or `/v1/art/<hash>` when the JSON carries only the hash (HRPC
- * `meta.card` replies are raw).
- */
+// Unlike a bare art hash, the IMDb route can fall back to title art on a cache miss.
 internal fun metaArtPath(id: String, kind: String, hash: String, engineUrl: String): String? {
     val tt = IMDB_META_ID.matchEntire(id)?.groupValues?.get(1)
     if (tt != null && hash.length == 64) return "/v1/$kind/$tt?hash=$hash"
@@ -1093,11 +1077,6 @@ internal fun metaArtPath(id: String, kind: String, hash: String, engineUrl: Stri
     return if (hash.length == 64) "/v1/art/$hash" else null
 }
 
-/**
- * Gives a local `/v1/art/<hash>` URL for an IMDb title the same fallback as [metaArtPath]: it becomes
- * `/v1/<kind>/<tt>?hash=<hash>` on the same host. Catalog JSON keeps plain `/v1/art/<hash>` links, so screens that
- * show catalog art call this with the title id. Other URLs, and titles without an IMDb id, do not change.
- */
 fun titleArtUrl(url: String, kind: String, imdbOrId: String?): String {
     val tt = extractImdbId(imdbOrId) ?: return url
     val match = LOCAL_ART_HASH_URL.matchEntire(url.trim()) ?: return url
@@ -1320,10 +1299,6 @@ data class MetaSourcesState(
 
 private val YOUTUBE_VIDEO_ID_RE = Regex("^[A-Za-z0-9_-]{11}$")
 
-/**
- * Extracts an 11-character YouTube video ID from standard watch, short, live, embed, or youtu.be URLs,
- * or from an explicit `youtube:<id>` / raw 11-char ID string.
- */
 fun extractYouTubeThumbVideoId(rawUrl: String?, rawId: String = ""): String? {
     val cleanUrl = rawUrl?.trim().orEmpty()
     if (cleanUrl.isNotEmpty()) {
@@ -1352,33 +1327,18 @@ fun extractYouTubeThumbVideoId(rawUrl: String?, rawId: String = ""): String? {
     return cleanId.takeIf { YOUTUBE_VIDEO_ID_RE.matches(it) }
 }
 
-/**
- * Permanent allowlisted YouTube thumbnail URL (`i.ytimg.com`) for a video URL or ID.
- */
 fun youtubeVideoThumbnailUrl(externalUrl: String?, id: String = "", quality: String = "hqdefault"): String? {
     val videoId = extractYouTubeThumbVideoId(externalUrl, id) ?: return null
     return "https://i.ytimg.com/vi/$videoId/$quality.jpg"
 }
 
-/**
- * Resolves an effective loopback base URL, falling back to `http://peartube.ipc` when the
- * binary HRPC engine bridge is active and [apiUrl] is temporarily empty during startup.
- */
 fun effectiveLoopbackApiUrl(apiUrl: String?): String? {
     val clean = apiUrl?.trim()?.trimEnd('/')
     if (!clean.isNullOrEmpty()) return clean
     return if (ActiveEngineBridge.current()?.isBinaryRpc == true) "http://peartube.ipc" else null
 }
 
-/**
- * Resolves an ordered, deduplicated list of thumbnail URLs to try for a [RecentWatchEntry].
- *
- * - Resolves relative `/v1/...` loopback paths against [apiUrl] so `ExternalImageCache` accepts them.
- * - For YouTube `external_video` entries, includes permanent `i.ytimg.com` URLs ahead of ephemeral
- *   `/v1/discover/thumb/<token>` paths (when not in [failClosed] mode) so cards survive engine restarts
- *   and cross-device sync, healing already-persisted entries automatically.
- * - In [failClosed] mode, clearnet URLs are never returned.
- */
+// YouTube thumbnail URLs outlive the loopback tokens in watch history.
 fun resolveRecentWatchImageCandidates(
     entry: RecentWatchEntry,
     apiUrl: String?,
@@ -1432,11 +1392,7 @@ fun resolveRecentWatchImageCandidates(
     return candidates.toList()
 }
 
-/**
- * Resolves ordered thumbnail candidates for a discovery video card or detail hero:
- * loopback proxy URL first, then direct normalized URL and durable YouTube `hqdefault`/`mqdefault`
- * fallbacks when clearnet fallback is permitted (`!failClosed`).
- */
+// Direct thumbnail fallbacks require clearnet access.
 fun resolveDiscoverThumbCandidates(
     apiUrl: String?,
     rawThumb: String,
@@ -1466,10 +1422,7 @@ fun resolveDiscoverThumbCandidates(
     return candidates.toList()
 }
 
-/**
- * Resolves a proxied thumbnail path (`/v1/discover/thumb/...` or `/v1/providers/.../thumb/...`)
- * against the local loopback [apiUrl]. Refuses non-loopback external URLs so the UI never dials third parties.
- */
+// Only loopback URLs are safe here: this path must not contact third parties.
 fun resolveLoopbackThumbUrl(apiUrl: String?, rawPath: String): String? {
     val path = rawPath.trim()
     if (path.isEmpty()) return null
@@ -1503,15 +1456,15 @@ data class ChromecastProfile(
     val video: List<String> = emptyList(),
     val audio: List<String> = emptyList(),
 ) {
-    val effectiveContainers: Set<String>
-        get() = containers.map { it.lowercase(Locale.ROOT) }.filter { it.isNotBlank() }.toSet()
-    val effectiveVideo: Set<String>
-        get() = video.map { it.lowercase(Locale.ROOT) }.filter { it.isNotBlank() }.toSet()
-    val effectiveAudio: Set<String>
-        get() = audio.map { it.lowercase(Locale.ROOT) }.filter { it.isNotBlank() }.toSet()
+    private fun normalizedFormats(values: List<String>): Set<String> =
+        values.mapNotNullTo(LinkedHashSet()) { it.lowercase(Locale.ROOT).takeIf(String::isNotBlank) }
+
+    val effectiveContainers: Set<String> get() = normalizedFormats(containers)
+    val effectiveVideo: Set<String> get() = normalizedFormats(video)
+    val effectiveAudio: Set<String> get() = normalizedFormats(audio)
     val isStrictLegacy: Boolean
         get() = id.contains("legacy", ignoreCase = true) ||
-            (maxHeight <= 1080 && (effectiveVideo.isEmpty() || "hevc" !in effectiveVideo))
+            (maxHeight <= 1080 && video.none { it.lowercase(Locale.ROOT) == "hevc" })
 
     companion object {
         private fun optStringList(json: JSONObject, key: String): List<String> =
@@ -1753,10 +1706,6 @@ data class EntryInfoResult(
 
 class LoopbackApiException(message: String, val statusCode: Int? = null) : IOException(message)
 
-/**
- * HTTP client for the device's own loopback peer API (`status.apiUrl`).
- * All network I/O runs on [Dispatchers.IO] and surfaces structured failures instead of failing silently.
- */
 class LoopbackApi(private val baseUrlProvider: () -> String?) {
 
     internal fun baseUrl(): String? = baseUrlProvider()?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() }
@@ -1870,7 +1819,6 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         }
     }
 
-    /** The job list of the engine. [strict]: see [AcquireJob.listFrom]. */
     suspend fun listJobs(strict: Boolean = false): Result<List<AcquireJob>> = requestJson(
         method = "GET",
         path = "/v1/jobs",
@@ -2223,10 +2171,7 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         )
     }
 
-    /**
-     * Chapter frames for a YouTube title, fetched after the watch reply so the player never waits for them.
-     * The relay answers `{storyboard: null}` while a privacy mode blocks clearnet metadata.
-     */
+    // A relay blocked by privacy settings returns {storyboard: null}.
     suspend fun discoverStoryboard(url: String): Result<VideoStoryboard?> =
         requestJson(
             method = "POST",

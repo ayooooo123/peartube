@@ -149,79 +149,6 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 
-enum class TvTab(val label: String) {
-    Home("Home"),
-    Library("Watch"),
-    Listen("Listen"),
-    Discover("Discover"),
-    Search("Search"),
-    Account("Account"),
-    Providers("Providers"),
-}
-
-enum class TvLibraryFilter(val label: String) {
-    Movies("Movies"),
-    Shows("TV Shows"),
-    Clips("Clips"),
-    History("History"),
-}
-
-sealed interface TvRoute {
-    data object Main : TvRoute
-    data object WatchHistory : TvRoute
-    data class TitleDetail(
-        val imdbId: String,
-        val type: String = "movie",
-        val fallbackTitle: String = "",
-        val year: Int? = null,
-        val posterUrl: String = "",
-        val backdropUrl: String = "",
-        val localTileKey: String? = null,
-        val initialSeason: Int? = null,
-        val initialEpisode: Int? = null,
-    ) : TvRoute
-    data class LibraryShowDetail(val tileKey: String) : TvRoute
-    data class LibraryVideoDetail(val tileKey: String) : TvRoute
-    data class AlbumDetail(val tileKey: String) : TvRoute
-    data class ExternalVideo(
-        val url: String,
-        val source: String = "",
-        val fallbackTitle: String = "",
-    ) : TvRoute
-    data class CreatorChannel(
-        val url: String,
-        val source: String = "",
-        val fallbackName: String = "",
-        val creatorId: String = "",
-    ) : TvRoute
-    data class ShelfBrowse(
-        val shelfId: String,
-        val title: String,
-        val type: String,
-        val list: String = "top",
-        val genre: String = "",
-    ) : TvRoute
-}
-
-data class TvShelfBrowseState(
-    val route: TvRoute.ShelfBrowse? = null,
-    val items: List<CatalogBrowseItem> = emptyList(),
-    val busy: Boolean = false,
-    val loadingMore: Boolean = false,
-    val hasMore: Boolean = true,
-    val nextSkip: Int = 0,
-    val error: String? = null,
-)
-
-sealed interface TvOverlay {
-    data object None : TvOverlay
-    data object CastQr : TvOverlay
-    data object SourcesPicker : TvOverlay
-    data object VideoQueue : TvOverlay
-    data object PairApprove : TvOverlay
-    data object VaultUnlock : TvOverlay
-}
-
 enum class TvPlaybackKind {
     Cast,
     Local,
@@ -246,7 +173,6 @@ data class TvCanonicalMediaIdentity(
         get() = !isMovie && season != null && episode != null && season > 0 && episode > 0
 }
 
-/** A video's blocks as the player reads them over the binary engine bridge: the node's key for it, and its size. */
 data class TvDirectSource(val key: String, val size: Long)
 
 data class TvActivePlayback(
@@ -463,17 +389,6 @@ fun com.peartube.shared.VideoQueueItem.Companion.fromActivePlayback(playback: Tv
     )
 }
 
-data class TvNavState(
-    val activeTab: TvTab = TvTab.Home,
-    val backStack: List<TvRoute> = listOf(TvRoute.Main),
-    val overlay: TvOverlay = TvOverlay.None,
-) {
-    val currentRoute: TvRoute get() = backStack.lastOrNull() ?: TvRoute.Main
-}
-
-/**
- * Pure JVM-testable state transitions and sync merge rules for Android TV.
- */
 object TvStateLogic {
     private val playbackSessionCounter = AtomicLong(1L)
 
@@ -499,18 +414,13 @@ object TvStateLogic {
         else -> PlayerBack.Stop
     }
 
-    /**
-     * The chapter furthest-position key: `ext:<url>` for a Discover title (stable across quality switches,
-     * which change the synthetic entry key), else the library entry key.
-     */
+    // Discover quality switches change the synthetic entry key but not the URL.
     fun chapterFurthestKey(entryKey: String?, discoverUrl: String?): String? =
         discoverUrl?.takeIf { it.isNotBlank() }?.let { "ext:$it" } ?: entryKey?.takeIf { it.isNotBlank() }
 
-    /** The blocks a cast reads over the binary bridge, or null for its HTTP stream URL. */
     fun castDirectSource(source: TvDirectSource?, streamUrl: String, binaryBridge: Boolean): TvDirectSource? =
         source?.takeIf { binaryBridge && isP2PMediaTarget(it.key, streamUrl) }
 
-    /** The blocks a playback reads over the binary bridge, a cast like library playback, or null for its HTTP URL. */
     fun directSource(play: TvActivePlayback, binaryBridge: Boolean): TvDirectSource? {
         if (play.kind == TvPlaybackKind.Cast) return castDirectSource(play.castSource, play.streamUrl, binaryBridge)
         val entry = play.entry ?: return null
@@ -648,10 +558,6 @@ object TvStateLogic {
     fun dismissOverlay(state: TvNavState): TvNavState =
         state.copy(overlay = TvOverlay.None)
 
-    /**
-     * Handles Back from Leanback browse UI. Returns `null` when already at root Home with no overlay
-     * so Activity may exit/minimize if appropriate.
-     */
     fun navigateBack(state: TvNavState): TvNavState? = when {
         state.overlay != TvOverlay.None -> state.copy(overlay = TvOverlay.None)
         state.backStack.size > 1 -> state.copy(backStack = state.backStack.dropLast(1))
@@ -1000,7 +906,6 @@ object TvStateLogic {
         val path = uri.rawPath.orEmpty()
         val query = uri.rawQuery.orEmpty()
 
-        // 1. Rumble: rumble.com/v... or rumble.com/embed/v...
         if (host == "rumble.com" || host.endsWith(".rumble.com")) {
             if (RUMBLE_VIDEO_PATH_RE.matches(path)) {
                 return DirectExternalVideoUrlMatch(url = normalized, source = "rumble")
@@ -1008,7 +913,6 @@ object TvStateLogic {
             return null
         }
 
-        // 2. YouTube: youtube.com/watch?v=..., shorts/..., live/..., embed/..., or youtu.be/<id>
         if (host == "youtu.be") {
             val id = path.trim('/').substringBefore('/')
             if (id.length >= 6) {
@@ -1024,7 +928,6 @@ object TvStateLogic {
             return null
         }
 
-        // 3. Odysee: odysee.com/@channel/video, odysee.com/video-claim:id, or odysee.com/$/embed/...
         if (host == "odysee.com" || host == "lbry.tv") {
             val segments = path.split('/').filter { it.isNotBlank() }
             val isVideo = when {
@@ -1040,7 +943,6 @@ object TvStateLogic {
             return null
         }
 
-        // 4. PeerTube (any instance): /w/<id>, /videos/watch/<id>, /videos/embed/<id>
         if (PEERTUBE_VIDEO_PATH_RE.matches(path)) {
             return DirectExternalVideoUrlMatch(url = normalized, source = "peertube")
         }
@@ -1324,11 +1226,7 @@ object TvStateLogic {
         return segmentsState.segments?.takeIf { segmentsState.sessionId == sessionId }
     }
 
-    /**
-     * Supersedes any outstanding resume seek target whenever the user performs an explicit seek
-     * (HUD seekbar, quick seek, chapter jump, skip button, remote/cast seek), advancing the
-     * required presentation seek generation so prompts re-enable as soon as the new seek's picture presents.
-     */
+    // An explicit seek supersedes any pending resume seek.
     fun onUserSeek(
         current: TvPromptReadinessState,
         latestSnap: PlayerState?,
@@ -1395,11 +1293,7 @@ object TvStateLogic {
             !snap.ended
     }
 
-    /**
-     * Verifies a credits/next-episode confirm click against a freshly read native player snapshot
-     * and live session/queue state, failing closed if the handle, session, next queued item, or
-     * active prompt key changed (e.g. playback crossed into a post-credits scene since the last poll).
-     */
+    // Revalidate against the live player and queue: a prompt can outlast its session.
     fun shouldConfirmCreditsAdvance(
         prompt: SkipPrompt,
         expectedHandle: Long,
@@ -1441,11 +1335,7 @@ object TvStateLogic {
         return livePrompt != null && livePrompt.actionIsNext && livePrompt.key == prompt.key
     }
 
-    /**
-     * Pure production transition shared by library, global P2P, and external picker resolutions.
-     * Returns null when an async replacement has gone stale; otherwise returns the next queue
-     * (unchanged on HUD replacement) and the resolved playback payload with atomic canonical identity.
-     */
+    // Ignore a picker result if its playback session has been replaced.
     fun applyExternalPickerTransition(
         queue: TvVideoQueueState,
         activePlayback: TvActivePlayback?,
@@ -1609,11 +1499,7 @@ class TvModel(
     private val _watchHistory = MutableStateFlow(loadLocalWatchHistory())
     val watchHistory: StateFlow<Map<String, WatchProgress>> = _watchHistory.asStateFlow()
 
-    /**
-     * The furthest position reached per title (library entry key, or `ext:<url>` for Discover), for
-     * chapter watched marks. Device-local: it never enters account sync, and it follows the watch-history
-     * file rules (no plaintext file once a vault is configured; cleared with watch history).
-     */
+    // Furthest positions are device-local and must be sealed when a vault exists.
     private val chapterFurthestFile = File(castDir, "chapter-furthest.json")
     private val _chapterFurthest = MutableStateFlow(readPlainFurthest().value)
     val chapterFurthest: StateFlow<Map<String, Long>> = _chapterFurthest.asStateFlow()
@@ -1916,10 +1802,6 @@ class TvModel(
 
     private val _discoverSavingUrls = MutableStateFlow<Set<String>>(emptySet())
 
-    /**
-     * The saves of Discover videos that the TV follows. The video page, its Save buttons and the player show
-     * discoverSaveState, which reads them with the library list on screen.
-     */
     private val _saves = MutableStateFlow(TvSaves())
     val saves: StateFlow<TvSaves> = _saves.asStateFlow()
     private var externalSavesPoll: Job? = null
@@ -1961,7 +1843,6 @@ class TvModel(
     private val _searchQuery = MutableStateFlow(takeKeptSearch())
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
-    /** How long each half of a catalog search may take; tests shorten it. */
     internal var catalogSearchLimitMs: Long = CATALOG_SEARCH_LIMIT_MS
 
     /** The latest catalog search's requests; Retry listens to them again instead of asking twice. */
@@ -2171,7 +2052,6 @@ class TvModel(
         !worker.apiUrl.value.isNullOrBlank()
     }
 
-    /** The Try again of the startup message. */
     fun retryEngineStart() {
         val relaunch = relaunchApp
         if (!engineExited || relaunch == null) return engineStart.retry()
@@ -2181,7 +2061,6 @@ class TvModel(
 
     private val keptSearchFile get() = File(castDir, "kept-search.txt")
 
-    /** Keeps the typed words over a relaunch. */
     private fun keepSearch() {
         val words = _searchQuery.value.takeIf { it.isNotBlank() } ?: return
         runQuietly("keepSearch") { keptSearchFile.writeText(words) }
@@ -2251,7 +2130,6 @@ class TvModel(
                     externalSourcesController.suspendSearchForEnginePause()?.let { cut = it }
                 } else if (cut != null) {
                     delay(1_000) // its server needs a moment to listen again
-                    // Another picker, or Retry, has started its own search by now.
                     if (externalSourcesController.activeSearchJob === cut && _navState.value.overlay == TvOverlay.SourcesPicker) refreshSourcesPicker()
                     cut = null
                 }
@@ -2313,7 +2191,6 @@ class TvModel(
                             _navState.value = TvStateLogic.dismissOverlay(_navState.value)
                         }
                     }
-                    // Before the engine ever answered, the startup message says it.
                     is ReceiverEvent.Fatal -> {
                         engineStart.stopped()
                         if (!_apiUrl.value.isNullOrBlank()) {
@@ -2365,10 +2242,6 @@ class TvModel(
         }
     }
 
-    /**
-     * Navigates to a top-level tab from an overlay or remote command, exiting any full-screen
-     * video playback or expanded music player that would otherwise keep [TvRootScreen] hidden.
-     */
     fun openTabFromOverlay(tab: TvTab) {
         closeSourcesPicker()
         if (_activePlayback.value != null || remoteVideoSnapshot != null) {
@@ -2702,10 +2575,6 @@ class TvModel(
         scope.launch { loadAcquireJobs() }
     }
 
-    /**
-     * Reads the job list and applies it. True when the engine answered with a job list: the saves then hold that list
-     * or a newer one.
-     */
     private suspend fun loadAcquireJobs(): Boolean {
         val snapshot = jobLists.start()
         // Strict: a list ends the saves whose job it leaves out, so a reply that is no job list must change nothing.
@@ -2727,11 +2596,7 @@ class TvModel(
         if (next.needsSearch(library.mark())) scope.launch(start = CoroutineStart.UNDISPATCHED) { library.refresh() }
     }
 
-    /**
-     * Reads the job list every 2 s while the TV follows a save or a job is active, as the phone does, so the Save
-     * buttons of the page and the player follow it. While a done save waits for a library list and no search runs,
-     * as after a search that failed, each tick starts a search.
-     */
+    // A completed save counts until a fresh library list confirms or rejects it.
     private fun pollExternalSaves() {
         if (externalSavesPoll?.isActive == true) return
         externalSavesPoll = scope.launch {
@@ -2969,7 +2834,6 @@ class TvModel(
         }
     }
 
-    // --- Grayjay-style External Videos & Creator Channels ---
 
     fun refreshDiscoverVideos(forceRefresh: Boolean = false) {
         if (_apiUrl.value.isNullOrBlank()) return
@@ -3126,12 +2990,6 @@ class TvModel(
         }
     }
 
-    /**
-     * The save state of the Discover video at [url] as video or as audio: the one state that the video page, the
-     * player and a tap on Save follow (TvSaves.state). [watch] gives the acquire id and the creator when it is the
-     * watch result of [url]. The page passes the [saves] and [entries] that it collects. The inLibrary flag of the
-     * watch result does not count: the relay matches library items by title, also an audio copy of the video.
-     */
     fun discoverSaveState(
         watch: DiscoverWatchResult?,
         url: String,
@@ -3159,7 +3017,6 @@ class TvModel(
         return if (raw == saved) listOf(saved) else listOf(saved, raw)
     }
 
-    // The acquire id that a save of the video at [cleanUrl] sends. [matching] is the watch result of [cleanUrl].
     private fun discoverAcquireId(
         matching: DiscoverWatchResult?,
         cleanUrl: String,
@@ -3274,7 +3131,6 @@ class TvModel(
         if (watch.wantsStoryboardFollowUp) fetchStoryboardLater(watch.webpageUrl)
     }
 
-    /** Asks the relay for chapter frames after playback has started, then adds them to the live session. */
     private fun fetchStoryboardLater(url: String) = externalVideoController.fetchStoryboardLater(url) { sb ->
         val cur = _activePlayback.value
         val ext = cur?.external
@@ -3283,10 +3139,6 @@ class TvModel(
         }
     }
 
-    /**
-     * Saves the Discover video at [url] to the library, as video or as audio. [watch] is the watch result of the page
-     * or the player; without it, the watch result of the video page counts if it is of [url].
-     */
     fun saveExternalVideo(url: String, title: String, audioOnly: Boolean = false, watch: DiscoverWatchResult? = null) {
         if (_firstRunState.value.accountMode.isGuestLike) return
         val cleanUrl = url.trim()
@@ -3635,7 +3487,6 @@ class TvModel(
         _catalogSearch.value = _catalogSearch.value.copy(
             query = q,
             busy = true,
-            // Another query's titles never stand in for this one's while it searches.
             movies = if (sameQuery) _catalogSearch.value.movies else emptyList(),
             series = if (sameQuery) _catalogSearch.value.series else emptyList(),
             externalBusy = includeExternal,
@@ -3646,7 +3497,6 @@ class TvModel(
         _globalSearch.value = GlobalSearch(query = q, busy = true)
         try {
             coroutineScope {
-                // Movies and series show as each answers; neither waits for the other past the limit.
                 launch {
                     searchCatalogProgressively(catalogSearchRequests, q, catalogSearchLimitMs) { outcome, _ ->
                         val shown = _catalogSearch.value
@@ -3829,7 +3679,6 @@ class TvModel(
                         explicitStartPositionMs = explicitStartPositionMs,
                     )
                 }.onFailure { err ->
-                    // Finding no stream ends only this quick look: the picker below searches on.
                     _notice.value = err.message?.takeUnless { it.startsWith("No streams found") }
                         ?: "No instant match; checking all sources…"
                     openSourcesPicker(
@@ -3870,9 +3719,6 @@ class TvModel(
     fun refreshSourcesPicker() = externalSourcesController.refresh()
 
     fun closeSourcesPicker() = externalSourcesController.close { dismissOverlayIf(TvOverlay.SourcesPicker) }
-
-    private fun runExternalSourcesSearch(target: TvExternalSourcesTarget) =
-        externalSourcesController.runSearch(target)
 
     fun playExternalCandidate(candidate: ExternalCandidate, usePickerTarget: Boolean = true) {
         val target = if (usePickerTarget) _externalSearchState.value.target else null
@@ -4113,7 +3959,6 @@ class TvModel(
             season = season, episode = episode,
             findLocalTile = ::findLocalSeriesTile,
             awaitPlaybackMatch = { cleanImdb ->
-                // Wait while external playback is still resolving its stream URL (up to 30s).
                 var attempts = 0
                 while (!TvStateLogic.isActivePlaybackSameEpisode(_activePlayback.value, cleanImdb, season, episode) &&
                     _externalPlayBusy.value && attempts < 150
@@ -4239,7 +4084,6 @@ class TvModel(
         }
     }
 
-    // --- Unified Video Playback Queue (Sequential, Shuffle & Manual Up Next) ---
 
     fun startVideoQueue(
         items: List<TvVideoQueueItem>,
@@ -4490,7 +4334,6 @@ class TvModel(
         playback.castCommandSeq?.let { castLoads.music(it) }
     }
 
-    /** The cast that [playback] plays reached its end; the video player closes next, and the load stays ended. */
     fun finishCast(playback: TvActivePlayback) {
         playback.castCommandSeq?.let(castLoads::finish)
     }
@@ -5040,13 +4883,11 @@ class TvModel(
             }
         }
 
-        // Catalog movie/series (or library entry whose local key rotated): resume playback directly!
         val cleanImdb = TvRecentWatchLogic.normalizeImdbId(item.imdbId)
         val isSeries = item.mediaType.equals("series", ignoreCase = true) ||
             (item.season != null && item.episode != null)
         val showTitle = TvRecentWatchLogic.stripEpisodeSuffix(item.title)
 
-        // Prefer a local library match for the exact same IMDb + episode when available.
         if (cleanImdb.isNotEmpty()) {
             val localTile = _catalog.value.videos.firstOrNull { tile ->
                 !tile.imdb.isNullOrBlank() && TvRecentWatchLogic.normalizeImdbId(tile.imdb) == cleanImdb
@@ -5149,7 +4990,6 @@ class TvModel(
         }
     }
 
-    // --- TV Music Playback (NativePlayer audio) ---
 
     fun playAlbumTracks(album: LibraryTile, startIndex: Int = 0) {
         val tracks = album.items.map { TrackRow(album, it) }
@@ -5460,7 +5300,6 @@ class TvModel(
         )
     }
 
-    /** A load from a phone on this network. The state read that answers it already names it. */
     fun handleRemoteLoad(req: TvRemoteLoadRequest) {
         val load = newLanLoad(req)
         mainHandler.post {
@@ -5481,10 +5320,7 @@ class TvModel(
         lanLoad = lanLoad?.takeIf { it.seq == seq }?.copy(phase = phase, error = error) ?: return
     }
 
-    /**
-     * The cast load [seq] did not start. The phone that sent it reads one and the same text for every reason; the
-     * reason itself stays in the log of this TV.
-     */
+    // Keep the failure reason on the TV, not in the LAN reply.
     fun lanLoadFailed(seq: Long?, reason: String) {
         if (seq == null || lanLoad?.seq != seq) return
         Log.w("PearTubeTV", "LAN load failed: $reason")
@@ -5569,14 +5405,12 @@ class TvModel(
         setLanPhase(load.seq, TvLanPhase.Handed)
     }
 
-    /** Whether the queue that a phone on this network sent decides the next track. */
     private fun lanQueueLeads(load: TvLanLoad): Boolean = load.request.queue.isNotEmpty() && when (load.phase) {
         TvLanPhase.Handed -> castLoads.musicSeq == load.seq
         TvLanPhase.Opening, TvLanPhase.Failed -> true
         TvLanPhase.Ended -> false
     }
 
-    /** Plays the track [delta] places from the LAN load's track in its queue. */
     private fun stepLanQueue(delta: Int) {
         val load = lanLoad?.takeIf(::lanQueueLeads) ?: return
         openLanLoad(newLanLoad(load.request.neighbour(delta) ?: return))
@@ -5898,7 +5732,6 @@ class TvModel(
         syncStreamingFlag()
     }
 
-    // --- Provider Settings ---
 
     private val externalConfigActions by lazy {
         SharedExternalConfigActions(
@@ -5919,7 +5752,6 @@ class TvModel(
     fun testExternalTarget(targetKey: String, kind: String, id: String? = null, config: JSONObject? = null) =
         externalConfigActions.testTarget(targetKey, kind, id, config, noticeDetail = true)
 
-    // --- TV Account First-Run, Candidate QR Linking, Sync & Vault ---
 
     fun shouldBootAsGuest(): Boolean =
         TvFirstRunLogic.shouldBootAsGuest(_firstRunState.value.accountMode)
@@ -6249,7 +6081,6 @@ class TvModel(
         }
     }
 
-    /** Raises the furthest position for [key]; called on every player tick, apart from the timed resume writes. */
     fun recordChapterFurthest(key: String, positionMs: Long) {
         val vault = _vaultStatus.value
         if (vault.locked || key.isBlank() || positionMs <= (_chapterFurthest.value[key] ?: 0L)) return

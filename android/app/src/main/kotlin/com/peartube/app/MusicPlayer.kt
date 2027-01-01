@@ -82,7 +82,6 @@ data class TrackItem(
     /** A private library song: the engine serves its bytes only while the vault is unlocked. */
     val needsVault: Boolean get() = !isExternalStream && (entry.isPrivate || entry.locked)
 
-    /** Returns the webpage, stream, magnet, or PearTube channel link where this track is streamed from. */
     fun copyableSourceLink(): String? {
         externalSaveUrl?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
         externalVideoId.trim().takeIf { it.isNotEmpty() }?.let { return "https://www.youtube.com/watch?v=$it" }
@@ -282,18 +281,11 @@ data class QueueStep(
     val openTrack: TrackItem? = null,
     val seekToMs: Long? = null,
     val reachedEnd: Boolean = false,
-    /** There were songs to choose from, and no device has any of them. */
     val noneLeft: Boolean = false,
 )
 
-/**
- * Pure queue state transitions and JSON serialization (JVM-testable, no Android framework imports).
- */
 object MusicQueue {
-    /**
-     * Merges newly resolved stream fields onto the live queue item without overwriting
-     * concurrent metadata enrichment (album, artist, artUrl, albumBrowseId, track number).
-     */
+    // A stream resolution can race metadata enrichment. Keep the live metadata.
     fun mergeResolvedStreamFields(existing: TrackItem, resolved: TrackItem): TrackItem =
         existing.copy(
             entry = existing.entry.copy(
@@ -448,11 +440,6 @@ object MusicQueue {
         )
     }
 
-    /**
-     * Merges late-arriving Global Radio tracks (e.g. slower artist seeds or 1-hop related-artist
-     * discoveries) into Up Next after the first [preserveLeadingUpNext] upcoming tracks so the
-     * active track and immediate lookahead remain undisturbed while discoveries interleave smoothly.
-     */
     fun mergeIntoUpNext(
         state: MusicState,
         candidates: List<TrackItem>,
@@ -602,13 +589,8 @@ object MusicQueue {
         if (!state.hasQueue) return state
         return state.copy(order = state.order.take(state.index + 1), updatedAt = nowMs)
     }
-    /**
-     * Removes library tracks that are no longer in [entries], keeping external streams and the
-     * relative order of the remaining queue. Only tracks from sources present in [entries] can be
-     * removed: a partial catalog list still holds the other sources' tracks. When the current
-     * track disappears, the next surviving track takes its place paused at 0; when nothing
-     * survives, the queue is cleared.
-     */
+
+    // A partial list proves deletions only for sources it contains. External streams never depend on the library.
     fun reconcileWithEntries(
         state: MusicState,
         entries: List<Entry>,
@@ -653,10 +635,6 @@ object MusicQueue {
         )
     }
 
-    /**
-     * Returns up to [count] distinct upcoming tracks after the current position, wrapping around
-     * to the start of the queue when [RepeatMode.All] is active.
-     */
     fun upcomingTracks(state: MusicState, count: Int = 3): List<TrackItem> {
         if (!state.hasQueue || count <= 0 || state.order.size <= 1) return emptyList()
         val currentKey = state.currentTrack?.key
@@ -664,23 +642,14 @@ object MusicQueue {
         val seen = HashSet<String>(count + 1)
         if (currentKey != null) seen.add(currentKey)
 
-        var idx = state.index + 1
-        while (idx < state.order.size && out.size < count) {
-            val item = state.queue.getOrNull(state.order[idx])
-            if (item != null && !noDeviceHasIt(item.entry) && seen.add(item.key)) {
-                out.add(item)
-            }
-            idx++
-        }
-        if (state.repeat == RepeatMode.All && out.size < count) {
-            var wrap = 0
-            while (wrap < state.index && out.size < count) {
-                val item = state.queue.getOrNull(state.order[wrap])
-                if (item != null && !noDeviceHasIt(item.entry) && seen.add(item.key)) {
-                    out.add(item)
-                }
-                wrap++
-            }
+        val size = state.order.size
+        val lastOffset = if (state.repeat == RepeatMode.All) size - 1 else state.order.lastIndex - state.index
+        for (offset in 1..lastOffset) {
+            val index = (state.index + offset) % size
+            val item = state.queue.getOrNull(state.order[index]) ?: continue
+            if (noDeviceHasIt(item.entry) || !seen.add(item.key)) continue
+            out.add(item)
+            if (out.size == count) break
         }
         return out
     }
@@ -886,7 +855,6 @@ internal object ExternalStreamRetryPolicy {
         if (isInitialStart) {
             // Never silently jump to a different song when the user explicitly tapped a specific track.
             if (isUserSelectedTrack) return false
-            // Fail fast on startup timeouts so outages surface immediately; allow 1 retry on fast rejection.
             if (isTimeout) return false
             return autoSkipDepth < MAX_INITIAL_START_AUTO_SKIPS
         }
@@ -897,10 +865,7 @@ internal object ExternalStreamRetryPolicy {
     }
 }
 
-/**
- * Serializes rapid state persistence onto a single in-flight writer coroutine while coalescing
- * intermediate snapshots so concurrent AtomicFile writes never race on the same `.new` file.
- */
+// Serialize and coalesce snapshots; concurrent AtomicFile writes can race.
 internal class CoalescingStateWriter<T : Any>(
     private val scope: CoroutineScope,
     private val write: (T) -> Unit,
@@ -1002,7 +967,6 @@ internal class MusicStateStore @JvmOverloads constructor(file: File, private val
 internal const val NONE_LEFT = "No device has the songs left in this queue right now"
 internal const val NONE_HERE = "No device has these songs right now"
 
-/** The songs in the engine's newest list. */
 private class NewestList(entries: List<Entry>) {
     private val byKey = entries.associateBy { it.key }
 
@@ -1011,7 +975,6 @@ private class NewestList(entries: List<Entry>) {
         entries.filter { it.id.isNotBlank() && it.sha256.isNotBlank() }.associateBy { "${it.id}|${it.sha256}" }
     }
 
-    /** [song] as the list has it now, also when it is under another key. */
     fun find(song: Entry): Entry? = byKey[song.key] ?: byFile["${song.id}|${song.sha256}"]
 }
 
@@ -1027,11 +990,6 @@ internal fun songFailureText(failure: IpcByteSource.Failure, entry: Entry, onlin
     else -> "Not on this phone, and no device that has it answered"
 }
 
-/**
- * Manages AAudio-only playback via NativePlayer.openWithOptions (no video Surface needed),
- * 250 ms polling, auto-advance, lookahead prefetching of the next 3 tracks, and AtomicFile
- * persistence in dataDir/music-state.json (music-state.sealed with a vault).
- */
 class MusicPlayerController(
     private val context: Context,
     private val scope: CoroutineScope,
@@ -1047,9 +1005,7 @@ class MusicPlayerController(
     private val vaultConfigured: () -> Boolean = { false },
     private val vaultLocked: () -> Boolean = { false },
     private val online: () -> Boolean = { true },
-    /** Asks the engine for its list again, when it can know more about the song on screen than the app. */
     private val refreshLibrary: () -> Unit = {},
-    /** Shows a message; null takes [NONE_LEFT] away again. */
     private val onNotice: (String?) -> Unit = {},
 ) {
     private val stateStore = MusicStateStore(File(dataDir, "music-state.json"), vaultConfigured)
@@ -1059,13 +1015,10 @@ class MusicPlayerController(
     private var handle: Long = 0L
     private var openedKey: String? = null
 
-    /** Where the open library track's bytes come from, and its catalog entry; null for a URL or no track. */
     private var openedSource: Pair<IpcByteSource, Entry>? = null
 
-    /** The library on screen. A screen can hand over songs as they were when it opened. */
     private var library = NewestList(emptyList())
 
-    /** Says why the read of the current song failed, from what the engine's list says about the song. */
     private var whyItFailed: ((Entry) -> String)? = null
     private var openJob: Job? = null
     private var pollJob: Job? = null
@@ -1085,10 +1038,8 @@ class MusicPlayerController(
     private var provingAfterLock = vaultLocked()
     private val seenAfterLock = HashSet<String>()
 
-    /** Library tracks that failed one after the other while shuffling; [skipFailedTrack] stops at the limit. */
     private var failedInARow = 0
 
-    /** Orders a shuffled list; tests set a seeded one. */
     internal var shuffleRandom: Random = Random.Default
 
     private val stateWriter = CoalescingStateWriter<MusicState>(scope, ::writeAtomicState)
@@ -1109,7 +1060,6 @@ class MusicPlayerController(
         stateStore.save(snapshot)
     }
 
-    /** Applies a newer music playback snapshot synced from another linked device without auto-playing. */
     fun applyRemoteState(remote: AccountMusicState, availableEntries: List<Entry>) {
         val cur = _state.value
         if (cur.playing) return
@@ -1168,7 +1118,6 @@ class MusicPlayerController(
         maybeRefillAutoplay()
     }
 
-    /** False, with a notice, when no device has any of the [items]. */
     fun playNext(items: List<TrackItem>, sourceLabel: String = ""): Boolean =
         enqueue(items, sourceLabel) { state, songs -> MusicQueue.playNext(state, songs) }
 
@@ -1194,7 +1143,6 @@ class MusicPlayerController(
         return canPlay
     }
 
-    /** Shows the queue of [after]. The message that no song is left ends when a device may have an added one. */
     private fun showAdded(after: MusicState) {
         val before = _state.value
         val anyLeft = after.queue.drop(before.queue.size).any { !noDeviceHasIt(it.entry) }
@@ -1205,10 +1153,7 @@ class MusicPlayerController(
         schedulePrefetchUpcoming()
     }
 
-    /**
-     * Goes on with [step]. When the user asked for it and no device has any song to go on with, the open song stays
-     * as it is; a queue that has nothing open stops and says why.
-     */
+    // A failed manual skip must leave an open song alone.
     private fun advance(step: QueueStep, byUser: Boolean) {
         if (byUser && step.noneLeft && isSongOpen() && _state.value.error == null) {
             onNotice(NONE_LEFT)
@@ -1328,7 +1273,6 @@ class MusicPlayerController(
         step.seekToMs?.let(::seekTo)
     }
 
-    /** The user tapped the song at [orderIndex] in the queue. */
     fun jumpTo(orderIndex: Int) = advance(MusicQueue.jumpTo(_state.value, orderIndex), byUser = true)
 
     /** Moves to the track at [orderIndex] and [ms] in it without playing: the next play starts there. */
@@ -1388,7 +1332,6 @@ class MusicPlayerController(
         }
     }
 
-    /** Ensures infinite radio autoplay is active without toggling it off when already enabled. */
     fun ensureAutoplayEnabled(refillNow: Boolean = true) {
         val cur = _state.value
         val next = if (cur.autoplay) cur else cur.copy(autoplay = true, updatedAt = System.currentTimeMillis())
@@ -1441,10 +1384,6 @@ class MusicPlayerController(
         endRefillWait()
     }
 
-    /**
-     * Removes unplayed upcoming tracks by [normalizedArtist] (used when the user quick-skips or
-     * dislikes an artist during Global Radio) and triggers a background refill when needed.
-     */
     fun pruneArtistFromUpNext(normalizedArtist: String) {
         if (normalizedArtist.isEmpty()) return
         val cur = _state.value
@@ -1463,10 +1402,6 @@ class MusicPlayerController(
         maybeRefillAutoplay()
     }
 
-    /**
-     * Merges late-arriving radio tracks into Up Next only if the user is still listening to
-     * [expectedSourceLabel]. Safe to call from background discovery jobs.
-     */
     fun mergeRadioTracksIntoUpNext(
         tracks: List<TrackItem>,
         expectedSourceLabel: String = GLOBAL_RADIO_SOURCE_LABEL,
@@ -1478,11 +1413,7 @@ class MusicPlayerController(
         if (merged != cur) showAdded(merged)
     }
 
-    /**
-     * Resolves a castable stream URL for [track]. Library P2P tracks return "" so the cast engine
-     * sends their `peartube://watch/...` URI; external/cached tracks return a loopback or HTTPS URL
-     * that the cast stream relay exposes to the TV receiver.
-     */
+    // An empty URL tells the cast engine to send the library watch link.
     suspend fun resolveCastStreamUrl(track: TrackItem): String {
         if (!track.isExternalStream) return ""
         val cachedLocalFile = withContext(Dispatchers.IO) {
@@ -1535,7 +1466,6 @@ class MusicPlayerController(
         }
     }
 
-    /** Rule 3: Music waits for a video. Pauses audio, retains track, position, and queue. */
     fun pauseForVideo() {
         goOnAfterRefill = false
         val cur = _state.value
@@ -1548,7 +1478,6 @@ class MusicPlayerController(
         if (h != 0L) nativeCall("pause") { NativePlayer.pause(h) }
         pollJob?.cancel()
         pollJob = null
-        // Close the native handle so the video player owns audio cleanly, while keeping track & position.
         closeHandle()
         val waiting = MusicQueue.pauseForVideo(cur)
         _state.value = waiting
@@ -1587,18 +1516,13 @@ class MusicPlayerController(
         onPlaybackActiveChanged(false)
     }
 
-    /**
-     * Queued songs that a list after an unlock lacks but may still bring. The engine does not say when its list is
-     * complete, and time proves nothing. So a song counts as deleted only when a list since the unlock had it or the
-     * user removed it; any other stays queued, and Play tells why it cannot open.
-     */
+    // Unlock can return partial lists indefinitely. Only remove tracks seen since unlock or explicitly removed.
     private fun keptWhileLoading(queue: List<TrackItem>, entries: List<Entry>): List<Entry> {
         if (!provingAfterLock) return emptyList()
         entries.mapTo(seenAfterLock) { it.key }
-        return queue.filter { !it.isExternalStream && it.key !in seenAfterLock }.map { it.entry }
+        return queue.mapNotNull { if (!it.isExternalStream && it.key !in seenAfterLock) it.entry else null }
     }
 
-    /** The reason to show when [track] does not open: [failure], unless no list since the unlock had the song. */
     private fun openFailure(track: TrackItem, failure: String): String =
         if (provingAfterLock && !track.isExternalStream && track.key !in seenAfterLock) {
             "This song is not in your library right now. It may still be loading, or it was removed."
@@ -1630,7 +1554,6 @@ class MusicPlayerController(
         onPlaybackActiveChanged(false)
     }
 
-    /** Updates entry metadata/streamUrls when fresh catalog entries arrive from the worker. */
     fun refreshEntries(entries: List<Entry>) {
         library = NewestList(entries)
         val pending = pendingRemoteState
@@ -1681,7 +1604,6 @@ class MusicPlayerController(
         _state.value = withFreshReason(cur, cur.copy(queue = queue))
     }
 
-    /** [after], where the text on screen says what the fresh entries say. */
     private fun withFreshReason(before: MusicState, after: MusicState): MusicState {
         if (before.queue.indices.any { noDeviceHasIt(before.queue[it].entry) && !noDeviceHasIt(after.queue[it].entry) }) {
             onNotice(null)
@@ -1693,7 +1615,6 @@ class MusicPlayerController(
         return if (before.error == why(old)) after.copy(error = why(fresh)) else after
     }
 
-    /** Enriches a queued streaming track with resolved album, artist, artUrl, or track number. */
     fun updateTrackMetadata(
         trackKey: String,
         album: String? = null,
@@ -1763,7 +1684,7 @@ class MusicPlayerController(
 
         autoplayJob?.cancel()
         lastAutoplaySeedKey = seed.key
-        val existingIds = cur.queue.mapNotNull { it.externalVideoId.takeIf { id -> id.isNotBlank() } }.toSet()
+        val existingIds = cur.queue.mapNotNullTo(LinkedHashSet()) { it.externalVideoId.takeIf(String::isNotBlank) }
         goOnAfterRefill = advanceWhenReady
         _state.value = _state.value.copy(autoplayLoading = true)
         autoplayJob = scope.launch {
@@ -1795,11 +1716,6 @@ class MusicPlayerController(
         pinnedCacheKeys = next
     }
 
-    /**
-     * Pre-resolves and caches the next 3 upcoming tracks in the queue (both external HTTPS streams
-     * into [AudioStreamCache] and remote P2P library tracks via [prefetchLibraryTrack]) so manual
-     * skips and auto-advance transitions start immediately — even with the Android screen locked.
-     */
     private fun schedulePrefetchUpcoming(count: Int = PREFETCH_LOOKAHEAD) {
         val cur = _state.value
         if (!cur.hasQueue) return
@@ -1822,7 +1738,6 @@ class MusicPlayerController(
             delay(PREFETCH_DELAY_MS)
             for (nextTrack in upcoming) {
                 if (!nextTrack.isExternalStream) {
-                    // The list can say more about the song than when this was planned.
                     val entry = _state.value.queue.firstOrNull { it.key == nextTrack.key }?.entry ?: continue
                     if (!isSaved(entry) && !noDeviceHasIt(entry)) {
                         runCatching { prefetchLibraryTrack(entry) }
@@ -2012,7 +1927,6 @@ class MusicPlayerController(
                 return@launch
             }
 
-            // External stream path with multi-source load balancing & automatic playback failover.
             var resolveElapsedMs = 0L
             var resolveErrorMessage: String? = null
             var resolveNetworkBlocked = false
@@ -2298,9 +2212,7 @@ class MusicPlayerController(
                             _state.value = cur.copy(buffering = true, updatedAt = System.currentTimeMillis())
                             maybeRefillAutoplay(advanceWhenReady = true, force = true)
                         } else {
-                            // Transition directly into playing+buffering for the next track so the
-                            // foreground service wake lock and worklet stay continuously held across
-                            // screen-locked track changes.
+                            // Keep the service wake lock across track changes while the screen is locked.
                             advance(step, byUser = false)
                         }
                         break
@@ -2340,7 +2252,6 @@ class MusicPlayerController(
                                     val wasOnline = online()
                                     val why = { e: Entry -> songFailureText(readFailure, e, wasOnline) }
                                     whyItFailed = why
-                                    // The queue holds what the engine's last list said about the song.
                                     why(latest.queue.firstOrNull { it.key == entry.key }?.entry ?: entry)
                                 }
                             ps.error != null ->
@@ -2384,7 +2295,6 @@ class MusicPlayerController(
     }
 
     companion object {
-        /** How long a library song may load while its reads fail before the player stops and says why. */
         private const val SONG_WAIT_MS = 30_000L
         private const val PREFETCH_LOOKAHEAD = 1
         private const val PREFETCH_DELAY_MS = 4_000L

@@ -216,10 +216,7 @@ data class MiniCutoutRect(
     val cornerRadiusPx: Float,
 )
 
-/**
- * Hoisted video playback host that keeps one NativePlayer & PlayerHost surface alive across
- * Fullscreen <-> Floating Mini-Player <-> Android OS Picture-in-Picture <-> Background Audio transitions.
- */
+// Keep one native surface across fullscreen, mini, system PiP and background audio.
 @Composable
 fun VideoSessionHost(
     model: AppModel,
@@ -255,7 +252,6 @@ fun VideoSessionHost(
     var lastGoodPositionMs by remember(playbackId, entry.key) { mutableLongStateOf(startPositionMs ?: 0L) }
     // Stop records the position that the player stopped at; closing the screen must not write its older copy over it.
     var stopRecordedProgress by remember { mutableStateOf(false) }
-    // Where the seek bar is dragged to, or a seek the player has not reached yet.
     var target by remember { mutableStateOf<Long?>(null) }
     var seekedAt by remember { mutableLongStateOf(0L) }
     var scrubbing by remember { mutableStateOf(false) }
@@ -382,14 +378,11 @@ fun VideoSessionHost(
     val hostDensity = LocalDensity.current
     val miniCornerRadiusPx = remember(hostDensity) { with(hostDensity) { 18.dp.toPx() } }
 
-    // Keep PlayerHost mini-mode chrome and background-audio surface visibility aligned with mode.
     LaunchedEffect(host, mode, miniCornerRadiusPx) {
         host.setMiniMode(mode == VideoDisplayMode.Mini, miniCornerRadiusPx)
         host.setBackgroundAudioHidden(mode == VideoDisplayMode.BackgroundAudio)
     }
 
-    // Sync foreground/background video surface availability with NativePlayer so locking the screen,
-    // vault lock, or explicit background audio drains video packets with zero audio buffering.
     DisposableEffect(handle, vaultLocked, audioOnly) {
         val h = handle
         if (h != 0L) {
@@ -405,8 +398,6 @@ fun VideoSessionHost(
         onDispose { host.setBackgroundAudioListener(null) }
     }
 
-    // Background playback policy: keep playing videos decoding audio seamlessly across screen lock
-    // and app switching (MediaPlaybackService keeps AAudio, WakeLock, and P2P/proxy servers alive).
     // Only suspend the native player on ON_STOP when the user had already paused playback.
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     // The handle that ON_STOP suspended, until ON_START, Play or Stop takes it back; 0 when none.
@@ -444,16 +435,13 @@ fun VideoSessionHost(
     }
 
     var handledEnded by remember { mutableStateOf(false) }
-    /** The open player, with the position that may be saved. */
     fun readPlayer(h: Long): PlayerState = PlayerState.parse(NativePlayer.state(h)).orStoppedAt(lastGoodPositionMs)
 
-    /** The film plays, also again after its end: nothing goes on to the next film, and the next end counts. */
     fun onFilmPlays() {
         handledEnded = false
         upNextPrompt = null
     }
 
-    /** Every seek of the viewer. [h] must be the open player. */
     fun seekForViewer(h: Long, ms: Long) {
         resumeController.notifyUserSeek()
         target = ms
@@ -463,7 +451,6 @@ fun VideoSessionHost(
         if (handledEnded && !readPlayer(h).ended) onFilmPlays()
     }
 
-    // Bridge lockscreen / notification / headset / OS PiP RemoteAction controls into NativePlayer.
     DisposableEffect(handle, liveEntry.key) {
         val h = handle
         if (h != 0L) {
@@ -501,8 +488,6 @@ fun VideoSessionHost(
                         if (state.playing) pause() else play()
                     }
 
-                    // These controls also run while the app is stopped, when nothing recomposes and latestState keeps
-                    // its old value: read the player. null when this player is not open or does not answer.
                     private fun live(): PlayerState? =
                         if (handle != h) null else runCatching { readPlayer(h) }.getOrNull()
 
@@ -874,12 +859,9 @@ fun VideoSessionHost(
         seekForViewer(handle, ms.coerceIn(0L, length))
     }
 
-    // While the vault is locked, keep NativePlayer and lockscreen MediaSession audio alive
-    // without rendering video chrome or transparent Surface cutouts behind VaultLockScreen.
+    // A locked vault hides the surface and controls, not the active audio session.
     if (vaultLocked) return
 
-    // Mode 0: Audio-only background playback — video surface stays detached while a compact borderless
-    // bar lets the user return to video, toggle play/pause, or close cleanly at any time.
     if (mode == VideoDisplayMode.BackgroundAudio) {
         if (shouldShowBackgroundAudioBar(
                 hasActiveVideo = true,
@@ -903,7 +885,6 @@ fun VideoSessionHost(
         return
     }
 
-    // Mode 1: Android OS Picture-in-Picture — clean full-bleed video only (no chrome or in-app mini-player!)
     if (mode == VideoDisplayMode.Pip) {
         Box(Modifier.fillMaxSize()) {
             Slot(host, Modifier.fillMaxSize(), onBoundsInWindow = null)
@@ -914,7 +895,6 @@ fun VideoSessionHost(
         return
     }
 
-    // Mode 2: Refined floating draggable Mini-Player with spring corner snap, double-tap enlarge, and background audio
     if (mode == VideoDisplayMode.Mini) {
         FloatingVideoMiniPlayer(
             model = model,
@@ -939,7 +919,6 @@ fun VideoSessionHost(
         return
     }
 
-    // The phone's video page and landscape cinema share the same player and sheet stack.
     val cinema = landscape || isTv
     fun openPanel(next: VideoPanel) {
         show()
@@ -967,7 +946,7 @@ fun VideoSessionHost(
     }
 
     val audioOptions = remember(state.tracks, state.audio) {
-        state.tracks.filter { it.kind == "audio" }.map { it.option(state.audio) }
+        state.tracks.mapNotNull { if (it.kind == "audio") it.option(state.audio) else null }
     }
     val subtitles = remember(state.tracks) { state.tracks.filter { it.kind == "subtitle" } }
     // Subtitles in the stream come first; an external video's caption tracks fill in when it has none.
@@ -1134,7 +1113,6 @@ fun VideoSessionHost(
             AnimatedVisibility(controls || !state.playing || !hasFirstFrame || panel != null, enter = fadeIn(), exit = fadeOut()) {
                 ControlBands(Modifier.fillMaxSize().background(Scrim).windowInsetsPadding(WindowInsets.displayCutout), top = {
                     Row(
-                        // The portrait picture is small: no padding under the buttons, and the same sides as the time row.
                         Modifier.fillMaxWidth().padding(horizontal = if (cinema) 20.dp else 12.dp)
                             .padding(top = if (cinema) 14.dp else 8.dp, bottom = if (cinema) 14.dp else 0.dp),
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -1221,7 +1199,6 @@ fun VideoSessionHost(
                                 Box(Modifier.weight(1f)) { timeline() }
                                 if (length > 0) Text(clock(length), color = Ink, fontSize = 12.sp)
                             } else {
-                                // Chapters has the room that the clock and Full screen leave, however large the text is.
                                 Box(Modifier.weight(1f)) {
                                     if (hasChapters) VideoChip(null, "Chapters") { openPanel(VideoPanel.Chapters) }
                                 }
@@ -2059,7 +2036,6 @@ internal fun MiniPlayerContent(
     var initialized by remember { mutableStateOf(false) }
     var dragging by remember { mutableStateOf(false) }
     var showControls by remember { mutableStateOf(true) }
-    // Double tap toggles a bigger in-app mini player; only the Expand button goes fullscreen.
     var enlarged by remember { mutableStateOf(false) }
     val toggleSizeOnDoubleTap = {
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -2276,7 +2252,6 @@ internal fun MiniPlayerContent(
                 Box(Modifier.fillMaxSize().background(Bg))
             }
 
-            // Tap-to-reveal obsidian glass controls (auto-hides after 3 s while playing for unobstructed video)
             AnimatedVisibility(
                 visible = showControls || !playing || busy,
                 enter = fadeIn(tween(120)),
@@ -2289,7 +2264,6 @@ internal fun MiniPlayerContent(
                         .background(MiniScrim)
                         .padding(bottom = 2.5.dp),
                 ) {
-                    // Top bar: truncated title + accessible 44dp touch-target Background Audio, Expand & Close buttons
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2327,7 +2301,6 @@ internal fun MiniPlayerContent(
                         )
                     }
 
-                    // Center controls: -10s | 44dp Pearl Play/Pause | +10s
                     Box(
                         modifier = Modifier
                             .weight(1f)
@@ -2483,7 +2456,6 @@ private fun MiniSeekGlassButton(
     }
 }
 
-/** Backwards-compatible entry point delegating to [VideoSessionHost]. */
 @Composable
 fun PlayScreen(model: AppModel, host: PlayerHost, entry: Entry, startPositionMs: Long? = null) {
     VideoSessionHost(
@@ -2736,7 +2708,6 @@ private fun PlayerInfoPanel(
     }
 }
 
-// Darker at the edges, where the buttons and the clock are.
 private val Scrim = Brush.verticalGradient(
     0f to Color.Black.copy(alpha = 0.6f),
     0.3f to Color.Black.copy(alpha = 0.15f),
@@ -2794,12 +2765,6 @@ private fun OverlayButton(
     }
 }
 
-/**
- * The rows of controls over the picture: a bar at its top, a bar at its bottom and the transport between them, so
- * no row takes room from another one. The transport sits on the middle of the picture, and moves off it only to stay
- * 16 dp clear of each bar. Where the picture has no room for that, as on a narrow phone in portrait, it sits midway
- * between the bars.
- */
 @Composable
 private fun ControlBands(
     modifier: Modifier,
@@ -2830,7 +2795,6 @@ private fun ControlBands(
     }
 }
 
-/** A thin bar, thicker under the finger: tap or drag to seek. [fraction] is the position. */
 @Composable
 private fun SeekBar(
     fraction: Float,
@@ -2885,7 +2849,6 @@ private fun SeekBar(
             drawLine(Color.White.copy(alpha = 0.35f), Offset(0f, y), Offset(size.width, y), stroke, StrokeCap.Round)
             drawLine(Brand, Offset(0f, y), Offset(x, y), stroke, StrokeCap.Round)
         } else {
-            // Chapter segments: a small gap at each chapter start, played part in brand.
             val half = 1.5.dp.toPx()
             segments.forEachIndexed { i, seg ->
                 val from = seg.from * size.width + if (i > 0) half else 0f
@@ -2944,12 +2907,10 @@ private fun VideoPageDetails(
             .padding(top = 16.dp, bottom = 12.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        // The title and its line read as one block, apart from the actions.
         Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(entry.title, color = Ink, fontWeight = FontWeight.Bold, fontSize = 19.sp, lineHeight = 24.sp)
             if (metadata.isNotBlank()) Text(metadata, color = Dim, fontSize = 13.sp)
         }
-        // Wrap, so no action hides past the screen edge.
         FlowRow(
             Modifier.padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),

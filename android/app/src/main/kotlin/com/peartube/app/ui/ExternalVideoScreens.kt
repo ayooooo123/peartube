@@ -128,26 +128,18 @@ private enum class ChannelSortOption(val label: String) {
     Longest("Longest"),
 }
 
-private fun findFollowedCreator(
-    followedCreators: List<com.peartube.app.DiscoverCreator>,
-    id: String,
-    url: String,
-    source: String,
-    name: String,
-): com.peartube.app.DiscoverCreator? = com.peartube.shared.findFollowedCreator(
-    creators = followedCreators, id = id, url = url, source = source, name = name,
-)
-
 @Composable
-private fun rememberLibraryAndActiveIds(
+internal fun rememberLibraryAndActiveIds(
     entries: List<com.peartube.app.Entry>,
     acquireJobs: List<com.peartube.app.AcquireJob>,
 ): Pair<Set<String>, Set<String>> {
-    val libraryIds = remember(entries) { entries.map { it.id.lowercase(Locale.ROOT) }.toSet() }
+    val libraryIds = remember(entries) { entries.mapTo(HashSet()) { it.id.lowercase(Locale.ROOT) } }
     val activeAcquireIds = remember(acquireJobs) {
-        acquireJobs.filter { it.isActive }.map { it.id.lowercase(Locale.ROOT) }.filter { it.isNotBlank() }.toSet()
+        acquireJobs.mapNotNullTo(HashSet()) { job ->
+            if (job.isActive && job.id.isNotBlank()) job.id.lowercase(Locale.ROOT) else null
+        }
     }
-    return libraryIds to activeAcquireIds
+    return remember(libraryIds, activeAcquireIds) { libraryIds to activeAcquireIds }
 }
 
 @Composable
@@ -318,7 +310,7 @@ fun ExternalVideoWatchScreen(
 
                 val matchedFollowed = remember(followedCreators, data.creator) {
                     val c = data.creator
-                    findFollowedCreator(followedCreators, c.id, c.url, c.source, c.name)
+                    findFollowedCreator(followedCreators, c.id, c.url, handle = "", source = c.source, name = c.name)
                 }
                 val isCreatorFollowed = matchedFollowed != null || data.creator.followed
                 val resumeMs = remember(recent, data.webpageUrl, url) {
@@ -817,7 +809,7 @@ fun CreatorChannelScreen(
                 val data = channel ?: return@Column
                 val profile = data.creator
                 val matchedFollowed = remember(followedCreators, profile) {
-                    findFollowedCreator(followedCreators, profile.id, profile.url, profile.source, profile.name)
+                    findFollowedCreator(followedCreators, profile.id, profile.url, handle = "", source = profile.source, name = profile.name)
                 }
                 val isFollowed = matchedFollowed != null || profile.followed
                 // The relay supplies video tab keys. About uses this same response, never a new network request.

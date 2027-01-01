@@ -578,6 +578,19 @@ internal fun findFollowedCreator(
     creators = creators, id = id, url = url, handle = handle, source = source, name = name,
 )
 
+private inline fun <T> Iterable<T>.rankMatches(
+    threshold: Double = SearchRanking.MATCH_THRESHOLD,
+    score: (T) -> Double,
+): List<T> {
+    val matches = ArrayList<Pair<T, Double>>()
+    for (item in this) {
+        val relevance = score(item)
+        if (relevance >= threshold) matches.add(item to relevance)
+    }
+    matches.sortByDescending { it.second }
+    return matches.map { it.first }
+}
+
 @OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun SearchScreen(
@@ -613,20 +626,15 @@ fun SearchScreen(
     val acquireJobs by model.acquireJobs.collectAsState()
     val submittingIds by model.discoverSubmittingIds.collectAsState()
     val apiUrl = status?.apiUrl
-    val libraryIds = remember(entries) {
-        entries.map { it.id.lowercase(Locale.ROOT) }.toSet()
-    }
-    val activeAcquireIds = remember(acquireJobs) {
-        acquireJobs.filter { it.isActive }.map { it.id.lowercase(Locale.ROOT) }.filter { it.isNotBlank() }.toSet()
-    }
+    val (libraryIds, activeAcquireIds) = rememberLibraryAndActiveIds(entries, acquireJobs)
     var scanner by remember { mutableStateOf(false) }
     var pendingYouTubeSave by remember { mutableStateOf<YouTubeCandidate?>(null) }
     var selectedCatalogCinema by remember { mutableStateOf<CinemaDiscoverItem?>(null) }
     val libraryTilesByImdb = remember(catalog.videos) {
-        catalog.videos.mapNotNull { t -> t.imdb?.let { it to t } }.toMap()
+        buildMap<String, LibraryTile> { for (tile in catalog.videos) tile.imdb?.let { put(it, tile) } }
     }
     val libraryImdbIds = remember(libraryTilesByImdb) {
-        libraryTilesByImdb.keys.map { it.lowercase(Locale.ROOT) }.toSet()
+        libraryTilesByImdb.keys.mapTo(HashSet()) { it.lowercase(Locale.ROOT) }
     }
 
     val focusRequester = remember { FocusRequester() }
@@ -650,7 +658,6 @@ fun SearchScreen(
     var skipSpellCheckQuery by remember { mutableStateOf<String?>(null) }
     var dispatchedQuery by remember { mutableStateOf("") }
 
-    // Live debounced pre-flight spellcheck + Music + Movies & TV + Creators + Videos (YouTube/Rumble/Odysee/PeerTube)
     LaunchedEffect(trimmed, isLink, skipSpellCheckQuery) {
         if (isLink || trimmed.length < 2) {
             dispatchedQuery = ""
@@ -705,40 +712,32 @@ fun SearchScreen(
         }
     }
 
-    val followedCreatorIds = remember(creators) { creators.map { it.id }.toSet() }
-    val followedCreatorUrls = remember(creators) { creators.map { it.url.lowercase(Locale.ROOT) }.toSet() }
-
-    // Typo-tolerant, phonetic & popularity-aware local library search
-    val matchedAlbums = remember(catalog.albums, activeQuery, isLink) {
-        if (isLink || activeQuery.length < 2) emptyList()
-        else catalog.albums.mapNotNull { alb ->
-            val score = maxOf(
-                SearchRanking.textRelevance(activeQuery, alb.album.ifBlank { alb.title }, alb.artist),
-                SearchRanking.textRelevance(activeQuery, alb.artist, alb.album.ifBlank { alb.title }) * 0.92,
+    val followedCreatorIds = remember(creators) { creators.mapTo(HashSet()) { it.id } }
+    val followedCreatorUrls = remember(creators) { creators.mapTo(HashSet()) { it.url.lowercase(Locale.ROOT) } }
+    val libraryQuery = remember(activeQuery, isLink) {
+        if (isLink || activeQuery.length < 2) null else SearchRanking.Query(activeQuery)
+    }
+    val matchedAlbums = remember(catalog.albums, libraryQuery) {
+        if (libraryQuery == null) emptyList() else catalog.albums.rankMatches { album ->
+            val title = album.album.ifBlank { album.title }
+            maxOf(
+                SearchRanking.score(libraryQuery, title, album.artist),
+                SearchRanking.score(libraryQuery, album.artist, title) * 0.92,
             )
-            if (score >= 28.0) alb to score else null
-        }.sortedByDescending { it.second }.map { it.first }
+        }
     }
-    val matchedTracks = remember(catalog.allTracks, activeQuery, isLink) {
-        if (isLink || activeQuery.length < 2) emptyList()
-        else catalog.allTracks.mapNotNull { tr ->
-            val score = SearchRanking.textRelevance(activeQuery, tr.name, "${tr.artist} ${tr.albumName}")
-            if (score >= 30.0) tr to score else null
-        }.sortedByDescending { it.second }.map { it.first }
+    val matchedTracks = remember(catalog.allTracks, libraryQuery) {
+        if (libraryQuery == null) emptyList() else catalog.allTracks.rankMatches(threshold = 30.0) { track ->
+            SearchRanking.score(libraryQuery, track.name, "${track.artist} ${track.albumName}")
+        }
     }
-    val matchedFilms = remember(catalog.movies, catalog.series, activeQuery, isLink) {
-        if (isLink || activeQuery.length < 2) emptyList()
-        else (catalog.movies + catalog.series).mapNotNull { tile ->
-            val score = SearchRanking.textRelevance(activeQuery, tile.title, tile.year.orEmpty())
-            if (score >= 28.0) tile to score else null
-        }.sortedByDescending { it.second }.map { it.first }
+    val matchedFilms = remember(catalog.movies, catalog.series, libraryQuery) {
+        if (libraryQuery == null) emptyList() else (catalog.movies + catalog.series).rankMatches { tile ->
+            SearchRanking.score(libraryQuery, tile.title, tile.year.orEmpty())
+        }
     }
-    val matchedClips = remember(catalog.clips, activeQuery, isLink) {
-        if (isLink || activeQuery.length < 2) emptyList()
-        else catalog.clips.mapNotNull { tile ->
-            val score = SearchRanking.textRelevance(activeQuery, tile.title)
-            if (score >= 28.0) tile to score else null
-        }.sortedByDescending { it.second }.map { it.first }
+    val matchedClips = remember(catalog.clips, libraryQuery) {
+        if (libraryQuery == null) emptyList() else catalog.clips.rankMatches { SearchRanking.score(libraryQuery, it.title) }
     }
 
     val matchedArtist = remember(catalog.artists, activeQuery, searchable) {
@@ -747,7 +746,7 @@ fun SearchScreen(
     val hasLocalMusic = matchedArtist != null || matchedAlbums.isNotEmpty() || matchedTracks.isNotEmpty()
     val hasLibraryHits = hasLocalMusic || matchedFilms.isNotEmpty() || matchedClips.isNotEmpty()
     val ownedTrackSignatures = remember(catalog.allTracks) {
-        catalog.reachableTracks.map { "${fold(it.artist)}|${fold(it.name)}" }.toHashSet()
+        catalog.reachableTracks.mapTo(HashSet()) { "${fold(it.artist)}|${fold(it.name)}" }
     }
     val musicCatalogMatch = rawYtmSearch.query.equals(activeQuery, ignoreCase = true)
     val musicResult = remember(rawYtmSearch, musicCatalogMatch, activeQuery) {
@@ -757,8 +756,6 @@ fun SearchScreen(
     val musicCount = musicResult.totalCount
     val musicBusy = activeQuery.length >= 2 && !activeQuery.startsWith("@") && !isLink && ytmSearchBusy
 
-    // Merge multi-platform creators (Rumble, Odysee, PeerTube, YouTube from /v1/discover/browse)
-    // with YouTube typeahead & local swarm channels so official Rumble/Odysee/PeerTube creators rank natively.
     val mergedCreators = remember(rawSearchExternalCreators, rawCreatorSuggestions) {
         val out = ArrayList<CreatorSuggestion>(rawSearchExternalCreators.size + rawCreatorSuggestions.size)
         val seen = HashSet<String>()
@@ -1800,7 +1797,6 @@ fun SearchScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             if (watchHits.isNotEmpty()) item("watch-heading") { SearchSection("Movies and shows") }
-                            // The catalog's state shows above library matches too, so a library hit never hides it.
                             catalogStatus?.let { status ->
                                 item(key = "movietv-status") {
                                     when {

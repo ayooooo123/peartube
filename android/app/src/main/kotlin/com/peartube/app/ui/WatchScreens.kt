@@ -84,14 +84,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
-import com.peartube.app.CinemaDiscoverData
-import com.peartube.app.WatchFacts
 import com.peartube.app.WatchHomeFilter
-import com.peartube.app.addedOrder
 import com.peartube.app.entryOrderOf
-import com.peartube.app.watchFacts
 import com.peartube.app.savedTitle
-import com.peartube.app.watchedTitle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -130,7 +125,6 @@ import com.peartube.app.VideoQueueItem
 import com.peartube.app.VideoResumeInfo
 import com.peartube.app.WatchFilter
 import com.peartube.app.WatchProgress
-import com.peartube.app.findStartedVideos
 import com.peartube.app.formatTimeLeft
 import com.peartube.app.getCatalogTitle
 import com.peartube.app.imdbBackdropUrl
@@ -146,7 +140,6 @@ import com.peartube.app.plural
 import com.peartube.app.effectiveLoopbackApiUrl
 import com.peartube.app.primaryEntryForVideo
 import com.peartube.app.resolveRecentWatchImageCandidates
-import com.peartube.app.sortTitleKey
 import com.peartube.app.tileFactsLine
 import com.peartube.app.tileStateLabel
 import com.peartube.shared.CatalogShelf
@@ -160,7 +153,6 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import java.util.Locale
 
-/** A library title's kind in one word, as Watch writes it: Film · Show · Video. */
 internal fun watchKindWord(kind: LibraryKind): String = when (kind) {
     LibraryKind.Movie -> "Film"
     LibraryKind.Series -> "Show"
@@ -168,7 +160,6 @@ internal fun watchKindWord(kind: LibraryKind): String = when (kind) {
     LibraryKind.Album -> "Album"
 }
 
-/** The kind tag over a title page's name: FILM · SHOW · VIDEO. */
 @Composable
 internal fun WatchKindPill(word: String) {
     Text(
@@ -216,13 +207,8 @@ internal fun TitleRipeness(tile: LibraryTile, modifier: Modifier = Modifier, col
     RipenessLabel(ripeness, modifier, color)
 }
 
-/** What TalkBack reads for [SavedMark]. */
 internal const val SAVED_MARK = "Saved on this device"
 
-/**
- * The saved dot beside a title's facts (poster card, title page, My list row). It shows exactly when [savedTitle]
- * holds, the same predicate as the Saved filters, so a partly saved show is marked wherever it is listed.
- */
 @Composable
 internal fun SavedMark(tile: LibraryTile, size: Dp = 5.dp) {
     if (!savedTitle(tile)) return
@@ -235,10 +221,7 @@ internal fun SavedMark(tile: LibraryTile, size: Dp = 5.dp) {
     )
 }
 
-/**
- * See all's order and grid scroll for one pushed See all. It lives with the caller, so a title opened from the grid
- * and closed with Back finds See all as it was; a newly pushed See all starts at A to Z and the top.
- */
+// Back restores the same pushed grid; a new push must start fresh.
 internal class WatchSeeAllMemory {
     private var owner: Screen.WatchSeeAll? = null
     var sort: MutableState<WatchSeeAllSort> = mutableStateOf(WatchSeeAllSort.AToZ)
@@ -246,7 +229,6 @@ internal class WatchSeeAllMemory {
     var grid: LazyGridState = LazyGridState()
         private set
 
-    /** This memory for [screen]: kept when it is the same pushed See all, fresh for a new one. */
     fun of(screen: Screen.WatchSeeAll): WatchSeeAllMemory = apply {
         if (owner !== screen) {
             owner = screen
@@ -256,192 +238,6 @@ internal class WatchSeeAllMemory {
     }
 }
 
-/**
- * A recently watched entry's facts for [WatchHomeFilter]. [saved]: the entry is a library title that [savedTitle]
- * accepts, by its file or by its IMDb id (a catalog watch), so Saved keeps it exactly when it keeps that title.
- */
-internal fun watchFacts(item: RecentWatchEntry, saved: Boolean): WatchFacts = WatchFacts(
-    kind = when {
-        item.kind == "external_video" || item.mediaType.equals("clip", ignoreCase = true) -> LibraryKind.Clip
-        item.mediaType.equals("series", ignoreCase = true) || item.season != null -> LibraryKind.Series
-        item.mediaType.equals("movie", ignoreCase = true) -> LibraryKind.Movie
-        else -> null
-    },
-    saved = saved,
-    genres = item.genres.ifEmpty { null },
-)
-
-/**
- * The IMDb ids of the library's films and shows that [savedTitle] accepts. An online title is saved exactly when its
- * id is among them; with no library match it is not saved.
- */
-internal fun savedTitleIds(videos: List<LibraryTile>): Set<String> =
-    videos.filter { (it.kind == LibraryKind.Movie || it.kind == LibraryKind.Series) && savedTitle(it) }
-        .mapTo(HashSet()) { it.key.substringAfter(':') }
-
-/**
- * An online shelf item's facts; [genre] is the genre it was fetched for, when it came from a genre query. Saved
- * comes from [savedIds] ([savedTitleIds]), not from the engine's own flag, so Saved agrees with the library.
- */
-internal fun watchFacts(item: CatalogBrowseItem, savedIds: Set<String>, genre: String? = null): WatchFacts = WatchFacts(
-    kind = if (item.isSeries) LibraryKind.Series else LibraryKind.Movie,
-    saved = item.imdbId.isNotBlank() && item.imdbId in savedIds,
-    genres = (item.genres + listOfNotNull(genre)).ifEmpty { null },
-)
-
-/** A trending or popular title's facts; saved as for an online shelf item. */
-internal fun watchFacts(item: CinemaDiscoverItem, savedIds: Set<String>): WatchFacts = WatchFacts(
-    kind = if (item.kind.equals("series", ignoreCase = true)) LibraryKind.Series else LibraryKind.Movie,
-    saved = item.imdbId.isNotBlank() && item.imdbId in savedIds,
-    genres = item.genres.ifEmpty { null },
-)
-
-/**
- * What Watch › Home shows under its filter ([WatchHomeFilter]): every section keeps only the items the filter's one
- * predicate accepts, and [isEmpty] follows from the sections.
- */
-internal data class WatchHomeView(
-    /** Started titles, newest first: the Continue hero and Keep watching. */
-    val started: List<VideoResumeInfo>,
-    /** The hero when nothing is started. */
-    val featured: LibraryTile?,
-    /** The hero when no library title passes the filter: the first online title. */
-    val editorial: CinemaDiscoverItem?,
-    val movies: List<LibraryTile>,
-    val series: List<LibraryTile>,
-    val clips: List<LibraryTile>,
-    val recent: List<RecentWatchEntry>,
-    val becauseYouWatched: List<CatalogShelf>,
-    val shelves: List<CatalogShelf>,
-    val trending: List<CinemaDiscoverItem>,
-    val popular: List<CinemaDiscoverItem>,
-    val loading: Boolean,
-    val genreGrid: List<CatalogBrowseItem>,
-    val genreLoading: Boolean,
-) {
-    val isEmpty: Boolean
-        get() = started.isEmpty() && featured == null && editorial == null &&
-            movies.isEmpty() && series.isEmpty() && clips.isEmpty() && recent.isEmpty() &&
-            becauseYouWatched.isEmpty() && shelves.isEmpty() && trending.isEmpty() && popular.isEmpty() &&
-            !loading && genreGrid.isEmpty() && !genreLoading
-}
-
-/**
- * Builds Watch › Home from the library ([videos], [history]) and the online shelves. Curated shelves come from the
- * list loaded for the kind (Home's for All and Clips); trending and popular titles fill in only while there are no
- * curated shelves, and never under private routing.
- */
-internal fun watchHomeView(
-    filter: WatchHomeFilter,
-    videos: List<LibraryTile>,
-    history: Map<String, WatchProgress>,
-    recent: List<RecentWatchEntry>,
-    becauseYouWatched: List<CatalogShelf>,
-    homeShelves: List<CatalogShelf>,
-    movieShelves: List<CatalogShelf>,
-    seriesShelves: List<CatalogShelf>,
-    cinema: CinemaDiscoverData?,
-    cinemaLoading: Boolean,
-    privateRouting: Boolean,
-    genreItems: List<CatalogBrowseItem>,
-    genreBusy: Boolean,
-): WatchHomeView {
-    val titles = watchHomeTitles(filter, videos)
-    val started = findStartedVideos(titles, history)
-    val featured = if (started.isEmpty()) {
-        titles.firstOrNull { it.allSaved } ?: titles.firstOrNull { it.saved > 0 } ?: titles.firstOrNull()
-    } else {
-        null
-    }
-    val startedKeys = started.mapTo(HashSet()) { it.entry.key }
-    val savedKeys = videos.filter(::savedTitle).flatMapTo(HashSet()) { tile -> tile.items.map { it.entry.key } }
-    val savedIds = savedTitleIds(videos)
-    fun kept(shelf: CatalogShelf) =
-        shelf.copy(items = shelf.items.filter { filter.shows(watchFacts(it, savedIds)) }).takeIf { it.items.isNotEmpty() }
-    val shelves = when (filter.kind) {
-        WatchFilter.Movies -> movieShelves
-        WatchFilter.Series -> seriesShelves
-        else -> homeShelves
-    }.mapNotNull(::kept)
-    val online = !privateRouting
-    val trending = if (online && shelves.isEmpty()) cinema?.movies.orEmpty().filter { filter.shows(watchFacts(it, savedIds)) } else emptyList()
-    val popular = if (online && shelves.isEmpty()) cinema?.series.orEmpty().filter { filter.shows(watchFacts(it, savedIds)) } else emptyList()
-    // Saved online titles can still arrive, so Saved waits for the load like the other filters.
-    val onlineTitlesPass = listOf(LibraryKind.Movie, LibraryKind.Series).any { filter.shows(WatchFacts(it, saved = true, genres = null)) }
-    val genreGrid = if (filter.genre.isEmpty()) emptyList() else genreItems.filter { filter.shows(watchFacts(it, savedIds, filter.genre)) }
-    return WatchHomeView(
-        started = started,
-        featured = featured,
-        editorial = if (titles.isEmpty()) {
-            shelves.firstOrNull()?.items?.firstOrNull()?.toCinemaDiscoverItem() ?: trending.firstOrNull() ?: popular.firstOrNull()
-        } else {
-            null
-        },
-        movies = titles.filter { it.kind == LibraryKind.Movie },
-        series = titles.filter { it.kind == LibraryKind.Series },
-        clips = titles.filter { it.kind == LibraryKind.Clip },
-        recent = recent.filter { entry ->
-            (entry.kind != "library" || entry.entryKey.isBlank() || entry.entryKey !in startedKeys) &&
-                filter.shows(
-                    watchFacts(
-                        entry,
-                        saved = (entry.kind == "library" && entry.entryKey in savedKeys) ||
-                            (entry.imdbId.isNotBlank() && entry.imdbId.trim() in savedIds),
-                    ),
-                )
-        }.take(16),
-        becauseYouWatched = becauseYouWatched.mapNotNull(::kept).take(3),
-        shelves = shelves,
-        trending = trending,
-        popular = popular,
-        loading = online && cinemaLoading && onlineTitlesPass && shelves.isEmpty() && trending.isEmpty() && popular.isEmpty(),
-        genreGrid = genreGrid,
-        genreLoading = filter.genre.isNotEmpty() && genreBusy && genreItems.isEmpty(),
-    )
-}
-
-/** The library titles Watch › Home shows under [filter]; its Movies, TV shows and Clips sections and See all. */
-internal fun watchHomeTitles(filter: WatchHomeFilter, videos: List<LibraryTile>): List<LibraryTile> =
-    videos.filter { filter.shows(watchFacts(it)) }
-
-/** See all's orders (design at-8). Not watched keeps the titles with no watch history, A to Z. */
-internal enum class WatchSeeAllSort(val label: String) {
-    RecentlyAdded("Recently added"),
-    AToZ("A to Z"),
-    Year("Year"),
-    NotWatched("Not watched"),
-}
-
-/**
- * See all for [kind]: exactly the titles Watch › Home's shelf of that kind shows under [filter], in [sort] order.
- * "Recently added" is catalog order ([addedOrder]); a title with no year sorts after those with one.
- */
-internal fun watchSeeAllTitles(
-    filter: WatchHomeFilter,
-    kind: LibraryKind,
-    videos: List<LibraryTile>,
-    history: Map<String, WatchProgress>,
-    entryOrder: Map<String, Int>,
-    sort: WatchSeeAllSort,
-): List<LibraryTile> {
-    val titles = watchHomeTitles(filter, videos).filter { it.kind == kind }
-    val aToZ = compareBy<LibraryTile>({ sortTitleKey(it.title) }, { it.title.lowercase(Locale.ROOT) })
-    return when (sort) {
-        WatchSeeAllSort.RecentlyAdded -> titles.sortedWith(compareByDescending<LibraryTile> { addedOrder(it, entryOrder) }.then(aToZ))
-        WatchSeeAllSort.AToZ -> titles.sortedWith(aToZ)
-        WatchSeeAllSort.Year -> titles.sortedWith(
-            compareBy<LibraryTile> { it.year?.take(4)?.toIntOrNull() == null }
-                .thenByDescending { it.year?.take(4)?.toIntOrNull() ?: 0 }
-                .then(aToZ),
-        )
-        WatchSeeAllSort.NotWatched -> titles.filterNot { watchedTitle(it, history) }.sortedWith(aToZ)
-    }
-}
-
-/**
- * Watch › Home › See all (design at-8): one kind's titles under Home's filter, as an even 3-column grid of 2:3
- * posters with the four orders. Back returns to Home, its filter and scroll unchanged.
- */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun WatchSeeAllScreen(
@@ -541,7 +337,6 @@ internal fun WatchSeeAllScreen(
 
 internal const val WATCH_SEE_ALL_GRID = "watch-see-all-grid"
 
-/** Watch › Home's empty state, from the same filter that emptied it. */
 internal fun watchHomeEmptyText(filter: WatchHomeFilter, hasAlbums: Boolean): String = when {
     filter.genre.isNotEmpty() -> "No ${filter.genre} titles available right now."
     filter.saved -> "Nothing here is saved on this device."
@@ -552,7 +347,6 @@ internal fun watchHomeEmptyText(filter: WatchHomeFilter, hasAlbums: Boolean): St
     else -> "Nothing in your library yet."
 }
 
-/** A Watch filter or sort chip: a filled pill when selected. */
 @Composable
 internal fun WatchChip(label: String, selected: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
     Box(
@@ -575,7 +369,6 @@ internal fun WatchChip(label: String, selected: Boolean, onClick: () -> Unit, mo
     }
 }
 
-/** A row of 2:3 library posters under a section title, with See all when [onSeeAll] is set. */
 @Composable
 private fun WatchPosterShelf(
     title: String,
@@ -614,11 +407,6 @@ private fun WatchPosterShelf(
     }
 }
 
-/**
- * Watch › Home: the kind pills, Saved and the genre chips over the Continue hero, Keep watching, Movies, TV shows
- * and Clips from the library, then history and the online shelves. Every section comes from one [watchHomeView].
- * [listState] lives with the caller, so returning from a title or See all keeps the scroll.
- */
 @Composable
 fun WatchScreen(
     model: AppModel,
@@ -702,7 +490,6 @@ fun WatchScreen(
     val onSeeAll = { seeAll: LibraryKind -> model.pushScreen(Screen.WatchSeeAll(seeAll)) }
 
     Column(Modifier.fillMaxSize().padding(top = topPadding)) {
-        // All · Movies · TV Shows · Clips · Saved
         LazyRow(
             modifier = Modifier.fillMaxWidth(),
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 4.dp),
@@ -1007,15 +794,12 @@ fun WatchScreen(
 internal const val WATCH_SEE_ALL_MOVIES = "watch-see-all-movies"
 internal const val WATCH_SEE_ALL_SERIES = "watch-see-all-series"
 
-/** What Creators › Feed shows under its filter ([CreatorsFeedFilter]); every section passes the same filter. */
 internal data class CreatorsFeedView(
     val videoChannels: List<PorchPersonRow>,
     val recommended: List<DiscoverItem>,
     val shelves: List<CreatorsVideoShelf>,
 ) {
-    /** Sections from the creator platforms (followed feeds and their shelves). */
     val hasExternal: Boolean get() = recommended.isNotEmpty() || shelves.isNotEmpty()
-    /** Nothing is shown, so the Feed shows its empty state. */
     val isEmpty: Boolean get() = videoChannels.isEmpty() && !hasExternal
 }
 
@@ -1027,7 +811,6 @@ internal fun creatorsFeedView(videoChannels: List<PorchPersonRow>, bundle: Creat
         shelves = bundle.shelves,
     )
 
-/** Creators › Feed: new videos from followed channels, recommended channels and the Follow dialog. */
 @Composable
 fun CreatorsFeed(
     model: AppModel,
@@ -1040,7 +823,6 @@ fun CreatorsFeed(
     val settings by model.settings.collectAsState()
     val entries by model.entries.collectAsState()
     val followed by model.followedChannels.collectAsState()
-    // Each followed channel with videos, featuring its latest video; its music shows on Music › Home.
     val videoChannels = remember(catalog.tiles, entries, followed) {
         buildPorchRows(catalog, entries, followed, PorchKind.Video)
     }
@@ -1083,17 +865,12 @@ fun CreatorsFeed(
     }
 }
 
-/** Each followed native channel's latest item of any kind, keyed by native key. */
 internal fun latestTilesByChannel(
     catalog: LibraryCatalog,
     entries: List<Entry>,
     followed: List<FollowedChannel>,
 ): Map<String, LibraryTile> = buildPorchRows(catalog, entries, followed).associate { it.sourceKey to it.featuredTile }
 
-/**
- * Opens a followed channel: a native channel's latest item (an album opens the album page, a video its title page);
- * an external creator its channel page; a native channel with nothing synced yet says so.
- */
 internal fun openFollowedChannel(
     model: AppModel,
     channel: FollowedChannel,
@@ -1115,7 +892,6 @@ internal fun openFollowedChannel(
     }
 }
 
-/** The channel list, creator watch history and videos saved on this device. */
 @Composable
 fun CreatorsFollowing(
     model: AppModel,
@@ -1343,12 +1119,7 @@ private fun WatchCreatorsBrowser(
         )
     }
 
-    val libraryIds = remember(entries) {
-        entries.map { it.id.lowercase(Locale.ROOT) }.toSet()
-    }
-    val activeAcquireIds = remember(acquireJobs) {
-        acquireJobs.filter { it.isActive }.map { it.id.lowercase(Locale.ROOT) }.filter { it.isNotBlank() }.toSet()
-    }
+    val (libraryIds, activeAcquireIds) = rememberLibraryAndActiveIds(entries, acquireJobs)
     val followedAvatarById = remember(creators) {
         creators.filter { it.id.isNotBlank() && it.avatar.isNotBlank() }.associate { it.id to it.avatar }
     }
@@ -1367,10 +1138,12 @@ private fun WatchCreatorsBrowser(
         return ""
     }
 
-    val followedUrls = remember(creators) { creators.map { normalizeDiscoverUrlKey(it.url) }.filter { it.isNotBlank() }.toSet() }
-    val followedIds = remember(creators) { creators.map { it.id }.filter { it.isNotBlank() }.toSet() }
+    val followedUrls = remember(creators) {
+        creators.mapNotNullTo(HashSet()) { normalizeDiscoverUrlKey(it.url).takeIf(String::isNotBlank) }
+    }
+    val followedIds = remember(creators) { creators.mapNotNullTo(HashSet()) { it.id.takeIf(String::isNotBlank) } }
     val followedNames = remember(creators) {
-        creators.map { "${it.source.lowercase(Locale.ROOT)}:${it.displayName.lowercase(Locale.ROOT)}" }.toSet()
+        creators.mapTo(HashSet()) { "${it.source.lowercase(Locale.ROOT)}:${it.displayName.lowercase(Locale.ROOT)}" }
     }
 
     val discoverChannels = remember(bundle.discoveredCreators, featured, filter, followedIds, followedUrls, followedNames, privateRouting) {
@@ -1449,7 +1222,6 @@ private fun WatchCreatorsBrowser(
             contentPadding = PaddingValues(top = 6.dp, bottom = bottomPadding),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // 1. Followed channels compact avatar rail + Follow CTA
             item(key = "watch-creators-rail") {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
@@ -1564,7 +1336,6 @@ private fun WatchCreatorsBrowser(
                 }
             }
 
-            // 2. Platform & Topic filter chips
             item(key = "watch-creators-filters") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     LazyRow(
@@ -1617,7 +1388,6 @@ private fun WatchCreatorsBrowser(
                 }
             }
 
-            // The latest item from each followed channel whose newest drop is a video (Home's porch on main).
             if (feed.videoChannels.isNotEmpty()) {
                 item(key = "watch-creators-latest") {
                     ThePorchSection(
@@ -1632,7 +1402,6 @@ private fun WatchCreatorsBrowser(
                 }
             }
 
-            // Private routing banner (never fires clearnet discover.browse)
             if (privateRouting) {
                 item(key = "watch-creators-private-banner") {
                     Row(
@@ -1671,7 +1440,6 @@ private fun WatchCreatorsBrowser(
                 }
             }
 
-            // Error + Retry card if initial HRPC browse failed with nothing cached
             if (!showSkeleton && shelvesError != null && !feed.hasExternal) {
                 item(key = "watch-creators-error") {
                     Column(
@@ -1710,7 +1478,6 @@ private fun WatchCreatorsBrowser(
                 }
             }
 
-            // Empty state when private routing is on and user follows 0 creators (or filtered empty)
             if (!showSkeleton && shelvesError == null && feed.isEmpty && resume.isEmpty()) {
                 item(key = "watch-creators-empty") {
                     Column(
@@ -1769,7 +1536,6 @@ private fun WatchCreatorsBrowser(
                 }
             }
 
-            // 3. Lead with the first recommendation, then use compact rows.
             if (feed.recommended.isNotEmpty()) {
                 val recTitle = when {
                     filter.topic.isNotEmpty() -> {
@@ -1818,7 +1584,6 @@ private fun WatchCreatorsBrowser(
                 }
             }
 
-            // 4. Horizontal Video Shelves by Platform & Topic
             if (feed.shelves.isNotEmpty()) {
                 items(
                     items = feed.shelves,
@@ -1838,7 +1603,6 @@ private fun WatchCreatorsBrowser(
                 }
             }
 
-            // 5. Discover Channels shelf (secondary, compact horizontal cards at bottom)
             if (discoverChannels.isNotEmpty()) {
                 item(key = "watch-creators-discover-channels") {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -2875,7 +2639,6 @@ fun CatalogShelfBrowseScreen(
             .background(Bg)
             .statusBarsPadding(),
     ) {
-        // Top header bar: Back + title + item count + Top / Top Rated toggle
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -3049,8 +2812,6 @@ fun CatalogShelfBrowseScreen(
         }
     }
 }
-
-// ---- Featured hero banner for Watch
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -3311,7 +3072,7 @@ fun TitleDetailScreen(
     val primarySaved = primaryEntry?.let { isSaved(it) } == true
     var mediaDeferred by remember(tile.key, primaryEntry?.key, primarySaved) { mutableStateOf(!primarySaved) }
 
-    // Law 5: read local headers only when already saved on device; zero background remote probes.
+    // Never probe remote media for headers in the background.
     LaunchedEffect(tile.key, primaryEntry?.key, primarySaved) {
         if (primaryEntry != null && primarySaved && probedMedia == null) {
             model.loopbackApi.entryInfo(primaryEntry.key, read = false).onSuccess { res ->
@@ -3444,7 +3205,6 @@ fun TitleDetailScreen(
             contentPadding = PaddingValues(bottom = 32.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            // Cinematic full-bleed 16:9 IMDb backdrop hero melting smoothly into Bg
             item(key = "title-cinematic-hero") {
                 val hue = normalizeHue(tile.seed)
                 val heroHeight = 250.dp + statusBarTop
@@ -3548,7 +3308,6 @@ fun TitleDetailScreen(
                         }
                     }
 
-                    // Primary Pearl Play/Resume pill + Cast & More icon buttons
                     if (primaryEntry != null) {
                         val playLabel = when {
                             tile.kind == LibraryKind.Series && primaryResume != null -> "Resume ${primaryEntry.episodeLabel}"
@@ -3634,7 +3393,6 @@ fun TitleDetailScreen(
                         }
 
                         TitleRipeness(tile, modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp))
-                        // Wave 1 #1: Calm 12sp tabular Truth Line in a 44dp touch target directly under warm Pearl CTA
                         CalmProvenanceTruthLine(
                             summary = videoProvenance,
                             onClick = { showProvenance = true },
@@ -3713,7 +3471,6 @@ fun TitleDetailScreen(
                         }
                     }
 
-                    // Rich Cinemeta synopsis, subtle inline genres, and cast line
                     val meta = titleMeta
                     if (meta != null && (meta.genres.isNotEmpty() || meta.description.isNotBlank() || meta.cast.isNotEmpty())) {
                         Column(
@@ -3973,7 +3730,6 @@ fun TitleDetailScreen(
             }
         }
 
-        // Floating circular Back button over top-left of backdrop
         Box(
             modifier = Modifier
                 .align(Alignment.TopStart)

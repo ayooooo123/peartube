@@ -58,6 +58,23 @@ if (typeof MessageChannel === 'function') {
   pumpChannel.port2.unref?.()
 }
 let closed = true
+
+function abortSafe (ctl) {
+  try { ctl?.abort?.() } catch (err) { globalThis.console?.debug?.('abortSafe:', err) }
+}
+
+function cancelReaderSafe (reader) {
+  try {
+    const p = reader?.cancel?.()
+    if (p && typeof p.catch === 'function') p.catch(err => globalThis.console?.debug?.('cancelReaderSafe:', err))
+  } catch (err) {
+    globalThis.console?.debug?.('cancelReaderSafe:', err)
+  }
+}
+
+function closeSafe (obj, method = 'close') {
+  try { obj?.[method]?.() } catch (err) { globalThis.console?.debug?.('closeSafe:', err) }
+}
 let configured = false
 let activeSeq = 0
 let workerPrefetch = false
@@ -252,8 +269,8 @@ function abortEarlyStart () {
   const es = earlyStartState
   if (!es) return
   earlyStartState = null
-  try { es.cueCtl?.abort?.() } catch {}
-  try { es.targetCtl?.abort?.() } catch {}
+  abortSafe(es.cueCtl)
+  abortSafe(es.targetCtl)
 }
 
 // Inspect top-level ISO BMFF box headers in the initial chunk(s):
@@ -331,7 +348,7 @@ function launchEarlyTargetFetch (es, url, cue) {
 function abortPrewarm () {
   if (!prewarmCache) return
   clearTimeout(prewarmCache.timer)
-  try { prewarmCache.ctl.abort() } catch {}
+  abortSafe(prewarmCache.ctl)
   prewarmCache = null
 }
 
@@ -381,8 +398,8 @@ function appendPrewarmChunkInRust (start, writeOff, u8) {
 
 function abortSeekPrewarm (clearRust = true) {
   if (seekPrewarm) {
-    try { seekPrewarm.reader?.cancel?.().catch?.(() => {}) } catch {}
-    try { seekPrewarm.ctl.abort() } catch {}
+    cancelReaderSafe(seekPrewarm.reader)
+    abortSafe(seekPrewarm.ctl)
     seekPrewarm = null
   }
   if (clearRust) wasm?.pt_cache_clear_prewarm?.()
@@ -586,7 +603,7 @@ function abortDeferredTail () {
     deferredTailTimer = null
   }
   if (deferredTailCtl) {
-    try { deferredTailCtl.abort() } catch {}
+    abortSafe(deferredTailCtl)
     deferredTailCtl = null
   }
   deferredTailPromise = null
@@ -607,7 +624,7 @@ async function readResponseWithWatchdog (r, wd, entry, myOpenGen) {
   while (true) {
     const { done, value } = await reader.read()
     if (closed || myOpenGen !== openGen) {
-      try { reader.cancel() } catch {}
+      cancelReaderSafe(reader)
       return null
     }
     if (value && value.byteLength > 0) {
@@ -637,7 +654,7 @@ function startDeferredTailFetch (highPriority) {
       for (let attempt = 0; attempt < 2; attempt++) {
         if (closed || myOpenGen !== openGen || ctl.signal.aborted) return false
         const attemptCtl = new AbortController()
-        const onParentAbort = () => { try { attemptCtl.abort() } catch {} }
+        const onParentAbort = () => abortSafe(attemptCtl)
         ctl.signal.addEventListener('abort', onParentAbort, { once: true })
         const entry = { reader: null, lastProgressAt: performance.now() }
         const wd = armStallWatchdog(
@@ -958,13 +975,13 @@ function resetBinaryCueCache () {
 
 function abortCueSearch () {
   if (!cueSearchCtl) return
-  try { cueSearchCtl.abort() } catch {}
+  abortSafe(cueSearchCtl)
   cueSearchCtl = null
 }
 
 function abortSubBackfill () {
   if (!subBackfillCtl) return
-  try { subBackfillCtl.abort() } catch (err) { void err }
+  abortSafe(subBackfillCtl)
   subBackfillCtl = null
 }
 
@@ -1344,8 +1361,8 @@ function abortContinuousStream () {
   if (!st) return false
   continuousStream = null
   st.wd?.stop()
-  try { st.ctl.abort() } catch {}
-  try { st.reader?.cancel?.().catch?.(() => {}) } catch {}
+  abortSafe(st.ctl)
+  cancelReaderSafe(st.reader)
   if (st.resumeWaiter) {
     const wake = st.resumeWaiter
     st.resumeWaiter = null
@@ -1480,10 +1497,6 @@ function finishContinuousStream (st) {
     wasm?.pt_cache_set_inflight?.(st.midBlockIdx >>> 0, 0)
   }
   if (continuousStream === st) continuousStream = null
-}
-
-function cancelReaderSafe (reader) {
-  try { reader.cancel() } catch {}
 }
 
 function scheduleContinuousReconnect (st, nextCursor, readBytes) {
@@ -1659,7 +1672,7 @@ function startContinuousStream (rawStartOff, opts = {}) {
   const seq = opts.seq ?? activeSeq
   const startOff = opts.exact ? Math.max(0, Math.min(streamLen, Math.floor(rawStartOff))) : nextUncachedOffset(rawStartOff)
   if (closed || !streamUrl || streamLen <= 0 || startOff >= streamLen) {
-    try { opts.preFetch?.ctl?.abort?.() } catch {}
+    abortSafe(opts.preFetch?.ctl)
     return { readyPromise: Promise.resolve(true), startOff, isReady: () => true, isDone: () => true, state: null }
   }
   const startBlk = Math.floor(startOff / STREAM_BLOCK)
@@ -1678,9 +1691,7 @@ function startContinuousStream (rawStartOff, opts = {}) {
     preFetch.startOff === startOff &&
     (preFetch.splitOff || 0) === splitOff
   )
-  if (preFetch && !usePreFetch) {
-    try { preFetch.ctl?.abort?.() } catch {}
-  }
+  if (preFetch && !usePreFetch) abortSafe(preFetch.ctl)
   const ctl = usePreFetch ? preFetch.ctl : new AbortController()
   const { st, readyPromise } = createContinuousStreamState({
     startOff,
@@ -1765,13 +1776,13 @@ function cancelInFlightEntry (entry) {
   if (!entry) return
   entry.wd?.stop?.()
   if (entry.readers) {
-    for (const r of entry.readers) { try { r?.cancel?.().catch?.(() => {}) } catch {} }
+    for (const r of entry.readers) cancelReaderSafe(r)
   }
-  try { entry.reader?.cancel?.().catch?.(() => {}) } catch {}
+  cancelReaderSafe(entry.reader)
   if (entry.ctls) {
-    for (const c of entry.ctls) { try { c.abort() } catch {} }
+    for (const c of entry.ctls) abortSafe(c)
   }
-  try { entry.ctl?.abort?.() } catch {}
+  abortSafe(entry.ctl)
 }
 
 function countActiveWorkerSockets () {
@@ -1888,7 +1899,7 @@ async function drainWatchedResponse (res, { ctl, wd, entry, flushBytes, recordBy
     }
     while (true) {
       const { done, value } = await reader.read()
-      if (isStopped()) { try { reader.cancel() } catch {} return false }
+      if (isStopped()) { cancelReaderSafe(reader); return false }
       if (wd.wasTimedOut() || ctl.signal.aborted) { flush(false); throw new Error(stallErr) }
       if (value && value.byteLength > 0) {
         wd.touch()
@@ -1968,8 +1979,7 @@ function startStripedWorkerBlockFetch (idx) {
       recordThroughput(expectedLen, performance.now() - t0)
       onFetchHealthy()
       finish()
-      if (configured && !eof && !bufferedAhead()) schedulePump(0)
-      pumpWorkerPrefetch(prefetchAnchorBlock)
+      resumePumpAndPrefetch()
     } else if (committedAny && configured && !eof && !bufferedAhead()) {
       schedulePump(0)
     }
@@ -2212,8 +2222,8 @@ function armStallWatchdog (ctl, entry, stallMs, maxTotalMs = 0) {
   let timedOut = false
   const trigger = () => {
     timedOut = true
-    try { ctl.abort() } catch {}
-    try { entry.reader?.cancel?.().catch?.(() => {}) } catch {}
+    abortSafe(ctl)
+    cancelReaderSafe(entry.reader)
   }
   const touch = () => {
     entry.lastProgressAt = performance.now()
@@ -2483,7 +2493,7 @@ function applyPromotedSeekPrewarm (sp, promotedEnd) {
 async function prepareSeekHintData (clusterOff, relPos, seq, preFetch = null) {
   const dropPreFetch = () => {
     if (preFetch) {
-      try { preFetch.ctl?.abort?.() } catch {}
+      abortSafe(preFetch.ctl)
       preFetch = null
     }
   }
@@ -2741,7 +2751,7 @@ async function fetchTailProbe (url, totalLen, seq) {
   const len = Math.min(TAIL_PROBE_BYTES, totalLen)
   const start = totalLen - len
   const ctl = new AbortController()
-  const timer = setTimeout(() => { try { ctl.abort() } catch {} }, 1200)
+  const timer = setTimeout(() => abortSafe(ctl), 1200)
   try {
     const r = await fetch(url, {
       headers: { Range: 'bytes=' + start + '-' + (totalLen - 1) },
@@ -2766,7 +2776,7 @@ async function drainFallbackHead (reader, headChunk, headDone, expectedLen, seq,
     const { done, value } = await reader.read()
     if (closed || seq !== activeSeq) {
       clearTimeout(killTimer)
-      try { reader.cancel() } catch {}
+      cancelReaderSafe(reader)
       return
     }
     if (value && value.byteLength > 0) {
@@ -2852,7 +2862,7 @@ async function probeStream (url, wasmPromise, startAt = 0) {
   const myOpenGen = openGen
   const prewarmed = takePrewarm(url)
   let ctl = prewarmed ? prewarmed.ctl : new AbortController()
-  const killTimer = setTimeout(() => { try { ctl.abort() } catch (err) { void err } }, 30000)
+  const killTimer = setTimeout(() => abortSafe(ctl), 30000)
   const reqT0 = prewarmed?.startedAt || performance.now()
   let response = null
   try {
@@ -3130,8 +3140,8 @@ async function probeStream (url, wasmPromise, startAt = 0) {
   // zero bytes and zero HTTP sockets are wasted ahead of the target seek cluster.
   if (startAt > 0) {
     if (!headDone) {
-      try { reader.cancel() } catch {}
-      try { ctl.abort() } catch {}
+      cancelReaderSafe(reader)
+      abortSafe(ctl)
     }
     return
   }
@@ -3228,7 +3238,7 @@ function readAtSync (offset, dstPtr, len) {
       try {
         xhr.timeout = inSeekProbe ? 8000 : (streamingMode ? 10000 : 15000)
       } catch (err) {
-        void err
+        globalThis.console?.debug?.('xhr.timeout ignored:', err)
       }
       xhr.responseType = 'arraybuffer'
       xhr.setRequestHeader('Range', 'bytes=' + fetchStart + '-' + fetchEnd)
@@ -3405,7 +3415,7 @@ async function instantiateWasmUrl (url) {
           }
           return readAtSync(off, dstPtr >>> 0, reqLen)
         } catch (err) {
-          void err
+          globalThis.console?.debug?.('host_read_at failed:', err)
           return -1
         }
       }
@@ -3419,7 +3429,7 @@ async function instantiateWasmUrl (url) {
     try {
       inst = (await WebAssembly.instantiateStreaming(resp.clone(), imports)).instance
     } catch (err) {
-      void err
+      globalThis.console?.debug?.('instantiateStreaming fallback:', err)
     }
   }
   if (!inst) {
@@ -3515,7 +3525,7 @@ function readHeadFromWasm (prev) {
     const got = prev.pt_cache_read_cached(0n, tmp, want, 0) >>> 0
     return got > 0 ? new Uint8Array(prev.memory.buffer, tmp, got).slice() : null
   } catch (err) {
-    void err
+    globalThis.console?.debug?.('readHeadFromWasm:', err)
     return null
   } finally {
     prev.pt_free(tmp, want)
@@ -3560,7 +3570,7 @@ async function upgradeToFullWasm (targetPack = '') {
     fullExp = await loadFullWasm(lastWasmFullUrl)
   }
   if (prevWasm && prevWasm !== fullExp) {
-    try { prevWasm.pt_close() } catch (err) { void err }
+    closeSafe(prevWasm, 'pt_close')
     prevWasm.pt_cache_clear_all?.()
   }
   wasmLite = null
@@ -3628,7 +3638,7 @@ function enqueueWebCodecsPacket (ptr, len, pts, dur, isKey) {
       }))
       return
     } catch (err) {
-      void err
+      globalThis.console?.debug?.('enqueueWebCodecsPacket fallback:', err)
     }
   }
   const copy = new Uint8Array(len)
@@ -3683,7 +3693,9 @@ function sampleVideoFrame (vf, w, h) {
   try {
     cropProbe.ctx.drawImage(vf, 0, 0, sw, sh)
     probeCropInRust(cropProbe.ctx.getImageData(0, 0, sw, sh).data, sw, sh, w, h, true)
-  } catch {}
+  } catch (err) {
+    globalThis.console?.debug?.('sampleVideoFrame:', err)
+  }
 }
 
 function closeWebCodecs () {
@@ -3692,7 +3704,7 @@ function closeWebCodecs () {
   wcInFlight = 0
   wcFlushAtDrain = false
   if (wcDecoder) {
-    try { if (wcDecoder.state !== 'closed') wcDecoder.close() } catch {}
+    if (wcDecoder.state !== 'closed') closeSafe(wcDecoder)
     wcDecoder = null
   }
 }
@@ -3753,7 +3765,9 @@ async function setupWebCodecsIfPossible (hint) {
         wcConfig = sup.config || cfg
         return true
       }
-    } catch {}
+    } catch (err) {
+      globalThis.console?.debug?.('VideoDecoder.isConfigSupported:', err)
+    }
   }
   return false
 }
@@ -3766,13 +3780,13 @@ function openWebCodecsInstance (seq, minPts) {
     const decInst = new self.VideoDecoder({
       output: vf => {
         if (closed || seq !== activeSeq || pageHidden) {
-          try { vf.close() } catch {}
+          closeSafe(vf)
           feedWebCodecs()
           return
         }
         const pts = (vf.timestamp || 0) / 1e6
         if (pts + 0.025 < wcMinPts) {
-          try { vf.close() } catch {}
+          closeSafe(vf)
           feedWebCodecs()
           return
         }
@@ -3937,7 +3951,7 @@ function emitSubBitmap (seq, start, end, x, y, w, h, cw, ch, ab) {
       const imgData = new ImageData(new Uint8ClampedArray(ab), w, h)
       createImageBitmap(imgData).then(bmp => {
         if (closed || seq !== activeSeq) {
-          try { bmp.close() } catch (err) { void err }
+          closeSafe(bmp)
           return
         }
         self.postMessage({ type: 'subBitmap', seq, start, end, x, y, w, h, cw, ch, bitmap: bmp, normalized: true }, [bmp])
@@ -3947,7 +3961,7 @@ function emitSubBitmap (seq, start, end, x, y, w, h, cw, ch, ab) {
       })
       return
     } catch (err) {
-      void err
+      globalThis.console?.debug?.('emitSubBitmap createImageBitmap:', err)
     }
     self.postMessage({ type: 'subBitmap', seq, start, end, x, y, w, h, cw, ch, buf: ab, normalized: true }, [ab])
     return
@@ -4302,9 +4316,7 @@ function resetWorkerSession (isClose) {
   freeAudioPool.length = 0
   freeMsePool.length = 0
   if (isClose) wasm?.pt_cache_clear_all?.()
-  if (wasm) {
-    try { wasm.pt_close() } catch (err) { void err }
-  }
+  if (wasm) closeSafe(wasm, 'pt_close')
   closed = isClose
   configured = false
   eof = isClose
@@ -4451,13 +4463,13 @@ async function runStart (msg, isAutoStart = false) {
           startedAt: es.targetStartedAt
         }
       } else {
-        try { es.targetCtl?.abort?.() } catch {}
+        abortSafe(es.targetCtl)
       }
       earlyStartState = null
     } else {
       abortEarlyStart()
     }
-    const abortEarlyPreFetch = () => { try { earlyPreFetch?.ctl?.abort?.() } catch {} }
+    const abortEarlyPreFetch = () => abortSafe(earlyPreFetch?.ctl)
     const cueRes = await resolveDeferredCuesForSeek(startAt, seq, earlyCue)
     if (cueRes.aborted) return abortEarlyPreFetch()
     const binaryCue = cueRes.binaryCue

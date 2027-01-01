@@ -342,7 +342,7 @@ function launchEarlyTargetFetch (es, url, cue) {
     priority: 'high',
     signal: targetCtl.signal
   })
-  es.targetResponsePromise.catch(() => {})
+  es.targetResponsePromise.catch(err => globalThis.console?.debug?.('early target fetch:', err))
 }
 
 function abortPrewarm () {
@@ -482,7 +482,7 @@ function startSeekPrewarm (targetSecs) {
     resolveHugeCuesSeek(targetSecs, seq).then(cue => {
       if (!cue || closed || myOpenGen !== openGen || seq !== activeSeq || !configured) return
       launchSeekPrewarmAt(cue.clusterOff)
-    }).catch(() => {})
+    }).catch(err => globalThis.console?.debug?.('seek prewarm cue:', err))
   }
 }
 
@@ -508,11 +508,11 @@ async function readPrewarmStream (sp, reader, myOpenGen) {
   while (true) {
     const { done, value } = await reader.read()
     if (closed || myOpenGen !== openGen || sp.ctl.signal.aborted) {
-      reader.cancel().catch(() => {})
+      cancelReaderSafe(reader)
       return false
     }
     if (value && value.byteLength > 0 && !pushPrewarmChunk(sp, value)) {
-      reader.cancel().catch(() => {})
+      cancelReaderSafe(reader)
       return true
     }
     if (done) return true
@@ -543,7 +543,7 @@ async function fetchSeekPrewarm (sp, clusterOff, end, myOpenGen) {
     signal: sp.ctl.signal
   })
   if (!answersRange(r, clusterOff)) {
-    r?.body?.cancel?.().catch(() => {})
+    cancelReaderSafe(r?.body)
     return false
   }
   if (closed || myOpenGen !== openGen || sp.ctl.signal.aborted) return false
@@ -684,7 +684,8 @@ function startDeferredTailFetch (highPriority) {
             if (!closed && myOpenGen === openGen && configured) wasm?.pt_prepare_mkv_cues?.()
           }, 0)
           return true
-        } catch {
+        } catch (err) {
+          globalThis.console?.debug?.('deferredTailFetch attempt:', err)
           if (!wd.wasTimedOut() && ctl.signal.aborted) return false
         } finally {
           wd.stop()
@@ -1142,7 +1143,8 @@ async function binarySearchMkvCue (url, cuesStart, cuesEnd, segDataOff, tsScaleN
     let u8 = null
     try {
       u8 = await fetchCueSlice(url, sliceStart, sliceEnd, signal)
-    } catch {
+    } catch (err) {
+      globalThis.console?.debug?.('fetchCueSlice:', err)
       return null
     }
     if (!u8 || signal?.aborted || closed) return null
@@ -1190,7 +1192,8 @@ function injectMkvCueInWasm (cue) {
       wasm.pt_inject_mkv_cue(cue.timeSecs, offBig)
     }
     return true
-  } catch {
+  } catch (err) {
+    globalThis.console?.debug?.('injectMkvCueInWasm:', err)
     return false
   }
 }
@@ -1219,7 +1222,8 @@ function callSeekClusterOff (targetSecs, clusterOff, cueTimeSecs, snapFlag, emit
     else if (arity === 2) rc = wasm.pt_seek_cluster_off(offBig, targetSecs) | 0
     else return false
     return rc >= 0
-  } catch {
+  } catch (err) {
+    globalThis.console?.debug?.('callSeekClusterOff:', err)
     return false
   }
 }
@@ -1654,7 +1658,8 @@ async function drainContinuousReader (st, reader, initialPendingRead) {
     finishContinuousStream(st)
     if (onSplitReached) onSplitReached()
     else scheduleContinuousReconnect(st, nextCursor, readBytes)
-  } catch {
+  } catch (err) {
+    globalThis.console?.debug?.('drainContinuousReader:', err)
     const resumeFrom = st.cursor
     const wasIntentionalAbort = st.ctl.signal.aborted && !st.wd?.wasTimedOut()
     finishContinuousStream(st)
@@ -2762,7 +2767,8 @@ async function fetchTailProbe (url, totalLen, seq) {
     const ab = await r.arrayBuffer()
     if (closed || seq !== activeSeq || !ab || ab.byteLength === 0) return null
     return { start, bytes: new Uint8Array(ab) }
-  } catch {
+  } catch (err) {
+    globalThis.console?.debug?.('fetchTailProbe:', err)
     return null
   } finally {
     clearTimeout(timer)
@@ -3125,7 +3131,7 @@ async function probeStream (url, wasmPromise, startAt = 0) {
       if (lateTail && !closed && seq === activeSeq && wasm) {
         applyTailProbe(lateTail, !configured)
       }
-    }).catch(() => {})
+    }).catch(err => globalThis.console?.debug?.('late tailProbe:', err))
   }
 
   if (!useContinuousStreamMode()) {
@@ -3726,14 +3732,15 @@ function feedWebCodecs () {
         duration: Math.round(next.dur * 1e6),
         data: next.data
       }))
-    } catch {
+    } catch (err) {
+      globalThis.console?.debug?.('wcDecoder.decode:', err)
       break
     }
   }
   if (wcFlushAtDrain && wcPacketQueue.length === 0 && wcDecoder && wcDecoder.state === 'configured') {
     wcFlushAtDrain = false
     wcDecoder.flush()
-      .catch(() => {})
+      .catch(err => globalThis.console?.debug?.('wcDecoder.flush:', err))
       .finally(() => {
         if (!closed && seq === activeSeq) self.postMessage({ type: 'eof', seq })
       })
@@ -3811,7 +3818,8 @@ function openWebCodecsInstance (seq, minPts) {
     decInst.configure(wcConfig)
     wcDecoder = decInst
     return true
-  } catch {
+  } catch (err) {
+    globalThis.console?.debug?.('openWebCodecsInstance:', err)
     return false
   }
 }
@@ -4903,7 +4911,9 @@ self.onmessage = ev => {
   // Abort stale fetches synchronously on arrival (before cmdChain) so Chromium tears down old
   // HTTP/1.1 Range streams immediately during rapid scrub storms instead of burning bandwidth.
   if (msg.cmd === 'prewarm') {
-    if (msg.wasmUrl && !wasm && !wasmLiteReady && !wasmFullReady) ensureWasm(msg.wasmUrl, true).catch(() => {})
+    if (msg.wasmUrl && !wasm && !wasmLiteReady && !wasmFullReady) {
+      ensureWasm(msg.wasmUrl, true).catch(err => globalThis.console?.debug?.('prewarm ensureWasm:', err))
+    }
     if (msg.streamUrl) startPrewarm(msg.streamUrl)
     return
   }

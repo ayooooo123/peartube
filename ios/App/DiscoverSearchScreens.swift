@@ -617,16 +617,7 @@ struct SearchScreen: View {
             }
         }
         .buttonStyle(.plain)
-        .contextMenu {
-            if !item.isSeries {
-                Button("Play now", systemImage: "play.fill") {
-                    Task { await model.playAnyTitle(id: item.id, imdbId: item.imdbId, type: item.type, title: item.title, year: item.year) }
-                }
-            }
-            Button("Sources", systemImage: "list.bullet") {
-                model.openExternalSources(id: item.id, imdbId: item.imdbId, type: item.type, title: item.title, year: item.year)
-            }
-        }
+        .contextMenu { catalogItemActions(item) }
         .accessibilityIdentifier("find.poster.\(item.imdbId)")
     }
 
@@ -914,17 +905,13 @@ struct SearchScreen: View {
                 .onTapGesture { onNavigate(.catalogTitle(item.imdbId, item.type)) }
 
             case .creator(let creator):
-                let followed = isCreatorFollowed(creator)
                 let subLine = [creator.handle.isEmpty ? nil : creator.handle, creator.subscriberText.isEmpty ? nil : creator.subscriberText].compactMap { $0 }.joined(separator: " · ")
                 topResultShell(badge: creator.sourceBadge, badgeTint: PTColor.brandRing, verified: creator.verified, title: creator.displayName, titleLines: 1, subtitle: subLine) {
                     creatorAvatar(creator, size: 62)
                 } actions: {
                     Button("Browse") { onNavigate(.creatorChannel(url: creator.url, source: creator.source, name: creator.displayName, creatorId: creator.id)) }
                         .buttonStyle(PTPrimaryButtonStyle(compact: true))
-                    Button(followed ? "Following" : "Follow") {
-                        Task { if followed { await model.unfollowDiscoverCreator(id: creator.id) } else { _ = await model.followDiscoverCreator(url: creator.url, name: creator.displayName) } }
-                    }
-                    .buttonStyle(PTQuietButtonStyle(compact: true, fill: PTColor.surface))
+                    creatorFollowButton(creator)
                 }
                 .onTapGesture { onNavigate(.creatorChannel(url: creator.url, source: creator.source, name: creator.displayName, creatorId: creator.id)) }
 
@@ -959,7 +946,6 @@ struct SearchScreen: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 12) {
                     ForEach(creators.prefix(8)) { creator in
-                        let followed = isCreatorFollowed(creator)
                         VStack(alignment: .leading, spacing: 8) {
                             Button { onNavigate(.creatorChannel(url: creator.url, source: creator.source, name: creator.displayName, creatorId: creator.id)) } label: {
                                 HStack(spacing: 10) {
@@ -976,16 +962,21 @@ struct SearchScreen: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            Button(followed ? "Following" : "Follow") {
-                                Task { if followed { await model.unfollowDiscoverCreator(id: creator.id) } else { _ = await model.followDiscoverCreator(url: creator.url, name: creator.displayName) } }
-                            }
-                            .buttonStyle(PTQuietButtonStyle(compact: true, fill: PTColor.surface))
+                            creatorFollowButton(creator)
                         }
                         .padding(12).frame(width: 210, alignment: .leading).ptCard()
                     }
                 }
             }
         }
+    }
+
+    private func creatorFollowButton(_ creator: DiscoverCreator) -> some View {
+        let followed = isCreatorFollowed(creator)
+        return Button(followed ? "Following" : "Follow") {
+            Task { if followed { await model.unfollowDiscoverCreator(id: creator.id) } else { _ = await model.followDiscoverCreator(url: creator.url, name: creator.displayName) } }
+        }
+        .buttonStyle(PTQuietButtonStyle(compact: true, fill: PTColor.surface))
     }
 
     private func creatorAvatar(_ creator: DiscoverCreator, size: CGFloat) -> some View {

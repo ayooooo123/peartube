@@ -87,6 +87,13 @@ func audioQualityLabel(ext: String, bitrate: Int?, sampleRate: Int?, bitDepth: I
 enum MediaSourceKind: String, CaseIterable, Codable, Hashable, Identifiable {
     case soulseek, youtube, soundcloud, rumble
     var id: String { rawValue }
+    static func fromExternalSource(_ raw: String) -> MediaSourceKind {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "soundcloud": return .soundcloud
+        case "rumble": return .rumble
+        default: return .youtube
+        }
+    }
     var label: String {
         switch self {
         case .soulseek: return "Soulseek"

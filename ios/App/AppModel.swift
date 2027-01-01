@@ -257,7 +257,7 @@ final class AppModel: ObservableObject {
     @Published var room: Room = .home {
         didSet {
             if room != oldValue {
-                try? storage?.save(UIPreferences(lastRoom: room), name: "ui-state.json")
+                logged("save ui-state.json") { try storage?.save(UIPreferences(lastRoom: room), name: "ui-state.json") }
             }
         }
     }
@@ -562,18 +562,14 @@ final class AppModel: ObservableObject {
             self.recentSongs = recentStore.load()
 
             music.onBeforeStartMusic = { [weak self] in self?.closePlaybackForMusic() }
-            music.onWarmKey = { [weak self] key in
-                Task { _ = try? await self?.worker?.request("warm", ["key": key]) }
-            }
+            music.onWarmKey = { [weak self] key in self?.warmEntry(key) }
             music.soundfontPath = { [weak self] in
                 guard let self, self.soundfontPresent else { return nil }
                 return self.storage?.soundfont.path
             }
             music.onSaveState = { [weak self] state in
                 guard let self else { return }
-                if !self.vault.configured {
-                    try? self.storage?.save(state, name: "music-state.json")
-                }
+                self.persistUnvaulted(state, name: "music-state.json")
                 self.scheduleMusicStateSync(state)
             }
             music.onNotice = { [weak self] message in
@@ -649,7 +645,7 @@ final class AppModel: ObservableObject {
         // The worklet takes its cast storage once, before any other method reaches it (the Mac and the
         // phone send it the moment their worker exists). `openWorkerIfClosed` waits for this.
         let castStorage = self.castStorage
-        workerInit = Task { _ = try? await worker.request("init", ["castStorage": castStorage]) }
+        workerInit = Task { [weak self] in _ = await self?.loggedAsync("worker init") { try await worker.request("init", ["castStorage": castStorage]) } }
         if workerSuspendedInModel { worker.suspend() }
     }
 
@@ -830,8 +826,8 @@ final class AppModel: ObservableObject {
                 status = try await worker.request("status") as? [String: Any] ?? [:]
                 recordNetworkSample()
                 let rows = try await worker.request("search", ["id": NSNull()]) as? [[String: Any]] ?? []
-                if let ident = try? await worker.request("identity", ["revealMnemonic": false]) as? [String: Any] { identity = ident }
-                if let vs = try? await worker.vaultStatus() {
+                if let ident = await loggedAsync("identity", { try await worker.request("identity", ["revealMnemonic": false]) as? [String: Any] }) ?? nil { identity = ident }
+                if let vs = await loggedAsync("vaultStatus", { try await worker.vaultStatus() }) {
                     var nextVault = VaultStatus(vs)
                     if pendingVaultLock && !nextVault.locked {
                         nextVault.locked = true
@@ -842,7 +838,7 @@ final class AppModel: ObservableObject {
                         clearInMemoryPersonalState()
                     }
                 }
-                if let acc = try? await worker.accountSyncStatus() {
+                if let acc = await loggedAsync("accountSyncStatus", { try await worker.accountSyncStatus() }) {
                     accountSyncStatus = acc
                 }
                 var seen = Set<String>()
@@ -998,11 +994,25 @@ final class AppModel: ObservableObject {
     private nonisolated static let log = Logger(subsystem: "com.peartube.app", category: "AppModel")
     private var activeSoundfontPath: String? { soundfontPresent ? storage?.soundfont.path : nil }
 
+    @discardableResult
+    private func logged<T>(_ label: String, _ work: () throws -> T) -> T? {
+        do { return try work() }
+        catch { Self.log.debug("\(label, privacy: .public) failed: \(error.localizedDescription, privacy: .public)"); return nil }
+    }
+
+    @discardableResult
+    private func loggedAsync<T>(_ label: String, _ work: () async throws -> T) async -> T? {
+        do { return try await work() }
+        catch { Self.log.debug("\(label, privacy: .public) failed: \(error.localizedDescription, privacy: .public)"); return nil }
+    }
+
+    private func persistUnvaulted<T: Encodable>(_ value: T, name: String) {
+        guard !vault.configured else { return }
+        logged("save \(name)") { try storage?.save(value, name: name) }
+    }
+
     private func warmEntry(_ key: String) {
-        Task {
-            do { _ = try await self.worker?.request("warm", ["key": key]) }
-            catch { Self.log.debug("warmEntry(\(key, privacy: .public)) failed: \(error.localizedDescription, privacy: .public)") }
-        }
+        Task { await self.loggedAsync("warmEntry(\(key))") { _ = try await self.worker?.request("warm", ["key": key]) } }
     }
 
     func playTile(_ tile: LibraryTile, entry: MediaEntry) {
@@ -1631,10 +1641,7 @@ final class AppModel: ObservableObject {
         lastPrewarmedSignature = signature
 
         if let entry = item.entry {
-            let warmKey = entry.key
-            Task { [weak self] in
-                _ = try? await self?.worker?.request("warm", ["key": warmKey])
-            }
+            warmEntry(entry.key)
             return
         }
         let itemId = item.id.isEmpty ? nil : item.id
@@ -1645,7 +1652,7 @@ final class AppModel: ObservableObject {
         let season = item.season
         let episode = item.episode
         Task { [weak self] in
-            guard let self, let api = try? await self.ensureLoopback() else { return }
+            guard let self, let api = await self.loggedAsync("prewarm loopback", { try await self.ensureLoopback() }) else { return }
             await api.prewarmExternal(
                 id: itemId,
                 imdbId: imdbId,
@@ -1717,24 +1724,17 @@ final class AppModel: ObservableObject {
             return
         }
 
+        if player.entry != nil && player.state.playing {
+            player.pause()
+        }
+        let request = beginPlayRequest()
         if item.isDiscoverVideo, let discoverUrl = item.discoverUrl {
-            if player.entry != nil && player.state.playing {
-                player.pause()
-            }
-            let request = beginPlayRequest()
             videoQueueLoadTask = Task { [weak self] in
                 guard let self else { return }
                 defer { self.endPlayRequest(request) }
-                let srcKind: MediaSourceKind = {
-                    switch (item.discoverSource ?? "").lowercased() {
-                    case "rumble": return .rumble
-                    case "soundcloud": return .soundcloud
-                    default: return .youtube
-                    }
-                }()
                 await self.playDiscoverVideoInternal(
                     targetURL: discoverUrl,
-                    source: srcKind,
+                    source: MediaSourceKind.fromExternalSource(item.discoverSource ?? ""),
                     fallbackId: item.id,
                     fallbackTitle: item.title,
                     fallbackCreator: item.discoverCreator ?? item.subtitle,
@@ -1747,10 +1747,6 @@ final class AppModel: ObservableObject {
             return
         }
 
-        if player.entry != nil && player.state.playing {
-            player.pause()
-        }
-        let request = beginPlayRequest()
         videoQueueLoadTask = Task { [weak self] in
             guard let self else { return }
             defer { self.endPlayRequest(request) }
@@ -1838,9 +1834,9 @@ final class AppModel: ObservableObject {
     private func persistFurthest(force: Bool) {
         guard let storage, force || Date().timeIntervalSince(furthestSaved) > 5 else { return }
         if !vault.configured {
-            try? storage.save(furthestPositions, name: "furthest-positions.json")
+            logged("save furthest-positions.json") { try storage.save(furthestPositions, name: "furthest-positions.json") }
         } else if let key = furthestSealKey, !vault.locked {
-            try? writeSealedFurthest(SealedFurthest.seal(furthestPositions, key: key), storage: storage)
+            logged("seal furthest positions") { try writeSealedFurthest(SealedFurthest.seal(furthestPositions, key: key), storage: storage) }
         } else {
             return
         }
@@ -1856,8 +1852,10 @@ final class AppModel: ObservableObject {
 
     /// Called after a biometric unlock: merge the sealed records into memory (the further position wins per key).
     private func loadSealedFurthest() {
-        guard let storage, let key = furthestSealKey,
-              let data = try? Data(contentsOf: storage.privateFiles.appendingPathComponent(SealedFurthest.fileName)),
+        guard let storage, let key = furthestSealKey else { return }
+        let url = storage.privateFiles.appendingPathComponent(SealedFurthest.fileName)
+        guard FileManager.default.fileExists(atPath: url.path),
+              let data = logged("read sealed furthest", { try Data(contentsOf: url) }),
               let sealed = SealedFurthest.open(data, key: key) else { return }
         furthestPositions = SealedFurthest.merge(furthestPositions, sealed)
     }
@@ -2114,7 +2112,7 @@ final class AppModel: ObservableObject {
             guard path.status == .satisfied else { return }
             Task { @MainActor [weak self] in
                 guard let self, self.running, let api = self.loopback else { return }
-                _ = try? await api.resumeJobs()
+                await self.loggedAsync("resumeJobs") { _ = try await api.resumeJobs() }
                 await self.refreshJobs(silent: true)
             }
         }
@@ -2371,13 +2369,7 @@ final class AppModel: ObservableObject {
     }
 
     func playDiscoverItem(_ item: DiscoverItem) async {
-        let src: MediaSourceKind = {
-            switch item.source.lowercased() {
-            case "soundcloud": return .soundcloud
-            case "rumble": return .rumble
-            default: return .youtube
-            }
-        }()
+        let src = MediaSourceKind.fromExternalSource(item.source)
         let candidate = SourceCandidate(
             source: item.source,
             title: item.title,
@@ -2790,9 +2782,7 @@ final class AppModel: ObservableObject {
         if visitedShelves.count > 30 {
             visitedShelves = Array(visitedShelves.prefix(30))
         }
-        if !vault.configured {
-            try? storage?.save(visitedShelves, name: "visited-shelves.json")
-        }
+        persistUnvaulted(visitedShelves, name: "visited-shelves.json")
         if !applyingRemoteAccountSync {
             Task { await syncVisitedShelfPut(entry) }
         }
@@ -2800,9 +2790,7 @@ final class AppModel: ObservableObject {
 
     func removeVisitedShelf(peer: String) {
         visitedShelves.removeAll { $0.peer.caseInsensitiveCompare(peer) == .orderedSame }
-        if !vault.configured {
-            try? storage?.save(visitedShelves, name: "visited-shelves.json")
-        }
+        persistUnvaulted(visitedShelves, name: "visited-shelves.json")
         if !applyingRemoteAccountSync {
             Task { await syncVisitedShelfDelete(peer) }
         }
@@ -3523,13 +3511,7 @@ final class AppModel: ObservableObject {
             return
         }
         if item.isExternalVideo && !item.externalUrl.isEmpty {
-            let src: MediaSourceKind = {
-                switch item.source.lowercased() {
-                case "soundcloud": return .soundcloud
-                case "rumble": return .rumble
-                default: return .youtube
-                }
-            }()
+            let src = MediaSourceKind.fromExternalSource(item.source)
             let candidate = SourceCandidate(
                 source: item.source.isEmpty ? src.rawValue : item.source,
                 title: item.title,
@@ -4100,7 +4082,7 @@ final class AppModel: ObservableObject {
 
     func refreshVaultStatus() async {
         guard running, let worker else { return }
-        if let res = try? await worker.vaultStatus() {
+        if let res = await loggedAsync("refreshVaultStatus", { try await worker.vaultStatus() }) {
             let nextVault = VaultStatus(res)
             vault = nextVault
             if nextVault.configured && nextVault.locked {
@@ -4254,7 +4236,7 @@ final class AppModel: ObservableObject {
 
     func vaultSealPending(_ record: [String: Any]) async {
         guard running, let worker else { return }
-        if let res = try? await worker.vaultSealPending(record) {
+        if let res = await loggedAsync("vaultSealPending", { try await worker.vaultSealPending(record) }) {
             vault.pendingCount = Int(res.number("pendingCount"))
         }
     }
@@ -4304,7 +4286,7 @@ final class AppModel: ObservableObject {
             if let worker, running {
                 let currentChannel = status.string("channel").lowercased()
                 if !draft.channelKey.isEmpty && currentChannel != draft.channelKey.lowercased() {
-                    _ = try? await worker.claimDevice(masterSeed: masterSeed, alias: UIDevice.current.name)
+                    await loggedAsync("claimDevice") { _ = try await worker.claimDevice(masterSeed: masterSeed, alias: UIDevice.current.name) }
                 }
             }
             if running && !vault.configured && Self.canUseDeviceAuthentication && !ProcessInfo.processInfo.arguments.contains("-peartube-e2e") {
@@ -4325,21 +4307,21 @@ final class AppModel: ObservableObject {
 
     func refreshAccountSyncStatus() async {
         guard running, let worker else { return }
-        if let st = try? await worker.accountSyncStatus() {
+        if let st = await loggedAsync("accountSyncStatus", { try await worker.accountSyncStatus() }) {
             accountSyncStatus = st
         }
     }
 
     private func syncAccountPut(key: String, value: Any) async {
         guard running, let worker, !applyingRemoteAccountSync else { return }
-        if let res = try? await worker.accountPut(key: key, value: value), res.flag("queued") {
+        if let res = await loggedAsync("accountPut(\(key))", { try await worker.accountPut(key: key, value: value) }), res.flag("queued") {
             vault.pendingCount = Int(res.number("pendingCount"))
         }
     }
 
     private func syncAccountDelete(key: String) async {
         guard running, let worker, !applyingRemoteAccountSync else { return }
-        if let res = try? await worker.accountDelete(key: key), res.flag("queued") {
+        if let res = await loggedAsync("accountDelete(\(key))", { try await worker.accountDelete(key: key) }), res.flag("queued") {
             vault.pendingCount = Int(res.number("pendingCount"))
         }
     }
@@ -4560,15 +4542,15 @@ final class AppModel: ObservableObject {
 
     func pullAccountSync() async {
         guard running, let worker else { return }
-        if let st = try? await worker.accountSyncStatus() {
+        if let st = await loggedAsync("accountSyncStatus", { try await worker.accountSyncStatus() }) {
             accountSyncStatus = st
         }
         guard !(vault.configured && vault.locked) else { return }
-        if discoverCreators.isEmpty, let api = loopback, let loaded = try? await api.listDiscoverCreators() {
+        if discoverCreators.isEmpty, let api = loopback, let loaded = await loggedAsync("listDiscoverCreators", { try await api.listDiscoverCreators() }) {
             discoverCreators = loaded
         }
         let snapshot = buildAccountLocalSnapshot()
-        guard let rawPlan = try? await worker.accountMergePlan(localSnapshot: snapshot) else { return }
+        guard let rawPlan = await loggedAsync("accountMergePlan", { try await worker.accountMergePlan(localSnapshot: snapshot) }) else { return }
         let plan = AccountMergePlan(rawPlan)
 
         applyingRemoteAccountSync = true
@@ -4580,7 +4562,7 @@ final class AppModel: ObservableObject {
             settings.add(spec)
             settings.configured = true
             settingsChanged = true
-            _ = try? await worker.request("addSource", spec.json)
+            await loggedAsync("addSource") { _ = try await worker.request("addSource", spec.json) }
         }
         for upd in plan.sources.updateAlias {
             if let idx = settings.sources.firstIndex(where: { $0.key.lowercased() == upd.key.lowercased() }),
@@ -4594,12 +4576,12 @@ final class AppModel: ObservableObject {
             if settings.sources.contains(where: { $0.key.lowercased() == clean }) {
                 settings.sources.removeAll { $0.key.lowercased() == clean }
                 settingsChanged = true
-                _ = try? await worker.request("removeSource", ["key": clean])
+                await loggedAsync("removeSource") { _ = try await worker.request("removeSource", ["key": clean]) }
             }
         }
         if settingsChanged {
             markOnboardingCompleted()
-            try? saveSettingsToDisk(settings)
+            logged("saveSettingsToDisk") { try saveSettingsToDisk(settings) }
         }
 
         // 2. Watch history (keyed by entryKey, ms timestamps)
@@ -4613,25 +4595,18 @@ final class AppModel: ObservableObject {
                 historyChanged = true
             }
         }
-        if historyChanged && !vault.configured {
-            try? storage?.save(history, name: "watch-history.json")
-        }
+        if historyChanged { persistUnvaulted(history, name: "watch-history.json") }
 
         // 3. Music state (all 11 canonical fields when non-null)
         if let ms = plan.musicState.apply {
-            let persisted = ms.toPersistedMusicState()
-            if !vault.configured {
-                try? storage?.save(persisted, name: "music-state.json")
-            }
+            persistUnvaulted(ms.toPersistedMusicState(), name: "music-state.json")
             music.applySyncedState(ms, catalog: catalog)
         }
 
         // 4. Visited Soulseek shelves
         if plan.visitedShelves.changed {
             visitedShelves = plan.visitedShelves.list
-            if !vault.configured {
-                try? storage?.save(visitedShelves, name: "visited-shelves.json")
-            }
+            persistUnvaulted(visitedShelves, name: "visited-shelves.json")
         }
 
         // 4b. Merge synced album cover URLs
@@ -4648,14 +4623,14 @@ final class AppModel: ObservableObject {
             var creatorsChanged = false
             for item in plan.discoverCreators.follow {
                 guard !item.url.isEmpty else { continue }
-                if let res = try? await api.followDiscoverCreator(url: item.url, name: item.name.isEmpty ? nil : item.name) {
+                if let res = await loggedAsync("followDiscoverCreator", { try await api.followDiscoverCreator(url: item.url, name: item.name.isEmpty ? nil : item.name) }) {
                     discoverCreators = res.creators
                     creatorsChanged = true
                 }
             }
             for item in plan.discoverCreators.remove {
                 guard !item.id.isEmpty else { continue }
-                if let res = try? await api.unfollowDiscoverCreator(id: item.id) {
+                if let res = await loggedAsync("unfollowDiscoverCreator", { try await api.unfollowDiscoverCreator(id: item.id) }) {
                     discoverCreators = res.creators
                     if discoverCreatorFilter == item.id {
                         discoverCreatorFilter = ""
@@ -4674,7 +4649,7 @@ final class AppModel: ObservableObject {
             let pass = slsk.password?.isEmpty == false ? slsk.password : nil
             let sig = "\(user)|\(pass != nil ? "1" : "0")|\(slsk.sharePublicMusic)|\(Int64(slsk.updatedAt))"
             if !user.isEmpty && sig != lastAppliedSoulseekSignature {
-                if let updated = try? await api.updateSoulseekSettings(user: user, password: pass, share: slsk.sharePublicMusic) {
+                if let updated = await loggedAsync("updateSoulseekSettings", { try await api.updateSoulseekSettings(user: user, password: pass, share: slsk.sharePublicMusic) }) {
                     lastAppliedSoulseekSignature = sig
                     soulseekSettings = updated
                 }
@@ -4704,27 +4679,39 @@ final class AppModel: ObservableObject {
                 settings.privateRouting = np.privateRouting
                 settings.relayThrough = np.relayThrough
                 settings.bootstrap = np.bootstrap
-                try? saveSettingsToDisk(settings)
+                logged("saveSettingsToDisk") { try saveSettingsToDisk(settings) }
             }
         }
     }
 
     func refreshPairStatus() async {
         guard running, let worker else { return }
-        if let st = try? await worker.pairStatus() {
+        if let st = await loggedAsync("pairStatus", { try await worker.pairStatus() }) {
             pairStatus = st
         }
     }
 
-    func startAddDevice() async {
-        guard !pairBusy else { return }
+    @discardableResult
+    private func runPairAction(autoStart: Bool = false, _ body: (Worker) async throws -> Bool) async -> Bool {
+        guard !pairBusy else { return false }
         pairBusy = true
         pairError = nil
         defer { pairBusy = false }
         do {
             guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
-            if !running { await start() }
-            guard running else { throw AppFailure("The P2P worker has not started.") }
+            if autoStart {
+                if !running { await start() }
+                guard running else { throw AppFailure("The P2P worker has not started.") }
+            }
+            return try await body(worker)
+        } catch {
+            pairError = error.localizedDescription
+            return false
+        }
+    }
+
+    func startAddDevice() async {
+        await runPairAction(autoStart: true) { worker in
             if vault.configured && vault.locked {
                 await unlockVaultWithBiometrics()
                 if vault.locked {
@@ -4732,8 +4719,7 @@ final class AppModel: ObservableObject {
                 }
             }
             pairStatus = try await worker.pairStart(deviceName: UIDevice.current.name, ttlMs: 300_000)
-        } catch {
-            pairError = error.localizedDescription
+            return true
         }
     }
 
@@ -4742,45 +4728,27 @@ final class AppModel: ObservableObject {
             pairStatus = PairStatus()
             return
         }
-        if let st = try? await worker.pairCancel() {
-            pairStatus = st
-        } else {
-            pairStatus = PairStatus()
-        }
+        pairStatus = await loggedAsync("pairCancel", { try await worker.pairCancel() }) ?? PairStatus()
     }
 
     @discardableResult
     func approvePairing(requestId: String) async -> Bool {
-        guard !pairBusy else { return false }
-        pairBusy = true
-        pairError = nil
-        defer { pairBusy = false }
-        do {
-            guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
+        await runPairAction { worker in
             let res = try await worker.pairApprove(requestId: requestId)
             let device = res.string("deviceName").isEmpty ? "Device" : res.string("deviceName")
             await refreshPairStatus()
             await refresh()
             notice = "\(device) approved and linked"
             return true
-        } catch {
-            pairError = error.localizedDescription
-            return false
         }
     }
 
     func denyPairing(requestId: String) async {
-        guard !pairBusy else { return }
-        pairBusy = true
-        pairError = nil
-        defer { pairBusy = false }
-        do {
-            guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
+        await runPairAction { worker in
             _ = try await worker.pairDeny(requestId: requestId)
             await refreshPairStatus()
             notice = "Pairing request denied"
-        } catch {
-            pairError = error.localizedDescription
+            return true
         }
     }
 
@@ -4797,14 +4765,7 @@ final class AppModel: ObservableObject {
             pairError = "Enter a pairing code or scan a QR code."
             return false
         }
-        guard !pairBusy else { return false }
-        pairBusy = true
-        pairError = nil
-        defer { pairBusy = false }
-        do {
-            guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
-            if !running { await start() }
-            guard running else { throw AppFailure("The P2P worker has not started.") }
+        return await runPairAction(autoStart: true) { worker in
             let localPublished = localPublishedEntries()
             let currentChannel = status.string("channel")
             let result = try await worker.pairJoin(
@@ -4837,9 +4798,6 @@ final class AppModel: ObservableObject {
                 previousChannelKey: ""
             )
             return true
-        } catch {
-            pairError = error.localizedDescription
-            return false
         }
     }
 
@@ -4942,9 +4900,7 @@ final class AppModel: ObservableObject {
         if !importLocal {
             next.sources = []
             history = [:]
-            if !vault.configured {
-                try? storage?.save(history, name: "watch-history.json")
-            }
+            persistUnvaulted(history, name: "watch-history.json")
         }
         try saveSettingsToDisk(next)
         recordProgress(force: true)
@@ -4981,15 +4937,15 @@ final class AppModel: ObservableObject {
         }
 
         if let worker, running {
-            _ = try? await worker.claimDevice(masterSeed: resolvedSeed, alias: UIDevice.current.name)
+            await loggedAsync("claimDevice") { _ = try await worker.claimDevice(masterSeed: resolvedSeed, alias: UIDevice.current.name) }
             if importLocal {
-                _ = try? await worker.migrateLocalLibrary()
+                await loggedAsync("migrateLocalLibrary") { _ = try await worker.migrateLocalLibrary() }
             }
         }
 
         // If hardware Keychain protection was already active on this device and the reopened
         // storage directory does not already hold an unlocked vault, seal the linked seed now.
-        if let worker, running, let liveVault = try? await worker.vaultStatus() {
+        if let worker, running, let liveVault = await loggedAsync("vaultStatus", { try await worker.vaultStatus() }) {
             vault = VaultStatus(liveVault)
         }
         if vault.configured && vault.locked {
@@ -5331,7 +5287,7 @@ final class AppModel: ObservableObject {
         else {
             if let lanMatch = lanTvCast.matchingDevice(forReceiverId: receiver.id, name: receiver.name) {
                 await connectToLanTv(lanMatch)
-                _ = try? await castRequest("castAttach", ["receiverId": receiver.id])
+                await loggedAsync("castAttach") { _ = try await castRequest("castAttach", ["receiverId": receiver.id]) }
                 return
             }
             do { _ = try await castRequest("castAttach", ["receiverId": receiver.id]); showCast = false; notice = "Ready on \(receiver.name)" } catch { self.error = error.localizedDescription }
@@ -5557,7 +5513,7 @@ final class AppModel: ObservableObject {
         let transport = useIpc ? WorkerRPCTransport.current : nil
         downloadTasks[key] = Task { [weak self] in
             guard let self else { return }
-            _ = try? await self.worker?.request("warm", ["key": key])
+            await self.loggedAsync("warm(\(key))") { _ = try await self.worker?.request("warm", ["key": key]) }
             do {
                 let savedName: String
                 if let transport {
@@ -5823,15 +5779,20 @@ final class DownloadNames: @unchecked Sendable {
 }
 
 enum SoundfontImport {
+    private static let log = Logger(subsystem: "com.peartube.app", category: "SoundfontImport")
+    private static func bestEffort(_ label: String, _ work: () throws -> Void) {
+        do { try work() } catch { log.debug("\(label, privacy: .public): \(error.localizedDescription, privacy: .public)") }
+    }
+
     static func copy(_ source: URL, to destination: URL) throws {
         let access = source.startAccessingSecurityScopedResource()
         defer { if access { source.stopAccessingSecurityScopedResource() } }
         let fm = FileManager.default
         let temporary = destination.deletingLastPathComponent().appendingPathComponent(".soundfont-\(UUID().uuidString).tmp")
-        defer { try? fm.removeItem(at: temporary) }
+        defer { if fm.fileExists(atPath: temporary.path) { bestEffort("remove temp soundfont") { try fm.removeItem(at: temporary) } } }
         guard fm.createFile(atPath: temporary.path, contents: nil) else { throw AppFailure("Cannot create the SoundFont import.") }
-        let input = try FileHandle(forReadingFrom: source); defer { try? input.close() }
-        let output = try FileHandle(forWritingTo: temporary); defer { try? output.close() }
+        let input = try FileHandle(forReadingFrom: source); defer { bestEffort("close input") { try input.close() } }
+        let output = try FileHandle(forWritingTo: temporary); defer { bestEffort("close output") { try output.close() } }
         var length = 0
         while let chunk = try input.read(upToCount: 65536), !chunk.isEmpty {
             length += chunk.count
@@ -5839,7 +5800,7 @@ enum SoundfontImport {
             try output.write(contentsOf: chunk)
         }
         try output.synchronize()
-        let validation = try FileHandle(forReadingFrom: temporary); defer { try? validation.close() }
+        let validation = try FileHandle(forReadingFrom: temporary); defer { bestEffort("close validation") { try validation.close() } }
         guard let header = try validation.read(upToCount: 12), header.count == 12,
               String(data: header[0..<4], encoding: .ascii) == "RIFF", String(data: header[8..<12], encoding: .ascii) == "sfbk" else { throw AppFailure("Select a complete SoundFont 2 (.sf2) file.") }
         let declared = (0..<4).reduce(UInt64(0)) { $0 | UInt64(header[4 + $1]) << UInt64(8 * $1) }

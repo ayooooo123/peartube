@@ -21,12 +21,23 @@ const EXACT_ROUTES: &[(&str, &str, &str, ExactMode)] = &[
     ("GET", "/v1/plugins", "plugins.list", ExactMode::Empty),
     ("POST", "/v1/mirror", "mirror.run", ExactMode::Body),
     ("GET", "/v1/discover/creators", "discover.creators.list", ExactMode::Empty),
+    ("GET", "/v1/discover/creators/search", "discover.creators.search", ExactMode::Query),
     ("POST", "/v1/discover/creators", "discover.creators.add", ExactMode::Body),
     ("GET", "/v1/discover/feed", "discover.feed", ExactMode::Query),
     ("POST", "/v1/discover/browse", "discover.browse", ExactMode::Body),
     ("POST", "/v1/discover/watch", "discover.watch", ExactMode::Body),
     ("POST", "/v1/discover/audio", "discover.audio", ExactMode::Body),
     ("POST", "/v1/discover/channel", "discover.channel", ExactMode::Body),
+    ("GET", "/v1/discover/album-art", "discover.albumArt", ExactMode::Query),
+    ("POST", "/v1/discover/album-art", "discover.albumArt", ExactMode::Body),
+    ("GET", "/v1/discover/music", "discover.music", ExactMode::Query),
+    ("POST", "/v1/discover/music", "discover.music", ExactMode::Body),
+    ("GET", "/v1/discover/music/artist", "discover.music.artist", ExactMode::Query),
+    ("GET", "/v1/discover/music/album", "discover.music.album", ExactMode::Query),
+    ("POST", "/v1/discover/music/radio", "discover.music.radio", ExactMode::Body),
+    ("GET", "/v1/discover/music/track-meta", "discover.music.trackMeta", ExactMode::Query),
+    ("GET", "/v1/discover/spelling", "discover.spelling", ExactMode::Query),
+    ("GET", "/v1/discover/actor-headshot", "discover.actorHeadshot", ExactMode::Query),
     ("GET", "/v1/external/config", "external.config.get", ExactMode::Empty),
     ("PUT", "/v1/external/config", "external.config.put", ExactMode::Body),
     ("POST", "/v1/external/test", "external.test", ExactMode::Body),
@@ -83,7 +94,7 @@ pub fn parse_query_params(raw_query: &str) -> Map<String, Value> {
     for pair in raw_query.split('&').filter(|p| !p.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         let (key, val) = (percent_decode(k), percent_decode(v));
-        if matches!(key.as_str(), "refresh" | "specsOnly") {
+        if matches!(key.as_str(), "refresh" | "specsOnly" | "skipLocalMeta") {
             map.insert(key, Value::Bool(val == "1" || val.eq_ignore_ascii_case("true")));
         } else if matches!(key.as_str(), "limit" | "skip" | "offset" | "itemLimit") && let Ok(n) = val.parse::<u64>() {
             map.insert(key, Value::Number(n.into()));

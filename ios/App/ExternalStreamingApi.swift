@@ -84,17 +84,19 @@ struct DebridProviderConfig: Identifiable, Decodable, Hashable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let typeVal = c.str(.type)
+        let t = c.str(.type)
         let rawName = c.str(.name)
-        self.id = c.optStr(.id) ?? UUID().uuidString
-        self.type = typeVal
-        self.name = rawName.isEmpty ? typeVal : rawName
-        self.enabled = c.bool(.enabled, true)
-        self.priority = c.int(.priority, 0)
-        self.baseUrl = c.str(.baseUrl)
-        self.autoClearQueue = c.bool(.autoClearQueue)
-        self.hasApiKey = c.bool(.hasApiKey)
-        self.apiKeyPreview = c.str(.apiKeyPreview)
+        self.init(
+            id: c.optStr(.id) ?? UUID().uuidString,
+            type: t,
+            name: rawName.isEmpty ? t : rawName,
+            enabled: c.bool(.enabled, true),
+            priority: c.int(.priority, 0),
+            baseUrl: c.str(.baseUrl),
+            autoClearQueue: c.bool(.autoClearQueue),
+            hasApiKey: c.bool(.hasApiKey),
+            apiKeyPreview: c.str(.apiKeyPreview)
+        )
     }
 
     func toPayload(apiKeyOverride: String? = nil) -> [String: Any] {
@@ -127,18 +129,20 @@ struct IndexerConfig: Identifiable, Decodable, Hashable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let typeVal = c.str(.type)
+        let t = c.str(.type)
         let rawName = c.str(.name)
-        self.id = c.optStr(.id) ?? UUID().uuidString
-        self.type = typeVal
-        self.preset = c.str(.preset)
-        self.name = rawName.isEmpty ? typeVal : rawName
-        self.enabled = c.bool(.enabled, true)
-        self.priority = c.int(.priority, 0)
-        self.url = c.str(.url)
-        self.categories = c.str(.categories)
-        self.hasApiKey = c.bool(.hasApiKey)
-        self.apiKeyPreview = c.str(.apiKeyPreview)
+        self.init(
+            id: c.optStr(.id) ?? UUID().uuidString,
+            type: t,
+            preset: c.str(.preset),
+            name: rawName.isEmpty ? t : rawName,
+            enabled: c.bool(.enabled, true),
+            priority: c.int(.priority, 0),
+            url: c.str(.url),
+            categories: c.str(.categories),
+            hasApiKey: c.bool(.hasApiKey),
+            apiKeyPreview: c.str(.apiKeyPreview)
+        )
     }
 
     func toPayload(apiKeyOverride: String? = nil) -> [String: Any] {
@@ -170,18 +174,20 @@ struct UsenetServerConfig: Identifiable, Decodable, Hashable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let hostVal = c.str(.host)
+        let h = c.str(.host)
         let rawName = c.str(.name)
-        let tlsVal = c.bool(.tls, true)
-        self.id = c.optStr(.id) ?? UUID().uuidString
-        self.name = rawName.isEmpty ? hostVal : rawName
-        self.enabled = c.bool(.enabled, true)
-        self.host = hostVal
-        self.tls = tlsVal
-        self.port = c.int(.port, tlsVal ? 563 : 119)
-        self.username = c.str(.username)
-        self.connections = c.int(.connections, 4)
-        self.hasPassword = c.bool(.hasPassword)
+        let t = c.bool(.tls, true)
+        self.init(
+            id: c.optStr(.id) ?? UUID().uuidString,
+            name: rawName.isEmpty ? h : rawName,
+            enabled: c.bool(.enabled, true),
+            host: h,
+            port: c.int(.port, t ? 563 : 119),
+            tls: t,
+            username: c.str(.username),
+            connections: c.int(.connections, 4),
+            hasPassword: c.bool(.hasPassword)
+        )
     }
 
     func toPayload(passwordOverride: String? = nil) -> [String: Any] {
@@ -191,27 +197,12 @@ struct UsenetServerConfig: Identifiable, Decodable, Hashable {
     }
 }
 
-struct UsenetBridgeConfig: Decodable, Hashable {
-    var enabled = false
-    var type = "nzbdav"
-    var url = ""
-    var hasApiKey = false
-    var apiKeyPreview = ""
-
-    enum CodingKeys: String, CodingKey { case enabled, type, url, hasApiKey, apiKeyPreview }
-
-    init(enabled: Bool = false, type: String = "nzbdav", url: String = "", hasApiKey: Bool = false, apiKeyPreview: String = "") {
-        self.enabled = enabled; self.type = type; self.url = url; self.hasApiKey = hasApiKey; self.apiKeyPreview = apiKeyPreview
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.enabled = c.bool(.enabled)
-        self.type = c.str(.type, "nzbdav")
-        self.url = c.str(.url)
-        self.hasApiKey = c.bool(.hasApiKey)
-        self.apiKeyPreview = c.str(.apiKeyPreview)
-    }
+struct UsenetBridgeConfig: Decodable, Hashable, DefaultInitializable {
+    @Flex<DFalse> var enabled = false
+    @Flex<DNzbdav> var type = "nzbdav"
+    @Flex<DStr> var url = ""
+    @Flex<DFalse> var hasApiKey = false
+    @Flex<DStr> var apiKeyPreview = ""
 
     func toPayload(apiKeyOverride: String? = nil) -> [String: Any] {
         var out: [String: Any] = ["enabled": enabled, "type": type, "url": url]
@@ -220,55 +211,20 @@ struct UsenetBridgeConfig: Decodable, Hashable {
     }
 }
 
-struct UsenetConfig: Decodable, Hashable {
-    var servers: [UsenetServerConfig] = []
-    var bridge = UsenetBridgeConfig()
-    enum CodingKeys: String, CodingKey { case servers, bridge }
-
-    init(servers: [UsenetServerConfig] = [], bridge: UsenetBridgeConfig = UsenetBridgeConfig()) {
-        self.servers = servers; self.bridge = bridge
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.servers = c.arr(.servers)
-        self.bridge = c.dec(.bridge) ?? UsenetBridgeConfig()
-    }
+struct UsenetConfig: Decodable, Hashable, DefaultInitializable {
+    @Flex<DArr<UsenetServerConfig>> var servers: [UsenetServerConfig] = []
+    @FlexObj var bridge = UsenetBridgeConfig()
 }
 
-struct TorrentEngineConfig: Decodable, Hashable {
-    var enabled = true
-    var engineUrl = ""
-    var cacheMaxMb = 512
-    var maxConnections = 64
-    var seedingEnabled = false
-    var maxUploadKbps = 0
-    var seedRatioLimit = 1.0
-    var dhtEnabled = true
-
-    enum CodingKeys: String, CodingKey {
-        case enabled, engineUrl, cacheMaxMb, maxConnections, seedingEnabled, maxUploadKbps, seedRatioLimit, dhtEnabled
-    }
-
-    init(
-        enabled: Bool = true, engineUrl: String = "", cacheMaxMb: Int = 512, maxConnections: Int = 64,
-        seedingEnabled: Bool = false, maxUploadKbps: Int = 0, seedRatioLimit: Double = 1.0, dhtEnabled: Bool = true
-    ) {
-        self.enabled = enabled; self.engineUrl = engineUrl; self.cacheMaxMb = cacheMaxMb; self.maxConnections = maxConnections
-        self.seedingEnabled = seedingEnabled; self.maxUploadKbps = maxUploadKbps; self.seedRatioLimit = seedRatioLimit; self.dhtEnabled = dhtEnabled
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.enabled = c.bool(.enabled, true)
-        self.engineUrl = c.str(.engineUrl)
-        self.cacheMaxMb = c.int(.cacheMaxMb, 512)
-        self.maxConnections = c.int(.maxConnections, 64)
-        self.seedingEnabled = c.bool(.seedingEnabled)
-        self.maxUploadKbps = c.int(.maxUploadKbps, 0)
-        self.seedRatioLimit = c.dbl(.seedRatioLimit, 1.0)
-        self.dhtEnabled = c.bool(.dhtEnabled, true)
-    }
+struct TorrentEngineConfig: Decodable, Hashable, DefaultInitializable {
+    @Flex<DTrue> var enabled = true
+    @Flex<DStr> var engineUrl = ""
+    @Flex<D512> var cacheMaxMb = 512
+    @Flex<D64> var maxConnections = 64
+    @Flex<DFalse> var seedingEnabled = false
+    @Flex<DZero> var maxUploadKbps = 0
+    @Flex<DOneD> var seedRatioLimit = 1.0
+    @Flex<DTrue> var dhtEnabled = true
 
     func toPayload() -> [String: Any] {
         [
@@ -279,24 +235,11 @@ struct TorrentEngineConfig: Decodable, Hashable {
     }
 }
 
-struct HomeRelayConfig: Decodable, Hashable {
-    var enabled = false
-    var url = ""
-    var hasApiToken = false
-    var apiTokenPreview = ""
-    enum CodingKeys: String, CodingKey { case enabled, url, hasApiToken, apiTokenPreview }
-
-    init(enabled: Bool = false, url: String = "", hasApiToken: Bool = false, apiTokenPreview: String = "") {
-        self.enabled = enabled; self.url = url; self.hasApiToken = hasApiToken; self.apiTokenPreview = apiTokenPreview
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.enabled = c.bool(.enabled)
-        self.url = c.str(.url)
-        self.hasApiToken = c.bool(.hasApiToken)
-        self.apiTokenPreview = c.str(.apiTokenPreview)
-    }
+struct HomeRelayConfig: Decodable, Hashable, DefaultInitializable {
+    @Flex<DFalse> var enabled = false
+    @Flex<DStr> var url = ""
+    @Flex<DFalse> var hasApiToken = false
+    @Flex<DStr> var apiTokenPreview = ""
 
     func toPayload(apiTokenOverride: String? = nil) -> [String: Any] {
         var out: [String: Any] = ["enabled": enabled, "url": url]
@@ -305,47 +248,17 @@ struct HomeRelayConfig: Decodable, Hashable {
     }
 }
 
-struct ExternalRankingConfig: Decodable, Hashable {
-    var maxResolution = "2160p"
-    var preferCached = true
-    var preferHdr = true
-    var preferRemux = false
-    var maxSizeGb = 0.0
-    var minSizeMb = 0.0
-    var excludeCam = true
-    var exclude3d = true
-    var preferredTerms: [String] = []
-    var excludedTerms: [String] = []
-
-    enum CodingKeys: String, CodingKey {
-        case maxResolution, preferCached, preferHdr, preferRemux
-        case maxSizeGb, minSizeMb, excludeCam, exclude3d, preferredTerms, excludedTerms
-    }
-
-    init(
-        maxResolution: String = "2160p", preferCached: Bool = true, preferHdr: Bool = true, preferRemux: Bool = false,
-        maxSizeGb: Double = 0, minSizeMb: Double = 0, excludeCam: Bool = true, exclude3d: Bool = true,
-        preferredTerms: [String] = [], excludedTerms: [String] = []
-    ) {
-        self.maxResolution = maxResolution; self.preferCached = preferCached; self.preferHdr = preferHdr
-        self.preferRemux = preferRemux; self.maxSizeGb = maxSizeGb; self.minSizeMb = minSizeMb
-        self.excludeCam = excludeCam; self.exclude3d = exclude3d
-        self.preferredTerms = preferredTerms; self.excludedTerms = excludedTerms
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.maxResolution = c.str(.maxResolution, "2160p")
-        self.preferCached = c.bool(.preferCached, true)
-        self.preferHdr = c.bool(.preferHdr, true)
-        self.preferRemux = c.bool(.preferRemux)
-        self.maxSizeGb = c.dbl(.maxSizeGb, 0)
-        self.minSizeMb = c.dbl(.minSizeMb, 0)
-        self.excludeCam = c.bool(.excludeCam, true)
-        self.exclude3d = c.bool(.exclude3d, true)
-        self.preferredTerms = c.arr(.preferredTerms)
-        self.excludedTerms = c.arr(.excludedTerms)
-    }
+struct ExternalRankingConfig: Decodable, Hashable, DefaultInitializable {
+    @Flex<D2160p> var maxResolution = "2160p"
+    @Flex<DTrue> var preferCached = true
+    @Flex<DTrue> var preferHdr = true
+    @Flex<DFalse> var preferRemux = false
+    @Flex<DZeroD> var maxSizeGb = 0.0
+    @Flex<DZeroD> var minSizeMb = 0.0
+    @Flex<DTrue> var excludeCam = true
+    @Flex<DTrue> var exclude3d = true
+    @Flex<DArr<String>> var preferredTerms: [String] = []
+    @Flex<DArr<String>> var excludedTerms: [String] = []
 
     func toPayload() -> [String: Any] {
         [
@@ -357,7 +270,7 @@ struct ExternalRankingConfig: Decodable, Hashable {
     }
 }
 
-struct TorrentCapability: Decodable, Hashable {
+struct TorrentCapability: Decodable, Hashable, DefaultInitializable {
     var available = false
     var mode = "disabled"
     var enabled = false
@@ -380,21 +293,20 @@ struct TorrentCapability: Decodable, Hashable {
         self.seedingEnabled = seedingEnabled
     }
 
+    init() { self.init(available: false) }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let avail = c.bool(.available)
-        self.available = avail
-        self.mode = c.str(.mode, avail ? "embedded" : "disabled")
-        self.enabled = c.bool(.enabled)
-        self.engineUrl = c.str(.engineUrl)
-        self.activeTorrents = c.int(.activeTorrents, 0)
-        self.cacheBytes = c.dbl(.cacheBytes, 0)
-        self.cacheMaxBytes = c.dbl(.cacheMaxBytes, 0)
-        self.seedingEnabled = c.bool(.seedingEnabled)
+        self.init(
+            available: avail, mode: c.str(.mode, avail ? "embedded" : "disabled"), enabled: c.bool(.enabled),
+            engineUrl: c.str(.engineUrl), activeTorrents: c.int(.activeTorrents, 0),
+            cacheBytes: c.dbl(.cacheBytes, 0), cacheMaxBytes: c.dbl(.cacheMaxBytes, 0), seedingEnabled: c.bool(.seedingEnabled)
+        )
     }
 }
 
-struct ExternalCapabilities: Decodable, Hashable {
+struct ExternalCapabilities: Decodable, Hashable, DefaultInitializable {
     var debridCount = 0
     var indexerCount = 0
     var usenetReady = false
@@ -420,59 +332,33 @@ struct ExternalCapabilities: Decodable, Hashable {
         self.homeRelayConfigured = homeRelayConfigured; self.ready = ready
     }
 
+    init() { self.init(debridCount: 0) }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let torrentVal: TorrentCapability = c.dec(.torrent) ?? TorrentCapability()
-        self.debridCount = c.int(.debridCount, 0)
-        self.indexerCount = c.int(.indexerCount, 0)
-        self.usenetReady = c.bool(.usenetReady)
-        self.torrent = torrentVal
-        self.torrentAvailable = c.bool(.torrentAvailable, torrentVal.available)
-        self.torrentMode = c.str(.torrentMode, torrentVal.mode)
-        self.p2pMagnetIndex = c.bool(.p2pMagnetIndex)
-        self.homeRelayConfigured = c.bool(.homeRelayConfigured)
-        self.ready = c.bool(.ready)
+        let tv: TorrentCapability = c.dec(.torrent) ?? TorrentCapability()
+        self.init(
+            debridCount: c.int(.debridCount, 0), indexerCount: c.int(.indexerCount, 0), usenetReady: c.bool(.usenetReady),
+            torrent: tv, torrentAvailable: c.bool(.torrentAvailable, tv.available), torrentMode: c.str(.torrentMode, tv.mode),
+            p2pMagnetIndex: c.bool(.p2pMagnetIndex), homeRelayConfigured: c.bool(.homeRelayConfigured), ready: c.bool(.ready)
+        )
     }
 }
 
 struct ExternalStreamingConfig: Decodable, Hashable {
-    var version = 1
-    var allowExternalOverClearnet = false
-    var shareMagnetIndex = true
-    var hasTmdbApiKey = false
-    var tmdbApiKeyPreview = ""
-    var debrid: [DebridProviderConfig] = []
-    var indexers: [IndexerConfig] = []
-    var usenet = UsenetConfig()
-    var torrent = TorrentEngineConfig()
-    var homeRelay = HomeRelayConfig()
-    var ranking = ExternalRankingConfig()
-    var updatedAt = 0.0
-    var capabilities = ExternalCapabilities()
-
-    enum CodingKeys: String, CodingKey {
-        case version, allowExternalOverClearnet, shareMagnetIndex, hasTmdbApiKey, tmdbApiKeyPreview
-        case debrid, indexers, usenet, torrent, homeRelay, ranking, updatedAt, capabilities
-    }
-
-    init() {}
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.version = c.int(.version, 1)
-        self.allowExternalOverClearnet = c.bool(.allowExternalOverClearnet)
-        self.shareMagnetIndex = c.bool(.shareMagnetIndex, true)
-        self.hasTmdbApiKey = c.bool(.hasTmdbApiKey)
-        self.tmdbApiKeyPreview = c.str(.tmdbApiKeyPreview)
-        self.debrid = c.arr(.debrid)
-        self.indexers = c.arr(.indexers)
-        self.usenet = c.dec(.usenet) ?? UsenetConfig()
-        self.torrent = c.dec(.torrent) ?? TorrentEngineConfig()
-        self.homeRelay = c.dec(.homeRelay) ?? HomeRelayConfig()
-        self.ranking = c.dec(.ranking) ?? ExternalRankingConfig()
-        self.updatedAt = c.dbl(.updatedAt, 0)
-        self.capabilities = c.dec(.capabilities) ?? ExternalCapabilities()
-    }
+    @Flex<DOne> var version = 1
+    @Flex<DFalse> var allowExternalOverClearnet = false
+    @Flex<DTrue> var shareMagnetIndex = true
+    @Flex<DFalse> var hasTmdbApiKey = false
+    @Flex<DStr> var tmdbApiKeyPreview = ""
+    @Flex<DArr<DebridProviderConfig>> var debrid: [DebridProviderConfig] = []
+    @Flex<DArr<IndexerConfig>> var indexers: [IndexerConfig] = []
+    @FlexObj var usenet = UsenetConfig()
+    @FlexObj var torrent = TorrentEngineConfig()
+    @FlexObj var homeRelay = HomeRelayConfig()
+    @FlexObj var ranking = ExternalRankingConfig()
+    @Flex<DZeroD> var updatedAt = 0.0
+    @FlexObj var capabilities = ExternalCapabilities()
 }
 
 // MARK: - Test, Search, Play, Resolve, Save Models
@@ -485,8 +371,7 @@ struct ExternalTestResult: Decodable, Hashable {
     init(ok: Bool, detail: String) { self.ok = ok; self.detail = detail }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.ok = c.bool(.ok)
-        self.detail = c.optStr(.detail) ?? c.optStr(.message) ?? c.str(.error)
+        ok = c.bool(.ok); detail = c.optStr(.detail) ?? c.optStr(.message) ?? c.str(.error)
     }
 }
 
@@ -500,14 +385,12 @@ struct ExternalIndexerError: Identifiable, Decodable, Hashable {
     }
 
     init(from decoder: Decoder) throws {
-        do {
-            let plain = try decoder.singleValueContainer().decode(String.self)
-            self.indexer = "Indexer"; self.type = ""; self.message = plain; return
-        } catch {}
+        if let plain = trySingleDecode(try decoder.singleValueContainer(), String.self) {
+            indexer = "Indexer"; type = ""; message = plain; return
+        }
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.indexer = c.optStr(.indexer) ?? c.optStr(.name) ?? "Indexer"
-        self.type = c.str(.type)
-        self.message = c.optStr(.error) ?? c.str(.message)
+        indexer = c.optStr(.indexer) ?? c.optStr(.name) ?? "Indexer"
+        type = c.str(.type); message = c.optStr(.error) ?? c.str(.message)
     }
 }
 
@@ -551,64 +434,45 @@ struct ExternalStreamCandidate: Identifiable, Decodable, Hashable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let rawTitle = c.str(.title)
-        let rawId = c.flexStr(.id) ?? ""
-        let rejectedVal = c.bool(.rejected)
-        self.id = rawId.isEmpty ? rawTitle : rawId
-        self.title = rawTitle.isEmpty ? "Release" : rawTitle
-        self.filename = c.str(.filename)
-        self.kind = c.str(.kind, "magnet")
-        self.infoHash = c.str(.infoHash)
-        self.fileIdx = c.int(.fileIdx)
-        self.sizeBytes = c.dbl(.sizeBytes, 0)
-        self.seeders = c.int(.seeders, 0)
-        self.relays = c.int(.relays, 0)
-        self.sourceKind = c.str(.sourceKind)
-        self.providerType = c.str(.providerType)
-        self.rejected = rejectedVal
-        self.playable = c.bool(.playable, !rejectedVal)
-        self.indexers = c.arr(.indexers)
-        self.trackers = c.arr(.trackers)
-        self.cached = c.bool(.cached)
-        self.cachedProviders = c.arr(.cachedProviders)
-        self.providerHint = c.str(.providerHint)
-        self.badges = c.arr(.badges)
-        self.resolution = c.str(.resolution)
-        self.quality = c.str(.quality)
-        self.score = c.dbl(.score, 0)
-        self.rejectedReason = c.str(.rejectedReason)
+        let rawTitle = c.str(.title), rawId = c.flexStr(.id) ?? "", rej = c.bool(.rejected)
+        self.init(
+            id: rawId.isEmpty ? rawTitle : rawId, title: rawTitle.isEmpty ? "Release" : rawTitle,
+            filename: c.str(.filename), kind: c.str(.kind, "magnet"), infoHash: c.str(.infoHash),
+            fileIdx: c.int(.fileIdx), sizeBytes: c.dbl(.sizeBytes, 0), seeders: c.int(.seeders, 0),
+            relays: c.int(.relays, 0), sourceKind: c.str(.sourceKind), providerType: c.str(.providerType),
+            playable: c.bool(.playable, !rej), indexers: c.arr(.indexers), trackers: c.arr(.trackers),
+            cached: c.bool(.cached), cachedProviders: c.arr(.cachedProviders), providerHint: c.str(.providerHint),
+            badges: c.arr(.badges), resolution: c.str(.resolution), quality: c.str(.quality),
+            score: c.dbl(.score, 0), rejected: rej, rejectedReason: c.str(.rejectedReason)
+        )
     }
 }
 
 struct ExternalMediaEntryPayload: Decodable, Hashable {
-    var key, mediaID, title: String
-    var size: Double
-    var sha256: String
-    var local: Bool
-    var cachedBytes: Double
-    var isPrivate, locked: Bool
-    var streamUrl, downloadUrl, magnetUrl, source: String
-    var season, episode: Int?
-    var seriesKey, baseTitle: String
-    var year: String?
-    var music: MusicMeta?
+    @Flex<DStr> var key = ""
+    @Flex<DStr> var mediaID = ""
+    @Flex<DStr> var title = ""
+    @Flex<DZeroD> var size = 0.0
+    @Flex<DStr> var sha256 = ""
+    @Flex<DFalse> var local = false
+    @Flex<DZeroD> var cachedBytes = 0.0
+    @Flex<DFalse> var isPrivate = false
+    @Flex<DFalse> var locked = false
+    @Flex<DStr> var streamUrl = ""
+    @Flex<DStr> var downloadUrl = ""
+    @Flex<DStr> var magnetUrl = ""
+    @Flex<DStr> var source = ""
+    @FlexOpt<Int> var season: Int? = nil
+    @FlexOpt<Int> var episode: Int? = nil
+    @Flex<DStr> var seriesKey = ""
+    @Flex<DStr> var baseTitle = ""
+    @FlexOpt<String> var year: String? = nil
+    var music: MusicMeta? = nil
 
     enum CodingKeys: String, CodingKey {
-        case key, id, title, size, sha256, local, cachedBytes
-        case isPrivate = "private"
-        case locked, streamUrl, downloadUrl, magnetUrl, source, season, episode, seriesKey, baseTitle, year, music
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.key = c.str(.key); self.mediaID = c.str(.id); self.title = c.str(.title)
-        self.size = c.dbl(.size, 0); self.sha256 = c.str(.sha256); self.local = c.bool(.local)
-        self.cachedBytes = c.dbl(.cachedBytes, 0); self.isPrivate = c.bool(.isPrivate); self.locked = c.bool(.locked)
-        self.streamUrl = c.str(.streamUrl); self.downloadUrl = c.str(.downloadUrl)
-        self.magnetUrl = c.str(.magnetUrl); self.source = c.str(.source)
-        self.season = c.int(.season); self.episode = c.int(.episode)
-        self.seriesKey = c.str(.seriesKey); self.baseTitle = c.str(.baseTitle)
-        self.year = c.flexStr(.year); self.music = c.dec(.music)
+        case key, mediaID = "id", title, size, sha256, local, cachedBytes
+        case isPrivate = "private", locked, streamUrl, downloadUrl, magnetUrl, source
+        case season, episode, seriesKey, baseTitle, year, music
     }
 
     func toMediaEntry(resolveURL: (String) -> String) -> MediaEntry {
@@ -623,23 +487,15 @@ struct ExternalMediaEntryPayload: Decodable, Hashable {
 }
 
 struct ExternalGlobalHit: Identifiable, Decodable, Hashable {
-    var key, mediaID, title: String
-    var size: Double
-    var magnetUrl: String
-    var relays: Int
+    @Flex<DStr> var key = ""
+    @Flex<DStr> var mediaID = ""
+    @Flex<DStr> var title = ""
+    @Flex<DZeroD> var size = 0.0
+    @Flex<DStr> var magnetUrl = ""
+    @Flex<DZero> var relays = 0
 
     var id: String { !key.isEmpty ? key : (!magnetUrl.isEmpty ? magnetUrl : "\(mediaID):\(title)") }
-    enum CodingKeys: String, CodingKey { case key, id, title, size, magnetUrl, relays }
-
-    init(key: String = "", mediaID: String = "", title: String = "", size: Double = 0, magnetUrl: String = "", relays: Int = 0) {
-        self.key = key; self.mediaID = mediaID; self.title = title; self.size = size; self.magnetUrl = magnetUrl; self.relays = relays
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.key = c.str(.key); self.mediaID = c.str(.id); self.title = c.str(.title)
-        self.size = c.dbl(.size, 0); self.magnetUrl = c.str(.magnetUrl); self.relays = c.int(.relays, 0)
-    }
+    enum CodingKeys: String, CodingKey { case key, mediaID = "id", title, size, magnetUrl, relays }
 }
 
 struct ExternalPearTubeHits: Hashable {
@@ -648,17 +504,9 @@ struct ExternalPearTubeHits: Hashable {
 }
 
 struct ExternalSearchCounts: Decodable, Hashable {
-    var peartube = 0, p2pMagnets = 0, externalIndexers = 0
-    enum CodingKeys: String, CodingKey { case peartube, p2pMagnets, externalIndexers }
-
-    init(peartube: Int = 0, p2pMagnets: Int = 0, externalIndexers: Int = 0) {
-        self.peartube = peartube; self.p2pMagnets = p2pMagnets; self.externalIndexers = externalIndexers
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.peartube = c.int(.peartube, 0); self.p2pMagnets = c.int(.p2pMagnets, 0); self.externalIndexers = c.int(.externalIndexers, 0)
-    }
+    @Flex<DZero> var peartube = 0
+    @Flex<DZero> var p2pMagnets = 0
+    @Flex<DZero> var externalIndexers = 0
 }
 
 struct ExternalPearTubeHit: Identifiable, Hashable {
@@ -685,14 +533,13 @@ private struct ExternalPearTubeHitPayload: Decodable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let rawKind = c.str(.sourceKind)
-        let kind = !rawKind.isEmpty ? rawKind : (!c.str(.magnetUrl).isEmpty && c.str(.streamUrl).isEmpty ? "peartube-global" : "peartube-library")
-        self.sourceKind = kind
-        if kind == "peartube-global" {
-            do { self.globalHit = try ExternalGlobalHit(from: decoder) } catch { self.globalHit = nil }
-            self.entryPayload = nil
+        sourceKind = !rawKind.isEmpty ? rawKind : (!c.str(.magnetUrl).isEmpty && c.str(.streamUrl).isEmpty ? "peartube-global" : "peartube-library")
+        if sourceKind == "peartube-global" {
+            do { globalHit = try ExternalGlobalHit(from: decoder) } catch { globalHit = nil }
+            entryPayload = nil
         } else {
-            do { self.entryPayload = try ExternalMediaEntryPayload(from: decoder) } catch { self.entryPayload = nil }
-            self.globalHit = nil
+            do { entryPayload = try ExternalMediaEntryPayload(from: decoder) } catch { entryPayload = nil }
+            globalHit = nil
         }
     }
 
@@ -707,61 +554,28 @@ private struct ExternalPearTubeHitPayload: Decodable {
 }
 
 private struct ExternalPearTubeHitsPayload: Decodable {
-    var library: [ExternalMediaEntryPayload]
-    var global: [ExternalGlobalHit]
-    enum CodingKeys: String, CodingKey { case library, global }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.library = c.arr(.library); self.global = c.arr(.global)
-    }
+    @Flex<DArr<ExternalMediaEntryPayload>> var library: [ExternalMediaEntryPayload] = []
+    @Flex<DArr<ExternalGlobalHit>> var global: [ExternalGlobalHit] = []
 }
 
 struct ExternalSearchRequest: Hashable {
-    var query, id, imdbId, type: String?
-    var season, episode: Int?
-    var title: String?
-    var year: Int?
-
-    init(query: String? = nil, id: String? = nil, imdbId: String? = nil, type: String? = nil, season: Int? = nil, episode: Int? = nil, title: String? = nil, year: Int? = nil) {
-        self.query = query; self.id = id; self.imdbId = imdbId; self.type = type
-        self.season = season; self.episode = episode; self.title = title; self.year = year
-    }
+    var query: String? = nil, id: String? = nil, imdbId: String? = nil, type: String? = nil
+    var season: Int? = nil, episode: Int? = nil
+    var title: String? = nil
+    var year: Int? = nil
 
     func toPayload() -> [String: Any] {
-        var payload: [String: Any] = [:]
-        if let type, !type.isEmpty { payload["type"] = type }
-        if let id, !id.isEmpty { payload["id"] = id }
-        if let imdbId, !imdbId.isEmpty { payload["imdbId"] = imdbId }
-        if let title, !title.isEmpty { payload["title"] = title }
-        if let year { payload["year"] = year }
-        if let season { payload["season"] = season }
-        if let episode { payload["episode"] = episode }
-        if let query, !query.isEmpty { payload["query"] = query }
-        return payload
+        nonEmptyPayload([("type", type), ("id", id), ("imdbId", imdbId), ("title", title), ("year", year), ("season", season), ("episode", episode), ("query", query)])
     }
 }
 
 struct ExternalSaveRequest: Hashable {
-    var token, streamToken, candidateId, id, title: String?
-    var year: Int?
-    var target: String?
-
-    init(token: String? = nil, streamToken: String? = nil, candidateId: String? = nil, id: String? = nil, title: String? = nil, year: Int? = nil, target: String? = nil) {
-        self.token = token; self.streamToken = streamToken; self.candidateId = candidateId
-        self.id = id; self.title = title; self.year = year; self.target = target
-    }
+    var token: String? = nil, streamToken: String? = nil, candidateId: String? = nil, id: String? = nil, title: String? = nil
+    var year: Int? = nil
+    var target: String? = nil
 
     func toPayload() -> [String: Any] {
-        var payload: [String: Any] = [:]
-        if let token, !token.isEmpty { payload["token"] = token }
-        if let streamToken, !streamToken.isEmpty { payload["streamToken"] = streamToken }
-        if let candidateId, !candidateId.isEmpty { payload["candidateId"] = candidateId }
-        if let id, !id.isEmpty { payload["id"] = id }
-        if let title, !title.isEmpty { payload["title"] = title }
-        if let year { payload["year"] = year }
-        if let target, !target.isEmpty { payload["target"] = target }
-        return payload
+        nonEmptyPayload([("token", token), ("streamToken", streamToken), ("candidateId", candidateId), ("id", id), ("title", title), ("year", year), ("target", target)])
     }
 }
 
@@ -802,15 +616,16 @@ struct ExternalSearchResult: Decodable, Hashable {
         let rawLib = (rawPT?.library ?? []).map { $0.toMediaEntry(resolveURL: { $0 }) }
         let rawGlobal = rawPT?.global ?? []
         let decodedHits = rawHits.compactMap { $0.toHit(resolveURL: { $0 }) }
-        let finalLib = !rawLib.isEmpty ? rawLib : decodedHits.compactMap { $0.isGlobal ? nil : $0.entry }
-        let finalGlobal = !rawGlobal.isEmpty ? rawGlobal : decodedHits.compactMap { $0.isGlobal ? $0.globalHit : nil }
-        let ptHits = ExternalPearTubeHits(library: finalLib, global: finalGlobal)
+        let ptHits = ExternalPearTubeHits(
+            library: !rawLib.isEmpty ? rawLib : decodedHits.compactMap { $0.isGlobal ? nil : $0.entry },
+            global: !rawGlobal.isEmpty ? rawGlobal : decodedHits.compactMap { $0.isGlobal ? $0.globalHit : nil }
+        )
         let finalHits = !decodedHits.isEmpty ? decodedHits : Self.synthesizeHits(from: ptHits)
         let cands: [ExternalStreamCandidate] = c.arr(.candidates)
-        let countsVal: ExternalSearchCounts = c.dec(.counts) ?? Self.synthesizeCounts(peartube: ptHits, hits: finalHits, candidates: cands)
         self.init(
             id: c.str(.id), imdbId: c.str(.imdbId), type: c.str(.type), season: c.int(.season), episode: c.int(.episode),
-            query: c.str(.query), peartube: ptHits, peartubeHits: finalHits, candidates: cands, counts: countsVal,
+            query: c.str(.query), peartube: ptHits, peartubeHits: finalHits, candidates: cands,
+            counts: c.dec(.counts) ?? Self.synthesizeCounts(peartube: ptHits, hits: finalHits, candidates: cands),
             errors: c.arr(.errors), warnings: c.arr(.warnings), homeRelayConfigured: c.bool(.homeRelayConfigured)
         )
     }
@@ -821,9 +636,7 @@ struct ExternalSearchResult: Decodable, Hashable {
         }
         var out = self
         out.peartube.library = out.peartube.library.map(mapEntry)
-        out.peartubeHits = out.peartubeHits.map { hit in
-            var h = hit; h.entry = h.entry.map(mapEntry); return h
-        }
+        out.peartubeHits = out.peartubeHits.map { var h = $0; h.entry = h.entry.map(mapEntry); return h }
         return out
     }
 
@@ -905,9 +718,7 @@ struct ExternalPlayResult: Decodable, Hashable {
     func resolvingURLs(_ resolveURL: (String) -> String) -> ExternalPlayResult {
         var out = self
         if var e = out.entry {
-            e.streamURL = resolveURL(e.streamURL)
-            e.downloadURL = resolveURL(e.downloadURL)
-            out.entry = e
+            e.streamURL = resolveURL(e.streamURL); e.downloadURL = resolveURL(e.downloadURL); out.entry = e
         }
         let cleanDirect = out.directUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasDirectHTTP = !out.isPearTube && (cleanDirect.hasPrefix("https://") || cleanDirect.hasPrefix("http://"))
@@ -918,19 +729,10 @@ struct ExternalPlayResult: Decodable, Hashable {
 }
 
 struct ExternalSaveResult: Decodable, Hashable {
-    var target: String
-    var job: AcquireJob?
-    var id, title: String
-    enum CodingKeys: String, CodingKey { case target, job, id, title }
-
-    init(target: String = "local", job: AcquireJob? = nil, id: String = "", title: String = "") {
-        self.target = target; self.job = job; self.id = id; self.title = title
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.target = c.str(.target, "local"); self.job = c.dec(.job); self.id = c.str(.id); self.title = c.str(.title)
-    }
+    @Flex<DLocal> var target = "local"
+    var job: AcquireJob? = nil
+    @Flex<DStr> var id = ""
+    @Flex<DStr> var title = ""
 }
 
 // MARK: - Catalog Browse & Title Detail Models
@@ -946,11 +748,7 @@ struct CatalogItem: Identifiable, Decodable, Hashable {
 
     var isSeries: Bool { type.lowercased() == "series" }
     var subtitleText: String {
-        var parts: [String] = []
-        if let year { parts.append(String(year)) }
-        if !rating.isEmpty { parts.append("★ \(rating)") }
-        if !runtime.isEmpty { parts.append(runtime) }
-        return parts.joined(separator: " · ")
+        [year.map(String.init), rating.isEmpty ? nil : "★ \(rating)", runtime.isEmpty ? nil : runtime].compactMap { $0 }.joined(separator: " · ")
     }
 
     enum CodingKeys: String, CodingKey {
@@ -970,35 +768,23 @@ struct CatalogItem: Identifiable, Decodable, Hashable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let tt = c.str(.imdbId), rawId = c.str(.id)
-        self.imdbId = tt; self.id = rawId.isEmpty ? "imdb:\(tt)" : rawId
-        self.type = c.str(.type, "movie"); self.title = c.str(.title, tt)
-        self.year = c.int(.year); self.rating = c.flexStr(.rating) ?? ""
-        self.runtime = c.str(.runtime); self.genres = c.arr(.genres)
-        self.description = c.str(.description); self.poster = c.str(.poster); self.backdrop = c.str(.backdrop)
-        self.inLibrary = c.bool(.inLibrary); self.savedLocally = c.bool(.savedLocally)
-        self.libraryCopies = c.int(.libraryCopies, 0)
+        let tt = c.str(.imdbId)
+        self.init(
+            imdbId: tt, id: c.str(.id), type: c.str(.type, "movie"), title: c.str(.title, tt),
+            year: c.int(.year), rating: c.flexStr(.rating) ?? "", runtime: c.str(.runtime),
+            genres: c.arr(.genres), description: c.str(.description), poster: c.str(.poster), backdrop: c.str(.backdrop),
+            inLibrary: c.bool(.inLibrary), savedLocally: c.bool(.savedLocally), libraryCopies: c.int(.libraryCopies, 0)
+        )
     }
 }
 
 struct CatalogBrowseResult: Decodable, Hashable {
-    var items: [CatalogItem]
-    var source: String
-    var note, error: String?
+    @Flex<DArr<CatalogItem>> var items: [CatalogItem] = []
+    @Flex<DStr> var source = ""
+    @FlexOpt<String> var note: String? = nil
+    @FlexOpt<String> var error: String? = nil
     /// Similar engine only: the list is not final while series lookup is pending or sources are degraded.
-    var provisional: Bool
-
-    enum CodingKeys: String, CodingKey { case items, source, note, error, provisional }
-
-    init(items: [CatalogItem] = [], source: String = "", note: String? = nil, error: String? = nil, provisional: Bool = false) {
-        self.items = items; self.source = source; self.note = note; self.error = error; self.provisional = provisional
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.items = c.arr(.items); self.source = c.str(.source)
-        self.note = c.optStr(.note); self.error = c.optStr(.error); self.provisional = c.bool(.provisional)
-    }
+    @Flex<DFalse> var provisional = false
 }
 
 struct CatalogEpisode: Identifiable, Decodable, Hashable {
@@ -1018,10 +804,10 @@ struct CatalogEpisode: Identifiable, Decodable, Hashable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let s = c.int(.season, 0), e = c.int(.episode, 0), rawId = c.str(.id)
-        self.id = rawId.isEmpty ? "s\(s)e\(e)" : rawId
-        self.season = s; self.episode = e; self.title = c.str(.title, "Episode \(e)")
-        self.overview = c.str(.overview); self.released = c.str(.released)
-        self.thumbnail = c.str(.thumbnail); self.inLibrary = c.bool(.inLibrary)
+        self.init(
+            id: rawId.isEmpty ? "s\(s)e\(e)" : rawId, season: s, episode: e, title: c.str(.title, "Episode \(e)"),
+            overview: c.str(.overview), released: c.str(.released), thumbnail: c.str(.thumbnail), inLibrary: c.bool(.inLibrary)
+        )
     }
 }
 
@@ -1046,14 +832,13 @@ struct CatalogTitleDetail: Identifiable, Decodable, Hashable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let tt = c.str(.imdbId), rawId = c.str(.id)
-        self.imdbId = tt; self.id = rawId.isEmpty ? "imdb:\(tt)" : rawId
-        self.type = c.str(.type, "movie"); self.title = c.str(.title, tt)
-        self.year = c.int(.year); self.rating = c.flexStr(.rating) ?? ""
-        self.runtime = c.str(.runtime); self.genres = c.arr(.genres)
-        self.description = c.str(.description); self.cast = c.arr(.cast); self.director = c.arr(.director)
-        self.poster = c.str(.poster); self.backdrop = c.str(.backdrop); self.source = c.str(.source)
-        self.inLibrary = c.bool(.inLibrary); self.savedLocally = c.bool(.savedLocally)
-        self.libraryCopies = c.int(.libraryCopies, 0); self.episodes = c.arr(.episodes)
+        imdbId = tt; id = rawId.isEmpty ? "imdb:\(tt)" : rawId
+        type = c.str(.type, "movie"); title = c.str(.title, tt)
+        year = c.int(.year); rating = c.flexStr(.rating) ?? ""; runtime = c.str(.runtime)
+        genres = c.arr(.genres); description = c.str(.description); cast = c.arr(.cast); director = c.arr(.director)
+        poster = c.str(.poster); backdrop = c.str(.backdrop); source = c.str(.source)
+        inLibrary = c.bool(.inLibrary); savedLocally = c.bool(.savedLocally)
+        libraryCopies = c.int(.libraryCopies, 0); episodes = c.arr(.episodes)
     }
 }
 
@@ -1075,11 +860,8 @@ struct ExternalSourcesRequest: Identifiable, Hashable {
     var query: String?
 
     var subtitle: String {
-        var parts: [String] = []
-        if let season, let episode { parts.append(String(format: "S%02dE%02d", season, episode)) }
-        else if let year { parts.append(String(year)) }
-        if let imdbId, !imdbId.isEmpty { parts.append(imdbId) }
-        return parts.joined(separator: " · ")
+        let lead = (season != nil && episode != nil) ? String(format: "S%02dE%02d", season ?? 0, episode ?? 0) : year.map(String.init)
+        return [lead, (imdbId?.isEmpty == false ? imdbId : nil)].compactMap { $0 }.joined(separator: " · ")
     }
 }
 
@@ -1095,8 +877,7 @@ extension LoopbackApi {
     }
 
     func testExternal(kind: String, id: String? = nil, config: [String: Any]? = nil) async throws -> ExternalTestResult {
-        var payload: [String: Any] = ["kind": kind]
-        if let id, !id.isEmpty { payload["id"] = id }
+        var payload = nonEmptyPayload([("kind", kind), ("id", id)])
         if let config, !config.isEmpty { payload["config"] = config }
         return try await postJSON("v1/external/test", body: payload, timeout: 20)
     }

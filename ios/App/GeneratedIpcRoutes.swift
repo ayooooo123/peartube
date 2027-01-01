@@ -2,7 +2,7 @@
 // Do not edit by hand; run `node scripts/gen-ipc-routes.mjs`.
 import Foundation
 
-private let ipcBoolQueryKeys: Set<String> = ["refresh", "specsOnly"]
+private let ipcBoolQueryKeys: Set<String> = ["refresh", "specsOnly", "skipLocalMeta"]
 private let ipcIntQueryKeys: Set<String> = ["limit", "skip", "offset", "itemLimit"]
 
 // Mode: 0 = empty, 1 = body, 2 = query
@@ -16,12 +16,23 @@ private let ipcExactRoutes: [String: (String, Int)] = [
     "GET /v1/plugins": ("plugins.list", 0),
     "POST /v1/mirror": ("mirror.run", 1),
     "GET /v1/discover/creators": ("discover.creators.list", 0),
+    "GET /v1/discover/creators/search": ("discover.creators.search", 2),
     "POST /v1/discover/creators": ("discover.creators.add", 1),
     "GET /v1/discover/feed": ("discover.feed", 2),
     "POST /v1/discover/browse": ("discover.browse", 1),
     "POST /v1/discover/watch": ("discover.watch", 1),
     "POST /v1/discover/audio": ("discover.audio", 1),
     "POST /v1/discover/channel": ("discover.channel", 1),
+    "GET /v1/discover/album-art": ("discover.albumArt", 2),
+    "POST /v1/discover/album-art": ("discover.albumArt", 1),
+    "GET /v1/discover/music": ("discover.music", 2),
+    "POST /v1/discover/music": ("discover.music", 1),
+    "GET /v1/discover/music/artist": ("discover.music.artist", 2),
+    "GET /v1/discover/music/album": ("discover.music.album", 2),
+    "POST /v1/discover/music/radio": ("discover.music.radio", 1),
+    "GET /v1/discover/music/track-meta": ("discover.music.trackMeta", 2),
+    "GET /v1/discover/spelling": ("discover.spelling", 2),
+    "GET /v1/discover/actor-headshot": ("discover.actorHeadshot", 2),
     "GET /v1/external/config": ("external.config.get", 0),
     "PUT /v1/external/config": ("external.config.put", 1),
     "POST /v1/external/test": ("external.test", 1),

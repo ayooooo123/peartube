@@ -5,7 +5,7 @@ package com.peartube.shared
 import org.json.JSONObject
 import java.net.URLDecoder
 
-private val IPC_BOOL_QUERY_KEYS = setOf("refresh", "specsOnly")
+private val IPC_BOOL_QUERY_KEYS = setOf("refresh", "specsOnly", "skipLocalMeta")
 private val IPC_INT_QUERY_KEYS = setOf("limit", "skip", "offset", "itemLimit")
 
 // Mode: 0 = empty, 1 = body, 2 = query
@@ -19,12 +19,23 @@ private val IPC_EXACT_ROUTES: Map<String, Pair<String, Int>> = mapOf(
     "GET /v1/plugins" to ("plugins.list" to 0),
     "POST /v1/mirror" to ("mirror.run" to 1),
     "GET /v1/discover/creators" to ("discover.creators.list" to 0),
+    "GET /v1/discover/creators/search" to ("discover.creators.search" to 2),
     "POST /v1/discover/creators" to ("discover.creators.add" to 1),
     "GET /v1/discover/feed" to ("discover.feed" to 2),
     "POST /v1/discover/browse" to ("discover.browse" to 1),
     "POST /v1/discover/watch" to ("discover.watch" to 1),
     "POST /v1/discover/audio" to ("discover.audio" to 1),
     "POST /v1/discover/channel" to ("discover.channel" to 1),
+    "GET /v1/discover/album-art" to ("discover.albumArt" to 2),
+    "POST /v1/discover/album-art" to ("discover.albumArt" to 1),
+    "GET /v1/discover/music" to ("discover.music" to 2),
+    "POST /v1/discover/music" to ("discover.music" to 1),
+    "GET /v1/discover/music/artist" to ("discover.music.artist" to 2),
+    "GET /v1/discover/music/album" to ("discover.music.album" to 2),
+    "POST /v1/discover/music/radio" to ("discover.music.radio" to 1),
+    "GET /v1/discover/music/track-meta" to ("discover.music.trackMeta" to 2),
+    "GET /v1/discover/spelling" to ("discover.spelling" to 2),
+    "GET /v1/discover/actor-headshot" to ("discover.actorHeadshot" to 2),
     "GET /v1/external/config" to ("external.config.get" to 0),
     "PUT /v1/external/config" to ("external.config.put" to 1),
     "POST /v1/external/test" to ("external.test" to 1),

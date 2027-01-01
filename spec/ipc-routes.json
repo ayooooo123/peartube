@@ -1,7 +1,7 @@
 {
   "version": 1,
   "queryTypes": {
-    "bool": ["refresh", "specsOnly"],
+    "bool": ["refresh", "specsOnly", "skipLocalMeta"],
     "int": ["limit", "skip", "offset", "itemLimit"]
   },
   "exact": [
@@ -14,12 +14,23 @@
     ["GET", "/v1/plugins", "plugins.list", "empty"],
     ["POST", "/v1/mirror", "mirror.run", "body"],
     ["GET", "/v1/discover/creators", "discover.creators.list", "empty"],
+    ["GET", "/v1/discover/creators/search", "discover.creators.search", "query"],
     ["POST", "/v1/discover/creators", "discover.creators.add", "body"],
     ["GET", "/v1/discover/feed", "discover.feed", "query"],
     ["POST", "/v1/discover/browse", "discover.browse", "body"],
     ["POST", "/v1/discover/watch", "discover.watch", "body"],
     ["POST", "/v1/discover/audio", "discover.audio", "body"],
     ["POST", "/v1/discover/channel", "discover.channel", "body"],
+    ["GET", "/v1/discover/album-art", "discover.albumArt", "query"],
+    ["POST", "/v1/discover/album-art", "discover.albumArt", "body"],
+    ["GET", "/v1/discover/music", "discover.music", "query"],
+    ["POST", "/v1/discover/music", "discover.music", "body"],
+    ["GET", "/v1/discover/music/artist", "discover.music.artist", "query"],
+    ["GET", "/v1/discover/music/album", "discover.music.album", "query"],
+    ["POST", "/v1/discover/music/radio", "discover.music.radio", "body"],
+    ["GET", "/v1/discover/music/track-meta", "discover.music.trackMeta", "query"],
+    ["GET", "/v1/discover/spelling", "discover.spelling", "query"],
+    ["GET", "/v1/discover/actor-headshot", "discover.actorHeadshot", "query"],
     ["GET", "/v1/external/config", "external.config.get", "empty"],
     ["PUT", "/v1/external/config", "external.config.put", "body"],
     ["POST", "/v1/external/test", "external.test", "body"],

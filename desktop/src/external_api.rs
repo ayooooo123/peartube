@@ -38,20 +38,19 @@ pub const USENET_BRIDGE_TYPES: &[(&str, &str)] = &[
 /// Supported max resolution preferences in descending quality order.
 pub const MAX_RESOLUTIONS: &[&str] = &["2160p", "1080p", "720p", "480p"];
 
-pub fn debrid_label(kind: &str) -> &'static str {
-    DEBRID_PROVIDERS
+fn lookup_label(table: &[(&str, &'static str)], kind: &str, fallback: &'static str) -> &'static str {
+    table
         .iter()
         .find(|(id, _)| id.eq_ignore_ascii_case(kind))
-        .map(|(_, lbl)| *lbl)
-        .unwrap_or("Debrid")
+        .map_or(fallback, |(_, lbl)| *lbl)
+}
+
+pub fn debrid_label(kind: &str) -> &'static str {
+    lookup_label(DEBRID_PROVIDERS, kind, "Debrid")
 }
 
 pub fn indexer_label(kind: &str) -> &'static str {
-    INDEXER_TYPES
-        .iter()
-        .find(|(id, _)| id.eq_ignore_ascii_case(kind))
-        .map(|(_, lbl)| *lbl)
-        .unwrap_or("Indexer")
+    lookup_label(INDEXER_TYPES, kind, "Indexer")
 }
 
 // ---- External Provider Config (`GET/PUT /v1/external/config`) ----
@@ -321,38 +320,33 @@ pub struct ExternalSearchRequest {
 }
 
 impl ExternalSearchRequest {
-    pub fn for_movie(imdb_id: &str, title: &str, year: Option<u32>) -> Self {
+    fn for_imdb(imdb_id: &str, title: &str, year: Option<u32>, episode: Option<(u32, u32)>) -> Self {
         let clean = normalize_imdb_code(imdb_id)
             .unwrap_or_else(|| imdb_id.trim().trim_start_matches("imdb:").to_string());
+        let (id, media_type, season, ep) = match episode {
+            Some((s, e)) => (format!("imdb:{clean}:s{s:02}e{e:02}"), "series", Some(s), Some(e)),
+            None => (format!("imdb:{clean}"), "movie", None, None),
+        };
+        let t = title.trim().to_string();
         Self {
-            id: Some(format!("imdb:{clean}")),
+            id: Some(id),
             imdb_id: Some(clean),
-            media_type: Some("movie".into()),
-            title: Some(title.trim().to_string()),
+            media_type: Some(media_type.into()),
+            title: Some(t.clone()),
             year,
-            season: None,
-            episode: None,
-            query: Some(title.trim().to_string()),
-            prefer_external: None,
-            candidate_id: None,
+            season,
+            episode: ep,
+            query: Some(t),
+            ..Default::default()
         }
     }
 
+    pub fn for_movie(imdb_id: &str, title: &str, year: Option<u32>) -> Self {
+        Self::for_imdb(imdb_id, title, year, None)
+    }
+
     pub fn for_episode(imdb_id: &str, title: &str, year: Option<u32>, season: u32, episode: u32) -> Self {
-        let clean = normalize_imdb_code(imdb_id)
-            .unwrap_or_else(|| imdb_id.trim().trim_start_matches("imdb:").to_string());
-        Self {
-            id: Some(format!("imdb:{clean}:s{season:02}e{episode:02}")),
-            imdb_id: Some(clean),
-            media_type: Some("series".into()),
-            title: Some(title.trim().to_string()),
-            year,
-            season: Some(season),
-            episode: Some(episode),
-            query: Some(title.trim().to_string()),
-            prefer_external: None,
-            candidate_id: None,
-        }
+        Self::for_imdb(imdb_id, title, year, Some((season, episode)))
     }
 }
 
@@ -411,95 +405,7 @@ impl ExternalCandidate {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct ExternalLibraryEntry {
-    pub key: String,
-    pub id: String,
-    pub title: String,
-    pub size: u64,
-    pub sha256: String,
-    pub local: bool,
-    pub cached_bytes: u64,
-    #[serde(rename = "private")]
-    pub is_private: bool,
-    pub epoch: u64,
-    pub locked: bool,
-    pub stream_url: String,
-    pub magnet_url: String,
-    pub source: String,
-    pub source_kind: String,
-    pub relays: u32,
-    pub season: Option<u32>,
-    pub episode: Option<u32>,
-    pub series_key: String,
-    pub base_title: String,
-    pub year: Option<String>,
-    pub download_url: Option<String>,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_wire_entry(
-    key: String,
-    id: String,
-    title: String,
-    size: u64,
-    sha256: String,
-    local: bool,
-    cached_bytes: u64,
-    is_private: bool,
-    epoch: u64,
-    locked: bool,
-    stream_url: &str,
-    magnet_url: String,
-    source: String,
-    source_kind: String,
-    season: Option<u32>,
-    episode: Option<u32>,
-    series_key: String,
-    base_title: String,
-    year: Option<String>,
-    download_url: Option<String>,
-    client: &ApiClient,
-) -> Entry {
-    let base_title = if base_title.is_empty() { title.clone() } else { base_title };
-    Entry {
-        key,
-        id,
-        title,
-        size,
-        sha256,
-        local,
-        cached_bytes,
-        is_private,
-        epoch,
-        locked,
-        stream_url: client.resolve_api_url(stream_url),
-        magnet_url,
-        source,
-        source_kind,
-        season,
-        episode,
-        series_key,
-        base_title,
-        year,
-        download_url,
-        music: None,
-        swarm_state: String::new(),
-        playable: None,
-    }
-}
-
-impl ExternalLibraryEntry {
-    pub fn into_entry(self, client: &ApiClient) -> Entry {
-        build_wire_entry(
-            self.key, self.id, self.title, self.size, self.sha256, self.local, self.cached_bytes,
-            self.is_private, self.epoch, self.locked, &self.stream_url, self.magnet_url, self.source,
-            self.source_kind, self.season, self.episode, self.series_key, self.base_title, self.year,
-            self.download_url, client,
-        )
-    }
-}
+pub type ExternalLibraryEntry = ExternalPearTubeHit;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -551,12 +457,30 @@ impl ExternalPearTubeHit {
     }
 
     pub fn into_entry(self, client: &ApiClient) -> Entry {
-        build_wire_entry(
-            self.key, self.id, self.title, self.size, self.sha256, self.local, self.cached_bytes,
-            self.is_private, self.epoch, self.locked, &self.stream_url, self.magnet_url, self.source,
-            self.source_kind, self.season, self.episode, self.series_key, self.base_title, self.year,
-            self.download_url, client,
-        )
+        let base_title = if self.base_title.is_empty() { self.title.clone() } else { self.base_title };
+        Entry {
+            key: self.key,
+            id: self.id,
+            title: self.title,
+            size: self.size,
+            sha256: self.sha256,
+            local: self.local,
+            cached_bytes: self.cached_bytes,
+            is_private: self.is_private,
+            epoch: self.epoch,
+            locked: self.locked,
+            stream_url: client.resolve_api_url(&self.stream_url),
+            magnet_url: self.magnet_url,
+            source: self.source,
+            source_kind: self.source_kind,
+            season: self.season,
+            episode: self.episode,
+            series_key: self.series_key,
+            base_title,
+            year: self.year,
+            download_url: self.download_url,
+            ..Entry::default()
+        }
     }
 }
 
@@ -916,65 +840,42 @@ fn find_word_episode_tag(trimmed: &str) -> Option<(u32, u32)> {
 pub fn parse_unified_search_query(raw: &str) -> (ExternalSearchRequest, PlayTargetMeta) {
     let trimmed = raw.trim();
     if let Some((tt, ep)) = parse_imdb_query(trimmed) {
-        if let Some((s, e)) = ep {
-            let mut req = ExternalSearchRequest::for_episode(&tt, &tt, None, s, e);
-            req.query = Some(trimmed.to_string());
-            let meta = PlayTargetMeta {
-                id: format!("imdb:{tt}:s{s:02}e{e:02}"),
-                title: tt,
-                year: None,
-                season: Some(s),
-                episode: Some(e),
-            };
-            return (req, meta);
-        }
-        let req = ExternalSearchRequest {
-            id: Some(format!("imdb:{tt}")),
-            imdb_id: Some(tt.clone()),
-            title: Some(tt.clone()),
-            query: Some(trimmed.to_string()),
-            ..Default::default()
+        let (req, id, season, episode) = match ep {
+            Some((s, e)) => {
+                let mut r = ExternalSearchRequest::for_episode(&tt, &tt, None, s, e);
+                r.query = Some(trimmed.to_string());
+                (r, format!("imdb:{tt}:s{s:02}e{e:02}"), Some(s), Some(e))
+            }
+            None => (
+                ExternalSearchRequest {
+                    id: Some(format!("imdb:{tt}")),
+                    imdb_id: Some(tt.clone()),
+                    title: Some(tt.clone()),
+                    query: Some(trimmed.to_string()),
+                    ..Default::default()
+                },
+                format!("imdb:{tt}"),
+                None,
+                None,
+            ),
         };
-        let meta = PlayTargetMeta {
-            id: format!("imdb:{tt}"),
-            title: tt,
-            year: None,
-            season: None,
-            episode: None,
-        };
-        return (req, meta);
+        return (req, PlayTargetMeta { id, title: tt, year: None, season, episode });
     }
-
-    if let Some((s, e)) = find_word_episode_tag(trimmed) {
-        let req = ExternalSearchRequest {
-            media_type: Some("series".into()),
-            title: Some(trimmed.to_string()),
-            query: Some(trimmed.to_string()),
-            season: Some(s),
-            episode: Some(e),
-            ..Default::default()
-        };
-        let meta = PlayTargetMeta {
-            id: String::new(),
-            title: trimmed.to_string(),
-            year: None,
-            season: Some(s),
-            episode: Some(e),
-        };
-        return (req, meta);
-    }
-
+    let ep = find_word_episode_tag(trimmed);
     let req = ExternalSearchRequest {
+        media_type: ep.map(|_| "series".into()),
         title: Some(trimmed.to_string()),
         query: Some(trimmed.to_string()),
+        season: ep.map(|(s, _)| s),
+        episode: ep.map(|(_, e)| e),
         ..Default::default()
     };
     let meta = PlayTargetMeta {
         id: String::new(),
         title: trimmed.to_string(),
         year: None,
-        season: None,
-        episode: None,
+        season: ep.map(|(s, _)| s),
+        episode: ep.map(|(_, e)| e),
     };
     (req, meta)
 }
@@ -1275,17 +1176,22 @@ pub fn serialize_usenet_server(s: &UsenetServerView) -> Value {
     })
 }
 
-pub fn patch_add_debrid(
-    cfg: Option<&ExternalConfig>,
-    provider_type: &str,
-    name: &str,
-    api_key: &str,
-    base_url: &str,
-) -> Value {
-    let mut list: Vec<Value> = cfg.map(|c| c.debrid.iter().map(serialize_debrid_item).collect()).unwrap_or_default();
+fn map_items<T>(
+    items: Option<&[T]>,
+    skip_id: Option<&str>,
+    id_of: impl Fn(&T) -> &str,
+    ser: impl Fn(&T) -> Value,
+) -> Vec<Value> {
+    items
+        .map(|slice| slice.iter().filter(|x| skip_id.is_none_or(|id| id_of(x) != id)).map(ser).collect())
+        .unwrap_or_default()
+}
+
+pub fn patch_add_debrid(cfg: Option<&ExternalConfig>, provider_type: &str, name: &str, api_key: &str, base_url: &str) -> Value {
+    let mut list = map_items(cfg.map(|c| c.debrid.as_slice()), None, |d| &d.id, serialize_debrid_item);
     list.push(json!({
         "type": provider_type,
-        "name": if name.is_empty() { debrid_label(provider_type).to_string() } else { name.to_string() },
+        "name": if name.is_empty() { debrid_label(provider_type) } else { name },
         "enabled": true,
         "apiKey": api_key,
         "baseUrl": base_url,
@@ -1294,23 +1200,14 @@ pub fn patch_add_debrid(
 }
 
 pub fn patch_remove_debrid(cfg: Option<&ExternalConfig>, id: &str) -> Value {
-    let list: Vec<Value> = cfg
-        .map(|c| c.debrid.iter().filter(|d| d.id != id).map(serialize_debrid_item).collect())
-        .unwrap_or_default();
-    json!({ "debrid": list })
+    json!({ "debrid": map_items(cfg.map(|c| c.debrid.as_slice()), Some(id), |d| &d.id, serialize_debrid_item) })
 }
 
-pub fn patch_add_indexer(
-    cfg: Option<&ExternalConfig>,
-    indexer_type: &str,
-    name: &str,
-    url: &str,
-    api_key: &str,
-) -> Value {
-    let mut list: Vec<Value> = cfg.map(|c| c.indexers.iter().map(serialize_indexer_item).collect()).unwrap_or_default();
+pub fn patch_add_indexer(cfg: Option<&ExternalConfig>, indexer_type: &str, name: &str, url: &str, api_key: &str) -> Value {
+    let mut list = map_items(cfg.map(|c| c.indexers.as_slice()), None, |i| &i.id, serialize_indexer_item);
     list.push(json!({
         "type": indexer_type,
-        "name": if name.is_empty() { indexer_label(indexer_type).to_string() } else { name.to_string() },
+        "name": if name.is_empty() { indexer_label(indexer_type) } else { name },
         "enabled": true,
         "url": url,
         "apiKey": api_key,
@@ -1319,10 +1216,7 @@ pub fn patch_add_indexer(
 }
 
 pub fn patch_remove_indexer(cfg: Option<&ExternalConfig>, id: &str) -> Value {
-    let list: Vec<Value> = cfg
-        .map(|c| c.indexers.iter().filter(|i| i.id != id).map(serialize_indexer_item).collect())
-        .unwrap_or_default();
-    json!({ "indexers": list })
+    json!({ "indexers": map_items(cfg.map(|c| c.indexers.as_slice()), Some(id), |i| &i.id, serialize_indexer_item) })
 }
 
 pub fn patch_add_usenet_server(
@@ -1333,9 +1227,12 @@ pub fn patch_add_usenet_server(
     username: &str,
     password: &str,
 ) -> Value {
-    let mut servers: Vec<Value> = cfg
-        .map(|c| c.usenet.servers.iter().map(serialize_usenet_server).collect())
-        .unwrap_or_default();
+    let mut servers = map_items(
+        cfg.map(|c| c.usenet.servers.as_slice()),
+        None,
+        |s| &s.id,
+        serialize_usenet_server,
+    );
     servers.push(json!({
         "name": host,
         "enabled": true,
@@ -1350,9 +1247,12 @@ pub fn patch_add_usenet_server(
 }
 
 pub fn patch_remove_usenet_server(cfg: Option<&ExternalConfig>, id: &str) -> Value {
-    let servers: Vec<Value> = cfg
-        .map(|c| c.usenet.servers.iter().filter(|s| s.id != id).map(serialize_usenet_server).collect())
-        .unwrap_or_default();
+    let servers = map_items(
+        cfg.map(|c| c.usenet.servers.as_slice()),
+        Some(id),
+        |s| &s.id,
+        serialize_usenet_server,
+    );
     json!({ "usenet": { "servers": servers } })
 }
 

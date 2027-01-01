@@ -110,62 +110,144 @@ enum MediaSourceKind: String, CaseIterable, Codable, Hashable, Identifiable {
     }
 }
 
-// MARK: - Flexible JSON Helpers
+// MARK: - Lossy Synthesized Codable Property Wrappers
 
-private func decodeSingle<T: Decodable>(_ c: SingleValueDecodingContainer, _ type: T.Type) -> T? {
+protocol LossyDecodableValue: Decodable, Hashable {
+    static func decodeFlex(from container: SingleValueDecodingContainer) -> Self?
+}
+
+protocol DefaultInitializable {
+    init()
+}
+
+func trySingleDecode<T: Decodable>(_ c: SingleValueDecodingContainer, _ type: T.Type) -> T? {
     do { return try c.decode(type) } catch { return nil }
 }
 
-struct FlexibleString: Decodable {
-    let value: String?
+extension Bool: LossyDecodableValue {
+    static func decodeFlex(from c: SingleValueDecodingContainer) -> Bool? { trySingleDecode(c, Bool.self) }
+}
+extension String: LossyDecodableValue {
+    static func decodeFlex(from c: SingleValueDecodingContainer) -> String? {
+        if let s = trySingleDecode(c, String.self) { return s }
+        if let i = trySingleDecode(c, Int.self) { return String(i) }
+        if let d = trySingleDecode(c, Double.self) { return String(d) }
+        return nil
+    }
+}
+extension Int: LossyDecodableValue {
+    static func decodeFlex(from c: SingleValueDecodingContainer) -> Int? {
+        if let i = trySingleDecode(c, Int.self) { return i }
+        if let d = trySingleDecode(c, Double.self) { return Int(d) }
+        if let s = trySingleDecode(c, String.self), let i = Int(s) { return i }
+        return nil
+    }
+}
+extension Double: LossyDecodableValue {
+    static func decodeFlex(from c: SingleValueDecodingContainer) -> Double? {
+        if let d = trySingleDecode(c, Double.self) { return d }
+        if let i = trySingleDecode(c, Int.self) { return Double(i) }
+        if let s = trySingleDecode(c, String.self), let d = Double(s) { return d }
+        return nil
+    }
+}
+extension Array: LossyDecodableValue where Element: Decodable & Hashable {
+    static func decodeFlex(from c: SingleValueDecodingContainer) -> [Element]? { trySingleDecode(c, [Element].self) }
+}
+
+protocol FlexDefault {
+    associatedtype Value: LossyDecodableValue
+    static var defaultValue: Value { get }
+}
+enum DFalse: FlexDefault { static let defaultValue = false }
+enum DTrue: FlexDefault { static let defaultValue = true }
+enum DStr: FlexDefault { static let defaultValue = "" }
+enum DZero: FlexDefault { static let defaultValue = 0 }
+enum DOne: FlexDefault { static let defaultValue = 1 }
+enum DZeroD: FlexDefault { static let defaultValue = 0.0 }
+enum DOneD: FlexDefault { static let defaultValue = 1.0 }
+enum D512: FlexDefault { static let defaultValue = 512 }
+enum D64: FlexDefault { static let defaultValue = 64 }
+enum DNzbdav: FlexDefault { static let defaultValue = "nzbdav" }
+enum D2160p: FlexDefault { static let defaultValue = "2160p" }
+enum DLocal: FlexDefault { static let defaultValue = "local" }
+enum DVideos: FlexDefault { static let defaultValue = ["videos"] }
+enum DArr<T: Decodable & Hashable>: FlexDefault { static var defaultValue: [T] { [] } }
+
+@propertyWrapper
+struct Flex<D: FlexDefault>: Decodable, Hashable {
+    var wrappedValue: D.Value
+    init(wrappedValue: D.Value = D.defaultValue) { self.wrappedValue = wrappedValue }
     init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
-        if c.decodeNil() { value = nil; return }
-        if let s = decodeSingle(c, String.self) { value = s; return }
-        if let i = decodeSingle(c, Int.self) { value = String(i); return }
-        if let d = decodeSingle(c, Double.self) { value = String(d); return }
-        value = nil
+        wrappedValue = c.decodeNil() ? D.defaultValue : (D.Value.decodeFlex(from: c) ?? D.defaultValue)
+    }
+}
+extension Flex: Encodable where D.Value: Encodable {
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(wrappedValue)
     }
 }
 
-struct FlexibleDouble: Decodable {
-    let value: Double?
+@propertyWrapper
+struct FlexOpt<T: LossyDecodableValue>: Decodable, Hashable {
+    var wrappedValue: T?
+    init(wrappedValue: T? = nil) { self.wrappedValue = wrappedValue }
     init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
-        if c.decodeNil() { value = nil; return }
-        if let d = decodeSingle(c, Double.self) { value = d; return }
-        if let i = decodeSingle(c, Int.self) { value = Double(i); return }
-        if let s = decodeSingle(c, String.self), let d = Double(s) { value = d; return }
-        value = nil
+        wrappedValue = c.decodeNil() ? nil : T.decodeFlex(from: c)
+    }
+}
+extension FlexOpt: Encodable where T: Encodable {
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(wrappedValue)
     }
 }
 
-struct FlexibleInt: Decodable {
-    let value: Int?
+@propertyWrapper
+struct FlexObj<T: DefaultInitializable & Decodable & Hashable>: Decodable, Hashable {
+    var wrappedValue: T
+    init(wrappedValue: T = T()) { self.wrappedValue = wrappedValue }
     init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
-        if c.decodeNil() { value = nil; return }
-        if let i = decodeSingle(c, Int.self) { value = i; return }
-        if let d = decodeSingle(c, Double.self) { value = Int(d); return }
-        if let s = decodeSingle(c, String.self), let i = Int(s) { value = i; return }
-        value = nil
+        wrappedValue = c.decodeNil() ? T() : (trySingleDecode(c, T.self) ?? T())
     }
 }
 
 extension KeyedDecodingContainer {
+    func decode<D: FlexDefault>(_ type: Flex<D>.Type, forKey key: K) throws -> Flex<D> {
+        do { return try decodeIfPresent(type, forKey: key) ?? Flex() } catch { return Flex() }
+    }
+    func decode<T: LossyDecodableValue>(_ type: FlexOpt<T>.Type, forKey key: K) throws -> FlexOpt<T> {
+        do { return try decodeIfPresent(type, forKey: key) ?? FlexOpt() } catch { return FlexOpt() }
+    }
+    func decode<T: DefaultInitializable & Decodable & Hashable>(_ type: FlexObj<T>.Type, forKey key: K) throws -> FlexObj<T> {
+        do { return try decodeIfPresent(type, forKey: key) ?? FlexObj() } catch { return FlexObj() }
+    }
     func dec<T: Decodable>(_ key: K) -> T? {
         do { return try decodeIfPresent(T.self, forKey: key) } catch { return nil }
     }
     func str(_ key: K, _ fallback: String = "") -> String { dec(key) ?? fallback }
     func optStr(_ key: K) -> String? { dec(key) }
-    func flexStr(_ key: K) -> String? { (dec(key) as FlexibleString?)?.value }
+    func flexStr(_ key: K) -> String? { (dec(key) as FlexOpt<String>?)?.wrappedValue }
     func bool(_ key: K, _ fallback: Bool = false) -> Bool { dec(key) ?? fallback }
     func optBool(_ key: K) -> Bool? { dec(key) }
-    func int(_ key: K) -> Int? { (dec(key) as FlexibleInt?)?.value }
+    func int(_ key: K) -> Int? { (dec(key) as FlexOpt<Int>?)?.wrappedValue }
     func int(_ key: K, _ fallback: Int) -> Int { int(key) ?? fallback }
-    func dbl(_ key: K) -> Double? { (dec(key) as FlexibleDouble?)?.value }
+    func dbl(_ key: K) -> Double? { (dec(key) as FlexOpt<Double>?)?.wrappedValue }
     func dbl(_ key: K, _ fallback: Double) -> Double { dbl(key) ?? fallback }
     func arr<T: Decodable>(_ key: K) -> [T] { dec(key) ?? [] }
+}
+
+func nonEmptyPayload(_ pairs: [(String, Any?)]) -> [String: Any] {
+    var out: [String: Any] = [:]
+    for (k, v) in pairs {
+        if let s = v as? String { if !s.isEmpty { out[k] = s } }
+        else if let val = v { out[k] = val }
+    }
+    return out
 }
 
 // MARK: - Identify Models
@@ -204,7 +286,8 @@ struct IdentifyResult: Decodable, Hashable {
 
     private struct LegacyLink: Decodable {
         var kind, site, name, uploader, author, thumbnail: String?
-        var duration, size: FlexibleDouble?
+        @FlexOpt<Double> var duration: Double? = nil
+        @FlexOpt<Double> var size: Double? = nil
         var audioOnly: Bool?
     }
     private struct LegacyIdTitle: Decodable { var id, title: String? }
@@ -226,37 +309,32 @@ struct IdentifyResult: Decodable, Hashable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let legacyLink: LegacyLink? = try c.decodeIfPresent(LegacyLink.self, forKey: .link)
-        let legacyPlain: LegacyIdTitle? = try c.decodeIfPresent(LegacyIdTitle.self, forKey: .plain)
-        let legacyCandidates: [LegacyIdTitle] = try c.decodeIfPresent([LegacyIdTitle].self, forKey: .candidates) ?? []
+        let legacyLink: LegacyLink? = c.dec(.link)
+        let legacyPlain: LegacyIdTitle? = c.dec(.plain)
+        let legacyCandidates: [LegacyIdTitle] = c.arr(.candidates)
 
         let decodedMatchObj: IdentifyMatch? = c.dec(.match)
         let decodedMatchStr: String? = decodedMatchObj == nil ? c.optStr(.match) : nil
-        let resolvedMatch: IdentifyMatch?
-        if let m = decodedMatchObj {
-            resolvedMatch = m
-        } else if let mID = decodedMatchStr, !mID.isEmpty {
-            resolvedMatch = IdentifyMatch(id: mID, title: legacyCandidates.first(where: { $0.id == mID })?.title ?? legacyPlain?.title ?? "")
-        } else {
-            resolvedMatch = nil
+        let resolvedMatch: IdentifyMatch? = decodedMatchObj ?? decodedMatchStr.flatMap { mID in
+            mID.isEmpty ? nil : IdentifyMatch(id: mID, title: legacyCandidates.first(where: { $0.id == mID })?.title ?? legacyPlain?.title ?? "")
         }
 
-        let musicVal = try c.decodeIfPresent(MusicMeta.self, forKey: .music)
-        let siteVal = (try c.decodeIfPresent(String.self, forKey: .site)) ?? legacyLink?.site ?? ""
-        self.kind = (try c.decodeIfPresent(String.self, forKey: .kind)) ?? legacyLink?.kind ?? "page"
-        self.site = siteVal
-        self.title = (try c.decodeIfPresent(String.self, forKey: .title)) ?? resolvedMatch?.title ?? legacyPlain?.title ?? legacyLink?.name ?? ""
-        let rawAuthor = try c.decodeIfPresent(String.self, forKey: .author)
-        let rawUploader = try c.decodeIfPresent(String.self, forKey: .uploader)
-        self.author = rawAuthor ?? rawUploader ?? musicVal?.artist ?? legacyLink?.author ?? legacyLink?.uploader ?? ""
-        self.duration = (try c.decodeIfPresent(FlexibleDouble.self, forKey: .duration))?.value ?? legacyLink?.duration?.value
-        self.id = (try c.decodeIfPresent(String.self, forKey: .id)) ?? resolvedMatch?.id ?? legacyPlain?.id ?? ""
-        let explicitAudio = (try c.decodeIfPresent(Bool.self, forKey: .audioOnly)) ?? legacyLink?.audioOnly
-        self.audioOnly = explicitAudio ?? (siteVal.lowercased().contains("soundcloud") || siteVal.lowercased().contains("bandcamp"))
-        self.music = musicVal
-        self.match = resolvedMatch
-        self.thumbnail = (try c.decodeIfPresent(String.self, forKey: .thumbnail)) ?? legacyLink?.thumbnail
-        self.size = (try c.decodeIfPresent(FlexibleDouble.self, forKey: .size))?.value ?? legacyLink?.size?.value
+        let musicVal: MusicMeta? = c.dec(.music)
+        let siteVal = c.optStr(.site) ?? legacyLink?.site ?? ""
+        let explicitAudio = c.optBool(.audioOnly) ?? legacyLink?.audioOnly
+        self.init(
+            kind: c.optStr(.kind) ?? legacyLink?.kind ?? "page",
+            site: siteVal,
+            title: c.optStr(.title) ?? resolvedMatch?.title ?? legacyPlain?.title ?? legacyLink?.name ?? "",
+            author: c.optStr(.author) ?? c.optStr(.uploader) ?? musicVal?.artist ?? legacyLink?.author ?? legacyLink?.uploader ?? "",
+            duration: c.dbl(.duration) ?? legacyLink?.duration,
+            audioOnly: explicitAudio ?? (siteVal.lowercased().contains("soundcloud") || siteVal.lowercased().contains("bandcamp")),
+            id: c.optStr(.id) ?? resolvedMatch?.id ?? legacyPlain?.id ?? "",
+            music: musicVal,
+            match: resolvedMatch,
+            thumbnail: c.optStr(.thumbnail) ?? legacyLink?.thumbnail,
+            size: c.dbl(.size) ?? legacyLink?.size
+        )
     }
 }
 
@@ -414,9 +492,7 @@ struct SourceCandidate: Identifiable, Decodable, Hashable {
         source: String, title: String, url: String? = nil, artist: String? = nil,
         channel: String? = nil, length: Double? = nil, thumbnail: String? = nil
     ) {
-        self.source = source; self.title = title; self.url = url; self.slots = false
-        self.queue = 0; self.length = length; self.artist = artist; self.channel = channel
-        self.thumbnail = thumbnail
+        self.init(source: source, title: title, url: url, length: length, artist: artist, channel: channel, thumbnail: thumbnail)
     }
 
     init(
@@ -898,73 +974,29 @@ struct DiscoverItem: Codable, Identifiable, Hashable {
 }
 
 struct DiscoverFeedError: Codable, Identifiable, Hashable {
-    var creatorId: String?
-    var source: String
-    var name: String
-    var message: String
-    var status: Int?
+    @FlexOpt<String> var creatorId: String? = nil
+    @Flex<DStr> var source = ""
+    @Flex<DStr> var name = ""
+    @Flex<DStr> var message = ""
+    @FlexOpt<Int> var status: Int? = nil
 
     var id: String { "\(source)|\(creatorId ?? "")|\(name)|\(message)" }
     var displayLabel: String { name.isEmpty ? discoverSourceLabel(source) : name }
-
-    enum CodingKeys: String, CodingKey { case creatorId, source, name, message, status }
-
-    init(creatorId: String? = nil, source: String = "", name: String = "", message: String = "", status: Int? = nil) {
-        self.creatorId = creatorId; self.source = source; self.name = name; self.message = message; self.status = status
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.creatorId = c.flexStr(.creatorId)
-        self.source = c.str(.source)
-        self.name = c.str(.name)
-        self.message = c.str(.message)
-        self.status = c.int(.status)
-    }
 }
 
 struct DiscoverFeed: Codable, Hashable {
-    var creators: [DiscoverCreator]
-    var items: [DiscoverItem]
-    var errors: [DiscoverFeedError]
-    var updatedAt: Double
-
-    enum CodingKeys: String, CodingKey { case creators, items, errors, updatedAt }
-
-    init(creators: [DiscoverCreator] = [], items: [DiscoverItem] = [], errors: [DiscoverFeedError] = [], updatedAt: Double = 0) {
-        self.creators = creators; self.items = items; self.errors = errors; self.updatedAt = updatedAt
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.creators = c.arr(.creators)
-        self.items = c.arr(.items)
-        self.errors = c.arr(.errors)
-        self.updatedAt = c.dbl(.updatedAt, 0)
-    }
+    @Flex<DArr<DiscoverCreator>> var creators: [DiscoverCreator] = []
+    @Flex<DArr<DiscoverItem>> var items: [DiscoverItem] = []
+    @Flex<DArr<DiscoverFeedError>> var errors: [DiscoverFeedError] = []
+    @Flex<DZeroD> var updatedAt = 0.0
 }
 
 struct DiscoverBrowseResult: Codable, Hashable {
-    var query: String
-    var sources: [String]
-    var creators: [DiscoverCreator]
-    var items: [DiscoverItem]
-    var errors: [DiscoverFeedError]
-
-    enum CodingKeys: String, CodingKey { case query, sources, creators, items, errors }
-
-    init(query: String = "", sources: [String] = [], creators: [DiscoverCreator] = [], items: [DiscoverItem] = [], errors: [DiscoverFeedError] = []) {
-        self.query = query; self.sources = sources; self.creators = creators; self.items = items; self.errors = errors
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.query = c.str(.query)
-        self.sources = c.arr(.sources)
-        self.creators = c.arr(.creators)
-        self.items = c.arr(.items)
-        self.errors = c.arr(.errors)
-    }
+    @Flex<DStr> var query = ""
+    @Flex<DArr<String>> var sources: [String] = []
+    @Flex<DArr<DiscoverCreator>> var creators: [DiscoverCreator] = []
+    @Flex<DArr<DiscoverItem>> var items: [DiscoverItem] = []
+    @Flex<DArr<DiscoverFeedError>> var errors: [DiscoverFeedError] = []
 }
 
 struct DiscoverVideoChapter: Equatable, Hashable {
@@ -1009,72 +1041,26 @@ struct DiscoverWatchPayload: Equatable {
 }
 
 struct DiscoverFollowResponse: Codable, Hashable {
-    var creator: DiscoverCreator?
-    var creators: [DiscoverCreator]
-    enum CodingKeys: String, CodingKey { case creator, creators }
-
-    init(creator: DiscoverCreator? = nil, creators: [DiscoverCreator] = []) {
-        self.creator = creator; self.creators = creators
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.creator = c.dec(.creator)
-        self.creators = c.arr(.creators)
-    }
+    var creator: DiscoverCreator? = nil
+    @Flex<DArr<DiscoverCreator>> var creators: [DiscoverCreator] = []
 }
 
 struct DiscoverUnfollowResponse: Codable, Hashable {
-    var removed: Bool
-    var creators: [DiscoverCreator]
-    enum CodingKeys: String, CodingKey { case removed, creators }
-
-    init(removed: Bool = false, creators: [DiscoverCreator] = []) {
-        self.removed = removed; self.creators = creators
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.removed = c.bool(.removed)
-        self.creators = c.arr(.creators)
-    }
+    @Flex<DFalse> var removed = false
+    @Flex<DArr<DiscoverCreator>> var creators: [DiscoverCreator] = []
 }
 
 struct CreatorChannelPage: Decodable {
-    var creator: DiscoverCreator?
-    var items: [DiscoverItem]
-    var nextCursor: String?
-    var hasMore: Bool
-    var tabs: [String]
-    var errors: [DiscoverFeedError]
-
-    enum CodingKeys: String, CodingKey { case creator, items, nextCursor, hasMore, tabs, errors }
-
-    init(
-        creator: DiscoverCreator? = nil, items: [DiscoverItem] = [], nextCursor: String? = nil,
-        hasMore: Bool = false, tabs: [String] = ["videos"], errors: [DiscoverFeedError] = []
-    ) {
-        self.creator = creator; self.items = items; self.nextCursor = nextCursor
-        self.hasMore = hasMore; self.tabs = tabs; self.errors = errors
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.creator = c.dec(.creator)
-        self.items = c.arr(.items)
-        self.nextCursor = c.optStr(.nextCursor)
-        self.hasMore = c.bool(.hasMore)
-        self.tabs = c.dec(.tabs) ?? ["videos"]
-        self.errors = c.arr(.errors)
-    }
+    var creator: DiscoverCreator? = nil
+    @Flex<DArr<DiscoverItem>> var items: [DiscoverItem] = []
+    @FlexOpt<String> var nextCursor: String? = nil
+    @Flex<DFalse> var hasMore = false
+    @Flex<DVideos> var tabs: [String] = ["videos"]
+    @Flex<DArr<DiscoverFeedError>> var errors: [DiscoverFeedError] = []
 }
 
 private struct DiscoverCreatorsListResponse: Decodable {
-    var creators: [DiscoverCreator]
-    enum CodingKeys: String, CodingKey { case creators }
-    init(from decoder: Decoder) throws {
-        self.creators = (try decoder.container(keyedBy: CodingKeys.self)).arr(.creators)
-    }
+    @Flex<DArr<DiscoverCreator>> var creators: [DiscoverCreator] = []
 }
 
 // MARK: - Inline Save Feedback

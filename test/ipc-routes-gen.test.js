@@ -9,9 +9,6 @@ import { createPeerCommands } from '../src/peer-commands.js'
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const read = (rel) => readFileSync(join(ROOT, rel), 'utf8')
 
-// Routes served by the native Rust engine (`peartube-native`) even before JS relay parity lands.
-const NATIVE_ONLY_RPCS = new Set(['discover.audio'])
-
 test('gen-ipc-routes --check confirms generated Swift, Kotlin, and Rust tables match spec/ipc-routes.json', () => {
   const out = execFileSync(
     process.execPath,
@@ -63,7 +60,6 @@ test('spec/ipc-routes.json has 100% route parity across Swift, Kotlin, Rust, and
   }
 
   for (const rpc of specRpcs) {
-    if (NATIVE_ONLY_RPCS.has(rpc)) continue
     assert.ok(peer.has(rpc), `spec/ipc-routes.json maps unknown peer-commands handler: ${rpc}`)
   }
 

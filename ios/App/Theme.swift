@@ -1,6 +1,5 @@
 import SwiftUI
 
-/// LUMEN Cinema v2 design tokens generated from `design/tokens.json`.
 enum PTColor {
     static let bg = Color(hex: PTGeneratedTokens.bgHex)
     static let surface = Color(hex: PTGeneratedTokens.surfaceHex)
@@ -51,7 +50,6 @@ enum PTStroke {
 }
 
 extension View {
-    /// Borderless tonal card or panel surface (`PTColor.raised` default on `bg`/`surface`).
     func ptCard(
         fill: Color = PTColor.raised,
         cornerRadius: CGFloat = PTRadius.card
@@ -104,7 +102,6 @@ extension Color {
     }
 }
 
-/// High-contrast warm pearl primary button inside atmospheric hero panels.
 struct PTHeroPrimaryButtonStyle: ButtonStyle {
     var compact = false
     func makeBody(configuration: Configuration) -> some View {
@@ -120,7 +117,6 @@ struct PTHeroPrimaryButtonStyle: ButtonStyle {
     }
 }
 
-/// Translucent frosted secondary button inside atmospheric hero panels.
 struct PTHeroSecondaryButtonStyle: ButtonStyle {
     var compact = false
     func makeBody(configuration: Configuration) -> some View {
@@ -146,7 +142,6 @@ struct PTHeroSecondaryButtonStyle: ButtonStyle {
     }
 }
 
-/// Wrapping horizontal layout for hero action rows so buttons never truncate on narrow screens.
 struct PTWrapLayout: Layout {
     var spacing: CGFloat = 8
     var rowSpacing: CGFloat = 8
@@ -191,7 +186,6 @@ struct PTWrapLayout: Layout {
     }
 }
 
-/// Primary action button: light fill on dark background, matching `design/unified-library.md`.
 struct PTPrimaryButtonStyle: ButtonStyle {
     var compact = false
     func makeBody(configuration: Configuration) -> some View {
@@ -204,7 +198,6 @@ struct PTPrimaryButtonStyle: ButtonStyle {
     }
 }
 
-/// Quiet secondary action button: tonal surface separated without a resting border.
 struct PTQuietButtonStyle: ButtonStyle {
     var compact = false
     var active = false
@@ -227,7 +220,6 @@ struct PTQuietButtonStyle: ButtonStyle {
     }
 }
 
-/// Capsule filter chip used in Watch, Listen, and Discover.
 struct PTChipButton: View {
     let title: String
     var count: Int? = nil
@@ -306,7 +298,6 @@ func plural(_ n: Int, _ one: String, _ many: String) -> String {
     "\(n) \(n == 1 ? one : many)"
 }
 
-/// Formats remaining time in words: "1 h 36 min left", "31 min left".
 func timeLeftText(seconds: Double) -> String {
     let totalMinutes = max(1, Int((max(0, seconds) / 60.0).rounded()))
     let hours = totalMinutes / 60

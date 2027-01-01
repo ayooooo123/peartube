@@ -1,7 +1,5 @@
 import Foundation
 
-// MARK: - Shared Playback Continuity & Chapter Navigation
-
 struct PlayerChapter: Equatable, Identifiable, Hashable {
     let title: String
     let startMs: Double
@@ -35,30 +33,21 @@ enum SharedPlaybackContinuity {
     private static let introEndMarginMs: Double = 1_500
 
     static func normalizeChapters(_ chapters: [PlayerChapter], durationMs: Double) -> [PlayerChapter] {
-        let sorted = chapters
-            .filter { $0.startMs.isFinite && $0.startMs >= 0 }
-            .sorted { $0.startMs != $1.startMs ? $0.startMs < $1.startMs : $0.title < $1.title }
-        guard !sorted.isEmpty else { return [] }
-
-        // Bounds rule shared with Android and web: one chapter per start, starts inside the video, a stored
-        // end is kept but capped at the next start and the duration, and an empty span is dropped.
-        let validDuration = (durationMs.isFinite && durationMs > 0) ? durationMs : 0
-        var seen = Set<Double>()
-        let starts = sorted.filter { ch in
-            guard validDuration == 0 || ch.startMs < validDuration else { return false }
-            return seen.insert(ch.startMs).inserted
-        }
+        let sorted = chapters.sorted { $0.startMs != $1.startMs ? $0.startMs < $1.startMs : $0.title < $1.title }
+        let duration = durationMs.isFinite && durationMs > 0 ? durationMs : nil
         var resolved: [PlayerChapter] = []
-        resolved.reserveCapacity(starts.count)
+        resolved.reserveCapacity(sorted.count)
 
-        for idx in starts.indices {
-            let current = starts[idx]
-            var limit: Double? = (idx + 1 < starts.count) ? starts[idx + 1].startMs : nil
-            if validDuration > 0 { limit = min(limit ?? validDuration, validDuration) }
-            var endMs = current.endMs.flatMap { ($0.isFinite && $0 > current.startMs) ? $0 : nil }
-            if let stored = endMs, let limit { endMs = min(stored, limit) } else if endMs == nil { endMs = limit }
-            if let end = endMs, end <= current.startMs { continue }
-            resolved.append(PlayerChapter(title: current.title, startMs: current.startMs, endMs: endMs))
+        // Equal starts use the first title. Neither a stored end nor a missing end can cross the next start.
+        var i = 0
+        while i < sorted.count {
+            let chapter = sorted[i]
+            if let duration, chapter.startMs >= duration { break }
+            repeat { i += 1 } while i < sorted.count && sorted[i].startMs == chapter.startMs
+            var end = chapter.endMs.flatMap { $0 > chapter.startMs ? $0 : nil }
+            if i < sorted.count { end = min(end ?? sorted[i].startMs, sorted[i].startMs) }
+            if let duration { end = min(end ?? duration, duration) }
+            resolved.append(PlayerChapter(title: chapter.title, startMs: chapter.startMs, endMs: end))
         }
         return resolved
     }
@@ -76,28 +65,26 @@ enum SharedPlaybackContinuity {
         let normalized = normalizeChapters(chapters, durationMs: durationMs)
         let maxIntroStartMs = min(600_000.0, durationMs * 0.35)
 
-        var matched: [(chapter: PlayerChapter, kind: SkipPromptKind, endMs: Double)] = []
-        for ch in normalized {
-            guard let kind = classifyIntroChapter(ch.title),
-                  ch.startMs <= maxIntroStartMs,
-                  let endMs = ch.endMs else { continue }
-            let length = endMs - ch.startMs
-            guard length >= minChapterLengthMs && length <= maxChapterLengthMs else { continue }
-            matched.append((ch, kind, endMs))
-        }
-
-        for m in matched where positionMs >= m.chapter.startMs && positionMs < m.endMs - introEndMarginMs {
-            let isRecap = m.kind == .recap
+        var hasIntro = false
+        for chapter in normalized {
+            if chapter.startMs > maxIntroStartMs { break }
+            guard let endMs = chapter.endMs else { continue }
+            let length = endMs - chapter.startMs
+            guard length >= minChapterLengthMs, length <= maxChapterLengthMs,
+                  let kind = classifyIntroChapter(chapter.title) else { continue }
+            hasIntro = true
+            guard positionMs >= chapter.startMs, positionMs < endMs - introEndMarginMs else { continue }
+            let isRecap = kind == .recap
             return SkipPrompt(
-                kind: m.kind,
+                kind: kind,
                 label: isRecap ? "Skip Recap" : "Skip Intro",
-                targetMs: m.endMs,
+                targetMs: endMs,
                 actionIsNext: false,
-                key: "chapter:\(isRecap ? "recap" : "intro"):\(Int64(m.chapter.startMs)):\(Int64(m.endMs))"
+                key: "chapter:\(isRecap ? "recap" : "intro"):\(Int64(chapter.startMs)):\(Int64(endMs))"
             )
         }
 
-        guard matched.isEmpty, isEpisode, durationMs >= 12 * 60_000 else { return nil }
+        guard !hasIntro, isEpisode, durationMs >= 12 * 60_000 else { return nil }
         let inWindow = positionMs >= fallbackMinMs && (fallbackMaxInclusive ? positionMs <= fallbackMaxMs : positionMs < fallbackMaxMs)
         guard inWindow else { return nil }
         let targetMs = min(positionMs + 85_000, durationMs - 30_000)
@@ -118,16 +105,14 @@ enum SharedPlaybackContinuity {
         guard hasNext, positionMs.isFinite, positionMs >= 0, durationMs.isFinite, durationMs > 0 else { return nil }
         let normalized = normalizeChapters(chapters, durationMs: durationMs)
         let creditsStartFloor = durationMs * 0.65
-        let matched = normalized.filter { $0.startMs >= creditsStartFloor && isCreditsChapter($0.title) }
-
-        for ch in matched where positionMs >= ch.startMs && positionMs < max(ch.endMs ?? durationMs, durationMs) {
+        if let ch = normalized.first(where: { $0.startMs >= creditsStartFloor && isCreditsChapter($0.title) }) {
+            guard positionMs >= ch.startMs, positionMs < durationMs else { return nil }
             if isExternalVideo && !isEpisode {
                 return SkipPrompt(kind: .upNextVideo, label: "Up Next", targetMs: nil, actionIsNext: true, key: "chapter:upNext:\(Int64(ch.startMs))")
             }
             return SkipPrompt(kind: .creditsNextEpisode, label: "Skip Credits · Next Episode", targetMs: nil, actionIsNext: true, key: "chapter:credits:\(Int64(ch.startMs))")
         }
 
-        guard matched.isEmpty else { return nil }
         let remainingMs = durationMs - positionMs
         guard remainingMs > 0 else { return nil }
 
@@ -208,7 +193,35 @@ enum SharedChapterNav: SharedChapterNavAPI {
     }
 }
 
-// MARK: - Shared Catalog Shelves, PRNG, Similar Ranking & Watch History Core
+struct EpisodeNumber: Hashable, Comparable {
+    let season, episode: Int
+    var code: String { String(format: "S%02dE%02d", season, episode) }
+
+    static func < (lhs: Self, rhs: Self) -> Bool {
+        (lhs.season, lhs.episode) < (rhs.season, rhs.episode)
+    }
+
+    static func index<E: NumberedEpisode>(_ episodes: [E], includeSpecials: Bool) -> [Self: E] {
+        var result: [Self: E] = [:]
+        for episode in episodes where includeSpecials || episode.season != 0 {
+            let key = Self(season: episode.season, episode: episode.episode)
+            if result[key] == nil { result[key] = episode }
+        }
+        return result
+    }
+
+    func queueKeys<Local, Catalog>(local: [Self: Local], catalog: [Self: Catalog]) -> [Self] {
+        var keys = Set(local.keys)
+        keys.formUnion(catalog.keys)
+        keys.insert(self)
+        return keys.sorted()
+    }
+}
+
+protocol NumberedEpisode {
+    var season: Int { get }
+    var episode: Int { get }
+}
 
 struct CatalogShelfSpec: Identifiable, Hashable {
     let id: String
@@ -371,7 +384,8 @@ enum SharedShelfLogic {
     }
 
     static func mergePageItems<Item: CatalogItemLike>(existing: [Item], incoming: [Item], globalExcludedIds: Set<String> = []) -> [Item] {
-        var seen = Set(globalExcludedIds.map(normalizeImdbId).filter { !$0.isEmpty })
+        guard !incoming.isEmpty else { return existing }
+        var seen = Set(globalExcludedIds.lazy.map(normalizeImdbId).filter { !$0.isEmpty })
         var out: [Item] = []
         out.reserveCapacity(existing.count + incoming.count)
         for item in existing { seen.insert(normalizedKey(item)); out.append(item) }
@@ -581,13 +595,18 @@ enum SharedRecentWatchLogic {
             if incoming.watchedAtMs <= 0 { merged.watchedAtMs = prev.watchedAtMs }
             extraMerge?(&merged, prev)
         }
-        return Array(([merged] + existing.filter { $0.id != cleanId }).prefix(max(1, maxItems)))
+        let limit = max(1, maxItems)
+        var result = [merged]
+        result.reserveCapacity(min(limit, existing.count + 1))
+        for item in existing {
+            if result.count == limit { break }
+            if item.id != cleanId { result.append(item) }
+        }
+        return result
     }
 
     static func remove<Item: RecentWatchItemLike>(existing: [Item], id: String) -> [Item] { existing.filter { $0.id != id } }
 }
-
-// MARK: - Protocol-Backed Shared Logic APIs (Zero-Wrapper Inheritance for iOS & tvOS)
 
 protocol SharedPlaybackContinuityAPI {
     static var skipIntroFallback: (minMs: Double, maxMs: Double, maxInclusive: Bool) { get }
@@ -684,17 +703,40 @@ extension SharedChapterNavAPI {
     }
 }
 
-protocol CatalogShelfLike {
-    associatedtype Item: CatalogItemLike
-    var items: [Item] { get set }
+struct MediaShelf<Item: CatalogItemLike & Hashable>: Identifiable, Hashable {
+    let id, title, type, list, genre: String
+    var items: [Item]
+    var loadingMore = false
+    var hasMore = true
+    var nextSkip = 0
+    var seedImdb = ""
+
+    mutating func appendPage(_ incoming: [Item], excluding: Set<String>, nextSkip: Int, hasMore: Bool, previousCount: Int) {
+        items = SharedShelfLogic.mergePageItems(existing: items, incoming: incoming, globalExcludedIds: excluding)
+        loadingMore = false
+        self.hasMore = hasMore && items.count > previousCount
+        self.nextSkip = nextSkip
+    }
 }
 
-protocol SharedShelfLogicAPI {
-    associatedtype Item: CatalogItemLike
-    associatedtype Shelf: CatalogShelfLike where Shelf.Item == Item
-}
+enum MediaShelfLogic<Item: CatalogItemLike & Hashable> {
+    typealias Shelf = MediaShelf<Item>
 
-extension SharedShelfLogicAPI {
+    static func appendWave(_ shelves: [Shelf], to accumulated: inout [Shelf], seen: inout Set<String>) {
+        for var shelf in shelves {
+            shelf.items = SharedShelfLogic.deduplicateItems(shelf.items, seen: &seen)
+            if !shelf.items.isEmpty { accumulated.append(shelf) }
+        }
+    }
+
+    static func otherItemKeys(in shelves: [Shelf], excluding shelfId: String, plus extra: Set<String> = []) -> Set<String> {
+        var keys = extra
+        for shelf in shelves where shelf.id != shelfId {
+            for item in shelf.items { keys.insert(normalizedKey(item)) }
+        }
+        return keys
+    }
+
     static var homeShelfSpecs: [CatalogShelfSpec] { SharedShelfLogic.homeShelfSpecs }
     static var discoverMovieShelfSpecs: [CatalogShelfSpec] { SharedShelfLogic.discoverMovieShelfSpecs }
     static var discoverSeriesShelfSpecs: [CatalogShelfSpec] { SharedShelfLogic.discoverSeriesShelfSpecs }
@@ -710,7 +752,7 @@ extension SharedShelfLogicAPI {
     static func normalizedKey(_ item: Item) -> String { SharedShelfLogic.normalizedKey(item) }
 
     static func deduplicateShelves(_ shelves: [Shelf], excludedIds: Set<String> = []) -> [Shelf] {
-        var seen = Set(excludedIds.map(SharedShelfLogic.normalizeImdbId).filter { !$0.isEmpty })
+        var seen = Set(excludedIds.lazy.map(SharedShelfLogic.normalizeImdbId).filter { !$0.isEmpty })
         return shelves.map { shelf in
             var copy = shelf
             copy.items = SharedShelfLogic.deduplicateItems(shelf.items, seen: &seen)
@@ -770,9 +812,11 @@ extension SharedRecentWatchLogicAPI {
     static func decodeJSON(_ data: Data?) -> [WatchItem] { SharedShelfLogic.decodeJSON(data, fallback: []) }
 }
 
-// MARK: - Shared Formatting, Parsing, URL & Bonjour Utilities
-
 enum SharedMediaUtil {
+    // CFNetwork otherwise exposes the bundle name to external media hosts.
+    static let browserUserAgent =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
     static func compileRegex(_ pattern: String, options: NSRegularExpression.Options = []) -> NSRegularExpression? {
         do { return try NSRegularExpression(pattern: pattern, options: options) } catch { return nil }
     }
@@ -873,7 +917,6 @@ enum SharedBonjourHelper {
     }
 }
 
-/// Fixed-capacity FIFO cache shared by iOS and tvOS title/similar caches.
 struct BoundedCache<Key: Hashable, Value> {
     let limit: Int
     private var storage: [Key: Value] = [:]

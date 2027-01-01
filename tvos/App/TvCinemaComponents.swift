@@ -2,14 +2,11 @@ import SwiftUI
 import TVPlayerUI
 import UIKit
 
-// MARK: - Async Cached Image View
-
 struct TvAsyncImageView: View {
     let urlString: String
     let fallbackTitle: String
     let seed: Int
     var contentMode: ContentMode = .fill
-    /// For cards with no title next to them, so missing art still says what the card is.
     var showsFullTitle: Bool = false
 
     @State private var image: UIImage?
@@ -49,8 +46,6 @@ struct TvAsyncImageView: View {
         }
     }
 }
-
-// MARK: - Top Navigation Bar
 
 struct TvNowPlayingButton: View {
     var body: some View {
@@ -164,7 +159,6 @@ private struct TvTopNavItem: View {
     }
 }
 
-/// Icon button whose name shows below it while it has focus.
 private struct TvTopNavIcon: View {
     let symbol: String
     let label: String
@@ -198,8 +192,6 @@ private struct TvTopNavIcon: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
-
-// MARK: - Full-Bleed Crossfading Backdrop
 
 struct TvFullBleedBackdrop: View {
     let backdropUrl: String
@@ -258,8 +250,6 @@ struct TvFullBleedBackdrop: View {
     }
 }
 
-// MARK: - Focus Stage Header
-
 /// Title, facts and description of the focused card. Its height never changes, so the rows below
 /// stay where they are.
 struct TvFocusStageHeader: View {
@@ -282,7 +272,6 @@ struct TvFocusStageHeader: View {
     }
 
     var body: some View {
-        // One large line when the title fits, else one smaller line, else two.
         ViewThatFits(in: .horizontal) {
             ForEach([88, 60], id: \.self) { (size: CGFloat) in
                 details(descriptionLines: 2) {
@@ -326,7 +315,6 @@ struct TvFocusStageHeader: View {
     }
 }
 
-/// Wide art in the top right corner that fades into the background before the rows start.
 struct TvStageBackdrop: View {
     let backdropUrl: String
     let fallbackPosterUrl: String
@@ -347,7 +335,6 @@ struct TvStageBackdrop: View {
                     .mask(LinearGradient(stops: [.init(color: .black, location: 0.55), .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom))
                     .id(ObjectIdentifier(image))
                     .transition(.opacity)
-                // Bright art must not hide the top bar.
                 LinearGradient(
                     stops: [
                         .init(color: TvColor.bg.opacity(0.72), location: 0),
@@ -371,7 +358,6 @@ struct TvStageBackdrop: View {
     }
 }
 
-/// One line about the focused card of a grid, with its place in the list.
 struct TvFocusLine: View {
     let title: String
     let meta: String
@@ -395,8 +381,6 @@ struct TvFocusLine: View {
         .padding(.horizontal, TvLayout.gutter)
     }
 }
-
-// MARK: - Row End Card
 
 struct TvSeeAllPosterCard: View {
     let label: String
@@ -432,8 +416,6 @@ struct TvSeeAllPosterCard: View {
         .accessibilityLabel("\(label), \(detail)")
     }
 }
-
-// MARK: - Position Counter
 
 struct TvPositionCounter: View {
     let currentIndex: Int

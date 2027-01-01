@@ -35,31 +35,24 @@ enum TvPlaybackContinuity: SharedPlaybackContinuityAPI {
         let baseTitle = cleanTitle.isEmpty ? seriesTitle : cleanTitle
         let cleanImdb = TvRecentWatchLogic.normalizeImdbId(imdbId)
 
-        struct Key: Hashable { let season: Int; let episode: Int }
+        let current = EpisodeNumber(season: startingSeason, episode: startingEpisode)
 
-        var localByKey: [Key: TvLibraryEntry] = [:]
+        var localByKey: [EpisodeNumber: TvLibraryEntry] = [:]
         for entry in localEntries {
             guard let s = entry.season, let e = entry.episode, includeSpecials || s != 0 else { continue }
-            let key = Key(season: s, episode: e)
+            let key = EpisodeNumber(season: s, episode: e)
             if preferredCurrentEntry?.key == entry.key || localByKey[key] == nil { localByKey[key] = entry }
         }
         if let pref = preferredCurrentEntry, let s = pref.season, let e = pref.episode {
-            localByKey[Key(season: s, episode: e)] = pref
+            localByKey[EpisodeNumber(season: s, episode: e)] = pref
         }
 
-        var catalogByKey: [Key: TvCatalogEpisode] = [:]
-        for ep in catalogEpisodes where includeSpecials || ep.season != 0 {
-            let key = Key(season: ep.season, episode: ep.episode)
-            if catalogByKey[key] == nil { catalogByKey[key] = ep }
-        }
-
-        var allKeys = Set(localByKey.keys).union(catalogByKey.keys)
-        allKeys.insert(Key(season: startingSeason, episode: startingEpisode))
-        let sortedKeys = allKeys.sorted { $0.season != $1.season ? $0.season < $1.season : $0.episode < $1.episode }
+        let catalogByKey = EpisodeNumber.index(catalogEpisodes, includeSpecials: includeSpecials)
+        let sortedKeys = current.queueKeys(local: localByKey, catalog: catalogByKey)
 
         let items: [TvVideoQueueItem] = sortedKeys.map { key in
             let local = localByKey[key], cat = catalogByKey[key]
-            let code = String(format: "S%02dE%02d", key.season, key.episode)
+            let code = key.code
             let id = cat?.id ?? (cleanImdb.isEmpty ? (local?.key ?? "\(baseTitle):\(code)") : "imdb:\(cleanImdb):\(code.lowercased())")
             return TvVideoQueueItem(
                 id: id, imdbId: cleanImdb, mediaType: "series", title: baseTitle,

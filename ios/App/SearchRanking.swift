@@ -8,10 +8,6 @@ enum SearchSectionKind: String, Hashable {
     case streams
 }
 
-/// Cross-platform port of SearchRanking (feat/search-v2):
-/// Unicode folding, article stripping, Damerau-Levenshtein typo tolerance,
-/// phonetic matching, character trigrams, spam/compilation penalties,
-/// popularity/verified bonuses, and dynamic intent-based section ordering.
 enum SearchRanking {
     private static let leadingArticles = ["the ", "a ", "an "]
 
@@ -250,7 +246,6 @@ enum SearchRanking {
         w.count == 4 && (w.hasPrefix("19") || w.hasPrefix("20")) && w.allSatisfy(\.isASCII) && Int(w) != nil
     }
 
-    /// Drops a leading "the"/"an" from a phrase of more than one word.
     private static func bareWords(_ ws: [String]) -> [String] {
         ws.count > 1 && (ws[0] == "the" || ws[0] == "an") ? Array(ws.dropFirst()) : ws
     }
@@ -330,15 +325,12 @@ enum SearchRanking {
         let lowerQuery = query.lowercased()
         var bonus = 0.0
 
-        // Penalize clickbait / spammy compilations unless the user explicitly asked for them.
         for term in spamTerms where lowerTitle.contains(term) && !lowerQuery.contains(term) {
             bonus -= 22.0
         }
-        // Penalize obfuscated dotted titles like "S.y.s.t.e.m o.f a D.o.w.n".
         if title.range(of: #"(?:[A-Za-z]\.){4,}"#, options: .regularExpression) != nil {
             bonus -= 35.0
         }
-        // Reward official videos/tracks.
         for term in officialBoostTerms where lowerTitle.contains(term) {
             bonus += 10.0
             break
@@ -346,7 +338,6 @@ enum SearchRanking {
         if !author.isEmpty {
             bonus += 4.0
         }
-        // Penalize ultra-long compilation dumps (> 20 min) for short music/song queries unless requested.
         if let dur = durationSeconds, dur > 1200 && !lowerQuery.contains("full") && !lowerQuery.contains("podcast") && !lowerQuery.contains("live") {
             bonus -= 12.0
         }
@@ -369,9 +360,6 @@ enum SearchRanking {
         return scored.sorted { $0.1 > $1.1 }.map(\.0)
     }
 
-    /// Suggests a likely spelling correction when `query` has a strong fuzzy/phonetic match
-    /// against one of `candidates` whose normalized text differs from `query`.
-    /// Returns `nil` immediately when any candidate is an exact normalized match.
     static func didYouMean(query: String, candidates: [String]) -> String? {
         let qNorm = normalize(query)
         guard qNorm.count >= 4 else { return nil }

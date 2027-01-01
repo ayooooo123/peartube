@@ -1,7 +1,5 @@
 import Foundation
 
-// MARK: - Catalog & Shelf Models
-
 struct TvCatalogItem: Identifiable, Codable, Hashable, CatalogItemLike {
     var id, imdbId, type, title: String
     var year: Int?
@@ -25,7 +23,7 @@ struct TvCatalogItem: Identifiable, Codable, Hashable, CatalogItemLike {
     }
 }
 
-struct TvCatalogEpisode: Identifiable, Codable, Hashable {
+struct TvCatalogEpisode: Identifiable, Codable, Hashable, NumberedEpisode {
     var id: String
     var season, episode: Int
     var title, overview, thumbnail, released: String
@@ -52,26 +50,14 @@ struct TvCatalogDetail: Codable, Hashable {
 typealias TvShelfSpec = CatalogShelfSpec
 typealias TvSeededSplitMix64 = SeededSplitMix64
 
-struct TvCatalogShelf: Identifiable, Hashable, CatalogShelfLike {
-    let id, title, type, list, genre: String
-    var items: [TvCatalogItem]
-    var loadingMore = false
-    var hasMore = true
-    var nextSkip = 0
-}
-
-enum TvShelfLogic: SharedShelfLogicAPI {
-    typealias Item = TvCatalogItem
-    typealias Shelf = TvCatalogShelf
-}
+typealias TvCatalogShelf = MediaShelf<TvCatalogItem>
+typealias TvShelfLogic = MediaShelfLogic<TvCatalogItem>
 
 enum TvSimilarTitlesLogic: SharedSimilarTitlesLogicAPI {
     typealias Item = TvCatalogItem
 
     static func canPinSimilar(engineProvisional: Bool?) -> Bool { engineProvisional == false }
 }
-
-// MARK: - Clock, Runtime, Ends-At & Progressive Quick-Seek Math
 
 enum TvClockLogic {
     private static let hoursMinsRegex = SharedMediaUtil.compileRegex(#"(\d+)\s*h(?:ours?|rs?)?\s*(?:(\d+)\s*m(?:in(?:s|utes?)?)?)?"#, options: [.caseInsensitive])
@@ -137,8 +123,6 @@ enum TvClockLogic {
         }
     }
 }
-
-// MARK: - Extensive Watch History (200 items)
 
 enum TvWatchHistoryFilter: String, CaseIterable, Identifiable {
     case all = "All", inProgress = "In Progress", moviesAndShows = "Movies & Shows", videos = "Videos"
@@ -206,8 +190,6 @@ enum TvRecentWatchLogic: SharedRecentWatchLogicAPI {
     }
 }
 
-// MARK: - Persistent Search History (40 items)
-
 struct TvSearchHistoryEntry: Identifiable, Codable, Hashable {
     var id: String { query.lowercased() }
     var query: String
@@ -238,8 +220,6 @@ enum TvSearchHistoryLogic {
     static func encodeJSON(_ items: [TvSearchHistoryEntry]) -> Data? { SharedShelfLogic.encodeJSON(items) }
     static func decodeJSON(_ data: Data?) -> [TvSearchHistoryEntry] { SharedShelfLogic.decodeJSON(data, fallback: []) }
 }
-
-// MARK: - URL & Metahub Artwork Resolution
 
 enum TvArtworkURL {
     static func extractImdbId(_ raw: String?) -> String? { SharedMediaUtil.extractImdbId(raw) }

@@ -197,8 +197,7 @@ final class TvAppModel: ObservableObject {
     private var activeDetailRouteKey: String = ""
     private var detailCache = BoundedCache<String, TvCatalogDetail>(limit: 32)
     private var similarCache = BoundedCache<String, [TvCatalogItem]>(limit: 32)
-    private var loadingHomeShelfIds = Set<String>()
-    private var loadingDiscoverShelfIds = Set<String>()
+    private var loadingShelfIds = Set<String>()
 
     var currentRoute: TvRoute? { routeStack.last }
 
@@ -524,10 +523,7 @@ final class TvAppModel: ObservableObject {
                     relayUrl: relay, surface: surface, seed: seed, offset: offset, limit: 4, exclude: Array(seenKeys)
                 ) else { break }
                 usedEngineShelves = true
-                for var shelf in page.shelves {
-                    shelf.items = SharedShelfLogic.deduplicateItems(shelf.items, seen: &seenKeys)
-                    if !shelf.items.isEmpty { accumulated.append(shelf) }
-                }
+                TvShelfLogic.appendWave(page.shelves, to: &accumulated, seen: &seenKeys)
                 apply(accumulated)
                 if !page.hasMoreShelves || page.shelves.isEmpty { return }
                 offset += max(4, page.shelves.count)
@@ -537,7 +533,7 @@ final class TvAppModel: ObservableObject {
             // Fallback for older LAN relays without /v1/catalog/shelves
             for start in stride(from: 0, to: specs.count, by: 4) {
                 if Task.isCancelled { return }
-                let batch = Array(specs[start..<min(start + 4, specs.count)])
+                let batch = specs[start..<min(start + 4, specs.count)]
                 let byId = await withTaskGroup(of: (String, [TvCatalogItem]).self) { group in
                     for spec in batch {
                         group.addTask { [client] in (spec.id, await client.browseCatalog(relayUrl: relay, type: spec.type, list: spec.list, genre: spec.genre, skip: 0, seed: seed, scope: "\(spec.id):p0")) }
@@ -560,22 +556,20 @@ final class TvAppModel: ObservableObject {
     }
 
     private func loadMoreInShelves(
-        surface: String, shelfId: String, isDiscover: Bool,
-        getShelves: @escaping () -> [TvCatalogShelf], setShelves: @escaping ([TvCatalogShelf]) -> Void
+        surface: String, shelfId: String, shelves: ReferenceWritableKeyPath<TvAppModel, [TvCatalogShelf]>
     ) {
-        let locked = isDiscover ? loadingDiscoverShelfIds.contains(shelfId) : loadingHomeShelfIds.contains(shelfId)
-        var current = getShelves()
-        guard !locked, let idx = current.firstIndex(where: { $0.id == shelfId }) else { return }
-        let shelf = current[idx]
+        let lockKey = (surface == "home" ? "home:" : "discover:") + shelfId
+        guard !loadingShelfIds.contains(lockKey),
+              let idx = self[keyPath: shelves].firstIndex(where: { $0.id == shelfId }) else { return }
+        let shelf = self[keyPath: shelves][idx]
         guard shelf.hasMore && !shelf.loadingMore else { return }
-        if isDiscover { loadingDiscoverShelfIds.insert(shelfId) } else { loadingHomeShelfIds.insert(shelfId) }
-        current[idx].loadingMore = true
-        setShelves(current)
+        loadingShelfIds.insert(lockKey)
+        self[keyPath: shelves][idx].loadingMore = true
         let relay = effectiveRelayUrl, seed = String(catalogSessionSeed)
 
         Task {
-            defer { if isDiscover { loadingDiscoverShelfIds.remove(shelfId) } else { loadingHomeShelfIds.remove(shelfId) } }
-            let otherIds = Set(getShelves().filter { $0.id != shelfId }.flatMap { $0.items.map(TvShelfLogic.normalizedKey) })
+            defer { loadingShelfIds.remove(lockKey) }
+            let otherIds = TvShelfLogic.otherItemKeys(in: self[keyPath: shelves], excluding: shelfId)
             let page = await client.fetchCatalogShelves(
                 relayUrl: relay, surface: surface, seed: seed, shelfId: shelfId, skip: shelf.nextSkip,
                 exclude: Array(otherIds), type: shelf.type, list: shelf.list, genre: shelf.genre
@@ -587,12 +581,10 @@ final class TvAppModel: ObservableObject {
                 let raw = await client.browseCatalog(relayUrl: relay, type: shelf.type, list: shelf.list, genre: shelf.genre, skip: shelf.nextSkip)
                 (incoming, nextSkip, hasMoreHint) = (TvShelfLogic.shuffleForSession(raw, sessionSeed: catalogSessionSeed, scopeKey: "\(shelfId):skip:\(shelf.nextSkip)"), shelf.nextSkip + raw.count, !raw.isEmpty)
             }
-            var latest = getShelves()
-            guard let curIdx = latest.firstIndex(where: { $0.id == shelfId }) else { return }
-            let merged = TvShelfLogic.mergePageItems(existing: latest[curIdx].items, incoming: incoming, globalExcludedIds: otherIds)
-            latest[curIdx].items = merged; latest[curIdx].loadingMore = false
-            latest[curIdx].hasMore = hasMoreHint && merged.count > shelf.items.count; latest[curIdx].nextSkip = nextSkip
-            setShelves(latest)
+            guard let index = self[keyPath: shelves].firstIndex(where: { $0.id == shelfId }) else { return }
+            self[keyPath: shelves][index].appendPage(
+                incoming, excluding: otherIds, nextSkip: nextSkip, hasMore: hasMoreHint, previousCount: shelf.items.count
+            )
         }
     }
 
@@ -604,7 +596,7 @@ final class TvAppModel: ObservableObject {
     }
 
     func loadMoreHomeShelf(_ shelfId: String) {
-        loadMoreInShelves(surface: "home", shelfId: shelfId, isDiscover: false, getShelves: { self.homeShelves }, setShelves: { self.homeShelves = $0 })
+        loadMoreInShelves(surface: "home", shelfId: shelfId, shelves: \.homeShelves)
     }
 
     var showDiscoverShelves: Bool { discoverGenre.isEmpty && discoverList == "top" }
@@ -638,9 +630,7 @@ final class TvAppModel: ObservableObject {
         loadMoreInShelves(
             surface: isSeries ? "series" : "movies",
             shelfId: shelfId,
-            isDiscover: true,
-            getShelves: { isSeries ? self.discoverSeriesShelves : self.discoverMovieShelves },
-            setShelves: { if isSeries { self.discoverSeriesShelves = $0 } else { self.discoverMovieShelves = $0 } }
+            shelves: isSeries ? \.discoverSeriesShelves : \.discoverMovieShelves
         )
     }
 

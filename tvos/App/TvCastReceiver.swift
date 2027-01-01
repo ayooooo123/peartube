@@ -2,7 +2,6 @@ import Foundation
 import Network
 import UIKit
 
-/// Incoming cast load request delivered over LAN HTTP to the Apple TV app.
 struct TvCastLoadRequest: Equatable {
     let streamUrl: String
     let title: String
@@ -15,7 +14,6 @@ struct TvCastLoadRequest: Equatable {
     let startPositionMs: Int64
 }
 
-/// Incoming remote playback or navigation command delivered over LAN HTTP to the Apple TV app.
 struct TvCastControlRequest: Equatable {
     let action: String
     let positionMs: Int64?
@@ -27,7 +25,6 @@ struct TvCastControlRequest: Equatable {
     var muted: Bool? = nil
 }
 
-/// Pure parser for Apple TV LAN cast HTTP requests (unit-testable without sockets).
 enum TvCastHttpCodec {
     struct ParsedRequest: Equatable {
         let method: String
@@ -121,9 +118,6 @@ enum TvCastHttpCodec {
     }
 }
 
-/// Lightweight LAN HTTP cast receiver for Apple TV using Network.framework (`NWListener`)
-/// and Bonjour (`_peartube-tvcast._tcp`). Routes cast music loads into the minimized dedicated
-/// music player and cast video loads into the video player.
 @MainActor
 final class TvCastReceiverServer: ObservableObject {
     @Published private(set) var isListening: Bool = false

@@ -68,7 +68,7 @@ func normalizedFolderPath(_ filename: String) -> String {
 
 func leafFolderName(_ path: String, fallback: String) -> String {
     if path.isEmpty { return fallback }
-    return path.split(separator: "/").map(String.init).filter { !$0.hasPrefix("@@") }.last ?? path
+    return path.split(separator: "/").last(where: { !$0.hasPrefix("@@") }).map(String.init) ?? path
 }
 
 func audioQualityLabel(ext: String, bitrate: Int?, sampleRate: Int?, bitDepth: Int?) -> String {
@@ -81,8 +81,6 @@ func audioQualityLabel(ext: String, bitrate: Int?, sampleRate: Int?, bitDepth: I
     }
     return parts.joined(separator: " · ")
 }
-
-// MARK: - Source Kinds
 
 enum MediaSourceKind: String, CaseIterable, Codable, Hashable, Identifiable {
     case soulseek, youtube, soundcloud, rumble
@@ -111,8 +109,6 @@ enum MediaSourceKind: String, CaseIterable, Codable, Hashable, Identifiable {
         }
     }
 }
-
-// MARK: - Lossy Synthesized Codable Property Wrappers
 
 protocol LossyDecodableValue: Decodable, Hashable {
     static func decodeFlex(from container: SingleValueDecodingContainer) -> Self?
@@ -252,8 +248,6 @@ func nonEmptyPayload(_ pairs: [(String, Any?)]) -> [String: Any] {
     return out
 }
 
-// MARK: - Identify Models
-
 struct IdentifyMatch: Codable, Hashable {
     var id: String
     var title: String
@@ -339,8 +333,6 @@ struct IdentifyResult: Decodable, Hashable {
         )
     }
 }
-
-// MARK: - Acquire Jobs
 
 struct AcquireJob: Identifiable, Decodable, Hashable {
     var jobId: String
@@ -465,8 +457,6 @@ struct AcquireJob: Identifiable, Decodable, Hashable {
 }
 
 struct JobsResponse: Decodable { var jobs: [AcquireJob] }
-
-// MARK: - Unified Source Search
 
 struct SourceCandidate: Identifiable, Decodable, Hashable {
     var source: String
@@ -679,8 +669,6 @@ struct SourceSearchResponse: Decodable {
     }
 }
 
-// MARK: - Soulseek Shelf Browser
-
 struct SoulseekFile: Identifiable, Decodable, Hashable {
     var filename: String
     var size: Double
@@ -804,8 +792,6 @@ struct VisitedShelf: Codable, Identifiable, Hashable {
     var id: String { peer.lowercased() }
 }
 
-// MARK: - Soulseek Peer Settings
-
 struct SoulseekSettings: Equatable {
     var user: String = ""
     var passwordSet: Bool = false
@@ -838,8 +824,6 @@ struct SoulseekSettings: Equatable {
         )
     }
 }
-
-// MARK: - Discover v2 Models
 
 func discoverSourceLabel(_ source: String) -> String {
     let s = source.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1065,13 +1049,9 @@ private struct DiscoverCreatorsListResponse: Decodable {
     @Flex<DArr<DiscoverCreator>> var creators: [DiscoverCreator] = []
 }
 
-// MARK: - Inline Save Feedback
-
 enum InlineSaveState: Equatable {
     case idle, saving, saved(String), failed(String)
 }
-
-// MARK: - Loopback HTTP API Client
 
 struct LoopbackApi {
     let baseURL: URL
@@ -1173,8 +1153,6 @@ struct LoopbackApi {
     func updateRelaySettings(_ payload: [String: Any]) async throws -> RelaySettingsSnapshot {
         RelaySettingsSnapshot.decode(from: try await requestRaw(method: "PUT", path: "v1/settings", body: payload, timeout: 20))
     }
-
-    // MARK: - Discover v2
 
     func listDiscoverCreators() async throws -> [DiscoverCreator] {
         (try await getJSON("v1/discover/creators", timeout: 15) as DiscoverCreatorsListResponse).creators
@@ -1283,8 +1261,6 @@ struct LoopbackApi {
             storyboard: DiscoverStoryboard(json: obj["storyboard"] as? [String: Any])
         )
     }
-
-    // MARK: - Transport
 
     func resolveStreamURL(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)

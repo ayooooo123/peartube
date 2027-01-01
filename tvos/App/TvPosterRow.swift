@@ -1,7 +1,5 @@
 import SwiftUI
 
-// MARK: - Row Geometry
-
 /// Card positions for one poster row. At most one card is open; the row height never changes.
 struct TvPosterRowGeometry: Equatable {
     var count: Int
@@ -17,7 +15,6 @@ struct TvPosterRowGeometry: Equatable {
         index == open ? openWidth : posterWidth
     }
 
-    /// Leading edge of a card before scrolling.
     func x(of index: Int, open: Int?) -> CGFloat {
         let shift = open.map { $0 < index } == true ? openWidth - posterWidth : 0
         return gutter + CGFloat(index) * (posterWidth + gap) + shift
@@ -43,7 +40,6 @@ struct TvPosterRowGeometry: Equatable {
         return min(max(0, target), max(0, contentWidth(open: open) - viewport))
     }
 
-    /// Cards worth building: those on screen plus enough on each side to cover the next moves.
     func mounted(scroll: CGFloat) -> Range<Int> {
         let stride = posterWidth + gap
         let first = Int(((scroll - gutter) / stride).rounded(.down)) - 4
@@ -57,9 +53,7 @@ struct TvPosterRowGeometry: Equatable {
 struct TvPosterSize: Equatable {
     let height: CGFloat
     let gap: CGFloat
-    /// How many cards fill the width with one of them open.
     let columns: Int
-    /// Album art keeps its shape and never opens.
     var isSquare = false
 
     var posterWidth: CGFloat { isSquare ? height : (height * 2 / 3).rounded() }
@@ -73,21 +67,15 @@ struct TvPosterSize: Equatable {
 }
 
 enum TvPosterMotion {
-    /// Critically damped, the same feel as Compose's medium-low stiffness.
     static let spring = Spring(mass: 1, stiffness: 400, damping: 40)
 }
 
-// MARK: - Focus Memory
-
-/// Remembers the card each row was left on, and the last row that held focus on each screen.
-/// Survives a screen being rebuilt.
 @MainActor
 final class TvRowMemory {
     static let shared = TvRowMemory()
     var cards: [String: (id: String, index: Int)] = [:]
     var lastRow: [String: String] = [:]
 
-    /// The card the row was left on, or the one that took its place.
     static func landing(ids: [String], left: (id: String, index: Int)?) -> String? {
         guard let left else { return ids.first }
         return ids.contains(left.id) ? left.id : ids.indices.contains(left.index) ? ids[left.index] : ids.last
@@ -108,26 +96,20 @@ extension EnvironmentValues {
         get { self[TvFocusReturnsKey.self] }
         set { self[TvFocusReturnsKey.self] = newValue }
     }
-    /// Screens stay in place under one another. This tells `TvRowMemory` which one a row is on.
     var tvScreenId: String {
         get { self[TvScreenIdKey.self] }
         set { self[TvScreenIdKey.self] = newValue }
     }
 }
 
-// MARK: - Poster Row
-
 struct TvPosterRowItem: Identifiable, Equatable {
     enum Mark: Equatable { case watched, saved }
 
     let id: String
     let title: String
-    /// One line, such as "2024  ·  1h 44m left".
     var meta: String = ""
     var posterUrl: String = ""
-    /// Empty when there is no wide art: the card then keeps its poster and only gains the ring.
     var wideUrl: String = ""
-    /// Short text on the poster, such as "S4 E3".
     var badge: String = ""
     var mark: Mark?
     var progress: Double = 0
@@ -138,7 +120,6 @@ struct TvPosterRowItem: Identifiable, Equatable {
     }
 }
 
-/// A row of 2:3 posters where only the focused card opens to 16:9, at the same height.
 /// Place it edge to edge: the row adds its own side gutters.
 struct TvPosterRow: View {
     enum Captions { case none, below }
@@ -148,21 +129,17 @@ struct TvPosterRow: View {
     /// Names the row in `TvRowMemory`. Keep it the same each time the row is shown.
     let id: String
     var title: String = ""
-    /// What the remote does here. Shown beside the title while the row has focus.
     var hint: String = ""
     let items: [TvPosterRowItem]
     var size: TvPosterSize = .home
     var captions: Captions = .none
-    /// Card that takes focus when focus enters the row. Nil means the card it was left on.
     var entryId: String?
-    /// Takes focus as soon as the row appears.
     var focusesOnAppear: Bool = false
     var onFocus: (TvPosterRowItem) -> Void = { _ in }
     let onSelect: (TvPosterRowItem) -> Void
     var actions: (TvPosterRowItem) -> [TvQuickAction] = { _ in [] }
     var onSeeAll: (() -> Void)?
     var seeAllLabel: String = "See all"
-    /// Nil shows the row title.
     var seeAllDetail: String?
 
     @FocusState private var focusedId: String?
@@ -228,7 +205,6 @@ struct TvPosterRow: View {
         .onChange(of: focusedId) { _, now in focusMoved(to: now) }
         .onChange(of: items.map(\.id)) { _, ids in
             settle(focus: focusedId ?? entry, open: openId, animated: false)
-            // The focused card was removed: its neighbour takes the focus, not the top of the screen.
             let memory = TvRowMemory.shared
             if memory.lastRow[screenId] == id, let left = memory.cards[id]?.id, left != Self.seeAllId, !ids.contains(left) {
                 restoreFocus()
@@ -239,8 +215,6 @@ struct TvPosterRow: View {
         }
         .task(id: focusedId) { await openWhenArtIsReady() }
     }
-
-    // MARK: Cards
 
     private struct Card: Identifiable {
         let index: Int
@@ -290,8 +264,6 @@ struct TvPosterRow: View {
         }
     }
 
-    // MARK: Focus & Motion
-
     private func index(of cardId: String?) -> Int? {
         guard let cardId else { return nil }
         if cardId == Self.seeAllId { return onSeeAll == nil ? nil : items.count }
@@ -311,7 +283,6 @@ struct TvPosterRow: View {
         if let item { onFocus(item) }
     }
 
-    /// The card opens once its wide art is here, so an open card is never an empty frame.
     private func openWhenArtIsReady() async {
         guard let cardId = focusedId, let index = index(of: cardId), items.indices.contains(index) else { return }
         if await TvArtworkCache.shared.load(items[index].wideUrl) != nil, !Task.isCancelled, openId != cardId {
@@ -338,9 +309,6 @@ struct TvPosterRow: View {
     }
 }
 
-// MARK: - Poster Grid
-
-/// Poster rows that fill the screen. Up and Down keep the column, even while a card is open.
 struct TvPosterGrid: View {
     let id: String
     let items: [TvPosterRowItem]
@@ -351,7 +319,6 @@ struct TvPosterGrid: View {
     var isLoadingMore = false
 
     @State private var column = 0
-    /// The first index of the row at the top.
     @State private var topRow: Int?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -362,7 +329,6 @@ struct TvPosterGrid: View {
             if isLoadingMore {
                 ProgressView().padding(.vertical, 24)
             }
-            // Lets the last row reach the same place as the others.
             Color.clear.frame(height: 380)
         }
         .contentMargins(.top, 14, for: .scrollContent)
@@ -371,7 +337,6 @@ struct TvPosterGrid: View {
     }
 
     private var rows: some View {
-        // With exactly this many cards a row never scrolls sideways.
         let columns = size.columns
         return LazyVStack(alignment: .leading, spacing: 34) {
             ForEach(Array(stride(from: 0, to: items.count, by: columns)), id: \.self) { start in
@@ -397,8 +362,6 @@ struct TvPosterGrid: View {
     }
 }
 
-// MARK: - Card Artwork
-
 struct TvRowTitle: View {
     let text: String
 
@@ -421,7 +384,6 @@ private struct TvPosterRowCard: View {
     let showsWide: Bool
     let captions: TvPosterRow.Captions
 
-    /// Title and progress sit on the open card, unless the title is already below it.
     private var showsInnerTitle: Bool { captions == .none }
     private var width: CGFloat { isOpen ? size.openWidth : size.posterWidth }
 

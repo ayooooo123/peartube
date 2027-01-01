@@ -58,7 +58,6 @@ final class PTNavbarLabState: ObservableObject {
     }
 }
 
-/// Tactile spring-compression + light haptic detent button style.
 struct PTTactileButtonStyle: ButtonStyle {
     var scale: CGFloat = 0.965
     var haptic: Bool = true
@@ -75,7 +74,6 @@ struct PTTactileButtonStyle: ButtonStyle {
     }
 }
 
-/// Official PearTube rounded-square violet Play-triangle emblem.
 struct PTPearTubeLogoMark: View {
     var size: CGFloat = 28
 
@@ -98,7 +96,6 @@ struct PTPearTubeLogoMark: View {
     }
 }
 
-/// Swiss / Teenage Engineering engraved monospace section header directly on OLED black.
 struct PTEngravedSectionHeader<Trailing: View>: View {
     let index: String
     let title: String
@@ -146,7 +143,6 @@ struct PTEngravedSectionHeader<Trailing: View>: View {
     }
 }
 
-/// Precision 44x26pt hardware rocker switch replacing chunky stock switches on OLED plates.
 struct PTHardwareSwitch: View {
     @Binding var isOn: Bool
     var disabled: Bool = false
@@ -182,7 +178,6 @@ struct PTHardwareSwitch: View {
     }
 }
 
-/// Discrete LED segment fuel gauge (Teenage Engineering / Nothing OS style).
 struct PTDiscreteLedBar: View {
     let fraction: Double
     var segments: Int = 20
@@ -210,7 +205,6 @@ struct PTDiscreteLedBar: View {
     }
 }
 
-/// Truthful dual-rail discrete LED oscilloscope driven by real NetworkHistory samples.
 struct PTSwarmMeterBars: View {
     let downSamples: [Double]
     let upSamples: [Double]
@@ -257,7 +251,6 @@ struct PTSwarmMeterBars: View {
     }
 }
 
-/// Spring-gliding segmented rail (`subtle: false` = Pearl primary workspace rail; `subtle: true` = calm matte glass).
 struct PTGlidingSegmentedRail: View {
     let labels: [String]
     let selectedIndex: Int
@@ -309,7 +302,6 @@ struct PTGlidingSegmentedRail: View {
     }
 }
 
-/// Recessed dashed hardware cartridge socket for picking Debrid / Indexer slots inside trays.
 struct PTUnpatchedCartridgeSlot: View {
     let code: String
     let label: String
@@ -347,7 +339,6 @@ struct PTUnpatchedCartridgeSlot: View {
     }
 }
 
-/// Illuminated active hardware rack module with 3pt left LED rail, index, monogram, and inline test button.
 struct PTActiveRackModule: View {
     let index: Int
     let code: String
@@ -443,7 +434,6 @@ struct PTProviderMonogramBadge: View {
     }
 }
 
-/// Deterministic geometric cryptographic sigil derived from a 64-hex channel key.
 struct PTChannelKeySigil: View {
     let hexKey: String
     var size: CGFloat = 46

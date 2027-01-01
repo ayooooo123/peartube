@@ -24,7 +24,6 @@ private func normalizeCanonicalSongTitle(_ title: String) -> String {
     return CatalogText.fold(stripped.isEmpty ? title : stripped)
 }
 
-/// Canonical cross-source song identity matching Android's `LikedSongsStore.kt`.
 /// Strips `(feat. ...)`, `[ft. ...]`, and trailing `feat.` credits so streamed tracks and
 /// local/swarm library copies unify seamlessly.
 func canonicalSongId(
@@ -174,7 +173,6 @@ struct SavedSongRecord: Identifiable, Hashable, Codable {
         return best?.withFallbackArt(artUrl)
     }
 
-    /// Builds a `SourceCandidate` for on-demand stream resolution when no local copy exists.
     func toSourceCandidate() -> (candidate: SourceCandidate, source: MediaSourceKind)? {
         let lowerSrc = externalSource.lowercased()
         let kind: MediaSourceKind = lowerSrc == "soundcloud" ? .soundcloud : .youtube
@@ -275,7 +273,6 @@ struct SavedSongRecord: Identifiable, Hashable, Codable {
     }
 }
 
-/// Pure immutable operations on liked songs and recent plays, shared by UI and unit tests.
 enum SongCollectionReducer {
     static func toggleLiked(
         current: [SavedSongRecord],
@@ -326,7 +323,6 @@ enum SongCollectionReducer {
     }
 }
 
-/// Atomic JSON persistence store for `liked-songs.json` and `recent-songs.json` inside `dataDir`.
 final class SongCollectionStore {
     private struct Envelope: Codable {
         var version: Int = 1

@@ -6,197 +6,6 @@ import os
 import SwiftUI
 import UIKit
 
-struct RouteSnapshot: Equatable {
-    let key: String
-    let label: String
-    let peers: Int
-    let downBps: Double
-    let upBps: Double
-    let rxBytes: Double
-    let txBytes: Double
-}
-
-struct NetworkSnapshot: Equatable {
-    let lan: RouteSnapshot
-    let internet: RouteSnapshot
-    let privateRoute: RouteSnapshot
-    let downBps: Double
-    let upBps: Double
-    let rxBytes: Double
-    let txBytes: Double
-    let cachedBytes: Double
-    let cacheMaxBytes: Double
-    let reciprocityRatio: Double
-
-    var routes: [RouteSnapshot] { [lan, internet, privateRoute] }
-    var totalPeers: Int { lan.peers + internet.peers + privateRoute.peers }
-}
-
-struct VideoQueueItem: Identifiable, Hashable {
-    var queueUID: UUID = UUID()
-    var entry: MediaEntry?
-    var id: String
-    var imdbId: String?
-    var mediaType: String
-    var title: String
-    var subtitle: String
-    var year: Int?
-    var season: Int?
-    var episode: Int?
-    var posterUrl: String?
-    /// Clean show/movie title sent to external search/prewarm endpoints (without episode suffix).
-    var searchTitle: String?
-    /// Discover/external web video metadata (YouTube, Rumble, etc.).
-    var discoverUrl: String? = nil
-    var discoverSource: String? = nil
-    var discoverCreator: String? = nil
-    var discoverThumbnail: String? = nil
-
-    var isExternal: Bool { entry == nil }
-    var isDiscoverVideo: Bool {
-        guard let url = discoverUrl else { return false }
-        return !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    var requestTitle: String {
-        if let searchTitle, !searchTitle.isEmpty { return searchTitle }
-        return title
-    }
-
-    static func fromEntry(
-        _ entry: MediaEntry,
-        title: String? = nil,
-        subtitle: String? = nil,
-        posterUrl: String? = nil
-    ) -> VideoQueueItem {
-        let canonical = entry.mediaID.isEmpty ? entry.key : entry.mediaID
-        let matched = CatalogText.matchIMDb(entry.mediaID)
-        let displayTitle: String = {
-            if let title, !title.isEmpty { return title }
-            if let ep = entry.episode, !entry.baseTitle.isEmpty {
-                return entry.baseTitle.localizedCaseInsensitiveContains(ep) ? entry.baseTitle : "\(entry.baseTitle) · \(ep)"
-            }
-            return entry.title.isEmpty ? canonical : entry.title
-        }()
-        let displaySubtitle: String = {
-            if let subtitle, !subtitle.isEmpty { return subtitle }
-            var parts: [String] = []
-            if let ep = entry.episode, !displayTitle.localizedCaseInsensitiveContains(ep) {
-                parts.append(ep)
-            } else if let year = entry.year, !year.isEmpty {
-                parts.append(year)
-            }
-            parts.append(whereLabel(for: entry))
-            return parts.joined(separator: " · ")
-        }()
-        return VideoQueueItem(
-            entry: entry,
-            id: canonical,
-            imdbId: matched?.imdb,
-            mediaType: (entry.seasonNumber != nil || matched?.season != nil) ? "series" : "movie",
-            title: displayTitle,
-            subtitle: displaySubtitle,
-            year: entry.year.flatMap(Int.init),
-            season: entry.seasonNumber ?? matched?.season,
-            episode: entry.episodeNumber ?? matched?.episode,
-            posterUrl: posterUrl,
-            searchTitle: entry.baseTitle.isEmpty ? entry.title : entry.baseTitle
-        )
-    }
-
-    static func fromCatalogEpisode(detail: CatalogTitleDetail, episode ep: CatalogEpisode) -> VideoQueueItem {
-        let displayTitle = ep.title.isEmpty
-            ? "\(detail.title) · \(ep.code)"
-            : "\(detail.title) · \(ep.code) — \(ep.title)"
-        return VideoQueueItem(
-            entry: nil,
-            id: ep.id,
-            imdbId: detail.imdbId,
-            mediaType: "series",
-            title: displayTitle,
-            subtitle: ep.code,
-            year: detail.year,
-            season: ep.season,
-            episode: ep.episode,
-            posterUrl: detail.poster.isEmpty ? nil : detail.poster,
-            searchTitle: detail.title
-        )
-    }
-
-    static func fromCatalogMovie(detail: CatalogTitleDetail) -> VideoQueueItem {
-        VideoQueueItem(
-            entry: nil,
-            id: detail.id,
-            imdbId: detail.imdbId,
-            mediaType: "movie",
-            title: detail.title,
-            subtitle: detail.year.map(String.init) ?? "Movie",
-            year: detail.year,
-            season: nil,
-            episode: nil,
-            posterUrl: detail.poster.isEmpty ? nil : detail.poster,
-            searchTitle: detail.title
-        )
-    }
-
-    static func fromCatalogItem(_ item: CatalogItem) -> VideoQueueItem {
-        VideoQueueItem(
-            entry: nil,
-            id: item.id,
-            imdbId: item.imdbId,
-            mediaType: item.type,
-            title: item.title,
-            subtitle: item.year.map(String.init) ?? (item.isSeries ? "Series" : "Movie"),
-            year: item.year,
-            season: nil,
-            episode: nil,
-            posterUrl: item.poster.isEmpty ? nil : item.poster,
-            searchTitle: item.title
-        )
-    }
-
-    static func fromDiscoverVideo(
-        id: String,
-        url: String,
-        source: String,
-        title: String,
-        creator: String,
-        thumbnail: String
-    ) -> VideoQueueItem {
-        let cleanCreator = creator.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanSource = source.trimmingCharacters(in: .whitespacesAndNewlines)
-        let subtitle = cleanCreator.isEmpty ? cleanSource.capitalized : cleanCreator
-        return VideoQueueItem(
-            entry: nil,
-            id: id.isEmpty ? url : id,
-            imdbId: nil,
-            mediaType: "video",
-            title: title.isEmpty ? url : title,
-            subtitle: subtitle,
-            year: nil,
-            season: nil,
-            episode: nil,
-            posterUrl: thumbnail.isEmpty ? nil : thumbnail,
-            searchTitle: title,
-            discoverUrl: url,
-            discoverSource: cleanSource.isEmpty ? "youtube" : cleanSource,
-            discoverCreator: cleanCreator,
-            discoverThumbnail: thumbnail.isEmpty ? nil : thumbnail
-        )
-    }
-
-    static func fromDiscoverRelated(_ item: DiscoverRelatedItem) -> VideoQueueItem {
-        fromDiscoverVideo(
-            id: item.id,
-            url: item.url,
-            source: item.source,
-            title: item.title,
-            creator: item.creatorName,
-            thumbnail: item.thumbnail
-        )
-    }
-}
-
 @MainActor
 final class AppModel: ObservableObject {
     @Published var settings = Settings()
@@ -234,17 +43,14 @@ final class AppModel: ObservableObject {
     @Published var history: [String: WatchProgress] = [:]
     @Published var cast: [String: Any] = [:]
     let lanTvCast = LanTvCastClient()
-    /// The TV that opens a title for this phone now; the player here stays until that TV plays.
     @Published private(set) var lanTvStarting: LanTvCastDevice?
     @Published private(set) var lanTvOrigin: LanTvOrigin?
-    /// How long a TV may take to find a title on its own node and show it.
     var lanTvStartTimeout: TimeInterval = 45
     @Published var castDismissCounter: Int = 0
     @Published var selectedReceiver: String?
     @Published var pendingCast: MediaEntry?
     @Published var pendingCastPosition: Double = 0
     @Published var query = ""
-    /// A search across relays the app does not follow (src/search.js): the query asked, its rows and when.
     @Published var globalQuery = ""
     @Published var globalRows: [[String: Any]] = []
     @Published var globalBusy = false
@@ -294,7 +100,6 @@ final class AppModel: ObservableObject {
     @Published var soulseekSettingsBusy = false
     @Published var soulseekSettingsMessage: String?
     @Published var soulseekSettingsError: String?
-    // MARK: External Streaming & Catalog State
     @Published var externalConfig = ExternalStreamingConfig()
     @Published var externalConfigBusy = false
     @Published var externalConfigMessage: String?
@@ -303,7 +108,6 @@ final class AppModel: ObservableObject {
     @Published var externalSourcesResult: ExternalSearchResult?
     @Published var externalSourcesBusy = false
     @Published var externalSourcesError: String?
-    /// True while the current play request waits for its answer.
     @Published private(set) var externalPlayBusy = false
     @Published var activeExternalPlayback: ActiveExternalPlayback?
     @Published var activeExternalSaveBusy = false
@@ -341,7 +145,6 @@ final class AppModel: ObservableObject {
     @Published var listenDiscoverBusy = false
     @Published var catalogBusy = false
     @Published var catalogError: String?
-    // MARK: Liked Songs & Recent Plays
     @Published var likedSongs: [SavedSongRecord] = []
     @Published var recentSongs: [SavedSongRecord] = []
     private var likedSongsStore: SongCollectionStore?
@@ -351,7 +154,6 @@ final class AppModel: ObservableObject {
     var searchAnyBusy: Bool {
         sourceSearchBusy || catalogSearchBusy || searchCreatorsBusy || unifiedSearchBusy || globalBusy
     }
-    // MARK: Unified Video Playback Queue State
     @Published var videoQueue: [VideoQueueItem] = []
     @Published var videoQueueIndex: Int?
     @Published var videoQueueShuffle = false
@@ -360,11 +162,10 @@ final class AppModel: ObservableObject {
     @Published var pendingAutoAdvanceSeconds = 0
     @Published var activeDiscoverChapters: [DiscoverVideoChapter] = []
     @Published var activeDiscoverStoryboard: DiscoverStoryboard?
-    /// Furthest positions by entry key (library, ext:, and disc: keys). Chapter watched marks read them;
-    /// resume never does. Saved beside watch history and under the same vault rules.
+    // Chapter marks use furthest positions, never resume positions. The vault protects both.
     @Published var furthestPositions: [String: FurthestPosition] = [:]
     private var watchedDiscoverUrls: Set<String> = []
-    private var seriesQueueHydrationTask: Task<Void, Never>?
+    var seriesQueueHydrationTask: Task<Void, Never>?
     @Published var showMusicPlayer = false
     @Published var showSettings = false
     @Published var showDiagnostics = false
@@ -376,7 +177,6 @@ final class AppModel: ObservableObject {
     @Published var notice: String?
     @Published var downloads: [String: Double] = [:]
     private var downloadTasks: [String: Task<Void, Never>] = [:]
-    /// True while the node is starting; follows `node`.
     @Published private(set) var busy = false
     @Published var soundfontBusy = false
     @Published var soundfontPresent = false
@@ -386,11 +186,9 @@ final class AppModel: ObservableObject {
     private var worker: Worker?
     /// The worklet's one-time `init`; `openWorkerIfClosed` awaits it so it reaches the worklet first.
     private var workerInit: Task<Void, Never>?
-    /// How many more times a closed worker may reopen, so a worker that dies on every start does not loop.
     private var workerRestartsLeft = AppModel.workerRestartLimit
     private static let workerRestartLimit = 3
     private var workerOpenedAt = Date.distantPast
-    /// The node's lifecycle. A second start while one runs waits for it instead of reopening the node.
     private enum NodePhase { case idle, starting(Task<Void, Never>), running }
     private var node = NodePhase.idle {
         didSet { if case .starting = node { busy = true } else { busy = false } }
@@ -431,8 +229,7 @@ final class AppModel: ObservableObject {
     private var lastAppliedNetworkSignature = ""
     private var appliedAccessKeyIDs: Set<String> = []
     private var vaultMigrationCompleted = false
-    /// Changes with each Play of the user or the queue, and when playback closes. The answer of a request counts only
-    /// while this is still the identity that `beginPlayRequest` gave it.
+    // Only the latest play request may replace the player.
     private var playRequest = UUID()
     private var videoQueueLoadTask: Task<Void, Never>?
     private var autoAdvanceTask: Task<Void, Never>?
@@ -440,20 +237,7 @@ final class AppModel: ObservableObject {
     private var lastPrewarmedSignature: String?
     let catalogSessionSeed: UInt64 = UInt64.random(in: 1...UInt64.max)
     private var similarTitlesCache = BoundedCache<String, [CatalogItem]>(limit: 64)
-    private var homeCatalogLoadTask: Task<Void, Never>?
-    private var watchMovieShelvesTask: Task<Void, Never>?
-    private var watchSeriesShelvesTask: Task<Void, Never>?
-    private var becauseYouWatchedTask: Task<Void, Never>?
-    private var watchCatalogGridTask: Task<Void, Never>?
-    private var shelfBrowseTask: Task<Void, Never>?
-    private var loadingHomeCatalogShelfIds: Set<String> = []
-    private var loadingWatchCatalogShelfIds: Set<String> = []
-    private var loadingBywShelfIds: Set<String> = []
-    private var watchCatalogGridSkip = 0
-    private var watchCatalogGridType = "movie"
-    private var watchCatalogGridGeneration = 0
-    private var shelfBrowseGeneration = 0
-    private var shelfBrowseMeta: (id: String, type: String, list: String, genre: String, seedImdb: String, nextSkip: Int) = ("", "movie", "top", "", "", 0)
+    var catalogRequests = CatalogRequests()
     private var recentWatchesSaved = Date.distantPast
     private var activeRecentWatchContext: RecentWatchItem?
     private var genreEnrichmentInFlight: Set<String> = []
@@ -488,7 +272,7 @@ final class AppModel: ObservableObject {
         activeRecentWatchContext = nil
         genreEnrichmentInFlight = []
         genreEnrichmentAttempted = []
-        becauseYouWatchedTask?.cancel()
+        catalogRequests.recommendations?.cancel()
         furthestPositions = [:]
     }
 
@@ -642,14 +426,12 @@ final class AppModel: ObservableObject {
 
     private func workerOpened(_ worker: Worker) {
         workerOpenedAt = Date()
-        // The worklet takes its cast storage once, before any other method reaches it (the Mac and the
-        // phone send it the moment their worker exists). `openWorkerIfClosed` waits for this.
+        // Cast storage must reach the worklet before its first request.
         let castStorage = self.castStorage
         workerInit = Task { [weak self] in _ = await self?.loggedAsync("worker init") { try await worker.request("init", ["castStorage": castStorage]) } }
         if workerSuspendedInModel { worker.suspend() }
     }
 
-    /// Returns once the worker is open and initialized. Reopens it as often as `workerRestartsLeft` allows.
     private func openWorkerIfClosed(_ worker: Worker) async throws {
         if let reason = worker.closeReason {
             guard workerRestartsLeft > 0 else { throw WorkerError(message: reason) }
@@ -676,7 +458,6 @@ final class AppModel: ObservableObject {
         let args = ProcessInfo.processInfo.arguments
         func argument(_ name: String) -> String? { guard let i = args.firstIndex(of: name), args.indices.contains(i + 1) else { return nil }; return args[i + 1] }
         guard ["-peartube-tracker", "-peartube-bootstrap", "-peartube-lan", "-peartube-relays", "-peartube-private"].contains(where: { argument($0) != nil }) else { launchArgumentsApplied = true; return }
-        // Start from everything saved (phrase, cache limit, …) and overlay only what the arguments name.
         var raw = settings.json
         if let v = argument("-peartube-tracker") { raw["tracker"] = v }
         if let v = argument("-peartube-relays") { raw["relayThrough"] = v }
@@ -765,7 +546,6 @@ final class AppModel: ObservableObject {
         switch event.string("event") {
         case "update": Task {
             await refresh()
-            // Later answers to a recent global search arrive as updates: ask the same query again.
             if !globalBusy && Date().timeIntervalSince(globalAskedAt) < 60 { await fetchGlobal() }
         }
         case "cast": cast = event.object("cast"); recordProgress(); reconcileBackground()
@@ -894,8 +674,9 @@ final class AppModel: ObservableObject {
             || isHTTPURL(trimmed)
     }
     var visibleEntries: [MediaEntry] {
-        entries.filter { entry in
-            (contextualQuery || query.isEmpty || "\(entry.title) \(entry.mediaID)".localizedCaseInsensitiveContains(query)) &&
+        let searchTitles = !query.isEmpty && !contextualQuery
+        return entries.filter { entry in
+            (!searchTitles || "\(entry.title) \(entry.mediaID)".localizedCaseInsensitiveContains(query)) &&
             (sourceFilter.isEmpty || entry.source == sourceFilter) &&
             (filter != "Movies" || entry.episode == nil) && (filter != "Series" || entry.episode != nil) && (filter != "On Device" || entry.saved)
         }.sorted { a, b in a.title.localizedStandardCompare(b.title) == .orderedAscending }
@@ -909,55 +690,17 @@ final class AppModel: ObservableObject {
                 }
             }
         }
-        return out.sorted { $0.progress.updatedAt > $1.progress.updatedAt }
+        out.sort { $0.progress.updatedAt > $1.progress.updatedAt }
+        return out
     }
     func seriesNext(_ episodes: [MediaEntry]) -> MediaEntry? {
         let ordered = episodes.sorted { $0.episodeOrder < $1.episodeOrder }
-        guard let latest = ordered.filter({ history[$0.key] != nil }).max(by: { (history[$0.key]?.updatedAt ?? 0) < (history[$1.key]?.updatedAt ?? 0) }) else { return ordered.first }
+        guard let latest = ordered.lazy.filter({ self.history[$0.key] != nil }).max(by: { (history[$0.key]?.updatedAt ?? 0) < (history[$1.key]?.updatedAt ?? 0) }) else { return ordered.first }
         if history[latest.key]?.partial == true { return latest }
         guard let i = ordered.firstIndex(of: latest), ordered.indices.contains(i + 1) else { return ordered.first }
         return ordered[i + 1]
     }
     func resumePosition(_ entry: MediaEntry) -> Double { history[entry.key].flatMap { $0.partial ? $0.positionMs : nil } ?? 0 }
-
-    var networkSnapshot: NetworkSnapshot {
-        let routesDict = status.object("routes")
-        func makeRoute(_ key: String, label: String, fallbackPeers: Int = 0) -> RouteSnapshot {
-            let r = routesDict.object(key)
-            let peers = r["peers"] != nil ? Int(r.number("peers")) : fallbackPeers
-            return RouteSnapshot(
-                key: key,
-                label: label,
-                peers: max(0, peers),
-                downBps: max(0, r.number("downBps")),
-                upBps: max(0, r.number("upBps")),
-                rxBytes: max(0, r.number("rxBytes")),
-                txBytes: max(0, r.number("txBytes"))
-            )
-        }
-        let lan = makeRoute("lan", label: "Home network", fallbackPeers: Int(status.number("lanPeers")))
-        let internet = makeRoute("public", label: "Internet", fallbackPeers: Int(status.number("peers")))
-        let priv = makeRoute("private", label: "Private route")
-        let rx = max(0, status.number("rxBytes"))
-        let tx = max(0, status.number("txBytes"))
-        let cached = max(0, status.number("cachedBytes"))
-        let rawMax = status.number("cacheMaxBytes")
-        let cacheMax = rawMax > 0 ? rawMax : Double(max(1, settings.cacheMaxGb)) * 1024.0 * 1024.0 * 1024.0
-        let rec = status.object("reciprocity")
-        let ratio = rec["ratio"] != nil ? max(0, rec.number("ratio")) : (rx > 0 ? tx / rx : 0)
-        return NetworkSnapshot(
-            lan: lan,
-            internet: internet,
-            privateRoute: priv,
-            downBps: max(0, status.number("downBps")),
-            upBps: max(0, status.number("upBps")),
-            rxBytes: rx,
-            txBytes: tx,
-            cachedBytes: cached,
-            cacheMaxBytes: cacheMax,
-            reciprocityRatio: ratio
-        )
-    }
 
     private func recordNetworkSample() {
         guard !status.isEmpty else { return }
@@ -991,7 +734,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private nonisolated static let log = Logger(subsystem: "com.peartube.app", category: "AppModel")
+    nonisolated static let log = Logger(subsystem: "com.peartube.app", category: "AppModel")
     private var activeSoundfontPath: String? { soundfontPresent ? storage?.soundfont.path : nil }
 
     @discardableResult
@@ -1089,7 +832,6 @@ final class AppModel: ObservableObject {
                     shouldHydrateImdb = imdb
                 }
             } else {
-                // Standalone Movie or Clip play clears any stale queue so it stops when finished.
                 clearVideoQueueState()
             }
         }
@@ -1099,10 +841,7 @@ final class AppModel: ObservableObject {
         }
         let heldLocally = entry.local || (entry.size > 0 && entry.cachedBytes >= entry.size)
         if !localOnly && !resolved && !heldLocally {
-            let parts = entry.mediaID.split(separator: ":")
-            let imdb = parts.count >= 2 && parts[0].lowercased() == "imdb" && parts[1].lowercased().hasPrefix("tt")
-                ? String(parts[1]).lowercased()
-                : nil
+            let imdb = entry.externalIMDbId
             let isSeries = entry.seasonNumber != nil && entry.episodeNumber != nil
             if imdb != nil || isSeries {
                 let title = entry.baseTitle.isEmpty ? entry.title : entry.baseTitle
@@ -1171,7 +910,6 @@ final class AppModel: ObservableObject {
         writeEvidence(force: true)
     }
 
-    /// Rule 4: Starting music closes an open video while preserving its watch position for Keep playing.
     private func closePlaybackForMusic() {
         guard player.entry != nil else { return }
         cancelVideoAutoAdvance(resetEndedKey: true)
@@ -1192,8 +930,6 @@ final class AppModel: ObservableObject {
         activeDiscoverChapters = []
         activeDiscoverStoryboard = nil
     }
-
-    // MARK: - Unified Video Playback Queue
 
     var currentQueuedVideo: VideoQueueItem? {
         guard let idx = videoQueueIndex, videoQueue.indices.contains(idx) else { return nil }
@@ -1231,187 +967,6 @@ final class AppModel: ObservableObject {
         videoQueueIndex = nil
         videoQueueShuffle = false
         videoQueueLabel = ""
-    }
-
-    func showQueueItems(for tile: LibraryTile, preferring selected: MediaEntry? = nil) -> [VideoQueueItem] {
-        let playable = tile.items.filter { $0.entry.playable }
-        var byEpisode: [String: TileItem] = [:]
-        for item in playable {
-            let epKey = item.entry.mediaID.isEmpty ? item.entry.key : item.entry.mediaID
-            if let sel = selected, item.entry.key == sel.key {
-                byEpisode[epKey] = item
-            } else if byEpisode[epKey] == nil {
-                byEpisode[epKey] = item
-            }
-        }
-        let ordered = PlaybackContinuity.orderedSeriesEpisodes(
-            Array(byEpisode.values),
-            startingSeason: selected?.seasonNumber,
-            seasonOf: { $0.season ?? $0.entry.seasonNumber ?? 0 },
-            episodeOf: { $0.episode ?? $0.entry.episodeNumber ?? 0 }
-        )
-        let poster = posterURL(imdb: tile.imdb)?.absoluteString
-        return ordered.map { item in
-            let code: String? = item.entry.episode ?? {
-                guard let s = item.season, let e = item.episode else { return nil }
-                return String(format: "S%02dE%02d", s, e)
-            }()
-            let displayTitle = code.map { "\(tile.title) · \($0)" } ?? item.entry.title
-            let subParts = [
-                item.entry.title != displayTitle ? item.entry.title : nil,
-                whereLabel(for: item.entry)
-            ].compactMap { $0 }
-            return VideoQueueItem.fromEntry(
-                item.entry,
-                title: displayTitle,
-                subtitle: subParts.joined(separator: " · "),
-                posterUrl: poster
-            )
-        }
-    }
-
-    private func buildLocalSeriesQueue(
-        for entry: MediaEntry,
-        season: Int,
-        episode: Int
-    ) -> (items: [VideoQueueItem], startIndex: Int, label: String) {
-        if let tile = catalog.series.first(where: { $0.items.contains { $0.entry.key == entry.key } })
-            ?? catalog.tile(forKey: entry.groupKey) {
-            let items = showQueueItems(for: tile, preferring: entry)
-            if !items.isEmpty {
-                let idx = items.firstIndex {
-                    $0.entry?.key == entry.key || (!entry.mediaID.isEmpty && $0.entry?.mediaID == entry.mediaID)
-                } ?? 0
-                return (items, idx, tile.title)
-            }
-        }
-        let matchedImdb = CatalogText.matchIMDb(entry.mediaID)?.imdb
-        let matchingEntries = entries.filter { candidate in
-            guard candidate.playable else { return false }
-            let cs = candidate.seasonNumber ?? CatalogText.matchIMDb(candidate.mediaID)?.season
-            let ce = candidate.episodeNumber ?? CatalogText.matchIMDb(candidate.mediaID)?.episode
-            guard cs != nil && ce != nil else { return false }
-            if let imdb = matchedImdb, !imdb.isEmpty {
-                return CatalogText.matchIMDb(candidate.mediaID)?.imdb == imdb
-            }
-            return candidate.groupKey == entry.groupKey
-        }
-        var byEp: [String: MediaEntry] = [:]
-        for cand in matchingEntries {
-            let cs = cand.seasonNumber ?? CatalogText.matchIMDb(cand.mediaID)?.season ?? 0
-            let ce = cand.episodeNumber ?? CatalogText.matchIMDb(cand.mediaID)?.episode ?? 0
-            let key = "\(cs):\(ce)"
-            if cand.key == entry.key || byEp[key] == nil {
-                byEp[key] = cand
-            }
-        }
-        byEp["\(season):\(episode)"] = entry
-        let ordered = PlaybackContinuity.orderedSeriesEpisodes(
-            Array(byEp.values),
-            startingSeason: season,
-            seasonOf: { $0.seasonNumber ?? CatalogText.matchIMDb($0.mediaID)?.season ?? 0 },
-            episodeOf: { $0.episodeNumber ?? CatalogText.matchIMDb($0.mediaID)?.episode ?? 0 }
-        )
-        let label = entry.baseTitle.isEmpty ? entry.title : entry.baseTitle
-        let items = ordered.map { VideoQueueItem.fromEntry($0) }
-        let idx = items.firstIndex { $0.entry?.key == entry.key } ?? 0
-        return (items, idx, label)
-    }
-
-    private func hydrateSeriesQueueIfNeeded(
-        imdbId: String,
-        title: String,
-        year: Int?,
-        currentSeason: Int,
-        currentEpisode: Int,
-        expectedEntryKey: String,
-        preferredCurrentEntry: MediaEntry? = nil
-    ) {
-        let cleanImdb = RecentWatchLogic.normalizeImdbId(imdbId)
-        guard cleanImdb.hasPrefix("tt"), !expectedEntryKey.isEmpty else { return }
-        seriesQueueHydrationTask?.cancel()
-        seriesQueueHydrationTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let detail = try await self.loadCatalogTitleDetail(imdbId: cleanImdb, type: "series")
-                guard !Task.isCancelled else { return }
-                guard self.player.entry?.key == expectedEntryKey else { return }
-                guard !self.videoQueueShuffle else { return }
-
-                let includeSpecials = currentSeason == 0
-                struct EpKey: Hashable { let season: Int; let episode: Int }
-
-                var localByKey: [EpKey: MediaEntry] = [:]
-                for cand in self.entries where cand.playable {
-                    guard CatalogText.matchIMDb(cand.mediaID)?.imdb == cleanImdb else { continue }
-                    guard let s = cand.seasonNumber ?? CatalogText.matchIMDb(cand.mediaID)?.season,
-                          let e = cand.episodeNumber ?? CatalogText.matchIMDb(cand.mediaID)?.episode else { continue }
-                    if !includeSpecials && s == 0 { continue }
-                    let key = EpKey(season: s, episode: e)
-                    if cand.key == preferredCurrentEntry?.key || localByKey[key] == nil {
-                        localByKey[key] = cand
-                    }
-                }
-                if let preferredCurrentEntry {
-                    localByKey[EpKey(season: currentSeason, episode: currentEpisode)] = preferredCurrentEntry
-                }
-
-                var catalogByKey: [EpKey: CatalogEpisode] = [:]
-                for ep in detail.episodes {
-                    if !includeSpecials && ep.season == 0 { continue }
-                    let key = EpKey(season: ep.season, episode: ep.episode)
-                    if catalogByKey[key] == nil {
-                        catalogByKey[key] = ep
-                    }
-                }
-
-                var allKeys = Set(localByKey.keys).union(catalogByKey.keys)
-                allKeys.insert(EpKey(season: currentSeason, episode: currentEpisode))
-                let sortedKeys = allKeys.sorted { a, b in
-                    if a.season != b.season { return a.season < b.season }
-                    return a.episode < b.episode
-                }
-                guard sortedKeys.count > 1 else { return }
-
-                let showTitle = detail.title.isEmpty ? title : detail.title
-                let poster = detail.poster.isEmpty ? self.posterURL(imdb: cleanImdb)?.absoluteString : detail.poster
-                let merged: [VideoQueueItem] = sortedKeys.map { key in
-                    if let local = localByKey[key] {
-                        let code = String(format: "S%02dE%02d", key.season, key.episode)
-                        let epTitle = catalogByKey[key]?.title ?? ""
-                        let displayTitle = epTitle.isEmpty ? "\(showTitle) · \(code)" : "\(showTitle) · \(code) — \(epTitle)"
-                        return VideoQueueItem.fromEntry(local, title: displayTitle, subtitle: code, posterUrl: poster)
-                    }
-                    if let cat = catalogByKey[key] {
-                        return VideoQueueItem.fromCatalogEpisode(detail: detail, episode: cat)
-                    }
-                    let code = String(format: "S%02dE%02d", key.season, key.episode)
-                    return VideoQueueItem(
-                        entry: nil,
-                        id: String(format: "imdb:%@:s%02de%02d", cleanImdb, key.season, key.episode),
-                        imdbId: cleanImdb,
-                        mediaType: "series",
-                        title: "\(showTitle) · \(code)",
-                        subtitle: code,
-                        year: detail.year ?? year,
-                        season: key.season,
-                        episode: key.episode,
-                        posterUrl: poster,
-                        searchTitle: showTitle
-                    )
-                }
-
-                let newIndex = merged.firstIndex {
-                    $0.season == currentSeason && $0.episode == currentEpisode
-                } ?? 0
-                self.videoQueue = merged
-                self.videoQueueIndex = newIndex
-                self.videoQueueLabel = showTitle
-                self.prewarmNextQueuedVideo()
-            } catch {
-                // Non-fatal: background series queue hydration is opportunistic.
-            }
-        }
     }
 
     func startShowQueue(for tile: LibraryTile, startingAt entry: MediaEntry? = nil, shuffle: Bool = false) {
@@ -1806,7 +1361,6 @@ final class AppModel: ObservableObject {
         }
         persistFurthest(force: force)
 
-        // Update unified Recently Watched across library, external catalog, and Discover videos.
         let posMs = Int64(max(0, playback.positionMs))
         let durMs = Int64(max(0, playback.durationMs))
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
@@ -1850,7 +1404,6 @@ final class AppModel: ObservableObject {
         )
     }
 
-    /// Called after a biometric unlock: merge the sealed records into memory (the further position wins per key).
     private func loadSealedFurthest() {
         guard let storage, let key = furthestSealKey else { return }
         let url = storage.privateFiles.appendingPathComponent(SealedFurthest.fileName)
@@ -1895,7 +1448,6 @@ final class AppModel: ObservableObject {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        // Handle `peartube://pair/...` links and `PT-...` short invite codes directly in the pairing sheet.
         if isPairInviteInput(trimmed) {
             pairError = nil
             linkDeviceInitialCode = trimmed
@@ -1905,18 +1457,15 @@ final class AppModel: ObservableObject {
             return
         }
 
-        // Handle `peartube://add?url=<encoded>` deep links (from Share Extension or external links).
         if let deepTarget = extractAddDeepLinkTarget(from: trimmed) {
             if isHTTPURL(deepTarget) {
                 openAddSheet(with: deepTarget)
                 return
             }
-            // Fall through to open non-HTTP targets (peartube://channel/... or 64-hex key).
             await openURI(deepTarget)
             return
         }
 
-        // Direct web/media URLs (SoundCloud, YouTube, Rumble, direct files) open Add to Library + ubit identify.
         if isHTTPURL(trimmed) {
             openAddSheet(with: trimmed)
             return
@@ -1977,7 +1526,7 @@ final class AppModel: ObservableObject {
         identifyBusy = false
     }
 
-    private func ensureLoopback() async throws -> LoopbackApi {
+    func ensureLoopback() async throws -> LoopbackApi {
         if !running { await start() }
         if let api = loopback { return api }
         if running { await refresh() }
@@ -2589,10 +2138,8 @@ final class AppModel: ObservableObject {
         }
     }
 
-    // MARK: - Liked Songs & Recent Plays
-
     var likedSongIds: Set<String> {
-        Set(likedSongs.map(\.id))
+        Set(likedSongs.lazy.map(\.id))
     }
 
     func isLiked(
@@ -2687,7 +2234,6 @@ final class AppModel: ObservableObject {
         }()
         let chosen = songs[resolvedIndex]
 
-        // Prefer local/library copies whenever available.
         var localTracks: [TrackRow] = []
         var chosenLocalIdx: Int?
         for (idx, song) in songs.enumerated() {
@@ -2727,7 +2273,6 @@ final class AppModel: ObservableObject {
         notice = "This song is not available locally right now."
     }
 
-    /// Friendly display name for a followed source key (for Provenance & The Porch).
     func sourceName(forKey key: String) -> String {
         guard !key.isEmpty else { return "Your library" }
         if key == settings.tracker || key == status.string("channel") || key == status.string("tracker") {
@@ -2796,8 +2341,6 @@ final class AppModel: ObservableObject {
         }
     }
 
-    // MARK: - Discover v2
-
     func discoverStateKey(for item: DiscoverItem, audioOverride: Bool = false) -> String {
         audioOverride ? "discover:\(item.id):audio" : "discover:\(item.id)"
     }
@@ -2827,10 +2370,11 @@ final class AppModel: ObservableObject {
     func isDiscoverCreatorFollowed(_ item: DiscoverItem) -> Bool {
         let itemURL = item.creatorUrl.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let itemName = item.creatorName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let source = item.source.lowercased()
         return discoverCreators.contains { c in
             if !item.creatorId.isEmpty && c.id == item.creatorId { return true }
             if !itemURL.isEmpty && c.url.lowercased() == itemURL { return true }
-            if !itemName.isEmpty && c.source.lowercased() == item.source.lowercased() && c.name.lowercased() == itemName {
+            if !itemName.isEmpty && c.source.lowercased() == source && c.name.lowercased() == itemName {
                 return true
             }
             return false
@@ -2964,7 +2508,8 @@ final class AppModel: ObservableObject {
 
     func loadSoulseekSettings() async {
         guard let api = loopback else { return }
-        do { soulseekSettings = try await api.getSettings() } catch { /* non-fatal on initial settings refresh */ }
+        do { soulseekSettings = try await api.getSettings() }
+        catch { Self.log.debug("Soulseek settings unavailable") }
     }
 
     func saveSoulseekSettings(user: String, password: String, share: Bool) async {
@@ -2988,8 +2533,6 @@ final class AppModel: ObservableObject {
             soulseekSettingsError = error.localizedDescription
         }
     }
-
-    // MARK: - External Streaming & Catalog
 
     func loadExternalConfig() async {
         guard let api = loopback else { return }
@@ -3028,339 +2571,6 @@ final class AppModel: ObservableObject {
         } catch {
             return ExternalTestResult(ok: false, detail: error.localizedDescription)
         }
-    }
-
-    private func fetchEngineShelves(
-        surface: String,
-        waveSize: Int = 4,
-        watched: [[String: Any]] = [],
-        onWave: @escaping ([CatalogShelf]) -> Void
-    ) async throws -> (error: String?, note: String?) {
-        let api = try await ensureLoopback()
-        let seed = String(catalogSessionSeed)
-        var accumulated: [CatalogShelf] = []
-        var seenKeys = Set<String>()
-        var firstError: String?
-        var firstNote: String?
-        var offset = 0
-
-        while !Task.isCancelled {
-            let res = try await api.catalogShelves(
-                surface: surface, seed: seed, offset: offset, limit: waveSize,
-                exclude: Array(seenKeys), watched: watched
-            )
-            if Task.isCancelled { return (firstError, firstNote) }
-            if firstError == nil, let err = res.error, !err.isEmpty { firstError = err }
-            if firstNote == nil, let note = res.note, !note.isEmpty { firstNote = note }
-            for var shelf in res.shelves {
-                shelf.items = SharedShelfLogic.deduplicateItems(shelf.items, seen: &seenKeys)
-                if !shelf.items.isEmpty { accumulated.append(shelf) }
-            }
-            onWave(accumulated)
-            if !res.hasMoreShelves || res.shelves.isEmpty { break }
-            offset += max(waveSize, res.shelves.count)
-        }
-        return (firstError, firstNote)
-    }
-
-    func loadCatalogShelves(force: Bool = false) async {
-        if !force && !homeCatalogShelves.isEmpty {
-            await refreshBecauseYouWatchedShelves(force: false)
-            return
-        }
-        homeCatalogLoadTask?.cancel()
-        catalogBusy = homeCatalogShelves.isEmpty
-        catalogError = nil
-        let task = Task { [weak self] in
-            guard let self else { return }
-            defer { self.catalogBusy = false }
-            do {
-                let outcome = try await self.fetchEngineShelves(surface: "home", waveSize: 4) { deduped in
-                    self.homeCatalogShelves = deduped
-                    if let firstMovies = deduped.first(where: { $0.type == "movie" }) { self.catalogMovies = firstMovies.items }
-                    if let firstSeries = deduped.first(where: { $0.type == "series" }) { self.catalogSeries = firstSeries.items }
-                    self.catalogBusy = false
-                }
-                if self.homeCatalogShelves.isEmpty { self.catalogError = outcome.error ?? outcome.note }
-            } catch {
-                if !Task.isCancelled { self.catalogError = error.localizedDescription }
-            }
-        }
-        homeCatalogLoadTask = task
-        await task.value
-        await refreshBecauseYouWatchedShelves(force: force)
-    }
-
-    func loadWatchCatalogShelves(type: String, force: Bool = false) async {
-        let isSeries = type.lowercased() == "series"
-        if !force && !(isSeries ? watchSeriesShelves : watchMovieShelves).isEmpty { return }
-        if isSeries { watchSeriesShelvesTask?.cancel() } else { watchMovieShelvesTask?.cancel() }
-
-        let task = Task { [weak self] in
-            guard let self else { return }
-            do {
-                _ = try await self.fetchEngineShelves(surface: isSeries ? "series" : "movies", waveSize: 4) { deduped in
-                    if isSeries {
-                        self.watchSeriesShelves = deduped
-                        if self.catalogSeries.isEmpty, let first = deduped.first { self.catalogSeries = first.items }
-                    } else {
-                        self.watchMovieShelves = deduped
-                        if self.catalogMovies.isEmpty, let first = deduped.first { self.catalogMovies = first.items }
-                    }
-                }
-            } catch {
-                if !Task.isCancelled && self.catalogError == nil { self.catalogError = error.localizedDescription }
-            }
-        }
-        if isSeries { watchSeriesShelvesTask = task } else { watchMovieShelvesTask = task }
-        await task.value
-    }
-
-    func refreshBecauseYouWatchedShelves(force: Bool = false) async {
-        let specs = BecauseYouWatchedLogic.buildSpecs(recent: recentWatches, typeFilter: nil, maxShelves: 3)
-        guard !specs.isEmpty else {
-            becauseYouWatchedTask?.cancel()
-            becauseYouWatchedShelves = []
-            return
-        }
-        if !force && !becauseYouWatchedShelves.isEmpty && becauseYouWatchedShelves.map(\.id) == specs.map(\.id) { return }
-        becauseYouWatchedTask?.cancel()
-        let watchedPayload: [[String: Any]] = recentWatches.prefix(24).compactMap { item in
-            let imdb = RecentWatchLogic.normalizeImdbId(item.imdbId)
-            guard !item.isExternalVideo, !imdb.isEmpty else { return nil }
-            var row: [String: Any] = ["imdbId": imdb, "title": item.title, "type": item.mediaType, "genres": item.genres, "updatedAt": item.watchedAtMs]
-            if let y = item.year { row["year"] = y }
-            return row
-        }
-
-        let task = Task { [weak self] in
-            guard let self else { return }
-            do {
-                _ = try await self.fetchEngineShelves(surface: "recommendations", waveSize: 3, watched: watchedPayload) { deduped in
-                    self.becauseYouWatchedShelves = deduped
-                }
-            } catch { /* Non-fatal: personalized shelves stay empty when loopback is unavailable. */ }
-        }
-        becauseYouWatchedTask = task
-        await task.value
-    }
-
-    private func loadMoreInShelf(
-        surface: String,
-        shelfId: String,
-        extraExcluded: @escaping () -> Set<String> = { [] },
-        isLocked: @escaping () -> Bool,
-        setLocked: @escaping (Bool) -> Void,
-        getShelves: @escaping () -> [CatalogShelf],
-        setShelves: @escaping ([CatalogShelf]) -> Void
-    ) {
-        var initial = getShelves()
-        guard !isLocked(), let idx = initial.firstIndex(where: { $0.id == shelfId }) else { return }
-        let shelf = initial[idx]
-        guard shelf.hasMore && !shelf.loadingMore else { return }
-        setLocked(true)
-        initial[idx].loadingMore = true
-        setShelves(initial)
-
-        Task { [weak self] in
-            guard let self else { return }
-            defer { setLocked(false) }
-            do {
-                let api = try await self.ensureLoopback()
-                var excluded = extraExcluded()
-                for other in getShelves() where other.id != shelfId {
-                    for item in other.items { excluded.insert(CatalogShelfLogic.normalizedKey(item)) }
-                }
-                let res = try await api.catalogShelves(
-                    surface: surface, seed: String(self.catalogSessionSeed),
-                    shelfId: shelf.id, skip: shelf.nextSkip, exclude: Array(excluded),
-                    type: shelf.type, list: shelf.list, genre: shelf.genre, title: shelf.title, seedImdb: shelf.seedImdb
-                )
-                var current = getShelves()
-                guard let curIdx = current.firstIndex(where: { $0.id == shelfId }) else { return }
-                let page = res.shelves.first
-                let incoming = page?.items ?? []
-                let previousCount = current[curIdx].items.count
-                let merged = CatalogShelfLogic.mergePageItems(existing: current[curIdx].items, incoming: incoming, globalExcludedIds: excluded)
-                current[curIdx].items = merged
-                current[curIdx].loadingMore = false
-                current[curIdx].hasMore = (page?.hasMore ?? !incoming.isEmpty) && merged.count > previousCount
-                current[curIdx].nextSkip = page?.nextSkip ?? (shelf.nextSkip + incoming.count)
-                setShelves(current)
-            } catch {
-                var current = getShelves()
-                if let curIdx = current.firstIndex(where: { $0.id == shelfId }) {
-                    current[curIdx].loadingMore = false
-                    setShelves(current)
-                }
-            }
-        }
-    }
-
-    func loadMoreHomeCatalogShelf(_ shelfId: String) {
-        loadMoreInShelf(
-            surface: "home", shelfId: shelfId,
-            isLocked: { self.loadingHomeCatalogShelfIds.contains(shelfId) },
-            setLocked: { if $0 { self.loadingHomeCatalogShelfIds.insert(shelfId) } else { self.loadingHomeCatalogShelfIds.remove(shelfId) } },
-            getShelves: { self.homeCatalogShelves }, setShelves: { self.homeCatalogShelves = $0 }
-        )
-    }
-
-    func loadMoreWatchCatalogShelf(type: String, shelfId: String) {
-        let isSeries = type.lowercased() == "series"
-        let lockKey = "\(isSeries ? "series" : "movie"):\(shelfId)"
-        loadMoreInShelf(
-            surface: isSeries ? "series" : "movies", shelfId: shelfId,
-            isLocked: { self.loadingWatchCatalogShelfIds.contains(lockKey) },
-            setLocked: { if $0 { self.loadingWatchCatalogShelfIds.insert(lockKey) } else { self.loadingWatchCatalogShelfIds.remove(lockKey) } },
-            getShelves: { isSeries ? self.watchSeriesShelves : self.watchMovieShelves },
-            setShelves: { if isSeries { self.watchSeriesShelves = $0 } else { self.watchMovieShelves = $0 } }
-        )
-    }
-
-    func loadMoreBecauseYouWatchedShelf(_ shelfId: String) {
-        loadMoreInShelf(
-            surface: "recommendations", shelfId: shelfId,
-            extraExcluded: { BecauseYouWatchedLogic.watchedImdbIds(recent: self.recentWatches) },
-            isLocked: { self.loadingBywShelfIds.contains(shelfId) },
-            setLocked: { if $0 { self.loadingBywShelfIds.insert(shelfId) } else { self.loadingBywShelfIds.remove(shelfId) } },
-            getShelves: { self.becauseYouWatchedShelves }, setShelves: { self.becauseYouWatchedShelves = $0 }
-        )
-    }
-
-    private func fetchWatchCatalogGridPage(type: String, genre: String, skip: Int, gen: Int, reset: Bool) -> Task<Void, Never> {
-        Task { [weak self] in
-            guard let self else { return }
-            do {
-                let api = try await self.ensureLoopback()
-                let res = try await api.browseCatalogSeeded(
-                    type: type, list: "top", genre: genre, skip: skip,
-                    seed: String(self.catalogSessionSeed), scope: "grid:\(type):\(genre):skip:\(skip)"
-                )
-                guard !Task.isCancelled, self.watchCatalogGridGeneration == gen else { return }
-                let prev = reset ? 0 : self.watchCatalogGridItems.count
-                let merged = CatalogShelfLogic.mergePageItems(existing: reset ? [] : self.watchCatalogGridItems, incoming: res.items)
-                self.watchCatalogGridItems = merged
-                self.watchCatalogGridSkip = skip + res.items.count
-                self.watchCatalogGridHasMore = reset ? (res.items.count >= 20) : (!res.items.isEmpty && merged.count > prev)
-                if reset { self.watchCatalogGridBusy = false } else { self.watchCatalogGridLoadingMore = false }
-            } catch {
-                guard !Task.isCancelled, self.watchCatalogGridGeneration == gen else { return }
-                if reset { self.watchCatalogGridBusy = false; self.watchCatalogGridHasMore = false }
-                else { self.watchCatalogGridLoadingMore = false }
-            }
-        }
-    }
-
-    func setWatchCatalogGenre(type: String, genre: String) {
-        let cleanType = type.lowercased() == "series" ? "series" : "movie"
-        let cleanGenre = genre.trimmingCharacters(in: .whitespacesAndNewlines)
-        watchCatalogGenre = cleanGenre; watchCatalogGridType = cleanType
-        watchCatalogGridTask?.cancel(); watchCatalogGridGeneration += 1
-        let gen = watchCatalogGridGeneration
-        watchCatalogGridItems = []; watchCatalogGridLoadingMore = false; watchCatalogGridHasMore = true; watchCatalogGridSkip = 0
-        if cleanGenre.isEmpty {
-            watchCatalogGridBusy = false
-            Task { await loadWatchCatalogShelves(type: cleanType, force: false) }
-            return
-        }
-        watchCatalogGridBusy = true
-        watchCatalogGridTask = fetchWatchCatalogGridPage(type: cleanType, genre: cleanGenre, skip: 0, gen: gen, reset: true)
-    }
-
-    func loadMoreWatchCatalogGrid(type: String) {
-        let cleanType = type.lowercased() == "series" ? "series" : "movie"
-        guard !watchCatalogGenre.isEmpty, !watchCatalogGridBusy, !watchCatalogGridLoadingMore, watchCatalogGridHasMore else { return }
-        watchCatalogGridLoadingMore = true
-        _ = fetchWatchCatalogGridPage(type: cleanType, genre: watchCatalogGenre, skip: watchCatalogGridSkip, gen: watchCatalogGridGeneration, reset: false)
-    }
-
-    func openCatalogShelfBrowse(_ shelf: CatalogShelf) {
-        shelfBrowseTask?.cancel(); shelfBrowseGeneration += 1
-        let sortList = shelf.list.isEmpty ? "top" : shelf.list
-        shelfBrowseTitle = shelf.title; shelfBrowseSortList = sortList; shelfBrowseItems = shelf.items
-        shelfBrowseBusy = shelf.items.isEmpty; shelfBrowseLoadingMore = false; shelfBrowseHasMore = true
-        shelfBrowseMeta = (shelf.id, shelf.type, sortList, shelf.genre, shelf.seedImdb, shelf.nextSkip)
-        if shelf.items.count < 40 { loadMoreCatalogShelfBrowse() }
-    }
-
-    func ensureCatalogShelfBrowseLoaded(id: String, title: String, type: String, list: String, genre: String) {
-        if shelfBrowseMeta.id == id && (!shelfBrowseItems.isEmpty || shelfBrowseBusy || shelfBrowseLoadingMore) { return }
-        if let existing = (homeCatalogShelves + watchMovieShelves + watchSeriesShelves + becauseYouWatchedShelves).first(where: { $0.id == id }) {
-            openCatalogShelfBrowse(existing)
-        } else {
-            openCatalogShelfBrowse(CatalogShelf(id: id, title: title, type: type, list: list.isEmpty ? "top" : list, genre: genre, items: [], hasMore: true, nextSkip: 0))
-        }
-    }
-
-    func setCatalogShelfBrowseSort(_ list: String) {
-        let normalized = list == "imdbRating" ? "imdbRating" : "top"
-        guard normalized != shelfBrowseSortList else { return }
-        shelfBrowseTask?.cancel(); shelfBrowseGeneration += 1
-        shelfBrowseSortList = normalized; shelfBrowseItems = []; shelfBrowseBusy = true
-        shelfBrowseLoadingMore = false; shelfBrowseHasMore = true
-        shelfBrowseMeta.list = normalized; shelfBrowseMeta.nextSkip = 0
-        loadMoreCatalogShelfBrowse()
-    }
-
-    func loadMoreCatalogShelfBrowse() {
-        guard !shelfBrowseLoadingMore, shelfBrowseHasMore else { return }
-        shelfBrowseLoadingMore = true
-        let meta = shelfBrowseMeta, gen = shelfBrowseGeneration
-        shelfBrowseTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let api = try await self.ensureLoopback()
-                let seed = String(self.catalogSessionSeed)
-                let res: CatalogBrowseResult
-                if !meta.seedImdb.isEmpty {
-                    res = try await api.similarCatalogRanked(
-                        imdbId: meta.seedImdb, type: meta.type, skip: meta.nextSkip,
-                        genres: meta.genre.isEmpty ? [] : [meta.genre], seed: seed
-                    )
-                } else {
-                    res = try await api.browseCatalogSeeded(
-                        type: meta.type, list: meta.list, genre: meta.genre.isEmpty ? nil : meta.genre,
-                        skip: meta.nextSkip, seed: seed, scope: "browse:\(meta.id):\(meta.list):skip:\(meta.nextSkip)"
-                    )
-                }
-                guard !Task.isCancelled, self.shelfBrowseGeneration == gen else { return }
-                let prev = self.shelfBrowseItems.count
-                let merged = CatalogShelfLogic.mergePageItems(existing: self.shelfBrowseItems, incoming: res.items)
-                self.shelfBrowseItems = merged; self.shelfBrowseMeta.nextSkip = meta.nextSkip + res.items.count
-                self.shelfBrowseHasMore = !res.items.isEmpty && merged.count > prev
-                self.shelfBrowseBusy = false; self.shelfBrowseLoadingMore = false
-            } catch {
-                guard !Task.isCancelled, self.shelfBrowseGeneration == gen else { return }
-                self.shelfBrowseBusy = false; self.shelfBrowseLoadingMore = false
-            }
-        }
-    }
-
-    // MARK: - Recently Watched & Genre Enrichment
-
-    func cachedCatalogItem(forImdbId imdbId: String) -> CatalogItem? {
-        let clean = RecentWatchLogic.normalizeImdbId(imdbId)
-        guard !clean.isEmpty else { return nil }
-        let pools: [[CatalogItem]] = [
-            catalogMovies,
-            catalogSeries,
-            catalogSearchItems,
-            shelfBrowseItems,
-            watchCatalogGridItems
-        ]
-        for pool in pools {
-            if let hit = pool.first(where: { RecentWatchLogic.normalizeImdbId($0.imdbId) == clean }) {
-                return hit
-            }
-        }
-        let allShelves = homeCatalogShelves + watchMovieShelves + watchSeriesShelves + becauseYouWatchedShelves
-        for shelf in allShelves {
-            if let hit = shelf.items.first(where: { RecentWatchLogic.normalizeImdbId($0.imdbId) == clean }) {
-                return hit
-            }
-        }
-        return nil
     }
 
     private func makeRecentWatchItem(
@@ -3500,7 +2710,6 @@ final class AppModel: ObservableObject {
                     await self.refreshBecauseYouWatchedShelves(force: true)
                 }
             } catch {
-                // Non-fatal: genre enrichment is opportunistic and attempted once per imdbId.
             }
         }
     }
@@ -3675,11 +2884,7 @@ final class AppModel: ObservableObject {
     }
 
     func openSourcesForEntry(_ entry: MediaEntry, tile: LibraryTile? = nil) {
-        let parts = entry.mediaID.split(separator: ":")
-        let entryImdb = parts.count >= 2 && parts[0].lowercased() == "imdb" && parts[1].lowercased().hasPrefix("tt")
-            ? String(parts[1]).lowercased()
-            : nil
-        let imdb = (tile?.imdb?.isEmpty == false ? tile?.imdb : nil) ?? entryImdb
+        let imdb = (tile?.imdb?.isEmpty == false ? tile?.imdb : nil) ?? entry.externalIMDbId
         let isSeries = tile?.kind == .show || (entry.seasonNumber != nil && entry.episodeNumber != nil)
         let title = (tile?.title.isEmpty == false ? tile?.title : nil) ?? (entry.baseTitle.isEmpty ? entry.title : entry.baseTitle)
         let yearInt = (tile?.year ?? entry.year).flatMap { Int($0.prefix(4)) }
@@ -3823,9 +3028,7 @@ final class AppModel: ObservableObject {
     }
 
     private func canonicalMediaId(id: String?, imdbId: String?, season: Int?, episode: Int?) -> String {
-        if let id, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return id.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
+        if let id = id?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty { return id }
         guard let tt = imdbId?.trimmingCharacters(in: .whitespacesAndNewlines), !tt.isEmpty else { return "" }
         let cleanTT = tt.hasPrefix("imdb:") ? String(tt.dropFirst(5)) : tt
         if let season, let episode {
@@ -3911,7 +3114,6 @@ final class AppModel: ObservableObject {
                 videoQueueLabel = RecentWatchLogic.stripEpisodeSuffix(title.isEmpty ? displayTitle : title)
                 shouldHydrateSeriesQueue = !queueImdb.isEmpty
             } else {
-                // Standalone Movie clears any stale queue so it stops when finished.
                 clearVideoQueueState()
             }
         }
@@ -4000,7 +3202,6 @@ final class AppModel: ObservableObject {
         }
         writeEvidence(force: true)
     }
-    /// Asks relays the app does not follow for `raw`. Later answers come back with the next minute's updates.
     func searchGlobal(_ raw: String) async {
         let q = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard q.count >= 2 else { return }
@@ -4240,8 +3441,6 @@ final class AppModel: ObservableObject {
             vault.pendingCount = Int(res.number("pendingCount"))
         }
     }
-
-    // MARK: - Onboarding, Live Account Sync & Device Pairing
 
     func markOnboardingCompleted() {
         if !onboardingCompleted {
@@ -4556,7 +3755,6 @@ final class AppModel: ObservableObject {
         applyingRemoteAccountSync = true
         defer { applyingRemoteAccountSync = false }
 
-        // 1. Followed channels (sources)
         var settingsChanged = false
         for spec in plan.sources.add {
             settings.add(spec)
@@ -4565,7 +3763,8 @@ final class AppModel: ObservableObject {
             await loggedAsync("addSource") { _ = try await worker.request("addSource", spec.json) }
         }
         for upd in plan.sources.updateAlias {
-            if let idx = settings.sources.firstIndex(where: { $0.key.lowercased() == upd.key.lowercased() }),
+            let key = upd.key.lowercased()
+            if let idx = settings.sources.firstIndex(where: { $0.key.lowercased() == key }),
                settings.sources[idx].alias != upd.alias {
                 settings.sources[idx].alias = upd.alias
                 settingsChanged = true
@@ -4584,7 +3783,6 @@ final class AppModel: ObservableObject {
             logged("saveSettingsToDisk") { try saveSettingsToDisk(settings) }
         }
 
-        // 2. Watch history (keyed by entryKey, ms timestamps)
         var historyChanged = false
         for item in plan.watchHistory.put {
             history[item.entryKey] = item.progress
@@ -4597,19 +3795,16 @@ final class AppModel: ObservableObject {
         }
         if historyChanged { persistUnvaulted(history, name: "watch-history.json") }
 
-        // 3. Music state (all 11 canonical fields when non-null)
         if let ms = plan.musicState.apply {
             persistUnvaulted(ms.toPersistedMusicState(), name: "music-state.json")
             music.applySyncedState(ms, catalog: catalog)
         }
 
-        // 4. Visited Soulseek shelves
         if plan.visitedShelves.changed {
             visitedShelves = plan.visitedShelves.list
             persistUnvaulted(visitedShelves, name: "visited-shelves.json")
         }
 
-        // 4b. Merge synced album cover URLs
         if !plan.albumArt.isEmpty {
             for (rawKey, rawArt) in plan.albumArt {
                 let url = rawArt.string("url").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4618,7 +3813,6 @@ final class AppModel: ObservableObject {
             }
         }
 
-        // 5. Discover creators via loopback API
         if (!plan.discoverCreators.follow.isEmpty || !plan.discoverCreators.remove.isEmpty), let api = loopback {
             var creatorsChanged = false
             for item in plan.discoverCreators.follow {
@@ -4643,7 +3837,6 @@ final class AppModel: ObservableObject {
             }
         }
 
-        // 6. Soulseek config
         if let slsk = plan.soulseek.apply, let api = loopback {
             let user = slsk.username.trimmingCharacters(in: .whitespacesAndNewlines)
             let pass = slsk.password?.isEmpty == false ? slsk.password : nil
@@ -4656,7 +3849,6 @@ final class AppModel: ObservableObject {
             }
         }
 
-        // 7. Subscriber access passes (use canonical passUri from Core)
         for item in plan.accessKeys.add {
             guard !item.id.isEmpty, !item.passUri.isEmpty else { continue }
             guard !appliedAccessKeyIDs.contains(item.id) else { continue }
@@ -4671,7 +3863,7 @@ final class AppModel: ObservableObject {
             appliedAccessKeyIDs.remove(id)
         }
 
-        // 8. Network preferences (keep lanDiscovery and cacheMaxGb strictly hardware-local)
+        // LAN discovery and cache limits stay device-local.
         if let np = plan.networkPrefs.apply {
             let sig = "\(np.privateRouting)|\(np.relayThrough.joined(separator: ","))|\(np.bootstrap.joined(separator: ","))"
             if sig != lastAppliedNetworkSignature {
@@ -4885,7 +4077,6 @@ final class AppModel: ObservableObject {
             throw AppFailure("Account linking requires a valid recovery seed.")
         }
 
-        // Snapshot local state before switching channels so we can migrate it into Account Sync if requested.
         let savedSources = settings.sources
         let savedHistory = history
         let savedCreators = discoverCreators
@@ -4920,9 +4111,7 @@ final class AppModel: ObservableObject {
         if !resolvedChannelKey.isEmpty {
             await start(masterSeed: resolvedSeed)
         } else if !mnemonic.isEmpty {
-            // Disaster recovery from 12/24-word phrase: open transiently with join semantics
-            // (never persisting `mnemonic` to `settings.json`) to resolve the deterministic channel key,
-            // then reopen cleanly in the canonical `node/` store with `masterSeed` only.
+            // Resolve the channel transiently. The canonical store gets only the seed, never the mnemonic.
             await start(masterSeed: resolvedSeed, transientMnemonic: mnemonic)
             resolvedChannelKey = status.string("channel")
             if !resolvedChannelKey.isEmpty {
@@ -4943,8 +4132,7 @@ final class AppModel: ObservableObject {
             }
         }
 
-        // If hardware Keychain protection was already active on this device and the reopened
-        // storage directory does not already hold an unlocked vault, seal the linked seed now.
+        // A previously protected device must seal the linked seed before reuse.
         if let worker, running, let liveVault = await loggedAsync("vaultStatus", { try await worker.vaultStatus() }) {
             vault = VaultStatus(liveVault)
         }
@@ -4990,8 +4178,11 @@ final class AppModel: ObservableObject {
         previousChannelKey: String,
         linkedChannelKey: String
     ) async {
-        for spec in sources where spec.key.lowercased() != linkedChannelKey.lowercased()
-            && spec.key.lowercased() != previousChannelKey.lowercased() {
+        let linked = linkedChannelKey.lowercased()
+        let previous = previousChannelKey.lowercased()
+        for spec in sources {
+            let key = spec.key.lowercased()
+            guard key != linked, key != previous else { continue }
             await syncSourcePut(spec)
         }
         await syncWatchHistoryEntries(localHistory)
@@ -5102,15 +4293,13 @@ final class AppModel: ObservableObject {
         if let problem = await startOnLanTv(device, target, isAudio: isAudio, position: posMs) { self.error = problem }
     }
 
-    /// Sends `target` to `device` and waits until it really plays there; only then does the player on this phone
-    /// close. Returns what went wrong, in words for the user, or nil.
+    // Keep playing locally until the TV confirms playback.
     private func startOnLanTv(_ device: LanTvCastDevice, _ target: MediaEntry, isAudio: Bool, position: Double) async -> String? {
         // Read now, not from the last poll: the TV app may have been updated or replaced since.
         guard let before = await lanTvCast.readState(device) else { return "Can’t reach \(device.name)." }
         let title = lanTvTitle(target, isAudio: isAudio, position: position)
         if let problem = LanTvLoad.problem(before, title, isPrivate: LanTvLoad.isPrivate(target)) { return problem }
         if !title.watchLink.isEmpty, target.local || target.cachedBytes > 0, let worker {
-            // This phone holds the title: with its file open here, the TV can fetch it from this phone.
             Task {
                 do { _ = try await worker.request("warm", ["key": target.key]) } catch {
                     print("Cast could not open the title here: \(error.localizedDescription)")
@@ -5125,7 +4314,6 @@ final class AppModel: ObservableObject {
         var watch = LanTvStartWatch(loadId: loadId)
         let deadline = Date().addingTimeInterval(lanTvStartTimeout)
         while Date() < deadline {
-            // A cancelled wait returns at once, so it must end here too.
             do { try await Task.sleep(nanoseconds: 700_000_000) } catch { break }
             guard let state = await lanTvCast.readState(device) else { continue }
             switch watch.read(state) {
@@ -5183,8 +4371,7 @@ final class AppModel: ObservableObject {
         )
     }
 
-    /// The library tracks of this phone's queue around the track that `title` is, and its place among them. Tracks
-    /// from the internet stay out: this phone finds their address at play time, and it is not there to do so.
+    // Only library tracks have addresses the TV can resolve without the phone.
     private func lanTvQueue(around title: LanTvTitle, isAudio: Bool) -> ([LanTvTitle], Int) {
         guard isAudio, !title.watchLink.isEmpty, music.currentTrack?.entry.key == title.entryKey else { return ([], 0) }
         var titles: [LanTvTitle] = []
@@ -5207,7 +4394,6 @@ final class AppModel: ObservableObject {
         return (titles, place)
     }
 
-    /// Before a stop: this phone's place in the title, or in the music queue, moves to where the TV is.
     private func keepLanTvPosition() {
         guard let origin = lanTvOrigin, let session = lanTvCast.session, origin.plays(in: session) else { return }
         lanTvOrigin = nil
@@ -5231,7 +4417,6 @@ final class AppModel: ObservableObject {
         do { try storage?.save(history, name: "watch-history.json") } catch { self.error = error.localizedDescription }
     }
 
-    /// Stops the cast that this phone started on the connected TV and plays on here from the TV's position.
     func returnLanTvToPhone() async {
         guard let origin = lanTvOrigin, let session = lanTvCast.session, origin.plays(in: session) else { return }
         await controlLanTv("stop")
@@ -5305,7 +4490,6 @@ final class AppModel: ObservableObject {
         if raw.lowercased().hasPrefix("peartube:") { await openURI(raw); return }
         await pair(["address": raw], unpaired: nil)
     }
-    /// Pairs through the worklet (which reads a typed address) and connects to the receiver it saved.
     private func pair(_ params: [String: Any], unpaired: String?) async {
         do {
             let pairedID = try await castRequest("castPair", params).string("pairedId")
@@ -5481,15 +4665,13 @@ final class AppModel: ObservableObject {
             if !background { endTransferBackgroundTask() }
         }
     }
-    /// iOS freezes the app once it holds no background task, and a worker frozen without `suspend` comes back
-    /// without peers. So in the background the worker is either covered by this task or suspended.
+    // Freezing an unsuspended worker loses its peers. Suspend before iOS reclaims background time.
     private func suspendWorkerInBackground() {
         workerSuspendedInModel = true
         worker?.suspend()
         endTransferBackgroundTask()
     }
-    /// Music and cast need this too: the app has no background mode that would keep them running. If one ever
-    /// does, iOS does not expire the task, so work that is really still running is not suspended.
+    // Neither cast nor music has a background mode to keep the worker alive.
     private func holdBackgroundTime() -> Bool {
         if transferBgTask == .invalid {
             transferBgTask = UIApplication.shared.beginBackgroundTask(withName: "PearTubeTransfer") { [weak self] in
@@ -5572,9 +4754,6 @@ final class AppModel: ObservableObject {
         }
         return nil
     }
-    private static let browserUserAgent =
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-
     nonisolated private static func sanitizeDownloadName(_ raw: String) -> String {
         raw.replacingOccurrences(of: "[/\\\\:*?\"<>|\\x00-\\x1f]+", with: " ", options: .regularExpression)
             .split(whereSeparator: \.isWhitespace).joined(separator: " ")
@@ -5629,9 +4808,8 @@ final class AppModel: ObservableObject {
     }
 
     nonisolated private static func streamToDocuments(url: URL, fallbackTitle: String, expectedSize: Int64, onProgress: @Sendable @escaping (Int64) async -> Void) async throws -> String {
-        // Without an explicit user agent CFNetwork sends the bundle name; send a normal browser one.
         var uaRequest = URLRequest(url: url)
-        uaRequest.setValue(Self.browserUserAgent, forHTTPHeaderField: "User-Agent")
+        uaRequest.setValue(SharedMediaUtil.browserUserAgent, forHTTPHeaderField: "User-Agent")
         let (bytes, response) = try await URLSession.shared.bytes(for: uaRequest)
         if let http = response as? HTTPURLResponse, http.statusCode != 200 && http.statusCode != 206 {
             throw AppFailure("Stream answered HTTP \(http.statusCode)")
@@ -5662,7 +4840,6 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// The bytes a P2P download must have: the engine's size, or else the size in the list.
     nonisolated static func downloadSize(opened: Int, expected: Int64) throws -> Int64 {
         let size = opened > 0 ? Int64(opened) : expected
         guard size > 0 else { throw AppFailure("This title has no size, so it cannot be downloaded") }
@@ -5733,7 +4910,7 @@ final class AppModel: ObservableObject {
             guard let document else { return }
             let data = try JSONSerialization.data(withJSONObject: redact(evidence), options: [.sortedKeys, .prettyPrinted])
             try data.write(to: document.appendingPathComponent("e2e-state.json"), options: .atomic)
-        } catch { /* Evidence failures must not interrupt actual playback. */ }
+        } catch { Self.log.debug("Could not write playback evidence") }
     }
     private func redact(_ value: Any) -> Any {
         if let dict = value as? [String: Any] {
@@ -5749,7 +4926,6 @@ final class AppModel: ObservableObject {
     }
 }
 
-/// The file names that running downloads use, so that no two of them write one file.
 final class DownloadNames: @unchecked Sendable {
     static let shared = DownloadNames()
     private let lock = NSLock()

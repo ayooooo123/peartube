@@ -2,8 +2,6 @@ import Foundation
 import SwiftUI
 import UIKit
 
-// MARK: - Relay & External Stream Models
-
 struct TvLibraryEntry: Identifiable, Hashable {
     let key, mediaId, title, year: String
     let season, episode: Int?
@@ -47,8 +45,6 @@ struct TvRelayStatus: Hashable {
     let debridCount, indexerCount: Int
 }
 
-// MARK: - Async Artwork Cache
-
 @MainActor
 final class TvArtworkCache {
     static let shared = TvArtworkCache()
@@ -70,7 +66,7 @@ final class TvArtworkCache {
         let task = Task<UIImage?, Never> {
             var req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 12)
             req.assumesHTTP3Capable = false
-            req.setValue(tvBrowserUserAgent, forHTTPHeaderField: "User-Agent")
+            req.setValue(SharedMediaUtil.browserUserAgent, forHTTPHeaderField: "User-Agent")
             do {
                 let (data, response) = try await URLSession.shared.data(for: req)
                 guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
@@ -88,8 +84,6 @@ final class TvArtworkCache {
         return result
     }
 }
-
-// MARK: - Bonjour LAN Relay Discovery
 
 @MainActor
 final class TvRelayDiscovery: NSObject, ObservableObject, NetServiceBrowserDelegate, NetServiceDelegate {
@@ -135,11 +129,6 @@ final class TvRelayDiscovery: NSObject, ObservableObject, NetServiceBrowserDeleg
     }
 }
 
-// MARK: - Relay Media Client
-
-let tvBrowserUserAgent =
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-
 actor TvMediaClient {
     private let session: URLSession
 
@@ -147,7 +136,7 @@ actor TvMediaClient {
         config.timeoutIntervalForRequest = 14
         config.timeoutIntervalForResource = 25
         config.waitsForConnectivity = false
-        config.httpAdditionalHeaders = ["User-Agent": tvBrowserUserAgent]
+        config.httpAdditionalHeaders = ["User-Agent": SharedMediaUtil.browserUserAgent]
         self.session = URLSession(configuration: config)
     }
 
@@ -216,8 +205,6 @@ actor TvMediaClient {
               let rows = json["items"] as? [[String: Any]] else { return nil }
         return (rows.compactMap { Self.parseCatalogItem($0, fallbackType: type, relayUrl: relay) }, (json["provisional"] as? Bool) ?? false)
     }
-
-    // MARK: Relay Endpoints
 
     func fetchRelayStatus(relayUrl: String?) async -> TvRelayStatus {
         guard let relay = cleanBase(relayUrl), let url = URL(string: "\(relay)/v1/status"),
@@ -299,8 +286,6 @@ actor TvMediaClient {
         return (resolved, (json["provider"] as? String) ?? "Relay")
     }
 
-    // MARK: Private Relay Parsers
-
     private func relayURL(_ relay: String, _ path: String, _ query: [(String, String)]) -> URL? {
         guard var comps = URLComponents(string: "\(relay)\(path)") else { return nil }
         let items = query.compactMap { $0.1.isEmpty ? nil : URLQueryItem(name: $0.0, value: $0.1) }
@@ -321,8 +306,6 @@ actor TvMediaClient {
               let rows = (json["items"] as? [[String: Any]]) ?? (json["metas"] as? [[String: Any]]) else { return nil }
         return rows.compactMap { Self.parseCatalogItem($0, fallbackType: type, relayUrl: relay) }
     }
-
-    // MARK: Shared JSON Parsing & Transport
 
     private static func trim(_ raw: Any?) -> String { (raw as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
 
@@ -382,7 +365,7 @@ actor TvMediaClient {
         req.assumesHTTP3Capable = false
         req.httpMethod = method
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        req.setValue(tvBrowserUserAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue(SharedMediaUtil.browserUserAgent, forHTTPHeaderField: "User-Agent")
         if let body {
             guard let encoded = SharedMediaUtil.encodeJSONObject(body) else { return nil }
             req.httpBody = encoded

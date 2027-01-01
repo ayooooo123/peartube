@@ -693,8 +693,6 @@ struct ClipWideCard: View {
     }
 }
 
-// MARK: - Title Detail Screen (Movie / Series / Clip)
-
 @MainActor
 struct TitleScreen: View {
     let tileKey: String
@@ -901,8 +899,9 @@ struct TitleScreen: View {
         let seasons = grouped.keys.sorted()
         let activeSeason = selectedSeason ?? seasons.first ?? 1
         let seasonItems = (grouped[activeSeason] ?? []).sorted { ($0.episode ?? 0) < ($1.episode ?? 0) }
-        let episodes = Dictionary(grouping: seasonItems, by: { $0.entry.mediaID }).values
-            .compactMap { $0.sorted { $0.entry.size > $1.entry.size }.first }
+        let versionsByMedia = Dictionary(grouping: seasonItems, by: { $0.entry.mediaID })
+        let episodes = versionsByMedia.values
+            .compactMap { $0.max { $0.entry.size < $1.entry.size } }
             .sorted { ($0.episode ?? 0) < ($1.episode ?? 0) }
 
         HStack(spacing: 8) {
@@ -943,7 +942,7 @@ struct TitleScreen: View {
         LazyVStack(spacing: 0) {
             ForEach(episodes) { item in
                 let entry = item.entry
-                let versions = seasonItems.filter { $0.entry.mediaID == entry.mediaID }.map(\.entry)
+                let versions = versionsByMedia[entry.mediaID]?.map(\.entry) ?? []
                 let blurred = blurUnwatchedSpoilers && model.history[entry.key] == nil && !revealedEpisodeKeys.contains(entry.key)
                 fileRow(entry: entry, label: entry.episode.map { "\($0) · \(entry.title)" } ?? entry.title, versions: versions, tile: tile, episodeStillURL: model.backdropURL(imdb: imdbId), spoilerBlurred: blurred)
                 PTDivider()
@@ -1038,8 +1037,6 @@ struct TitleScreen: View {
         }
     }
 }
-
-// MARK: - Creator Channel Browser
 
 @MainActor
 struct CreatorChannelScreen: View {

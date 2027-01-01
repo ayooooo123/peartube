@@ -1,5 +1,72 @@
 import SwiftUI
 
+struct RouteSnapshot: Equatable {
+    let key: String
+    let label: String
+    let peers: Int
+    let downBps: Double
+    let upBps: Double
+    let rxBytes: Double
+    let txBytes: Double
+}
+
+struct NetworkSnapshot: Equatable {
+    let lan: RouteSnapshot
+    let internet: RouteSnapshot
+    let privateRoute: RouteSnapshot
+    let downBps: Double
+    let upBps: Double
+    let rxBytes: Double
+    let txBytes: Double
+    let cachedBytes: Double
+    let cacheMaxBytes: Double
+    let reciprocityRatio: Double
+
+    var routes: [RouteSnapshot] { [lan, internet, privateRoute] }
+    var totalPeers: Int { lan.peers + internet.peers + privateRoute.peers }
+}
+
+extension AppModel {
+    var networkSnapshot: NetworkSnapshot {
+        let routesDict = status.object("routes")
+        func makeRoute(_ key: String, label: String, fallbackPeers: Int = 0) -> RouteSnapshot {
+            let r = routesDict.object(key)
+            let peers = r["peers"] != nil ? Int(r.number("peers")) : fallbackPeers
+            return RouteSnapshot(
+                key: key,
+                label: label,
+                peers: max(0, peers),
+                downBps: max(0, r.number("downBps")),
+                upBps: max(0, r.number("upBps")),
+                rxBytes: max(0, r.number("rxBytes")),
+                txBytes: max(0, r.number("txBytes"))
+            )
+        }
+        let lan = makeRoute("lan", label: "Home network", fallbackPeers: Int(status.number("lanPeers")))
+        let internet = makeRoute("public", label: "Internet", fallbackPeers: Int(status.number("peers")))
+        let priv = makeRoute("private", label: "Private route")
+        let rx = max(0, status.number("rxBytes"))
+        let tx = max(0, status.number("txBytes"))
+        let cached = max(0, status.number("cachedBytes"))
+        let rawMax = status.number("cacheMaxBytes")
+        let cacheMax = rawMax > 0 ? rawMax : Double(max(1, settings.cacheMaxGb)) * 1024.0 * 1024.0 * 1024.0
+        let rec = status.object("reciprocity")
+        let ratio = rec["ratio"] != nil ? max(0, rec.number("ratio")) : (rx > 0 ? tx / rx : 0)
+        return NetworkSnapshot(
+            lan: lan,
+            internet: internet,
+            privateRoute: priv,
+            downBps: max(0, status.number("downBps")),
+            upBps: max(0, status.number("upBps")),
+            rxBytes: rx,
+            txBytes: tx,
+            cachedBytes: cached,
+            cacheMaxBytes: cacheMax,
+            reciprocityRatio: ratio
+        )
+    }
+}
+
 enum NetworkVizMode: String, CaseIterable, Identifiable {
     case globe = "Globe", swarm = "Swarm", flow = "Flow"
     var id: String { rawValue }
@@ -41,15 +108,14 @@ struct NetworkView: View {
     @State private var vizClock = NetworkVizClock()
 
     private let routeColors: [Color] = [PTColor.ok, PTColor.brandHover, PTColor.warn]
-    private var snap: NetworkSnapshot { model.networkSnapshot }
     private var isWideLayout: Bool { sizeClass == .regular }
 
-    private var sceneCaption: String {
+    private func sceneCaption(_ snap: NetworkSnapshot) -> String {
         if snap.totalPeers == 0 { return "No peers now. Your library still plays from this device." }
         return mode == .flow ? "Width is speed." : "Connections, not locations"
     }
 
-    private var reciprocitySentence: String {
+    private func reciprocitySentence(_ snap: NetworkSnapshot) -> String {
         let rx = snap.rxBytes, tx = snap.txBytes, ratio = snap.reciprocityRatio
         if rx + tx <= 0 { return "Nothing moved yet." }
         if ratio >= 1.0 { return "You gave more than you took. Thank you." }
@@ -58,6 +124,7 @@ struct NetworkView: View {
     }
 
     var body: some View {
+        let snap = model.networkSnapshot
         let modes = NetworkVizMode.allCases
         VStack(alignment: .leading, spacing: 14) {
             PTGlidingSegmentedRail(labels: modes.map(\.rawValue), selectedIndex: modes.firstIndex(of: mode) ?? 0, height: 38, subtle: true) {
@@ -67,17 +134,17 @@ struct NetworkView: View {
 
             if isWideLayout {
                 HStack(alignment: .top, spacing: 16) {
-                    sceneCard.frame(maxWidth: .infinity)
-                    VStack(spacing: 12) { ratePairCard; reciprocityCard; routesCard }.frame(minWidth: 280, maxWidth: 360)
+                    sceneCard(snap).frame(maxWidth: .infinity)
+                    VStack(spacing: 12) { ratePairCard(snap); reciprocityCard(snap); routesCard(snap) }.frame(minWidth: 280, maxWidth: 360)
                 }
             } else {
-                sceneCard; ratePairCard; reciprocityCard; routesCard
+                sceneCard(snap); ratePairCard(snap); reciprocityCard(snap); routesCard(snap)
             }
         }
     }
 
-    private var sceneCard: some View {
-        let snapshot = snap, routes = snapshot.routes
+    private func sceneCard(_ snapshot: NetworkSnapshot) -> some View {
+        let routes = snapshot.routes
         let a11ySummary = snapshot.totalPeers == 0
             ? "No peers connected"
             : "\(plural(snapshot.totalPeers, "peer", "peers")): " + routes.map { "\($0.peers) on \($0.label.lowercased())" }.joined(separator: ", ")
@@ -117,7 +184,7 @@ struct NetworkView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).allowsHitTesting(false)
             }
 
-            Text(sceneCaption).font(.caption.weight(.semibold)).foregroundStyle(PTColor.dim).multilineTextAlignment(.center)
+            Text(sceneCaption(snapshot)).font(.caption.weight(.semibold)).foregroundStyle(PTColor.dim).multilineTextAlignment(.center)
                 .padding(.horizontal, 14).padding(.bottom, 12)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom).allowsHitTesting(false)
         }
@@ -125,7 +192,7 @@ struct NetworkView: View {
         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
     }
 
-    private var ratePairCard: some View {
+    private func ratePairCard(_ snap: NetworkSnapshot) -> some View {
         HStack(spacing: 12) {
             rateColumn(title: "Receiving", rate: rateText(snap.downBps), samples: model.downBpsHistory, color: PTColor.ok)
             Rectangle().fill(PTColor.divider).frame(width: 1)
@@ -143,13 +210,13 @@ struct NetworkView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var reciprocityCard: some View {
+    private func reciprocityCard(_ snap: NetworkSnapshot) -> some View {
         let rx = snap.rxBytes, tx = snap.txBytes, total = rx + tx
         let shareFrac = total > 0 ? min(1, max(0, tx / total)) : 0
         let recvFrac = total > 0 ? max(0, 1 - shareFrac) : 0
 
         return VStack(alignment: .leading, spacing: 8) {
-            Text(reciprocitySentence).font(.subheadline.weight(.medium)).foregroundStyle(PTColor.ink)
+            Text(reciprocitySentence(snap)).font(.subheadline.weight(.medium)).foregroundStyle(PTColor.ink)
             GeometryReader { geo in
                 HStack(spacing: 2) {
                     if shareFrac > 0 { Capsule().fill(PTColor.brand).frame(width: max(4, geo.size.width * shareFrac - 1)) }
@@ -167,7 +234,7 @@ struct NetworkView: View {
         .padding(12).ptCard()
     }
 
-    private var routesCard: some View {
+    private func routesCard(_ snap: NetworkSnapshot) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Routes").font(.caption.weight(.semibold)).foregroundStyle(PTColor.dim).textCase(.uppercase)
             ForEach(Array(snap.routes.enumerated()), id: \.element.key) { idx, route in

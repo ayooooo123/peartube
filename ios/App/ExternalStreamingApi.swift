@@ -1,8 +1,5 @@
 import Foundation
 
-// Wire DTOs and enums live in GeneratedExternalDtos.swift (generated from spec/external-dto.json).
-// This file holds PearTube-specific entry/URL resolution extensions and LoopbackApi bindings.
-
 extension ExternalMediaEntryPayload {
     func toMediaEntry(resolveURL: (String) -> String) -> MediaEntry {
         MediaEntry(
@@ -150,8 +147,6 @@ extension ExternalPlayResult: Decodable {
     }
 }
 
-// MARK: - Active External Playback & Sheet Target State
-
 struct ActiveExternalPlayback: Equatable {
     var token, id, title: String
     var year: Int?
@@ -172,8 +167,6 @@ struct ExternalSourcesRequest: Identifiable, Hashable {
         return [lead, (imdbId?.isEmpty == false ? imdbId : nil)].compactMap { $0 }.joined(separator: " · ")
     }
 }
-
-// MARK: - LoopbackApi External Streaming & Catalog Bindings
 
 extension LoopbackApi {
     func getExternalConfig() async throws -> ExternalStreamingConfig {
@@ -255,5 +248,14 @@ extension LoopbackApi {
         var queryItems: [URLQueryItem] = []
         if let type, !type.isEmpty { queryItems.append(URLQueryItem(name: "type", value: type)) }
         return try await getJSON("v1/catalog/title", queryItems: queryItems, percentEncodedTail: percentEncodePathSegment(imdbId), timeout: 20)
+    }
+}
+
+extension MediaEntry {
+    var externalIMDbId: String? {
+        let parts = mediaID.split(separator: ":")
+        guard parts.count >= 2, parts[0].lowercased() == "imdb" else { return nil }
+        let id = parts[1].lowercased()
+        return id.hasPrefix("tt") ? id : nil
     }
 }

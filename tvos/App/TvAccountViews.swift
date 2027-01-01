@@ -1,6 +1,5 @@
 import SwiftUI
 
-/// Account and Providers sit side by side behind the account icon.
 private struct TvAccountTabs: View {
     let model: TvAppModel
 

@@ -339,7 +339,7 @@ internal fun QuickPicksPagerSection(
 
         if (loading && tracks.isEmpty()) {
             InlineLoadingRow(
-                label = "Loading quick picks…",
+                text = "Loading quick picks…",
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
             )
         } else {

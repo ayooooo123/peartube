@@ -28,15 +28,26 @@ import com.peartube.shared.DiscoverAccountKeyLogic
 import com.peartube.shared.MediaOpenReq
 import com.peartube.shared.RecentWatchEntry
 import com.peartube.shared.RecentWatchStoreLogic
+import com.peartube.shared.RetryStepOutcome
 import com.peartube.shared.SealedFile
 import com.peartube.shared.SealedFurthestStore
 import com.peartube.shared.SealedPersonalBlob
 import com.peartube.shared.SealedSnapshot
+import com.peartube.shared.SharedExternalConfigActions
+import com.peartube.shared.SharedExternalVideoController
+import com.peartube.shared.SharedPairingActions
+import com.peartube.shared.SharedShelfWaveLoader
+import com.peartube.shared.SharedVideoQueueLogic
 import com.peartube.shared.SimilarTitlesLogic
 import com.peartube.shared.WorkerException
 import com.peartube.shared.formatBytes
 import com.peartube.shared.isP2PMediaTarget
 import com.peartube.shared.isPlayableEntryTarget
+import com.peartube.shared.prepareExternalPlayLaunch
+import com.peartube.shared.runStreamRecoveryCascade
+import com.peartube.shared.saveExternalCandidateToTarget
+import com.peartube.shared.syncFollowedCreatorToAccount
+import com.peartube.shared.syncUnfollowedCreatorToAccount
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -370,455 +381,31 @@ data class ActiveVideo(
     val playbackId: Long = 0L,
 )
 
-data class VideoQueueItem(
-    val entry: Entry? = null,
-    val id: String = "",
-    val imdbId: String = "",
-    val mediaType: String = "movie",
-    val title: String,
-    val subtitle: String = "",
-    val year: Int? = null,
-    val season: Int? = null,
-    val episode: Int? = null,
-    val posterUrl: String = "",
-    val discoverUrl: String = "",
-    val discoverSource: String = "",
-    val discoverCreator: String = "",
-    val discoverThumbnail: String = "",
-) {
-    val isDiscoverVideo: Boolean get() = discoverUrl.isNotBlank()
-    val isExternal: Boolean get() = entry == null || entry.sourceKind == "external"
-    val episodeCode: String?
-        get() = if (season != null && episode != null) "S%02dE%02d".format(Locale.ROOT, season, episode) else null
-    val queueKey: String
-        get() = discoverUrl.takeIf { it.isNotBlank() }?.let { "discover:${normalizeDiscoverUrlKey(it)}" }
-            ?: entry?.key?.takeIf { it.isNotBlank() }
-            ?: id.takeIf { it.isNotBlank() }
-            ?: "${imdbId.ifBlank { mediaType }}:${season ?: 0}:${episode ?: 0}:$title"
-
-    companion object {
-        fun fromEntry(
-            entry: Entry,
-            showTitle: String = "",
-            subtitle: String = "",
-            imdbId: String = "",
-            posterUrl: String = "",
-        ): VideoQueueItem {
-            val resolvedImdb = imdbId.ifBlank { extractImdbId(entry.id).orEmpty() }
-            val mediaType = when {
-                entry.isEpisode -> "series"
-                entry.id.startsWith("clip:", ignoreCase = true) -> "clip"
-                else -> "movie"
-            }
-            val displayTitle = when {
-                entry.isEpisode && showTitle.isNotBlank() -> "$showTitle · ${entry.episodeLabel}"
-                entry.isEpisode && entry.baseTitle.isNotBlank() && !entry.baseTitle.contains(entry.episodeLabel, ignoreCase = true) ->
-                    "${entry.baseTitle} · ${entry.episodeLabel}"
-                else -> entry.title.ifBlank { showTitle.ifBlank { entry.id } }
-            }
-            val displaySubtitle = subtitle.ifBlank {
-                when {
-                    entry.isEpisode -> entry.episodeLabel
-                    !entry.year.isNullOrBlank() -> entry.year
-                    else -> if (entry.sourceKind == "external") "External" else "Library"
-                }
-            }
-            val resolvedPoster = posterUrl.ifBlank {
-                imdbPosterUrl(resolvedImdb.takeIf { it.isNotBlank() }).orEmpty()
-            }
-            return VideoQueueItem(
-                entry = entry,
-                id = entry.id,
-                imdbId = resolvedImdb,
-                mediaType = mediaType,
-                title = displayTitle,
-                subtitle = displaySubtitle,
-                year = entry.year?.take(4)?.toIntOrNull(),
-                season = entry.season,
-                episode = entry.episode,
-                posterUrl = resolvedPoster,
-            )
-        }
-
-        fun fromCatalogEpisode(
-            imdbId: String,
-            showTitle: String,
-            year: Int?,
-            ep: CatalogEpisode,
-            posterUrl: String = "",
-        ): VideoQueueItem {
-            val code = ep.codeLabel
-            val epId = ep.id.ifBlank { "imdb:$imdbId:s%02de%02d".format(Locale.ROOT, ep.season, ep.episode) }
-            val epSubtitle = ep.title.takeIf {
-                it.isNotBlank() && !it.equals(code, ignoreCase = true) && !it.equals("Episode ${ep.episode}", ignoreCase = true)
-            }.orEmpty()
-            return VideoQueueItem(
-                entry = null,
-                id = epId,
-                imdbId = imdbId,
-                mediaType = "series",
-                title = "$showTitle · $code",
-                subtitle = epSubtitle.ifBlank { code },
-                year = year,
-                season = ep.season,
-                episode = ep.episode,
-                posterUrl = ep.thumbnail.ifBlank { posterUrl },
-            )
-        }
-
-        fun fromCatalogMovie(
-            imdbId: String,
-            title: String,
-            year: Int? = null,
-            posterUrl: String = "",
-        ): VideoQueueItem = VideoQueueItem(
-            entry = null,
-            id = if (imdbId.isNotBlank()) "imdb:$imdbId" else "",
-            imdbId = imdbId,
-            mediaType = "movie",
-            title = title,
-            subtitle = listOfNotNull(year?.takeIf { it > 0 }?.toString(), "Movie").joinToString(" · "),
-            year = year,
-            posterUrl = posterUrl,
-        )
-
-        fun fromDiscoverWatch(watch: DiscoverWatchResult): VideoQueueItem {
-            val sourceLabel = watch.source.trim().replaceFirstChar { it.uppercaseChar() }.ifBlank { "Video" }
-            val sub = listOfNotNull(
-                watch.creator.displayName.takeIf { it.isNotBlank() },
-                sourceLabel,
-            ).joinToString(" · ")
-            return VideoQueueItem(
-                entry = null,
-                id = watch.acquireId.ifBlank { watch.id }.ifBlank { watch.webpageUrl },
-                mediaType = "video",
-                title = watch.title.ifBlank { "Video" },
-                subtitle = sub,
-                posterUrl = watch.thumbnail,
-                discoverUrl = watch.webpageUrl.trim(),
-                discoverSource = watch.source.trim().lowercase(Locale.ROOT),
-                discoverCreator = watch.creator.displayName,
-                discoverThumbnail = watch.thumbnail,
-            )
-        }
-
-        fun fromDiscoverItem(item: DiscoverItem): VideoQueueItem {
-            val sourceLabel = item.source.trim().replaceFirstChar { it.uppercaseChar() }.ifBlank { "Video" }
-            val sub = listOfNotNull(
-                item.creatorName.takeIf { it.isNotBlank() },
-                sourceLabel,
-            ).joinToString(" · ")
-            return VideoQueueItem(
-                entry = null,
-                id = item.acquireId.ifBlank { item.id }.ifBlank { item.url },
-                mediaType = "video",
-                title = item.title.ifBlank { item.url },
-                subtitle = sub,
-                posterUrl = item.thumbnail,
-                discoverUrl = item.url.trim(),
-                discoverSource = item.source.trim().lowercase(Locale.ROOT),
-                discoverCreator = item.creatorName,
-                discoverThumbnail = item.thumbnail,
-            )
-        }
-    }
-}
-
-data class VideoQueueState(
-    val items: List<VideoQueueItem> = emptyList(),
-    val currentIndex: Int = -1,
-    val shuffleMode: Boolean = false,
-    val sourceLabel: String = "",
-) {
-    val currentItem: VideoQueueItem? get() = items.getOrNull(currentIndex)
-    val nextItem: VideoQueueItem? get() = if (currentIndex >= 0) items.getOrNull(currentIndex + 1) else null
-    val hasNext: Boolean get() = currentIndex >= 0 && currentIndex + 1 < items.size
-    val upcomingItems: List<VideoQueueItem>
-        get() = if (currentIndex >= 0 && currentIndex + 1 < items.size) {
-            items.subList(currentIndex + 1, items.size)
-        } else {
-            emptyList()
-        }
-    val upNextCount: Int get() = if (currentIndex >= 0) (items.size - currentIndex - 1).coerceAtLeast(0) else 0
-    val hasQueue: Boolean get() = items.isNotEmpty() && currentIndex in items.indices
-}
+typealias VideoQueueItem = com.peartube.shared.VideoQueueItem
+typealias VideoQueueState = com.peartube.shared.VideoQueueState
 
 internal object VideoQueueLogic {
-    fun start(
-        items: List<VideoQueueItem>,
-        startIndex: Int = 0,
-        shuffle: Boolean = false,
-        label: String = "",
-        random: Random = Random.Default,
-    ): VideoQueueState {
-        if (items.isEmpty()) return VideoQueueState()
-        val ordered = if (shuffle) {
-            if (startIndex in items.indices && startIndex > 0) {
-                val chosen = items[startIndex]
-                val rest = items.filterIndexed { idx, _ -> idx != startIndex }.shuffled(random)
-                listOf(chosen) + rest
-            } else {
-                items.shuffled(random)
-            }
-        } else {
-            items
-        }
-        val idx = if (shuffle) 0 else startIndex.coerceIn(0, ordered.lastIndex)
-        return VideoQueueState(
-            items = ordered,
-            currentIndex = idx,
-            shuffleMode = shuffle,
-            sourceLabel = label,
-        )
-    }
-
-    fun enqueue(
-        state: VideoQueueState,
-        item: VideoQueueItem,
-        playNext: Boolean = false,
-        activePlayingItem: VideoQueueItem? = null,
-    ): Pair<VideoQueueState, Boolean> {
-        if (state.hasQueue) {
-            val nextItems = state.items.toMutableList()
-            if (playNext) {
-                nextItems.add((state.currentIndex + 1).coerceAtMost(nextItems.size), item)
-            } else {
-                nextItems.add(item)
-            }
-            return state.copy(items = nextItems) to false
-        }
-        if (activePlayingItem != null) {
-            return VideoQueueState(
-                items = listOf(activePlayingItem, item),
-                currentIndex = 0,
-                shuffleMode = false,
-                sourceLabel = activePlayingItem.title,
-            ) to false
-        }
-        return VideoQueueState(
-            items = listOf(item),
-            currentIndex = 0,
-            shuffleMode = false,
-            sourceLabel = item.title,
-        ) to true
-    }
-
-    fun advance(state: VideoQueueState): VideoQueueState? {
-        if (!state.hasNext) return null
-        return state.copy(currentIndex = state.currentIndex + 1)
-    }
-
-    fun jump(state: VideoQueueState, index: Int): VideoQueueState? {
-        if (index !in state.items.indices) return null
-        return state.copy(currentIndex = index)
-    }
-
-    fun remove(state: VideoQueueState, index: Int): VideoQueueState {
-        if (index !in state.items.indices || index == state.currentIndex) return state
-        val nextItems = state.items.toMutableList().apply { removeAt(index) }
-        val nextCurrent = if (index < state.currentIndex) state.currentIndex - 1 else state.currentIndex
-        return state.copy(items = nextItems, currentIndex = nextCurrent)
-    }
-
-    fun shuffleUpcoming(
-        state: VideoQueueState,
-        random: Random = Random.Default,
-    ): VideoQueueState {
-        if (!state.hasQueue || state.upNextCount <= 1) return state
-        val head = state.items.take(state.currentIndex + 1)
-        val tail = state.items.drop(state.currentIndex + 1).shuffled(random)
-        return state.copy(items = head + tail, shuffleMode = true)
-    }
-
-    fun clearUpcoming(state: VideoQueueState): VideoQueueState {
-        if (!state.hasQueue) return VideoQueueState()
-        return state.copy(items = state.items.take(state.currentIndex + 1))
-    }
-
-    fun buildDiscoverQueue(
-        watch: DiscoverWatchResult,
-        watchedUrls: Set<String>,
-        maxItems: Int = 20,
-    ): VideoQueueState {
-        val related = buildRelatedDiscoverQueueItems(
-            related = watch.related,
-            currentUrl = watch.webpageUrl,
-            watchedUrls = watchedUrls,
-            maxItems = maxItems,
-        )
-        if (related.isEmpty()) return VideoQueueState()
-        val items = listOf(VideoQueueItem.fromDiscoverWatch(watch)) + related.map(VideoQueueItem::fromDiscoverItem)
-        val label = watch.creator.displayName.ifBlank {
-            watch.source.trim().replaceFirstChar { it.uppercaseChar() }.ifBlank { "Up Next" }
-        }
-        return start(items = items, startIndex = 0, shuffle = false, label = label)
-    }
-
-    fun appendDiscoverRelated(
-        state: VideoQueueState,
-        watch: DiscoverWatchResult,
-        watchedUrls: Set<String>,
-        maxTotal: Int = 50,
-    ): VideoQueueState {
-        if (!state.hasQueue) return buildDiscoverQueue(watch, watchedUrls)
-        val remainingBudget = (maxTotal - state.items.size).coerceAtLeast(0)
-        if (remainingBudget <= 0) return state
-        val existingUrls = state.items.mapNotNull { it.discoverUrl.takeIf { u -> u.isNotBlank() } }.toSet()
-        val additions = buildRelatedDiscoverQueueItems(
-            related = watch.related,
-            currentUrl = watch.webpageUrl,
-            watchedUrls = watchedUrls,
-            existingUrls = existingUrls,
-            maxItems = remainingBudget,
-        )
-        if (additions.isEmpty()) return state
-        return state.copy(items = state.items + additions.map(VideoQueueItem::fromDiscoverItem))
-    }
-
-    fun buildLibrarySeriesQueue(
-        tile: LibraryTile,
-        startSeason: Int? = null,
-    ): List<VideoQueueItem> {
-        val playable = tile.items
-            .map { it.entry }
-            .filter { isPlayableEntryTarget(it.key, it.streamUrl, it.locked, it.sourceKind) }
-            .distinctBy { it.key }
-        val regular = playable.filter { (it.season ?: 1) > 0 }
-        val pool = if ((startSeason == null || startSeason > 0) && regular.isNotEmpty()) regular else playable
-        val sorted = pool.sortedWith(
-            compareBy<Entry>(
-                { it.season ?: Int.MAX_VALUE },
-                { it.episode ?: Int.MAX_VALUE },
-                { it.title.lowercase(Locale.ROOT) },
-            ),
-        )
-        val imdb = tile.imdb.orEmpty()
-        return sorted.map { ep ->
-            VideoQueueItem.fromEntry(
-                entry = ep,
-                showTitle = tile.title,
-                imdbId = imdb,
-            )
-        }
-    }
-
-    fun mergeSeriesQueueWithCatalog(
-        imdbId: String,
-        showTitle: String,
-        year: Int?,
-        posterUrl: String,
-        catalogEpisodes: List<CatalogEpisode>,
-        localTile: LibraryTile?,
-        startSeason: Int? = null,
-    ): List<VideoQueueItem> {
-        val localBySe = localTile?.items
-            ?.map { it.entry }
-            ?.filter { isPlayableEntryTarget(it.key, it.streamUrl, it.locked, it.sourceKind) && it.season != null && it.episode != null }
-            ?.associateBy { (it.season ?: -1) to (it.episode ?: -1) }
-            .orEmpty()
-        val regular = catalogEpisodes.filter { it.season > 0 }
-        val pool = if ((startSeason == null || startSeason > 0) && regular.isNotEmpty()) regular else catalogEpisodes
-        val sorted = pool.sortedWith(compareBy({ it.season }, { it.episode }))
-        return sorted.map { ep ->
-            val localMatch = localBySe[ep.season to ep.episode]
-            if (localMatch != null) {
-                VideoQueueItem.fromEntry(
-                    entry = localMatch,
-                    showTitle = showTitle,
-                    subtitle = ep.title.takeIf { it.isNotBlank() } ?: ep.codeLabel,
-                    imdbId = imdbId,
-                    posterUrl = ep.thumbnail.ifBlank { posterUrl },
-                )
-            } else {
-                VideoQueueItem.fromCatalogEpisode(
-                    imdbId = imdbId,
-                    showTitle = showTitle,
-                    year = year,
-                    ep = ep,
-                    posterUrl = posterUrl,
-                )
-            }
-        }
-    }
-
-    private val seasonEpisodePattern = Regex("""(?i)\bS(\d{1,2})\s*E(\d{1,3})\b|\b(\d{1,2})x(\d{1,3})\b""")
-    private val trailingEpisodeSuffix = Regex("""(?i)\s*(?:[·\-]\s*)?(?:S\d{1,2}\s*E\d{1,3}|\d{1,2}x\d{1,3})\b.*$""")
-
-    fun parseSeasonEpisodeFromTitle(text: String): Pair<Int, Int>? {
-        val m = seasonEpisodePattern.find(text) ?: return null
-        val s = (m.groupValues[1].ifEmpty { m.groupValues[3] }).toIntOrNull() ?: return null
-        val e = (m.groupValues[2].ifEmpty { m.groupValues[4] }).toIntOrNull() ?: return null
-        if (s < 0 || e <= 0) return null
-        return s to e
-    }
-
-    fun stripEpisodeSuffix(title: String): String =
-        title.replace(trailingEpisodeSuffix, "").trim().ifBlank { title.trim() }
-
-    fun buildFallbackNextEpisodeQueue(
-        imdbId: String,
-        showTitle: String,
-        year: Int? = null,
-        season: Int,
-        episode: Int,
-        currentEntry: Entry? = null,
-        localTile: LibraryTile? = null,
-    ): List<VideoQueueItem> {
-        if (season < 0 || episode <= 0) return emptyList()
-        val cleanImdb = imdbId.trim().removePrefix("imdb:").substringBefore(':').trim()
-            .takeIf { it.startsWith("tt", ignoreCase = true) }.orEmpty()
-        val cleanShow = stripEpisodeSuffix(showTitle).ifBlank { cleanImdb }
-        val nextEpNum = episode + 1
-        val curCode = "S%02dE%02d".format(Locale.ROOT, season, episode)
-        val nextCode = "S%02dE%02d".format(Locale.ROOT, season, nextEpNum)
-        val localNext = localTile?.items
-            ?.map { it.entry }
-            ?.firstOrNull { isPlayableEntryTarget(it.key, it.streamUrl, it.locked, it.sourceKind) && it.season == season && it.episode == nextEpNum }
-        if (cleanImdb.isEmpty() && localNext == null && cleanShow.isBlank()) return emptyList()
-        val curItem = if (currentEntry != null && currentEntry.local && isPlayableEntryTarget(currentEntry.key, currentEntry.streamUrl, currentEntry.locked, currentEntry.sourceKind)) {
-            VideoQueueItem.fromEntry(
-                entry = currentEntry,
-                showTitle = cleanShow,
-                subtitle = "$curCode · Library",
-                imdbId = cleanImdb,
-            )
-        } else {
-            val curId = if (cleanImdb.isNotEmpty()) "imdb:$cleanImdb:s%02de%02d".format(Locale.ROOT, season, episode) else ""
-            VideoQueueItem(
-                entry = null,
-                id = curId,
-                imdbId = cleanImdb,
-                mediaType = "series",
-                title = "$cleanShow · $curCode",
-                subtitle = curCode,
-                year = year,
-                season = season,
-                episode = episode,
-            )
-        }
-        val nextItem = if (localNext != null) {
-            VideoQueueItem.fromEntry(
-                entry = localNext,
-                showTitle = cleanShow,
-                subtitle = "$nextCode · Library",
-                imdbId = cleanImdb,
-            )
-        } else {
-            val nextId = if (cleanImdb.isNotEmpty()) "imdb:$cleanImdb:s%02de%02d".format(Locale.ROOT, season, nextEpNum) else ""
-            VideoQueueItem(
-                entry = null,
-                id = nextId,
-                imdbId = cleanImdb,
-                mediaType = "series",
-                title = "$cleanShow · $nextCode",
-                subtitle = nextCode,
-                year = year,
-                season = season,
-                episode = nextEpNum,
-            )
-        }
-        return listOf(curItem, nextItem)
-    }
+    fun start(items: List<VideoQueueItem>, startIndex: Int = 0, shuffle: Boolean = false, label: String = "", random: Random = Random.Default) =
+        SharedVideoQueueLogic.start(items, startIndex, shuffle, label, random)
+    fun enqueue(state: VideoQueueState, item: VideoQueueItem, playNext: Boolean = false, activePlayingItem: VideoQueueItem? = null) =
+        SharedVideoQueueLogic.enqueue(state, item, playNext, activePlayingItem, startWhenIdle = true)
+    fun advance(state: VideoQueueState) = SharedVideoQueueLogic.advanceOrNull(state)
+    fun jump(state: VideoQueueState, index: Int) = SharedVideoQueueLogic.jumpOrNull(state, index)
+    fun remove(state: VideoQueueState, index: Int) = SharedVideoQueueLogic.remove(state, index)
+    fun shuffleUpcoming(state: VideoQueueState, random: Random = Random.Default) = SharedVideoQueueLogic.shuffleUpcoming(state, random)
+    fun clearUpcoming(state: VideoQueueState) = SharedVideoQueueLogic.clearUpcoming(state, resetShuffle = false)
+    fun buildDiscoverQueue(watch: DiscoverWatchResult, watchedUrls: Set<String>, maxItems: Int = 20) =
+        SharedVideoQueueLogic.buildDiscoverQueue(watch, watchedUrls, maxItems)
+    fun appendDiscoverRelated(state: VideoQueueState, watch: DiscoverWatchResult, watchedUrls: Set<String>, maxTotal: Int = 50) =
+        SharedVideoQueueLogic.appendDiscoverRelated(state, watch, watchedUrls, maxTotal)
+    fun buildLibrarySeriesQueue(tile: LibraryTile, startSeason: Int? = null) =
+        SharedVideoQueueLogic.buildLibrarySeriesQueue(tile, startSeason, tvStyle = false)
+    fun mergeSeriesQueueWithCatalog(imdbId: String, showTitle: String, year: Int?, posterUrl: String, catalogEpisodes: List<CatalogEpisode>, localTile: LibraryTile?, startSeason: Int? = null) =
+        SharedVideoQueueLogic.buildCatalogSeriesQueue(imdbId, showTitle, year, catalogEpisodes, localTile, startSeason, posterUrl)
+    fun parseSeasonEpisodeFromTitle(text: String) = SharedVideoQueueLogic.parseSeasonEpisodeFromTitle(text)
+    fun stripEpisodeSuffix(title: String) = SharedVideoQueueLogic.stripEpisodeSuffix(title)
+    fun buildFallbackNextEpisodeQueue(imdbId: String, showTitle: String, year: Int? = null, season: Int, episode: Int, currentEntry: Entry? = null, localTile: LibraryTile? = null) =
+        SharedVideoQueueLogic.buildFallbackNextEpisodeQueue(imdbId, showTitle, year, season, episode, currentEntry, localTile)
 }
 
 /**
@@ -970,35 +557,8 @@ data class SoulseekSearchState(
     val error: String? = null,
 )
 
-data class ExternalSourcesTarget(
-    val id: String = "",
-    val imdbId: String = "",
-    val type: String = "movie",
-    val title: String = "",
-    val year: Int? = null,
-    val season: Int? = null,
-    val episode: Int? = null,
-    val query: String = "",
-) {
-    val displayTitle: String
-        get() = buildString {
-            append(title.ifBlank { imdbId.ifBlank { id.ifBlank { "Sources" } } })
-            if (season != null && episode != null) {
-                append(" · S%02dE%02d".format(Locale.ROOT, season, episode))
-            } else if (year != null && year > 0 && !title.contains(year.toString())) {
-                append(" ($year)")
-            }
-        }
-}
-
-data class ExternalSearchState(
-    val target: ExternalSourcesTarget? = null,
-    val busy: Boolean = false,
-    val resolvingCandidateId: String? = null,
-    val savingCandidateId: String? = null,
-    val result: ExternalSearchResult? = null,
-    val error: String? = null,
-)
+typealias ExternalSourcesTarget = com.peartube.shared.ExternalSourcesTarget
+typealias ExternalSearchState = com.peartube.shared.ExternalSearchState
 
 data class UnifiedExternalSearchState(
     val query: String = "",
@@ -1009,62 +569,9 @@ data class UnifiedExternalSearchState(
     val error: String? = null,
 )
 
-data class ActiveExternalPlayback(
-    val token: String,
-    val id: String,
-    val title: String,
-    val year: Int? = null,
-    val provider: String = "",
-    val canSaveToPearTube: Boolean = false,
-    val homeRelayConfigured: Boolean = false,
-    val saved: Boolean = false,
-    val savedTarget: String? = null,
-    val imdbId: String = "",
-    val mediaType: String = "movie",
-    val season: Int? = null,
-    val episode: Int? = null,
-    val currentCandidateId: String = "",
-    val currentSizeBytes: Long = 0L,
-    val fallbackCandidates: List<ExternalCandidate> = emptyList(),
-    val triedCandidateIds: Set<String> = emptySet(),
-    val searchedForFallbacks: Boolean = false,
-    val retryAttempt: Int = 0,
-    val fallbackAttempt: Int = 0,
-    val discoverUrl: String = "",
-    val discoverSource: String = "",
-    val discoverCreatorName: String = "",
-    val qualityVariants: List<Pair<VideoQualityOption, Entry>> = emptyList(),
-    val selectedQualityId: String = "",
-    val discoverChapters: List<VideoChapter> = emptyList(),
-    val discoverStoryboard: VideoStoryboard? = null,
-    /** Timed caption tracks of a Discover video, with URLs the app can open; empty in a privacy mode. */
-    val discoverCaptions: List<VideoSubtitleTrack> = emptyList(),
-    /** The watch result that opened a Discover video. The save state of that video decides [saved]. */
-    val discoverWatch: DiscoverWatchResult? = null,
-) {
-    val isDiscoverVideo: Boolean
-        get() = discoverUrl.isNotBlank()
-    val hasSearchTarget: Boolean
-        get() = !isDiscoverVideo && (id.isNotBlank() || imdbId.isNotBlank() || title.isNotBlank())
-}
-
-data class VideoRecoveryState(
-    val active: Boolean = false,
-    val statusText: String = "",
-    val exhausted: Boolean = false,
-)
-
-data class CatalogSearchState(
-    val query: String = "",
-    val busy: Boolean = false,
-    val movies: List<CatalogBrowseItem> = emptyList(),
-    val series: List<CatalogBrowseItem> = emptyList(),
-    val error: String? = null,
-    val note: String? = null,
-) {
-    val totalCount: Int get() = movies.size + series.size
-    val allItems: List<CatalogBrowseItem> get() = movies + series
-}
+typealias ActiveExternalPlayback = com.peartube.shared.ActiveExternalPlayback
+typealias VideoRecoveryState = com.peartube.shared.VideoRecoveryState
+typealias CatalogSearchState = com.peartube.shared.CatalogSearchState
 
 data class CatalogShelfBrowseState(
     val shelfId: String = "",
@@ -1412,25 +919,26 @@ class AppModel(private val app: Application) {
     val featuredCreatorsLoading = MutableStateFlow(false)
 
     // Grayjay-style External Video Watch & Creator Channel (/v1/discover/watch, /v1/discover/channel)
-    private val _externalVideoWatch = MutableStateFlow<DiscoverWatchResult?>(null)
-    val externalVideoWatch: StateFlow<DiscoverWatchResult?> = _externalVideoWatch.asStateFlow()
-    private val _externalVideoLoading = MutableStateFlow(false)
-    val externalVideoLoading: StateFlow<Boolean> = _externalVideoLoading.asStateFlow()
-    private val _externalVideoError = MutableStateFlow<String?>(null)
-    val externalVideoError: StateFlow<String?> = _externalVideoError.asStateFlow()
-    private val _externalVideoQuality = MutableStateFlow<String?>(null)
-    val externalVideoQuality: StateFlow<String?> = _externalVideoQuality.asStateFlow()
+    private val externalVideoController = SharedExternalVideoController(
+        scope = scope,
+        loopbackApi = loopbackApi,
+        onWatchLoaded = { syncExternalFollowState(discoverCreators.value) },
+        onChannelLoaded = { syncExternalFollowState(discoverCreators.value) },
+    )
+    private val _externalVideoWatch = externalVideoController.watchFlow
+    val externalVideoWatch: StateFlow<DiscoverWatchResult?> = externalVideoController.watch
+    val externalVideoLoading: StateFlow<Boolean> = externalVideoController.loading
+    val externalVideoError: StateFlow<String?> = externalVideoController.error
+    private val _externalVideoQuality = externalVideoController.qualityFlow
+    val externalVideoQuality: StateFlow<String?> = externalVideoController.quality
 
-    private val _creatorChannel = MutableStateFlow<DiscoverChannelResult?>(null)
-    val creatorChannel: StateFlow<DiscoverChannelResult?> = _creatorChannel.asStateFlow()
-    private val _creatorChannelLoading = MutableStateFlow(false)
-    val creatorChannelLoading: StateFlow<Boolean> = _creatorChannelLoading.asStateFlow()
-    private val _creatorChannelLoadingMore = MutableStateFlow(false)
-    val creatorChannelLoadingMore: StateFlow<Boolean> = _creatorChannelLoadingMore.asStateFlow()
-    private val _creatorChannelTab = MutableStateFlow("videos")
-    val creatorChannelTab: StateFlow<String> = _creatorChannelTab.asStateFlow()
-    private val _creatorChannelError = MutableStateFlow<String?>(null)
-    val creatorChannelError: StateFlow<String?> = _creatorChannelError.asStateFlow()
+    private val _creatorChannel = externalVideoController.channelFlow
+    val creatorChannel: StateFlow<DiscoverChannelResult?> = externalVideoController.channel
+    val creatorChannelLoading: StateFlow<Boolean> = externalVideoController.channelLoading
+    val creatorChannelLoadingMore: StateFlow<Boolean> = externalVideoController.channelLoadingMore
+    private val _creatorChannelTab = externalVideoController.channelTabFlow
+    val creatorChannelTab: StateFlow<String> = externalVideoController.channelTab
+    val creatorChannelError: StateFlow<String?> = externalVideoController.channelError
 
     private val _searchExternalVideos = MutableStateFlow<List<DiscoverItem>>(emptyList())
     val searchExternalVideos: StateFlow<List<DiscoverItem>> = _searchExternalVideos.asStateFlow()
@@ -1531,11 +1039,7 @@ class AppModel(private val app: Application) {
     private var ytmSearchSeq: Long = 0L
     private var musicDiscoverJob: Job? = null
     private var cinemaDiscoverJob: Job? = null
-    private var externalVideoWatchJob: Job? = null
-    private var creatorChannelJob: Job? = null
     private var searchExternalVideosJob: Job? = null
-    private var externalVideoRequestUrl: String = ""
-    private var creatorChannelRequestKey: String = ""
     private var searchExternalVideosQuery: String = ""
     private var radioStartJob: Job? = null
     private var radioBackgroundJob: Job? = null
@@ -2817,22 +2321,8 @@ class AppModel(private val app: Application) {
         }
     }
 
-    private fun isRealCatalogSeriesFinale(
-        queue: VideoQueueState,
-        imdbId: String,
-        season: Int,
-        episode: Int,
-    ): Boolean {
-        if (!queue.hasQueue || queue.hasNext || queue.items.size <= 2) return false
-        if (queue.items.none { it.entry == null && !it.isDiscoverVideo }) return false
-        val cur = queue.currentItem ?: return false
-        if (cur.season != season || cur.episode != episode) return false
-        val cleanImdb = imdbId.trim().removePrefix("imdb:").substringBefore(':').trim()
-        if (cleanImdb.isEmpty()) return true
-        val curImdb = cur.imdbId.trim().ifBlank { extractImdbId(cur.id).orEmpty() }
-            .removePrefix("imdb:").substringBefore(':').trim()
-        return curImdb.equals(cleanImdb, ignoreCase = true)
-    }
+    private fun isRealCatalogSeriesFinale(queue: VideoQueueState, imdbId: String, season: Int, episode: Int): Boolean =
+        SharedVideoQueueLogic.isRealCatalogSeriesFinale(queue, imdbId, season, episode)
 
     private fun seedFallbackNextEpisodeIfNeeded(
         imdbId: String,
@@ -2843,42 +2333,13 @@ class AppModel(private val app: Application) {
         currentEntry: Entry? = null,
         localTile: LibraryTile? = null,
     ) {
-        val curQueue = _videoQueue.value
-        if (curQueue.hasNext) return
-        if (isRealCatalogSeriesFinale(curQueue, imdbId, season, episode)) return
         val resolvedTile = localTile ?: currentEntry?.let { findLibrarySeriesTile(it, imdbId) }
-        if (resolvedTile != null) {
-            val libItems = VideoQueueLogic.buildLibrarySeriesQueue(resolvedTile, startSeason = season)
-            val libIdx = libItems.indexOfFirst { it.season == season && it.episode == episode }
-            if (libIdx >= 0 && libIdx + 1 < libItems.size) {
-                _videoQueue.value = VideoQueueLogic.start(
-                    items = libItems,
-                    startIndex = libIdx,
-                    shuffle = false,
-                    label = resolvedTile.title.ifBlank { showTitle },
-                )
-                prewarmNextInVideoQueue()
-                return
-            }
-        }
-        val fallback = VideoQueueLogic.buildFallbackNextEpisodeQueue(
-            imdbId = imdbId,
-            showTitle = showTitle,
-            year = year,
-            season = season,
-            episode = episode,
-            currentEntry = currentEntry,
-            localTile = resolvedTile,
-        )
-        if (fallback.size > 1) {
-            _videoQueue.value = VideoQueueLogic.start(
-                items = fallback,
-                startIndex = 0,
-                shuffle = false,
-                label = VideoQueueLogic.stripEpisodeSuffix(showTitle).ifBlank { showTitle },
-            )
-            prewarmNextInVideoQueue()
-        }
+        val next = SharedVideoQueueLogic.seedFallbackNextEpisodeState(
+            curQueue = _videoQueue.value, imdbId = imdbId, showTitle = showTitle, year = year,
+            season = season, episode = episode, currentEntry = currentEntry, localTile = resolvedTile, tvStyle = false,
+        ) ?: return
+        _videoQueue.value = next
+        prewarmNextInVideoQueue()
     }
 
     private fun populateSeriesQueueForEntry(entry: Entry) {
@@ -8976,23 +8437,7 @@ class AppModel(private val app: Application) {
                     discoverCreatorsLoaded.value = true
                     discoverFollowBusy.value = false
                     res.creator?.let { creator ->
-                        val srcName = creator.source.ifBlank { source.orEmpty().lowercase(Locale.ROOT) }.ifBlank { "web" }
-                        val cId = creator.id.ifBlank { creator.url }
-                        val accountKey = DiscoverAccountKeyLogic.canonicalKey(srcName, cId, creator.channelId)
-                        if (accountKey.isNotBlank()) {
-                            pushAccountPut(
-                                accountKey,
-                                // Without followedAt: that may be an old follow, and an unfollow since then would win.
-                                DiscoverAccountKeyLogic.buildAccountPayload(
-                                    source = srcName,
-                                    id = cId,
-                                    name = creator.name,
-                                    url = creator.url,
-                                    handle = creator.handle,
-                                    channelId = creator.channelId,
-                                ),
-                            )
-                        }
+                        syncFollowedCreatorToAccount(creator, source.orEmpty().lowercase(Locale.ROOT), ::pushAccountPut)
                     }
                     val label = res.creator?.displayName?.takeIf { it.isNotBlank() }
                         ?: name?.trim()?.takeIf { it.isNotEmpty() }
@@ -9022,15 +8467,8 @@ class AppModel(private val app: Application) {
                     discoverCreators.value = res.creators
                     discoverCreatorsLoaded.value = true
                     syncExternalFollowState(res.creators)
-                    if (existingCreator != null && existingCreator.source.isNotBlank()) {
-                        val canonKey = DiscoverAccountKeyLogic.canonicalKey(
-                            existingCreator.source,
-                            existingCreator.id,
-                            existingCreator.channelId,
-                        )
-                        if (canonKey.isNotBlank()) pushAccountDelete(canonKey)
-                        DiscoverAccountKeyLogic.legacyDoublePrefixedKey(existingCreator.source, existingCreator.id)
-                            ?.let(::pushAccountDelete)
+                    if (existingCreator != null) {
+                        syncUnfollowedCreatorToAccount(existingCreator.source, existingCreator.id, existingCreator.channelId, ::pushAccountDelete)
                     }
                     if (res.creators.isEmpty()) {
                         discoverFeed.value = DiscoverFeed()
@@ -9089,59 +8527,13 @@ class AppModel(private val app: Application) {
         source: String = "",
         quality: String = "",
         audioOnly: Boolean = false,
-    ) {
-        val cleanUrl = url.trim()
-        if (cleanUrl.isEmpty()) return
-        val cleanSource = source.trim().lowercase(Locale.ROOT)
-        externalVideoWatchJob?.cancel()
-        if (externalVideoRequestUrl != cleanUrl) {
-            _externalVideoWatch.value = null
-            _externalVideoQuality.value = null
-        }
-        externalVideoRequestUrl = cleanUrl
-        _externalVideoLoading.value = true
-        _externalVideoError.value = null
-        externalVideoWatchJob = scope.launch {
-            loopbackApi.discoverWatch(
-                url = cleanUrl,
-                source = cleanSource,
-                quality = quality,
-                audioOnly = audioOnly,
-            ).fold(
-                onSuccess = { parsed ->
-                    if (externalVideoRequestUrl != cleanUrl) return@fold
-                    _externalVideoWatch.value = parsed
-                    _externalVideoQuality.value = parsed.selectedQuality.ifBlank {
-                        parsed.qualities.firstOrNull()?.id
-                    }
-                    _externalVideoLoading.value = false
-                    _externalVideoError.value = null
-                    syncExternalFollowState(discoverCreators.value)
-                },
-                onFailure = { err ->
-                    if (externalVideoRequestUrl != cleanUrl) return@fold
-                    _externalVideoLoading.value = false
-                    _externalVideoError.value = err.message ?: "Could not load external video."
-                },
-            )
-        }
-    }
+    ) = externalVideoController.loadExternalVideo(url, source, quality, audioOnly)
 
-    fun selectExternalVideoQuality(qualityId: String) {
-        val clean = qualityId.trim()
-        if (clean.isEmpty()) return
-        _externalVideoQuality.value = clean
-    }
+    fun selectExternalVideoQuality(qualityId: String) =
+        externalVideoController.selectQuality(qualityId)
 
-    private fun resolveLoopbackStreamUrl(baseApiUrl: String, rawStreamUrl: String): String {
-        val raw = rawStreamUrl.trim()
-        if (raw.isEmpty()) return ""
-        if (raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true)) {
-            return raw
-        }
-        val path = if (raw.startsWith("/")) raw else "/$raw"
-        return "$baseApiUrl$path"
-    }
+    private fun resolveLoopbackStreamUrl(baseApiUrl: String, rawStreamUrl: String): String =
+        SharedVideoQueueLogic.resolveLoopbackStreamUrl(baseApiUrl, rawStreamUrl)
 
     private fun resolveExternalVideoSelection(
         watch: DiscoverWatchResult,
@@ -9289,15 +8681,10 @@ class AppModel(private val app: Application) {
     }
 
     /** Asks the relay for chapter frames after playback has started, then adds them to the live session. */
-    private fun fetchStoryboardLater(url: String) {
-        scope.launch(Dispatchers.IO) {
-            val sb = loopbackApi.discoverStoryboard(url).getOrNull() ?: return@launch
-            withContext(Dispatchers.Main) {
-                val cur = activeExternalPlayback.value
-                if (cur != null && cur.discoverUrl == url && cur.discoverStoryboard == null) {
-                    activeExternalPlayback.value = cur.copy(discoverStoryboard = sb)
-                }
-            }
+    private fun fetchStoryboardLater(url: String) = externalVideoController.fetchStoryboardLater(url) { sb ->
+        val cur = activeExternalPlayback.value
+        if (cur != null && cur.discoverUrl == url && cur.discoverStoryboard == null) {
+            activeExternalPlayback.value = cur.copy(discoverStoryboard = sb)
         }
     }
 
@@ -9423,32 +8810,9 @@ class AppModel(private val app: Application) {
         loadCreatorChannel(url = cleanUrl, source = cleanSource, creatorId = cleanId, tab = "videos")
     }
 
-    fun switchCreatorChannelTab(tab: String) {
-        val cleanTab = tab.trim().lowercase(Locale.ROOT)
-        if (cleanTab.isEmpty() || _creatorChannelTab.value == cleanTab) return
-        val current = _creatorChannel.value ?: return
-        _creatorChannelTab.value = cleanTab
-        loadCreatorChannel(
-            url = current.creator.url,
-            source = current.creator.source,
-            creatorId = current.creator.id,
-            tab = cleanTab,
-        )
-    }
+    fun switchCreatorChannelTab(tab: String) = externalVideoController.switchCreatorChannelTab(tab)
 
-    fun loadMoreCreatorChannel() {
-        if (_creatorChannelLoading.value || _creatorChannelLoadingMore.value) return
-        val current = _creatorChannel.value ?: return
-        val cursor = current.nextCursor?.trim()?.takeIf { it.isNotEmpty() } ?: return
-        loadCreatorChannel(
-            url = current.creator.url,
-            source = current.creator.source,
-            creatorId = current.creator.id,
-            tab = _creatorChannelTab.value,
-            cursor = cursor,
-            append = true,
-        )
-    }
+    fun loadMoreCreatorChannel() = externalVideoController.loadMoreCreatorChannel()
 
     fun loadCreatorChannel(
         url: String = "",
@@ -9457,70 +8821,7 @@ class AppModel(private val app: Application) {
         tab: String = _creatorChannelTab.value,
         cursor: String = "",
         append: Boolean = false,
-    ) {
-        val cleanUrl = url.trim()
-        val cleanSource = source.trim().lowercase(Locale.ROOT)
-        val cleanId = creatorId.trim()
-        val cleanTab = tab.trim().lowercase(Locale.ROOT).ifBlank { "videos" }
-        val cleanCursor = cursor.trim()
-        if (cleanUrl.isEmpty() && cleanId.isEmpty()) return
-        val key = "$cleanSource|$cleanId|$cleanUrl|$cleanTab"
-        creatorChannelJob?.cancel()
-        if (append) {
-            _creatorChannelLoadingMore.value = true
-        } else {
-            if (creatorChannelRequestKey != key) {
-                _creatorChannel.value = null
-            }
-            _creatorChannelLoading.value = true
-            _creatorChannelLoadingMore.value = false
-        }
-        creatorChannelRequestKey = key
-        _creatorChannelTab.value = cleanTab
-        _creatorChannelError.value = null
-        creatorChannelJob = scope.launch {
-            loopbackApi.discoverChannel(
-                url = cleanUrl,
-                source = cleanSource,
-                creatorId = cleanId,
-                tab = cleanTab,
-                cursor = cleanCursor,
-            ).fold(
-                onSuccess = { parsed ->
-                    if (creatorChannelRequestKey != key) return@fold
-                    if (append) {
-                        val prev = _creatorChannel.value
-                        if (prev != null) {
-                            val seen = prev.items.mapTo(HashSet()) { it.id.ifBlank { it.url } }
-                            val merged = prev.items + parsed.items.filter { seen.add(it.id.ifBlank { it.url }) }
-                            _creatorChannel.value = prev.copy(
-                                items = merged,
-                                nextCursor = parsed.nextCursor,
-                                hasMore = parsed.hasMore,
-                                totalItems = parsed.totalItems ?: prev.totalItems,
-                                tabs = parsed.tabs.ifEmpty { prev.tabs },
-                                errors = parsed.errors.ifEmpty { prev.errors },
-                            )
-                        } else {
-                            _creatorChannel.value = parsed
-                        }
-                    } else {
-                        _creatorChannel.value = parsed
-                    }
-                    _creatorChannelLoading.value = false
-                    _creatorChannelLoadingMore.value = false
-                    _creatorChannelError.value = null
-                    syncExternalFollowState(discoverCreators.value)
-                },
-                onFailure = { err ->
-                    if (creatorChannelRequestKey != key) return@fold
-                    _creatorChannelLoading.value = false
-                    _creatorChannelLoadingMore.value = false
-                    _creatorChannelError.value = err.message ?: "Could not load creator channel."
-                },
-            )
-        }
-    }
+    ) = externalVideoController.loadCreatorChannel(url, source, creatorId, tab, cursor, append)
 
     fun setDiscoverSourceFilter(source: String) {
         val norm = source.trim().lowercase()
@@ -9875,34 +9176,20 @@ class AppModel(private val app: Application) {
         linkTvController.deny(reason)
     }
 
-    fun startAddDevice(deviceName: String = defaultDeviceName(), ttlMs: Long = 300_000L) {
-        if (pairBusy.value) return
-        if (vaultStatus.value.configured && vaultStatus.value.locked) {
-            pairError.value = "Unlock your vault before adding a device."
-            showAddDeviceSheet.value = true
-            return
-        }
-        pairBusy.value = true
-        pairError.value = null
-        showAddDeviceSheet.value = true
-        scope.launch {
-            try {
-                pairStatus.value = worker.pairStart(deviceName = deviceName, ttlMs = ttlMs)
-            } catch (e: Exception) {
-                pairError.value = e.message ?: "Could not start pairing session."
-            } finally {
-                pairBusy.value = false
-            }
-        }
+    private val pairingActions by lazy {
+        SharedPairingActions(scope, worker, pairBusy, pairError, pairStatus, onNotice = { notice.value = it }, onApproved = { refresh() })
     }
 
-    fun cancelAddDevice() {
-        showAddDeviceSheet.value = false
-        pairError.value = null
-        scope.launch {
-            runCatching { worker.pairCancel() }.onSuccess { pairStatus.value = it }
-        }
-    }
+    fun startAddDevice(deviceName: String = defaultDeviceName(), ttlMs: Long = 300_000L) =
+        pairingActions.startAddDevice(
+            deviceName = deviceName, ttlMs = ttlMs,
+            vaultLocked = vaultStatus.value.configured && vaultStatus.value.locked,
+            lockedMessage = "Unlock your vault before adding a device.",
+            onOpenUi = { showAddDeviceSheet.value = true },
+            onVaultLockedUi = { showAddDeviceSheet.value = true },
+        )
+
+    fun cancelAddDevice() = pairingActions.cancelAddDevice { showAddDeviceSheet.value = false }
 
     fun refreshPairStatus() {
         scope.launch {
@@ -9910,42 +9197,9 @@ class AppModel(private val app: Application) {
         }
     }
 
-    fun approvePairing(requestId: String) {
-        if (pairBusy.value) return
-        pairBusy.value = true
-        pairError.value = null
-        scope.launch {
-            try {
-                val res = worker.pairApprove(requestId)
-                val device = res.optString("deviceName").ifBlank { "device" }
-                notice.value = "Approved & linked $device"
-                showAddDeviceSheet.value = false
-                runCatching { worker.pairStatus() }.onSuccess { pairStatus.value = it }
-                refresh()
-            } catch (e: Exception) {
-                pairError.value = e.message ?: "Could not approve pairing request."
-            } finally {
-                pairBusy.value = false
-            }
-        }
-    }
+    fun approvePairing(requestId: String) = pairingActions.approvePairing(requestId) { showAddDeviceSheet.value = false }
 
-    fun denyPairing(requestId: String) {
-        if (pairBusy.value) return
-        pairBusy.value = true
-        pairError.value = null
-        scope.launch {
-            try {
-                worker.pairDeny(requestId)
-                notice.value = "Pairing request denied"
-                runCatching { worker.pairStatus() }.onSuccess { pairStatus.value = it }
-            } catch (e: Exception) {
-                pairError.value = e.message ?: "Could not deny pairing request."
-            } finally {
-                pairBusy.value = false
-            }
-        }
-    }
+    fun denyPairing(requestId: String) = pairingActions.denyPairing(requestId)
 
     fun joinDeviceWithInvite(
         uriOrCode: String,
@@ -10769,66 +10023,20 @@ class AppModel(private val app: Application) {
         }
     }
 
-    fun loadExternalConfig() {
-        scope.launch {
-            externalConfigBusy.value = true
-            externalConfigError.value = null
-            val res = loopbackApi.getExternalConfig()
-            res.onSuccess { cfg ->
-                externalConfig.value = cfg
-            }.onFailure { err ->
-                if (externalConfig.value == null) {
-                    externalConfigError.value = err.message ?: "Could not load external streaming configuration."
-                }
-            }
-            externalConfigBusy.value = false
-        }
+    private val externalConfigActions by lazy {
+        SharedExternalConfigActions(
+            scope, loopbackApi, externalConfig, externalConfigBusy, externalConfigError,
+            externalConfigMessage, externalTestBusy, externalTestResult, onNotice = { notice.value = it },
+        )
     }
 
-    fun updateExternalConfig(
-        patch: JSONObject,
-        successMessage: String? = "Streaming settings saved.",
-    ) {
-        scope.launch {
-            externalConfigBusy.value = true
-            externalConfigError.value = null
-            externalConfigMessage.value = null
-            val res = loopbackApi.updateExternalConfig(patch)
-            res.onSuccess { cfg ->
-                externalConfig.value = cfg
-                if (!successMessage.isNullOrBlank()) {
-                    externalConfigMessage.value = successMessage
-                    notice.value = successMessage
-                }
-            }.onFailure { err ->
-                val msg = err.message ?: "Could not update streaming settings."
-                externalConfigError.value = msg
-                notice.value = msg
-            }
-            externalConfigBusy.value = false
-        }
-    }
+    fun loadExternalConfig() = externalConfigActions.load()
 
-    fun testExternalTarget(
-        targetKey: String,
-        kind: String,
-        id: String? = null,
-        config: JSONObject? = null,
-    ) {
-        scope.launch {
-            externalTestBusy.value = true
-            externalTestResult.value = null
-            externalConfigError.value = null
-            val res = loopbackApi.testExternalTarget(kind = kind, id = id, config = config)
-            res.onSuccess { outcome ->
-                externalTestResult.value = targetKey to outcome
-            }.onFailure { err ->
-                val msg = err.message ?: "Connection test failed."
-                externalTestResult.value = targetKey to ExternalTestResult(ok = false, detail = msg)
-            }
-            externalTestBusy.value = false
-        }
-    }
+    fun updateExternalConfig(patch: JSONObject, successMessage: String? = "Streaming settings saved.") =
+        externalConfigActions.update(patch, successMessage, "Could not update streaming settings.")
+
+    fun testExternalTarget(targetKey: String, kind: String, id: String? = null, config: JSONObject? = null) =
+        externalConfigActions.testTarget(targetKey, kind, id, config, noticeDetail = false)
 
     fun playEntryOrCascade(
         entry: Entry,
@@ -11402,35 +10610,20 @@ class AppModel(private val app: Application) {
                     unifiedExternalSearch.value.result?.homeRelayConfigured == true ||
                         externalConfig.value?.capabilities?.homeRelayConfigured == true
                 }
-                val debridCount = externalConfig.value?.capabilities?.debridCount ?: 0
-                val localTorrentOnly = candidate.kind.equals("magnet", ignoreCase = true) && !candidate.cached && debridCount == 0
-                val resolvedTarget = target ?: if (homeConfigured && !localTorrentOnly) "relay" else "local"
-                val canonicalId = buildCanonicalExternalId(
-                    id = pickerTarget?.id.orEmpty(),
-                    imdbId = pickerTarget?.imdbId.orEmpty(),
-                    season = pickerTarget?.season,
-                    episode = pickerTarget?.episode,
+                saveExternalCandidateToTarget(
+                    loopbackApi = loopbackApi, candidate = candidate, pickerTarget = pickerTarget,
+                    explicitTarget = target, homeRelayConfigured = homeConfigured,
+                    debridCount = externalConfig.value?.capabilities?.debridCount ?: 0,
+                    onSuccess = { title, dest ->
+                        notice.value = "Queued \"$title\" for $dest."
+                        refreshAcquireJobs()
+                    },
+                    onError = { msg ->
+                        if (usePickerTarget) externalSearchState.value = externalSearchState.value.copy(error = msg)
+                        else unifiedExternalSearch.value = unifiedExternalSearch.value.copy(error = msg)
+                        notice.value = msg
+                    },
                 )
-                val res = loopbackApi.saveExternalStream(
-                    candidateId = candidate.id,
-                    id = canonicalId,
-                    title = pickerTarget?.title.orEmpty().ifBlank { candidate.displayTitle },
-                    year = pickerTarget?.year,
-                    target = resolvedTarget,
-                )
-                res.onSuccess { saved ->
-                    val destination = if (saved.target == "relay") "Home Relay" else "PearTube"
-                    notice.value = "Queued \"${saved.title.ifBlank { candidate.displayTitle }}\" for $destination."
-                    refreshAcquireJobs()
-                }.onFailure { err ->
-                    val msg = err.message ?: "Could not queue release."
-                    if (usePickerTarget) {
-                        externalSearchState.value = externalSearchState.value.copy(error = msg)
-                    } else {
-                        unifiedExternalSearch.value = unifiedExternalSearch.value.copy(error = msg)
-                    }
-                    notice.value = msg
-                }
             } finally {
                 if (externalSearchState.value.savingCandidateId == candidate.id) {
                     externalSearchState.value = externalSearchState.value.copy(savingCandidateId = null)
@@ -11539,183 +10732,82 @@ class AppModel(private val app: Application) {
         val effectiveError = if (manualRetry) "Manual connection retry" else errorText
         val isBufferingStall = !manualRetry && classifyPlaybackError(effectiveError) == PlaybackFailureKind.BufferingStall
         videoRecoveryJob = scope.launch {
-            try {
-                var exhausted = false
-                while (!exhausted) {
-                    if (activeVideo.value?.playbackId != playbackId) return@launch
-                    val ext = currentExt
-                    val action = nextStreamRecoveryAction(
-                        error = effectiveError,
-                        isExternal = isExternal && ext != null,
-                        retryAttempt = if (ext != null) ext.retryAttempt else p2pRetryAttempt,
-                        fallbackAttempt = ext?.fallbackAttempt ?: 0,
-                        fallbackCandidates = ext?.fallbackCandidates.orEmpty(),
-                        triedCandidateIds = ext?.triedCandidateIds.orEmpty(),
-                        searchedForFallbacks = ext?.searchedForFallbacks ?: true,
-                        hasSearchTarget = ext?.hasSearchTarget ?: false,
-                        stalledProvider = if (isBufferingStall) ext?.provider.orEmpty() else "",
-                        stalledSizeBytes = if (isBufferingStall) ext?.currentSizeBytes ?: 0L else 0L,
+            runStreamRecoveryCascade(
+                loopbackApi = loopbackApi,
+                initialExt = currentExt,
+                isExternal = isExternal,
+                effectiveError = effectiveError,
+                manualRetry = manualRetry,
+                isBufferingStall = isBufferingStall,
+                isSessionActive = { activeVideo.value?.playbackId == playbackId },
+                getLocalRetryAttempt = { p2pRetryAttempt },
+                onStatus = { text -> videoRecovery.value = VideoRecoveryState(active = true, statusText = text) },
+                onClearRecovery = { videoRecovery.value = VideoRecoveryState() },
+                onNotice = { notice.value = it },
+                onExtUpdated = { activeExternalPlayback.value = it },
+                onRetryCurrent = { action, ext ->
+                    var retryEntry = entry
+                    var refreshedExt = ext
+                    if (ext != null && ext.token.isNotBlank()) {
+                        val nextUrl = loopbackApi.refreshExternalStream(ext.token).getOrNull()?.playbackUrl.orEmpty()
+                        if (nextUrl.isNotBlank()) retryEntry = entry.copy(streamUrl = nextUrl)
+                    } else if (ext != null && ext.isDiscoverVideo) {
+                        val refreshedWatch = loopbackApi.discoverWatch(
+                            url = ext.discoverUrl,
+                            source = ext.discoverSource,
+                            quality = ext.selectedQualityId,
+                        ).getOrNull()
+                        val resolved = refreshedWatch?.let { resolveExternalVideoSelection(it, ext.selectedQualityId) }
+                        if (resolved != null) {
+                            retryEntry = resolved.first
+                            refreshedExt = resolved.second.copy(
+                                retryAttempt = ext.retryAttempt,
+                                fallbackAttempt = ext.fallbackAttempt,
+                            )
+                        }
+                    }
+                    if (activeVideo.value?.playbackId != playbackId) return@runStreamRecoveryCascade RetryStepOutcome.Launched
+                    val updatedExt = refreshedExt?.copy(retryAttempt = action.attempt)
+                    if (ext == null) p2pRetryAttempt = action.attempt
+                    videoRecovery.value = VideoRecoveryState()
+                    openVideo(
+                        entry = retryEntry,
+                        startPositionMs = resumePositionMs.takeIf { it > 0L },
+                        externalPlayback = updatedExt,
+                        preserveMode = true,
+                        isRecovery = true,
                     )
-                    when (action) {
-                        is StreamRecoveryAction.RetryCurrent -> {
-                            videoRecovery.value = VideoRecoveryState(
-                                active = true,
-                                statusText = "Reconnecting stream (${action.attempt}/${action.maxAttempts})…",
-                            )
-                            if (!manualRetry && action.delayMs > 0L) {
-                                delay(action.delayMs)
-                            }
-                            if (activeVideo.value?.playbackId != playbackId) return@launch
-                            var retryEntry = entry
-                            var refreshedExt = ext
-                            if (ext != null && ext.token.isNotBlank()) {
-                                val refreshed = loopbackApi.refreshExternalStream(ext.token).getOrNull()
-                                val nextUrl = refreshed?.playbackUrl.orEmpty()
-                                if (nextUrl.isNotBlank()) {
-                                    retryEntry = entry.copy(streamUrl = nextUrl)
-                                }
-                            } else if (ext != null && ext.isDiscoverVideo) {
-                                val refreshedWatch = loopbackApi.discoverWatch(
-                                    url = ext.discoverUrl,
-                                    source = ext.discoverSource,
-                                    quality = ext.selectedQualityId,
-                                ).getOrNull()
-                                val resolved = refreshedWatch?.let {
-                                    resolveExternalVideoSelection(it, ext.selectedQualityId)
-                                }
-                                if (resolved != null) {
-                                    retryEntry = resolved.first
-                                    refreshedExt = resolved.second.copy(
-                                        retryAttempt = ext.retryAttempt,
-                                        fallbackAttempt = ext.fallbackAttempt,
-                                    )
-                                }
-                            }
-                            if (activeVideo.value?.playbackId != playbackId) return@launch
-                            val updatedExt = refreshedExt?.copy(retryAttempt = action.attempt)
-                            if (ext == null) p2pRetryAttempt = action.attempt
-                            videoRecovery.value = VideoRecoveryState()
-                            openVideo(
-                                entry = retryEntry,
-                                startPositionMs = resumePositionMs.takeIf { it > 0L },
-                                externalPlayback = updatedExt,
-                                preserveMode = true,
-                                isRecovery = true,
-                            )
-                            return@launch
-                        }
-
-                        is StreamRecoveryAction.FetchMoreCandidates -> {
-                            if (ext == null) {
-                                exhausted = true
-                                continue
-                            }
-                            videoRecovery.value = VideoRecoveryState(
-                                active = true,
-                                statusText = "Finding alternate sources…",
-                            )
-                            val baseTitle = ext.title.replace(Regex("\\s+S\\d{2}E\\d{2}$", RegexOption.IGNORE_CASE), "").trim()
-                            val searchRes = loopbackApi.searchExternalStreams(
-                                id = ext.id,
-                                imdbId = ext.imdbId,
-                                type = ext.mediaType.ifBlank { if (ext.season != null) "series" else "movie" },
-                                title = baseTitle.ifBlank { ext.title },
-                                year = ext.year,
-                                season = ext.season,
-                                episode = ext.episode,
-                            )
-                            if (activeVideo.value?.playbackId != playbackId) return@launch
-                            val fetched = searchRes.getOrNull()?.candidates.orEmpty()
-                                .filterNot { it.rejected || it.id.isBlank() }
-                            val updated = ext.copy(
-                                fallbackCandidates = (ext.fallbackCandidates + fetched).distinctBy { it.id },
-                                searchedForFallbacks = true,
-                            )
-                            currentExt = updated
-                            activeExternalPlayback.value = updated
-                        }
-
-                        is StreamRecoveryAction.FallbackCandidate -> {
-                            if (ext == null) {
-                                exhausted = true
-                                continue
-                            }
-                            val nextCand = action.candidate
-                            videoRecovery.value = VideoRecoveryState(
-                                active = true,
-                                statusText = if (isBufferingStall) {
-                                    "Stream buffering — switching to a faster source (${action.fallbackIndex}/${action.maxFallbacks})…"
-                                } else {
-                                    "Switching to another source (${action.fallbackIndex}/${action.maxFallbacks})…"
-                                },
-                            )
-                            val updatedTried = ext.triedCandidateIds + nextCand.id
-                            val remaining = ext.fallbackCandidates.filterNot { it.id == nextCand.id }
-                            val resolved = loopbackApi.resolveExternalCandidate(
-                                candidateId = nextCand.id,
-                                avoidProvider = if (isBufferingStall) ext.provider else "",
-                            )
-                            if (activeVideo.value?.playbackId != playbackId) return@launch
-                            val playResult = resolved.getOrNull()
-                            if (playResult != null && (playResult.isPearTube || playResult.playbackUrl.isNotBlank())) {
-                                videoRecovery.value = VideoRecoveryState()
-                                val providerLabel = DebridProviderType.labelFor(
-                                    playResult.provider.ifBlank { nextCand.indexers.firstOrNull().orEmpty().ifBlank { "external" } },
-                                )
-                                notice.value = if (isBufferingStall) {
-                                    "Switched to faster stream ($providerLabel)."
-                                } else {
-                                    "Switched to alternate stream ($providerLabel)."
-                                }
-                                launchExternalPlayResult(
-                                    result = playResult,
-                                    fallbackId = ext.id,
-                                    fallbackImdbId = ext.imdbId,
-                                    fallbackTitle = ext.title,
-                                    fallbackYear = ext.year,
-                                    mediaType = ext.mediaType,
-                                    season = ext.season,
-                                    episode = ext.episode,
-                                    preserveQueue = _videoQueue.value.hasQueue,
-                                    extraCandidates = remaining,
-                                    triedCandidateIds = updatedTried,
-                                    fallbackAttempt = action.fallbackIndex,
-                                    searchedForFallbacks = ext.searchedForFallbacks,
-                                    startPositionMs = resumePositionMs.takeIf { it > 0L },
-                                    preserveMode = true,
-                                    isRecovery = true,
-                                )
-                                return@launch
-                            }
-                            val afterMiss = ext.copy(
-                                fallbackCandidates = remaining,
-                                triedCandidateIds = updatedTried,
-                                fallbackAttempt = action.fallbackIndex,
-                            )
-                            currentExt = afterMiss
-                            activeExternalPlayback.value = afterMiss
-                        }
-
-                        is StreamRecoveryAction.Exhausted -> {
-                            exhausted = true
+                    RetryStepOutcome.Launched
+                },
+                onLaunchFallback = { playResult, ext, remaining, updatedTried, fallbackIndex ->
+                    launchExternalPlayResult(
+                        result = playResult,
+                        fallbackId = ext.id,
+                        fallbackImdbId = ext.imdbId,
+                        fallbackTitle = ext.title,
+                        fallbackYear = ext.year,
+                        mediaType = ext.mediaType,
+                        season = ext.season,
+                        episode = ext.episode,
+                        preserveQueue = _videoQueue.value.hasQueue,
+                        extraCandidates = remaining,
+                        triedCandidateIds = updatedTried,
+                        fallbackAttempt = fallbackIndex,
+                        searchedForFallbacks = ext.searchedForFallbacks,
+                        startPositionMs = resumePositionMs.takeIf { it > 0L },
+                        preserveMode = true,
+                        isRecovery = true,
+                    )
+                },
+                onExhausted = {
+                    if (activeVideo.value?.playbackId == playbackId) {
+                        videoRecovery.value = VideoRecoveryState(active = false, statusText = "", exhausted = true)
+                        if (isBufferingStall) {
+                            notice.value = "No faster alternate source available; continuing current stream."
                         }
                     }
-                }
-                if (activeVideo.value?.playbackId == playbackId) {
-                    videoRecovery.value = VideoRecoveryState(active = false, statusText = "", exhausted = true)
-                    if (isBufferingStall) {
-                        notice.value = "No faster alternate source available; continuing current stream."
-                    }
-                }
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                if (activeVideo.value?.playbackId == playbackId) {
-                    videoRecovery.value = VideoRecoveryState(active = false, statusText = "", exhausted = true)
-                    if (isBufferingStall) {
-                        notice.value = "No faster alternate source available; continuing current stream."
-                    }
-                }
-            }
+                },
+            )
         }
     }
 
@@ -11745,80 +10837,31 @@ class AppModel(private val app: Application) {
                 return
             }
         }
-        val streamUrl = result.playbackUrl
-        if (streamUrl.isEmpty()) {
+        val prepared = prepareExternalPlayLaunch(
+            result = result,
+            fallbackId = fallbackId,
+            fallbackImdbId = fallbackImdbId,
+            fallbackTitle = fallbackTitle,
+            fallbackYear = fallbackYear,
+            mediaType = mediaType,
+            season = season,
+            episode = episode,
+            extraCandidates = extraCandidates,
+            triedCandidateIds = triedCandidateIds,
+            fallbackAttempt = fallbackAttempt,
+            searchedForFallbacks = searchedForFallbacks,
+        )
+        if (prepared == null) {
             notice.value = "Resolved release did not include a playable stream URL."
             return
         }
-        val canonicalId = buildCanonicalExternalId(
-            id = fallbackId,
-            imdbId = fallbackImdbId,
-            season = season,
-            episode = episode,
-        )
-        val cleanTitle = buildString {
-            val base = fallbackTitle.trim().ifBlank { result.candidate?.displayTitle.orEmpty() }.ifBlank { result.filename }.ifBlank { "Stream" }
-            append(base)
-            if (season != null && episode != null) {
-                val tag = "S%02dE%02d".format(Locale.ROOT, season, episode)
-                if (!base.contains(tag, ignoreCase = true)) {
-                    append(" ")
-                    append(tag)
-                }
-            }
-        }
-        val effectiveToken = result.token.ifBlank { result.streamToken }
-        val tokenKey = effectiveToken.ifBlank { ExternalImageCache.sha256Hex(streamUrl).take(16) }
-        val currentCandId = result.candidate?.id.orEmpty().trim()
-        val allTried = buildSet {
-            addAll(triedCandidateIds)
-            if (currentCandId.isNotEmpty()) add(currentCandId)
-        }
-        val fallbackPool = (result.candidates + extraCandidates)
-            .asSequence()
-            .filter { !it.rejected && it.id.isNotBlank() && it.id !in allTried }
-            .distinctBy { it.id }
-            .toList()
-        val entry = Entry(
-            key = "ext-stream:$tokenKey",
-            id = canonicalId.ifBlank { "ext:$tokenKey" },
-            title = cleanTitle,
-            size = result.sizeBytes,
-            sha256 = "",
-            local = false,
-            streamUrl = streamUrl,
-            source = result.provider.ifBlank { "external" },
-            sourceKind = "external",
-            season = season,
-            episode = episode,
-            baseTitle = fallbackTitle.trim().ifBlank { cleanTitle },
-            year = fallbackYear?.toString(),
-        )
-        val session = ActiveExternalPlayback(
-            token = effectiveToken,
-            id = canonicalId,
-            title = cleanTitle,
-            year = fallbackYear,
-            provider = result.provider,
-            canSaveToPearTube = (result.canSaveToPearTube || result.canSave) && effectiveToken.isNotBlank(),
-            homeRelayConfigured = result.homeRelayConfigured,
-            imdbId = fallbackImdbId.trim(),
-            mediaType = mediaType.trim().lowercase(Locale.ROOT).ifBlank { if (season != null) "series" else "movie" },
-            season = season,
-            episode = episode,
-            currentCandidateId = currentCandId,
-            currentSizeBytes = result.sizeBytes.takeIf { it > 0L } ?: result.candidate?.sizeBytes ?: 0L,
-            fallbackCandidates = fallbackPool,
-            triedCandidateIds = allTried,
-            searchedForFallbacks = searchedForFallbacks,
-            retryAttempt = 0,
-            fallbackAttempt = fallbackAttempt,
-        )
+        val entry = prepared.entry
+        val session = prepared.session
         if (!isRecovery) {
             recordCatalogStreamWatch(
-                canonicalId = canonicalId,
+                canonicalId = prepared.canonicalId,
                 imdbId = fallbackImdbId,
-                title = fallbackTitle.trim().ifBlank { cleanTitle },
+                title = fallbackTitle.trim().ifBlank { prepared.cleanTitle },
                 year = fallbackYear,
                 mediaType = session.mediaType,
                 season = season,
@@ -11851,8 +10894,8 @@ class AppModel(private val app: Application) {
         val effSeason = parsedSe?.first
         val effEpisode = parsedSe?.second
         if (!isRecovery && effSeason != null && effEpisode != null) {
-            val resolvedImdb = fallbackImdbId.trim().ifBlank { extractImdbId(canonicalId).orEmpty() }
-            val resolvedShowTitle = VideoQueueLogic.stripEpisodeSuffix(fallbackTitle.trim().ifBlank { cleanTitle })
+            val resolvedImdb = fallbackImdbId.trim().ifBlank { extractImdbId(prepared.canonicalId).orEmpty() }
+            val resolvedShowTitle = VideoQueueLogic.stripEpisodeSuffix(fallbackTitle.trim().ifBlank { prepared.cleanTitle })
             seedFallbackNextEpisodeIfNeeded(
                 imdbId = resolvedImdb,
                 showTitle = resolvedShowTitle,
@@ -11878,22 +10921,7 @@ class AppModel(private val app: Application) {
         imdbId: String,
         season: Int?,
         episode: Int?,
-    ): String {
-        val cleanId = id.trim()
-        val cleanImdb = imdbId.trim().removePrefix("imdb:").substringBefore(':').trim()
-        val base = when {
-            cleanId.startsWith("imdb:", ignoreCase = true) -> cleanId
-            cleanImdb.startsWith("tt", ignoreCase = true) -> "imdb:$cleanImdb"
-            cleanId.isNotEmpty() -> cleanId
-            else -> ""
-        }
-        if (base.isEmpty()) return ""
-        return if (season != null && episode != null && !base.contains(":s", ignoreCase = true)) {
-            "$base:s%02de%02d".format(Locale.ROOT, season, episode)
-        } else {
-            base
-        }
-    }
+    ): String = SharedVideoQueueLogic.buildCanonicalExternalId(id, imdbId, season, episode)
 
     // ---- Curated Catalog Shelves, Genre Filtering, Shelf Browse & Recently Watched ----
 
@@ -12428,50 +11456,18 @@ class AppModel(private val app: Application) {
         specs: List<CatalogShelfSpec>,
         target: MutableStateFlow<List<CatalogShelf>>,
     ): Job = scope.launch {
-        val rawById = LinkedHashMap<String, CatalogShelf>()
-        val firstWave = specs.take(4)
-        val remainingWaves = specs.drop(4).chunked(3)
-        val waves = buildList {
-            if (firstWave.isNotEmpty()) add(firstWave)
-            addAll(remainingWaves)
-        }
-        for ((waveIdx, wave) in waves.withIndex()) {
-            if (waveIdx > 0) {
-                delay(180L)
-            }
-            if (catalogShelvesBlockedByPrivacy() || status.value?.apiUrl.isNullOrBlank()) return@launch
-            coroutineScope {
-                val fetched = wave.map { spec ->
-                    async {
-                        spec to loopbackApi.browseCatalog(
-                            type = spec.type,
-                            list = spec.list,
-                            genre = spec.genre,
-                        ).getOrNull()?.items.orEmpty()
-                    }
-                }.map { it.await() }
-                for ((spec, items) in fetched) {
-                    if (items.isNotEmpty()) {
-                        val shuffled = CatalogShelfLogic.shuffleForSession(items, catalogSessionSeed, "${spec.id}:p0")
-                        rawById[spec.id] = CatalogShelf(
-                            id = spec.id,
-                            title = spec.title,
-                            type = spec.type,
-                            list = spec.list,
-                            genre = spec.genre,
-                            items = shuffled,
-                            hasMore = items.size >= 15,
-                            nextSkip = items.size,
-                        )
-                    }
-                }
-            }
-            val waveSnapshot = specs.mapNotNull { rawById[it.id] }
-            target.value = withContext(Dispatchers.Default) {
-                CatalogShelfLogic.deduplicateShelves(waveSnapshot)
-                    .filter { it.items.isNotEmpty() }
-            }
-        }
+        SharedShelfWaveLoader.fetchShelfWaves(
+            specs = specs,
+            sessionSeed = catalogSessionSeed,
+            waveDelayMs = 180L,
+            shuffleScopeSuffix = ":p0",
+            canContinue = { !catalogShelvesBlockedByPrivacy() && !status.value?.apiUrl.isNullOrBlank() },
+            fetchPage = { spec ->
+                loopbackApi.browseCatalog(type = spec.type, list = spec.list, genre = spec.genre)
+                    .getOrNull()?.items.orEmpty()
+            },
+            onSnapshot = { target.value = it },
+        )
     }
 
     fun loadMoreHomeCatalogShelf(shelfId: String) {
@@ -12500,60 +11496,23 @@ class AppModel(private val app: Application) {
         flow: MutableStateFlow<List<CatalogShelf>>,
         shelfId: String,
         extraExcludedIds: Set<String> = emptySet(),
-    ) {
-        if (catalogShelvesBlockedByPrivacy() || status.value?.apiUrl.isNullOrBlank()) return
-        val currentList = flow.value
-        val idx = currentList.indexOfFirst { it.id == shelfId }
-        if (idx < 0) return
-        val shelf = currentList[idx]
-        if (shelf.loadingMore || !shelf.hasMore) return
-        flow.value = currentList.toMutableList().also { it[idx] = shelf.copy(loadingMore = true) }
-        scope.launch {
-            val res = fetchShelfCatalogPage(
+    ) = SharedShelfWaveLoader.loadMoreIntoShelfList(
+        scope = scope,
+        flow = flow,
+        shelfId = shelfId,
+        sessionSeed = catalogSessionSeed,
+        canLoad = { !catalogShelvesBlockedByPrivacy() && !status.value?.apiUrl.isNullOrBlank() },
+        extraExcludedIds = extraExcludedIds,
+        fetchPage = { shelf ->
+            fetchShelfCatalogPage(
                 type = shelf.type,
                 list = shelf.list,
                 genre = shelf.genre,
                 seedImdb = shelf.seedImdb,
                 skip = shelf.nextSkip,
             )
-            val latestList = flow.value
-            val latestIdx = latestList.indexOfFirst { it.id == shelfId }
-            if (latestIdx < 0) return@launch
-            val latestShelf = latestList[latestIdx]
-            val siblingIds = buildSet {
-                addAll(extraExcludedIds)
-                for (other in latestList) {
-                    if (other.id == shelfId) continue
-                    for (item in other.items) {
-                        add(CatalogShelfLogic.normalizedKey(item))
-                    }
-                }
-            }
-            res.onSuccess { page ->
-                val merged = withContext(Dispatchers.Default) {
-                    val incoming = CatalogShelfLogic.shuffleForSession(
-                        page.items,
-                        catalogSessionSeed,
-                        "${shelf.id}:skip:${latestShelf.nextSkip}",
-                    )
-                    CatalogShelfLogic.mergePageItems(latestShelf.items, incoming, globalExcludedIds = siblingIds)
-                }
-                val gained = merged.size > latestShelf.items.size
-                flow.value = latestList.toMutableList().also {
-                    it[latestIdx] = latestShelf.copy(
-                        items = merged,
-                        loadingMore = false,
-                        hasMore = page.items.isNotEmpty() && gained,
-                        nextSkip = latestShelf.nextSkip + page.items.size.coerceAtLeast(20),
-                    )
-                }
-            }.onFailure {
-                flow.value = latestList.toMutableList().also {
-                    it[latestIdx] = latestShelf.copy(loadingMore = false)
-                }
-            }
-        }
-    }
+        },
+    )
 
     fun clearWatchCatalogGenre() {
         watchCatalogGridJob?.cancel()

@@ -16,6 +16,7 @@ import {
   resampleStereoContinuous,
   trySwitchAudioContext
 } from '../web/assets/player-audio.js'
+import { sbBufferedAhead } from '../web/assets/player-session.js'
 
 const WORKER_URL = new URL('../web/assets/player-worker.js', import.meta.url)
 const NORMALIZE_BITMAP_SUB_SRC = (() => {
@@ -3358,30 +3359,21 @@ function heroTitleEl (imdb, title, isLong) {
   wrap.appendChild(logo)
   return wrap
 }
-// ==== Curated Zero-Duplicate Discovery Shelves (parity with Android/iOS/Desktop/TV catalog_shelves) ====
+// ==== Curated Zero-Duplicate Discovery Shelves (backed by /v1/catalog/shelves with local fallback) ====
 const CURATED_SHELVES = [
-  { id: 'home_trending_movies', title: 'Trending Movies', type: 'movie', list: 'top', genre: '' },
-  { id: 'home_trending_series', title: 'Trending TV Shows', type: 'series', list: 'top', genre: '' },
-  { id: 'home_scifi_movies', title: 'Sci-Fi & Future Cinema', type: 'movie', list: 'top', genre: 'Sci-Fi' },
-  { id: 'home_drama_series', title: 'Acclaimed Drama Series', type: 'series', list: 'imdbRating', genre: 'Drama' },
-  { id: 'home_action_movies', title: 'Action & Adventure', type: 'movie', list: 'top', genre: 'Action' },
-  { id: 'home_crime_series', title: 'Crime & Mystery Series', type: 'series', list: 'top', genre: 'Crime' },
-  { id: 'home_thriller_movies', title: 'Edge-of-Your-Seat Thrillers', type: 'movie', list: 'top', genre: 'Thriller' },
-  { id: 'home_comedy_series', title: 'Comedy Series', type: 'series', list: 'top', genre: 'Comedy' },
-  { id: 'home_top_rated_movies', title: 'Critically Acclaimed Films', type: 'movie', list: 'imdbRating', genre: '' },
-  { id: 'home_scifi_series', title: 'Sci-Fi & Fantasy Series', type: 'series', list: 'top', genre: 'Sci-Fi' },
-  { id: 'home_mystery_movies', title: 'Mystery & Detective Films', type: 'movie', list: 'top', genre: 'Mystery' },
-  { id: 'home_thriller_series', title: 'Binge-Worthy Thriller Series', type: 'series', list: 'top', genre: 'Thriller' },
-  { id: 'home_horror_movies', title: 'Horror & Midnight Cinema', type: 'movie', list: 'top', genre: 'Horror' },
-  { id: 'home_top_rated_series', title: 'Highest Rated TV Series', type: 'series', list: 'imdbRating', genre: '' },
-  { id: 'home_docs_movies', title: 'Documentaries & True Stories', type: 'movie', list: 'top', genre: 'Documentary' },
-  { id: 'home_fantasy_movies', title: 'Epic Fantasy & Adventure', type: 'movie', list: 'top', genre: 'Fantasy' },
-  { id: 'home_action_series', title: 'Action & Spy Series', type: 'series', list: 'top', genre: 'Action' },
-  { id: 'home_comedy_movies', title: 'Comedy Films', type: 'movie', list: 'top', genre: 'Comedy' },
-  { id: 'home_docs_series', title: 'Docuseries & Real World', type: 'series', list: 'top', genre: 'Documentary' },
-  { id: 'home_animation_movies', title: 'Animation & Family', type: 'movie', list: 'top', genre: 'Animation' }
-]
+  ['home_trending_movies', 'Trending Movies', 'movie', 'top', ''], ['home_trending_series', 'Trending TV Shows', 'series', 'top', ''],
+  ['home_scifi_movies', 'Sci-Fi & Future Cinema', 'movie', 'top', 'Sci-Fi'], ['home_drama_series', 'Acclaimed Drama Series', 'series', 'imdbRating', 'Drama'],
+  ['home_action_movies', 'Action & Adventure', 'movie', 'top', 'Action'], ['home_crime_series', 'Crime & Mystery Series', 'series', 'top', 'Crime'],
+  ['home_thriller_movies', 'Edge-of-Your-Seat Thrillers', 'movie', 'top', 'Thriller'], ['home_comedy_series', 'Comedy Series', 'series', 'top', 'Comedy'],
+  ['home_top_rated_movies', 'Critically Acclaimed Films', 'movie', 'imdbRating', ''], ['home_scifi_series', 'Sci-Fi & Fantasy Series', 'series', 'top', 'Sci-Fi'],
+  ['home_mystery_movies', 'Mystery & Detective Films', 'movie', 'top', 'Mystery'], ['home_thriller_series', 'Binge-Worthy Thriller Series', 'series', 'top', 'Thriller'],
+  ['home_horror_movies', 'Horror & Midnight Cinema', 'movie', 'top', 'Horror'], ['home_top_rated_series', 'Highest Rated TV Series', 'series', 'imdbRating', ''],
+  ['home_docs_movies', 'Documentaries & True Stories', 'movie', 'top', 'Documentary'], ['home_fantasy_movies', 'Epic Fantasy & Adventure', 'movie', 'top', 'Fantasy'],
+  ['home_action_series', 'Action & Spy Series', 'series', 'top', 'Action'], ['home_comedy_movies', 'Comedy Films', 'movie', 'top', 'Comedy'],
+  ['home_docs_series', 'Docuseries & Real World', 'series', 'top', 'Documentary'], ['home_animation_movies', 'Animation & Family', 'movie', 'top', 'Animation']
+].map(([id, title, type, list, genre]) => ({ id, title, type, list, genre }))
 const curatedCache = new Map()
+const curatedWaveLoading = new Set()
 const similarTitlesCache = new Map()
 const shelfSessionSeed = ((Math.floor(Math.random() * 0x7fffffff) ^ (Date.now() & 0x7fffffff)) >>> 0) || 1
 let curatedStageItem = null
@@ -3391,84 +3383,34 @@ let catSheetSeq = 0
 function hashScope32 (text) {
   let hVal = 0x811c9dc5
   const s = String(text || '')
-  for (let i = 0; i < s.length; i++) {
-    hVal ^= s.charCodeAt(i)
-    hVal = Math.imul(hVal, 0x01000193) >>> 0
-  }
+  for (let i = 0; i < s.length; i++) { hVal ^= s.charCodeAt(i); hVal = Math.imul(hVal, 0x01000193) >>> 0 }
   return hVal >>> 0
 }
 function nextSeededUnit (state) {
   state.v = (state.v + 0x6d2b79f5) >>> 0
   let t = state.v
-  t = Math.imul(t ^ (t >>> 15), t | 1)
-  t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+  t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
   return ((t ^ (t >>> 14)) >>> 0) / 4294967296
 }
 function shuffleForSession (items, scopeKey) {
   if (!Array.isArray(items) || items.length <= 1) return Array.isArray(items) ? items.slice() : []
-  const out = items.slice()
-  const rng = { v: ((shelfSessionSeed ^ hashScope32(scopeKey)) >>> 0) || 1 }
-  for (let i = out.length - 1; i > 0; i--) {
-    const j = Math.floor(nextSeededUnit(rng) * (i + 1))
-    const tmp = out[i]
-    out[i] = out[j]
-    out[j] = tmp
-  }
+  const out = items.slice(), rng = { v: ((shelfSessionSeed ^ hashScope32(scopeKey)) >>> 0) || 1 }
+  for (let i = out.length - 1; i > 0; i--) { const j = Math.floor(nextSeededUnit(rng) * (i + 1)), tmp = out[i]; out[i] = out[j]; out[j] = tmp }
   return out
 }
 const CANONICAL_SIMILAR_GENRES = {
-  action: 'Action',
-  'action & adventure': 'Action',
-  adventure: 'Adventure',
-  animation: 'Animation',
-  biography: 'Biography',
-  comedy: 'Comedy',
-  crime: 'Crime',
-  documentary: 'Documentary',
-  drama: 'Drama',
-  family: 'Family',
-  fantasy: 'Fantasy',
-  history: 'History',
-  horror: 'Horror',
-  music: 'Music',
-  mystery: 'Mystery',
-  romance: 'Romance',
-  'sci-fi': 'Sci-Fi',
-  'science fiction': 'Sci-Fi',
-  'sci-fi & fantasy': 'Sci-Fi',
-  thriller: 'Thriller',
-  war: 'War',
-  western: 'Western'
+  action: 'Action', 'action & adventure': 'Action', adventure: 'Adventure', animation: 'Animation', biography: 'Biography',
+  comedy: 'Comedy', crime: 'Crime', documentary: 'Documentary', drama: 'Drama', family: 'Family', fantasy: 'Fantasy',
+  history: 'History', horror: 'Horror', music: 'Music', mystery: 'Mystery', romance: 'Romance',
+  'sci-fi': 'Sci-Fi', 'science fiction': 'Sci-Fi', 'sci-fi & fantasy': 'Sci-Fi', thriller: 'Thriller', war: 'War', western: 'Western'
 }
-function canonicalSimilarGenre (raw) {
-  const key = String(raw || '').trim().toLowerCase()
-  return CANONICAL_SIMILAR_GENRES[key] || ''
-}
+const canonicalSimilarGenre = raw => CANONICAL_SIMILAR_GENRES[String(raw || '').trim().toLowerCase()] || ''
 function similarQuerySpecs (mediaType, genres) {
-  const mt = mediaType === 'series' ? 'series' : 'movie'
-  const picked = []
-  for (const g of Array.isArray(genres) ? genres : []) {
-    const canon = canonicalSimilarGenre(g)
-    if (canon && !picked.includes(canon)) picked.push(canon)
-    if (picked.length >= 2) break
-  }
-  if (picked.length >= 2) {
-    return [
-      { type: mt, list: 'top', genre: picked[0] },
-      { type: mt, list: 'imdbRating', genre: picked[0] },
-      { type: mt, list: 'top', genre: picked[1] }
-    ]
-  }
-  if (picked.length === 1) {
-    return [
-      { type: mt, list: 'top', genre: picked[0] },
-      { type: mt, list: 'imdbRating', genre: picked[0] }
-    ]
-  }
-  return [
-    { type: mt, list: 'top', genre: '' },
-    { type: mt, list: 'imdbRating', genre: '' }
-  ]
+  const mt = mediaType === 'series' ? 'series' : 'movie', picked = []
+  for (const g of Array.isArray(genres) ? genres : []) { const c = canonicalSimilarGenre(g); if (c && !picked.includes(c)) picked.push(c); if (picked.length >= 2) break }
+  if (picked.length >= 2) return [{ type: mt, list: 'top', genre: picked[0] }, { type: mt, list: 'imdbRating', genre: picked[0] }, { type: mt, list: 'top', genre: picked[1] }]
+  const g0 = picked[0] || ''
+  return [{ type: mt, list: 'top', genre: g0 }, { type: mt, list: 'imdbRating', genre: g0 }]
 }
 function rankSimilarTitles (target, candidates, limit) {
   const maxItems = limit || 18, targetImdb = normCatalogId(target), targetType = target?.type === 'series' ? 'series' : 'movie'
@@ -3514,7 +3456,12 @@ async function loadSimilarTitles (target) {
   // but not kept, so the next open asks the engine again.
   let final = !imdb
   if (imdb) {
-    const simRes = await api('/v1/catalog/similar/' + encodeURIComponent(imdb) + '?type=' + encodeURIComponent(mt) + '&limit=18').catch(() => null)
+    let simUrl = '/v1/catalog/similar/' + encodeURIComponent(imdb) + '?type=' + encodeURIComponent(mt) + '&limit=18'
+    if (Array.isArray(target?.genres) && target.genres.length) simUrl += '&genres=' + encodeURIComponent(target.genres.join(','))
+    if (target?.year) simUrl += '&year=' + encodeURIComponent(String(target.year))
+    if (target?.title) simUrl += '&title=' + encodeURIComponent(String(target.title))
+    if (typeof shelfSessionSeed !== 'undefined') simUrl += '&seed=' + encodeURIComponent(String(shelfSessionSeed))
+    const simRes = await api(simUrl).catch(() => null)
     const simItems = simRes && Array.isArray(simRes.items) ? simRes.items : []
     final = Boolean(simRes) && !simRes.provisional
     if (simItems.length) {
@@ -3864,6 +3811,19 @@ function catalogPosterCard (item, onHover) {
   return h('button', { class: 'cinema-card', onmouseenter: onHover ? () => onHover(item) : null, onfocus: onHover ? () => onHover(item) : null, onclick: ev => openCatalogTitleSheet(item, ev.currentTarget) },
     h('span', { class: 'cinema-card-art' }, art), h('span', { class: 'cinema-card-title' }, item.title || imdb), sub ? h('span', { class: 'cinema-card-sub' }, sub) : null)
 }
+async function fetchShelfPageFromEngine (spec, skip) {
+  try {
+    const q = '/v1/catalog/shelves?shelfId=' + encodeURIComponent(spec.id) + '&skip=' + skip + '&seed=' + shelfSessionSeed
+    const r = await api(q)
+    const sh = r && Array.isArray(r.shelves) ? r.shelves[0] : null
+    if (sh && Array.isArray(sh.items)) {
+      return { items: sh.items, nextSkip: sh.nextSkip ?? (skip + sh.items.length), done: sh.hasMore === false || !sh.items.length }
+    }
+  } catch (err) { console.debug('catalog/shelves fallback:', err) }
+  const r = await api(catalogBrowseUrl(spec, skip))
+  const got = (r && Array.isArray(r.items)) ? r.items : []
+  return { items: shuffleForSession(got, spec.id + ':skip:' + skip), nextSkip: skip + got.length, done: !got.length }
+}
 async function openShelfBrowseDialog (spec, opener) {
   const dlg = $('shelfDlg'), titleEl = $('shelfDlgTitle'), body = $('shelfDlgBody')
   if (!dlg || !titleEl || !body) return
@@ -3874,14 +3834,13 @@ async function openShelfBrowseDialog (spec, opener) {
     !entry.done ? h('div', { class: 'more' }, h('button', { class: 'btn', onclick: ev => loadNext(ev.currentTarget) }, 'Load more')) : null)
   const loadNext = async btn => {
     const run = async () => {
-      const r = await api(catalogBrowseUrl(spec, entry.skip))
-      const got = (r && Array.isArray(r.items)) ? r.items : []
+      const page = await fetchShelfPageFromEngine(spec, entry.skip)
       const seen = new Set(entry.items.map(normCatalogId))
-      for (const it of shuffleForSession(got, spec.id + ':skip:' + entry.skip)) { const id = normCatalogId(it); if (id && !seen.has(id)) { seen.add(id); entry.items.push(it) } }
-      entry.skip += got.length; if (!got.length) entry.done = true
+      for (const it of page.items) { const id = normCatalogId(it); if (id && !seen.has(id)) { seen.add(id); entry.items.push(it) } }
+      entry.skip = page.nextSkip; if (page.done) entry.done = true
       curatedCache.set(spec.id, entry); paintGrid()
     }
-    return btn ? act(btn, run) : run().catch(() => {})
+    return btn ? act(btn, run) : run().catch(err => console.debug('shelf browse load:', err))
   }
   paintGrid(); openOverlay(dlg, { opener })
   if (!entry.items.length) loadNext()
@@ -3891,18 +3850,46 @@ function fetchCuratedShelf (spec, onDone) {
   if (cur && (cur.items.length || cur.loading || cur.done)) return
   const state = cur || { items: [], skip: 0, done: false, loading: false }
   state.loading = true; curatedCache.set(spec.id, state)
-  api(catalogBrowseUrl(spec)).then(r => {
-    const got = (r && Array.isArray(r.items)) ? r.items : []
-    state.items = shuffleForSession(got, spec.id + ':p0'); state.skip = got.length; state.loading = false; if (!got.length) state.done = true
+  fetchShelfPageFromEngine(spec, 0).then(page => {
+    state.items = page.items; state.skip = page.nextSkip; state.loading = false; if (page.done) state.done = true
     curatedCache.set(spec.id, state); onDone()
   }, () => { state.loading = false; state.done = true; curatedCache.set(spec.id, state); onDone() })
+}
+function fetchCuratedWave (specs, filterType, onDone) {
+  const first = specs.slice(0, 5)
+  const pending = first.filter(spec => { const c = curatedCache.get(spec.id); return !c || (!c.items.length && !c.loading && !c.done) })
+  if (!pending.length) return
+  const waveKey = filterType || 'home'
+  if (curatedWaveLoading.has(waveKey)) return
+  curatedWaveLoading.add(waveKey)
+  for (const spec of pending) curatedCache.set(spec.id, { items: [], skip: 0, done: false, loading: true })
+  const url = '/v1/catalog/shelves?surface=home' + (filterType ? '&type=' + encodeURIComponent(filterType) : '') + '&offset=0&limit=5&seed=' + shelfSessionSeed
+  api(url).then(r => {
+    curatedWaveLoading.delete(waveKey)
+    const byId = new Map((r && Array.isArray(r.shelves) ? r.shelves : []).map(sh => [sh.id, sh]))
+    if (!byId.size) {
+      for (const spec of pending) { curatedCache.delete(spec.id); fetchCuratedShelf(spec, onDone) }
+      return
+    }
+    let updated = false
+    for (const spec of pending) {
+      const sh = byId.get(spec.id)
+      if (!sh) { curatedCache.delete(spec.id); fetchCuratedShelf(spec, onDone); continue }
+      const items = Array.isArray(sh.items) ? sh.items : []
+      curatedCache.set(spec.id, { items, skip: sh.nextSkip ?? items.length, loading: false, done: sh.hasMore === false || !items.length })
+      updated = true
+    }
+    if (updated) onDone()
+  }, () => {
+    curatedWaveLoading.delete(waveKey)
+    for (const spec of pending) { curatedCache.delete(spec.id); fetchCuratedShelf(spec, onDone) }
+  })
 }
 function renderCuratedShelvesInto (container, filterType, updateStage) {
   if (!container) return
   if (S.status && S.status.privateRouting) { container.replaceChildren(); return }
   const specs = filterType ? CURATED_SHELVES.filter(s => s.type === filterType) : CURATED_SHELVES
-  const seenIds = new Set()
-  const nodes = []
+  const seenIds = new Set(), nodes = []
   const onHover = updateStage
     ? item => {
       curatedStageItem = item
@@ -3911,45 +3898,30 @@ function renderCuratedShelvesInto (container, filterType, updateStage) {
     }
     : null
   let promotedStage = Boolean(curatedStageItem)
-  for (let i = 0; i < specs.length; i++) {
-    const spec = specs[i]
+  for (const spec of specs) {
     const cached = curatedCache.get(spec.id)
-    const raw = (cached && cached.items) || []
-    const visible = []
-    for (const it of raw) {
-      const id = normCatalogId(it)
-      if (!id || seenIds.has(id)) continue
-      seenIds.add(id)
-      visible.push(it)
-    }
+    const visible = ((cached && cached.items) || []).filter(it => { const id = normCatalogId(it); if (!id || seenIds.has(id)) return false; seenIds.add(id); return true })
     if (!promotedStage && updateStage && visible.length) {
-      promotedStage = true
-      curatedStageItem = visible[0]
-      const tiles = libraryTiles()
-      paintCinemaStage($('homeHero'), visible[0], findLibraryTileByImdb(normCatalogId(visible[0])), tiles.filter(t => t.kind === 'album').length)
+      promotedStage = true; curatedStageItem = visible[0]
+      paintCinemaStage($('homeHero'), visible[0], findLibraryTileByImdb(normCatalogId(visible[0])), libraryTiles().filter(t => t.kind === 'album').length)
     }
     if (cached && cached.done && !visible.length) continue
     const rail = visible.length
       ? h('div', { class: 'cinema-rail' }, ...visible.slice(0, 18).map(it => catalogPosterCard(it, onHover)))
       : h('div', { class: 'cinema-rail' }, ...Array.from({ length: 7 }, () => h('div', { class: 'cinema-skel', 'aria-hidden': 'true' })))
-    const sec = h('section', { class: 'cinema-shelf', 'data-shelf': spec.id },
-      h('div', { class: 'cinema-shelf-head' },
-        h('h2', null, spec.title),
-        h('button', { class: 'cinema-shelf-all', onclick: ev => openShelfBrowseDialog(spec, ev.currentTarget) }, 'See all ›')),
-      rail)
-    nodes.push(sec)
+    nodes.push(h('section', { class: 'cinema-shelf', 'data-shelf': spec.id },
+      h('div', { class: 'cinema-shelf-head' }, h('h2', null, spec.title), h('button', { class: 'cinema-shelf-all', onclick: ev => openShelfBrowseDialog(spec, ev.currentTarget) }, 'See all ›')),
+      rail))
   }
   container.replaceChildren(...nodes)
   const triggerRedraw = () => renderCuratedShelvesInto(container, filterType, updateStage)
-  // Fetch the first 5 shelves immediately; lazy-load remaining shelves as the user scrolls.
-  for (let i = 0; i < Math.min(5, specs.length); i++) fetchCuratedShelf(specs[i], triggerRedraw)
+  fetchCuratedWave(specs, filterType, triggerRedraw)
   if ('IntersectionObserver' in window) {
     if (curatedObserver) curatedObserver.disconnect()
     curatedObserver = new IntersectionObserver(entries => {
       for (const e of entries) {
         if (!e.isIntersecting) continue
-        const sid = e.target.dataset.shelf
-        const spec = specs.find(s => s.id === sid)
+        const spec = specs.find(s => s.id === e.target.dataset.shelf)
         if (spec) fetchCuratedShelf(spec, triggerRedraw)
         curatedObserver.unobserve(e.target)
       }
@@ -11952,15 +11924,7 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     return s
   }
   p.scheduleAudioChunk = scheduleAudioChunk
-  function sbBufferedAhead (sb, atTime) {
-    if (!sb) return 0
-    let best = 0
-    for (let i = 0; i < sb.buffered.length; i++) {
-      const bs = sb.buffered.start(i), be = sb.buffered.end(i)
-      if (atTime + 0.35 >= bs && atTime <= be + 0.05) best = Math.max(best, be - Math.max(atTime, bs))
-    }
-    return best
-  }
+  ${sbBufferedAhead}
   const mseAudioBufferedAhead = atTime => sbBufferedAhead(p.audioSb, atTime)
   function queuedAudioAheadSec () {
     if (p.useMseAudio && p.audioStream >= 0) return mseAudioBufferedAhead(video.currentTime > 0 ? video.currentTime : p.freeBaseMedia)
@@ -11982,9 +11946,9 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     return (p.useMseAudio && p.audioStream >= 0 && p.audioSb) ? Math.min(best, mseAudioBufferedAhead(atTime)) : best
   }
   p.mseBufferedAhead = mseBufferedAhead
-  function mseActiveRange (atTime) {
+  function activeBufRange (buf, atTime) {
     if (!p.useMse) return { b0: -1, bEnd: -1 }
-    const buf = video.buffered, hasNew = typeof p.mseNewStart === 'number' && typeof p.mseNewEnd === 'number'
+    const hasNew = typeof p.mseNewStart === 'number' && typeof p.mseNewEnd === 'number'
     if (buf && buf.length > 0) {
       for (let i = 0; i < buf.length; i++) { const bs = buf.start(i), be = buf.end(i); if (atTime + 0.35 >= bs && atTime <= be + 0.35) return { b0: bs, bEnd: be } }
       if (hasNew) {
@@ -11995,19 +11959,8 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     }
     return hasNew ? { b0: p.mseNewStart, bEnd: p.mseNewEnd } : { b0: -1, bEnd: -1 }
   }
-  function mseVideoActiveRange (atTime) {
-    if (!p.useMse) return { b0: -1, bEnd: -1 }
-    const buf = p.sb?.buffered, hasNew = typeof p.mseNewStart === 'number' && typeof p.mseNewEnd === 'number'
-    if (buf && buf.length > 0) {
-      for (let i = 0; i < buf.length; i++) { const bs = buf.start(i), be = buf.end(i); if (atTime + 0.35 >= bs && atTime <= be + 0.35) return { b0: bs, bEnd: be } }
-      if (hasNew) {
-        for (let i = 0; i < buf.length; i++) { const bs = buf.start(i), be = buf.end(i); if (be >= p.mseNewStart - 0.15 && bs <= p.mseNewEnd + 0.15) return { b0: bs, bEnd: be } }
-        return { b0: p.mseNewStart, bEnd: p.mseNewEnd }
-      }
-      return !p.staleMseRange ? { b0: buf.start(0), bEnd: buf.end(buf.length - 1) } : { b0: -1, bEnd: -1 }
-    }
-    return hasNew ? { b0: p.mseNewStart, bEnd: p.mseNewEnd } : { b0: -1, bEnd: -1 }
-  }
+  function mseActiveRange (atTime) { return activeBufRange(video.buffered, atTime) }
+  function mseVideoActiveRange (atTime) { return activeBufRange(p.sb?.buffered, atTime) }
   function computeRebufferExitSec (st) {
     const dur = st.duration || st.manifest?.duration || 0
     const base = dur >= 120 ? 0.65 : 0.3
@@ -12700,10 +12653,10 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     if (!p.useMse && (canvas.style.display === 'block' || glCanvas.style.display === 'block')) return
     p.useMse = false; p.useMseAudio = false
     teardownMse()
-    p.mseReady = false; p.mseSeekAppended = false; p.mseAudioSeekAppended = false; p.msePaintedSeek = false; p.msePaintedAt = 0
+    p.mseReady = p.mseSeekAppended = p.mseAudioSeekAppended = p.msePaintedSeek = p.mseReusedSb = false
+    p.msePaintedAt = 0; p.mseInitSentStream = -1
     if (p.msePrimeWaitTimer) { clearTimeout(p.msePrimeWaitTimer); p.msePrimeWaitTimer = 0 }
-    p.mseNewStart = null; p.mseNewEnd = null; p.mseAudioNewStart = null; p.mseAudioNewEnd = null
-    p.mseReusedSb = false; p.mseInitSentStream = -1; p.staleMseRange = null; p.staleMseAudioRange = null
+    p.mseNewStart = p.mseNewEnd = p.mseAudioNewStart = p.mseAudioNewEnd = p.staleMseRange = p.staleMseAudioRange = null
     video.muted = true; video.style.display = 'none'
     stopDoviP5(p); ensureFallbackAudio()
     p.allowWebCodecs = Boolean(p.manifest?.webCodecs && p.webCodecsSupported)

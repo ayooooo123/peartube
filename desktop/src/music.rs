@@ -18,7 +18,7 @@ use player::{AppleBackend, AudioOutputMode, Event, Player, PlayerOptions, State}
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::catalog::{AlbumTile, Catalog, TrackRow, fold, monogram, sleeve_hash, track_name, track_no};
+use crate::catalog::{AlbumTile, Catalog, TrackRow, fold, monogram, sleeve_hash, track_artist, track_name, track_no};
 use crate::liked_songs::{SavedSongRecord, canonical_song_id_with_fallback};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,26 +83,16 @@ impl TrackItem {
         album
             .items
             .iter()
-            .map(|item| {
-                let artist = item
-                    .entry
-                    .music
-                    .as_ref()
-                    .and_then(|m| m.artist.as_deref())
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| album.artist.clone());
-                TrackItem {
-                    entry: item.entry.clone(),
-                    title: track_name(&item.entry),
-                    artist,
-                    album: album.album.clone(),
-                    album_key: album.key.clone(),
-                    hue: album.hue,
-                    seed: album.seed,
-                    monogram: album.monogram.clone(),
-                    track_no: track_no(&item.entry),
-                }
+            .map(|item| TrackItem {
+                entry: item.entry.clone(),
+                title: track_name(&item.entry),
+                artist: track_artist(&item.entry, &album.artist),
+                album: album.album.clone(),
+                album_key: album.key.clone(),
+                hue: album.hue,
+                seed: album.seed,
+                monogram: album.monogram.clone(),
+                track_no: track_no(&item.entry),
             })
             .collect()
     }

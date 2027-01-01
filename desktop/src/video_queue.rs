@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashSet;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher as _, Hasher as _};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -10,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::api::{DiscoverItem, DiscoverWatchResult, discover_source_label};
 use crate::catalog::{VideoTile, is_saved};
 use crate::external_api::{CatalogTitleDetail, ExternalSearchRequest, PlayTargetMeta};
+use crate::playback_continuity::filter_unseen_related;
 use crate::worker::Entry;
 
 #[derive(Clone, Debug)]
@@ -391,7 +393,7 @@ pub fn build_catalog_series_queue(
     (items, start_idx)
 }
 
-pub fn find_local_series_tile(
+fn find_local_series_tile(
     series: &[VideoTile],
     entry: &Entry,
     imdb_id: Option<&str>,
@@ -406,79 +408,408 @@ pub fn find_local_series_tile(
         .cloned()
 }
 
-pub fn prepare_queue_start(items: &mut [VideoQueueItem], start_idx: usize, shuffle: bool) -> usize {
-    if shuffle {
-        fisher_yates_shuffle(items, random_seed());
-        0
+/// Builds an external Play Cascade fallback target for a library entry that is not saved locally
+/// and has an IMDb id or episode coordinates.
+pub fn entry_external_fallback(entry: &Entry) -> Option<(ExternalSearchRequest, PlayTargetMeta)> {
+    if is_saved(entry) {
+        return None;
+    }
+    let imdb = extract_imdb_id(&entry.id);
+    let is_series = entry.season.is_some() && entry.episode.is_some();
+    if imdb.is_none() && !is_series {
+        return None;
+    }
+    let title = if !entry.base_title.is_empty() {
+        entry.base_title.clone()
     } else {
-        start_idx.min(items.len().saturating_sub(1))
+        entry.title.clone()
+    };
+    let year = entry.year.as_deref().and_then(|y| y.parse::<u32>().ok());
+    if let (Some(s), Some(e)) = (entry.season, entry.episode) {
+        let req = match &imdb {
+            Some(tt) => ExternalSearchRequest::for_episode(tt, &title, year, s, e),
+            None => ExternalSearchRequest {
+                id: Some(entry.id.clone()),
+                media_type: Some("series".into()),
+                title: Some(title.clone()),
+                query: Some(title.clone()),
+                year,
+                season: Some(s),
+                episode: Some(e),
+                ..Default::default()
+            },
+        };
+        let id = imdb
+            .as_deref()
+            .map(|tt| format!("imdb:{tt}:s{s:02}e{e:02}"))
+            .unwrap_or_else(|| entry.id.clone());
+        Some((
+            req,
+            PlayTargetMeta {
+                id,
+                title,
+                year,
+                season: Some(s),
+                episode: Some(e),
+            },
+        ))
+    } else {
+        let tt = imdb?;
+        Some((
+            ExternalSearchRequest::for_movie(&tt, &title, year),
+            PlayTargetMeta {
+                id: format!("imdb:{tt}"),
+                title,
+                year,
+                season: None,
+                episode: None,
+            },
+        ))
     }
 }
 
-pub fn enqueue_queue_item(
-    queue: &mut Vec<VideoQueueItem>,
-    index: &mut Option<usize>,
-    shuffle: &mut bool,
-    label: &mut String,
-    active_entry: Option<Entry>,
-    item: VideoQueueItem,
-    play_next: bool,
-) -> (String, usize) {
-    if queue.is_empty()
-        && let Some(cur) = active_entry
-    {
-        queue.push(VideoQueueItem::from_entry(cur));
-        *index = Some(0);
-        *shuffle = false;
-        if label.is_empty() {
-            *label = "Up Next".to_string();
+/// Shared playback queue state machine used by both PearTube Desktop (`app.rs`)
+/// and `PearTubeReceiver` (`receiver_main.rs`).
+#[derive(Clone, Debug, Default)]
+pub struct VideoQueueState {
+    pub items: Vec<VideoQueueItem>,
+    pub index: Option<usize>,
+    pub shuffle: bool,
+    pub label: String,
+    pub play_seq: u64,
+    pub last_prewarmed_id: Option<String>,
+}
+
+impl VideoQueueState {
+    pub fn snapshot(&self) -> VideoQueueSnapshot {
+        VideoQueueSnapshot::build(&self.items, self.index, self.shuffle, &self.label)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn has_next(&self) -> bool {
+        self.index.is_some_and(|idx| idx + 1 < self.items.len())
+    }
+
+    pub fn current_item(&self) -> Option<&VideoQueueItem> {
+        self.index.and_then(|idx| self.items.get(idx))
+    }
+
+    pub fn next_item(&self) -> Option<&VideoQueueItem> {
+        self.index.and_then(|idx| self.items.get(idx + 1))
+    }
+
+    pub fn item_at(&self, idx: usize) -> Option<&VideoQueueItem> {
+        self.items.get(idx)
+    }
+
+    pub fn play_seq(&self) -> u64 {
+        self.play_seq
+    }
+
+    pub fn bump_seq(&mut self) -> u64 {
+        self.play_seq = self.play_seq.wrapping_add(1);
+        self.play_seq
+    }
+
+    pub fn reset(&mut self) {
+        self.items.clear();
+        self.index = None;
+        self.shuffle = false;
+        self.label.clear();
+        self.last_prewarmed_id = None;
+        self.bump_seq();
+    }
+
+    pub fn set_single(&mut self, item: VideoQueueItem) {
+        self.items = vec![item];
+        self.index = Some(0);
+        self.shuffle = false;
+        self.label.clear();
+        self.last_prewarmed_id = None;
+    }
+
+    pub fn set_items(&mut self, items: Vec<VideoQueueItem>, index: usize, shuffle: bool, label: String) {
+        self.items = items;
+        self.index = Some(index);
+        self.shuffle = shuffle;
+        self.label = label;
+        self.last_prewarmed_id = None;
+    }
+
+    pub fn prepare_standalone(&mut self, item: VideoQueueItem) {
+        if self.index.is_none() && !self.items.is_empty() {
+            self.items.insert(0, item);
+            self.index = Some(0);
+            if self.label.is_empty() {
+                self.label = "Up Next".to_string();
+            }
+            self.last_prewarmed_id = None;
+        } else {
+            self.set_single(item);
         }
     }
-    let added_label = item.display_label();
-    match *index {
-        Some(cur) if play_next => {
-            let pos = (cur + 1).min(queue.len());
-            queue.insert(pos, item);
+
+    /// Populates a series queue for an episode from an active catalog detail or local library
+    /// series tile, or falls back to a single-item queue. Returns `(seq, async_catalog_expand)`
+    /// where `async_catalog_expand` is `Some((imdb_id, (season, episode)))` when an async
+    /// `/v1/catalog/title` lookup should expand the queue.
+    pub fn populate_for_entry(
+        &mut self,
+        entry: &Entry,
+        ep_pos: Option<(u32, u32)>,
+        imdb_id: Option<String>,
+        active_detail: Option<&CatalogTitleDetail>,
+        local_series: &[VideoTile],
+        always_expand_with_imdb: bool,
+    ) -> (u64, Option<(String, (u32, u32))>) {
+        let seq = self.bump_seq();
+        let Some((season, episode)) = ep_pos else {
+            self.set_single(VideoQueueItem::from_entry(entry.clone()));
+            return (seq, None);
+        };
+
+        if let Some(tt) = imdb_id.as_deref()
+            && let Some(detail) = active_detail
+            && detail.imdb_id.eq_ignore_ascii_case(tt)
+            && !detail.episodes.is_empty()
+        {
+            let (mut items, start_idx) = build_catalog_series_queue(detail, None, Some((season, episode)));
+            if !items.is_empty() {
+                if let Some(slot) = items.get_mut(start_idx) {
+                    *slot = VideoQueueItem::from_entry(entry.clone());
+                }
+                self.set_items(items, start_idx, false, detail.title.clone());
+                return (seq, None);
+            }
         }
-        None if play_next => queue.insert(0, item),
-        _ => queue.push(item),
-    }
-    if label.is_empty() {
-        *label = "Up Next".to_string();
-    }
-    let upcoming = VideoQueueSnapshot::build(queue, *index, *shuffle, label).upcoming_count();
-    (added_label, upcoming)
-}
 
-pub fn remove_queue_item(queue: &mut Vec<VideoQueueItem>, index: &mut Option<usize>, idx: usize) -> bool {
-    if idx >= queue.len() || *index == Some(idx) {
-        return false;
-    }
-    queue.remove(idx);
-    if let Some(cur) = *index
-        && idx < cur
-    {
-        *index = Some(cur - 1);
-    }
-    true
-}
+        if let Some(tile) = find_local_series_tile(local_series, entry, imdb_id.as_deref()) {
+            let (items, start_idx) = build_library_series_queue(&tile, Some(entry));
+            self.set_items(items, start_idx, false, tile.title);
+        } else {
+            self.set_single(VideoQueueItem::from_entry(entry.clone()));
+        }
 
-pub fn shuffle_upcoming_items(queue: &mut [VideoQueueItem], index: Option<usize>, shuffle: &mut bool) -> bool {
-    let start = index.map_or(0, |cur| cur + 1);
-    if start + 1 >= queue.len() {
-        return false;
+        let expand = imdb_id
+            .filter(|_| always_expand_with_imdb || self.items.len() <= 1)
+            .map(|tt| (tt, (season, episode)));
+        (seq, expand)
     }
-    fisher_yates_shuffle(&mut queue[start..], random_seed());
-    *shuffle = true;
-    true
-}
 
-pub fn clear_upcoming_items(queue: &mut Vec<VideoQueueItem>, index: Option<usize>, shuffle: &mut bool) {
-    match index {
-        Some(cur) => queue.truncate(cur + 1),
-        None => queue.clear(),
+    /// Populates a queue for an external Play Cascade target. Returns `Some((imdb_id, (season, episode)))`
+    /// when an async `/v1/catalog/title` expansion should be spawned.
+    pub fn populate_for_external(
+        &mut self,
+        req: &ExternalSearchRequest,
+        meta: &PlayTargetMeta,
+        active_detail: Option<&CatalogTitleDetail>,
+    ) -> Option<(String, (u32, u32))> {
+        self.set_single(VideoQueueItem::from_external(req.clone(), meta.clone(), None));
+        let (season, episode) = meta.season.zip(meta.episode)?;
+        let imdb_id = req.imdb_id.clone().or_else(|| extract_imdb_id(&meta.id))?;
+        if let Some(detail) = active_detail
+            && detail.imdb_id.eq_ignore_ascii_case(&imdb_id)
+            && !detail.episodes.is_empty()
+        {
+            let (items, start_idx) = build_catalog_series_queue(detail, None, Some((season, episode)));
+            if !items.is_empty() {
+                self.set_items(items, start_idx, false, detail.title.clone());
+                return None;
+            }
+        }
+        Some((imdb_id, (season, episode)))
     }
-    *shuffle = false;
+
+    /// Applies an async `/v1/catalog/title` series expansion if `seq` is still current and
+    /// the catalog yields more episodes than currently queued. Returns `true` if updated.
+    pub fn apply_catalog_expansion(
+        &mut self,
+        seq: u64,
+        detail: &CatalogTitleDetail,
+        episode_pos: (u32, u32),
+        current_entry: Option<Entry>,
+    ) -> bool {
+        if self.play_seq != seq || detail.episodes.is_empty() {
+            return false;
+        }
+        let (mut items, start_idx) = build_catalog_series_queue(detail, None, Some(episode_pos));
+        if items.len() <= 1 || items.len() <= self.items.len() {
+            return false;
+        }
+        if let Some(entry) = current_entry
+            && let Some(slot) = items.get_mut(start_idx)
+        {
+            *slot = VideoQueueItem::from_entry(entry);
+        }
+        self.set_items(items, start_idx, false, detail.title.clone());
+        true
+    }
+
+    pub fn start(
+        &mut self,
+        mut items: Vec<VideoQueueItem>,
+        start_idx: usize,
+        shuffle: bool,
+        label: String,
+    ) -> Option<usize> {
+        if items.is_empty() {
+            return None;
+        }
+        let idx = if shuffle {
+            fisher_yates_shuffle(&mut items, random_seed());
+            0
+        } else {
+            start_idx.min(items.len().saturating_sub(1))
+        };
+        self.set_items(items, idx, shuffle, label);
+        Some(idx)
+    }
+
+    pub fn enqueue(
+        &mut self,
+        active_entry: Option<Entry>,
+        item: VideoQueueItem,
+        play_next: bool,
+    ) -> (String, usize) {
+        if self.items.is_empty()
+            && let Some(cur) = active_entry
+        {
+            self.items.push(VideoQueueItem::from_entry(cur));
+            self.index = Some(0);
+            self.shuffle = false;
+            if self.label.is_empty() {
+                self.label = "Up Next".to_string();
+            }
+        }
+        let added_label = item.display_label();
+        match self.index {
+            Some(cur) if play_next => {
+                let pos = (cur + 1).min(self.items.len());
+                self.items.insert(pos, item);
+            }
+            None if play_next => self.items.insert(0, item),
+            _ => self.items.push(item),
+        }
+        if self.label.is_empty() {
+            self.label = "Up Next".to_string();
+        }
+        let upcoming = self.snapshot().upcoming_count();
+        (added_label, upcoming)
+    }
+
+    pub fn next_index(&self) -> Option<usize> {
+        let next = self.index? + 1;
+        (next < self.items.len()).then_some(next)
+    }
+
+    pub fn can_jump_to(&self, idx: usize) -> bool {
+        idx < self.items.len() && self.index != Some(idx)
+    }
+
+    pub fn select_index(&mut self, idx: usize) -> Option<VideoQueueItem> {
+        let item = self.items.get(idx)?.clone();
+        self.index = Some(idx);
+        self.last_prewarmed_id = None;
+        Some(item)
+    }
+
+    pub fn select_by_id(&mut self, id: &str) -> bool {
+        if let Some(pos) = self.items.iter().position(|q| q.id == id) {
+            self.index = Some(pos);
+            self.last_prewarmed_id = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn remove(&mut self, idx: usize) -> bool {
+        if idx >= self.items.len() || self.index == Some(idx) {
+            return false;
+        }
+        self.items.remove(idx);
+        if let Some(cur) = self.index
+            && idx < cur
+        {
+            self.index = Some(cur - 1);
+        }
+        true
+    }
+
+    pub fn shuffle_upcoming(&mut self) -> bool {
+        let start = self.index.map_or(0, |cur| cur + 1);
+        if start + 1 >= self.items.len() {
+            return false;
+        }
+        fisher_yates_shuffle(&mut self.items[start..], random_seed());
+        self.shuffle = true;
+        true
+    }
+
+    pub fn clear_upcoming(&mut self) {
+        match self.index {
+            Some(cur) => self.items.truncate(cur + 1),
+            None => self.items.clear(),
+        }
+        self.shuffle = false;
+        self.last_prewarmed_id = None;
+    }
+
+    /// Returns the next item to prewarm if it has not already been prewarmed, recording its id.
+    pub fn claim_next_prewarm(&mut self) -> Option<VideoQueueItem> {
+        let Some(item) = self.next_item().cloned() else {
+            self.last_prewarmed_id = None;
+            return None;
+        };
+        if self.last_prewarmed_id.as_deref() == Some(item.id.as_str()) {
+            return None;
+        }
+        self.last_prewarmed_id = Some(item.id.clone());
+        Some(item)
+    }
+
+    /// Replaces or appends unseen related Discover videos into the queue.
+    pub fn apply_discover_watch(
+        &mut self,
+        video: &DiscoverWatchResult,
+        watched_urls: &HashSet<String>,
+        preserve_queue: bool,
+    ) {
+        let unseen = filter_unseen_related(&video.related, watched_urls);
+        if preserve_queue && !self.items.is_empty() {
+            let existing: HashSet<String> = self
+                .items
+                .iter()
+                .filter_map(VideoQueueItem::discover_url)
+                .map(str::to_string)
+                .collect();
+            for item in unseen {
+                if !existing.contains(item.url.trim()) {
+                    self.items.push(VideoQueueItem::from_discover_item(&item));
+                }
+            }
+            return;
+        }
+        let mut items = Vec::with_capacity(1 + unseen.len());
+        items.push(VideoQueueItem::from_discover_watch(video));
+        for item in &unseen {
+            items.push(VideoQueueItem::from_discover_item(item));
+        }
+        let creator = video.creator.display_name().trim();
+        let label = if creator.is_empty() {
+            "Up Next".to_string()
+        } else {
+            format!("Up Next · {creator}")
+        };
+        self.set_items(items, 0, false, label);
+    }
 }
 
 #[cfg(test)]
@@ -587,5 +918,39 @@ mod tests {
         assert_eq!(q.title, "Space Documentary");
         assert_eq!(q.subtitle, "AstroLab");
         assert_eq!(q.discover_url(), Some("https://youtube.com/watch?v=abc123"));
+    }
+
+    #[test]
+    fn video_queue_state_handles_expansion_prewarm_and_navigation() {
+        let detail = CatalogTitleDetail {
+            imdb_id: "tt0903747".into(),
+            media_type: "series".into(),
+            title: "Breaking Bad".into(),
+            year: Some(2008),
+            episodes: vec![
+                CatalogEpisode { season: 1, episode: 1, title: "Pilot".into(), ..CatalogEpisode::default() },
+                CatalogEpisode { season: 1, episode: 2, title: "Cat's in the Bag...".into(), ..CatalogEpisode::default() },
+                CatalogEpisode { season: 1, episode: 3, title: "...And the Bag's in the River".into(), ..CatalogEpisode::default() },
+            ],
+            ..CatalogTitleDetail::default()
+        };
+        let ep1 = sample_entry("k1", 1, 1, 100);
+        let mut q = VideoQueueState::default();
+        let (seq, expand) = q.populate_for_entry(&ep1, Some((1, 1)), Some("tt0903747".into()), None, &[], true);
+        assert_eq!(q.len(), 1);
+        assert_eq!(expand, Some(("tt0903747".into(), (1, 1))));
+        assert!(q.apply_catalog_expansion(seq, &detail, (1, 1), Some(ep1.clone())));
+        assert_eq!(q.len(), 3);
+        assert_eq!(q.index, Some(0));
+        assert!(q.has_next());
+        assert_eq!(q.next_index(), Some(1));
+        assert_eq!(q.claim_next_prewarm().map(|i| i.subtitle), Some("S01E02 · Cat's in the Bag...".into()));
+        // Second claim for same next item is deduplicated
+        assert!(q.claim_next_prewarm().is_none());
+        // Stale sequence is ignored
+        assert!(!q.apply_catalog_expansion(seq.wrapping_add(1), &detail, (1, 1), None));
+        q.clear_upcoming();
+        assert_eq!(q.len(), 1);
+        assert!(!q.has_next());
     }
 }

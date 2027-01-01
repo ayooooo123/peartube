@@ -86,9 +86,8 @@ use crate::playback_continuity::{
 use crate::settings_screen::SettingsForm;
 use crate::theme::{ACCENT, BG, BRAND, BRAND_HOVER, DIM, INK, PEARL};
 use crate::video_queue::{
-    VideoQueueItem, VideoQueueSnapshot, VideoQueueSource, build_catalog_series_queue,
-    build_library_series_queue, clear_upcoming_items, enqueue_queue_item, extract_imdb_id,
-    find_local_series_tile, prepare_queue_start, remove_queue_item, shuffle_upcoming_items,
+    VideoQueueItem, VideoQueueSnapshot, VideoQueueSource, VideoQueueState, entry_external_fallback,
+    extract_imdb_id,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -471,13 +470,8 @@ pub struct PearTube {
     pub external_play_busy: bool,
     /// The part of `external_play_busy` that is a cast. A newer play does not replace it.
     pub external_cast_busy: bool,
-    pub video_queue: Vec<VideoQueueItem>,
-    pub video_queue_index: Option<usize>,
-    pub video_queue_shuffle: bool,
-    pub video_queue_label: String,
-    pub(crate) video_queue_play_seq: u64,
+    pub video_queue: VideoQueueState,
     pub watched_discover_urls: HashSet<String>,
-    pub(crate) last_prewarmed_queue_id: Option<String>,
     pub cinema_search_input: Entity<InputState>,
     _cinema_search_sub: Subscription,
     pub floating_pip: Option<FloatingPipHandle>,
@@ -1162,13 +1156,8 @@ impl PearTube {
             sources_picker: None,
             external_play_busy: false,
             external_cast_busy: false,
-            video_queue: Vec::new(),
-            video_queue_index: None,
-            video_queue_shuffle: false,
-            video_queue_label: String::new(),
-            video_queue_play_seq: 0,
+            video_queue: VideoQueueState::default(),
             watched_discover_urls: HashSet::new(),
-            last_prewarmed_queue_id: None,
             cinema_search_input: inputs.cinema_search_input,
             _cinema_search_sub: inputs.cinema_search_sub,
             floating_pip: None,
@@ -3901,7 +3890,7 @@ impl PearTube {
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 this.unified_search.resolving_id = None;
-                if this.video_queue_play_seq != seq {
+                if this.video_queue.play_seq() != seq {
                     return cx.notify();
                 }
                 match outcome {
@@ -7851,26 +7840,15 @@ impl PearTube {
     // ---- Unified Video Queue & Next-Episode Prewarm ----
 
     pub fn video_queue_snapshot(&self) -> VideoQueueSnapshot {
-        VideoQueueSnapshot::build(
-            &self.video_queue,
-            self.video_queue_index,
-            self.video_queue_shuffle,
-            &self.video_queue_label,
-        )
+        self.video_queue.snapshot()
     }
 
     pub fn has_next_in_video_queue(&self) -> bool {
-        self.video_queue_index
-            .is_some_and(|idx| idx + 1 < self.video_queue.len())
+        self.video_queue.has_next()
     }
 
     pub(crate) fn reset_video_queue_state(&mut self) {
-        self.video_queue.clear();
-        self.video_queue_index = None;
-        self.video_queue_shuffle = false;
-        self.video_queue_label.clear();
-        self.last_prewarmed_queue_id = None;
-        self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
+        self.video_queue.reset();
     }
 
     fn active_play_entity(&self, cx: &App) -> Option<Entity<PlayScreen>> {
@@ -7892,10 +7870,10 @@ impl PearTube {
 
     /// Starts a play that was picked by hand. The one it replaces no longer shows as busy, since its answer is dropped.
     pub fn replace_pending_play(&mut self, cx: &mut Context<Self>) -> u64 {
-        self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
+        let seq = self.video_queue.bump_seq();
         self.external_play_busy = self.external_cast_busy;
         self.set_player_advancing(None, cx);
-        self.video_queue_play_seq
+        seq
     }
 
     pub fn set_player_advancing(&self, label: Option<String>, cx: &mut Context<Self>) {
@@ -7905,23 +7883,15 @@ impl PearTube {
     }
 
     pub fn prewarm_next_in_queue(&mut self, cx: &mut Context<Self>) {
-        let next_item = self
-            .video_queue_index
-            .and_then(|idx| self.video_queue.get(idx + 1))
-            .cloned();
-        let Some(item) = next_item else {
-            self.last_prewarmed_queue_id = None;
+        let Some(item) = self.video_queue.claim_next_prewarm() else {
             return;
         };
-        if self.last_prewarmed_queue_id.as_deref() == Some(item.id.as_str()) {
-            return;
-        }
         match item.source {
             VideoQueueSource::External(req, _) => {
                 let Some(client) = self.api_client() else {
+                    self.video_queue.last_prewarmed_id = None;
                     return;
                 };
-                self.last_prewarmed_queue_id = Some(item.id);
                 cx.background_executor()
                     .spawn(async move {
                         let _ = run_blocking(move || client.external_prewarm(&req)).await;
@@ -7929,7 +7899,6 @@ impl PearTube {
                     .detach();
             }
             VideoQueueSource::Library(entry) => {
-                self.last_prewarmed_queue_id = Some(item.id);
                 if !entry.locked && !entry.key.is_empty() {
                     let warm_key = entry.key;
                     cx.background_executor()
@@ -7941,16 +7910,10 @@ impl PearTube {
                         .detach();
                 }
             }
-            VideoQueueSource::DiscoverVideo { .. } => {}
+            VideoQueueSource::DiscoverVideo { .. } => {
+                self.video_queue.last_prewarmed_id = None;
+            }
         }
-    }
-
-    pub fn set_standalone_single_video_queue(&mut self, item: VideoQueueItem) {
-        self.video_queue = vec![item];
-        self.video_queue_index = Some(0);
-        self.video_queue_shuffle = false;
-        self.video_queue_label.clear();
-        self.last_prewarmed_queue_id = None;
     }
 
     /// Populates a full multi-season series queue when playing an episode
@@ -7962,55 +7925,22 @@ impl PearTube {
         meta: Option<&PlayTargetMeta>,
         cx: &mut Context<Self>,
     ) {
-        self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
-        let seq = self.video_queue_play_seq;
         let ep_pos = entry
             .season
             .zip(entry.episode)
             .or_else(|| meta.and_then(|m| m.season.zip(m.episode)));
-
-        let Some((season, episode)) = ep_pos else {
-            self.set_standalone_single_video_queue(VideoQueueItem::from_entry(entry.clone()));
-            return;
-        };
-
         let imdb_id = extract_imdb_id(&entry.id)
             .or_else(|| meta.and_then(|m| extract_imdb_id(&m.id)));
-
-        if let Some(tt) = imdb_id.as_deref()
-            && let Some(detail) = self.external_catalog.detail.as_ref()
-            && detail.imdb_id.eq_ignore_ascii_case(tt)
-            && !detail.episodes.is_empty()
-        {
-            let (mut items, start_idx) = build_catalog_series_queue(detail, None, Some((season, episode)));
-            if !items.is_empty() {
-                if let Some(slot) = items.get_mut(start_idx) {
-                    *slot = VideoQueueItem::from_entry(entry.clone());
-                }
-                self.video_queue = items;
-                self.video_queue_index = Some(start_idx);
-                self.video_queue_shuffle = false;
-                self.video_queue_label = detail.title.clone();
-                self.last_prewarmed_queue_id = None;
-                return;
-            }
-        }
-
-        if let Some(tile) = find_local_series_tile(&self.catalog.series, entry, imdb_id.as_deref()) {
-            let (items, start_idx) = build_library_series_queue(&tile, Some(entry));
-            self.video_queue = items;
-            self.video_queue_index = Some(start_idx);
-            self.video_queue_shuffle = false;
-            self.video_queue_label = tile.title;
-            self.last_prewarmed_queue_id = None;
-        } else {
-            self.set_standalone_single_video_queue(VideoQueueItem::from_entry(entry.clone()));
-        }
-
-        if let Some(tt) = imdb_id
-            && (meta.is_some() || self.video_queue.len() <= 1)
-        {
-            self.expand_series_queue_from_catalog(tt, (season, episode), Some(entry.clone()), seq, cx);
+        let (seq, expand) = self.video_queue.populate_for_entry(
+            entry,
+            ep_pos,
+            imdb_id,
+            self.external_catalog.detail.as_ref(),
+            &self.catalog.series,
+            meta.is_some(),
+        );
+        if let Some((tt, pos)) = expand {
+            self.expand_series_queue_from_catalog(tt, pos, Some(entry.clone()), seq, cx);
         }
     }
 
@@ -8026,31 +7956,18 @@ impl PearTube {
             return;
         };
         cx.spawn(async move |this, cx| {
-            let res = run_blocking(move || client.catalog_title(&imdb_id, Some("series"))).await;
-            let Ok(Ok(detail)) = res else {
+            let Ok(Ok(detail)) =
+                run_blocking(move || client.catalog_title(&imdb_id, Some("series"))).await
+            else {
                 return;
             };
-            if detail.episodes.is_empty() {
-                return;
-            }
-            let (mut items, start_idx) = build_catalog_series_queue(&detail, None, Some(episode_pos));
-            if items.len() <= 1 {
-                return;
-            }
             let _ = this.update(cx, |this, cx| {
-                if this.video_queue_play_seq != seq || items.len() <= this.video_queue.len() {
+                if !this
+                    .video_queue
+                    .apply_catalog_expansion(seq, &detail, episode_pos, current_entry)
+                {
                     return;
                 }
-                if let Some(entry) = current_entry
-                    && let Some(slot) = items.get_mut(start_idx)
-                {
-                    *slot = VideoQueueItem::from_entry(entry);
-                }
-                this.video_queue = items;
-                this.video_queue_index = Some(start_idx);
-                this.video_queue_shuffle = false;
-                this.video_queue_label = detail.title;
-                this.last_prewarmed_queue_id = None;
                 this.sync_video_queue_to_player(cx);
                 this.prewarm_next_in_queue(cx);
                 cx.notify();
@@ -8059,42 +7976,19 @@ impl PearTube {
         .detach();
     }
 
-    pub fn prepare_standalone_video_queue(&mut self, item: VideoQueueItem) {
-        if self.video_queue_index.is_none() && !self.video_queue.is_empty() {
-            self.video_queue.insert(0, item);
-            self.video_queue_index = Some(0);
-            if self.video_queue_label.is_empty() {
-                self.video_queue_label = "Up Next".to_string();
-            }
-        } else {
-            self.video_queue = vec![item];
-            self.video_queue_index = Some(0);
-            self.video_queue_shuffle = false;
-            self.video_queue_label.clear();
-        }
-        self.last_prewarmed_queue_id = None;
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn start_video_queue(
         &mut self,
-        mut items: Vec<VideoQueueItem>,
+        items: Vec<VideoQueueItem>,
         start_idx: usize,
         shuffle: bool,
         label: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if items.is_empty() {
-            return;
+        if let Some(idx) = self.video_queue.start(items, start_idx, shuffle, label) {
+            self.play_video_queue_index(idx, None, window, cx);
         }
-        let idx = prepare_queue_start(&mut items, start_idx, shuffle);
-        self.video_queue = items;
-        self.video_queue_index = Some(idx);
-        self.video_queue_shuffle = shuffle;
-        self.video_queue_label = label;
-        self.last_prewarmed_queue_id = None;
-        self.play_video_queue_index(idx, None, window, cx);
     }
 
     pub fn enqueue_video(&mut self, item: VideoQueueItem, play_next: bool, cx: &mut Context<Self>) {
@@ -8103,15 +7997,7 @@ impl PearTube {
             .is_empty()
             .then(|| self.active_play_entity(cx).map(|p| p.read(cx).entry().clone()))
             .flatten();
-        let (added_label, upcoming) = enqueue_queue_item(
-            &mut self.video_queue,
-            &mut self.video_queue_index,
-            &mut self.video_queue_shuffle,
-            &mut self.video_queue_label,
-            active_entry,
-            item,
-            play_next,
-        );
+        let (added_label, upcoming) = self.video_queue.enqueue(active_entry, item, play_next);
         let msg = if play_next {
             format!("Queued “{added_label}” to play next ({upcoming} up next).")
         } else {
@@ -8123,20 +8009,16 @@ impl PearTube {
     }
 
     pub fn play_next_in_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(cur) = self.video_queue_index else {
+        let Some(next_idx) = self.video_queue.next_index() else {
             return false;
         };
-        let next_idx = cur + 1;
-        if next_idx >= self.video_queue.len() {
-            return false;
-        }
         self.save_active_video_progress(cx);
         self.play_video_queue_index(next_idx, Some(0), window, cx);
         true
     }
 
     pub fn jump_to_queue_index(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if idx >= self.video_queue.len() || self.video_queue_index == Some(idx) {
+        if !self.video_queue.can_jump_to(idx) {
             return;
         }
         self.save_active_video_progress(cx);
@@ -8144,7 +8026,7 @@ impl PearTube {
     }
 
     pub fn remove_from_queue(&mut self, idx: usize, cx: &mut Context<Self>) {
-        if !remove_queue_item(&mut self.video_queue, &mut self.video_queue_index, idx) {
+        if !self.video_queue.remove(idx) {
             return;
         }
         self.sync_video_queue_to_player(cx);
@@ -8153,7 +8035,7 @@ impl PearTube {
     }
 
     pub fn shuffle_upcoming(&mut self, cx: &mut Context<Self>) {
-        if !shuffle_upcoming_items(&mut self.video_queue, self.video_queue_index, &mut self.video_queue_shuffle) {
+        if !self.video_queue.shuffle_upcoming() {
             return;
         }
         self.sync_video_queue_to_player(cx);
@@ -8162,8 +8044,7 @@ impl PearTube {
     }
 
     pub fn clear_upcoming_queue(&mut self, cx: &mut Context<Self>) {
-        clear_upcoming_items(&mut self.video_queue, self.video_queue_index, &mut self.video_queue_shuffle);
-        self.last_prewarmed_queue_id = None;
+        self.video_queue.clear_upcoming();
         self.sync_video_queue_to_player(cx);
         cx.notify();
     }
@@ -8177,66 +8058,7 @@ impl PearTube {
     }
 
     pub fn entry_external_fallback(entry: &Entry) -> Option<(ExternalSearchRequest, PlayTargetMeta)> {
-        if is_saved(entry) {
-            return None;
-        }
-        let imdb = entry
-            .id
-            .strip_prefix("imdb:")
-            .and_then(|rest| rest.split(':').next())
-            .filter(|tt| tt.starts_with("tt") && tt.len() > 2 && tt[2..].bytes().all(|b| b.is_ascii_digit()))
-            .map(str::to_string);
-        let is_series = entry.season.is_some() && entry.episode.is_some();
-        if imdb.is_none() && !is_series {
-            return None;
-        }
-        let title = if !entry.base_title.is_empty() {
-            entry.base_title.clone()
-        } else {
-            entry.title.clone()
-        };
-        let year = entry.year.as_deref().and_then(|y| y.parse::<u32>().ok());
-        if let (Some(s), Some(e)) = (entry.season, entry.episode) {
-            let req = match &imdb {
-                Some(tt) => ExternalSearchRequest::for_episode(tt, &title, year, s, e),
-                None => ExternalSearchRequest {
-                    id: Some(entry.id.clone()),
-                    media_type: Some("series".into()),
-                    title: Some(title.clone()),
-                    query: Some(title.clone()),
-                    year,
-                    season: Some(s),
-                    episode: Some(e),
-                    ..Default::default()
-                },
-            };
-            let id = imdb
-                .as_deref()
-                .map(|tt| format!("imdb:{tt}:s{s:02}e{e:02}"))
-                .unwrap_or_else(|| entry.id.clone());
-            Some((
-                req,
-                PlayTargetMeta {
-                    id,
-                    title,
-                    year,
-                    season: Some(s),
-                    episode: Some(e),
-                },
-            ))
-        } else {
-            let tt = imdb?;
-            Some((
-                ExternalSearchRequest::for_movie(&tt, &title, year),
-                PlayTargetMeta {
-                    id: format!("imdb:{tt}"),
-                    title,
-                    year,
-                    season: None,
-                    episode: None,
-                },
-            ))
-        }
+        entry_external_fallback(entry)
     }
 
     fn play_video_queue_index(
@@ -8246,13 +8068,10 @@ impl PearTube {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(item) = self.video_queue.get(idx).cloned() else {
+        let Some(item) = self.video_queue.select_index(idx) else {
             return;
         };
-        self.video_queue_index = Some(idx);
-        self.last_prewarmed_queue_id = None;
-        self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
-        let seq = self.video_queue_play_seq;
+        let seq = self.video_queue.bump_seq();
         self.sync_video_queue_to_player(cx);
         self.prewarm_next_in_queue(cx);
 
@@ -8325,19 +8144,19 @@ impl PearTube {
         }
         let is_movie = entry.season.is_none() && entry.id.starts_with("imdb:");
         if is_movie {
-            self.set_standalone_single_video_queue(VideoQueueItem::from_entry(entry.clone()));
-            self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
-        } else if self.video_queue_index.is_none() && !self.video_queue.is_empty() {
-            self.prepare_standalone_video_queue(VideoQueueItem::from_entry(entry.clone()));
-            self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
+            self.video_queue.set_single(VideoQueueItem::from_entry(entry.clone()));
+            self.video_queue.bump_seq();
+        } else if self.video_queue.index.is_none() && !self.video_queue.is_empty() {
+            self.video_queue.prepare_standalone(VideoQueueItem::from_entry(entry.clone()));
+            self.video_queue.bump_seq();
         } else if entry.season.is_some() {
             self.populate_series_queue_for_playback(&entry, None, cx);
         } else {
-            self.prepare_standalone_video_queue(VideoQueueItem::from_entry(entry.clone()));
-            self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
+            self.video_queue.prepare_standalone(VideoQueueItem::from_entry(entry.clone()));
+            self.video_queue.bump_seq();
         }
         let place = self.place_for(&entry);
-        self.start_entry(entry, place, self.video_queue_play_seq, window, cx);
+        self.start_entry(entry, place, self.video_queue.play_seq(), window, cx);
     }
 
     /// Plays or casts an entry, after a stream is found for it if it needs one. A TV finds one itself, but not for an
@@ -8617,10 +8436,7 @@ impl PearTube {
                 } else {
                     None
                 };
-                if let Some(pos) = self.video_queue.iter().position(|q| q.id == target.id) {
-                    self.video_queue_index = Some(pos);
-                    self.last_prewarmed_queue_id = None;
-                }
+                self.video_queue.select_by_id(&target.id);
                 window.set_background_appearance(WindowBackgroundAppearance::Opaque);
                 self.player_events = None;
                 self.player_observer = None;

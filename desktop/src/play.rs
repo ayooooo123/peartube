@@ -30,8 +30,8 @@ use crate::app::{WatchProgress, resume_ms};
 use crate::external_api::ExternalPlayContext;
 use crate::list::{format_bytes, label, origin};
 use crate::playback_continuity::{
-    NormalizedChapter, SkipPrompt, chapter_gap_fractions, detect_skip_credits_or_next_prompt,
-    detect_skip_intro_prompt, normalize_chapters,
+    NormalizedChapter, SkipPrompt, chapter_gap_fractions, detect_active_skip_prompt,
+    normalize_chapters,
 };
 use crate::theme::{ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, INK, float_edge, over_video_edge};
 use crate::video::VideoView;
@@ -213,11 +213,7 @@ impl PlayScreen {
             return None;
         }
         let duration_ms = self.state.duration.map(|d| d.as_millis() as u64).unwrap_or(0);
-        if duration_ms == 0 {
-            return None;
-        }
         let position_ms = self.state.position.as_millis() as u64;
-        let chapters = self.normalized_chapters();
         let is_episode = self.entry.season.is_some()
             || self.external_ctx.as_ref().is_some_and(|e| e.season.is_some());
         let is_external_video = self.entry.source_kind == "discover-video"
@@ -227,25 +223,17 @@ impl PlayScreen {
                 .is_some_and(|e| e.provider == "discover-video");
         let has_next = self.queue.has_next();
         let next_title = self.queue.next_item().map(|n| n.title.as_str());
-
-        if let Some(prompt) = detect_skip_intro_prompt(position_ms, duration_ms, &chapters, is_episode)
-            && !self.dismissed_skip_keys.contains(&prompt.key)
-        {
-            return Some(prompt);
-        }
-        if let Some(prompt) = detect_skip_credits_or_next_prompt(
+        detect_active_skip_prompt(
             position_ms,
             duration_ms,
-            &chapters,
+            &self.state.chapters,
+            &self.discover_chapters,
             is_episode,
             is_external_video,
             has_next,
             next_title,
-        ) && !self.dismissed_skip_keys.contains(&prompt.key)
-        {
-            return Some(prompt);
-        }
-        None
+            &self.dismissed_skip_keys,
+        )
     }
 
     pub fn external_ctx(&self) -> Option<&ExternalPlayContext> {

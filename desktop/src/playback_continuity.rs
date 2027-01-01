@@ -330,6 +330,44 @@ pub fn detect_skip_credits_or_next_prompt(
     None
 }
 
+/// Evaluates normalized chapters and detects the highest-priority active skip prompt
+/// (intro/recap first, then credits/up-next) while excluding any prompt key already dismissed.
+#[allow(clippy::too_many_arguments)]
+pub fn detect_active_skip_prompt(
+    position_ms: u64,
+    duration_ms: u64,
+    container_chapters: &[player::Chapter],
+    discover_chapters: &[VideoChapter],
+    is_episode: bool,
+    is_external_video: bool,
+    has_next: bool,
+    next_title: Option<&str>,
+    dismissed_keys: &HashSet<String>,
+) -> Option<SkipPrompt> {
+    if duration_ms == 0 {
+        return None;
+    }
+    let chapters = normalize_chapters(container_chapters, discover_chapters, duration_ms);
+    if let Some(prompt) = detect_skip_intro_prompt(position_ms, duration_ms, &chapters, is_episode)
+        && !dismissed_keys.contains(&prompt.key)
+    {
+        return Some(prompt);
+    }
+    if let Some(prompt) = detect_skip_credits_or_next_prompt(
+        position_ms,
+        duration_ms,
+        &chapters,
+        is_episode,
+        is_external_video,
+        has_next,
+        next_title,
+    ) && !dismissed_keys.contains(&prompt.key)
+    {
+        return Some(prompt);
+    }
+    None
+}
+
 /// Filters related Discover videos for continuous auto-play, excluding live
 /// streams, blank URLs, URLs already watched in this session, and duplicates.
 pub fn filter_unseen_related(
@@ -636,5 +674,46 @@ mod tests {
         assert!(!is_persistent_notice("Saved “Movie” to your library."));
         assert!(!is_persistent_notice("Added to play next"));
         assert!(!is_persistent_notice("Following Creator"));
+    }
+
+    #[test]
+    fn detect_active_skip_prompt_filters_dismissed_keys() {
+        let dur = 24 * 60_000;
+        let container = vec![
+            mk_container_ch(Some("Opening"), 10_000, Some(95_000)),
+            mk_container_ch(Some("End Credits"), 1_320_000, Some(dur)),
+        ];
+        let mut dismissed = HashSet::new();
+        let intro = detect_active_skip_prompt(
+            20_000,
+            dur,
+            &container,
+            &[],
+            true,
+            false,
+            true,
+            Some("Next Ep"),
+            &dismissed,
+        )
+        .expect("intro prompt");
+        assert_eq!(intro.kind, SkipPromptKind::Intro);
+        dismissed.insert(intro.key);
+        assert!(
+            detect_active_skip_prompt(20_000, dur, &container, &[], true, false, true, Some("Next Ep"), &dismissed)
+                .is_none()
+        );
+        let credits = detect_active_skip_prompt(
+            1_350_000,
+            dur,
+            &container,
+            &[],
+            true,
+            false,
+            true,
+            Some("Next Ep"),
+            &dismissed,
+        )
+        .expect("credits prompt");
+        assert_eq!(credits.kind, SkipPromptKind::CreditsNextEpisode);
     }
 }

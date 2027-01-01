@@ -2548,29 +2548,14 @@ impl PearTube {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.set_standalone_single_video_queue(VideoQueueItem::from_external(req.clone(), meta.clone(), None));
-        self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
-        let seq = self.video_queue_play_seq;
-        if let (Some(season), Some(episode)) = (meta.season, meta.episode)
-            && let Some(imdb_id) = req
-                .imdb_id
-                .clone()
-                .or_else(|| crate::video_queue::extract_imdb_id(&meta.id))
-        {
-            if let Some(detail) = self.external_catalog.detail.as_ref()
-                && detail.imdb_id.eq_ignore_ascii_case(&imdb_id)
-                && !detail.episodes.is_empty()
-            {
-                let (items, start_idx) = build_catalog_series_queue(detail, None, Some((season, episode)));
-                if !items.is_empty() {
-                    self.video_queue = items;
-                    self.video_queue_index = Some(start_idx);
-                    self.video_queue_shuffle = false;
-                    self.video_queue_label = detail.title.clone();
-                }
-            } else {
-                self.expand_series_queue_from_catalog(imdb_id, (season, episode), None, seq, cx);
-            }
+        let expand = self.video_queue.populate_for_external(
+            &req,
+            &meta,
+            self.external_catalog.detail.as_ref(),
+        );
+        let seq = self.video_queue.bump_seq();
+        if let Some((imdb_id, pos)) = expand {
+            self.expand_series_queue_from_catalog(imdb_id, pos, None, seq, cx);
         }
         let place = last_watched(&self.watch_history, &meta.id).and_then(Place::of);
         self.resolve_and_play_external(req, meta, place, seq, window, cx);
@@ -2611,7 +2596,7 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.video_queue_play_seq != seq {
+                if this.video_queue.play_seq() != seq {
                     return;
                 }
                 this.external_play_busy = false;
@@ -2722,7 +2707,7 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.video_queue_play_seq != seq {
+                if this.video_queue.play_seq() != seq {
                     if let Some(p) = &mut this.sources_picker {
                         p.resolving_id = None;
                     }

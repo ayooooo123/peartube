@@ -43,16 +43,15 @@ use peartube::external_api::{
 };
 use peartube::playback::{CODECS, FULLSCREEN_COOLDOWN, SKIP, clock, track_label};
 use peartube::playback_continuity::{
-    ERROR_AUTO_DISMISS_MS, NOTICE_AUTO_DISMISS_MS, SkipPrompt, detect_skip_credits_or_next_prompt,
-    detect_skip_intro_prompt, is_persistent_notice, normalize_chapters,
+    ERROR_AUTO_DISMISS_MS, NOTICE_AUTO_DISMISS_MS, SkipPrompt, detect_active_skip_prompt,
+    is_persistent_notice,
 };
 use peartube::personal_files;
 use peartube::settings::{Settings, SourceSpec};
 use peartube::soundfont;
 use peartube::video_queue::{
-    VideoQueueItem, VideoQueueSnapshot, VideoQueueSource, build_catalog_series_queue,
-    build_library_series_queue, clear_upcoming_items, enqueue_queue_item, extract_imdb_id,
-    find_local_series_tile, prepare_queue_start, remove_queue_item, shuffle_upcoming_items,
+    VideoQueueItem, VideoQueueSnapshot, VideoQueueSource, VideoQueueState,
+    build_catalog_series_queue, build_library_series_queue, extract_imdb_id,
 };
 use peartube::worker::{
     AccountState, AccountSyncStatus, CastEntryMeta, DATA_DIR, Entry, Event as WorkerEvent, GlobalHit,
@@ -219,11 +218,7 @@ pub(crate) struct TvReceiverApp {
     pub(crate) active_entry: Option<Entry>,
     pub(crate) cast_entry: Option<CastEntryMeta>,
     pub(crate) external_ctx: Option<ExternalPlayContext>,
-    pub(crate) video_queue: Vec<VideoQueueItem>,
-    pub(crate) video_queue_index: Option<usize>,
-    pub(crate) video_queue_shuffle: bool,
-    pub(crate) video_queue_label: String,
-    pub(crate) video_queue_play_seq: u64,
+    pub(crate) video_queue: VideoQueueState,
     pub(crate) dismissed_skip_keys: HashSet<String>,
     pub(crate) play_mode: String,
     pub(crate) player: Option<Arc<Player>>,
@@ -367,11 +362,7 @@ impl TvReceiverApp {
             search_global_hits: Vec::new(),
             search_ext_result: None,
             play_busy: false,
-            video_queue: Vec::new(),
-            video_queue_index: None,
-            video_queue_shuffle: false,
-            video_queue_label: String::new(),
-            video_queue_play_seq: 0,
+            video_queue: VideoQueueState::default(),
             dismissed_skip_keys: HashSet::new(),
             poster_cache: HashMap::new(),
             poster_pending: HashSet::new(),
@@ -1013,32 +1004,17 @@ impl TvReceiverApp {
         if !self.may_start_film(cx) {
             return;
         }
-        self.set_standalone_single_video_queue(VideoQueueItem::from_external(req.clone(), meta.clone(), None));
-        let ep_expand = meta.season.zip(meta.episode).and_then(|(s, e)| {
-            req.imdb_id
-                .clone()
-                .or_else(|| extract_imdb_id(&meta.id))
-                .map(|tt| (tt, s, e))
-        });
-        if let Some((tt, s, e)) = &ep_expand
-            && let Some(detail) = self.title_detail.as_ref().and_then(|d| d.detail.as_ref())
-            && detail.imdb_id.eq_ignore_ascii_case(tt)
-            && !detail.episodes.is_empty()
-        {
-            let (items, start_idx) = build_catalog_series_queue(detail, None, Some((*s, *e)));
-            if !items.is_empty() {
-                self.video_queue = items;
-                self.video_queue_index = Some(start_idx);
-                self.video_queue_shuffle = false;
-                self.video_queue_label = detail.title.clone();
-            }
-        }
+        let expand = self.video_queue.populate_for_external(
+            &req,
+            &meta,
+            self.title_detail.as_ref().and_then(|d| d.detail.as_ref()),
+        );
         self.play_external_target_preserving_queue(req, meta, 0, window, cx);
-        if let Some((tt, s, e)) = ep_expand
+        if let Some((tt, pos)) = expand
             && self.video_queue.len() <= 1
         {
-            let seq = self.video_queue_play_seq;
-            self.expand_series_queue_from_catalog(tt, (s, e), None, seq, cx);
+            let seq = self.video_queue.play_seq();
+            self.expand_series_queue_from_catalog(tt, pos, None, seq, cx);
         }
     }
 
@@ -1054,8 +1030,7 @@ impl TvReceiverApp {
             self.set_error("Local peer API is still starting.", cx);
             return;
         };
-        self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
-        let seq = self.video_queue_play_seq;
+        let seq = self.video_queue.bump_seq();
         self.play_busy = true;
         self.clear_error(cx);
 
@@ -1063,7 +1038,7 @@ impl TvReceiverApp {
             let res = run_blocking(move || client.external_play(&req)?.into_playable(&meta, &client)).await;
             let outcome = res.and_then(|r| r);
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.video_queue_play_seq != seq {
+                if this.video_queue.play_seq() != seq {
                     return;
                 }
                 this.play_busy = false;
@@ -1281,30 +1256,17 @@ impl TvReceiverApp {
     }
 
     pub(crate) fn video_queue_snapshot(&self) -> VideoQueueSnapshot {
-        VideoQueueSnapshot::build(
-            &self.video_queue,
-            self.video_queue_index,
-            self.video_queue_shuffle,
-            &self.video_queue_label,
-        )
+        self.video_queue.snapshot()
     }
 
     fn reset_video_queue_state(&mut self) {
-        self.video_queue.clear();
-        self.video_queue_index = None;
-        self.video_queue_shuffle = false;
-        self.video_queue_label.clear();
-        self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
+        self.video_queue.reset();
     }
 
     fn prewarm_next_queued_video(&self, cx: &mut Context<Self>) {
-        let Some(next) = self
-            .video_queue_index
-            .and_then(|idx| self.video_queue.get(idx + 1))
+        let Some(VideoQueueSource::External(req, _)) =
+            self.video_queue.next_item().map(|item| &item.source)
         else {
-            return;
-        };
-        let VideoQueueSource::External(req, _) = &next.source else {
             return;
         };
         let Some(client) = self.api_client() else { return };
@@ -1314,13 +1276,6 @@ impl TvReceiverApp {
                 let _ = run_blocking(move || client.external_prewarm(&req)).await;
             })
             .detach();
-    }
-
-    fn set_standalone_single_video_queue(&mut self, item: VideoQueueItem) {
-        self.video_queue = vec![item];
-        self.video_queue_index = Some(0);
-        self.video_queue_shuffle = false;
-        self.video_queue_label.clear();
     }
 
     fn expand_series_queue_from_catalog(
@@ -1335,30 +1290,18 @@ impl TvReceiverApp {
             return;
         };
         cx.spawn(async move |this, cx| {
-            let res = run_blocking(move || client.catalog_title(&imdb_id, Some("series"))).await;
-            let Ok(Ok(detail)) = res else {
+            let Ok(Ok(detail)) =
+                run_blocking(move || client.catalog_title(&imdb_id, Some("series"))).await
+            else {
                 return;
             };
-            if detail.episodes.is_empty() {
-                return;
-            }
-            let (mut items, start_idx) = build_catalog_series_queue(&detail, None, Some(episode_pos));
-            if items.len() <= 1 {
-                return;
-            }
             let _ = this.update(cx, |this, cx| {
-                if this.video_queue_play_seq != seq || items.len() <= this.video_queue.len() {
+                if !this
+                    .video_queue
+                    .apply_catalog_expansion(seq, &detail, episode_pos, current_entry)
+                {
                     return;
                 }
-                if let Some(entry) = current_entry
-                    && let Some(slot) = items.get_mut(start_idx)
-                {
-                    *slot = VideoQueueItem::from_entry(entry);
-                }
-                this.video_queue = items;
-                this.video_queue_index = Some(start_idx);
-                this.video_queue_shuffle = false;
-                this.video_queue_label = detail.title;
                 this.prewarm_next_queued_video(cx);
                 cx.notify();
             });
@@ -1377,32 +1320,22 @@ impl TvReceiverApp {
         if !self.may_start_film(cx) {
             return;
         }
-        self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
-        let seq = self.video_queue_play_seq;
         let ep_pos = entry
             .season
             .zip(entry.episode)
             .or_else(|| ext_ctx.as_ref().and_then(|e| e.season.zip(e.episode)));
-
-        if let Some((season, episode)) = ep_pos {
-            let imdb_id = extract_imdb_id(&entry.id)
-                .or_else(|| ext_ctx.as_ref().and_then(|e| extract_imdb_id(&e.media_id)));
-            if let Some(tile) = find_local_series_tile(&self.catalog.series, &entry, imdb_id.as_deref()) {
-                let (items, start_idx) = build_library_series_queue(&tile, Some(&entry));
-                self.video_queue = items;
-                self.video_queue_index = Some(start_idx);
-                self.video_queue_shuffle = false;
-                self.video_queue_label = tile.title;
-            } else {
-                self.set_standalone_single_video_queue(VideoQueueItem::from_entry(entry.clone()));
-            }
-            if let Some(tt) = imdb_id
-                && (ext_ctx.is_some() || self.video_queue.len() <= 1)
-            {
-                self.expand_series_queue_from_catalog(tt, (season, episode), Some(entry.clone()), seq, cx);
-            }
-        } else {
-            self.set_standalone_single_video_queue(VideoQueueItem::from_entry(entry.clone()));
+        let imdb_id = extract_imdb_id(&entry.id)
+            .or_else(|| ext_ctx.as_ref().and_then(|e| extract_imdb_id(&e.media_id)));
+        let (seq, expand) = self.video_queue.populate_for_entry(
+            &entry,
+            ep_pos,
+            imdb_id,
+            None,
+            &self.catalog.series,
+            ext_ctx.is_some(),
+        );
+        if let Some((tt, pos)) = expand {
+            self.expand_series_queue_from_catalog(tt, pos, Some(entry.clone()), seq, cx);
         }
 
         self.play_local_entry(entry, start_ms, ext_ctx, window, cx);
@@ -1412,22 +1345,19 @@ impl TvReceiverApp {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_video_queue(
         &mut self,
-        mut items: Vec<VideoQueueItem>,
+        items: Vec<VideoQueueItem>,
         start_idx: usize,
         shuffle: bool,
         label: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if items.is_empty() || !self.may_start_film(cx) {
+        if !self.may_start_film(cx) {
             return;
         }
-        let idx = prepare_queue_start(&mut items, start_idx, shuffle);
-        self.video_queue = items;
-        self.video_queue_index = Some(idx);
-        self.video_queue_shuffle = shuffle;
-        self.video_queue_label = label;
-        self.play_video_queue_index(idx, Some(0), window, cx);
+        if let Some(idx) = self.video_queue.start(items, start_idx, shuffle, label) {
+            self.play_video_queue_index(idx, Some(0), window, cx);
+        }
     }
 
     pub(crate) fn enqueue_video_item(
@@ -1442,15 +1372,7 @@ impl TvReceiverApp {
         let active_entry = (self.video_queue.is_empty() && self.playback_origin == PlaybackOrigin::LocalOrExternal)
             .then(|| self.active_entry.clone())
             .flatten();
-        let (label, upcoming) = enqueue_queue_item(
-            &mut self.video_queue,
-            &mut self.video_queue_index,
-            &mut self.video_queue_shuffle,
-            &mut self.video_queue_label,
-            active_entry,
-            item,
-            play_next,
-        );
+        let (label, upcoming) = self.video_queue.enqueue(active_entry, item, play_next);
         self.set_notice(
             format!("{} \"{label}\" ({upcoming} in queue).", if play_next { "Playing next:" } else { "Queued" }),
             cx,
@@ -1463,13 +1385,9 @@ impl TvReceiverApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(cur) = self.video_queue_index else {
+        let Some(next_idx) = self.video_queue.next_index() else {
             return false;
         };
-        let next_idx = cur + 1;
-        if next_idx >= self.video_queue.len() {
-            return false;
-        }
         self.play_video_queue_index(next_idx, Some(0), window, cx);
         true
     }
@@ -1484,14 +1402,13 @@ impl TvReceiverApp {
         if !self.may_start_film(cx) {
             return;
         }
-        let Some(item) = self.video_queue.get(idx).cloned() else {
+        let Some(item) = self.video_queue.select_index(idx) else {
             return;
         };
-        self.video_queue_index = Some(idx);
         let pos = start_ms.unwrap_or(0);
         match item.source {
             VideoQueueSource::Library(entry) => {
-                self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
+                self.video_queue.bump_seq();
                 self.play_local_entry(entry, pos, None, window, cx);
                 self.prewarm_next_queued_video(cx);
             }
@@ -1503,7 +1420,7 @@ impl TvReceiverApp {
     }
 
     pub(crate) fn remove_from_video_queue(&mut self, idx: usize, cx: &mut Context<Self>) {
-        if !remove_queue_item(&mut self.video_queue, &mut self.video_queue_index, idx) {
+        if !self.video_queue.remove(idx) {
             return;
         }
         self.prewarm_next_queued_video(cx);
@@ -1511,7 +1428,7 @@ impl TvReceiverApp {
     }
 
     pub(crate) fn shuffle_upcoming_video_queue(&mut self, cx: &mut Context<Self>) {
-        if !shuffle_upcoming_items(&mut self.video_queue, self.video_queue_index, &mut self.video_queue_shuffle) {
+        if !self.video_queue.shuffle_upcoming() {
             return;
         }
         self.prewarm_next_queued_video(cx);
@@ -1519,7 +1436,7 @@ impl TvReceiverApp {
     }
 
     pub(crate) fn clear_upcoming_video_queue(&mut self, cx: &mut Context<Self>) {
-        clear_upcoming_items(&mut self.video_queue, self.video_queue_index, &mut self.video_queue_shuffle);
+        self.video_queue.clear_upcoming();
         cx.notify();
     }
 
@@ -3249,35 +3166,23 @@ impl TvReceiverApp {
             return None;
         }
         let duration_ms = self.state.duration.map(|d| d.as_millis() as u64).unwrap_or(0);
-        if duration_ms == 0 {
-            return None;
-        }
         let position_ms = self.state.position.as_millis() as u64;
-        let chapters = normalize_chapters(&self.state.chapters, &[], duration_ms);
         let is_episode = self.active_entry.as_ref().is_some_and(|e| e.season.is_some())
             || self.external_ctx.as_ref().is_some_and(|e| e.season.is_some());
         let queue_snap = self.video_queue_snapshot();
         let has_next = self.playback_origin == PlaybackOrigin::LocalOrExternal && queue_snap.has_next();
         let next_title = queue_snap.next_item().map(|n| n.title.as_str());
-
-        if let Some(prompt) = detect_skip_intro_prompt(position_ms, duration_ms, &chapters, is_episode)
-            && !self.dismissed_skip_keys.contains(&prompt.key)
-        {
-            return Some(prompt);
-        }
-        if let Some(prompt) = detect_skip_credits_or_next_prompt(
+        detect_active_skip_prompt(
             position_ms,
             duration_ms,
-            &chapters,
+            &self.state.chapters,
+            &[],
             is_episode,
             false,
             has_next,
             next_title,
-        ) && !self.dismissed_skip_keys.contains(&prompt.key)
-        {
-            return Some(prompt);
-        }
-        None
+            &self.dismissed_skip_keys,
+        )
     }
 
     fn render_tv_skip_prompt_pill(&self, prompt: SkipPrompt, cx: &mut Context<Self>) -> impl IntoElement {

@@ -26,7 +26,6 @@ use crate::app::{ChannelSort, DetailView, DiscoverItemStatus, ExternalPlayLaunch
 use crate::catalog::monogram;
 use crate::external_api::ExternalPlayContext;
 use crate::list::column;
-use crate::playback_continuity::filter_unseen_related;
 use crate::sleeves::video_art;
 use crate::theme::{
     ACCENT, BG, BRAND, BRAND_ON, CARD, CARD_ELEVATED, DANGER, DIM, INK, PEARL, art_edge,
@@ -250,8 +249,8 @@ impl PearTube {
             return;
         };
         let same_queued = self
-            .video_queue_index
-            .and_then(|idx| self.video_queue.get(idx))
+            .video_queue
+            .current_item()
             .and_then(VideoQueueItem::discover_url)
             .is_some_and(|u| u == video.webpage_url.trim());
         self.play_resolved_discover_video(
@@ -367,39 +366,8 @@ impl PearTube {
         if !ext_url.is_empty() {
             self.watched_discover_urls.insert(ext_url.to_string());
         }
-
-        let unseen = filter_unseen_related(&video.related, &self.watched_discover_urls);
-        if preserve_queue && !self.video_queue.is_empty() {
-            let existing: HashSet<String> = self
-                .video_queue
-                .iter()
-                .filter_map(VideoQueueItem::discover_url)
-                .map(str::to_string)
-                .collect();
-            for item in unseen {
-                let u = item.url.trim();
-                if !existing.contains(u) {
-                    self.video_queue.push(VideoQueueItem::from_discover_item(&item));
-                }
-            }
-            return;
-        }
-
-        let mut items = Vec::with_capacity(1 + unseen.len());
-        items.push(VideoQueueItem::from_discover_watch(video));
-        for item in &unseen {
-            items.push(VideoQueueItem::from_discover_item(item));
-        }
-        self.video_queue = items;
-        self.video_queue_index = Some(0);
-        self.video_queue_shuffle = false;
-        let creator = video.creator.display_name().trim();
-        self.video_queue_label = if creator.is_empty() {
-            "Up Next".to_string()
-        } else {
-            format!("Up Next · {creator}")
-        };
-        self.last_prewarmed_queue_id = None;
+        self.video_queue
+            .apply_discover_watch(video, &self.watched_discover_urls, preserve_queue);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -443,7 +411,7 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.video_queue_play_seq != seq {
+                if this.video_queue.play_seq() != seq {
                     return;
                 }
                 this.set_player_advancing(None, cx);

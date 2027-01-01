@@ -248,6 +248,16 @@ pub fn track_name(entry: &Entry) -> String {
     "Track".to_string()
 }
 
+pub fn track_artist(entry: &Entry, fallback_artist: &str) -> String {
+    entry
+        .music
+        .as_ref()
+        .and_then(|m| m.artist.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| fallback_artist.to_string())
+}
+
 pub fn track_no(entry: &Entry) -> String {
     match (entry.season, entry.episode) {
         (Some(s), Some(e)) => {
@@ -621,19 +631,11 @@ pub fn build_catalog(entries: &[Entry]) -> Catalog {
     let mut tracks = Vec::new();
     for album in &albums {
         for item in &album.items {
-            let artist = item
-                .entry
-                .music
-                .as_ref()
-                .and_then(|m| m.artist.as_deref())
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| album.artist.clone());
             tracks.push(TrackRow {
                 entry: item.entry.clone(),
                 album_key: album.key.clone(),
                 album_title: album.album.clone(),
-                artist,
+                artist: track_artist(&item.entry, &album.artist),
                 track_no: track_no(&item.entry),
                 track_name: track_name(&item.entry),
                 hue: album.hue,

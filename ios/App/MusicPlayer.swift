@@ -268,6 +268,13 @@ final class MusicController: ObservableObject {
 
     var hasQueue: Bool { engine.hasQueue }
     var currentTrack: TrackRow? { engine.currentTrack }
+    var activeCanonicalSongId: String? {
+        guard let cur = currentTrack else { return nil }
+        return canonicalSongId(
+            title: cur.title, artist: cur.artist, album: cur.albumTitle,
+            entryKey: cur.entry.key, externalVideoId: cur.externalVideoId
+        )
+    }
     var upNextTracks: [(orderIndex: Int, track: TrackRow)] { engine.upNext }
     var positionLabel: String { engine.positionLabel }
     var progressFraction: Double { durationMs > 0 ? min(1, max(0, positionMs / durationMs)) : 0 }

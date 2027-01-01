@@ -31,10 +31,7 @@ func extractAddDeepLinkTarget(from raw: String) -> String? {
     return extractSharedURL(from: value) ?? value
 }
 
-func isHTTPURL(_ raw: String) -> Bool {
-    let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    return lower.hasPrefix("http://") || lower.hasPrefix("https://")
-}
+func isHTTPURL(_ raw: String) -> Bool { SharedMediaUtil.isHTTPURL(raw) }
 
 private func stripTrailingPunctuation(_ raw: String) -> String {
     var result = raw
@@ -57,9 +54,7 @@ func percentEncodePathSegment(_ value: String) -> String {
     return value.addingPercentEncoding(withAllowedCharacters: unreserved) ?? value
 }
 
-func decodeJSONObject(_ data: Data) -> [String: Any]? {
-    do { return try JSONSerialization.jsonObject(with: data) as? [String: Any] } catch { return nil }
-}
+func decodeJSONObject(_ data: Data) -> [String: Any]? { SharedMediaUtil.decodeJSONObject(data) }
 
 func appendSecret(_ out: inout [String: Any], key: String, override: String?, hasExisting: Bool) {
     if let override { out[key] = override } else if hasExisting { out[key] = "__KEEP__" }

@@ -1,9 +1,8 @@
 import CryptoKit
 import Foundation
 
-enum PlaybackContinuity {
-    static let noticeAutoDismissNs = SharedPlaybackContinuity.noticeAutoDismissNs
-    static let errorAutoDismissNs = SharedPlaybackContinuity.errorAutoDismissNs
+enum PlaybackContinuity: SharedPlaybackContinuityAPI {
+    static let skipIntroFallback: (minMs: Double, maxMs: Double, maxInclusive: Bool) = (0, 95_000, false)
 
     static func normalizeChapters(
         containerChapters: [PlayerChapter],
@@ -17,23 +16,6 @@ enum PlaybackContinuity {
             return PlayerChapter(title: trimmed.isEmpty ? "Chapter \(idx + 1)" : trimmed, startMs: ch.startSec * 1000.0, endMs: endMs)
         }
         return SharedPlaybackContinuity.normalizeChapters(source, durationMs: durationMs)
-    }
-
-    static func detectSkipIntroPrompt(positionMs: Double, durationMs: Double, chapters: [PlayerChapter], isEpisode: Bool) -> SkipPrompt? {
-        SharedPlaybackContinuity.detectSkipIntroPrompt(
-            positionMs: positionMs, durationMs: durationMs, chapters: chapters, isEpisode: isEpisode,
-            fallbackMinMs: 0, fallbackMaxMs: 95_000, fallbackMaxInclusive: false
-        )
-    }
-
-    static func detectSkipCreditsOrNextPrompt(
-        positionMs: Double, durationMs: Double, chapters: [PlayerChapter],
-        isEpisode: Bool, isExternalVideo: Bool, hasNext: Bool, nextTitle: String? = nil
-    ) -> SkipPrompt? {
-        SharedPlaybackContinuity.detectSkipCreditsOrNextPrompt(
-            positionMs: positionMs, durationMs: durationMs, chapters: chapters,
-            isEpisode: isEpisode, isExternalVideo: isExternalVideo, hasNext: hasNext, nextTitle: nextTitle
-        )
     }
 
     static func orderedSeriesEpisodes<T>(_ items: [T], startingSeason: Int?, seasonOf: (T) -> Int, episodeOf: (T) -> Int) -> [T] {
@@ -68,8 +50,6 @@ enum PlaybackContinuity {
         }
         return out
     }
-
-    static func chapterTag(_ title: String) -> String? { SharedPlaybackContinuity.chapterTag(title) }
 
     private static func extractYoutubeVideoId(from raw: String) -> String? {
         guard let comps = URLComponents(string: raw) else { return nil }
@@ -169,18 +149,7 @@ enum SealedFurthest {
     }
 }
 
-enum ChapterNav {
-    typealias NowMode = SharedChapterNav.NowMode
-    static let maxFurthestPositions = SharedChapterNav.maxFurthestPositions
-
-    static func endMs(_ chapter: PlayerChapter, durationMs: Double) -> Double { SharedChapterNav.endMs(chapter, durationMs: durationMs) }
-    static func segments(_ chapters: [PlayerChapter], durationMs: Double) -> [(from: Double, to: Double, chapter: Int)] { SharedChapterNav.segments(chapters, durationMs: durationMs) }
-    static func currentIndex(_ chapters: [PlayerChapter], positionMs: Double) -> Int { SharedChapterNav.currentIndex(chapters, positionMs: positionMs) }
-    static func shownIndex(_ chapters: [PlayerChapter], positionMs: Double) -> Int { SharedChapterNav.shownIndex(chapters, positionMs: positionMs) }
-    static func nowMode(_ chapters: [PlayerChapter], positionMs: Double) -> NowMode { SharedChapterNav.nowMode(chapters, positionMs: positionMs) }
-    static func isWatched(_ chapter: PlayerChapter, furthestMs: Double, durationMs: Double) -> Bool { SharedChapterNav.isWatched(chapter, furthestMs: furthestMs, durationMs: durationMs) }
-    static func snapTarget(_ chapters: [PlayerChapter], fromMs: Double, forward: Bool) -> Double? { SharedChapterNav.snapTarget(chapters, fromMs: fromMs, forward: forward) }
-
+enum ChapterNav: SharedChapterNavAPI {
     static func frameTimeMs(_ chapter: PlayerChapter, durationMs: Double) -> Double {
         let len = max(0, endMs(chapter, durationMs: durationMs) - chapter.startMs)
         return chapter.startMs + min(5_000, len / 4)

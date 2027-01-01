@@ -22,30 +22,8 @@ struct TvVideoQueueItem: Identifiable, Hashable {
     }
 }
 
-enum TvPlaybackContinuity {
-    static let noticeAutoDismissNs = SharedPlaybackContinuity.noticeAutoDismissNs
-    static let errorAutoDismissNs = SharedPlaybackContinuity.errorAutoDismissNs
-
-    static func normalizeChapters(_ chapters: [TvPlayerChapter], durationMs: Double) -> [TvPlayerChapter] {
-        SharedPlaybackContinuity.normalizeChapters(chapters, durationMs: durationMs)
-    }
-
-    static func detectSkipIntroPrompt(positionMs: Double, durationMs: Double, chapters: [TvPlayerChapter], isEpisode: Bool) -> TvSkipPrompt? {
-        SharedPlaybackContinuity.detectSkipIntroPrompt(
-            positionMs: positionMs, durationMs: durationMs, chapters: chapters, isEpisode: isEpisode,
-            fallbackMinMs: 5_000, fallbackMaxMs: 150_000, fallbackMaxInclusive: true
-        )
-    }
-
-    static func detectSkipCreditsOrNextPrompt(
-        positionMs: Double, durationMs: Double, chapters: [TvPlayerChapter],
-        isEpisode: Bool, isExternalVideo: Bool, hasNext: Bool, nextTitle: String? = nil
-    ) -> TvSkipPrompt? {
-        SharedPlaybackContinuity.detectSkipCreditsOrNextPrompt(
-            positionMs: positionMs, durationMs: durationMs, chapters: chapters,
-            isEpisode: isEpisode, isExternalVideo: isExternalVideo, hasNext: hasNext, nextTitle: nextTitle
-        )
-    }
+enum TvPlaybackContinuity: SharedPlaybackContinuityAPI {
+    static let skipIntroFallback: (minMs: Double, maxMs: Double, maxInclusive: Bool) = (5_000, 150_000, true)
 
     static func buildSeriesQueue(
         imdbId: String, seriesTitle: String, year: Int?, fallbackBackdrop: String,
@@ -94,8 +72,6 @@ enum TvPlaybackContinuity {
         let startIdx = items.firstIndex { $0.season == startingSeason && $0.episode == startingEpisode } ?? 0
         return (items, startIdx)
     }
-
-    static func chapterTag(_ title: String) -> String? { SharedPlaybackContinuity.chapterTag(title) }
 }
 
 struct TvFurthestPosition: Codable, Equatable {
@@ -103,21 +79,9 @@ struct TvFurthestPosition: Codable, Equatable {
     var updatedAt: Int64
 }
 
-enum TvChapterNav {
-    typealias NowMode = SharedChapterNav.NowMode
-    static let snapBackGraceMs = SharedChapterNav.snapBackGraceMs
-    static let maxFurthestPositions = SharedChapterNav.maxFurthestPositions
-
-    static func endMs(_ chapter: TvPlayerChapter, durationMs: Double) -> Double { SharedChapterNav.endMs(chapter, durationMs: durationMs) }
-    static func segments(_ chapters: [TvPlayerChapter], durationMs: Double) -> [(from: Double, to: Double, chapter: Int)] { SharedChapterNav.segments(chapters, durationMs: durationMs) }
-    static func currentIndex(_ chapters: [TvPlayerChapter], positionMs: Double) -> Int { SharedChapterNav.currentIndex(chapters, positionMs: positionMs) }
-    static func shownIndex(_ chapters: [TvPlayerChapter], positionMs: Double) -> Int { SharedChapterNav.shownIndex(chapters, positionMs: positionMs) }
-    static func nowMode(_ chapters: [TvPlayerChapter], positionMs: Double) -> NowMode { SharedChapterNav.nowMode(chapters, positionMs: positionMs) }
-    static func isWatched(_ chapter: TvPlayerChapter, furthestMs: Double, durationMs: Double) -> Bool { SharedChapterNav.isWatched(chapter, furthestMs: furthestMs, durationMs: durationMs) }
-    static func snapTarget(_ chapters: [TvPlayerChapter], fromMs: Double, forward: Bool) -> Double? { SharedChapterNav.snapTarget(chapters, fromMs: fromMs, forward: forward) }
-
+enum TvChapterNav: SharedChapterNavAPI {
     static func recordFurthest(
-        _ store: [String: TvFurthestPosition], key: String, positionMs: Int64, now: Int64, cap: Int = maxFurthestPositions
+        _ store: [String: TvFurthestPosition], key: String, positionMs: Int64, now: Int64, cap: Int = Self.maxFurthestPositions
     ) -> [String: TvFurthestPosition] {
         SharedChapterNav.recordFurthest(store, key: key, positionMs: positionMs, zero: 0, cap: cap, msOf: \.ms, updatedAtOf: \.updatedAt) {
             TvFurthestPosition(ms: positionMs, updatedAt: now)

@@ -1,12 +1,12 @@
 import Foundation
 
-private let songFeatParenRegex = try? NSRegularExpression(
-    pattern: #"\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring)\b[^\)\]]*[\)\]]"#,
+private let songFeatParenRegex = SharedMediaUtil.compileRegex(
+    #"\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring)\b[^\)\]]*[\)\]]"#,
     options: [.caseInsensitive]
 )
 
-private let songFeatTailRegex = try? NSRegularExpression(
-    pattern: #"\s+(?:feat\.?|ft\.?|featuring)\b.*$"#,
+private let songFeatTailRegex = SharedMediaUtil.compileRegex(
+    #"\s+(?:feat\.?|ft\.?|featuring)\b.*$"#,
     options: [.caseInsensitive]
 )
 
@@ -340,15 +340,14 @@ final class SongCollectionStore {
     }
 
     func load() -> [SavedSongRecord] {
-        guard let data = try? Data(contentsOf: fileURL) else { return [] }
-        let decoder = JSONDecoder()
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return [] }
+        let data: Data
+        do { data = try Data(contentsOf: fileURL) } catch { return [] }
         let rawItems: [SavedSongRecord]
-        if let envelope = try? decoder.decode(Envelope.self, from: data) {
+        if let envelope: Envelope = SharedShelfLogic.decodeJSON(data, fallback: nil) {
             rawItems = envelope.items
-        } else if let direct = try? decoder.decode([SavedSongRecord].self, from: data) {
-            rawItems = direct
         } else {
-            return []
+            rawItems = SharedShelfLogic.decodeJSON(data, fallback: [])
         }
         var seen = Set<String>()
         var out: [SavedSongRecord] = []

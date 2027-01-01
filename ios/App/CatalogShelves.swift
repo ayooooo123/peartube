@@ -2,7 +2,7 @@ import Foundation
 
 extension CatalogItem: CatalogItemLike {}
 
-struct CatalogShelf: Identifiable, Decodable, Hashable {
+struct CatalogShelf: Identifiable, Decodable, Hashable, CatalogShelfLike {
     let id, title, type, list, genre: String
     var seedImdb = ""
     var items: [CatalogItem]
@@ -33,33 +33,9 @@ struct CatalogShelf: Identifiable, Decodable, Hashable {
     }
 }
 
-enum CatalogShelfLogic {
-    static let homeShelfSpecs = SharedShelfLogic.homeShelfSpecs
-    static let discoverMovieShelfSpecs = SharedShelfLogic.discoverMovieShelfSpecs
-    static let discoverSeriesShelfSpecs = SharedShelfLogic.discoverSeriesShelfSpecs
-    static let discoverGenres = SharedShelfLogic.discoverGenres
-
-    static func stableHash64(_ text: String) -> UInt64 { SharedShelfLogic.stableHash64(text) }
-    static func deterministicUnitDouble(sessionSeed: UInt64, scopeKey: String) -> Double {
-        SharedShelfLogic.deterministicUnitDouble(sessionSeed: sessionSeed, scopeKey: scopeKey)
-    }
-    static func shuffleForSession<T>(_ items: [T], sessionSeed: UInt64, scopeKey: String) -> [T] {
-        SharedShelfLogic.shuffleForSession(items, sessionSeed: sessionSeed, scopeKey: scopeKey)
-    }
-    static func normalizedKey(_ item: CatalogItem) -> String { SharedShelfLogic.normalizedKey(item) }
-
-    static func deduplicateShelves(_ shelves: [CatalogShelf], excludedIds: Set<String> = []) -> [CatalogShelf] {
-        var seen = Set(excludedIds.map(SharedShelfLogic.normalizeImdbId).filter { !$0.isEmpty })
-        return shelves.map { shelf in
-            var copy = shelf
-            copy.items = SharedShelfLogic.deduplicateItems(shelf.items, seen: &seen)
-            return copy
-        }
-    }
-
-    static func mergePageItems(existing: [CatalogItem], incoming: [CatalogItem], globalExcludedIds: Set<String> = []) -> [CatalogItem] {
-        SharedShelfLogic.mergePageItems(existing: existing, incoming: incoming, globalExcludedIds: globalExcludedIds)
-    }
+enum CatalogShelfLogic: SharedShelfLogicAPI {
+    typealias Item = CatalogItem
+    typealias Shelf = CatalogShelf
 }
 
 // MARK: - Engine Catalog Shelves API DTO & Loopback Bindings
@@ -174,33 +150,14 @@ struct RecentWatchItem: Identifiable, Codable, Hashable, RecentWatchItemLike {
     }
 }
 
-enum RecentWatchLogic {
-    static let maxItems = SharedRecentWatchLogic.maxItems
-    static func normalizeImdbId(_ raw: String) -> String { SharedShelfLogic.normalizeImdbId(raw) }
-    static func stripEpisodeSuffix(_ title: String) -> String { SharedShelfLogic.stripEpisodeSuffix(title) }
-    static func isResumable(positionMs: Int64, durationMs: Int64) -> Bool { SharedShelfLogic.isResumable(positionMs: positionMs, durationMs: durationMs) }
-    static func resumePositionMs(item: RecentWatchItem?) -> Int64 { SharedRecentWatchLogic.resumePositionMs(item: item) }
+enum RecentWatchLogic: SharedRecentWatchLogicAPI {
+    typealias WatchItem = RecentWatchItem
 
-    static func resumePositionMs(
-        items: [RecentWatchItem], id: String = "", imdbId: String = "", season: Int? = nil, episode: Int? = nil,
-        entryKey: String = "", externalUrl: String = ""
-    ) -> Int64 {
-        SharedRecentWatchLogic.resumePositionMs(items: items, id: id, imdbId: imdbId, season: season, episode: episode, entryKey: entryKey, externalUrl: externalUrl)
-    }
-
-    static func latestWatchedForImdb(_ items: [RecentWatchItem], imdbId: String) -> RecentWatchItem? {
-        SharedRecentWatchLogic.latestWatchedForImdb(items, imdbId: imdbId)
-    }
-
-    static func upsert(existing: [RecentWatchItem], incoming: RecentWatchItem, maxItems: Int = maxItems) -> [RecentWatchItem] {
+    static func upsert(existing: [RecentWatchItem], incoming: RecentWatchItem, maxItems: Int = Self.maxItems) -> [RecentWatchItem] {
         SharedRecentWatchLogic.upsert(existing: existing, incoming: incoming, maxItems: maxItems, resetSubtitleOnEpisodeChange: true) { merged, prev in
             if merged.genres.isEmpty { merged.genres = prev.genres }
         }
     }
-
-    static func remove(existing: [RecentWatchItem], id: String) -> [RecentWatchItem] { SharedRecentWatchLogic.remove(existing: existing, id: id) }
-    static func encodeJSON(_ items: [RecentWatchItem]) -> Data? { SharedShelfLogic.encodeJSON(items) }
-    static func decodeJSON(_ data: Data?) -> [RecentWatchItem] { SharedShelfLogic.decodeJSON(data, fallback: []) }
 }
 
 // MARK: - "Because You Watched" Recommendations
@@ -235,22 +192,8 @@ enum BecauseYouWatchedLogic {
 
 // MARK: - Similar Shows / Movies ("More Like This")
 
-enum SimilarTitlesLogic {
-    typealias SimilarQuerySpec = SharedSimilarQuerySpec
+enum SimilarTitlesLogic: SharedSimilarTitlesLogicAPI {
+    typealias Item = CatalogItem
 
     static func canPinSimilar(hasImdb: Bool, engineProvisional: Bool?) -> Bool { !hasImdb || engineProvisional == false }
-    static func canonicalGenre(for raw: String) -> String? { SharedShelfLogic.extendedCanonicalGenre(for: raw) }
-    static func buildQuerySpecs(mediaType: String, genres: [String]) -> [SimilarQuerySpec] {
-        SharedShelfLogic.buildSimilarQuerySpecs(mediaType: mediaType, genres: genres)
-    }
-    static func rankSimilar(
-        targetImdbId: String, targetTitle: String, targetType: String, targetGenres: [String],
-        targetYear: Int?, candidates: [CatalogItem], sessionSeed: UInt64, limit: Int = 18
-    ) -> [CatalogItem] {
-        SharedShelfLogic.rankSimilar(
-            targetImdbId: targetImdbId, targetTitle: targetTitle, targetType: targetType,
-            targetGenres: targetGenres, targetYear: targetYear, candidates: candidates,
-            sessionSeed: sessionSeed, limit: limit
-        )
-    }
 }

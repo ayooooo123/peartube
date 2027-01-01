@@ -51,16 +51,7 @@ struct ListenScreen: View {
 
     private var likedIds: Set<String> { model.likedSongIds }
 
-    private var activeTrackId: String? {
-        guard let cur = music.currentTrack else { return nil }
-        return canonicalSongId(
-            title: cur.title,
-            artist: cur.artist,
-            album: cur.albumTitle,
-            entryKey: cur.entry.key,
-            externalVideoId: cur.externalVideoId
-        )
-    }
+    private var activeTrackId: String? { music.activeCanonicalSongId }
 
     private var filteredAlbums: [LibraryTile] { model.catalog.listedAlbums(savedOnly: savedOnly) }
     private var filteredArtists: [ArtistGroup] { model.catalog.listedArtists(savedOnly: savedOnly) }

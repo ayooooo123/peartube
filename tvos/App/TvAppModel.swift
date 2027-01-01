@@ -195,11 +195,8 @@ final class TvAppModel: ObservableObject {
     private var discoverRefreshTask: Task<Void, Never>?
     private var activeSimilarTask: Task<Void, Never>?
     private var activeDetailRouteKey: String = ""
-    private var detailCache: [String: TvCatalogDetail] = [:]
-    private var detailCacheOrder: [String] = []
-    private var similarCache: [String: [TvCatalogItem]] = [:]
-    private var similarCacheOrder: [String] = []
-    private static let titleCacheLimit = 32
+    private var detailCache = BoundedCache<String, TvCatalogDetail>(limit: 32)
+    private var similarCache = BoundedCache<String, [TvCatalogItem]>(limit: 32)
     private var loadingHomeShelfIds = Set<String>()
     private var loadingDiscoverShelfIds = Set<String>()
 
@@ -726,14 +723,6 @@ final class TvAppModel: ObservableObject {
         return titleRouteKey(imdbId: routeImdb, type: routeType) == key
     }
 
-    private func storeInCache<T>(_ value: T, forKey key: String, cache: inout [String: T], order: inout [String]) {
-        if cache[key] == nil {
-            order.append(key)
-            while order.count > Self.titleCacheLimit { cache.removeValue(forKey: order.removeFirst()) }
-        }
-        cache[key] = value
-    }
-
     private func loadSimilarForCurrentTitle(routeKey: String, imdbId: String, type: String, title: String, genres: [String], year: Int?) {
         activeSimilarTask?.cancel()
         similarLoading = true
@@ -757,7 +746,7 @@ final class TvAppModel: ObservableObject {
             guard !Task.isCancelled, self.activeDetailRouteKey == routeKey, self.isCurrentDetailRoute(key: routeKey) else { return }
             let items = engine?.items ?? []
             if !items.isEmpty && TvSimilarTitlesLogic.canPinSimilar(engineProvisional: engine?.provisional) {
-                self.storeInCache(items, forKey: routeKey, cache: &self.similarCache, order: &self.similarCacheOrder)
+                self.similarCache[routeKey] = items
             }
             self.similarItems = items
             self.similarLoading = false
@@ -805,7 +794,7 @@ final class TvAppModel: ObservableObject {
         } finish: { [weak self] loaded in
             guard let self, self.activeDetailRouteKey == routeKey, self.isCurrentDetailRoute(key: routeKey) else { return }
             if let loaded {
-                self.storeInCache(loaded, forKey: routeKey, cache: &self.detailCache, order: &self.detailCacheOrder)
+                self.detailCache[routeKey] = loaded
                 self.detailData = loaded
             }
             self.detailLoading = false
@@ -983,14 +972,20 @@ final class TvAppModel: ObservableObject {
             items: recentlyWatched, id: recentId, imdbId: cleanImdb, season: season, episode: episode
         )
 
-        func prepareAndStart(provider: String, streamUrl: String) {
-            if !preserveQueue {
-                if isSeries, let s = season, let e = episode {
-                    configureSeriesQueue(imdbId: targetImdb, seriesTitle: baseTitle, year: year, fallbackBackdrop: backdropUrl, season: s, episode: e)
-                } else {
-                    clearVideoQueue()
-                }
+        func prepareQueue(preferredLocalEntry: TvLibraryEntry? = nil) {
+            guard !preserveQueue else { return }
+            if isSeries, let s = season, let e = episode {
+                configureSeriesQueue(
+                    imdbId: targetImdb, seriesTitle: baseTitle, year: year, fallbackBackdrop: backdropUrl,
+                    season: s, episode: e, preferredLocalEntry: preferredLocalEntry
+                )
+            } else {
+                clearVideoQueue()
             }
+        }
+
+        func prepareAndStart(provider: String, streamUrl: String) {
+            prepareQueue()
             startPlaybackSession(TvPlaybackSession(
                 recentWatchId: recentId, kind: "catalog", title: displayTitle,
                 subtitle: [epSuffix, provider.isEmpty ? nil : provider].compactMap { $0 }.joined(separator: " · "),
@@ -1009,13 +1004,7 @@ final class TvAppModel: ObservableObject {
             TvArtworkURL.extractImdbId($0.mediaId) == TvArtworkURL.extractImdbId(imdbId)
                 && (season == nil || $0.season == season) && (episode == nil || $0.episode == episode)
         }) {
-            if !preserveQueue {
-                if isSeries, let s = season, let e = episode {
-                    configureSeriesQueue(imdbId: targetImdb, seriesTitle: baseTitle, year: year, fallbackBackdrop: backdropUrl, season: s, episode: e)
-                } else {
-                    clearVideoQueue()
-                }
-            }
+            prepareQueue(preferredLocalEntry: local)
             playLibraryEntry(local, explicitStartPositionMs: resumeMs > 0 ? resumeMs : explicitStartPositionMs, preserveQueue: true)
             return
         }
@@ -1265,13 +1254,10 @@ final class TvAppModel: ObservableObject {
     private func saveSearchHistory(_ items: [TvSearchHistoryEntry]) { writeFileData(TvSearchHistoryLogic.encodeJSON(items), to: searchHistoryFile) }
 
     private func loadFurthestPositions() -> [String: TvFurthestPosition] {
-        guard let data = readFileData(furthestPositionsFile) else { return [:] }
-        do { return try JSONDecoder().decode([String: TvFurthestPosition].self, from: data) }
-        catch { Self.log.debug("decode furthestPositions failed: \(error.localizedDescription, privacy: .public)"); return [:] }
+        SharedShelfLogic.decodeJSON(readFileData(furthestPositionsFile), fallback: [:])
     }
 
     private func saveFurthestPositions(_ store: [String: TvFurthestPosition]) {
-        do { writeFileData(try JSONEncoder().encode(store), to: furthestPositionsFile) }
-        catch { Self.log.error("encode furthestPositions failed: \(error.localizedDescription, privacy: .public)") }
+        writeFileData(SharedShelfLogic.encodeJSON(store), to: furthestPositionsFile)
     }
 }

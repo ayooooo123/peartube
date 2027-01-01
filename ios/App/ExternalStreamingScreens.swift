@@ -686,47 +686,18 @@ struct ExternalSourcesSheet: View {
     }
 
     @ViewBuilder
-    private func peartubeHitRow(
-        badge: String, badgeFg: Color, badgeBg: Color, tagDetail: String? = nil,
-        title: String, meta: String?, disabled: Bool = false, identifier: String,
-        accentBorder: Color? = nil, action: @escaping () -> Void
-    ) -> some View {
-        let base = HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(badge).font(.caption2.weight(.semibold)).foregroundStyle(badgeFg)
-                        .padding(.horizontal, 7).padding(.vertical, 3).background(badgeBg, in: Capsule())
-                    if let tagDetail { Text(tagDetail).font(.caption2.weight(.medium)).foregroundStyle(PTColor.dim) }
-                }
-                Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(PTColor.ink).lineLimit(2)
-                if let meta, !meta.isEmpty { Text(meta).font(.caption).foregroundStyle(PTColor.dim) }
-            }
-            Spacer(minLength: 8)
-            Button("Play", action: action).buttonStyle(PTPrimaryButtonStyle(compact: true)).disabled(disabled).accessibilityIdentifier(identifier)
-        }
-        .padding(12)
-
-        if let accentBorder {
-            base.background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
-                .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(accentBorder, lineWidth: 1))
-        } else {
-            base.ptCard()
-        }
-    }
-
-    @ViewBuilder
     private func peartubeHitsSection(_ hits: ExternalPearTubeHits) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             PTSectionHeader(title: "On PearTube")
             ForEach(hits.library) { entry in
-                peartubeHitRow(
+                PTStreamHitRow(
                     badge: "PearTube", badgeFg: PTColor.bg, badgeBg: PTColor.ok, tagDetail: whereLabel(for: entry),
                     title: entry.title, meta: entry.size > 0 ? bytes(entry.size) : nil,
                     identifier: "external.peartube.play.\(entry.key)", accentBorder: PTColor.ok.opacity(0.45)
                 ) { dismiss(); model.play(entry) }
             }
             ForEach(hits.global) { hit in
-                peartubeHitRow(
+                PTStreamHitRow(
                     badge: "PearTube P2P", badgeFg: PTColor.brandRing, badgeBg: PTColor.brand.opacity(0.22),
                     title: hit.title, meta: "\(bytes(hit.size)) · \(plural(max(1, hit.relays), "relay", "relays"))",
                     disabled: hit.magnetUrl.isEmpty, identifier: "external.global.play.\(hit.id)"

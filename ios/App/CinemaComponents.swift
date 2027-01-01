@@ -393,3 +393,61 @@ struct CinemaMenuSheet: View {
         .accessibilityIdentifier(id)
     }
 }
+
+// MARK: - Shared Stream Hit Row
+
+struct PTStreamHitRow: View {
+    let badge: String
+    let badgeFg: Color
+    let badgeBg: Color
+    var tagDetail: String? = nil
+    let title: String
+    var meta: String? = nil
+    var disabled: Bool = false
+    let identifier: String
+    var accentBorder: Color? = nil
+    let action: () -> Void
+
+    var body: some View {
+        let base = HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(badge)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(badgeFg)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(badgeBg, in: Capsule())
+                    if let tagDetail {
+                        Text(tagDetail)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(PTColor.dim)
+                    }
+                }
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(PTColor.ink)
+                    .lineLimit(2)
+                if let meta, !meta.isEmpty {
+                    Text(meta)
+                        .font(.caption)
+                        .foregroundStyle(PTColor.dim)
+                }
+            }
+            Spacer(minLength: 8)
+            Button("Play", action: action)
+                .buttonStyle(PTPrimaryButtonStyle(compact: true))
+                .disabled(disabled)
+                .accessibilityIdentifier(identifier)
+        }
+        .padding(12)
+
+        if let accentBorder {
+            base
+                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+                .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(accentBorder, lineWidth: 1))
+        } else {
+            base.ptCard()
+        }
+    }
+}

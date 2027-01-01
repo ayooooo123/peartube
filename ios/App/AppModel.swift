@@ -439,9 +439,7 @@ final class AppModel: ObservableObject {
     private var lastEndedEntryKey: String?
     private var lastPrewarmedSignature: String?
     let catalogSessionSeed: UInt64 = UInt64.random(in: 1...UInt64.max)
-    private var similarTitlesCache: [String: [CatalogItem]] = [:]
-    private var similarTitlesCacheOrder: [String] = []
-    private static let similarTitlesCacheLimit = 64
+    private var similarTitlesCache = BoundedCache<String, [CatalogItem]>(limit: 64)
     private var homeCatalogLoadTask: Task<Void, Never>?
     private var watchMovieShelvesTask: Task<Void, Never>?
     private var watchSeriesShelvesTask: Task<Void, Never>?
@@ -483,7 +481,7 @@ final class AppModel: ObservableObject {
         try storage?.save(value, name: "settings.json")
     }
 
-    private func clearInMemoryPersonalState() {
+    private func clearWatchHistoryState() {
         history = [:]
         recentWatches = []
         becauseYouWatchedShelves = []
@@ -492,6 +490,10 @@ final class AppModel: ObservableObject {
         genreEnrichmentAttempted = []
         becauseYouWatchedTask?.cancel()
         furthestPositions = [:]
+    }
+
+    private func clearInMemoryPersonalState() {
+        clearWatchHistoryState()
         furthestSealKey = nil
         if vault.configured {
             storage?.remove("recent-watches.json")
@@ -868,18 +870,13 @@ final class AppModel: ObservableObject {
     var loopback: LoopbackApi? { apiBaseURL.map { LoopbackApi(baseURL: $0) } }
     var activeJobs: [AcquireJob] { jobs.filter(\.isActive) }
     var hasActiveJobs: Bool { jobs.contains(where: \.isActive) }
-    func posterURL(imdb: String?) -> URL? {
+    private func catalogAssetURL(_ kind: String, imdb: String?) -> URL? {
         guard let imdb, !imdb.isEmpty, let apiBaseURL else { return nil }
-        return apiBaseURL.appendingPathComponent("v1/poster/\(imdb)")
+        return apiBaseURL.appendingPathComponent("v1/\(kind)/\(imdb)")
     }
-    func backdropURL(imdb: String?) -> URL? {
-        guard let imdb, !imdb.isEmpty, let apiBaseURL else { return nil }
-        return apiBaseURL.appendingPathComponent("v1/backdrop/\(imdb)")
-    }
-    func logoURL(imdb: String?) -> URL? {
-        guard let imdb, !imdb.isEmpty, let apiBaseURL else { return nil }
-        return apiBaseURL.appendingPathComponent("v1/logo/\(imdb)")
-    }
+    func posterURL(imdb: String?) -> URL? { catalogAssetURL("poster", imdb: imdb) }
+    func backdropURL(imdb: String?) -> URL? { catalogAssetURL("backdrop", imdb: imdb) }
+    func logoURL(imdb: String?) -> URL? { catalogAssetURL("logo", imdb: imdb) }
     func discoverImageURL(_ path: String) -> URL? {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -1880,14 +1877,7 @@ final class AppModel: ObservableObject {
     }
     func clearHistory() {
         let keys = Array(history.keys)
-        history = [:]
-        recentWatches = []
-        becauseYouWatchedShelves = []
-        activeRecentWatchContext = nil
-        genreEnrichmentInFlight = []
-        genreEnrichmentAttempted = []
-        becauseYouWatchedTask?.cancel()
-        furthestPositions = [:]
+        clearWatchHistoryState()
         storage?.remove("furthest-positions.json")
         storage?.remove(SealedFurthest.fileName)
         if vault.configured {
@@ -3648,23 +3638,12 @@ final class AppModel: ObservableObject {
             )
             if !normImdb.isEmpty && !sim.items.isEmpty &&
                 SimilarTitlesLogic.canPinSimilar(hasImdb: true, engineProvisional: sim.provisional) {
-                storeSimilarTitles(sim.items, forKey: cacheKey)
+                similarTitlesCache[cacheKey] = sim.items
             }
             return Array(sim.items.prefix(max(0, limit)))
         } catch {
             return []
         }
-    }
-
-    private func storeSimilarTitles(_ items: [CatalogItem], forKey cacheKey: String) {
-        if similarTitlesCache[cacheKey] == nil {
-            similarTitlesCacheOrder.append(cacheKey)
-            while similarTitlesCacheOrder.count > Self.similarTitlesCacheLimit {
-                let evicted = similarTitlesCacheOrder.removeFirst()
-                similarTitlesCache.removeValue(forKey: evicted)
-            }
-        }
-        similarTitlesCache[cacheKey] = items
     }
 
     func playAnyTitle(

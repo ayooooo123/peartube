@@ -87,7 +87,7 @@ struct PTHorizontalRail<Content: View>: View {
                 title: title,
                 actionTitle: actionTitle,
                 actionIdentifier: actionIdentifier,
-                onAction: onAction
+                action: onAction
             )
             .padding(.horizontal, horizontalPadding)
 
@@ -109,16 +109,7 @@ struct HomeScreen: View {
 
     private var likedIds: Set<String> { model.likedSongIds }
 
-    private var activeTrackId: String? {
-        guard let cur = music.currentTrack else { return nil }
-        return canonicalSongId(
-            title: cur.title,
-            artist: cur.artist,
-            album: cur.albumTitle,
-            entryKey: cur.entry.key,
-            externalVideoId: cur.externalVideoId
-        )
-    }
+    private var activeTrackId: String? { music.activeCanonicalSongId }
 
     private var showMusic: Bool { scope == .all || scope == .music }
     private var showWatch: Bool { scope == .all || scope == .watch }

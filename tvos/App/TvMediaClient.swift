@@ -123,7 +123,7 @@ final class TvRelayDiscovery: NSObject, ObservableObject, NetServiceBrowserDeleg
     }
 
     nonisolated func netServiceDidResolveAddress(_ sender: NetService) {
-        let host = sender.hostName?.trimmingCharacters(in: CharacterSet(charactersIn: ".")) ?? ""
+        let host = SharedBonjourHelper.resolvedHost(sender)
         let port = sender.port > 0 ? sender.port : 8174
         let name = sender.name
         guard !host.isEmpty else { return }
@@ -234,9 +234,9 @@ actor TvMediaClient {
     }
 
     func fetchLibraryEntries(relayUrl: String?) async -> [TvLibraryEntry] {
-        guard let relay = cleanBase(relayUrl), let url = URL(string: "\(relay)/v1/entries"),
+        guard let relay = SharedMediaUtil.cleanHTTPBase(relayUrl), let url = URL(string: "\(relay)/v1/entries"),
               let data = await sendData(url: url, timeout: 10),
-              let raw = decodeJSON(data) else { return [] }
+              let raw = SharedMediaUtil.decodeJSONAny(data) else { return [] }
         let array = (raw as? [[String: Any]]) ?? ((raw as? [String: Any])?["entries"] as? [[String: Any]]) ?? []
         return array.compactMap { row in
             let key = Self.trim(row["key"]), title = Self.trim(row["title"])
@@ -334,8 +334,8 @@ actor TvMediaClient {
         return TvCatalogItem(
             id: (row["id"] as? String) ?? "imdb:\(imdb)", imdbId: imdb,
             type: ((row["type"] as? String) ?? fallbackType).lowercased(), title: title,
-            year: parseYear(row["year"] ?? row["releaseInfo"]), runtime: (row["runtime"] as? String) ?? "",
-            rating: parseRating(row["rating"] ?? row["imdbRating"]),
+            year: SharedMediaUtil.parseYear(row["year"] ?? row["releaseInfo"]), runtime: (row["runtime"] as? String) ?? "",
+            rating: SharedMediaUtil.parseRatingString(row["rating"] ?? row["imdbRating"]),
             genres: (row["genres"] as? [String]) ?? (row["genre"] as? [String]) ?? [],
             description: (row["description"] as? String) ?? "",
             poster: TvArtworkURL.posterURL(rawUrl: row["poster"] as? String, imdbOrId: imdb, relayUrl: relayUrl),
@@ -375,30 +375,7 @@ actor TvMediaClient {
         )
     }
 
-    private static func parseYear(_ raw: Any?) -> Int? {
-        if let n = raw as? NSNumber { let v = n.intValue; return (1880...2100).contains(v) ? v : nil }
-        if let s = raw as? String, let range = s.range(of: #"(19|20)\d{2}"#, options: .regularExpression) { return Int(s[range]) }
-        return nil
-    }
-
-    private static func parseRating(_ raw: Any?) -> String {
-        if let s = raw as? String {
-            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.lowercased() == "n/a" ? "" : trimmed
-        }
-        if let n = raw as? NSNumber { return String(format: "%.1f", n.doubleValue) }
-        return ""
-    }
-
-    private func cleanBase(_ raw: String?) -> String? {
-        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/")),
-              trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://") else { return nil }
-        return trimmed
-    }
-
-    private func decodeJSON(_ data: Data) -> Any? {
-        do { return try JSONSerialization.jsonObject(with: data) } catch { return nil }
-    }
+    private func cleanBase(_ raw: String?) -> String? { SharedMediaUtil.cleanHTTPBase(raw) }
 
     private func sendData(url: URL, method: String = "GET", body: [String: Any]? = nil, timeout: TimeInterval) async -> Data? {
         var req = URLRequest(url: url, timeoutInterval: timeout)
@@ -407,7 +384,8 @@ actor TvMediaClient {
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue(tvBrowserUserAgent, forHTTPHeaderField: "User-Agent")
         if let body {
-            do { req.httpBody = try JSONSerialization.data(withJSONObject: body) } catch { return nil }
+            guard let encoded = SharedMediaUtil.encodeJSONObject(body) else { return nil }
+            req.httpBody = encoded
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
         do {
@@ -421,6 +399,6 @@ actor TvMediaClient {
 
     private func jsonDict(url: URL, method: String = "GET", body: [String: Any]? = nil, timeout: TimeInterval) async -> [String: Any]? {
         guard let data = await sendData(url: url, method: method, body: body, timeout: timeout) else { return nil }
-        return decodeJSON(data) as? [String: Any]
+        return SharedMediaUtil.decodeJSONObject(data)
     }
 }

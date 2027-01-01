@@ -1247,19 +1247,10 @@ struct SearchScreen: View {
     // MARK: - Unified Streams & Magnets
 
     private func unifiedHitRow(badge: String, tint: Color, tagDetail: String? = nil, title: String, meta: String?, disabled: Bool = false, identifier: String, action: @escaping () -> Void) -> some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    ptBadgePill(badge, tint: tint)
-                    if let tagDetail { Text(tagDetail).font(.caption2.weight(.medium)).foregroundStyle(PTColor.dim) }
-                }
-                Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(PTColor.ink).lineLimit(2)
-                if let meta, !meta.isEmpty { Text(meta).font(.caption).foregroundStyle(PTColor.dim) }
-            }
-            Spacer(minLength: 8)
-            Button("Play", action: action).buttonStyle(PTPrimaryButtonStyle(compact: true)).disabled(disabled).accessibilityIdentifier(identifier)
-        }
-        .padding(12).ptCard()
+        PTStreamHitRow(
+            badge: badge, badgeFg: tint, badgeBg: tint.opacity(0.14), tagDetail: tagDetail,
+            title: title, meta: meta, disabled: disabled, identifier: identifier, action: action
+        )
     }
 
     @ViewBuilder

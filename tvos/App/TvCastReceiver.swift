@@ -49,7 +49,7 @@ enum TvCastHttpCodec {
     }
 
     static func decodeLoad(_ body: Data) -> TvCastLoadRequest? {
-        guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { return nil }
+        guard let obj = SharedMediaUtil.decodeJSONObject(body) else { return nil }
         let streamUrl = (obj["streamUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !streamUrl.isEmpty else { return nil }
         let entry = obj["entry"] as? [String: Any]
@@ -75,7 +75,7 @@ enum TvCastHttpCodec {
     }
 
     static func decodeCommand(_ body: Data) -> TvCastControlRequest? {
-        guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { return nil }
+        guard let obj = SharedMediaUtil.decodeJSONObject(body) else { return nil }
         let action = (obj["action"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !action.isEmpty else { return nil }
         let pos = (obj["positionMs"] as? NSNumber)?.int64Value
@@ -105,7 +105,7 @@ enum TvCastHttpCodec {
         case 404: reason = "Not Found"
         default: reason = "Error"
         }
-        let body = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
+        let body = SharedMediaUtil.encodeJSONObject(payload) ?? Data("{}".utf8)
         let headers = [
             "HTTP/1.1 \(status) \(reason)",
             "Content-Type: application/json",

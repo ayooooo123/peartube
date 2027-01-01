@@ -180,65 +180,11 @@ enum SharedPlaybackContinuity {
     }
 }
 
-enum SharedChapterNav {
+enum SharedChapterNav: SharedChapterNavAPI {
     enum NowMode: Equatable { case now, upNext, ended }
 
     static let snapBackGraceMs: Double = 3_000
     static let maxFurthestPositions = 400
-
-    static func endMs(_ chapter: PlayerChapter, durationMs: Double) -> Double {
-        chapter.endMs ?? (durationMs > chapter.startMs ? durationMs : chapter.startMs)
-    }
-
-    static func segments(_ chapters: [PlayerChapter], durationMs: Double) -> [(from: Double, to: Double, chapter: Int)] {
-        guard durationMs > 0, chapters.count >= 2 else { return [] }
-        func frac(_ ms: Double) -> Double { min(1, max(0, ms / durationMs)) }
-        var out: [(from: Double, to: Double, chapter: Int)] = []
-        var at = 0.0
-        for (i, ch) in chapters.enumerated() {
-            let from = max(at, frac(ch.startMs))
-            let to = frac(endMs(ch, durationMs: durationMs))
-            if from > at { out.append((from: at, to: from, chapter: -1)) }
-            if to > from { out.append((from: from, to: to, chapter: i)) }
-            at = max(at, to)
-        }
-        if at < 1 { out.append((from: at, to: 1, chapter: -1)) }
-        return out
-    }
-
-    static func currentIndex(_ chapters: [PlayerChapter], positionMs: Double) -> Int {
-        for (i, ch) in chapters.enumerated() {
-            if ch.startMs > positionMs { break }
-            let isLast = i == chapters.count - 1
-            let end = ch.endMs ?? (isLast ? .infinity : chapters[i + 1].startMs)
-            if positionMs < end || (isLast && positionMs == end) { return i }
-        }
-        return -1
-    }
-
-    static func shownIndex(_ chapters: [PlayerChapter], positionMs: Double) -> Int {
-        let live = currentIndex(chapters, positionMs: positionMs)
-        return live >= 0 ? live : (chapters.firstIndex(where: { $0.startMs > positionMs }) ?? (chapters.count - 1))
-    }
-
-    static func nowMode(_ chapters: [PlayerChapter], positionMs: Double) -> NowMode {
-        if currentIndex(chapters, positionMs: positionMs) >= 0 { return .now }
-        return chapters.contains(where: { $0.startMs > positionMs }) ? .upNext : .ended
-    }
-
-    static func isWatched(_ chapter: PlayerChapter, furthestMs: Double, durationMs: Double) -> Bool {
-        let end = endMs(chapter, durationMs: durationMs)
-        return end > chapter.startMs && furthestMs >= end
-    }
-
-    static func snapTarget(_ chapters: [PlayerChapter], fromMs: Double, forward: Bool) -> Double? {
-        guard !chapters.isEmpty else { return nil }
-        if forward { return chapters.first(where: { $0.startMs > fromMs })?.startMs }
-        guard let idx = chapters.lastIndex(where: { $0.startMs <= fromMs }) else { return nil }
-        if fromMs - chapters[idx].startMs > snapBackGraceMs { return chapters[idx].startMs }
-        if idx > 0 { return chapters[idx - 1].startMs }
-        return chapters[0].startMs < fromMs ? chapters[0].startMs : nil
-    }
 
     static func recordFurthest<V, M: Comparable, T: Comparable>(
         _ store: [String: V],
@@ -639,4 +585,315 @@ enum SharedRecentWatchLogic {
     }
 
     static func remove<Item: RecentWatchItemLike>(existing: [Item], id: String) -> [Item] { existing.filter { $0.id != id } }
+}
+
+// MARK: - Protocol-Backed Shared Logic APIs (Zero-Wrapper Inheritance for iOS & tvOS)
+
+protocol SharedPlaybackContinuityAPI {
+    static var skipIntroFallback: (minMs: Double, maxMs: Double, maxInclusive: Bool) { get }
+}
+
+extension SharedPlaybackContinuityAPI {
+    static var noticeAutoDismissNs: UInt64 { SharedPlaybackContinuity.noticeAutoDismissNs }
+    static var errorAutoDismissNs: UInt64 { SharedPlaybackContinuity.errorAutoDismissNs }
+
+    static func normalizeChapters(_ chapters: [PlayerChapter], durationMs: Double) -> [PlayerChapter] {
+        SharedPlaybackContinuity.normalizeChapters(chapters, durationMs: durationMs)
+    }
+
+    static func detectSkipIntroPrompt(positionMs: Double, durationMs: Double, chapters: [PlayerChapter], isEpisode: Bool) -> SkipPrompt? {
+        let fb = skipIntroFallback
+        return SharedPlaybackContinuity.detectSkipIntroPrompt(
+            positionMs: positionMs, durationMs: durationMs, chapters: chapters, isEpisode: isEpisode,
+            fallbackMinMs: fb.minMs, fallbackMaxMs: fb.maxMs, fallbackMaxInclusive: fb.maxInclusive
+        )
+    }
+
+    static func detectSkipCreditsOrNextPrompt(
+        positionMs: Double, durationMs: Double, chapters: [PlayerChapter],
+        isEpisode: Bool, isExternalVideo: Bool, hasNext: Bool, nextTitle: String? = nil
+    ) -> SkipPrompt? {
+        SharedPlaybackContinuity.detectSkipCreditsOrNextPrompt(
+            positionMs: positionMs, durationMs: durationMs, chapters: chapters,
+            isEpisode: isEpisode, isExternalVideo: isExternalVideo, hasNext: hasNext, nextTitle: nextTitle
+        )
+    }
+
+    static func chapterTag(_ title: String) -> String? { SharedPlaybackContinuity.chapterTag(title) }
+}
+
+protocol SharedChapterNavAPI {}
+
+extension SharedChapterNavAPI {
+    typealias NowMode = SharedChapterNav.NowMode
+    static var snapBackGraceMs: Double { SharedChapterNav.snapBackGraceMs }
+    static var maxFurthestPositions: Int { SharedChapterNav.maxFurthestPositions }
+
+    static func endMs(_ chapter: PlayerChapter, durationMs: Double) -> Double {
+        chapter.endMs ?? (durationMs > chapter.startMs ? durationMs : chapter.startMs)
+    }
+
+    static func segments(_ chapters: [PlayerChapter], durationMs: Double) -> [(from: Double, to: Double, chapter: Int)] {
+        guard durationMs > 0, chapters.count >= 2 else { return [] }
+        func frac(_ ms: Double) -> Double { min(1, max(0, ms / durationMs)) }
+        var out: [(from: Double, to: Double, chapter: Int)] = []
+        var at = 0.0
+        for (i, ch) in chapters.enumerated() {
+            let from = max(at, frac(ch.startMs))
+            let to = frac(endMs(ch, durationMs: durationMs))
+            if from > at { out.append((from: at, to: from, chapter: -1)) }
+            if to > from { out.append((from: from, to: to, chapter: i)) }
+            at = max(at, to)
+        }
+        if at < 1 { out.append((from: at, to: 1, chapter: -1)) }
+        return out
+    }
+
+    static func currentIndex(_ chapters: [PlayerChapter], positionMs: Double) -> Int {
+        for (i, ch) in chapters.enumerated() {
+            if ch.startMs > positionMs { break }
+            let isLast = i == chapters.count - 1
+            let end = ch.endMs ?? (isLast ? .infinity : chapters[i + 1].startMs)
+            if positionMs < end || (isLast && positionMs == end) { return i }
+        }
+        return -1
+    }
+
+    static func shownIndex(_ chapters: [PlayerChapter], positionMs: Double) -> Int {
+        let live = currentIndex(chapters, positionMs: positionMs)
+        return live >= 0 ? live : (chapters.firstIndex(where: { $0.startMs > positionMs }) ?? (chapters.count - 1))
+    }
+
+    static func nowMode(_ chapters: [PlayerChapter], positionMs: Double) -> NowMode {
+        if currentIndex(chapters, positionMs: positionMs) >= 0 { return .now }
+        return chapters.contains(where: { $0.startMs > positionMs }) ? .upNext : .ended
+    }
+
+    static func isWatched(_ chapter: PlayerChapter, furthestMs: Double, durationMs: Double) -> Bool {
+        let end = endMs(chapter, durationMs: durationMs)
+        return end > chapter.startMs && furthestMs >= end
+    }
+
+    static func snapTarget(_ chapters: [PlayerChapter], fromMs: Double, forward: Bool) -> Double? {
+        guard !chapters.isEmpty else { return nil }
+        if forward { return chapters.first(where: { $0.startMs > fromMs })?.startMs }
+        guard let idx = chapters.lastIndex(where: { $0.startMs <= fromMs }) else { return nil }
+        if fromMs - chapters[idx].startMs > snapBackGraceMs { return chapters[idx].startMs }
+        if idx > 0 { return chapters[idx - 1].startMs }
+        return chapters[0].startMs < fromMs ? chapters[0].startMs : nil
+    }
+}
+
+protocol CatalogShelfLike {
+    associatedtype Item: CatalogItemLike
+    var items: [Item] { get set }
+}
+
+protocol SharedShelfLogicAPI {
+    associatedtype Item: CatalogItemLike
+    associatedtype Shelf: CatalogShelfLike where Shelf.Item == Item
+}
+
+extension SharedShelfLogicAPI {
+    static var homeShelfSpecs: [CatalogShelfSpec] { SharedShelfLogic.homeShelfSpecs }
+    static var discoverMovieShelfSpecs: [CatalogShelfSpec] { SharedShelfLogic.discoverMovieShelfSpecs }
+    static var discoverSeriesShelfSpecs: [CatalogShelfSpec] { SharedShelfLogic.discoverSeriesShelfSpecs }
+    static var discoverGenres: [(id: String, label: String)] { SharedShelfLogic.discoverGenres }
+
+    static func stableHash64(_ text: String) -> UInt64 { SharedShelfLogic.stableHash64(text) }
+    static func deterministicUnitDouble(sessionSeed: UInt64, scopeKey: String) -> Double {
+        SharedShelfLogic.deterministicUnitDouble(sessionSeed: sessionSeed, scopeKey: scopeKey)
+    }
+    static func shuffleForSession<T>(_ items: [T], sessionSeed: UInt64, scopeKey: String) -> [T] {
+        SharedShelfLogic.shuffleForSession(items, sessionSeed: sessionSeed, scopeKey: scopeKey)
+    }
+    static func normalizedKey(_ item: Item) -> String { SharedShelfLogic.normalizedKey(item) }
+
+    static func deduplicateShelves(_ shelves: [Shelf], excludedIds: Set<String> = []) -> [Shelf] {
+        var seen = Set(excludedIds.map(SharedShelfLogic.normalizeImdbId).filter { !$0.isEmpty })
+        return shelves.map { shelf in
+            var copy = shelf
+            copy.items = SharedShelfLogic.deduplicateItems(shelf.items, seen: &seen)
+            return copy
+        }
+    }
+
+    static func mergePageItems(existing: [Item], incoming: [Item], globalExcludedIds: Set<String> = []) -> [Item] {
+        SharedShelfLogic.mergePageItems(existing: existing, incoming: incoming, globalExcludedIds: globalExcludedIds)
+    }
+}
+
+protocol SharedSimilarTitlesLogicAPI {
+    associatedtype Item: CatalogItemLike
+}
+
+extension SharedSimilarTitlesLogicAPI {
+    typealias SimilarQuerySpec = SharedSimilarQuerySpec
+
+    static func canonicalGenre(for raw: String) -> String? { SharedShelfLogic.extendedCanonicalGenre(for: raw) }
+    static func buildQuerySpecs(mediaType: String, genres: [String]) -> [SimilarQuerySpec] {
+        SharedShelfLogic.buildSimilarQuerySpecs(mediaType: mediaType, genres: genres)
+    }
+    static func rankSimilar(
+        targetImdbId: String, targetTitle: String, targetType: String, targetGenres: [String],
+        targetYear: Int?, candidates: [Item], sessionSeed: UInt64, limit: Int = 18
+    ) -> [Item] {
+        SharedShelfLogic.rankSimilar(
+            targetImdbId: targetImdbId, targetTitle: targetTitle, targetType: targetType,
+            targetGenres: targetGenres, targetYear: targetYear, candidates: candidates,
+            sessionSeed: sessionSeed, limit: limit
+        )
+    }
+}
+
+protocol SharedRecentWatchLogicAPI {
+    associatedtype WatchItem: RecentWatchItemLike & Codable
+}
+
+extension SharedRecentWatchLogicAPI {
+    static var maxItems: Int { SharedRecentWatchLogic.maxItems }
+    static func normalizeImdbId(_ raw: String) -> String { SharedShelfLogic.normalizeImdbId(raw) }
+    static func stripEpisodeSuffix(_ title: String) -> String { SharedShelfLogic.stripEpisodeSuffix(title) }
+    static func isResumable(positionMs: Int64, durationMs: Int64) -> Bool { SharedShelfLogic.isResumable(positionMs: positionMs, durationMs: durationMs) }
+    static func resumePositionMs(item: WatchItem?) -> Int64 { SharedRecentWatchLogic.resumePositionMs(item: item) }
+    static func resumePositionMs(
+        items: [WatchItem], id: String = "", imdbId: String = "", season: Int? = nil, episode: Int? = nil,
+        entryKey: String = "", externalUrl: String = ""
+    ) -> Int64 {
+        SharedRecentWatchLogic.resumePositionMs(items: items, id: id, imdbId: imdbId, season: season, episode: episode, entryKey: entryKey, externalUrl: externalUrl)
+    }
+    static func latestWatchedForImdb(_ items: [WatchItem], imdbId: String) -> WatchItem? {
+        SharedRecentWatchLogic.latestWatchedForImdb(items, imdbId: imdbId)
+    }
+    static func remove(existing: [WatchItem], id: String) -> [WatchItem] { SharedRecentWatchLogic.remove(existing: existing, id: id) }
+    static func encodeJSON(_ items: [WatchItem]) -> Data? { SharedShelfLogic.encodeJSON(items) }
+    static func decodeJSON(_ data: Data?) -> [WatchItem] { SharedShelfLogic.decodeJSON(data, fallback: []) }
+}
+
+// MARK: - Shared Formatting, Parsing, URL & Bonjour Utilities
+
+enum SharedMediaUtil {
+    static func compileRegex(_ pattern: String, options: NSRegularExpression.Options = []) -> NSRegularExpression? {
+        do { return try NSRegularExpression(pattern: pattern, options: options) } catch { return nil }
+    }
+
+    static func formatClock(_ ms: Int64) -> String {
+        let s = max(0, Int(ms / 1000))
+        return s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, (s / 60) % 60, s % 60) : String(format: "%d:%02d", s / 60, s % 60)
+    }
+
+    static func decodeJSONAny(_ data: Data) -> Any? {
+        guard !data.isEmpty else { return nil }
+        do { return try JSONSerialization.jsonObject(with: data) } catch { return nil }
+    }
+
+    static func decodeJSONObject(_ data: Data) -> [String: Any]? {
+        decodeJSONAny(data) as? [String: Any]
+    }
+
+    static func encodeJSONObject(_ value: Any, options: JSONSerialization.WritingOptions = []) -> Data? {
+        guard JSONSerialization.isValidJSONObject(value) else { return nil }
+        do { return try JSONSerialization.data(withJSONObject: value, options: options) } catch { return nil }
+    }
+
+    static func isHTTPURL(_ raw: String) -> Bool {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower.hasPrefix("http://") || lower.hasPrefix("https://")
+    }
+
+    static func cleanHTTPBase(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/")),
+              isHTTPURL(trimmed) else { return nil }
+        return trimmed
+    }
+
+    static func isLoopbackURL(_ url: String) -> Bool {
+        guard let schemeEnd = url.range(of: "://")?.upperBound else { return false }
+        let remainder = url[schemeEnd...]
+        let hostPort = (remainder.firstIndex(of: "/").map { remainder[..<$0] } ?? remainder).lowercased()
+        return hostPort.hasPrefix("127.0.0.1:") || hostPort.hasPrefix("localhost:") || hostPort.hasPrefix("[::1]:")
+    }
+
+    static func resolveLoopbackURL(_ rawUrl: String?, relayUrl: String?) -> String {
+        guard let clean = rawUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty else { return "" }
+        let base = relayUrl?.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/")) ?? ""
+        if isHTTPURL(clean) {
+            if !base.isEmpty && isLoopbackURL(clean),
+               let schemeEnd = clean.range(of: "://")?.upperBound,
+               let pathStart = clean[schemeEnd...].firstIndex(of: "/") {
+                return "\(base)\(clean[pathStart...])"
+            }
+            return clean
+        }
+        guard !base.isEmpty else { return "" }
+        return clean.hasPrefix("/") ? "\(base)\(clean)" : "\(base)/\(clean)"
+    }
+
+    static func extractImdbId(_ raw: String?) -> String? {
+        guard let clean = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty,
+              let range = clean.range(of: #"tt\d{5,}"#, options: [.regularExpression, .caseInsensitive]) else { return nil }
+        return String(clean[range]).lowercased()
+    }
+
+    static func metahubArtworkURL(rawUrl: String?, imdbOrId: String?, relayUrl: String?, path: String) -> String {
+        let explicit = resolveLoopbackURL(rawUrl, relayUrl: relayUrl)
+        if !explicit.isEmpty { return explicit }
+        guard let tt = extractImdbId(imdbOrId) else { return "" }
+        return "https://images.metahub.space/\(path)/\(tt)/img"
+    }
+
+    static func parseYear(_ raw: Any?) -> Int? {
+        if let n = raw as? NSNumber { let v = n.intValue; return (1880...2100).contains(v) ? v : nil }
+        if let s = raw as? String, let range = s.range(of: #"(19|20)\d{2}"#, options: .regularExpression) { return Int(s[range]) }
+        return nil
+    }
+
+    static func parseRatingString(_ raw: Any?) -> String {
+        if let s = raw as? String {
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.lowercased() == "n/a" ? "" : trimmed
+        }
+        if let n = raw as? NSNumber { return String(format: "%.1f", n.doubleValue) }
+        return ""
+    }
+}
+
+enum SharedBonjourHelper {
+    static func resolvedHost(_ service: NetService) -> String {
+        service.hostName?.trimmingCharacters(in: CharacterSet(charactersIn: ".")) ?? ""
+    }
+
+    static func txtDictionary(_ service: NetService) -> [String: String] {
+        guard let data = service.txtRecordData() else { return [:] }
+        var out: [String: String] = [:]
+        for (k, v) in NetService.dictionary(fromTXTRecord: data) {
+            if let s = String(data: v, encoding: .utf8) { out[k] = s }
+        }
+        return out
+    }
+}
+
+/// Fixed-capacity FIFO cache shared by iOS and tvOS title/similar caches.
+struct BoundedCache<Key: Hashable, Value> {
+    let limit: Int
+    private var storage: [Key: Value] = [:]
+    private var order: [Key] = []
+
+    init(limit: Int) { self.limit = max(1, limit) }
+
+    subscript(key: Key) -> Value? {
+        get { storage[key] }
+        set {
+            if let value = newValue {
+                if storage[key] == nil {
+                    order.append(key)
+                    while order.count > limit { storage.removeValue(forKey: order.removeFirst()) }
+                }
+                storage[key] = value
+            } else {
+                storage.removeValue(forKey: key)
+                order.removeAll { $0 == key }
+            }
+        }
+    }
 }

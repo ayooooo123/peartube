@@ -228,15 +228,10 @@ final class LanTvCastClient: NSObject, ObservableObject, NetServiceBrowserDelega
     }
 
     nonisolated func netServiceDidResolveAddress(_ sender: NetService) {
-        let host = sender.hostName?.trimmingCharacters(in: CharacterSet(charactersIn: ".")) ?? ""
+        let host = SharedBonjourHelper.resolvedHost(sender)
         let port = sender.port
         guard !host.isEmpty, port > 0 else { return }
-        var txt: [String: String] = [:]
-        if let data = sender.txtRecordData() {
-            for (k, v) in NetService.dictionary(fromTXTRecord: data) {
-                if let s = String(data: v, encoding: .utf8) { txt[k] = s }
-            }
-        }
+        let txt = SharedBonjourHelper.txtDictionary(sender)
         let dev = LanTvCastDevice(
             id: txt["id"]?.isEmpty == false ? (txt["id"] ?? host) : "tvos-\(host)-\(port)",
             name: txt["name"]?.isEmpty == false ? (txt["name"] ?? sender.name) : sender.name,

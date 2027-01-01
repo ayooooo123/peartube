@@ -6,8 +6,11 @@ enum CatalogText {
     private static let smallWords: Set<String> = ["a", "an", "the", "of", "and", "in", "on", "to", "for", "le", "la", "les", "de", "der", "die", "das"]
 
     private static func compileRegex(_ pattern: String, options: NSRegularExpression.Options = []) -> NSRegularExpression? {
-        do { return try NSRegularExpression(pattern: pattern, options: options) }
-        catch { log.error("Invalid regex \(pattern, privacy: .public): \(error.localizedDescription, privacy: .public)"); return nil }
+        guard let regex = SharedMediaUtil.compileRegex(pattern, options: options) else {
+            log.error("Invalid regex \(pattern, privacy: .public)")
+            return nil
+        }
+        return regex
     }
 
     private static func isAccentBase(_ scalar: Unicode.Scalar) -> Bool {

@@ -52,7 +52,7 @@ struct TvCatalogDetail: Codable, Hashable {
 typealias TvShelfSpec = CatalogShelfSpec
 typealias TvSeededSplitMix64 = SeededSplitMix64
 
-struct TvCatalogShelf: Identifiable, Hashable {
+struct TvCatalogShelf: Identifiable, Hashable, CatalogShelfLike {
     let id, title, type, list, genre: String
     var items: [TvCatalogItem]
     var loadingMore = false
@@ -60,63 +60,22 @@ struct TvCatalogShelf: Identifiable, Hashable {
     var nextSkip = 0
 }
 
-enum TvShelfLogic {
-    static let homeShelfSpecs = SharedShelfLogic.homeShelfSpecs
-    static let discoverMovieShelfSpecs = SharedShelfLogic.discoverMovieShelfSpecs
-    static let discoverSeriesShelfSpecs = SharedShelfLogic.discoverSeriesShelfSpecs
-    static let discoverGenres = SharedShelfLogic.discoverGenres
-
-    static func stableHash64(_ text: String) -> UInt64 { SharedShelfLogic.stableHash64(text) }
-    static func deterministicUnitDouble(sessionSeed: UInt64, scopeKey: String) -> Double {
-        SharedShelfLogic.deterministicUnitDouble(sessionSeed: sessionSeed, scopeKey: scopeKey)
-    }
-    static func shuffleForSession<T>(_ items: [T], sessionSeed: UInt64, scopeKey: String) -> [T] {
-        SharedShelfLogic.shuffleForSession(items, sessionSeed: sessionSeed, scopeKey: scopeKey)
-    }
-    static func normalizedKey(_ item: TvCatalogItem) -> String { SharedShelfLogic.normalizedKey(item) }
-
-    static func deduplicateShelves(_ shelves: [TvCatalogShelf]) -> [TvCatalogShelf] {
-        var seen = Set<String>()
-        return shelves.map { shelf in
-            var copy = shelf
-            copy.items = SharedShelfLogic.deduplicateItems(shelf.items, seen: &seen)
-            return copy
-        }
-    }
-
-    static func mergePageItems(existing: [TvCatalogItem], incoming: [TvCatalogItem], globalExcludedIds: Set<String> = []) -> [TvCatalogItem] {
-        SharedShelfLogic.mergePageItems(existing: existing, incoming: incoming, globalExcludedIds: globalExcludedIds)
-    }
+enum TvShelfLogic: SharedShelfLogicAPI {
+    typealias Item = TvCatalogItem
+    typealias Shelf = TvCatalogShelf
 }
 
-enum TvSimilarTitlesLogic {
-    typealias SimilarQuerySpec = SharedSimilarQuerySpec
+enum TvSimilarTitlesLogic: SharedSimilarTitlesLogicAPI {
+    typealias Item = TvCatalogItem
 
     static func canPinSimilar(engineProvisional: Bool?) -> Bool { engineProvisional == false }
-    static func canonicalGenre(for raw: String) -> String? { SharedShelfLogic.extendedCanonicalGenre(for: raw) }
-    static func buildQuerySpecs(mediaType: String, genres: [String]) -> [SimilarQuerySpec] {
-        SharedShelfLogic.buildSimilarQuerySpecs(mediaType: mediaType, genres: genres)
-    }
-    static func rankSimilar(
-        targetImdbId: String, targetTitle: String, targetType: String, targetGenres: [String],
-        targetYear: Int?, candidates: [TvCatalogItem], sessionSeed: UInt64, limit: Int = 18
-    ) -> [TvCatalogItem] {
-        SharedShelfLogic.rankSimilar(
-            targetImdbId: targetImdbId, targetTitle: targetTitle, targetType: targetType,
-            targetGenres: targetGenres, targetYear: targetYear, candidates: candidates,
-            sessionSeed: sessionSeed, limit: limit
-        )
-    }
 }
 
 // MARK: - Clock, Runtime, Ends-At & Progressive Quick-Seek Math
 
 enum TvClockLogic {
-    private static func compileRegex(_ pattern: String) -> NSRegularExpression? {
-        do { return try NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) } catch { return nil }
-    }
-    private static let hoursMinsRegex = compileRegex(#"(\d+)\s*h(?:ours?|rs?)?\s*(?:(\d+)\s*m(?:in(?:s|utes?)?)?)?"#)
-    private static let minsRegex = compileRegex(#"(\d+)\s*m(?:in(?:s|utes?)?)?"#)
+    private static let hoursMinsRegex = SharedMediaUtil.compileRegex(#"(\d+)\s*h(?:ours?|rs?)?\s*(?:(\d+)\s*m(?:in(?:s|utes?)?)?)?"#, options: [.caseInsensitive])
+    private static let minsRegex = SharedMediaUtil.compileRegex(#"(\d+)\s*m(?:in(?:s|utes?)?)?"#, options: [.caseInsensitive])
 
     static func parseRuntimeMs(_ raw: String?) -> Int64? {
         guard let text = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
@@ -148,10 +107,7 @@ enum TvClockLogic {
         return hours > 0 ? "\(hours)h" : "\(mins)m"
     }
 
-    static func formatClock(_ ms: Int64) -> String {
-        let s = max(0, Int(ms / 1000))
-        return s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, (s / 60) % 60, s % 60) : String(format: "%d:%02d", s / 60, s % 60)
-    }
+    static func formatClock(_ ms: Int64) -> String { SharedMediaUtil.formatClock(ms) }
 
     static func formatSeekDelta(_ deltaMs: Int64) -> String {
         let sign = deltaMs >= 0 ? "+" : "-"
@@ -208,23 +164,8 @@ struct TvRecentWatchItem: Identifiable, Codable, Hashable, RecentWatchItemLike {
     }
 }
 
-enum TvRecentWatchLogic {
-    static let maxItems = SharedRecentWatchLogic.maxItems
-    static func normalizeImdbId(_ raw: String) -> String { SharedShelfLogic.normalizeImdbId(raw) }
-    static func stripEpisodeSuffix(_ title: String) -> String { SharedShelfLogic.stripEpisodeSuffix(title) }
-    static func isResumable(positionMs: Int64, durationMs: Int64) -> Bool { SharedShelfLogic.isResumable(positionMs: positionMs, durationMs: durationMs) }
-    static func resumePositionMs(item: TvRecentWatchItem?) -> Int64 { SharedRecentWatchLogic.resumePositionMs(item: item) }
-
-    static func resumePositionMs(
-        items: [TvRecentWatchItem], id: String = "", imdbId: String = "", season: Int? = nil, episode: Int? = nil,
-        entryKey: String = "", externalUrl: String = ""
-    ) -> Int64 {
-        SharedRecentWatchLogic.resumePositionMs(items: items, id: id, imdbId: imdbId, season: season, episode: episode, entryKey: entryKey, externalUrl: externalUrl)
-    }
-
-    static func latestWatchedForImdb(_ items: [TvRecentWatchItem], imdbId: String) -> TvRecentWatchItem? {
-        SharedRecentWatchLogic.latestWatchedForImdb(items, imdbId: imdbId)
-    }
+enum TvRecentWatchLogic: SharedRecentWatchLogicAPI {
+    typealias WatchItem = TvRecentWatchItem
 
     static func resolveResumeEpisode(
         routeSeason: Int?, routeEpisode: Int?, recent: TvRecentWatchItem?, localSeason: Int? = nil, localEpisode: Int? = nil
@@ -235,11 +176,9 @@ enum TvRecentWatchLogic {
         return (routeSeason ?? recent?.season ?? localSeason, routeEpisode ?? recent?.episode ?? localEpisode)
     }
 
-    static func upsert(existing: [TvRecentWatchItem], incoming: TvRecentWatchItem, maxItems: Int = maxItems) -> [TvRecentWatchItem] {
+    static func upsert(existing: [TvRecentWatchItem], incoming: TvRecentWatchItem, maxItems: Int = Self.maxItems) -> [TvRecentWatchItem] {
         SharedRecentWatchLogic.upsert(existing: existing, incoming: incoming, maxItems: maxItems)
     }
-
-    static func remove(existing: [TvRecentWatchItem], id: String) -> [TvRecentWatchItem] { SharedRecentWatchLogic.remove(existing: existing, id: id) }
 
     static func filter(items: [TvRecentWatchItem], by filter: TvWatchHistoryFilter) -> [TvRecentWatchItem] {
         switch filter {
@@ -265,9 +204,6 @@ enum TvRecentWatchLogic {
         let fmt = DateFormatter(); fmt.locale = locale; fmt.timeZone = timeZone; fmt.dateFormat = "MMM d"
         return fmt.string(from: Date(timeIntervalSince1970: Double(watchedAtMs) / 1000.0))
     }
-
-    static func encodeJSON(_ items: [TvRecentWatchItem]) -> Data? { SharedShelfLogic.encodeJSON(items) }
-    static func decodeJSON(_ data: Data?) -> [TvRecentWatchItem] { SharedShelfLogic.decodeJSON(data, fallback: []) }
 }
 
 // MARK: - Persistent Search History (40 items)
@@ -306,47 +242,15 @@ enum TvSearchHistoryLogic {
 // MARK: - URL & Metahub Artwork Resolution
 
 enum TvArtworkURL {
-    static func extractImdbId(_ raw: String?) -> String? {
-        guard let clean = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty,
-              let range = clean.range(of: #"tt\d{5,}"#, options: [.regularExpression, .caseInsensitive]) else { return nil }
-        return String(clean[range]).lowercased()
-    }
-
-    private static func resolveOrMetahub(rawUrl: String?, imdbOrId: String?, relayUrl: String?, path: String) -> String {
-        let explicit = resolveLoopbackURL(rawUrl, relayUrl: relayUrl)
-        if !explicit.isEmpty { return explicit }
-        guard let tt = extractImdbId(imdbOrId) else { return "" }
-        return "https://images.metahub.space/\(path)/\(tt)/img"
-    }
-
+    static func extractImdbId(_ raw: String?) -> String? { SharedMediaUtil.extractImdbId(raw) }
     static func posterURL(rawUrl: String?, imdbOrId: String?, relayUrl: String?) -> String {
-        resolveOrMetahub(rawUrl: rawUrl, imdbOrId: imdbOrId, relayUrl: relayUrl, path: "poster/medium")
+        SharedMediaUtil.metahubArtworkURL(rawUrl: rawUrl, imdbOrId: imdbOrId, relayUrl: relayUrl, path: "poster/medium")
     }
-
     static func backdropURL(rawUrl: String?, imdbOrId: String?, relayUrl: String?) -> String {
-        resolveOrMetahub(rawUrl: rawUrl, imdbOrId: imdbOrId, relayUrl: relayUrl, path: "background/large")
+        SharedMediaUtil.metahubArtworkURL(rawUrl: rawUrl, imdbOrId: imdbOrId, relayUrl: relayUrl, path: "background/large")
     }
-
     static func resolveLoopbackURL(_ rawUrl: String?, relayUrl: String?) -> String {
-        guard let clean = rawUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty else { return "" }
-        let base = relayUrl?.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/")) ?? ""
-        let lower = clean.lowercased()
-        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
-            if !base.isEmpty && isLoopbackURL(clean),
-               let schemeEnd = clean.range(of: "://")?.upperBound,
-               let pathStart = clean[schemeEnd...].firstIndex(of: "/") {
-                return "\(base)\(clean[pathStart...])"
-            }
-            return clean
-        }
-        guard !base.isEmpty else { return "" }
-        return clean.hasPrefix("/") ? "\(base)\(clean)" : "\(base)/\(clean)"
+        SharedMediaUtil.resolveLoopbackURL(rawUrl, relayUrl: relayUrl)
     }
-
-    static func isLoopbackURL(_ url: String) -> Bool {
-        guard let schemeEnd = url.range(of: "://")?.upperBound else { return false }
-        let remainder = url[schemeEnd...]
-        let hostPort = (remainder.firstIndex(of: "/").map { remainder[..<$0] } ?? remainder).lowercased()
-        return hostPort.hasPrefix("127.0.0.1:") || hostPort.hasPrefix("localhost:") || hostPort.hasPrefix("[::1]:")
-    }
+    static func isLoopbackURL(_ url: String) -> Bool { SharedMediaUtil.isLoopbackURL(url) }
 }

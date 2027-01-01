@@ -29,8 +29,9 @@ use crate::external_ui::{
 use crate::list::{column, format_bytes};
 use crate::music::TrackItem;
 use crate::sleeves::{
-    album_sleeve, album_sleeve_with_cover, hero_primary_btn, hero_secondary_btn, like_heart_btn,
-    media_poster_card, scope_pill, video_art, video_art_with_poster,
+    album_sleeve, album_sleeve_with_cover, circular_avatar as circular_avatar_el, hero_primary_btn,
+    hero_secondary_btn, like_heart_btn, media_poster_card, scope_pill, title_subtitle_col,
+    video_art, video_art_with_poster,
 };
 use crate::theme::{
     ACCENT, BG, BRAND, BRAND_HOVER, BRAND_ON, CARD, CARD_ELEVATED, DANGER, DIM, GLASS_BG,
@@ -109,41 +110,22 @@ fn discover_list_row(
         .child(trailing)
 }
 
-fn circular_avatar_el(
-    size_px: f32,
-    image: Option<std::sync::Arc<RenderImage>>,
-    name: &str,
-    bg_fallback: Option<Hsla>,
-    use_sleeve: bool,
-    shadow_lg: bool,
-) -> AnyElement {
-    let base = div().flex_none().size(px(size_px)).rounded(px(999.)).overflow_hidden();
-    let base = if shadow_lg { base.shadow_lg() } else { base };
-    match image {
-        Some(im) => base
-            .border_1()
-            .border_color(art_edge())
-            .child(img(im).size_full().rounded_full().object_fit(ObjectFit::Cover))
-            .into_any_element(),
-        None if use_sleeve => {
-            let seed = sleeve_hash(name);
-            base.child(album_sleeve(seed % 360, seed, &monogram(name), size_px)).into_any_element()
-        }
-        None => {
-            let fill = bg_fallback.unwrap_or_else(|| {
-                let h = (sleeve_hash(name) % 360) as f32 / 360.0;
-                hsla(h, 0.55, 0.32, 1.0)
-            });
-            base.bg(fill)
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_xs()
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(PEARL))
-                .child(monogram(name))
-                .into_any_element()
-        }
+fn search_tab_empty_or_loading(loading: bool, loading_msg: String, empty_msg: String) -> AnyElement {
+    if loading {
+        h_flex()
+            .items_center()
+            .gap_2()
+            .text_sm()
+            .text_color(rgb(DIM))
+            .child(Spinner::new().small())
+            .child(loading_msg)
+            .into_any_element()
+    } else {
+        div()
+            .text_sm()
+            .text_color(rgb(DIM))
+            .child(empty_msg)
+            .into_any_element()
     }
 }
 
@@ -1056,21 +1038,12 @@ impl PearTube {
                 this.stream_full_discover_song(play_song.clone(), window, cx);
             }))
             .child(cover)
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if is_playing { rgb(BRAND_HOVER) } else { rgb(PEARL) })
-                            .truncate()
-                            .child(song.title),
-                    )
-                    .child(div().text_xs().text_color(rgb(DIM)).truncate().child(song.artist)),
-            )
+            .child(title_subtitle_col(
+                song.title,
+                if is_playing { BRAND_HOVER } else { PEARL },
+                song.artist,
+                DIM,
+            ))
             .child(if is_loading {
                 Spinner::new().xsmall().into_any_element()
             } else {
@@ -1810,27 +1783,7 @@ impl PearTube {
                         }))
                     })
                     .child(avatar_el)
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(INK))
-                                    .truncate()
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(DIM))
-                                    .truncate()
-                                    .child(subtitle),
-                            ),
-                    ),
+                    .child(title_subtitle_col(label, INK, subtitle, DIM)),
             )
             .child(
                 Button::new(SharedString::from(format!("disc-sugg-follow-{idx}")))
@@ -2262,23 +2215,12 @@ impl PearTube {
                         false,
                         cx,
                     ));
-                } else if self.search_video_browse_loading {
-                    col = col.child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .text_sm()
-                            .text_color(rgb(DIM))
-                            .child(Spinner::new().small())
-                            .child(format!("Searching videos for “{effective}”…")),
-                    );
                 } else {
-                    col = col.child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(DIM))
-                            .child(format!("No videos found for “{effective}”. Press Enter to search online.")),
-                    );
+                    col = col.child(search_tab_empty_or_loading(
+                        self.search_video_browse_loading,
+                        format!("Searching videos for “{effective}”…"),
+                        format!("No videos found for “{effective}”. Press Enter to search online."),
+                    ));
                 }
             }
             DesktopSearchTab::Creators => {
@@ -2289,23 +2231,12 @@ impl PearTube {
                         false,
                         cx,
                     ));
-                } else if self.search_video_browse_loading {
-                    col = col.child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .text_sm()
-                            .text_color(rgb(DIM))
-                            .child(Spinner::new().small())
-                            .child(format!("Searching creators across Rumble, YouTube, Odysee & PeerTube…")),
-                    );
                 } else {
-                    col = col.child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(DIM))
-                            .child(format!("No creators found for “{effective}”. Press Enter to search online.")),
-                    );
+                    col = col.child(search_tab_empty_or_loading(
+                        self.search_video_browse_loading,
+                        "Searching creators across Rumble, YouTube, Odysee & PeerTube…".into(),
+                        format!("No creators found for “{effective}”. Press Enter to search online."),
+                    ));
                 }
             }
             DesktopSearchTab::Library => {
@@ -2565,21 +2496,7 @@ impl PearTube {
                                                             .into_any_element()
                                                     }),
                                             )
-                                            .child(
-                                                v_flex()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .gap_0p5()
-                                                    .child(
-                                                        div()
-                                                            .text_sm()
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(rgb(PEARL))
-                                                            .truncate()
-                                                            .child(song.title),
-                                                    )
-                                                    .child(div().text_xs().text_color(rgb(DIM)).truncate().child(sub)),
-                                            ),
+                                            .child(title_subtitle_col(song.title, PEARL, sub, DIM)),
                                     )
                                     .child(
                                         div()
@@ -3174,26 +3091,7 @@ impl PearTube {
                                     .items_center()
                                     .gap_3()
                                     .child(avatar_el)
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap_0p5()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .truncate()
-                                                    .child(title_label),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(rgb(DIM))
-                                                    .truncate()
-                                                    .child(meta_parts.join(" · ")),
-                                            ),
-                                    ),
+                                    .child(title_subtitle_col(title_label, INK, meta_parts.join(" · "), DIM)),
                             )
                             .child(
                                 Button::new(SharedString::from(format!("search-creator-follow-{idx}")))

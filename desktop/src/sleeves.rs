@@ -8,16 +8,143 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::catalog::sleeve_hash;
+use crate::catalog::{monogram, sleeve_hash};
 use crate::list::column;
 use crate::theme::{
     ACCENT, BG, BRAND, BRAND_HOVER, CARD_ELEVATED, DIM, INK, PEARL, PEARL_INK, art_edge,
-    cubic_scrim, float_edge, over_video_edge,
+    cubic_scrim, divider, float_edge, over_video_edge,
 };
+
+pub fn modal_backdrop(
+    id: &'static str,
+    occlude: bool,
+    bg_alpha: f32,
+    on_dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let base = div().id(id);
+    let base = if occlude { base.occlude() } else { base };
+    base.absolute()
+        .inset_0()
+        .bg(hsla(0., 0., 0., bg_alpha))
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_6()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(on_dismiss)
+}
+
+pub fn modal_card_shell(
+    id: &'static str,
+    width_px: f32,
+    max_h_px: f32,
+    bg: Hsla,
+    radius_px: f32,
+) -> Stateful<Div> {
+    v_flex()
+        .id(id)
+        .w(px(width_px))
+        .max_w_full()
+        .max_h(px(max_h_px))
+        .rounded(px(radius_px))
+        .bg(bg)
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
+}
+
+pub fn modal_header_bar(
+    title: impl IntoElement,
+    close_id: &'static str,
+    on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    h_flex()
+        .justify_between()
+        .items_center()
+        .px_5()
+        .py_4()
+        .border_b_1()
+        .border_color(divider())
+        .child(title)
+        .child(
+            Button::new(close_id)
+                .ghost()
+                .small()
+                .icon(IconName::Close)
+                .tooltip("Close")
+                .on_click(on_close),
+        )
+}
+
+pub fn title_subtitle_col(
+    title: impl Into<SharedString>,
+    title_color: u32,
+    subtitle: impl Into<SharedString>,
+    subtitle_color: u32,
+) -> Div {
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap_0p5()
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(title_color))
+                .truncate()
+                .child(title.into()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(subtitle_color))
+                .truncate()
+                .child(subtitle.into()),
+        )
+}
+
+pub fn circular_avatar(
+    size_px: f32,
+    image: Option<Arc<RenderImage>>,
+    name: &str,
+    bg_fallback: Option<Hsla>,
+    use_sleeve: bool,
+    shadow_lg: bool,
+) -> AnyElement {
+    let base = div().flex_none().size(px(size_px)).rounded(px(999.)).overflow_hidden();
+    let base = if shadow_lg { base.shadow_lg() } else { base };
+    match image {
+        Some(im) => base
+            .border_1()
+            .border_color(art_edge())
+            .child(img(im).size_full().rounded_full().object_fit(ObjectFit::Cover))
+            .into_any_element(),
+        None if use_sleeve => {
+            let seed = sleeve_hash(name);
+            base.child(album_sleeve(seed % 360, seed, &monogram(name), size_px))
+                .into_any_element()
+        }
+        None => {
+            let fill = bg_fallback.unwrap_or_else(|| {
+                let h = (sleeve_hash(name) % 360) as f32 / 360.0;
+                hsla(h, 0.55, 0.32, 1.0)
+            });
+            base.bg(fill)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(PEARL))
+                .child(monogram(name))
+                .into_any_element()
+        }
+    }
+}
 
 pub fn scope_pill(
     id: impl Into<ElementId>,

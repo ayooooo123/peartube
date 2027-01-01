@@ -248,6 +248,39 @@ pub fn track_name(entry: &Entry) -> String {
     "Track".to_string()
 }
 
+pub fn canonical_media_id(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    let mut parts = lower.split(':');
+    let (Some(ns), Some(item)) = (parts.next(), parts.next()) else {
+        return String::new();
+    };
+    let ep = parts.next();
+    if parts.next().is_some() {
+        return String::new();
+    }
+    let is_alnum = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    if !is_alnum(ns) || !is_alnum(item) {
+        return String::new();
+    }
+    if let Some(tag) = ep {
+        let b = tag.as_bytes();
+        let valid_ep = (b.len() == 6 || b.len() == 7)
+            && b[0] == b's'
+            && b[1].is_ascii_digit()
+            && b[2].is_ascii_digit()
+            && b[3] == b'e'
+            && b[4..].iter().all(u8::is_ascii_digit);
+        if !valid_ep {
+            return String::new();
+        }
+    }
+    lower
+}
+
+pub fn is_canonical_media_id(raw: &str) -> bool {
+    !canonical_media_id(raw).is_empty()
+}
+
 pub fn track_artist(entry: &Entry, fallback_artist: &str) -> String {
     entry
         .music

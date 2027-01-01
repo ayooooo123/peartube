@@ -11,7 +11,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::base::InteractiveElementExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -20,7 +20,7 @@ use crate::api::{AcquireRequest, imdb_poster_url, run_blocking};
 use crate::app::{
     DetailView, DiscoverTab, PearTube, Place, Room, Screen, WatchKind, WatchProgress, last_watched, resume_ms,
 };
-use crate::catalog::{monogram, plural};
+use crate::catalog::{is_canonical_media_id, monogram, plural};
 use crate::catalog_shelves::{
     CatalogShelvesRequest, ShelfData, ShelfSpec, collect_sibling_keys, discover_genres,
     merge_page_items, normalize_imdb_key, recompute_surface_dedup, watched_imdb_set,
@@ -32,7 +32,10 @@ use crate::external_api::{
     normalize_imdb_code, parse_unified_search_query,
 };
 use crate::list::{detail_column, floating_back_pill, format_bytes};
-use crate::sleeves::{CinemaHeroStage, cinema_hero_stage, hero_synopsis_el, media_poster_card, video_art_with_poster};
+use crate::sleeves::{
+    CinemaHeroStage, cinema_hero_stage, hero_synopsis_el, media_poster_card, modal_backdrop,
+    modal_card_shell, modal_header_bar, video_art_with_poster,
+};
 use crate::theme::{
     ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, INK,
     art_edge, badge_pill, divider,
@@ -72,6 +75,14 @@ pub struct ShelfBrowseState {
     pub error: Option<SharedString>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ShelfSurfaceMeta {
+    pub loaded: bool,
+    pub loading: bool,
+    pub next_idx: usize,
+    pub total: Option<usize>,
+}
+
 #[derive(Clone)]
 pub struct ExternalCatalogState {
     pub media_type: String,
@@ -106,20 +117,11 @@ pub struct ExternalCatalogState {
     pub home_loading: bool,
     pub home_loaded: bool,
     pub home_shelves: Vec<ShelfData>,
-    pub home_shelves_loaded: bool,
-    pub home_shelves_loading: bool,
-    pub home_shelves_next_idx: usize,
-    pub home_shelves_total: Option<usize>,
+    pub home_meta: ShelfSurfaceMeta,
     pub movie_shelves: Vec<ShelfData>,
-    pub movie_shelves_loaded: bool,
-    pub movie_shelves_loading: bool,
-    pub movie_shelves_next_idx: usize,
-    pub movie_shelves_total: Option<usize>,
+    pub movie_meta: ShelfSurfaceMeta,
     pub series_shelves: Vec<ShelfData>,
-    pub series_shelves_loaded: bool,
-    pub series_shelves_loading: bool,
-    pub series_shelves_next_idx: usize,
-    pub series_shelves_total: Option<usize>,
+    pub series_meta: ShelfSurfaceMeta,
     pub because_you_watched_shelves: Vec<ShelfData>,
     pub recommendations_sig: String,
     pub recommendations_loading: bool,
@@ -173,20 +175,11 @@ impl Default for ExternalCatalogState {
             home_loading: false,
             home_loaded: false,
             home_shelves: Vec::new(),
-            home_shelves_loaded: false,
-            home_shelves_loading: false,
-            home_shelves_next_idx: 0,
-            home_shelves_total: None,
+            home_meta: ShelfSurfaceMeta::default(),
             movie_shelves: Vec::new(),
-            movie_shelves_loaded: false,
-            movie_shelves_loading: false,
-            movie_shelves_next_idx: 0,
-            movie_shelves_total: None,
+            movie_meta: ShelfSurfaceMeta::default(),
             series_shelves: Vec::new(),
-            series_shelves_loaded: false,
-            series_shelves_loading: false,
-            series_shelves_next_idx: 0,
-            series_shelves_total: None,
+            series_meta: ShelfSurfaceMeta::default(),
             because_you_watched_shelves: Vec::new(),
             recommendations_sig: String::new(),
             recommendations_loading: false,
@@ -265,6 +258,23 @@ impl ExternalCatalogState {
             ShelfSurface::Recommendations => &mut self.because_you_watched_shelves,
         }
     }
+    pub fn surface_meta(&self, surface: ShelfSurface) -> Option<&ShelfSurfaceMeta> {
+        match surface {
+            ShelfSurface::Home => Some(&self.home_meta),
+            ShelfSurface::Movies => Some(&self.movie_meta),
+            ShelfSurface::Series => Some(&self.series_meta),
+            ShelfSurface::Recommendations => None,
+        }
+    }
+
+    pub fn surface_meta_mut(&mut self, surface: ShelfSurface) -> Option<&mut ShelfSurfaceMeta> {
+        match surface {
+            ShelfSurface::Home => Some(&mut self.home_meta),
+            ShelfSurface::Movies => Some(&mut self.movie_meta),
+            ShelfSurface::Series => Some(&mut self.series_meta),
+            ShelfSurface::Recommendations => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -299,40 +309,6 @@ pub(crate) struct CandidateRowState<'a> {
     pub resolving_id: Option<&'a str>,
     pub saving_id: Option<&'a str>,
     pub allow_local_fallback: bool,
-}
-
-pub(crate) fn is_canonical_media_id(raw: &str) -> bool {
-    let lower = raw.trim().to_ascii_lowercase();
-    let mut parts = lower.split(':');
-    let (Some(ns), Some(item)) = (parts.next(), parts.next()) else {
-        return false;
-    };
-    let ep = parts.next();
-    if parts.next().is_some() {
-        return false;
-    }
-    let valid_part = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric());
-    if !valid_part(ns) || !valid_part(item) {
-        return false;
-    }
-    match ep {
-        None => true,
-        Some(tag) => {
-            let b = tag.as_bytes();
-            if b.len() < 4 || b[0] != b's' {
-                return false;
-            }
-            let Some(e_pos) = b[1..].iter().position(|&c| c == b'e') else {
-                return false;
-            };
-            let s_digits = &b[1..1 + e_pos];
-            let e_digits = &b[2 + e_pos..];
-            s_digits.len() == 2
-                && (2..=3).contains(&e_digits.len())
-                && s_digits.iter().all(u8::is_ascii_digit)
-                && e_digits.iter().all(u8::is_ascii_digit)
-        }
-    }
 }
 
 pub(crate) fn build_external_save_request(
@@ -1179,37 +1155,25 @@ impl PearTube {
     }
 
     fn surface_flags(&self, surface: ShelfSurface) -> (bool, bool) {
-        let cat = &self.external_catalog;
-        match surface {
-            ShelfSurface::Home => (cat.home_shelves_loaded, cat.home_shelves_loading),
-            ShelfSurface::Movies => (cat.movie_shelves_loaded, cat.movie_shelves_loading),
-            ShelfSurface::Series => (cat.series_shelves_loaded, cat.series_shelves_loading),
-            ShelfSurface::Recommendations => (true, cat.recommendations_loading),
+        match self.external_catalog.surface_meta(surface) {
+            Some(m) => (m.loaded, m.loading),
+            None => (true, self.external_catalog.recommendations_loading),
         }
     }
 
     fn set_surface_flags(&mut self, surface: ShelfSurface, loaded: bool, loading: bool) {
         let cat = &mut self.external_catalog;
-        match surface {
-            ShelfSurface::Home => {
-                cat.home_shelves_loaded = loaded;
-                cat.home_shelves_loading = loading;
+        if let Some(m) = cat.surface_meta_mut(surface) {
+            m.loaded = loaded;
+            m.loading = loading;
+            if surface == ShelfSurface::Home {
                 if loaded {
                     cat.home_loaded = true;
                 }
                 cat.home_loading = loading && !cat.home_loaded;
             }
-            ShelfSurface::Movies => {
-                cat.movie_shelves_loaded = loaded;
-                cat.movie_shelves_loading = loading;
-            }
-            ShelfSurface::Series => {
-                cat.series_shelves_loaded = loaded;
-                cat.series_shelves_loading = loading;
-            }
-            ShelfSurface::Recommendations => {
-                cat.recommendations_loading = loading;
-            }
+        } else {
+            cat.recommendations_loading = loading;
         }
     }
 
@@ -1254,38 +1218,26 @@ impl PearTube {
     }
 
     fn surface_next_idx(&self, surface: ShelfSurface) -> usize {
-        match surface {
-            ShelfSurface::Home => self.external_catalog.home_shelves_next_idx,
-            ShelfSurface::Movies => self.external_catalog.movie_shelves_next_idx,
-            ShelfSurface::Series => self.external_catalog.series_shelves_next_idx,
-            ShelfSurface::Recommendations => usize::MAX,
-        }
+        self.external_catalog
+            .surface_meta(surface)
+            .map_or(usize::MAX, |m| m.next_idx)
     }
 
     fn set_surface_next_idx(&mut self, surface: ShelfSurface, idx: usize) {
-        match surface {
-            ShelfSurface::Home => self.external_catalog.home_shelves_next_idx = idx,
-            ShelfSurface::Movies => self.external_catalog.movie_shelves_next_idx = idx,
-            ShelfSurface::Series => self.external_catalog.series_shelves_next_idx = idx,
-            ShelfSurface::Recommendations => {}
+        if let Some(m) = self.external_catalog.surface_meta_mut(surface) {
+            m.next_idx = idx;
         }
     }
 
     fn surface_total(&self, surface: ShelfSurface) -> Option<usize> {
-        match surface {
-            ShelfSurface::Home => self.external_catalog.home_shelves_total,
-            ShelfSurface::Movies => self.external_catalog.movie_shelves_total,
-            ShelfSurface::Series => self.external_catalog.series_shelves_total,
-            ShelfSurface::Recommendations => Some(0),
-        }
+        self.external_catalog
+            .surface_meta(surface)
+            .map_or(Some(0), |m| m.total)
     }
 
     fn set_surface_total(&mut self, surface: ShelfSurface, total: Option<usize>) {
-        match surface {
-            ShelfSurface::Home => self.external_catalog.home_shelves_total = total,
-            ShelfSurface::Movies => self.external_catalog.movie_shelves_total = total,
-            ShelfSurface::Series => self.external_catalog.series_shelves_total = total,
-            ShelfSurface::Recommendations => {}
+        if let Some(m) = self.external_catalog.surface_meta_mut(surface) {
+            m.total = total;
         }
     }
 
@@ -2832,10 +2784,7 @@ impl PearTube {
                     match outcome {
                         Ok(job) => {
                             let msg = format!("Saving \"{title}\" to your PearTube library.");
-                            this.jobs.retain(|j| j.job_id != job.job_id);
-                            this.jobs.insert(0, job);
-                            this.had_active_jobs = true;
-                            this.ensure_jobs_poller(cx);
+                            this.register_active_job(job, cx);
                             play_entity.update(cx, |p, cx| {
                                 p.set_external_save_state(false, Some(msg.clone()), None, cx);
                             });
@@ -4422,71 +4371,48 @@ impl PearTube {
             _ => picker.meta.id.clone(),
         };
 
-        div()
-            .id("sources-picker-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(hsla(0., 0., 0., 0.68))
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_6()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, _, cx| this.close_sources_picker(cx)))
-            .child(
+        modal_backdrop(
+            "sources-picker-backdrop",
+            false,
+            0.68,
+            cx.listener(|this, _, _, cx| this.close_sources_picker(cx)),
+        )
+        .child(
+            modal_card_shell(
+                "sources-picker-card",
+                740.,
+                680.,
+                crate::theme::GLASS_PANEL_BG,
+                20.,
+            )
+            .relative()
+            .shadow_2xl()
+            .child(crate::theme::specular_top_edge())
+            .child(modal_header_bar(
                 v_flex()
-                    .id("sources-picker-card")
-                    .relative()
-                    .w(px(740.))
-                    .max_w_full()
-                    .max_h(px(680.))
-                    .rounded(px(20.))
-                    .bg(crate::theme::GLASS_PANEL_BG)
-                    .shadow_2xl()
-                    .overflow_hidden()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(crate::theme::specular_top_edge())
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
                     .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .px_5()
-                            .py_4()
-                            .border_b_1()
-                            .border_color(divider())
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_size(px(10.))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(DIM))
-                                            .child("VIEWING EDITIONS"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_base()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(PEARL))
-                                            .truncate()
-                                            .child(format!("Sources — {}", picker.meta.title)),
-                                    )
-                                    .child(div().text_xs().text_color(rgb(DIM)).truncate().child(subtitle)),
-                            )
-                            .child(
-                                Button::new("close-sources-picker")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Close)
-                                    .tooltip("Close")
-                                    .on_click(cx.listener(|this, _, _, cx| this.close_sources_picker(cx))),
-                            ),
+                        div()
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(DIM))
+                            .child("VIEWING EDITIONS"),
                     )
                     .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(PEARL))
+                            .truncate()
+                            .child(format!("Sources — {}", picker.meta.title)),
+                    )
+                    .child(div().text_xs().text_color(rgb(DIM)).truncate().child(subtitle)),
+                "close-sources-picker",
+                cx.listener(|this, _, _, cx| this.close_sources_picker(cx)),
+            ))
+            .child(
                         div()
                             .id("sources-picker-scroll")
                             .w_full()

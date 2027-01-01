@@ -1738,6 +1738,32 @@ impl PearTube {
         self.jobs.iter().filter(|j| j.is_failed()).count()
     }
 
+    pub(crate) fn register_active_job(&mut self, job: AcquireJob, cx: &mut Context<Self>) {
+        self.jobs.retain(|j| j.job_id != job.job_id);
+        self.jobs.insert(0, job);
+        self.had_active_jobs = true;
+        self.ensure_jobs_poller(cx);
+    }
+
+    pub(crate) fn spawn_acquire_job(&mut self, req: AcquireRequest, notice: String, cx: &mut Context<Self>) {
+        let Some(client) = self.api_client() else {
+            self.fail("Local engine is still starting.".into(), cx);
+            return;
+        };
+        self.show_notice(notice.into(), cx);
+        cx.spawn(async move |this, cx| {
+            let outcome = run_blocking(move || client.acquire(&req)).await.and_then(|r| r);
+            let _ = this.update(cx, |this, cx| match outcome {
+                Ok(job) => {
+                    this.register_active_job(job, cx);
+                    cx.notify();
+                }
+                Err(err) => this.fail(err, cx),
+            });
+        })
+        .detach();
+    }
+
     pub fn merge_job(&mut self, job: AcquireJob) {
         self.jobs.retain(|j| j.job_id != job.job_id);
         self.jobs.insert(0, job);
@@ -2145,10 +2171,7 @@ impl PearTube {
                             form.identifying = false;
                             form.error = None;
                         }
-                        this.jobs.retain(|j| j.job_id != job.job_id);
-                        this.jobs.insert(0, job);
-                        this.had_active_jobs = true;
-                        this.ensure_jobs_poller(cx);
+                        this.register_active_job(job, cx);
                         this.show_notice(format!("Saving “{title}” to your library…").into(), cx);
                     }
                     Err(err) => {
@@ -4591,10 +4614,6 @@ impl PearTube {
         audio_override: Option<bool>,
         cx: &mut Context<Self>,
     ) {
-        let Some(client) = self.api_client() else {
-            self.fail("Local engine is not ready yet.".into(), cx);
-            return;
-        };
         let audio = audio_override.unwrap_or(item.audio_only);
         let music = if audio {
             item.music.clone().or_else(|| {
@@ -4617,26 +4636,7 @@ impl PearTube {
             audio,
             music,
         };
-        self.show_notice(format!("Saving “{title}” to your library…").into(), cx);
-
-        cx.spawn(async move |this, cx| {
-            let res = run_blocking(move || client.acquire(&req)).await;
-            let outcome = match res {
-                Ok(inner) => inner,
-                Err(err) => Err(err),
-            };
-            let _ = this.update(cx, |this, cx| match outcome {
-                Ok(job) => {
-                    this.jobs.retain(|j| j.job_id != job.job_id);
-                    this.jobs.insert(0, job);
-                    this.had_active_jobs = true;
-                    this.ensure_jobs_poller(cx);
-                    cx.notify();
-                }
-                Err(err) => this.fail(err, cx),
-            });
-        })
-        .detach();
+        self.spawn_acquire_job(req, format!("Saving “{title}” to your library…"), cx);
     }
 
     pub(crate) fn ensure_discover_thumb(&mut self, path: &str, cx: &mut Context<Self>) {

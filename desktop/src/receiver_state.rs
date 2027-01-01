@@ -21,6 +21,7 @@ use peartube::external_api::{
     PlayTargetMeta,
 };
 use peartube::personal_files::{AccountCopy, load_file, normalize_ts_ms, remove_sealed, save_file, unchanged};
+pub use peartube::catalog::canonical_media_id;
 pub use peartube::playback::{format_bytes, now_epoch_ms};
 use peartube::settings::Settings;
 pub use peartube::tv_music::{TvMusicPlayer, TvTrackItem};
@@ -263,38 +264,7 @@ pub fn build_save_request(
 }
 
 /// Returns a canonical PearTube media id (`^[a-z0-9]+:[a-z0-9]+(:s\d{2}e\d{2,3})?$`)
-/// when `raw` already conforms (e.g. `imdb:tt0133093`, `imdb:tt0133093:s01e02`, `clip:...`),
-/// or `""` otherwise so non-canonical search candidate hashes (e.g. 16-hex `cand.id`)
-/// are never sent as `PlayTargetMeta.id` and `save` cleanly derives `clip:<hash>`.
-pub fn canonical_media_id(raw: &str) -> String {
-    let lower = raw.trim().to_ascii_lowercase();
-    let mut parts = lower.split(':');
-    let (Some(ns), Some(item)) = (parts.next(), parts.next()) else {
-        return String::new();
-    };
-    let ep = parts.next();
-    if parts.next().is_some() {
-        return String::new();
-    }
-    let is_alnum = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
-    if !is_alnum(ns) || !is_alnum(item) {
-        return String::new();
-    }
-    if let Some(tag) = ep {
-        let b = tag.as_bytes();
-        let valid_ep = (b.len() == 6 || b.len() == 7)
-            && b[0] == b's'
-            && b[1].is_ascii_digit()
-            && b[2].is_ascii_digit()
-            && b[3] == b'e'
-            && b[4..].iter().all(u8::is_ascii_digit);
-        if !valid_ep {
-            return String::new();
-        }
-    }
-    lower
-}
-
+/// when `raw` already conforms — re-exported from `peartube::catalog::canonical_media_id`.
 pub fn should_reopen_after_pair(
     reopen_needed: bool,
     current_channel: &str,

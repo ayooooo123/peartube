@@ -28,6 +28,7 @@ use crate::sleeves::{
     album_sleeve, album_sleeve_with_cover, artist_sleeve_stack_with_covers, hero_primary_btn,
     hero_secondary_btn, like_heart_btn, liked_songs_badge, media_poster_card, missing_detail_view,
     optical_hairline_color, provenance_block, read_only_channel_banner, scope_pill,
+    title_subtitle_col,
 };
 use crate::theme::{
     ACCENT, BG, BRAND, BRAND_HOVER, CARD_ELEVATED, DIM, INK, PEARL, PEARL_INK, contract_ids, divider,
@@ -878,27 +879,12 @@ impl PearTube {
                                 cover,
                                 44.,
                             ))
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(if is_playing { rgb(BRAND_HOVER) } else { rgb(PEARL) })
-                                            .truncate()
-                                            .child(rec.title),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(DIM))
-                                            .truncate()
-                                            .child(if is_local { sub } else { format!("{sub} · Stream") }),
-                                    ),
-                            )
+                            .child(title_subtitle_col(
+                                rec.title,
+                                if is_playing { BRAND_HOVER } else { PEARL },
+                                if is_local { sub } else { format!("{sub} · Stream") },
+                                DIM,
+                            ))
                             .child(like_heart_btn(
                                 SharedString::from(format!("{id_prefix}-like-{idx}")),
                                 32., 15., is_liked,
@@ -958,27 +944,7 @@ impl PearTube {
                                     .items_start()
                                     .justify_between()
                                     .gap_1()
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap_0p5()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(INK))
-                                                    .truncate()
-                                                    .child(rec.title),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(rgb(DIM))
-                                                    .truncate()
-                                                    .child(rec.artist),
-                                            ),
-                                    )
+                                    .child(title_subtitle_col(rec.title, INK, rec.artist, DIM))
                                     .child(like_heart_btn(
                                         SharedString::from(format!("{id_prefix}-like-{idx}")),
                                         26., 13., is_liked,
@@ -1669,6 +1635,45 @@ impl PearTube {
             .child(div().flex_1().min_h_0().size_full().child(list_body))
     }
 
+    fn render_track_more_menu(
+        id: SharedString,
+        entry_key: String,
+        album_key: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let w = cx.entity().downgrade();
+        Button::new(id)
+            .ghost()
+            .small()
+            .icon(Icon::new(Lucide::Ellipsis))
+            .tooltip("More")
+            .dropdown_menu(move |menu, _, _| {
+                let w1 = w.clone();
+                let w2 = w.clone();
+                let w3 = w.clone();
+                let k1 = entry_key.clone();
+                let k2 = entry_key.clone();
+                let k3 = entry_key.clone();
+                let ak = album_key.clone();
+                let menu = menu
+                    .item(PopupMenuItem::new("Play next").on_click(move |_, window, cx| {
+                        let _ = w1.update(cx, |this, cx| this.queue_track_entry(&k1, true, window, cx));
+                    }))
+                    .item(PopupMenuItem::new("Play last").on_click(move |_, window, cx| {
+                        let _ = w2.update(cx, |this, cx| this.queue_track_entry(&k2, false, window, cx));
+                    }));
+                if let Some(alb) = ak {
+                    menu.item(PopupMenuItem::new("Go to album").on_click(move |_, _, cx| {
+                        let _ = w3.update(cx, |this, cx| this.open_detail(DetailView::Album(alb.clone()), cx));
+                    }))
+                } else {
+                    menu.item(PopupMenuItem::new("Download").on_click(move |_, _, cx| {
+                        let _ = w3.update(cx, |this, cx| this.download_track_entry(&k3, cx));
+                    }))
+                }
+            })
+    }
+
     fn render_track_table_row(
         &self,
         idx: usize,
@@ -1682,7 +1687,6 @@ impl PearTube {
         let play_key = row.entry.key.clone();
         let menu_key = row.entry.key.clone();
         let alb_key = row.album_key.clone();
-        let w = cx.entity().downgrade();
         let quality_text = track_quality_info(row).map(|(_, q)| q).unwrap_or("");
         let time_text = self
             .track_durations
@@ -1740,36 +1744,12 @@ impl PearTube {
                     div()
                         .w(px(32.))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            Button::new(SharedString::from(format!("trk-more-{idx}-{}", row.entry.key)))
-                                .ghost()
-                                .small()
-                                .icon(Icon::new(Lucide::Ellipsis))
-                                .tooltip("More")
-                                .dropdown_menu(move |menu, _, _| {
-                                    let w1 = w.clone();
-                                    let w2 = w.clone();
-                                    let w3 = w.clone();
-                                    let k1 = menu_key.clone();
-                                    let k2 = menu_key.clone();
-                                    let ak = alb_key.clone();
-                                    menu.item(PopupMenuItem::new("Play next").on_click(move |_, window, cx| {
-                                        let _ = w1.update(cx, |this, cx| {
-                                            this.queue_track_entry(&k1, true, window, cx);
-                                        });
-                                    }))
-                                    .item(PopupMenuItem::new("Play last").on_click(move |_, window, cx| {
-                                        let _ = w2.update(cx, |this, cx| {
-                                            this.queue_track_entry(&k2, false, window, cx);
-                                        });
-                                    }))
-                                    .item(PopupMenuItem::new("Go to album").on_click(move |_, _, cx| {
-                                        let _ = w3.update(cx, |this, cx| {
-                                            this.open_detail(DetailView::Album(ak.clone()), cx);
-                                        });
-                                    }))
-                                }),
-                        ),
+                        .child(Self::render_track_more_menu(
+                            SharedString::from(format!("trk-more-{idx}-{}", row.entry.key)),
+                            menu_key,
+                            Some(alb_key),
+                            cx,
+                        )),
                 ),
         )
     }
@@ -1819,7 +1799,6 @@ impl PearTube {
             .cloned()
             .collect();
 
-        let weak = cx.entity().downgrade();
         let hue_f = (album.hue % 360) as f32 / 360.0;
         let ambient_bg = linear_gradient(
             180.,
@@ -1967,7 +1946,6 @@ impl PearTube {
                         let item_for_like = item.clone();
                         let ak = album.key.clone();
                         let ek = item.entry.key.clone();
-                        let w = weak.clone();
                         let saved_note = if is_saved(&item.entry) { "" } else { "On the network" };
                         let artist_diff = !item.artist.is_empty() && item.artist != album.artist;
                         let mut sub_parts = Vec::new();
@@ -2031,36 +2009,12 @@ impl PearTube {
                             .child(
                                 div()
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                    .child(
-                                        Button::new(SharedString::from(format!("alb-trk-more-{idx}")))
-                                            .ghost()
-                                            .small()
-                                            .icon(Icon::new(Lucide::Ellipsis))
-                                            .tooltip("More")
-                                            .dropdown_menu(move |menu, _, _| {
-                                                let w1 = w.clone();
-                                                let w2 = w.clone();
-                                                let w3 = w.clone();
-                                                let k1 = ek.clone();
-                                                let k2 = ek.clone();
-                                                let k3 = ek.clone();
-                                                menu.item(PopupMenuItem::new("Play next").on_click(move |_, window, cx| {
-                                                    let _ = w1.update(cx, |this, cx| {
-                                                        this.queue_track_entry(&k1, true, window, cx);
-                                                    });
-                                                }))
-                                                .item(PopupMenuItem::new("Play last").on_click(move |_, window, cx| {
-                                                    let _ = w2.update(cx, |this, cx| {
-                                                        this.queue_track_entry(&k2, false, window, cx);
-                                                    });
-                                                }))
-                                                .item(PopupMenuItem::new("Download").on_click(move |_, _, cx| {
-                                                    let _ = w3.update(cx, |this, cx| {
-                                                        this.download_track_entry(&k3, cx);
-                                                    });
-                                                }))
-                                            }),
-                                    ),
+                                    .child(Self::render_track_more_menu(
+                                        SharedString::from(format!("alb-trk-more-{idx}")),
+                                        ek,
+                                        None,
+                                        cx,
+                                    )),
                             )
                     })),
                 )

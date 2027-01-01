@@ -650,10 +650,6 @@ impl PearTube {
         let Some(video) = self.ext_video.clone() else {
             return;
         };
-        let Some(client) = self.api_client() else {
-            self.fail("Local engine is not ready yet.".into(), cx);
-            return;
-        };
         let music = if audio_only {
             let artist = (!video.creator.name.trim().is_empty()).then(|| video.creator.name.clone());
             Some(MusicMeta {
@@ -674,26 +670,7 @@ impl PearTube {
             music,
         };
         let kind_label = if audio_only { "audio" } else { "video" };
-        self.show_notice(format!("Saving “{title}” ({kind_label}) to your library…").into(), cx);
-
-        cx.spawn(async move |this, cx| {
-            let res = run_blocking(move || client.acquire(&req)).await;
-            let outcome = match res {
-                Ok(inner) => inner,
-                Err(err) => Err(err),
-            };
-            let _ = this.update(cx, |this, cx| match outcome {
-                Ok(job) => {
-                    this.jobs.retain(|j| j.job_id != job.job_id);
-                    this.jobs.insert(0, job);
-                    this.had_active_jobs = true;
-                    this.ensure_jobs_poller(cx);
-                    cx.notify();
-                }
-                Err(err) => this.fail(err, cx),
-            });
-        })
-        .detach();
+        self.spawn_acquire_job(req, format!("Saving “{title}” ({kind_label}) to your library…"), cx);
     }
 
     fn prefetch_discover_item_thumbs(

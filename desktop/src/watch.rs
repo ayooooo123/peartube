@@ -285,6 +285,15 @@ impl PearTube {
         ))
     }
 
+    fn matches_watch_filter(&self, t: &VideoTile) -> bool {
+        let pass_saved = !self.watch_saved_only || t.saved > 0;
+        let pass_src = self
+            .watch_source_filter
+            .as_deref()
+            .is_none_or(|src| t.items.iter().any(|i| i.entry.source == src));
+        pass_saved && pass_src
+    }
+
     fn render_watch_virtual_rows(
         &self,
         kind: WatchKind,
@@ -292,39 +301,16 @@ impl PearTube {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let saved_only = self.watch_saved_only;
-        let source_filter = self.watch_source_filter.as_deref();
-        let matches_tile = |t: &VideoTile| -> bool {
-            let pass_saved = !saved_only || t.saved > 0;
-            let pass_src = source_filter
-                .is_none_or(|src| t.items.iter().any(|i| i.entry.source == src));
-            pass_saved && pass_src
+        let filter_indices = |list: &[VideoTile]| -> Vec<usize> {
+            list.iter()
+                .enumerate()
+                .filter(|(_, t)| self.matches_watch_filter(t))
+                .map(|(i, _)| i)
+                .collect()
         };
-
-        let movie_indices: Vec<usize> = self
-            .catalog
-            .movies
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| matches_tile(t))
-            .map(|(i, _)| i)
-            .collect();
-        let series_indices: Vec<usize> = self
-            .catalog
-            .series
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| matches_tile(t))
-            .map(|(i, _)| i)
-            .collect();
-        let clip_indices: Vec<usize> = self
-            .catalog
-            .clips
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| matches_tile(t))
-            .map(|(i, _)| i)
-            .collect();
+        let movie_indices = filter_indices(&self.catalog.movies);
+        let series_indices = filter_indices(&self.catalog.series);
+        let clip_indices = filter_indices(&self.catalog.clips);
         let all_count = movie_indices.len() + series_indices.len() + clip_indices.len();
         let filters = self.render_watch_row_filters(
             &kind,
@@ -392,19 +378,19 @@ impl PearTube {
             WatchKind::Movies => (
                 ShelfSurface::Movies,
                 &self.external_catalog.movie_shelves,
-                self.external_catalog.movie_shelves_loading,
+                self.external_catalog.movie_meta.loading,
                 "watch-mov-shelf",
             ),
             WatchKind::Series => (
                 ShelfSurface::Series,
                 &self.external_catalog.series_shelves,
-                self.external_catalog.series_shelves_loading,
+                self.external_catalog.series_meta.loading,
                 "watch-ser-shelf",
             ),
             _ => (
                 ShelfSurface::Home,
                 &self.external_catalog.home_shelves,
-                self.external_catalog.home_shelves_loading || self.external_catalog.home_loading,
+                self.external_catalog.home_meta.loading || self.external_catalog.home_loading,
                 "watch-all-shelf",
             ),
         };
@@ -487,18 +473,9 @@ impl PearTube {
         has_videos: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        let saved_only = self.watch_saved_only;
-        let source_filter = self.watch_source_filter.as_deref();
-        let matches_tile = |t: &VideoTile| -> bool {
-            let pass_saved = !saved_only || t.saved > 0;
-            let pass_src = source_filter
-                .is_none_or(|src| t.items.iter().any(|i| i.entry.source == src));
-            pass_saved && pass_src
-        };
-
-        let movies: Vec<&VideoTile> = self.catalog.movies.iter().filter(|t| matches_tile(t)).collect();
-        let series: Vec<&VideoTile> = self.catalog.series.iter().filter(|t| matches_tile(t)).collect();
-        let clips: Vec<&VideoTile> = self.catalog.clips.iter().filter(|t| matches_tile(t)).collect();
+        let movies: Vec<&VideoTile> = self.catalog.movies.iter().filter(|t| self.matches_watch_filter(t)).collect();
+        let series: Vec<&VideoTile> = self.catalog.series.iter().filter(|t| self.matches_watch_filter(t)).collect();
+        let clips: Vec<&VideoTile> = self.catalog.clips.iter().filter(|t| self.matches_watch_filter(t)).collect();
         let all_count = movies.len() + series.len() + clips.len();
         let keep_watching = self.unfinished_videos();
         let p2p_only = self.is_p2p_only_metadata();
@@ -1177,6 +1154,45 @@ impl PearTube {
             }))
     }
 
+    fn render_queue_entry_btn(
+        &self,
+        id: impl Into<SharedString>,
+        entry: Entry,
+        small: bool,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let btn = Button::new(id.into())
+            .ghost()
+            .icon(Icon::new(Lucide::Plus))
+            .label("Queue")
+            .tooltip("Add to Up Next")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.enqueue_video(VideoQueueItem::from_entry(entry.clone()), false, cx);
+            }));
+        if small { btn.small() } else { btn }
+    }
+
+    fn render_cast_entry_btn(
+        &self,
+        id: impl Into<SharedString>,
+        entry: Entry,
+        small_ghost: bool,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let btn = Button::new(id.into()).label("Play on a TV").on_click(cx.listener(
+            move |this, _, window, cx| {
+                let place = this.place_for(&entry);
+                let target = this.pending_cast_for(&entry, Place::on_tv(place.as_ref(), &entry));
+                this.open_cast_sheet(Some(target), window, cx);
+            },
+        ));
+        if small_ghost {
+            btn.ghost().small()
+        } else {
+            btn.icon(Icon::new(Lucide::Tv))
+        }
+    }
+
     fn render_title_detail_actions(
         &self,
         tile: &VideoTile,
@@ -1247,27 +1263,9 @@ impl PearTube {
                     )
                 })
                 .when(!is_series && !locked, |r| {
-                    r.child(
-                        Button::new("title-queue-primary")
-                            .ghost()
-                            .icon(Icon::new(Lucide::Plus))
-                            .label("Queue")
-                            .tooltip("Add to Up Next")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.enqueue_video(VideoQueueItem::from_entry(queue_e.clone()), false, cx);
-                            })),
-                    )
+                    r.child(self.render_queue_entry_btn("title-queue-primary", queue_e, false, cx))
                 })
-                .child(
-                    Button::new("title-cast-primary")
-                        .icon(Icon::new(Lucide::Tv))
-                        .label("Play on a TV")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            let place = this.place_for(&cast_e);
-                            let target = this.pending_cast_for(&cast_e, Place::on_tv(place.as_ref(), &cast_e));
-                            this.open_cast_sheet(Some(target), window, cx);
-                        })),
-                )
+                .child(self.render_cast_entry_btn("title-cast-primary", cast_e, false, cx))
             })
             .when_some(next_ep, |row, ne| {
                 let lbl = format!("Next episode ({})", label(&ne));
@@ -1494,29 +1492,9 @@ impl PearTube {
                 )
             })
             .when(!entry.locked, |row| {
-                row.child(
-                    Button::new(SharedString::from(format!("fr-queue-{idx}-{}", entry.key)))
-                        .ghost()
-                        .small()
-                        .icon(Icon::new(Lucide::Plus))
-                        .label("Queue")
-                        .tooltip("Add to Up Next")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.enqueue_video(VideoQueueItem::from_entry(queue_e.clone()), false, cx);
-                        })),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("fr-tv-{idx}-{}", entry.key)))
-                        .ghost()
-                        .small()
-                        .label("Play on a TV")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            let place = this.place_for(&cast_e);
-                            let target = this.pending_cast_for(&cast_e, Place::on_tv(place.as_ref(), &cast_e));
-                            this.open_cast_sheet(Some(target), window, cx);
-                        })),
-                )
-                .child(if is_downloading {
+                row.child(self.render_queue_entry_btn(format!("fr-queue-{idx}-{}", entry.key), queue_e, true, cx))
+                    .child(self.render_cast_entry_btn(format!("fr-tv-{idx}-{}", entry.key), cast_e, true, cx))
+                    .child(if is_downloading {
                     Button::new(SharedString::from(format!("fr-dl-{idx}-{}", entry.key)))
                         .ghost()
                         .small()

@@ -28,9 +28,27 @@ use crate::list::{column, label};
 use crate::sleeves::{
     CinemaHeroStage, album_sleeve_with_cover, cinema_hero_stage, hero_primary_btn,
     hero_progress_bar, hero_secondary_btn, hero_synopsis_el, like_heart_btn, liked_songs_badge,
-    media_poster_card, pearl_progress_wire, scope_pill, video_art_with_poster,
+    media_poster_card, pearl_progress_wire, scope_pill, title_subtitle_col, video_art_with_poster,
 };
 use crate::theme::{ACCENT, BG, BRAND_HOVER, CARD_ELEVATED, DIM, INK, PEARL, PEARL_INK, cubic_scrim};
+
+fn channel_fallback_banner(hue: f32, lightness: f32, alpha: f32, name: &str, text_color: Hsla) -> Div {
+    div()
+        .w_full()
+        .h(px(124.))
+        .bg(linear_gradient(
+            145.,
+            linear_color_stop(hsla(hue, 0.45, lightness, alpha), 0.0),
+            linear_color_stop(rgb(BG), 1.0),
+        ))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_2xl()
+        .font_weight(FontWeight::BOLD)
+        .text_color(text_color)
+        .child(monogram(name))
+}
 
 fn hero_spec_pill(text: String, text_col: u32, bg: Hsla) -> Div {
     div()
@@ -804,7 +822,7 @@ impl PearTube {
 
         if !has_any_content {
             if !p2p_only
-                && (self.external_catalog.home_loading || self.external_catalog.home_shelves_loading)
+                && (self.external_catalog.home_loading || self.external_catalog.home_meta.loading)
             {
                 return v_flex()
                     .w_full()
@@ -1429,21 +1447,7 @@ impl PearTube {
                                     .or_else(|| self.video_poster_image(vid));
                                 video_art_with_poster(&vid.title, None, art, 232., 124.).into_any_element()
                             } else {
-                                div()
-                                    .w_full()
-                                    .h(px(124.))
-                                    .bg(linear_gradient(
-                                        145.,
-                                        linear_color_stop(hsla(hue, 0.45, 0.20, 0.72), 0.0),
-                                        linear_color_stop(rgb(BG), 1.0),
-                                    ))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_2xl()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(hsla(0., 0., 1., 0.65))
-                                    .child(monogram(&name))
+                                channel_fallback_banner(hue, 0.20, 0.72, &name, hsla(0., 0., 1., 0.65))
                                     .into_any_element()
                             };
 
@@ -1479,27 +1483,12 @@ impl PearTube {
                                                 .text_color(rgb(PEARL))
                                                 .child(monogram(&name)),
                                         )
-                                        .child(
-                                            v_flex()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .gap_0p5()
-                                                .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(rgb(PEARL))
-                                                        .truncate()
-                                                        .child(format!("{name} · {summary}")),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(rgb(DIM))
-                                                        .truncate()
-                                                        .child(drop_label),
-                                                ),
-                                        ),
+                                        .child(title_subtitle_col(
+                                            format!("{name} · {summary}"),
+                                            PEARL,
+                                            drop_label,
+                                            DIM,
+                                        )),
                                 )
                         },
                     ))
@@ -1527,42 +1516,15 @@ impl PearTube {
                                 this.open_uri_or_key(key_follow.clone(), cx);
                                 this.open_channel_library(key_follow.clone(), cx);
                             }))
+                            .child(channel_fallback_banner(hue, 0.24, 0.60, &title, rgb(PEARL).into()))
                             .child(
-                                div()
-                                    .w_full()
-                                    .h(px(124.))
-                                    .bg(linear_gradient(
-                                        145.,
-                                        linear_color_stop(hsla(hue, 0.45, 0.24, 0.60), 0.0),
-                                        linear_color_stop(rgb(BG), 1.0),
-                                    ))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_2xl()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(PEARL))
-                                    .child(monogram(&title)),
-                            )
-                            .child(
-                                v_flex()
-                                    .p_3()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(PEARL))
-                                            .truncate()
-                                            .child(title),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(ACCENT))
-                                            .truncate()
-                                            .child("Nearby · Click to follow & explore"),
-                                    ),
+                                title_subtitle_col(
+                                    title,
+                                    PEARL,
+                                    "Nearby · Click to follow & explore",
+                                    ACCENT,
+                                )
+                                .p_3(),
                             )
                     })),
             )

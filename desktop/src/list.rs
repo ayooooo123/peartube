@@ -21,8 +21,8 @@ use crate::app::{ChannelLibraryTab, DetailView, ListenTab, NetworkTab, PearTube,
 use crate::catalog::{build_catalog, monogram, plural, sleeve_hash};
 use crate::qr::qr_card;
 use crate::sleeves::{
-    album_sleeve_with_cover, media_poster_card, read_only_channel_banner, scope_pill,
-    video_art_with_poster,
+    album_sleeve_with_cover, media_poster_card, modal_backdrop, modal_card_shell, modal_header_bar,
+    read_only_channel_banner, scope_pill, title_subtitle_col, video_art_with_poster,
 };
 use crate::theme::{ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, INK, PEARL, divider, float_edge};
 
@@ -820,20 +820,7 @@ impl PearTube {
                                 .justify_center()
                                 .child(Icon::new(icon).with_size(px(16.)).text_color(rgb(PEARL))),
                         )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(PEARL))
-                                        .child(title),
-                                )
-                                .child(div().text_xs().text_color(rgb(DIM)).truncate().child(sub)),
-                        ),
+                        .child(title_subtitle_col(title, PEARL, sub, DIM)),
                 )
                 .when_some(badge, |r, b| {
                     r.child(
@@ -1040,26 +1027,12 @@ impl PearTube {
                                                                         .text_color(rgb(PEARL))
                                                                         .child(monogram(&name)),
                                                                 )
-                                                                .child(
-                                                                    v_flex()
-                                                                        .flex_1()
-                                                                        .min_w_0()
-                                                                        .gap_0p5()
-                                                                        .child(
-                                                                            div()
-                                                                                .text_sm()
-                                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                                .text_color(rgb(PEARL))
-                                                                                .truncate()
-                                                                                .child(name),
-                                                                        )
-                                                                        .child(
-                                                                            div()
-                                                                                .text_xs()
-                                                                                .text_color(rgb(DIM))
-                                                                                .child(self.titles_or_loading(plural(count, "item", "items"))),
-                                                                        ),
-                                                                ),
+                                                                .child(title_subtitle_col(
+                                                                    name,
+                                                                    PEARL,
+                                                                    self.titles_or_loading(plural(count, "item", "items")),
+                                                                    DIM,
+                                                                )),
                                                         )
                                                         .child(
                                                             Icon::new(Lucide::ChevronRight)
@@ -1961,47 +1934,20 @@ impl PearTube {
             .collect();
         let has_jobs = !job_rows.is_empty();
 
-        div()
-            .id("add-modal-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(hsla(0., 0., 0., 0.62))
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_6()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, _, cx| this.close_add_modal(cx)))
-            .child(
-                v_flex()
-                    .id("add-modal-card")
-                    .w(px(560.))
-                    .max_w_full()
-                    .max_h(px(620.))
-                    .rounded(px(18.))
-                    .bg(rgb(CARD_ELEVATED))
-                    .overflow_hidden()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .px_5()
-                            .py_4()
-                            .border_b_1()
-                            .border_color(divider())
-                            .child(div().text_base().font_weight(FontWeight::BOLD).child("Add to library"))
-                            .child(
-                                Button::new("close-add-modal")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Close)
-                                    .tooltip("Close")
-                                    .on_click(cx.listener(|this, _, _, cx| this.close_add_modal(cx))),
-                            ),
-                    )
-                    .child(
+        modal_backdrop(
+            "add-modal-backdrop",
+            false,
+            0.62,
+            cx.listener(|this, _, _, cx| this.close_add_modal(cx)),
+        )
+        .child(
+            modal_card_shell("add-modal-card", 560., 620., rgb(CARD_ELEVATED).into(), 18.)
+                .child(modal_header_bar(
+                    div().text_base().font_weight(FontWeight::BOLD).child("Add to library"),
+                    "close-add-modal",
+                    cx.listener(|this, _, _, cx| this.close_add_modal(cx)),
+                ))
+                .child(
                         div()
                             .id("add-modal-scroll")
                             .flex_1()

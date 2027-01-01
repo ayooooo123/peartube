@@ -13,7 +13,6 @@ use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use peartube::playback::clock;
-use peartube::worker::Entry;
 
 use crate::app::PearTube;
 use crate::list::label;
@@ -95,10 +94,6 @@ impl FloatingPipPlayer {
 
     pub fn progress_snapshot(&self, cx: &App) -> (String, String, u64, u64) {
         self.play.read(cx).progress_snapshot()
-    }
-
-    pub fn entry(&self, cx: &App) -> Entry {
-        self.play.read(cx).entry().clone()
     }
 
     pub fn play_entity(&self) -> Entity<PlayScreen> {

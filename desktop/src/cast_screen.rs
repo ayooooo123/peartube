@@ -19,6 +19,7 @@ use serde_json::json;
 use crate::app::PearTube;
 use crate::list::column;
 use crate::play::clock;
+use crate::sleeves::{modal_backdrop, modal_card_shell, modal_header_bar};
 use crate::theme::{ACCENT, BG, BRAND, CARD, CARD_ELEVATED, DANGER, DIM, INK, divider};
 
 pub struct CastSheetForm {
@@ -387,57 +388,27 @@ impl PearTube {
             .collect();
         let has_any_tv = !rows.is_empty() || !cc_rows.is_empty();
 
-        div()
-            .id("cast-modal-backdrop")
-            .occlude()
-            .absolute()
-            .inset_0()
-            .bg(hsla(0., 0., 0., 0.62))
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_6()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, _, cx| this.close_cast_modal(cx)))
-            .child(
-                v_flex()
-                    .id("cast-modal-card")
-                    .w(px(520.))
-                    .h(px(540.))
-                    .max_w_full()
-                    .max_h(px(620.))
-                    .rounded(px(18.))
-                    .bg(rgb(CARD_ELEVATED))
-                    .overflow_hidden()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .px_5()
-                            .py_4()
-                            .border_b_1()
-                            .border_color(divider())
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .truncate()
-                                    .text_base()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(INK))
-                                    .child(headline),
-                            )
-                            .child(
-                                Button::new("close-cast-modal")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Close)
-                                    .tooltip("Close")
-                                    .on_click(cx.listener(|this, _, _, cx| this.close_cast_modal(cx))),
-                            ),
-                    )
-                    .child(
+        modal_backdrop(
+            "cast-modal-backdrop",
+            true,
+            0.62,
+            cx.listener(|this, _, _, cx| this.close_cast_modal(cx)),
+        )
+        .child(
+            modal_card_shell("cast-modal-card", 520., 620., rgb(CARD_ELEVATED).into(), 18.)
+                .h(px(540.))
+                .child(modal_header_bar(
+                    div()
+                        .flex_1()
+                        .truncate()
+                        .text_base()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(INK))
+                        .child(headline),
+                    "close-cast-modal",
+                    cx.listener(|this, _, _, cx| this.close_cast_modal(cx)),
+                ))
+                .child(
                         div()
                             .id("cast-scroll")
                             .flex_1()

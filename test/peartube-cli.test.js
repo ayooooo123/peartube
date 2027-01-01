@@ -131,12 +131,17 @@ test('probe rejects a peer-supplied external URL and never follows redirects', a
 test('stock relay: exact preview, fail-closed saved copies, keyed clear only and no secrets', async (t) => {
   const clears = []
   const key = 'channel:sample/one?x&y'
-  const cache = { key, cachedBytes: 11, local: false, pinned: false }
+  const cache = { key, size: 11, cachedBytes: 11, local: false, pinned: false }
   const node = {
     status: () => ({ peers: 2 }),
     identity: () => ({ role: 'viewer', epochKey: randomBytes(32), accessUri: 'private' }),
-    search: async () => [cache, { ...cache, key: 'saved', local: true },
-      { ...cache, key: 'pin', pinned: true }, { key: 'unknown', cachedBytes: 1 }],
+    search: async () => [
+      cache,
+      { ...cache, key: 'saved', local: true },
+      { ...cache, key: 'partial-kept', cachedBytes: 5 },
+      { ...cache, key: 'pin', pinned: true },
+      { key: 'unknown', cachedBytes: 1 }
+    ],
     clearCache: async (key) => {
       clears.push(key)
       return { clearedBytes: 11, reclaimedBytes: 0 }
@@ -155,6 +160,9 @@ test('stock relay: exact preview, fail-closed saved copies, keyed clear only and
   const preview = await run('--connect', String(port), 'evict', key)
   assert.equal(preview.code, 0)
   assert.deepEqual(preview.data, { dryRun: true, entry: cache })
+  assert.deepEqual((await client.cache()).entries, [cache])
+  await assert.rejects(client.evict('partial-kept'), /partial copies may be saved/)
+  await assert.rejects(client.evict('partial-kept', { apply: true }), /partial copies may be saved/)
   for (const k of ['saved', 'pin', 'unknown', 'missing', '']) {
     await assert.rejects(client.evict(k, { apply: true }), /Refusing|No matching|exact catalog/)
   }
@@ -243,4 +251,26 @@ test('keyed eviction drops a replicated stream but preserves another kept core',
   assert.equal(result.clearedBytes, 524288)
   assert.equal(await cache.core.count(0, 1), 0)
   assert.equal(await kept.core.count(0, 1), 1)
+
+  // Leave a real kept download half-finished. Disconnect before openUri can warm its second block.
+  const partial = await pub.put(
+    { id: 'imdb:tt9200012', title: 'Partial' },
+    Readable.from([randomBytes(2 * 524288)])
+  )
+  const core = await viewer.blobCore(partial.blobs)
+  await core.update({ wait: true })
+  await core.download({ start: 0, end: 1 }).done()
+  sender.destroy()
+  receiver.destroy()
+  await pub.close()
+  await viewer.keepCopy(partial.blobs, true)
+  await viewer.refreshBlockCount(core)
+  const { entry } = await viewer.openUri(formatWatchUri(partial))
+  const [row] = await viewer.search(entry.id)
+  assert.equal(row.local, false)
+  assert.equal(row.cachedBytes, 524288)
+  assert.equal((await client.cache()).entries.some((e) => e.key === row.key), false)
+  await assert.rejects(client.evict(row.key), /partial copies may be saved/)
+  await assert.rejects(client.evict(row.key, { apply: true }), /partial copies may be saved/)
+  assert.equal(await core.count(0, 2), 1)
 })

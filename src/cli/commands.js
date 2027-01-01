@@ -18,7 +18,7 @@ const usage = `peartube COMMAND [options]
   storage                 Disk, cache, core and kept-copy breakdown (CLI node)
   cores [CORE]            Seedable cores or one exact core key (CLI node)
   blob KEY                One catalog blob's range, held bytes and health (CLI node)
-  saved | pins | cache    Local/saved entries, explicit pins (CLI node), or cache candidates
+  saved | pins | cache    Local/saved entries, explicit pins (CLI node), or complete cache candidates
   evict KEY [--dry-run]   Preview one catalog cache entry; --apply requests keyed eviction
   probe KEY               Time the first 64 KiB through /v1/blob (may fill cache)
 
@@ -31,7 +31,7 @@ const usage = `peartube COMMAND [options]
   --help, -h              Show this help. Exit 0 success, 1 failure, 2 usage
 
 KEY means the exact catalog key, not ID or core prefix. No core purge, unpin, bulk clear
-or separate kept-copy enumeration: the engine protects saved copies at eviction time.`
+or separate kept-copy enumeration. Partial copies may be saved; eviction skips them.`
 
 const commands = [
   'daemon', 'identity', 'status', 'stats', 'routes', 'dht', 'peers', 'channels', 'catalog',

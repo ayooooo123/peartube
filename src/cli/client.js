@@ -31,8 +31,14 @@ const entryFields = [
   'open', 'seeders', 'swarmState', 'playable'
 ]
 const summary = (entry) => fields(entry, entryFields)
+// The catalog marks a kept copy local only once complete. Partial bytes alone cannot prove eligibility.
 const isCache = (e) =>
-  e.local === false && e.pinned === false && Number.isSafeInteger(e.cachedBytes) && e.cachedBytes > 0
+  e.local === false &&
+  e.pinned === false &&
+  Number.isSafeInteger(e.size) &&
+  e.size > 0 &&
+  Number.isSafeInteger(e.cachedBytes) &&
+  e.cachedBytes >= e.size
 
 export function cacheCandidate(entries, key) {
   if (typeof key !== 'string' || !key.trim()) throw new Error('An exact catalog key is required')
@@ -41,7 +47,7 @@ export function cacheCandidate(entries, key) {
   if (entry.local !== false || entry.pinned !== false) {
     throw new Error('Refusing saved, pinned or unclassified content')
   }
-  if (!isCache(entry)) throw new Error('No cached bytes for this entry')
+  if (!isCache(entry)) throw new Error('No complete cache entry; partial copies may be saved')
   return summary(entry)
 }
 

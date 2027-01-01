@@ -58,14 +58,14 @@ async function setup(t, soulseekOpts) {
   })
   api.listen(0, '127.0.0.1')
   await once(api, 'listening')
-  async function request(path, method = 'GET', payload) {
+  async function request(path, method = 'GET', payload, expected = 200) {
     const res = await fetch(`http://127.0.0.1:${api.address().port}/v1/${path}`, {
       method,
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload)
     })
     const data = await res.json()
-    assert.equal(res.status, 200, JSON.stringify(data))
+    assert.equal(res.status, expected, JSON.stringify(data))
     return data
   }
   const methods = createNodeMethods({
@@ -137,6 +137,29 @@ test('double retry and resume keep one runner for a failed provider download', a
   )
   assert.notEqual(persisted.jobs[0].status, 'failed', 'retry replaced the persisted failure')
   assert.equal(attempts, 2, 'one original attempt and one retry')
+})
+
+test('double YouTube save shares one job without blocking other tracks or a new save after cancel', async (t) => {
+  const { save, started, request, counts } = await setup(t)
+  const [{ job }, duplicate] = await twice(save)
+  await started
+  assert.equal(duplicate.job.jobId, job.jobId)
+  assert.deepEqual(
+    (await request('jobs')).jobs.map((j) => j.jobId),
+    [job.jobId]
+  )
+  assert.equal(counts().downloads, 1)
+  const path = 'providers/youtube/mirror'
+  await request(path, 'POST', { ...album, wait: true }, 409)
+  const other = await request(path, 'POST', {
+    ...album,
+    tracks: [{ ...album.tracks[0], videoId: 'aaaaaaaaaa2' }]
+  })
+  assert.notEqual(other.job.jobId, job.jobId)
+  await request(`jobs/${job.jobId}`, 'DELETE')
+  const retry = await save()
+  assert.notEqual(retry.job.jobId, job.jobId)
+  assert.notEqual(retry.job.jobId, other.job.jobId)
 })
 
 test('double Clear Cache preserves a live provider transfer; double DELETE aborts it once', async (t) => {

@@ -310,6 +310,14 @@ export function createDiscover({
       if (!record.avatarUrl && nextCreators[idx].avatarUrl) {
         record.avatarUrl = nextCreators[idx].avatarUrl
       }
+      const previous = nextCreators[idx]
+      const fields = Object.keys(record)
+      if (
+        fields.length === Object.keys(previous).length &&
+        fields.every((field) => previous[field] === record[field])
+      ) {
+        return { creator: hydrateCreator(previous), creators: listCreators().creators }
+      }
       nextCreators[idx] = record
     } else {
       if (nextCreators.length >= MAX_CREATORS)

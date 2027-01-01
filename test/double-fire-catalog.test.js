@@ -6,17 +6,27 @@ import { join } from 'node:path'
 import { createDiscover } from '../src/discover.js'
 import { createSearchJobs } from '../src/external/search-job.js'
 
-test('double creator unfollow persists one removal across reopen', async (t) => {
+test('double creator follow and unfollow each persist and notify once', async (t) => {
   const storage = mkdtempSync(join(tmpdir(), 'creator-unfollow-'))
   t.after(() => rmSync(storage, { recursive: true, force: true }))
   let changes = 0
   const discover = createDiscover({ storage, now: () => 123, onchange: () => changes++ })
-  const { creator } = await discover.followCreator({
+  const payload = {
     source: 'youtube',
     channelId: 'fixture',
     url: 'https://www.youtube.com/channel/fixture'
-  })
-  assert.equal(createDiscover({ storage }).listCreators().creators[0].id, creator.id)
+  }
+  const [first, second] = await Promise.all([
+    discover.followCreator(payload),
+    discover.followCreator(payload)
+  ])
+  const { creator } = first
+  assert.deepEqual(second, first)
+  assert.equal(changes, 1)
+  assert.deepEqual(createDiscover({ storage }).listCreators().creators, [creator])
+  await discover.followCreator({ ...payload, name: 'Renamed' })
+  assert.equal(changes, 2)
+  assert.equal(createDiscover({ storage }).listCreators().creators[0].name, 'Renamed')
   changes = 0
   const remove = () => discover.unfollowCreator(creator.id)
   const results = await Promise.all([

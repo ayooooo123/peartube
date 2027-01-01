@@ -79,6 +79,7 @@ export function createYoutubePlugin({
   let emptyStreak = 0
   let lastError = null
   let savesBlocked = false
+  const pending = new Map()
 
   async function search(opts = {}) {
     if (!available) throw base.unavailable()
@@ -131,6 +132,14 @@ export function createYoutubePlugin({
     }
     if (!tracks.length) throw httpError('tracks must list at least one video', 400)
 
+    // A release can have different track selections. Only coalesce the same normalized save.
+    const key = JSON.stringify([artist, album, year, tracks])
+    const existing = pending.get(key)
+    if (existing && !existing.controller.aborted) {
+      if (payload.wait === true) throw httpError('This YouTube save is already in progress', 409)
+      return { queued: true, job: base.publicJob(existing) }
+    }
+
     const release = youtubeRelease({ artist, album, year })
     const albumTitle = `${artist} · ${album}`.slice(0, MAX_TITLE)
     const folderName = albumFolderName(artist, album, year, 'YouTube')
@@ -143,6 +152,7 @@ export function createYoutubePlugin({
       fileCount: tracks.length
     })
 
+    pending.set(key, job)
     let refused = null
     return base.enqueue(
       job,
@@ -188,6 +198,8 @@ export function createYoutubePlugin({
                   503
                 )
               : null
+        }).finally(() => {
+          if (pending.get(key) === job) pending.delete(key)
         }),
       payload.wait
     )

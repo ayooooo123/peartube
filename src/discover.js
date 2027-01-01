@@ -12,6 +12,8 @@ import {
   resolvePeertubeCreator
 } from './discover-platforms.js'
 import { createDiscoverVideo } from './discover-video.js'
+import { createDiscoverArtMeta } from './discover-art-meta.js'
+import { createDiscoverMusic } from './discover-ytm.js'
 import { fetchRumbleCreatorItems, resolveRumbleCreatorRecord } from './discover-rumble.js'
 import {
   BROWSER_HEADERS,
@@ -64,6 +66,12 @@ export function createDiscover({
   soundcloudApiBase = 'https://api-v2.soundcloud.com',
   rumbleSiteOrigin = 'https://rumble.com',
   odyseeApiBase = 'https://api.na-backend.odysee.com/api/v1/proxy',
+  ytmBase = 'https://music.youtube.com',
+  itunesBase = 'https://itunes.apple.com',
+  deezerBase = 'https://api.deezer.com',
+  musicbrainzBase = 'https://musicbrainz.org',
+  suggestBase = 'https://suggestqueries.google.com',
+  wikipediaBase = 'https://en.wikipedia.org',
   allowPrivateUrls = false,
   now = () => Date.now(),
   isVaultConfigured = () => false,
@@ -385,7 +393,12 @@ export function createDiscover({
       }
     })
     const entries =
-      typeof getEntries === 'function' ? await Promise.resolve(getEntries()).catch(() => []) : []
+      typeof getEntries === 'function'
+        ? await Promise.resolve(getEntries()).catch((err) => {
+            logger.debug('discover feed getEntries failed:', err?.message || err)
+            return []
+          })
+        : []
     const inLib = buildLibraryMatcher(entries)
     const merged = []
     const seen = new Set()
@@ -471,6 +484,27 @@ export function createDiscover({
     allowPrivateUrls
   })
 
+  const artMeta = createDiscoverArtMeta({
+    fetchBytes,
+    registerThumb,
+    itunesBase,
+    deezerBase,
+    musicbrainzBase,
+    suggestBase,
+    wikipediaBase,
+    youtubeSiteBase,
+    now
+  })
+  const music = createDiscoverMusic({
+    fetchBytes,
+    watchVideo: video.watch,
+    youtubeSiteBase,
+    ytmBase,
+    itunesBase,
+    deezerBase,
+    now
+  })
+
   return {
     listCreators,
     followCreator,
@@ -485,6 +519,8 @@ export function createDiscover({
     channel: video.channel,
     serveStream: video.serveStream,
     serveSubtitle: video.serveSubtitle,
-    describeStreamToken: video.describeStreamToken
+    describeStreamToken: video.describeStreamToken,
+    ...artMeta,
+    ...music
   }
 }

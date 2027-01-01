@@ -668,8 +668,15 @@ export function createApi(state) {
     }
     if (path.startsWith('/v1/discover')) {
       if (!state.discover) throw httpErr('Discover unavailable on this peer', 404)
+      const discoverCtx = { meta: state.node?.meta || null, clearnetBlocked: isClearnetMetaBlocked(state) }
       if (req.method === 'GET' && path === '/v1/discover/creators')
         return state.discover.listCreators()
+      if (req.method === 'GET' && path === '/v1/discover/creators/search') {
+        return state.discover.searchCreatorsTypeahead(
+          { q: url.searchParams.get('q') || '', limit: Number(url.searchParams.get('limit')) || 8 },
+          discoverCtx
+        )
+      }
       if (req.method === 'POST' && path === '/v1/discover/creators')
         return notifyUpdate(await state.discover.followCreator(await body(req)))
       const delCreator = path.match(/^\/v1\/discover\/creators\/(.+)$/)
@@ -687,12 +694,78 @@ export function createApi(state) {
         return state.discover.browse(await body(req))
       if (req.method === 'POST' && path === '/v1/discover/watch') {
         const payload = await body(req)
-        if (payload?.storyboardOnly && isClearnetMetaBlocked(state)) return { storyboard: null }
+        if (payload?.storyboardOnly && discoverCtx.clearnetBlocked) return { storyboard: null }
         const reply = await state.discover.watch(payload)
-        return isClearnetMetaBlocked(state) ? withoutSubtitles(reply) : reply
+        return discoverCtx.clearnetBlocked ? withoutSubtitles(reply) : reply
       }
       if (req.method === 'POST' && path === '/v1/discover/channel')
         return state.discover.channel(await body(req))
+      if ((req.method === 'GET' || req.method === 'POST') && path === '/v1/discover/album-art') {
+        const params =
+          req.method === 'POST'
+            ? await body(req)
+            : {
+                artist: url.searchParams.get('artist') || '',
+                album: url.searchParams.get('album') || '',
+                year: url.searchParams.get('year') || '',
+                mbid: url.searchParams.get('mbid') || '',
+                dzAlbum: url.searchParams.get('dzAlbum') || '',
+                releaseKeys: (url.searchParams.get('releaseKeys') || '').split(',').filter(Boolean)
+              }
+        return state.discover.resolveAlbumArt(params, discoverCtx)
+      }
+      if ((req.method === 'GET' || req.method === 'POST') && path === '/v1/discover/music') {
+        const params =
+          req.method === 'POST'
+            ? await body(req)
+            : {
+                mood: url.searchParams.get('mood') || 'featured',
+                query: url.searchParams.get('q') || url.searchParams.get('query') || '',
+                seedArtists: (url.searchParams.get('seedArtists') || '').split(',').filter(Boolean),
+                skipLocalMeta: url.searchParams.get('skipLocalMeta') === '1'
+              }
+        return state.discover.discoverMusic(params, discoverCtx)
+      }
+      if (req.method === 'GET' && path === '/v1/discover/music/artist') {
+        return state.discover.musicArtist(
+          {
+            browseId: url.searchParams.get('browseId') || '',
+            name: url.searchParams.get('name') || '',
+            section: url.searchParams.get('section') || 'page',
+            params: url.searchParams.get('params') || ''
+          },
+          discoverCtx
+        )
+      }
+      if (req.method === 'GET' && path === '/v1/discover/music/album') {
+        return state.discover.musicAlbum(
+          {
+            browseId: url.searchParams.get('browseId') || '',
+            artist: url.searchParams.get('artist') || '',
+            title: url.searchParams.get('title') || ''
+          },
+          discoverCtx
+        )
+      }
+      if (req.method === 'POST' && path === '/v1/discover/music/radio')
+        return state.discover.musicRadio(await body(req), discoverCtx)
+      if (req.method === 'GET' && path === '/v1/discover/music/track-meta') {
+        return state.discover.resolveTrackAlbumMeta(
+          {
+            videoId: url.searchParams.get('videoId') || '',
+            artist: url.searchParams.get('artist') || '',
+            title: url.searchParams.get('title') || '',
+            albumBrowseId: url.searchParams.get('albumBrowseId') || ''
+          },
+          discoverCtx
+        )
+      }
+      if (req.method === 'GET' && path === '/v1/discover/spelling')
+        return state.discover.fetchSpellingCorrection(url.searchParams.get('q') || '', discoverCtx)
+      if (req.method === 'GET' && path === '/v1/discover/actor-headshot')
+        return state.discover.fetchActorHeadshot(url.searchParams.get('name') || '', discoverCtx)
+      if (req.method === 'POST' && path === '/v1/discover/audio')
+        return state.discover.resolveAudio(await body(req), discoverCtx)
     }
     if (path.startsWith('/v1/external/') && !path.startsWith('/v1/external/stream/')) {
       if (!state.external) throw httpErr('External streaming unavailable on this peer', 404)

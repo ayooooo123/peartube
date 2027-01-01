@@ -163,6 +163,12 @@ function buildHandlers(getState, { ensureHttpBridge = null, notify = null } = {}
 
     // Discover v2
     'discover.creators.list': async () => requireFeature(S().discover, 'Discover').listCreators(),
+    'discover.creators.search': async (params = {}) => {
+      const st = S()
+      return requireFeature(st.discover, 'Discover').searchCreatorsTypeahead(params, {
+        clearnetBlocked: isClearnetMetaBlocked(st)
+      })
+    },
     'discover.creators.add': async (params = {}) =>
       requireFeature(S().discover, 'Discover').followCreator(params),
     'discover.creators.delete': async ({ id } = {}) =>
@@ -183,6 +189,68 @@ function buildHandlers(getState, { ensureHttpBridge = null, notify = null } = {}
     },
     'discover.channel': async (params = {}) =>
       requireFeature(S().discover, 'Discover').channel(params),
+    'discover.albumArt': async (params = {}) => {
+      const st = S()
+      return requireFeature(st.discover, 'Discover').resolveAlbumArt(params, {
+        meta: st.node?.meta || null,
+        clearnetBlocked: isClearnetMetaBlocked(st)
+      })
+    },
+    'discover.music': async (params = {}) => {
+      const st = S()
+      return requireFeature(st.discover, 'Discover').discoverMusic(
+        { ...params, query: params.query ?? params.q ?? '' },
+        { meta: st.node?.meta || null, clearnetBlocked: isClearnetMetaBlocked(st) }
+      )
+    },
+    'discover.music.artist': async (params = {}) => {
+      const st = S()
+      return requireFeature(st.discover, 'Discover').musicArtist(params, {
+        clearnetBlocked: isClearnetMetaBlocked(st)
+      })
+    },
+    'discover.music.album': async (params = {}) => {
+      const st = S()
+      return requireFeature(st.discover, 'Discover').musicAlbum(params, {
+        clearnetBlocked: isClearnetMetaBlocked(st)
+      })
+    },
+    'discover.music.radio': async (params = {}) => {
+      const st = S()
+      return requireFeature(st.discover, 'Discover').musicRadio(params, {
+        clearnetBlocked: isClearnetMetaBlocked(st)
+      })
+    },
+    'discover.music.trackMeta': async (params = {}) => {
+      const st = S()
+      return requireFeature(st.discover, 'Discover').resolveTrackAlbumMeta(params, {
+        meta: st.node?.meta || null,
+        clearnetBlocked: isClearnetMetaBlocked(st)
+      })
+    },
+    'discover.spelling': async ({ q = '' } = {}) => {
+      const st = S()
+      return requireFeature(st.discover, 'Discover').fetchSpellingCorrection(q, {
+        clearnetBlocked: isClearnetMetaBlocked(st)
+      })
+    },
+    'discover.actorHeadshot': async ({ name = '' } = {}) => {
+      const st = S()
+      return requireFeature(st.discover, 'Discover').fetchActorHeadshot(name, {
+        clearnetBlocked: isClearnetMetaBlocked(st)
+      })
+    },
+    'discover.audio': async (params = {}) => {
+      const st = S()
+      const res = await requireFeature(st.discover, 'Discover').resolveAudio(params, {
+        clearnetBlocked: isClearnetMetaBlocked(st)
+      })
+      if (ensureHttpBridge && hasProxyStreamPath(res)) {
+        const bridge = await ensureHttpBridge({ bindAll: false, needBlobServer: false })
+        if (bridge?.url) return qualifyProxyStreamUrls(res, bridge.url)
+      }
+      return res
+    },
 
     // External Streaming & Catalog
     'external.config.get': async () =>

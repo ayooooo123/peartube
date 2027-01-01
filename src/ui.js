@@ -20,14 +20,25 @@ import { createNetworkViz } from '../web/assets/ui-network-viz.js'
 import { createExternalStreaming } from '../web/assets/ui-external-streaming.js'
 import { createCastRemote } from '../web/assets/ui-cast-remote.js'
 
-const inlineAssetModule = rel =>
-  readFileSync(new URL(rel, import.meta.url), 'utf8').replace(/^export\s+/gm, '')
+const assetUrl = rel => {
+  try {
+    return new URL(rel, import.meta.url)
+  } catch {
+    // Worklet bundles ship without ../web/assets; treat unresolvable assets as absent.
+    return null
+  }
+}
+const inlineAssetModule = rel => {
+  const url = assetUrl(rel)
+  if (!url || !existsSync(url)) return ''
+  return readFileSync(url, 'utf8').replace(/^export\s+/gm, '')
+}
 const DOVI_P5_SRC = inlineAssetModule('../web/assets/player-dovi-p5.js')
 const CHAPTERS_SRC = inlineAssetModule('../web/assets/player-chapters.js')
 
-const WORKER_URL = new URL('../web/assets/player-worker.js', import.meta.url)
+const WORKER_URL = assetUrl('../web/assets/player-worker.js')
 const NORMALIZE_BITMAP_SUB_SRC = (() => {
-  if (!existsSync(WORKER_URL)) return ''
+  if (!WORKER_URL || !existsSync(WORKER_URL)) return ''
   const src = readFileSync(WORKER_URL, 'utf8')
   const start = src.indexOf('function normalizeBitmapSubRgba (')
   const end = src.indexOf('\nfunction emitSubBitmap (', start)
@@ -35,8 +46,8 @@ const NORMALIZE_BITMAP_SUB_SRC = (() => {
 })()
 
 const ASSET_VER = (() => {
-  const lockUrl = new URL('../web/assets/peartube_web.inputs.sha256', import.meta.url)
-  if (!existsSync(lockUrl) || !existsSync(WORKER_URL)) return ''
+  const lockUrl = assetUrl('../web/assets/peartube_web.inputs.sha256')
+  if (!lockUrl || !WORKER_URL || !existsSync(lockUrl) || !existsSync(WORKER_URL)) return ''
   const lock = readFileSync(lockUrl, 'utf8').trim()
   const wrk = readFileSync(WORKER_URL)
   let h = 0x811c9dc5
@@ -49,8 +60,8 @@ const ASSET_VER = (() => {
     '../web/assets/peartube_web_vp9.wasm',
     '../web/assets/peartube_web_av1.wasm'
   ]) {
-    const u = new URL(rel, import.meta.url)
-    if (!existsSync(u)) continue
+    const u = assetUrl(rel)
+    if (!u || !existsSync(u)) continue
     const b = readFileSync(u)
     h = Math.imul(h ^ (b.length >>> 0), 0x01000193) >>> 0
     const step = Math.max(1, (b.length / 1024) | 0)

@@ -1,12 +1,36 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { rankKit } from './search-rank.js'
+import {
+  chapterGaps,
+  chapterList,
+  formatClock,
+  glCoreKit,
+  languageName
+} from '../web/assets/player-media.js'
+import {
+  audioOutTime,
+  classifyAudioContextForChunk,
+  createAudioContext,
+  createAudioResampler,
+  createDecodedAudioBuffer,
+  resampleStereoContinuous,
+  trySwitchAudioContext
+} from '../web/assets/player-audio.js'
+
+const WORKER_URL = new URL('../web/assets/player-worker.js', import.meta.url)
+const NORMALIZE_BITMAP_SUB_SRC = (() => {
+  if (!existsSync(WORKER_URL)) return ''
+  const src = readFileSync(WORKER_URL, 'utf8')
+  const start = src.indexOf('function normalizeBitmapSubRgba (')
+  const end = src.indexOf('\nfunction emitSubBitmap (', start)
+  return start >= 0 && end > start ? src.slice(start, end) : ''
+})()
 
 const ASSET_VER = (() => {
   const lockUrl = new URL('../web/assets/peartube_web.inputs.sha256', import.meta.url)
-  const wrkUrl = new URL('../web/assets/player-worker.js', import.meta.url)
-  if (!existsSync(lockUrl) || !existsSync(wrkUrl)) return ''
+  if (!existsSync(lockUrl) || !existsSync(WORKER_URL)) return ''
   const lock = readFileSync(lockUrl, 'utf8').trim()
-  const wrk = readFileSync(wrkUrl)
+  const wrk = readFileSync(WORKER_URL)
   let h = 0x811c9dc5
   for (let i = 0; i < wrk.length; i++) h = Math.imul(h ^ wrk[i], 0x01000193) >>> 0
   for (const rel of [
@@ -7395,10 +7419,7 @@ const infoWatched = new Set() // entry keys polled while a page is open: open pa
 let infoTimer = 0
 const CHANNELS = { 1: 'Mono', 2: 'Stereo', 6: '5.1', 8: '7.1' }
 const channelLayout = n => CHANNELS[n] || (n ? n + ' channels' : '')
-function langName (code) {
-  if (!code || code === 'und') return ''
-  try { return new Intl.DisplayNames([navigator.language || 'en'], { type: 'language' }).of(code) || code } catch { return code }
-}
+const langName = ${languageName}
 const trackLine = t => [t.codec, channelLayout(t.channels), langName(t.language), t.name].filter(Boolean).join(' · ')
 function bitrate (bytes, secs) {
   const kbps = secs > 0 ? bytes * 8 / secs / 1000 : 0
@@ -9948,12 +9969,7 @@ function trackLabels (tracks, kind) {
   for (const l of labels) total[l] = (total[l] || 0) + 1
   return labels.map(l => total[l] > 1 ? l + ' (' + (seen[l] = (seen[l] || 0) + 1) + ')' : l)
 }
-function fmtClock (s) {
-  if (!Number.isFinite(s) || s < 0) s = 0
-  const t = Math.floor(s)
-  const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), r = String(t % 60).padStart(2, '0')
-  return h > 0 ? h + ':' + String(m).padStart(2, '0') + ':' + r : m + ':' + r
-}
+const fmtClock = ${formatClock}
 
 function resolveStreamUrl (rawUrl) {
   try {
@@ -9967,7 +9983,8 @@ function resolveStreamUrl (rawUrl) {
   }
 }
 
-// GPU BT.709 / BT.601 / BT.2020 YUV420P WebGL renderer: uploads planar Y/U/V straight to textures in ~0.15ms with zero CPU color conversion.
+// GPU BT.709 / BT.601 / BT.2020 YUV420P WebGL renderer shared with web/demo via web/assets/player-core.js.
+const { initGlContext, drawVideoFrameOn } = (${glCoreKit})()
 let yuvGl = null
 function getYuvGl () {
   if (yuvGl !== null) return yuvGl
@@ -9977,36 +9994,8 @@ function getYuvGl () {
     c.addEventListener('webglcontextlost', ev => { ev.preventDefault(); yuvGl = null })
     c.addEventListener('webglcontextrestored', () => { yuvGl = null })
   }
-  const opts = { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: false }
-  const gl = c.getContext('webgl2', opts) || c.getContext('webgl', opts)
-  if (!gl) return (yuvGl = false)
-  const isGl2 = typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext
-  const mkSh = (t, src) => { const s = gl.createShader(t); gl.shaderSource(s, src); gl.compileShader(s); return s }
-  const fsPrec = gl.getShaderPrecisionFormat?.(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT)?.precision ? 'precision highp float;' : 'precision mediump float;'
-  const prog = gl.createProgram()
-  gl.attachShader(prog, mkSh(gl.VERTEX_SHADER, 'precision highp float;attribute vec2 a_pos;varying vec2 v_uv;uniform vec4 u_crop;void main(){vec2 uv=vec2(a_pos.x*0.5+0.5,0.5-a_pos.y*0.5);v_uv=mix(u_crop.xy,u_crop.zw,uv);gl_Position=vec4(a_pos,0.0,1.0);}'))
-  gl.attachShader(prog, mkSh(gl.FRAGMENT_SHADER, fsPrec + 'varying vec2 v_uv;uniform int u_mode;uniform int u_matrix;uniform int u_full;uniform sampler2D u_y;uniform sampler2D u_u;uniform sampler2D u_v;void main(){if(u_mode==1){gl_FragColor=vec4(texture2D(u_y,v_uv).rgb,1.0);return;}float y=texture2D(u_y,v_uv).r;float u=texture2D(u_u,v_uv).r-(128.0/255.0);float v=texture2D(u_v,v_uv).r-(128.0/255.0);if(u_full==0){y=(y-(16.0/255.0))*(255.0/219.0);u*=255.0/224.0;v*=255.0/224.0;}vec3 rgb;if(u_matrix==1){rgb=vec3(y+1.402*v,y-0.34413629*u-0.71413629*v,y+1.772*u);}else if(u_matrix==2){rgb=vec3(y+1.4746*v,y-0.16455313*u-0.57135313*v,y+1.8814*u);}else{rgb=vec3(y+1.5748*v,y-0.18732427*u-0.46812427*v,y+1.8556*u);}gl_FragColor=vec4(clamp(rgb,0.0,1.0),1.0);}'))
-  gl.linkProgram(prog); gl.useProgram(prog)
-  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer())
-  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW)
-  const loc = gl.getAttribLocation(prog, 'a_pos')
-  gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0)
-  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
-  const mkTex = unit => {
-    gl.activeTexture(gl.TEXTURE0 + unit)
-    const t = gl.createTexture()
-    gl.bindTexture(gl.TEXTURE_2D, t)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-    return t
-  }
-  const [texY, texU, texV] = [0, 1, 2].map(mkTex)
-  ;['u_y', 'u_u', 'u_v'].forEach((n, i) => gl.uniform1i(gl.getUniformLocation(prog, n), i))
-  const [modeLoc, matrixLoc, fullLoc, cropLoc] = ['u_mode', 'u_matrix', 'u_full', 'u_crop'].map(n => gl.getUniformLocation(prog, n))
-  gl.uniform1i(modeLoc, 0); gl.uniform1i(matrixLoc, 0); gl.uniform1i(fullLoc, 0); gl.uniform4f(cropLoc, 0, 0, 1, 1)
-  return (yuvGl = { gl, canvas: c, texY, texU, texV, texInternalFmt: isGl2 ? gl.R8 : gl.LUMINANCE, texFmt: isGl2 ? gl.RED : gl.LUMINANCE, modeLoc, matrixLoc, fullLoc, cropLoc, mode: 0, matrix: 0, full: 0, cs: 'srgb', w: 0, h: 0 })
+  const res = initGlContext(c)
+  return (yuvGl = res.status === 'ready' ? res.state : false)
 }
 
 // Dolby Vision profile 5 colour pass. Profile 5 has no compatible base layer: the HEVC picture holds reshaped
@@ -10461,11 +10450,7 @@ function tellDoviP5Failure (p) {
   showStatus('Dolby Vision colours are not available in this browser', true)
 }
 
-function audioOutTime (ctx) {
-  if (!ctx) return 0
-  const ts = ctx.getOutputTimestamp ? ctx.getOutputTimestamp() : null
-  return (ts && ts.contextTime > 0) ? ts.contextTime : ctx.currentTime
-}
+${audioOutTime}
 // One shared WASM Worker, compiled when a Play button is about to be used, so playback opens without a compile wait.
 const ASSET_VER = ${JSON.stringify(ASSET_VER)}
 let sharedWorker = null
@@ -10651,39 +10636,8 @@ function updateSkipPrompt (p, now) {
 // Chapter bounds, the same rule on every surface: drop bad and duplicate starts and starts at or past the end;
 // keep an explicit end clamped to the next start and the duration; else end at the next start, else the duration;
 // a last chapter with neither stays open (end Infinity) until the duration is known; zero-length spans go.
-function chapterList (chapters, durSec) {
-  const raw = []
-  for (const ch of Array.isArray(chapters) ? chapters : []) {
-    if (!ch || typeof ch !== 'object') continue
-    const start = Number(ch.start ?? ch.startSec ?? ch.start_sec)
-    if (!Number.isFinite(start) || start < 0 || (durSec > 0 && start >= durSec)) continue
-    raw.push({ title: String(ch.title || ch.name || '').trim(), start, end: Number(ch.end ?? ch.endSec ?? ch.end_sec) })
-  }
-  raw.sort((a, b) => a.start - b.start)
-  const kept = raw.filter((ch, i) => i === 0 || ch.start > raw[i - 1].start)
-  const out = []
-  for (let i = 0; i < kept.length; i++) {
-    const ch = kept[i]
-    const limit = Math.min(i + 1 < kept.length ? kept[i + 1].start : Infinity, durSec > 0 ? durSec : Infinity)
-    const end = Number.isFinite(ch.end) && ch.end > ch.start ? Math.min(ch.end, limit) : limit
-    if (!(end > ch.start)) continue
-    out.push({ index: out.length, title: ch.title || 'Chapter ' + (out.length + 1), start: ch.start, end })
-  }
-  return out
-}
-// Seek bar gaps as fractions of the whole: one at each chapter start above 0 (a late first start too), and one
-// at each end that leaves uncovered time before the next start. One chapter needs no gaps. Phone, TV, iOS and
-// desktop cut the bar at the same bounds.
-function chapterGaps (list, durSec) {
-  if (!(durSec > 0) || list.length < 2) return []
-  const at = []
-  list.forEach((ch, i) => {
-    if (ch.start > 0) at.push(ch.start / durSec)
-    const next = list[i + 1]
-    if (ch.end < durSec && (!next || ch.end < next.start)) at.push(ch.end / durSec)
-  })
-  return at
-}
+${chapterList}
+${chapterGaps}
 // The chapter that holds the position, or -1 before the first chapter, in uncovered time, and after the last.
 // The last chapter keeps its final instant, so a finished title still shows it.
 function currentChapterIndex (list, posSec) {
@@ -11108,41 +11062,10 @@ function setMiniPlayer (mini) {
   if (typeof syncPlayerBarHeight === 'function') syncPlayerBarHeight()
 }
 
-// Pure Web Audio unlock and sample-rate policy helpers (unit-tested directly from src/ui.js).
-function createAudioContext (AudioCtx, rate) {
-  if (!AudioCtx) return null
-  if (rate > 0) {
-    try { return new AudioCtx({ sampleRate: rate, latencyHint: 'playback' }) } catch {}
-  }
-  try { return new AudioCtx({ latencyHint: 'playback' }) } catch {}
-  try { return new AudioCtx() } catch { return null }
-}
-
-function trySwitchAudioContext (p, targetRate, makeCtx, hasUserActivation) {
-  if (!p?.audioCtx || p.audioStarted || p.audioRateChecked) return false
-  if (!(targetRate > 0) || targetRate === p.audioCtx.sampleRate) return false
-  p.audioRateChecked = true
-  const prev = p.audioCtx
-  const prevRunning = prev.state === 'running'
-  // Never replace a running AudioContext outside a live user activation: on low-MEI origins
-  // (such as a LAN IP), the replacement context starts suspended and silences playback.
-  if (prevRunning && !hasUserActivation) return false
-  const next = makeCtx(targetRate)
-  if (!next || !next.audioCtx) return false
-  if (prevRunning && next.audioCtx.state !== 'running') {
-    try { next.audioCtx.close() } catch {}
-    return false
-  }
-  try { prev.onstatechange = null } catch {}
-  try { p.gainNode?.disconnect?.() } catch {}
-  Object.assign(p, next)
-  try { prev.close() } catch {}
-  return true
-}
-
-function createAudioResampler () {
-  return { prevL: 0, prevR: 0, phase: 0, srcRate: 0, hasPrev: false }
-}
+// Pure Web Audio unlock and sample-rate policy helpers shared via web/assets/player-core.js.
+${createAudioContext}
+${trySwitchAudioContext}
+${createAudioResampler}
 
 function applyEdgeFade (L, R, rate, fadeIn) {
   const len = Math.min(L.length, R.length)
@@ -11157,91 +11080,8 @@ function applyEdgeFade (L, R, rate, fadeIn) {
   }
 }
 
-function resampleStereoContinuous (lSub, rSub, samples, srcRate, dstRate, state) {
-  if (!(samples > 0) || !(srcRate > 0) || !(dstRate > 0)) {
-    return { lOut: new Float32Array(0), rOut: new Float32Array(0), outSamples: 0 }
-  }
-  const st = state || createAudioResampler()
-  if (!st.hasPrev || st.srcRate !== srcRate) {
-    st.prevL = lSub[0]
-    st.prevR = rSub[0]
-    st.phase = 0
-    st.srcRate = srcRate
-    st.hasPrev = true
-  }
-  const step = srcRate / dstRate
-  const maxOut = Math.max(1, Math.ceil((samples + 2) / step) + 2)
-  const lOut = new Float32Array(maxOut)
-  const rOut = new Float32Array(maxOut)
-  let outIdx = 0
-  let phase = st.phase
-  const lastIdx = samples - 1
-  while (phase <= lastIdx) {
-    const i0 = Math.floor(phase)
-    const frac = phase - i0
-    const l0 = i0 < 0 ? st.prevL : lSub[i0]
-    const r0 = i0 < 0 ? st.prevR : rSub[i0]
-    const i1 = i0 + 1
-    const l1 = i1 <= lastIdx ? lSub[i1] : lSub[lastIdx]
-    const r1 = i1 <= lastIdx ? rSub[i1] : rSub[lastIdx]
-    lOut[outIdx] = l0 + (l1 - l0) * frac
-    rOut[outIdx] = r0 + (r1 - r0) * frac
-    outIdx++
-    phase += step
-  }
-  st.prevL = lSub[lastIdx]
-  st.prevR = rSub[lastIdx]
-  st.phase = phase - samples
-  return {
-    lOut: outIdx === maxOut ? lOut : lOut.subarray(0, outIdx),
-    rOut: outIdx === maxOut ? rOut : rOut.subarray(0, outIdx),
-    outSamples: outIdx
-  }
-}
-
-function createDecodedAudioBuffer (ctx, f32, samples, rate, resampler) {
-  if (!ctx || !(samples > 0)) return null
-  const lSub = f32.subarray(0, samples)
-  const rSub = f32.subarray(samples, samples * 2)
-  const copyStereo = (ab, left, right) => {
-    if (ab.copyToChannel) {
-      ab.copyToChannel(left, 0)
-      ab.copyToChannel(right, 1)
-    } else {
-      ab.getChannelData(0).set(left)
-      ab.getChannelData(1).set(right)
-    }
-    return ab
-  }
-  const dstRate = ctx.sampleRate || 48000
-  const srcRate = rate > 0 ? rate : dstRate
-  if (resampler) {
-    if (srcRate !== dstRate) {
-      const res = resampleStereoContinuous(lSub, rSub, samples, srcRate, dstRate, resampler)
-      if (res.outSamples <= 0) return null
-      try {
-        return copyStereo(ctx.createBuffer(2, res.outSamples, dstRate), res.lOut, res.rOut)
-      } catch {
-        return null
-      }
-    }
-    resampler.hasPrev = false
-    resampler.phase = 0
-    resampler.srcRate = srcRate
-  }
-  try {
-    return copyStereo(ctx.createBuffer(2, samples, srcRate), lSub, rSub)
-  } catch {
-    // Fallback for sample rates rejected by the browser's createBuffer range (e.g. >96 kHz on WebKit).
-    const res = resampleStereoContinuous(lSub, rSub, samples, srcRate, dstRate, resampler || createAudioResampler())
-    if (res.outSamples <= 0) return null
-    try {
-      return copyStereo(ctx.createBuffer(2, res.outSamples, dstRate), res.lOut, res.rOut)
-    } catch {
-      return null
-    }
-  }
-}
+${resampleStereoContinuous}
+${createDecodedAudioBuffer}
 
 function setGainSmooth (p, target) {
   if (p?.useMseAudio) {
@@ -11418,11 +11258,7 @@ function resumeAndRampAudio (p, targetVol, onResumed) {
   ctx.resume?.().then(applyRamp).catch(() => { if (p.audioFadeGen === gen) p.audioResuming = false })
 }
 
-function classifyAudioContextForChunk (ctx, paused, rebuffering) {
-  if (!ctx || ctx.state === 'closed') return 'drop'
-  if (!paused && !rebuffering && ctx.state !== 'running') return 'blocked'
-  return 'schedule'
-}
+${classifyAudioContextForChunk}
 
 let primedAudioCtx = null
 function primeAudioGesture () {
@@ -11563,51 +11399,7 @@ function applyPgsClearCue (p, clearPts, nowSec) {
   pruneExpiredSubCues(p, nowSec)
 }
 
-// Normalize UHD/HDR Blu-ray PGS bitmaps that master "white" at low luminance (Y ~ 140-195)
-// onto SDR reference white (#F8F8F8) while keeping black outlines at 0 and preserving hue/fades.
-function normalizeBitmapSubRgba (buf, durSec = 0) {
-  if (!buf) return
-  const data = buf instanceof Uint8Array ? buf : new Uint8Array(buf)
-  const len = data.byteLength
-  if (len < 4) return
-  const cHi = new Uint32Array(256), cLo = new Uint32Array(256), aHist = new Uint32Array(256)
-  let cHiN = 0, cLoN = 0, aCount = 0
-  for (let i = 0; i < len; i += 4) {
-    const a = data[i + 3]
-    if (a < 128) continue
-    const r = data[i], g = data[i + 1], b = data[i + 2]
-    const cmax = r > g ? (r > b ? r : b) : (g > b ? g : b)
-    if (cmax < 64) continue
-    aHist[a]++; aCount++
-    cLo[cmax]++; cLoN++
-    if (a >= 192) { cHi[cmax]++; cHiN++ }
-  }
-  const cHist = cHiN >= 16 ? cHi : cLo
-  const cCount = cHiN >= 16 ? cHiN : cLoN
-  if (cCount < 16) return
-  const pct98 = (hist, total) => {
-    const target = Math.max(1, Math.ceil(total * 0.98))
-    let acc = 0
-    for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc >= target) return v }
-    return 255
-  }
-  const makeLut = (scale) => {
-    const lut = new Uint8Array(256)
-    for (let v = 0; v < 256; v++) lut[v] = Math.min(255, Math.round(v * scale))
-    return lut
-  }
-  const peak = pct98(cHist, cCount)
-  const peakAlpha = aCount >= 16 ? pct98(aHist, aCount) : 255
-  const rgbLut = peak >= 80 && peak < 235 ? makeLut(Math.min(248 / peak, 1.85)) : null
-  const alphaLut = !(durSec > 0 && durSec < 0.8) && peakAlpha >= 165 && peakAlpha <= 235 ? makeLut(Math.min(255 / peakAlpha, 1.35)) : null
-  if (!rgbLut && !alphaLut) return
-  for (let i = 0; i < len; i += 4) {
-    const a = data[i + 3]
-    if (a === 0) continue
-    if (rgbLut) { data[i] = rgbLut[data[i]]; data[i + 1] = rgbLut[data[i + 1]]; data[i + 2] = rgbLut[data[i + 2]] }
-    if (alphaLut) data[i + 3] = alphaLut[a]
-  }
-}
+${NORMALIZE_BITMAP_SUB_SRC}
 
 function clearMseTracking (p, full = false) {
   p.mseSeekAppended = false; p.msePaintedSeek = false; p.msePaintedAt = 0
@@ -13201,61 +12993,7 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     p.lastDrawWall = performance.now()
     if (isResumeClearedStatus($('pStatus').textContent)) hideStatus()
     const r = (f.yuv || f.hwFrame) ? getYuvGl() : false
-    const fw = f.hwFrame ? (f.w || f.hwFrame.displayWidth || f.hwFrame.codedWidth || 0) : f.w
-    const fh = f.hwFrame ? (f.h || f.hwFrame.displayHeight || f.hwFrame.codedHeight || 0) : f.h
-    if (f.hwFrame && (fw <= 0 || fh <= 0)) return
-    const crop = p.videoCrop && p.videoCrop.w > 0 && p.videoCrop.cw === fw && p.videoCrop.ch === fh ? p.videoCrop : null
-    const ow = crop ? crop.w : fw, oh = crop ? crop.h : fh
-    if (r) {
-      if (glCanvas.style.display !== 'block') { glCanvas.style.display = 'block'; canvas.style.display = 'none' }
-      const { gl } = r
-      const framePrim = f.hwFrame ? (f.hwFrame.colorSpace?.primaries || p.manifest?.videoColor?.primaries || '') : ''
-      const targetCs = (framePrim === 'bt2020' || framePrim === 'smpte432') ? 'display-p3' : 'srgb'
-      if (r.cs !== targetCs) {
-        r.cs = targetCs
-        try {
-          if ('drawingBufferColorSpace' in gl) gl.drawingBufferColorSpace = targetCs
-          if ('unpackColorSpace' in gl) gl.unpackColorSpace = targetCs
-        } catch {}
-      }
-      const nextMode = f.hwFrame ? 1 : 0, modeChanged = r.mode !== nextMode
-      if (modeChanged) { r.mode = nextMode; gl.uniform1i(r.modeLoc, nextMode) }
-      const resized = (r.w !== ow || r.h !== oh) || modeChanged
-      if (r.w !== ow || r.h !== oh) { r.w = ow; r.h = oh; glCanvas.width = ow; glCanvas.height = oh; gl.viewport(0, 0, ow, oh) }
-      gl.uniform4f(r.cropLoc, crop ? crop.x / fw : 0, crop ? crop.y / fh : 0, crop ? (crop.x + crop.w) / fw : 1, crop ? (crop.y + crop.h) / fh : 1)
-      if (f.hwFrame) {
-        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, r.texY)
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, f.hwFrame)
-      } else {
-        const nextMat = typeof f.matrix === 'number' ? f.matrix : (p.manifest?.videoColor?.matrix || 0)
-        const nextFull = (typeof f.full === 'boolean' ? f.full : Boolean(p.manifest?.videoColor?.fullRange)) ? 1 : 0
-        if (r.matrix !== nextMat) { r.matrix = nextMat; gl.uniform1i(r.matrixLoc, nextMat) }
-        if (r.full !== nextFull) { r.full = nextFull; gl.uniform1i(r.fullLoc, nextFull) }
-        const cw = (f.w + 1) >> 1, ch = (f.h + 1) >> 1, u8 = new Uint8Array(f.buf, 0, f.byteLen || f.buf.byteLength)
-        const yLen = f.w * f.h, cLen = cw * ch, intFmt = r.texInternalFmt ?? gl.LUMINANCE, fmt = r.texFmt ?? gl.LUMINANCE
-        const up = (unit, tex, tw, th, data) => {
-          gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex)
-          if (resized) gl.texImage2D(gl.TEXTURE_2D, 0, intFmt, tw, th, 0, fmt, gl.UNSIGNED_BYTE, data)
-          else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, tw, th, fmt, gl.UNSIGNED_BYTE, data)
-        }
-        up(0, r.texY, f.w, f.h, u8.subarray(0, yLen))
-        up(1, r.texU, cw, ch, u8.subarray(yLen, yLen + cLen))
-        up(2, r.texV, cw, ch, u8.subarray(yLen + cLen, yLen + cLen * 2))
-      }
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
-      p.drawnFrames++
-      return
-    }
-    if (canvas.style.display !== 'block') { canvas.style.display = 'block'; glCanvas.style.display = 'none' }
-    if (f.hwFrame) {
-      if (canvas.width !== ow || canvas.height !== oh) { canvas.width = ow; canvas.height = oh }
-      ctx2d.drawImage(f.hwFrame, crop ? crop.x : 0, crop ? crop.y : 0, ow, oh, 0, 0, ow, oh)
-    } else {
-      if (canvas.width !== f.w || canvas.height !== f.h || !p.imgData) { canvas.width = f.w; canvas.height = f.h; p.imgData = ctx2d.createImageData(f.w, f.h) }
-      p.imgData.data.set(new Uint8ClampedArray(f.buf, 0, f.w * f.h * 4))
-      ctx2d.putImageData(p.imgData, 0, 0)
-    }
-    p.drawnFrames++
+    if (drawVideoFrameOn({ glCanvas, canvas2d: canvas, ctx2d, imgCache: p }, r, f, { videoCrop: p.videoCrop, videoColor: p.manifest?.videoColor })) p.drawnFrames++
   }
   function tick () {
     if (player !== p) return

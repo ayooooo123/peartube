@@ -3897,74 +3897,41 @@ function normalizeBitmapSubRgba (buf, durSec = 0) {
   const data = buf instanceof Uint8Array ? buf : new Uint8Array(buf)
   const len = data.byteLength
   if (len < 4) return
-  const cHist = new Uint32Array(256)
-  const aHist = new Uint32Array(256)
-  let cCount = 0
-  let aCount = 0
+  const cHi = new Uint32Array(256), cLo = new Uint32Array(256), aHist = new Uint32Array(256)
+  let cHiN = 0, cLoN = 0, aCount = 0
   for (let i = 0; i < len; i += 4) {
     const a = data[i + 3]
     if (a < 128) continue
-    const r = data[i]
-    const g = data[i + 1]
-    const b = data[i + 2]
+    const r = data[i], g = data[i + 1], b = data[i + 2]
     const cmax = r > g ? (r > b ? r : b) : (g > b ? g : b)
     if (cmax < 64) continue
-    aHist[a]++
-    aCount++
-    if (a >= 192) {
-      cHist[cmax]++
-      cCount++
-    }
+    aHist[a]++; aCount++
+    cLo[cmax]++; cLoN++
+    if (a >= 192) { cHi[cmax]++; cHiN++ }
   }
-  if (cCount < 16 && aCount >= 16) {
-    cHist.fill(0)
-    cCount = 0
-    for (let i = 0; i < len; i += 4) {
-      const a = data[i + 3]
-      if (a < 128) continue
-      const r = data[i]
-      const g = data[i + 1]
-      const b = data[i + 2]
-      const cmax = r > g ? (r > b ? r : b) : (g > b ? g : b)
-      if (cmax >= 64) {
-        cHist[cmax]++
-        cCount++
-      }
-    }
-  }
+  const cHist = cHiN >= 16 ? cHi : cLo
+  const cCount = cHiN >= 16 ? cHiN : cLoN
   if (cCount < 16) return
   const pct98 = (hist, total) => {
     const target = Math.max(1, Math.ceil(total * 0.98))
     let acc = 0
-    for (let v = 0; v < 256; v++) {
-      acc += hist[v]
-      if (acc >= target) return v
-    }
+    for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc >= target) return v }
     return 255
+  }
+  const makeLut = (scale) => {
+    const lut = new Uint8Array(256)
+    for (let v = 0; v < 256; v++) lut[v] = Math.min(255, Math.round(v * scale))
+    return lut
   }
   const peak = pct98(cHist, cCount)
   const peakAlpha = aCount >= 16 ? pct98(aHist, aCount) : 255
-  let rgbLut = null
-  if (peak >= 80 && peak < 235) {
-    const scale = Math.min(248 / peak, 1.85)
-    rgbLut = new Uint8Array(256)
-    for (let v = 0; v < 256; v++) rgbLut[v] = Math.min(255, Math.round(v * scale))
-  }
-  let alphaLut = null
-  if (!(durSec > 0 && durSec < 0.8) && peakAlpha >= 165 && peakAlpha <= 235) {
-    const aScale = Math.min(255 / peakAlpha, 1.35)
-    alphaLut = new Uint8Array(256)
-    for (let v = 0; v < 256; v++) alphaLut[v] = Math.min(255, Math.round(v * aScale))
-  }
+  const rgbLut = peak >= 80 && peak < 235 ? makeLut(Math.min(248 / peak, 1.85)) : null
+  const alphaLut = !(durSec > 0 && durSec < 0.8) && peakAlpha >= 165 && peakAlpha <= 235 ? makeLut(Math.min(255 / peakAlpha, 1.35)) : null
   if (!rgbLut && !alphaLut) return
   for (let i = 0; i < len; i += 4) {
     const a = data[i + 3]
     if (a === 0) continue
-    if (rgbLut) {
-      data[i] = rgbLut[data[i]]
-      data[i + 1] = rgbLut[data[i + 1]]
-      data[i + 2] = rgbLut[data[i + 2]]
-    }
+    if (rgbLut) { data[i] = rgbLut[data[i]]; data[i + 1] = rgbLut[data[i + 1]]; data[i + 2] = rgbLut[data[i + 2]] }
     if (alphaLut) data[i + 3] = alphaLut[a]
   }
 }

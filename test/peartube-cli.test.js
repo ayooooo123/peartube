@@ -91,6 +91,23 @@ test('daemon announces an ephemeral port, serves the CLI and releases storage on
   assert.deepEqual(await closed, [0, null])
 })
 
+test('probe measures the served blob range, rejecting a short non-final range', async (t) => {
+  let total = 4
+  const relay = await listenHttp((req, res) => {
+    if (req.url.startsWith('/v1/entries')) {
+      const streamUrl = relay.url + '/v1/blob'
+      return sendJson(res, { results: [{ key: 'offset', size: 100000, streamUrl }] })
+    }
+    res.writeHead(206, { 'content-range': `bytes 0-3/${total}` })
+    res.end('data')
+  })
+  t.after(relay.close)
+  const client = createClient(relay)
+  assert.equal((await client.probe('offset')).bytes, 4)
+  total = 5
+  await assert.rejects(client.probe('offset'), /Invalid playback range/)
+})
+
 test('probe rejects a peer-supplied external URL and never follows redirects', async (t) => {
   let link = 'https://example.org/v1/blob'
   let hits = 0

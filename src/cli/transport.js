@@ -47,17 +47,24 @@ export function loopback({ port, token, timeout = 30000 }) {
     return data
   }
 
-  async function probe({ key, streamUrl, size, cachedBytes }) {
+  async function probe({ key, streamUrl, cachedBytes }) {
     const url = new URL(streamUrl)
     if (url.origin !== origin || url.pathname !== '/v1/blob' || url.username || url.password) {
       throw new Error('Refusing non-local blob link')
     }
-    if (!Number.isSafeInteger(size) || size < 1) throw new Error('Invalid blob size')
-    const bytes = Math.min(size, 65536)
+    const limit = 65536
     const start = performance.now()
-    const response = await send('/v1/blob' + url.search, 'GET', { range: `bytes=0-${bytes - 1}` })
-    const range = response.headers['content-range']
-    if (response.statusCode !== 206 || range !== `bytes 0-${bytes - 1}/${size}`) {
+    const response = await send('/v1/blob' + url.search, 'GET', { range: `bytes=0-${limit - 1}` })
+    // The server ranges over blob.byteLength, not the separately announced catalog size.
+    const range = /^bytes 0-(\d+)\/(\d+)$/i.exec(response.headers['content-range'])
+    const total = Number(range?.[2])
+    const bytes = Math.min(total, limit)
+    if (
+      response.statusCode !== 206 ||
+      !Number.isSafeInteger(total) ||
+      total < 1 ||
+      Number(range[1]) !== bytes - 1
+    ) {
       response.destroy()
       throw new Error(`Invalid playback range (HTTP ${response.statusCode})`)
     }

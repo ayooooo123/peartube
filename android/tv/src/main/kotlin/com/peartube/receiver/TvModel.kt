@@ -69,6 +69,7 @@ import com.peartube.shared.runStreamRecoveryCascade
 import com.peartube.shared.saveExternalCandidateToTarget
 import com.peartube.shared.syncFollowedCreatorToAccount
 import com.peartube.shared.syncUnfollowedCreatorToAccount
+import com.peartube.shared.upgradeSeriesQueueFromCatalog
 import com.peartube.app.detectSkipCreditsOrNextPrompt
 import com.peartube.app.normalizePlaybackChapters
 import com.peartube.shared.ActiveEngineBridge
@@ -2820,6 +2821,7 @@ class TvModel(
 
             fetchShelfWaves(
                 specs = TvShelfLogic.HOME_SHELF_SPECS,
+                surface = "home",
                 rawById = rawById,
                 waveDelayMs = 180L,
                 onFetched = { spec, shuffled ->
@@ -2848,6 +2850,7 @@ class TvModel(
         discoverShelvesJob = scope.launch {
             fetchShelfWaves(
                 specs = specs,
+                surface = if (isSeries) "series" else "movies",
                 rawById = LinkedHashMap(),
                 waveDelayMs = 140L,
                 onSnapshot = { target.value = it },
@@ -2857,6 +2860,7 @@ class TvModel(
 
     private suspend fun fetchShelfWaves(
         specs: List<TvShelfSpec>,
+        surface: String,
         rawById: LinkedHashMap<String, TvCatalogShelf>,
         waveDelayMs: Long,
         onFetched: (TvShelfSpec, List<CatalogBrowseItem>) -> Unit = { _, _ -> },
@@ -2864,6 +2868,9 @@ class TvModel(
     ) = SharedShelfWaveLoader.fetchShelfWaves(
         specs = specs,
         sessionSeed = sessionShuffleSeed,
+        loopbackApi = loopbackApi,
+        surface = surface,
+        baseUrl = { _apiUrl.value },
         rawById = rawById,
         waveDelayMs = waveDelayMs,
         fetchPage = { spec ->
@@ -2874,19 +2881,25 @@ class TvModel(
         onSnapshot = onSnapshot,
     )
 
-    fun loadMoreHomeShelf(shelfId: String) = loadMoreIntoShelfList(_homeShelves, shelfId)
+    fun loadMoreHomeShelf(shelfId: String) = loadMoreIntoShelfList(_homeShelves, shelfId, surface = "home")
 
-    fun loadMoreDiscoverShelf(type: String, shelfId: String) =
-        loadMoreIntoShelfList(if (type.equals("series", ignoreCase = true)) _discoverSeriesShelves else _discoverMovieShelves, shelfId)
+    fun loadMoreDiscoverShelf(type: String, shelfId: String) {
+        val isSeries = type.equals("series", ignoreCase = true)
+        loadMoreIntoShelfList(if (isSeries) _discoverSeriesShelves else _discoverMovieShelves, shelfId, surface = if (isSeries) "series" else "movies")
+    }
 
     private fun loadMoreIntoShelfList(
         flow: MutableStateFlow<List<TvCatalogShelf>>,
         shelfId: String,
+        surface: String = "",
     ) = SharedShelfWaveLoader.loadMoreIntoShelfList(
         scope = scope,
         flow = flow,
         shelfId = shelfId,
         sessionSeed = sessionShuffleSeed,
+        loopbackApi = loopbackApi,
+        surface = surface,
+        baseUrl = { _apiUrl.value },
         canLoad = { !_apiUrl.value.isNullOrBlank() },
         fetchPage = { shelf ->
             loopbackApi.browseCatalog(type = shelf.type, list = shelf.list, genre = shelf.genre, skip = shelf.nextSkip)
@@ -3583,61 +3596,15 @@ class TvModel(
         similarTitlesJob?.cancel()
         similarTitlesJob = scope.launch {
             try {
-                val engine = loopbackApi.getSimilarCatalog(
-                    imdbId = cleanImdb,
-                    type = normType,
-                    limit = 18,
-                ).getOrNull()
-                val engineItems = engine?.items.orEmpty()
-                // Keep a list only after a final engine answer; a provisional list or a fallback
-                // built after a relay failure is shown but asked for again on the next open.
-                val pin = SimilarTitlesLogic.canPinSimilar(hasImdb = true, engineProvisional = engine?.provisional)
-                val ranked = if (engineItems.isNotEmpty()) {
-                    engineItems
-                } else {
-                    val specs = SimilarTitlesLogic.buildQuerySpecs(normType, detail.genres)
-                    val candidates = coroutineScope {
-                        specs.map { spec ->
-                            async {
-                                val cachedPage = synchronized(detailCacheLock) { similarBrowseCache[spec] }
-                                if (cachedPage != null) {
-                                    cachedPage
-                                } else {
-                                    val items = loopbackApi.browseCatalog(
-                                        type = spec.type,
-                                        list = spec.list,
-                                        genre = spec.genre,
-                                    ).getOrNull()?.items.orEmpty()
-                                    if (items.isNotEmpty()) {
-                                        synchronized(detailCacheLock) { similarBrowseCache[spec] = items }
-                                    }
-                                    items
-                                }
-                            }
-                        }.flatMap { it.await() }
-                    }
-                    withContext(Dispatchers.Default) {
-                        SimilarTitlesLogic.rankSimilar(
-                            targetImdbId = cleanImdb,
-                            targetTitle = detail.title,
-                            targetType = normType,
-                            targetGenres = detail.genres,
-                            targetYear = detail.year,
-                            candidates = candidates,
-                            sessionSeed = sessionShuffleSeed,
-                        )
-                    }
-                }
-                if (ranked.isNotEmpty() && pin) {
-                    synchronized(detailCacheLock) {
-                        similarTitlesCache[cacheKey] = ranked
-                    }
-                }
+                val (ranked, pin) = SharedShelfWaveLoader.fetchSimilarTitles(
+                    loopbackApi = loopbackApi, imdbId = cleanImdb, normType = normType, title = detail.title,
+                    genres = detail.genres, year = detail.year, sessionSeed = sessionShuffleSeed, baseUrl = _apiUrl.value,
+                    readBrowseCache = { spec -> synchronized(detailCacheLock) { similarBrowseCache[spec] } },
+                    writeBrowseCache = { spec, list -> synchronized(detailCacheLock) { similarBrowseCache[spec] = list } },
+                )
+                if (ranked.isNotEmpty() && pin) synchronized(detailCacheLock) { similarTitlesCache[cacheKey] = ranked }
                 if (TvRecentWatchLogic.normalizeImdbId(_titleDetailState.value.imdbId) == cleanImdb) {
-                    _titleDetailState.value = _titleDetailState.value.copy(
-                        similar = ranked,
-                        similarBusy = false,
-                    )
+                    _titleDetailState.value = _titleDetailState.value.copy(similar = ranked, similarBusy = false)
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -4256,54 +4223,26 @@ class TvModel(
         season: Int,
         episode: Int,
     ) {
-        val cleanImdb = TvRecentWatchLogic.normalizeImdbId(imdbId)
-            .takeIf { it.startsWith("tt", ignoreCase = true) && it.length > 2 }.orEmpty()
-        if (cleanImdb.isEmpty() || _apiUrl.value.isNullOrBlank()) return
+        if (_apiUrl.value.isNullOrBlank()) return
         seriesQueuePopulateJob?.cancel()
         seriesQueuePopulateJob = scope.launch {
-            loopbackApi.getCatalogTitle(imdbId = cleanImdb, type = "series").onSuccess { detail ->
-                if (detail.episodes.isEmpty()) return@onSuccess
-                val localTile = findLocalSeriesTile(cleanImdb, detail.title.ifBlank { title })
-                val fullQueue = TvStateLogic.buildCatalogSeriesQueue(
-                    imdbId = cleanImdb,
-                    showTitle = detail.title.ifBlank { title },
-                    year = detail.year ?: year,
-                    episodes = detail.episodes,
-                    localTile = localTile,
-                    startSeason = season,
-                )
-                if (fullQueue.size <= 1) return@onSuccess
-                val startIdx = fullQueue.indexOfFirst {
-                    it.season == season && it.episode == episode
-                }
-                if (startIdx < 0) return@onSuccess
-                // Wait while external playback is still resolving its stream URL (up to 30s).
-                var attempts = 0
-                while (!TvStateLogic.isActivePlaybackSameEpisode(_activePlayback.value, cleanImdb, season, episode) &&
-                    _externalPlayBusy.value && attempts < 150
-                ) {
-                    delay(200)
-                    attempts++
-                }
-                if (!TvStateLogic.isActivePlaybackSameEpisode(_activePlayback.value, cleanImdb, season, episode)) {
-                    return@onSuccess
-                }
-                val curQueue = _videoQueue.value
-                val canUpgrade = TvStateLogic.canUpgradeQueueWithCatalogSeries(
-                    curQueue = curQueue,
-                    imdbId = cleanImdb,
-                    fullQueueSize = fullQueue.size,
-                )
-                if (canUpgrade) {
-                    _videoQueue.value = TvStateLogic.startVideoQueue(
-                        items = fullQueue,
-                        startIndex = startIdx,
-                        shuffle = false,
-                        label = detail.title.ifBlank { title },
-                    )
-                    prewarmNextInVideoQueue()
-                }
-            }
+            upgradeSeriesQueueFromCatalog(
+                loopbackApi = loopbackApi, imdbId = imdbId, showTitle = title, year = year,
+                season = season, episode = episode, queueFlow = _videoQueue,
+                findLocalTile = ::findLocalSeriesTile,
+                awaitPlaybackMatch = { cleanImdb ->
+                    // Wait while external playback is still resolving its stream URL (up to 30s).
+                    var attempts = 0
+                    while (!TvStateLogic.isActivePlaybackSameEpisode(_activePlayback.value, cleanImdb, season, episode) &&
+                        _externalPlayBusy.value && attempts < 150
+                    ) {
+                        delay(200)
+                        attempts++
+                    }
+                    TvStateLogic.isActivePlaybackSameEpisode(_activePlayback.value, cleanImdb, season, episode)
+                },
+                onUpgraded = ::prewarmNextInVideoQueue,
+            )
         }
     }
 

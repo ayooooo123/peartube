@@ -7,9 +7,11 @@ import com.peartube.app.ExternalImageCache
 import com.peartube.app.ExternalPlayResult
 import com.peartube.app.ExternalStreamingConfig
 import com.peartube.app.ExternalTestResult
+import com.peartube.app.LibraryTile
 import com.peartube.app.LoopbackApi
 import com.peartube.app.MAX_STREAM_FALLBACK_CANDIDATES
 import com.peartube.app.StreamRecoveryAction
+import com.peartube.app.getCatalogTitle
 import com.peartube.app.getExternalConfig
 import com.peartube.app.nextStreamRecoveryAction
 import com.peartube.app.resolveExternalCandidate
@@ -299,5 +301,37 @@ suspend fun saveExternalCandidateToTarget(
         onSuccess(saved.title.ifBlank { candidate.displayTitle }, dest)
     }.onFailure { err ->
         onError(err.message ?: "Could not queue release.")
+    }
+}
+
+/** Fetches full catalog episodes for a series and upgrades [queueFlow] when playback still matches. */
+suspend fun upgradeSeriesQueueFromCatalog(
+    loopbackApi: LoopbackApi,
+    imdbId: String,
+    showTitle: String,
+    year: Int?,
+    season: Int,
+    episode: Int,
+    queueFlow: MutableStateFlow<VideoQueueState>,
+    findLocalTile: (cleanImdb: String, resolvedTitle: String) -> LibraryTile?,
+    awaitPlaybackMatch: suspend (cleanImdb: String) -> Boolean,
+    onUpgraded: () -> Unit,
+) {
+    val cleanImdb = SharedVideoQueueLogic.normalizeImdb(imdbId)
+    if (cleanImdb.isEmpty()) return
+    val detail = loopbackApi.getCatalogTitle(cleanImdb, type = "series").getOrNull() ?: return
+    if (detail.episodes.isEmpty()) return
+    val resolvedTitle = detail.title.ifBlank { showTitle }
+    val merged = SharedVideoQueueLogic.buildCatalogSeriesQueue(
+        imdbId = cleanImdb, showTitle = resolvedTitle, year = detail.year ?: year,
+        episodes = detail.episodes, localTile = findLocalTile(cleanImdb, resolvedTitle),
+        startSeason = season, posterUrl = detail.poster,
+    )
+    if (merged.size <= 1) return
+    val startIdx = merged.indexOfFirst { it.season == season && it.episode == episode }
+    if (startIdx < 0 || !awaitPlaybackMatch(cleanImdb)) return
+    if (SharedVideoQueueLogic.canUpgradeQueueWithCatalogSeries(queueFlow.value, cleanImdb, merged.size)) {
+        queueFlow.value = SharedVideoQueueLogic.start(merged, startIndex = startIdx, shuffle = false, label = resolvedTitle)
+        onUpgraded()
     }
 }

@@ -48,6 +48,7 @@ import com.peartube.shared.runStreamRecoveryCascade
 import com.peartube.shared.saveExternalCandidateToTarget
 import com.peartube.shared.syncFollowedCreatorToAccount
 import com.peartube.shared.syncUnfollowedCreatorToAccount
+import com.peartube.shared.upgradeSeriesQueueFromCatalog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -2397,55 +2398,27 @@ class AppModel(private val app: Application) {
         season: Int,
         episode: Int,
     ) {
-        val cleanImdb = imdbId.trim().removePrefix("imdb:").substringBefore(':').trim()
-        if (cleanImdb.isEmpty()) return
         seriesQueuePopulateJob?.cancel()
         seriesQueuePopulateJob = scope.launch {
-            val detail = loopbackApi.getCatalogTitle(cleanImdb, type = "series").getOrNull() ?: return@launch
-            val fetched = detail.episodes
-            if (fetched.isEmpty()) return@launch
-            val localTile = catalog.value.series.firstOrNull { tile ->
-                tile.imdb?.trim()?.removePrefix("imdb:")?.substringBefore(':')?.equals(cleanImdb, ignoreCase = true) == true
-            }
-            val merged = VideoQueueLogic.mergeSeriesQueueWithCatalog(
-                imdbId = cleanImdb,
-                showTitle = detail.title.ifBlank { showTitle },
-                year = detail.year ?: year,
-                posterUrl = detail.poster,
-                catalogEpisodes = fetched,
-                localTile = localTile,
-                startSeason = season,
+            upgradeSeriesQueueFromCatalog(
+                loopbackApi = loopbackApi, imdbId = imdbId, showTitle = showTitle, year = year,
+                season = season, episode = episode, queueFlow = _videoQueue,
+                findLocalTile = { cleanImdb, _ ->
+                    catalog.value.series.firstOrNull { tile ->
+                        tile.imdb?.trim()?.removePrefix("imdb:")?.substringBefore(':')?.equals(cleanImdb, ignoreCase = true) == true
+                    }
+                },
+                awaitPlaybackMatch = { cleanImdb ->
+                    val curVideo = activeVideo.value ?: return@upgradeSeriesQueueFromCatalog false
+                    val curExt = activeExternalPlayback.value
+                    val curImdb = (curExt?.imdbId?.takeIf { it.isNotBlank() } ?: extractImdbId(curVideo.entry.id).orEmpty())
+                        .trim().removePrefix("imdb:").substringBefore(':')
+                    curImdb.equals(cleanImdb, ignoreCase = true) &&
+                        (curExt?.season ?: curVideo.entry.season) == season &&
+                        (curExt?.episode ?: curVideo.entry.episode) == episode
+                },
+                onUpgraded = ::prewarmNextInVideoQueue,
             )
-            if (merged.size <= 1) return@launch
-            val startIdx = merged.indexOfFirst { it.season == season && it.episode == episode }
-            if (startIdx < 0) return@launch
-
-            // Verify user is still watching this exact episode before updating the queue.
-            val curVideo = activeVideo.value ?: return@launch
-            val curExt = activeExternalPlayback.value
-            val curImdb = (curExt?.imdbId?.takeIf { it.isNotBlank() } ?: extractImdbId(curVideo.entry.id).orEmpty())
-                .trim().removePrefix("imdb:").substringBefore(':')
-            val curSeason = curExt?.season ?: curVideo.entry.season
-            val curEpisode = curExt?.episode ?: curVideo.entry.episode
-            if (!curImdb.equals(cleanImdb, ignoreCase = true) || curSeason != season || curEpisode != episode) {
-                return@launch
-            }
-            val curQueue = _videoQueue.value
-            val canUpgrade = !curQueue.hasQueue ||
-                curQueue.items.size <= 2 ||
-                (!curQueue.shuffleMode && curQueue.items.size < merged.size && curQueue.items.all {
-                    it.imdbId.equals(cleanImdb, ignoreCase = true) ||
-                        extractImdbId(it.id).equals(cleanImdb, ignoreCase = true)
-                })
-            if (canUpgrade) {
-                _videoQueue.value = VideoQueueLogic.start(
-                    items = merged,
-                    startIndex = startIdx,
-                    shuffle = false,
-                    label = detail.title.ifBlank { showTitle },
-                )
-                prewarmNextInVideoQueue()
-            }
         }
     }
 
@@ -10203,10 +10176,7 @@ class AppModel(private val app: Application) {
         val normTitle = title.trim().lowercase(Locale.ROOT)
         if (normImdb.isEmpty() && normTitle.isEmpty()) return emptyList()
         val cacheKey = "$normType:${normImdb.ifEmpty { "title:$normTitle" }}"
-        val genreKey = genres.mapNotNull { SimilarTitlesLogic.normalizeGenre(it) }
-            .distinct()
-            .take(2)
-            .joinToString("|")
+        val genreKey = genres.mapNotNull { SimilarTitlesLogic.normalizeGenre(it) }.distinct().take(2).joinToString("|")
         synchronized(similarCacheLock) {
             val cached = similarTitlesCache[cacheKey]
             if (cached != null && (cached.genreKey == genreKey || (genreKey.isEmpty() && cached.items.isNotEmpty()))) {
@@ -10214,65 +10184,16 @@ class AppModel(private val app: Application) {
             }
         }
         return try {
-            // null: engine not reached; then the fallback list must not be pinned either.
-            var engineProvisional: Boolean? = null
-            if (normImdb.isNotEmpty()) {
-                val engine = loopbackApi.getSimilarCatalog(
-                    imdbId = normImdb,
-                    type = normType,
-                    limit = 18,
-                ).getOrNull()
-                engineProvisional = engine?.provisional
-                val engineItems = engine?.items.orEmpty()
-                if (engineItems.isNotEmpty()) {
-                    if (SimilarTitlesLogic.canPinSimilar(hasImdb = true, engineProvisional = engineProvisional)) {
-                        synchronized(similarCacheLock) {
-                            similarTitlesCache[cacheKey] = SimilarCacheEntry(genreKey = genreKey, items = engineItems)
-                        }
-                    }
-                    return engineItems
-                }
+            val (items, shouldPin) = SharedShelfWaveLoader.fetchSimilarTitles(
+                loopbackApi = loopbackApi, imdbId = imdbId, normType = normType, title = title,
+                genres = genres, year = year, sessionSeed = catalogSessionSeed, baseUrl = status.value?.apiUrl,
+                readBrowseCache = { spec -> synchronized(similarCacheLock) { similarBrowseCache[spec] } },
+                writeBrowseCache = { spec, list -> synchronized(similarCacheLock) { similarBrowseCache[spec] = list } },
+            )
+            if (items.isNotEmpty() && shouldPin) {
+                synchronized(similarCacheLock) { similarTitlesCache[cacheKey] = SimilarCacheEntry(genreKey = genreKey, items = items) }
             }
-            val specs = SimilarTitlesLogic.buildQuerySpecs(normType, genres)
-            val candidates = coroutineScope {
-                specs.map { spec ->
-                    async {
-                        val cachedPage = synchronized(similarCacheLock) { similarBrowseCache[spec] }
-                        if (cachedPage != null) {
-                            cachedPage
-                        } else {
-                            val items = loopbackApi.browseCatalog(
-                                type = spec.type,
-                                list = spec.list,
-                                genre = spec.genre,
-                            ).getOrNull()?.items.orEmpty()
-                            if (items.isNotEmpty()) {
-                                synchronized(similarCacheLock) { similarBrowseCache[spec] = items }
-                            }
-                            items
-                        }
-                    }
-                }.flatMap { it.await() }
-            }
-            val ranked = withContext(Dispatchers.Default) {
-                SimilarTitlesLogic.rankSimilar(
-                    targetImdbId = normImdb.ifEmpty { imdbId },
-                    targetTitle = title,
-                    targetType = normType,
-                    targetGenres = genres,
-                    targetYear = year,
-                    candidates = candidates,
-                    sessionSeed = catalogSessionSeed,
-                )
-            }
-            if (ranked.isNotEmpty() &&
-                SimilarTitlesLogic.canPinSimilar(hasImdb = normImdb.isNotEmpty(), engineProvisional = engineProvisional)
-            ) {
-                synchronized(similarCacheLock) {
-                    similarTitlesCache[cacheKey] = SimilarCacheEntry(genreKey = genreKey, items = ranked)
-                }
-            }
-            ranked
+            items
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             emptyList()
@@ -11426,6 +11347,7 @@ class AppModel(private val app: Application) {
         homeCatalogShelvesJob?.cancel()
         homeCatalogShelvesJob = launchWaveLoadedShelves(
             specs = CatalogShelfLogic.HOME_SHELF_SPECS,
+            surface = "home",
             target = _homeCatalogShelves,
         )
     }
@@ -11444,21 +11366,21 @@ class AppModel(private val app: Application) {
         val activeJob = if (isSeries) watchSeriesShelvesJob else watchMovieShelvesJob
         if (!force && (activeJob?.isActive == true || target.value.isNotEmpty())) return
         activeJob?.cancel()
-        val newJob = launchWaveLoadedShelves(specs = specs, target = target)
-        if (isSeries) {
-            watchSeriesShelvesJob = newJob
-        } else {
-            watchMovieShelvesJob = newJob
-        }
+        val newJob = launchWaveLoadedShelves(specs = specs, surface = if (isSeries) "series" else "movies", target = target)
+        if (isSeries) watchSeriesShelvesJob = newJob else watchMovieShelvesJob = newJob
     }
 
     private fun launchWaveLoadedShelves(
         specs: List<CatalogShelfSpec>,
+        surface: String,
         target: MutableStateFlow<List<CatalogShelf>>,
     ): Job = scope.launch {
         SharedShelfWaveLoader.fetchShelfWaves(
             specs = specs,
             sessionSeed = catalogSessionSeed,
+            loopbackApi = loopbackApi,
+            surface = surface,
+            baseUrl = { status.value?.apiUrl },
             waveDelayMs = 180L,
             shuffleScopeSuffix = ":p0",
             canContinue = { !catalogShelvesBlockedByPrivacy() && !status.value?.apiUrl.isNullOrBlank() },
@@ -11475,7 +11397,7 @@ class AppModel(private val app: Application) {
             loadMoreBecauseYouWatchedShelf(shelfId)
             return
         }
-        loadMoreIntoCatalogShelfList(_homeCatalogShelves, shelfId)
+        loadMoreIntoCatalogShelfList(_homeCatalogShelves, shelfId, surface = "home")
     }
 
     fun loadMoreWatchCatalogShelf(type: String, shelfId: String) {
@@ -11483,24 +11405,28 @@ class AppModel(private val app: Application) {
             loadMoreBecauseYouWatchedShelf(shelfId)
             return
         }
-        val target = if (type.equals("series", ignoreCase = true)) _watchSeriesShelves else _watchMovieShelves
-        loadMoreIntoCatalogShelfList(target, shelfId)
+        val isSeries = type.equals("series", ignoreCase = true)
+        loadMoreIntoCatalogShelfList(if (isSeries) _watchSeriesShelves else _watchMovieShelves, shelfId, surface = if (isSeries) "series" else "movies")
     }
 
     fun loadMoreBecauseYouWatchedShelf(shelfId: String) {
         val watchedIds = BecauseYouWatchedLogic.watchedImdbIds(_recentWatches.value)
-        loadMoreIntoCatalogShelfList(_becauseYouWatchedShelves, shelfId, extraExcludedIds = watchedIds)
+        loadMoreIntoCatalogShelfList(_becauseYouWatchedShelves, shelfId, surface = "recommendations", extraExcludedIds = watchedIds)
     }
 
     private fun loadMoreIntoCatalogShelfList(
         flow: MutableStateFlow<List<CatalogShelf>>,
         shelfId: String,
+        surface: String = "",
         extraExcludedIds: Set<String> = emptySet(),
     ) = SharedShelfWaveLoader.loadMoreIntoShelfList(
         scope = scope,
         flow = flow,
         shelfId = shelfId,
         sessionSeed = catalogSessionSeed,
+        loopbackApi = loopbackApi,
+        surface = surface,
+        baseUrl = { status.value?.apiUrl },
         canLoad = { !catalogShelvesBlockedByPrivacy() && !status.value?.apiUrl.isNullOrBlank() },
         extraExcludedIds = extraExcludedIds,
         fetchPage = { shelf ->

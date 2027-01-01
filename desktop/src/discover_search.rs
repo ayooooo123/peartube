@@ -1,8 +1,6 @@
-//! Discover v2 (followed creators feed, topic browsing, Soulseek shelves, and
-//! local network channels), unified Search (library + sources + other relays),
-//! and Soulseek shelf browser.
-
 #![forbid(unsafe_code)]
+
+mod ranking;
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -39,15 +37,6 @@ use crate::theme::{
 };
 
 const CINEMA_TOPICS: &[&str] = &["Documentary", "Cinema", "Science", "History", "Tech"];
-
-fn looks_like_peartube_link_or_key(s: &str) -> bool {
-    let trimmed = s.trim();
-    if unwrap_peartube_add(trimmed).is_some() {
-        return false;
-    }
-    let is_key = trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit());
-    trimmed.to_ascii_lowercase().starts_with("peartube:") || is_key
-}
 
 fn looks_like_web_link(s: &str) -> Option<String> {
     let trimmed = s.trim();
@@ -216,7 +205,6 @@ impl PearTube {
                             .on_click(cx.listener(|this, _, window, cx| this.focus_search(window, cx))),
                     ),
             )
-            // LUMEN segmented pill switcher
             .child(
                 h_flex()
                     .items_center()
@@ -352,7 +340,6 @@ impl PearTube {
                         )),
                 )
             })
-            // Elevated glass typeahead suggestion dropdown
             .when(show_dropdown, |this| {
                 this.child(self.render_creator_suggestions_dropdown(suggestions, suggest_busy, cx))
             })
@@ -569,8 +556,6 @@ impl PearTube {
             )
     }
 
-    // ---- DiscoverTab::All compact Suggested Artists preview ----
-
     fn render_discover_music_preview_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let artists: Vec<SuggestedArtist> = self
             .discover_music
@@ -625,8 +610,6 @@ impl PearTube {
             })
     }
 
-    // ---- Spotify-Grade Listen & Artist Discovery Room (Instant Full-Song Streaming) ----
-
     pub(crate) fn render_music_mood_rail(
         &self,
         rail_id: &'static str,
@@ -664,37 +647,21 @@ impl PearTube {
         let data = self.discover_music.as_ref();
 
         let artists: Vec<SuggestedArtist> = data.map(|d| d.artists.clone()).unwrap_or_default();
-        let songs: Vec<SuggestedSong> = data.map(|d| d.songs.clone()).unwrap_or_default();
+        let songs = data.map(|d| d.songs.as_slice()).unwrap_or_default();
         let albums: Vec<SuggestedAlbum> = data.map(|d| d.albums.clone()).unwrap_or_default();
         let err_msg = data.and_then(|d| d.error.clone());
 
-        let quick_picks: Vec<SuggestedSong> = if artist_focus.is_none() {
-            songs.iter().take(6).cloned().collect()
-        } else {
-            Vec::new()
-        };
-
-        let first_song = songs.first().cloned();
-        let focus_art_url = artist_focus.as_ref().and_then(|name| {
-            artists
-                .iter()
-                .find(|a| a.name.eq_ignore_ascii_case(name))
-                .map(|a| a.art_url.clone())
-                .or_else(|| songs.first().map(|s| s.art_url.clone()))
+        let focus = artist_focus.as_ref().and_then(|name| {
+            artists.iter().find(|artist| artist.name.eq_ignore_ascii_case(name))
         });
-        let focus_genre = artist_focus.as_ref().and_then(|name| {
-            artists
-                .iter()
-                .find(|a| a.name.eq_ignore_ascii_case(name))
-                .map(|a| a.genre.clone())
-                .filter(|g| !g.is_empty())
-        });
+        let focus_art_url = focus.map(|a| a.art_url.as_str())
+            .or_else(|| songs.first().map(|s| s.art_url.as_str()));
+        let focus_genre = focus.map(|a| a.genre.as_str()).filter(|g| !g.is_empty());
 
         v_flex()
             .w_full()
             .pb_24()
             .gap_7()
-            // Top Spotify-style Search & Mood Chips Bar
             .child(
                 v_flex()
                     .gap_3()
@@ -724,7 +691,6 @@ impl PearTube {
                     )
                     .child(self.render_music_mood_rail("listen-mood-rail", "disc-mood", cx)),
             )
-            // Spotify-Style Full Artist Hero Page when exploring an artist!
             .when_some(artist_focus.clone(), |col, artist_name| {
                 let seed = sleeve_hash(&artist_name);
                 let hue = (seed % 360) as f32 / 360.0;
@@ -735,18 +701,18 @@ impl PearTube {
                 );
                 let portrait = circular_avatar_el(
                     136.,
-                    focus_art_url.as_deref().and_then(|u| self.discover_thumbs.get(u).cloned()),
+                    focus_art_url.and_then(|u| self.discover_thumbs.get(u).cloned()),
                     &artist_name,
                     None,
                     true,
                     true,
                 );
-                let play_song = first_song.clone();
+                let play_song = songs.first().cloned();
                 let search_artist = artist_name.clone();
                 let back_mood = self.discover_music_mood.clone();
                 let stats_line = format!(
                     "{}{}{}",
-                    focus_genre.clone().unwrap_or_else(|| "Artist".to_string()),
+                    focus_genre.unwrap_or("Artist"),
                     if !songs.is_empty() {
                         format!(" · {} popular tracks", songs.len())
                     } else {
@@ -884,15 +850,7 @@ impl PearTube {
                         .child(err),
                 )
             })
-            // Spotify Home Quick-Pick 2x3 Grid (instant full-song streaming!)
-            .when(!quick_picks.is_empty(), |col| {
-                let rows: Vec<Vec<(usize, SuggestedSong)>> = quick_picks
-                    .into_iter()
-                    .enumerate()
-                    .collect::<Vec<_>>()
-                    .chunks(3)
-                    .map(|c| c.to_vec())
-                    .collect();
+            .when(artist_focus.is_none() && !songs.is_empty(), |col| {
                 col.child(
                     v_flex()
                         .gap_3()
@@ -903,21 +861,19 @@ impl PearTube {
                                 .text_color(rgb(PEARL))
                                 .child("Quick Picks"),
                         )
-                        .children(rows.into_iter().map(|chunk| {
+                        .children(songs.chunks(3).take(2).enumerate().map(|(row, chunk)| {
                             h_flex()
                                 .w_full()
                                 .gap_3()
-                                .children(chunk.into_iter().map(|(idx, song)| {
-                                    self.render_spotify_quick_pick(idx, song, cx)
+                                .children(chunk.iter().enumerate().map(|(column, song)| {
+                                    self.render_spotify_quick_pick(row * 3 + column, song.clone(), cx)
                                 }))
                         })),
                 )
             })
-            // On Artist Focus: Popular Tracks lead right below the hero (Spotify layout!)
             .when(artist_focus.is_some() && !songs.is_empty(), |col| {
-                col.child(self.render_spotify_tracklist("Popular", &songs, cx))
+                col.child(self.render_spotify_tracklist("Popular", songs, cx))
             })
-            // Recommended / Artist Discography Albums (horizontal single-row rail!)
             .when(!albums.is_empty(), |col| {
                 let heading = if artist_focus.is_some() {
                     "Discography"
@@ -947,7 +903,6 @@ impl PearTube {
                         ),
                 )
             })
-            // On Home browse: Popular Artists horizontal circular rail
             .when(!artists.is_empty(), |col| {
                 let heading = if artist_focus.is_some() {
                     "Fans Also Like"
@@ -985,9 +940,8 @@ impl PearTube {
                         ),
                 )
             })
-            // On Home browse: Full Instant-Stream Tracklist below
             .when(artist_focus.is_none() && !songs.is_empty(), |col| {
-                col.child(self.render_spotify_tracklist("Instant Stream", &songs, cx))
+                col.child(self.render_spotify_tracklist("Instant Stream", songs, cx))
             })
     }
 
@@ -1231,7 +1185,6 @@ impl PearTube {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.stream_full_discover_song(stream_song.clone(), window, cx);
             }))
-            // Track index / live spinner
             .child(
                 div()
                     .flex_none()
@@ -1368,7 +1321,7 @@ impl PearTube {
     }
 
     pub(crate) fn render_discover_filters(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let creators = self.discover_creators.clone();
+        let creators = &self.discover_creators;
         let active_creator = self.discover_creator_filter.as_deref();
         let active_source = self.discover_source_filter.as_deref();
         let in_browse = self.discover_active_topic.is_some();
@@ -1430,7 +1383,7 @@ impl PearTube {
                                     }))
                                     .child("All")
                             })
-                            .children(creators.into_iter().enumerate().map(|(idx, creator)| {
+                            .children(creators.iter().enumerate().map(|(idx, creator)| {
                                 self.render_followed_creator_pill(idx, creator, active_creator, in_browse, cx)
                             })),
                     ),
@@ -1456,7 +1409,7 @@ impl PearTube {
     fn render_followed_creator_pill(
         &self,
         idx: usize,
-        creator: DiscoverCreator,
+        creator: &DiscoverCreator,
         active_creator: Option<&str>,
         in_browse: bool,
         cx: &mut Context<Self>,
@@ -1586,49 +1539,36 @@ impl PearTube {
             },
         };
 
-        let (items, errors, suggested_creators): (Vec<DiscoverItem>, Vec<DiscoverFeedError>, Vec<DiscoverCreator>) =
+        let (items, errors, creators): (&[DiscoverItem], &[DiscoverFeedError], &[DiscoverCreator]) =
             if in_browse {
-                match &self.discover_browse {
-                    Some(b) => {
-                        let filtered = b
-                            .items
-                            .iter()
-                            .filter(|i| src_filter.is_none_or(|s| i.source.eq_ignore_ascii_case(s)))
-                            .filter(|i| !video_only || !i.audio_only)
-                            .cloned()
-                            .collect();
-                        let creators = b
-                            .creators
-                            .iter()
-                            .filter(|c| src_filter.is_none_or(|s| c.source.eq_ignore_ascii_case(s)))
-                            .cloned()
-                            .collect();
-                        (filtered, b.errors.clone(), creators)
-                    }
-                    None => (Vec::new(), Vec::new(), Vec::new()),
-                }
+                self.discover_browse.as_ref()
+                    .map(|b| (b.items.as_slice(), b.errors.as_slice(), b.creators.as_slice()))
+                    .unwrap_or_default()
             } else {
-                match &self.discover_feed {
-                    Some(f) => {
-                        let filtered = f
-                            .items
-                            .iter()
-                            .filter(|i| !video_only || !i.audio_only)
-                            .cloned()
-                            .collect();
-                        (filtered, f.errors.clone(), Vec::new())
-                    }
-                    None => (Vec::new(), Vec::new(), Vec::new()),
-                }
+                self.discover_feed.as_ref()
+                    .map(|f| (f.items.as_slice(), f.errors.as_slice(), &[][..]))
+                    .unwrap_or_default()
             };
+        let matches_source = |source: &str| {
+            !in_browse || src_filter.is_none_or(|s| source.eq_ignore_ascii_case(s))
+        };
+        let mut items = items.iter()
+            .filter(|item| matches_source(&item.source) && (!video_only || !item.audio_only))
+            .peekable();
+        let has_items = items.peek().is_some();
+        let suggested_creators: Vec<_> = creators.iter()
+            .filter(|creator| matches_source(&creator.source))
+            .take(12)
+            .cloned()
+            .collect();
 
-        let empty_msg: Option<&'static str> = if loading && items.is_empty() {
+        let empty_msg: Option<&'static str> = if loading && !has_items {
             Some(if in_browse {
                 "Browsing YouTube, SoundCloud, Rumble, Odysee, and PeerTube…"
             } else {
                 "Loading your creator feed…"
             })
-        } else if !loading && items.is_empty() {
+        } else if !has_items {
             if in_browse {
                 Some("No items found for this topic and source filter.")
             } else if self.discover_creators.is_empty() {
@@ -1644,7 +1584,7 @@ impl PearTube {
             .gap_4()
             .child(div().text_lg().font_weight(FontWeight::BOLD).child(heading))
             .when(!errors.is_empty(), |this| {
-                this.child(self.render_discover_errors(&errors))
+                this.child(self.render_discover_errors(errors))
             })
             .when(in_browse && !suggested_creators.is_empty(), |this| {
                 this.child(self.render_suggested_creators_strip(suggested_creators, cx))
@@ -1660,13 +1600,13 @@ impl PearTube {
                         .child(msg),
                 )
             })
-            .when(!items.is_empty(), |this| {
+            .when(has_items, |this| {
                 this.child(
                     h_flex()
                         .gap_4()
                         .flex_wrap()
                         .items_stretch()
-                        .children(items.into_iter().enumerate().map(|(idx, item)| {
+                        .children(items.enumerate().map(|(idx, item)| {
                             self.render_discover_card(idx, item, in_browse, cx)
                         })),
                 )
@@ -1713,7 +1653,7 @@ impl PearTube {
                 h_flex()
                     .gap_3()
                     .flex_wrap()
-                    .children(creators.into_iter().take(12).enumerate().map(|(idx, creator)| {
+                    .children(creators.into_iter().enumerate().map(|(idx, creator)| {
                         self.render_suggested_creator_card(idx, creator, cx)
                     })),
             )
@@ -1801,16 +1741,14 @@ impl PearTube {
     fn render_discover_card(
         &self,
         idx: usize,
-        item: DiscoverItem,
+        item: &DiscoverItem,
         is_browse: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let status = self.discover_item_status(&item);
+        let status = self.discover_item_status(item);
         let can_follow_creator = is_browse && !item.creator_url.is_empty();
         let creator_followed = can_follow_creator
             && self.is_discover_creator_followed(&item.source, &item.creator_url, &item.creator_name);
-        let follow_req = DiscoverFollowRequest::from_item(&item);
-        let add_audio_item = item.clone();
         let show_audio_btn = !item.audio_only && status == DiscoverItemStatus::Available;
         let (card_width, thumb_height) = (452.0_f32, 184.0_f32);
         let (thumb_url, thumb_src) = (item.url.clone(), Some(item.source.clone()));
@@ -1830,7 +1768,7 @@ impl PearTube {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_external_video(thumb_url.clone(), thumb_src.clone(), false, window, cx);
                     }))
-                    .child(self.render_discover_item_thumb(&item, card_width, thumb_height, CARD_ELEVATED, Some("Clip"), false)),
+                    .child(self.render_discover_item_thumb(item, card_width, thumb_height, CARD_ELEVATED, Some("Clip"), false)),
             )
             .child(
                 v_flex()
@@ -1841,8 +1779,9 @@ impl PearTube {
                             .justify_between()
                             .items_center()
                             .gap_2()
-                            .child(self.render_discover_creator_link(format!("disc-card-creator-{idx}"), &item, true, false, cx).flex_1().min_w_0())
+                            .child(self.render_discover_creator_link(format!("disc-card-creator-{idx}"), item, true, false, cx).flex_1().min_w_0())
                             .when(can_follow_creator, |row| {
+                                let follow_req = DiscoverFollowRequest::from_item(item);
                                 row.child(
                                     Button::new(SharedString::from(format!("disc-card-follow-{idx}")))
                                         .ghost().small().disabled(creator_followed || self.discover_follow_busy)
@@ -1876,9 +1815,10 @@ impl PearTube {
                                     })),
                             )
                             .child(self.render_discover_save_button(
-                                format!("disc-add-{idx}"), &item, Some(Lucide::Plus), "Add to PearTube", "Adding…", false, cx,
+                                format!("disc-add-{idx}"), item, Some(Lucide::Plus), "Add to PearTube", "Adding…", false, cx,
                             ))
                             .when(show_audio_btn, |row| {
+                                let add_audio_item = item.clone();
                                 row.child(
                                     Button::new(SharedString::from(format!("disc-add-audio-{idx}")))
                                         .ghost().small().icon(Icon::new(Lucide::Volume2)).label("Audio")
@@ -2006,11 +1946,11 @@ impl PearTube {
         }
 
         let web_link = looks_like_web_link(trimmed);
-        let is_pt_link = looks_like_peartube_link_or_key(trimmed);
+        let is_pt_link = web_link.is_none()
+            && (trimmed.get(.."peartube:".len()).is_some_and(|head| head.eq_ignore_ascii_case("peartube:"))
+                || (trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())));
         let is_any_link = web_link.is_some() || is_pt_link;
 
-        // If pre-flight spell correction rewrote the submitted query, evaluate results against
-        // the corrected query while offering a one-click "Search instead for <raw>" escape hatch.
         let corrected_from = self
             .search_corrected_from
             .as_deref()
@@ -2021,16 +1961,27 @@ impl PearTube {
         } else {
             trimmed
         };
-        let ask_query = effective.to_string();
-
-        // Collect ranked matches across Library, Movies & TV Catalog, Creators, and Videos
         let (matched_albums, matched_tracks, matched_ms, matched_clips) =
             self.rank_library_matches(effective);
+        let mut col = column()
+            .pt(px(62.))
+            .pb_24()
+            .gap_5()
+            .child(self.render_find_search_bar())
+            .child(self.render_search_link_cards(web_link, is_pt_link, trimmed, cx));
+
+        if is_any_link {
+            return col
+                .child(self.render_search_library_ranked(
+                    trimmed, &matched_albums, &matched_tracks, &matched_ms, &matched_clips, cx,
+                ))
+                .into_any_element();
+        }
         let ranked_catalog = self.rank_catalog_matches(effective);
         let ranked_creators = self.rank_search_creators(effective);
         let ranked_videos = self.rank_search_videos(effective);
 
-        let did_you_mean = if is_any_link || corrected_from.is_some() {
+        let did_you_mean = if corrected_from.is_some() {
             None
         } else {
             let mut pool: Vec<String> = Vec::with_capacity(56);
@@ -2046,7 +1997,7 @@ impl PearTube {
             for c in ranked_catalog.iter().take(10) {
                 pool.push(c.0.title.clone());
             }
-            for (cr, _) in ranked_creators.iter().take(8) {
+            for (cr, _, _) in ranked_creators.iter().take(8) {
                 if !cr.name.is_empty() {
                     pool.push(cr.name.clone());
                 }
@@ -2059,7 +2010,7 @@ impl PearTube {
             crate::search_rank::did_you_mean(effective, &pool)
         };
 
-        let top_result = if is_any_link {
+        let top_result = if !matches!(self.search_tab, DesktopSearchTab::All) {
             None
         } else {
             self.select_desktop_top_result(
@@ -2077,7 +2028,6 @@ impl PearTube {
         let creator_count = ranked_creators.len();
         let vid_count = ranked_videos.len();
 
-        // Score primary sections so the strongest matching category leads on Desktop too
         let intent = crate::search_rank::detect_query_intent(effective);
         let lib_score = matched_ms
             .first()
@@ -2103,7 +2053,7 @@ impl PearTube {
             );
         let cat_score = ranked_catalog.first().map(|(_, s)| *s).unwrap_or(0.0)
             + if intent == crate::search_rank::QueryIntent::MovieOrTv { 18.0 } else { 0.0 };
-        let creator_score = ranked_creators.first().map(|(_, s)| *s).unwrap_or(0.0);
+        let creator_score = ranked_creators.first().map(|(_, s, _)| *s).unwrap_or(0.0);
         let vid_score = ranked_videos.first().map(|(_, s)| *s).unwrap_or(0.0);
 
         let mut section_order: [(&'static str, f64); 4] = [
@@ -2114,37 +2064,12 @@ impl PearTube {
         ];
         section_order.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-        let ranked_creator_items: Vec<DiscoverCreator> = ranked_creators.into_iter().map(|(c, _)| c).collect();
-        let ranked_vid_items: Vec<DiscoverItem> = ranked_videos.into_iter().map(|(v, _)| v).collect();
-
-        let mut col = column()
-            .pt(px(62.))
-            .pb_24()
-            .gap_5()
-            .child(self.render_find_search_bar())
-            .child(self.render_search_link_cards(web_link, is_pt_link, trimmed, cx));
-
-        if is_any_link {
-            return col
-                .child(self.render_search_library_ranked(
-                    trimmed,
-                    &matched_albums,
-                    &matched_tracks,
-                    &matched_ms,
-                    &matched_clips,
-                    cx,
-                ))
-                .into_any_element();
-        }
-
-        // Calm 1-line spell-correction notice when auto-corrected
         if let Some(orig) = corrected_from {
             col = col.child(self.render_search_corrected_banner(effective.to_string(), orig, cx));
         } else if let Some(suggestion) = did_you_mean {
             col = col.child(self.render_search_did_you_mean(suggestion, cx));
         }
 
-        // Clean human category tabs (hiding raw P2P / Soulseek / Relay plumbing behind "Explore more")
         col = col.child(self.render_search_tab_bar(cat_count, vid_count, creator_count, lib_count, cx));
 
         match self.search_tab {
@@ -2156,9 +2081,9 @@ impl PearTube {
                 for (kind, _) in section_order {
                     match kind {
                         "creators" => {
-                            if !ranked_creator_items.is_empty() {
+                            if !ranked_creators.is_empty() {
                                 col = col.child(self.render_search_creators_section(
-                                    &ranked_creator_items,
+                                    &ranked_creators,
                                     4,
                                     true,
                                     cx,
@@ -2171,9 +2096,9 @@ impl PearTube {
                             }
                         }
                         "videos" => {
-                            if !ranked_vid_items.is_empty() {
+                            if !ranked_videos.is_empty() {
                                 col = col.child(self.render_search_top_videos_section(
-                                    &ranked_vid_items,
+                                    &ranked_videos,
                                     4,
                                     true,
                                     cx,
@@ -2196,21 +2121,19 @@ impl PearTube {
                     }
                 }
 
-                // Live Music results (Songs + Artists) right inside unified Search!
                 if let Some(music_sec) = self.render_search_music_section(cx) {
                     col = col.child(music_sec);
                 }
 
-                // Quiet footer row for power-user exploration (Streams, Soulseek & P2P relays)
                 col = col.child(self.render_search_explore_more_row(cx));
             }
             DesktopSearchTab::MoviesTv => {
                 col = col.child(self.render_catalog_search_section(effective, cx));
             }
             DesktopSearchTab::Videos => {
-                if !ranked_vid_items.is_empty() {
+                if !ranked_videos.is_empty() {
                     col = col.child(self.render_search_top_videos_section(
-                        &ranked_vid_items,
+                        &ranked_videos,
                         16,
                         false,
                         cx,
@@ -2224,9 +2147,9 @@ impl PearTube {
                 }
             }
             DesktopSearchTab::Creators => {
-                if !ranked_creator_items.is_empty() {
+                if !ranked_creators.is_empty() {
                     col = col.child(self.render_search_creators_section(
-                        &ranked_creator_items,
+                        &ranked_creators,
                         24,
                         false,
                         cx,
@@ -2250,6 +2173,7 @@ impl PearTube {
                 ));
             }
             DesktopSearchTab::More => {
+                let ask_query = effective.to_string();
                 col = col
                     .child(
                         h_flex()
@@ -2625,171 +2549,6 @@ impl PearTube {
         )
     }
 
-    pub(crate) fn rank_catalog_matches(&self, trimmed: &str) -> Vec<(&crate::external_api::CatalogBrowseItem, f64)> {
-        let cat = &self.external_catalog;
-        if !cat.search_query.eq_ignore_ascii_case(trimmed) {
-            return Vec::new();
-        }
-        let mut scored: Vec<(&crate::external_api::CatalogBrowseItem, f64)> = cat
-            .search_movies
-            .iter()
-            .chain(cat.search_series.iter())
-            .enumerate()
-            .map(|(idx, item)| {
-                let yr = item.year.map(|y| y.to_string()).unwrap_or_default();
-                let rel = crate::search_rank::text_relevance(trimmed, &item.title, &yr);
-                let base_rel = if rel > 0.0 {
-                    rel
-                } else {
-                    (30.0 - (idx as f64) * 2.0).max(14.0)
-                };
-                let pop = crate::search_rank::catalog_popularity_bonus(
-                    (!item.rating.is_empty()).then_some(item.rating.as_str()),
-                    !item.poster.is_empty(),
-                    !item.backdrop.is_empty(),
-                    item.year,
-                    item.in_library,
-                    item.saved_locally,
-                );
-                (item, base_rel + pop - (idx as f64) * 0.45)
-            })
-            .collect();
-        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-        scored
-    }
-
-    fn rank_search_creators(&self, trimmed: &str) -> Vec<(DiscoverCreator, f64)> {
-        if !self.search_video_browse_query.eq_ignore_ascii_case(trimmed) {
-            return Vec::new();
-        }
-        let Some(browse) = self.search_video_browse.as_ref() else {
-            return Vec::new();
-        };
-        let mut scored: Vec<(DiscoverCreator, f64)> = browse
-            .creators
-            .iter()
-            .enumerate()
-            .map(|(idx, c)| {
-                let clean_handle = c.handle.trim_start_matches('@');
-                let rel = crate::search_rank::text_relevance(trimmed, c.display_name(), clean_handle)
-                    .max(crate::search_rank::text_relevance(trimmed, clean_handle, c.display_name()));
-                let base_rel = if rel > 0.0 {
-                    rel
-                } else {
-                    (28.0 - (idx as f64) * 2.0).max(12.0)
-                };
-                let followed = c.followed.unwrap_or(false)
-                    || self.discover_creators.iter().any(|fc| {
-                        fc.id == c.id
-                            || (!fc.url.is_empty() && fc.url.eq_ignore_ascii_case(&c.url))
-                    });
-                let bonus = crate::search_rank::creator_popularity_bonus(
-                    trimmed,
-                    c.display_name(),
-                    &c.handle,
-                    c.subscriber_text.as_deref().unwrap_or(""),
-                    c.verified,
-                    !c.avatar.is_empty(),
-                    followed,
-                );
-                (c.clone(), base_rel + bonus - (idx as f64) * 0.35)
-            })
-            .collect();
-        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-        scored
-    }
-
-    fn rank_search_videos(&self, trimmed: &str) -> Vec<(DiscoverItem, f64)> {
-        if !self.search_video_browse_query.eq_ignore_ascii_case(trimmed) {
-            return Vec::new();
-        }
-        let Some(browse) = self.search_video_browse.as_ref() else {
-            return Vec::new();
-        };
-        let mut scored: Vec<(DiscoverItem, f64)> = browse
-            .items
-            .iter()
-            .enumerate()
-            .map(|(idx, item)| {
-                let rel = crate::search_rank::text_relevance(trimmed, &item.title, &item.creator_name);
-                let base_rel = if rel > 0.0 {
-                    rel
-                } else {
-                    (32.0 - (idx as f64) * 1.5).max(16.0)
-                };
-                let mut bonus = crate::search_rank::soundtrack_penalty(
-                    trimmed,
-                    &item.title,
-                    &item.creator_name,
-                );
-                if !item.thumbnail.is_empty() {
-                    bonus += 4.0;
-                }
-                if item.duration.unwrap_or(0) >= 60 {
-                    bonus += 3.0;
-                }
-                if item.in_library {
-                    bonus += 8.0;
-                }
-                (item.clone(), base_rel + bonus - (idx as f64) * 0.35)
-            })
-            .collect();
-        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-        scored
-    }
-
-    fn select_desktop_top_result(
-        &self,
-        trimmed: &str,
-        matched_ms: &[&VideoTile],
-        matched_albums: &[&AlbumTile],
-        ranked_catalog: &[(&crate::external_api::CatalogBrowseItem, f64)],
-        ranked_creators: &[(DiscoverCreator, f64)],
-        ranked_videos: &[(DiscoverItem, f64)],
-    ) -> Option<DesktopTopResult> {
-        let mut best: Option<(f64, DesktopTopResult)> = None;
-        let mut consider = |score: f64, cand: DesktopTopResult| {
-            if best.as_ref().is_none_or(|(s, _)| score > *s) {
-                best = Some((score, cand));
-            }
-        };
-
-        if let Some(tile) = matched_ms.first() {
-            let rel = crate::search_rank::text_relevance(trimmed, &tile.title, "");
-            if rel >= 45.0 {
-                consider(rel + 18.0, DesktopTopResult::LibraryVideo((*tile).clone()));
-            }
-        }
-        if let Some(alb) = matched_albums.first() {
-            let rel = crate::search_rank::text_relevance(trimmed, &alb.album, &alb.artist);
-            if rel >= 45.0 {
-                consider(rel + 16.0, DesktopTopResult::LibraryAlbum((*alb).clone()));
-            }
-        }
-        if let Some((cat, score)) = ranked_catalog.first() {
-            let yr = cat.year.map(|y| y.to_string()).unwrap_or_default();
-            let rel = crate::search_rank::text_relevance(trimmed, &cat.title, &yr);
-            if rel >= 40.0 {
-                consider(*score, DesktopTopResult::Catalog((*cat).clone()));
-            }
-        }
-        if let Some((creator, score)) = ranked_creators.first() {
-            let clean_handle = creator.handle.trim_start_matches('@');
-            let rel = crate::search_rank::text_relevance(trimmed, creator.display_name(), clean_handle)
-                .max(crate::search_rank::text_relevance(trimmed, clean_handle, creator.display_name()));
-            if rel >= 45.0 {
-                consider(*score, DesktopTopResult::Creator(creator.clone()));
-            }
-        }
-        if let Some((vid, score)) = ranked_videos.first() {
-            let rel = crate::search_rank::text_relevance(trimmed, &vid.title, &vid.creator_name);
-            if rel >= 45.0 {
-                consider(*score, DesktopTopResult::Video(vid.clone()));
-            }
-        }
-        best.map(|(_, r)| r)
-    }
-
     fn render_search_did_you_mean(&self, suggestion: String, cx: &mut Context<Self>) -> impl IntoElement {
         let apply_q = suggestion.clone();
         h_flex()
@@ -2989,7 +2748,7 @@ impl PearTube {
 
     fn render_search_creators_section(
         &self,
-        creators: &[DiscoverCreator],
+        creators: &[(&DiscoverCreator, f64, bool)],
         limit: usize,
         show_see_all: bool,
         cx: &mut Context<Self>,
@@ -3025,16 +2784,11 @@ impl PearTube {
             .child(
                 v_flex()
                     .gap_2()
-                    .children(creators.iter().take(limit).enumerate().map(|(idx, c)| {
+                    .children(creators.iter().take(limit).enumerate().map(|(idx, &(c, _, is_followed))| {
                         let open_src = c.source.clone();
                         let open_url = c.url.clone();
                         let open_name = c.display_name().to_string();
                         let open_cid = (!c.id.is_empty()).then(|| c.id.clone());
-                        let is_followed = c.followed.unwrap_or(false)
-                            || self.discover_creators.iter().any(|fc| {
-                                fc.id == c.id
-                                    || (!fc.url.is_empty() && fc.url.eq_ignore_ascii_case(&c.url))
-                            });
                         let follow_req = DiscoverFollowRequest {
                             url: c.url.clone(),
                             source: Some(c.source.clone()),
@@ -3110,7 +2864,7 @@ impl PearTube {
 
     fn render_search_top_videos_section(
         &self,
-        rows: &[DiscoverItem],
+        rows: &[(&DiscoverItem, f64)],
         limit: usize,
         show_see_all: bool,
         cx: &mut Context<Self>,
@@ -3143,7 +2897,7 @@ impl PearTube {
                         )
                     }),
             )
-            .child(self.render_odysee_peertube_results(rows.iter().take(limit).cloned().collect(), cx))
+            .child(self.render_odysee_peertube_results(rows.iter().take(limit).map(|&(item, _)| item), cx))
     }
 
     fn render_find_search_bar(&self) -> impl IntoElement {
@@ -3588,7 +3342,7 @@ impl PearTube {
         let s = &self.source_search;
         let asked = s.query == typed;
         let result = if asked { s.result.as_ref() } else { None };
-        let ask_both = ask_query.clone();
+        let ask_both = ask_query;
 
         let soulseek_groups = result
             .filter(|_| s.enabled.contains("soulseek"))
@@ -3607,14 +3361,10 @@ impl PearTube {
             .map(|r| r.rumble.clone())
             .unwrap_or_default();
         let browse_matched = self.search_video_browse_query == typed;
-        let odysee_peertube_rows: Vec<DiscoverItem> = if browse_matched {
-            self.search_video_browse
-                .as_ref()
-                .map(|b| b.items.clone())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let odysee_peertube_rows = self.search_video_browse.as_ref()
+            .filter(|_| browse_matched)
+            .map(|browse| browse.items.as_slice())
+            .unwrap_or_default();
         let source_errors: Vec<(String, String)> = result
             .map(|r| {
                 ALL_SOURCES
@@ -3778,7 +3528,7 @@ impl PearTube {
             .children(soulseek_groups.into_iter().take(20).enumerate().map(|(idx, grp)| {
                 let peer_save = grp.peer.clone();
                 let peer_browse = grp.peer.clone();
-                let files = grp.files.clone();
+                let files = grp.files;
                 let save_title = grp.title.clone();
                 let (btn_label, btn_disabled) =
                     soulseek_save_button_state(self.matching_soulseek_job(&grp.peer, &grp.title));
@@ -3792,7 +3542,7 @@ impl PearTube {
                 let meta = format!(
                     "{} · {} · {} · {} · {readiness}",
                     grp.peer,
-                    plural(grp.files.len(), "track", "tracks"),
+                    plural(files.len(), "track", "tracks"),
                     format_bytes(grp.total_size),
                     grp.format_label
                 );
@@ -4036,7 +3786,11 @@ impl PearTube {
             }))
     }
 
-    fn render_odysee_peertube_results(&self, rows: Vec<DiscoverItem>, cx: &mut Context<Self>) -> Div {
+    fn render_odysee_peertube_results<'a>(
+        &self,
+        rows: impl IntoIterator<Item = &'a DiscoverItem>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         v_flex()
             .gap_2()
             .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(DIM)).child("VIDEOS"))
@@ -4046,10 +3800,10 @@ impl PearTube {
                 let ch_id = (!item.creator_id.trim().is_empty()).then(|| item.creator_id.clone());
                 let creator = (!item.creator_name.trim().is_empty()).then(|| (item.creator_name.clone(), ch_url, ch_id));
                 let save_btn = self
-                    .render_discover_save_button(format!("op-save-{idx}"), &item, None, "Save", "Saving…", false, cx)
+                    .render_discover_save_button(format!("op-save-{idx}"), item, None, "Save", "Saving…", false, cx)
                     .into_any_element();
                 self.render_external_video_source_row(
-                    format!("op-row-{idx}-{}", item.id), "op", idx, item.title, item.url, item.source,
+                    format!("op-row-{idx}-{}", item.id), "op", idx, item.title.clone(), item.url.clone(), item.source.clone(),
                     Some(src_label), creator, item.duration.filter(|&d| d > 0).map(format_duration), vec![save_btn], cx,
                 )
             }))
@@ -4111,7 +3865,6 @@ impl PearTube {
             })
     }
 
-    /// Soulseek peer shelf browser (`DetailView::Shelf(peer)`).
     pub fn render_shelf_detail(&self, peer: &str, cx: &mut Context<Self>) -> impl IntoElement {
         let state = &self.shelf;
         let matching = state.peer == peer;

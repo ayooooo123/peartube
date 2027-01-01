@@ -1,8 +1,9 @@
-//! Loopback HTTP/1.1 JSON client for the peer's own local API (`status.api_url`),
-//! URL extraction (`peartube://add?url=…`, `peartube://…`, 64-hex keys, `http(s)://…`),
-//! typed source-search/acquisition/shelf/settings models, and visited-shelf persistence.
-
 #![forbid(unsafe_code)]
+
+mod http;
+
+use http::parse_json_response;
+pub use http::{HttpResponse, decode_chunked, parse_http_response};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
@@ -23,7 +24,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const LONG_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// All four supported source providers in display order.
 pub const ALL_SOURCES: &[(&str, &str)] = &[
     ("soulseek", "Soulseek"),
     ("youtube", "YouTube"),
@@ -31,7 +31,6 @@ pub const ALL_SOURCES: &[(&str, &str)] = &[
     ("rumble", "Rumble"),
 ];
 
-/// Supported creator-discovery sources in display order.
 pub const DISCOVER_SOURCES: &[(&str, &str)] = &[
     ("youtube", "YouTube"),
     ("soundcloud", "SoundCloud"),
@@ -40,7 +39,6 @@ pub const DISCOVER_SOURCES: &[(&str, &str)] = &[
     ("peertube", "PeerTube"),
 ];
 
-/// Preset topic chips shown in Discover v2.
 pub const DISCOVER_TOPICS: &[&str] = &[
     "Music",
     "Tech",
@@ -50,7 +48,6 @@ pub const DISCOVER_TOPICS: &[&str] = &[
     "Documentary",
 ];
 
-/// Mood chips shown in Discover -> Music.
 pub const MUSIC_DISCOVER_MOODS: &[(&str, &str)] = &[
     ("featured", "Essential"),
     ("jazz", "Jazz"),
@@ -102,19 +99,10 @@ fn resolve_relative_art_url(client: &ApiClient, url: &mut String) {
     }
 }
 
-/// Client talking to the local peer engine over HRPC (`local_ipc`) or an explicit
-/// HTTP base URL (`new`, used by mock-server tests and remote relays).
 #[derive(Clone, Debug)]
 pub struct ApiClient {
     base_url: String,
     use_ipc: bool,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct HttpResponse {
-    pub status: u16,
-    pub body: Vec<u8>,
-    pub location: Option<String>,
 }
 
 impl ApiClient {
@@ -126,9 +114,6 @@ impl ApiClient {
         }
     }
 
-    /// Creates a local peer API client that routes `/v1/*` JSON commands, streaming
-    /// source search, and binary artwork/thumbnails directly over `Worker` HRPC
-    /// instead of opening loopback TCP sockets.
     pub fn local_ipc(base_url: impl Into<String>) -> Self {
         let trimmed = base_url.into().trim_end_matches('/').to_string();
         ApiClient {
@@ -137,7 +122,6 @@ impl ApiClient {
         }
     }
 
-    /// Resolves a relative API path (such as `/v1/external/stream/<token>`) against `base_url`.
     pub fn resolve_api_url(&self, path: &str) -> String {
         self.resolve_local_art_url(path)
     }
@@ -302,10 +286,7 @@ impl ApiClient {
         }
     }
 
-    /// Fetches raw bytes from the local loopback API, returning `Ok(Err(location))`
-    /// when the server answers with an HTTP redirect (`301`/`302`/`303`/`307`/`308`)
-    /// so artwork callers (`/v1/poster/...`, `/v1/backdrop/...`) can follow it under
-    /// the active clearnet/P2P-only policy.
+    // Return redirects to the caller so it can enforce the clearnet policy.
     fn get_bytes_or_redirect(&self, path: &str) -> Result<Result<Vec<u8>, String>, String> {
         let resp = self.request_raw("GET", path, None, DEFAULT_TIMEOUT, "*/*")?;
         if (200..300).contains(&resp.status) {
@@ -381,8 +362,6 @@ impl ApiClient {
         self.get_optional_json_timeout(path, label, DEFAULT_TIMEOUT)
     }
 
-    // ---- P2P Metadata & Artwork endpoints (/v1/meta/*, /v1/art/*) ----
-
     fn meta_card_with_timeout(&self, id: &str, timeout: Duration) -> Result<Option<MetaCard>, String> {
         let clean = id.trim();
         if clean.is_empty() {
@@ -396,8 +375,6 @@ impl ApiClient {
         self.meta_card_with_timeout(id, DEFAULT_TIMEOUT)
     }
 
-    /// Low-latency P2P metadata lookup (250 ms cap) for poster prefetching so local disk cache
-    /// and LAN peers answer immediately without ever stalling clearnet fallback on slow WAN peers.
     pub fn meta_card_fast(&self, id: &str) -> Result<Option<MetaCard>, String> {
         self.meta_card_with_timeout(id, Duration::from_millis(250))
     }
@@ -493,8 +470,6 @@ impl ApiClient {
         }
         self.post_json("/v1/meta/sources", &Value::Object(map), DEFAULT_TIMEOUT, "meta toggles reply")
     }
-
-    // ---- High-level typed endpoints ----
 
     pub fn identify(&self, url: &str) -> Result<IdentifyResult, String> {
         let val = self.post("/v1/identify", &json!({ "url": url }), LONG_TIMEOUT)?;
@@ -686,8 +661,6 @@ impl ApiClient {
         let val = self.put("/v1/settings", patch)?;
         Ok(RelaySettings::from_value(&val))
     }
-
-    // ---- Discover v2 endpoints ----
 
     pub fn follow_discover_creator(&self, req: &DiscoverFollowRequest) -> Result<DiscoverFollowResponse, String> {
         let mut map = serde_json::Map::new();
@@ -940,120 +913,16 @@ fn try_fetch_art_hrpc(raw_path: &str) -> Option<Result<Vec<u8>, String>> {
     })
 }
 
-// ---- HTTP/1.1 wire parser (pure, unit-tested) ----
-
-pub fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, String> {
-    let header_end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "Incomplete HTTP response headers".to_string())?;
-    let header_bytes = &raw[..header_end];
-    let body_raw = &raw[header_end + 4..];
-
-    let header_str = std::str::from_utf8(header_bytes).map_err(|_| "Non-UTF-8 HTTP headers".to_string())?;
-    let mut lines = header_str.split("\r\n");
-    let status_line = lines.next().ok_or_else(|| "Missing HTTP status line".to_string())?;
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| format!("Invalid HTTP status line: {status_line}"))?;
-
-    let mut content_length: Option<usize> = None;
-    let mut chunked = false;
-    let mut location: Option<String> = None;
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            let key = name.trim().to_ascii_lowercase();
-            let val = value.trim();
-            if key == "content-length" {
-                content_length = val.parse::<usize>().ok();
-            } else if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
-                chunked = true;
-            } else if key == "location" && !val.is_empty() {
-                location = Some(val.to_string());
-            }
-        }
-    }
-
-    let body = if chunked {
-        decode_chunked(body_raw)?
-    } else if let Some(len) = content_length {
-        if body_raw.len() < len {
-            return Err(format!(
-                "Truncated HTTP body: expected {len} bytes, got {}",
-                body_raw.len()
-            ));
-        }
-        body_raw[..len].to_vec()
-    } else {
-        body_raw.to_vec()
-    };
-
-    Ok(HttpResponse { status, body, location })
-}
-
-pub fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    loop {
-        let crlf = data
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .ok_or_else(|| "Malformed chunked HTTP response: missing chunk size line".to_string())?;
-        let size_line = std::str::from_utf8(&data[..crlf])
-            .map_err(|_| "Invalid UTF-8 in chunk size".to_string())?;
-        let hex_part = size_line.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(hex_part, 16)
-            .map_err(|_| format!("Invalid chunk size: {hex_part}"))?;
-        data = &data[crlf + 2..];
-        if size == 0 {
-            break;
-        }
-        if data.len() < size + 2 {
-            return Err("Truncated chunked HTTP response".to_string());
-        }
-        out.extend_from_slice(&data[..size]);
-        if &data[size..size + 2] != b"\r\n" {
-            return Err("Malformed chunk terminator".to_string());
-        }
-        data = &data[size + 2..];
-    }
-    Ok(out)
-}
-
-fn parse_json_response(resp: &HttpResponse) -> Result<Value, String> {
-    if (200..300).contains(&resp.status) {
-        if resp.status == 204 || resp.body.is_empty() {
-            return Ok(Value::Null);
-        }
-        serde_json::from_slice(&resp.body).map_err(|e| format!("Invalid JSON from local API: {e}"))
-    } else {
-        if let Ok(val) = serde_json::from_slice::<Value>(&resp.body) {
-            if let Some(msg) = val.get("error").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                return Err(msg.to_string());
-            }
-            if let Some(msg) = val.get("message").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                return Err(msg.to_string());
-            }
-        }
-        let snippet = String::from_utf8_lossy(&resp.body).trim().chars().take(180).collect::<String>();
-        if snippet.is_empty() {
-            Err(format!("Local API returned HTTP {}", resp.status))
-        } else {
-            Err(format!("Local API returned HTTP {}: {snippet}", resp.status))
-        }
-    }
-}
-
-// ---- URL extraction & percent decoding ----
-
 pub fn percent_encode_component(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(input.len());
     for &b in input.as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 15) as usize] as char);
         }
     }
     out
@@ -1078,7 +947,7 @@ pub fn percent_decode(input: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -1094,16 +963,18 @@ fn strip_trailing_url_punct(s: &str) -> &str {
     s.trim_end_matches([')', ']', '>', ',', '.', ';', '"', '\''])
 }
 
-pub fn is_web_url(s: &str) -> bool {
-    let lower = s.trim().to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://")
+fn starts_with_ascii_case(s: &str, prefix: &str) -> bool {
+    s.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
-/// If `input` is a `peartube://add?url=<encoded>` deep link, returns the decoded target URL.
+pub fn is_web_url(s: &str) -> bool {
+    let s = s.trim();
+    starts_with_ascii_case(s, "http://") || starts_with_ascii_case(s, "https://")
+}
+
 pub fn unwrap_peartube_add(input: &str) -> Option<String> {
     let trimmed = input.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if !lower.starts_with("peartube://add") {
+    if !starts_with_ascii_case(trimmed, "peartube://add") {
         return None;
     }
     let query = trimmed.split_once('?')?.1;
@@ -1134,7 +1005,7 @@ pub fn extract_shared_url(input: &str) -> Option<String> {
     if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Some(trimmed.to_ascii_lowercase());
     }
-    if trimmed.to_ascii_lowercase().starts_with("peartube://") {
+    if starts_with_ascii_case(trimmed, "peartube://") {
         return Some(trimmed.to_string());
     }
     if is_web_url(trimmed) && !trimmed.contains(char::is_whitespace) {
@@ -1145,11 +1016,10 @@ pub fn extract_shared_url(input: &str) -> Option<String> {
         if let Some(target) = unwrap_peartube_add(clean) {
             return Some(target);
         }
-        let lower = clean.to_ascii_lowercase();
-        if lower.starts_with("peartube://") {
+        if starts_with_ascii_case(clean, "peartube://") {
             return Some(strip_trailing_url_punct(clean).to_string());
         }
-        if lower.starts_with("https://") || lower.starts_with("http://") {
+        if is_web_url(clean) {
             let url = strip_trailing_url_punct(clean);
             if url.len() > 8 {
                 return Some(url.to_string());
@@ -1158,8 +1028,6 @@ pub fn extract_shared_url(input: &str) -> Option<String> {
     }
     None
 }
-
-// ---- Typed API models ----
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -1507,17 +1375,16 @@ pub fn parse_jobs_value(val: &Value) -> Vec<AcquireJob> {
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
-                .filter_map(|item| serde_json::from_value::<AcquireJob>(item.clone()).ok())
+                .filter_map(|item| AcquireJob::deserialize(item).ok())
                 .filter(|job| !job.job_id.is_empty())
                 .collect()
         })
         .unwrap_or_default()
 }
 
-/// Extracts the queued `AcquireJob` from a `/v1/providers/<name>/mirror` reply.
 pub fn parse_mirror_job(val: &Value) -> Option<AcquireJob> {
     let candidate = val.get("job").unwrap_or(val);
-    serde_json::from_value::<AcquireJob>(candidate.clone())
+    AcquireJob::deserialize(candidate)
         .ok()
         .filter(|job| !job.job_id.is_empty())
 }
@@ -1664,45 +1531,29 @@ impl SoulseekCandidate {
     }
 
     pub fn folder_path(&self) -> String {
-        let norm = self.normalized_path();
-        match norm.rfind('/') {
-            Some(idx) => norm[..idx].to_string(),
-            None => String::new(),
-        }
+        let mut path = self.normalized_path();
+        path.truncate(path.rfind('/').unwrap_or(0));
+        path
     }
 
     pub fn folder_name(&self) -> String {
-        let folder = self.folder_path();
-        let parts: Vec<&str> = folder
-            .split('/')
+        let mut parts = self.filename.rsplit(['/', '\\']).skip(1)
             .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.starts_with("@@"))
-            .collect();
-        if parts.is_empty() {
-            return "Shared folder".into();
-        }
-        let last = parts[parts.len() - 1];
-        if parts.len() >= 2 && is_disc_segment(last) {
-            format!("{} / {last}", parts[parts.len() - 2])
-        } else if parts.len() >= 2 && !last.contains(" - ") {
-            format!("{} — {last}", parts[parts.len() - 2])
-        } else {
-            last.to_string()
+            .filter(|s| !s.is_empty() && !s.starts_with("@@"));
+        let Some(last) = parts.next() else { return "Shared folder".into() };
+        match parts.next() {
+            Some(parent) if is_disc_segment(last) => format!("{parent} / {last}"),
+            Some(parent) if !last.contains(" - ") => format!("{parent} — {last}"),
+            _ => last.to_string(),
         }
     }
 
     pub fn file_name(&self) -> String {
-        let norm = self.normalized_path();
-        norm.rsplit('/').next().unwrap_or(&norm).to_string()
+        self.filename.rsplit(['/', '\\']).next().unwrap_or_default().to_string()
     }
 
     pub fn format_badge(&self) -> String {
-        let ext = self
-            .file_name()
-            .rsplit('.')
-            .next()
-            .map(|e| e.to_ascii_uppercase())
-            .unwrap_or_default();
+        let ext = self.filename.rsplit(['/', '\\', '.']).next().unwrap_or_default().to_ascii_uppercase();
         if let (Some(bd), Some(sr)) = (self.bit_depth, self.sample_rate) {
             let khz = sr as f64 / 1000.0;
             return format!("{ext} {bd}-bit/{khz:.1}kHz");
@@ -1884,15 +1735,13 @@ impl SourceSearchResult {
             }
         }
 
-        // Case 1: flat `results` array tagged with `source`.
         if let Some(results) = val.get("results").and_then(Value::as_array) {
             for item in results {
                 let src = item.get("source").and_then(Value::as_str).unwrap_or("");
-                push_source_item(&mut out, src, item.clone());
+                push_source_item(&mut out, src, item);
             }
         }
 
-        // Case 2: `bySource` object containing per-source arrays (or `{ results/candidates: [...] }`).
         if let Some(by_source) = val.get("bySource").and_then(Value::as_object) {
             for (src, entry) in by_source {
                 let list = entry
@@ -1903,7 +1752,7 @@ impl SourceSearchResult {
                     && out.count_for(src) == 0
                 {
                     for item in items {
-                        push_source_item(&mut out, src, item.clone());
+                        push_source_item(&mut out, src, item);
                     }
                 }
                 if let Some(err_msg) = entry.get("error").and_then(Value::as_str) {
@@ -1936,17 +1785,17 @@ impl SourceSearchResult {
     }
 }
 
-fn push_source_item(out: &mut SourceSearchResult, src: &str, item: Value) {
+fn push_source_item(out: &mut SourceSearchResult, src: &str, item: &Value) {
     match src {
         "soulseek" => {
-            if let Ok(c) = serde_json::from_value::<SoulseekCandidate>(item)
+            if let Ok(c) = SoulseekCandidate::deserialize(item)
                 && !c.filename.is_empty()
             {
                 out.soulseek.push(c);
             }
         }
         "youtube" => {
-            if let Ok(mut c) = serde_json::from_value::<YoutubeCandidate>(item) {
+            if let Ok(mut c) = YoutubeCandidate::deserialize(item) {
                 if c.url.is_empty() && !c.video_id.is_empty() {
                     c.url = format!("https://www.youtube.com/watch?v={}", c.video_id);
                 }
@@ -1956,14 +1805,14 @@ fn push_source_item(out: &mut SourceSearchResult, src: &str, item: Value) {
             }
         }
         "soundcloud" => {
-            if let Ok(c) = serde_json::from_value::<SoundcloudCandidate>(item)
+            if let Ok(c) = SoundcloudCandidate::deserialize(item)
                 && (!c.title.is_empty() || !c.url.is_empty())
             {
                 out.soundcloud.push(c);
             }
         }
         "rumble" => {
-            if let Ok(c) = serde_json::from_value::<RumbleCandidate>(item)
+            if let Ok(c) = RumbleCandidate::deserialize(item)
                 && (!c.title.is_empty() || !c.url.is_empty())
             {
                 out.rumble.push(c);
@@ -2169,8 +2018,6 @@ fn read_setting_bool(v: Option<&Value>) -> Option<bool> {
     }
     v.get("value").and_then(Value::as_bool)
 }
-
-// ---- Discover v2 models ----
 
 fn deserialize_opt_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
 where
@@ -2464,8 +2311,6 @@ pub struct DiscoverUnfollowResponse {
     pub creators: Vec<DiscoverCreator>,
 }
 
-// ---- External Video Watch & Creator Channel models ----
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct VideoQualityOption {
@@ -2646,8 +2491,6 @@ pub struct ChromecastStatus {
     pub error: Option<String>,
 }
 
-// ---- Visited Soulseek shelves persistence ----
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct VisitedShelf {
@@ -2690,8 +2533,6 @@ pub fn record_visited_shelf(list: &mut Vec<VisitedShelf>, peer: &str, tracks: us
     }
 }
 
-// ---- Display helpers ----
-
 pub fn format_duration(secs: u64) -> String {
     crate::playback::clock(Duration::from_secs(secs))
 }
@@ -2719,8 +2560,6 @@ pub fn split_artist_title(raw: &str, fallback_artist: Option<&str>) -> (String, 
     };
     (artist, title)
 }
-
-// ---- Engine-routed discovery & local artwork helpers (zero unsafe_code) ----
 
 #[cfg(not(target_os = "macos"))]
 const BROWSER_UA: &str =
@@ -2997,9 +2836,7 @@ pub fn imdb_logo_url(imdb: &str) -> Option<String> {
     Some(format!("https://images.metahub.space/logo/medium/{tt}/img"))
 }
 
-/// Resolves video poster + backdrop URLs P2P-first through the local peer's `/v1/meta/card`
-/// (and `/v1/meta/detail` if backdrop is needed and only on detail), falling back to Metahub ONLY
-/// when `!p2p_only`. When `p2p_only` (or Private Routing) is enabled, fails closed with zero clearnet URLs.
+/// Private routing forbids clearnet fallback, including URLs returned to the caller.
 pub fn resolve_video_art_with_options(
     imdb: &str,
     client: Option<&ApiClient>,
@@ -3419,7 +3256,6 @@ fn find_mp4_covr_in_boxes(buf: &[u8], start: usize, end: usize, depth: u8) -> Re
     Ok(None)
 }
 
-/// Parses an MP4/M4A header (`ftyp` + `moov/udta/meta/ilst/covr/data`) and extracts embedded cover art.
 pub fn parse_mp4_covr_bytes(buf: &[u8]) -> Result<Option<Vec<u8>>, usize> {
     if buf.len() < 12 || &buf[4..8] != b"ftyp" {
         return Ok(None);
@@ -3427,7 +3263,6 @@ pub fn parse_mp4_covr_bytes(buf: &[u8]) -> Result<Option<Vec<u8>>, usize> {
     find_mp4_covr_in_boxes(buf, 0, buf.len().max(2 * 1024 * 1024), 0)
 }
 
-/// Extracts embedded cover art from FLAC (`PICTURE`), MP3 (`ID3v2 APIC`), or M4A/MP4 (`covr`).
 pub fn parse_embedded_cover_bytes(buf: &[u8]) -> Result<Option<Vec<u8>>, usize> {
     if buf.len() >= 10 && &buf[0..3] == b"ID3" {
         if let Some(apic) = parse_id3_apic_bytes(buf)? {
@@ -3488,7 +3323,6 @@ fn fetch_loopback_range(url: &str, start: usize, end_inclusive: usize) -> Option
     }
 }
 
-/// Reads embedded cover art (FLAC PICTURE, MP3 ID3v2 APIC, or M4A covr) from a local loopback stream URL.
 pub fn extract_embedded_cover_from_local_url(stream_url: &str) -> Option<Vec<u8>> {
     let mut buf = fetch_loopback_range(stream_url, 0, 65_535)?;
     match parse_embedded_cover_bytes(&buf) {
@@ -3505,9 +3339,6 @@ pub fn extract_embedded_cover_from_local_url(stream_url: &str) -> Option<Vec<u8>
     }
 }
 
-/// Resolves music album cover art locally and P2P-first (embedded FLAC/ID3/MP4 cover -> `/v1/meta/card`
-/// & `/v1/meta/search`), falling back to the engine's `/v1/discover/album-art` cascade ONLY when
-/// `!p2p_only`. Fails closed with zero clearnet traffic when `p2p_only` is true.
 pub fn resolve_album_art(
     artist: &str,
     album: &str,
@@ -3555,7 +3386,6 @@ pub fn resolve_album_art_with_ids(
 ) -> ResolvedAlbumArt {
     let mut out = ResolvedAlbumArt::default();
 
-    // 1. Embedded cover art (FLAC PICTURE, MP3 ID3v2 APIC, M4A covr) on local loopback streams.
     if let Some(stream_url) = local_stream_url
         && let Some(bytes) = extract_embedded_cover_from_local_url(stream_url)
     {
@@ -3577,7 +3407,6 @@ pub fn resolve_album_art_with_ids(
         .join(" ");
     let mb_pair = mb_release_uuid(mbid, release_keys);
 
-    // 2. Local P2P metadata mesh (`/v1/meta/card` for canonical `mb:` release, then `/v1/meta/search`).
     if let Some(c) = client {
         if let Some((hex32, _)) = mb_pair.as_ref()
             && let Ok(Some(card)) = c.meta_card(&format!("mb:{hex32}"))
@@ -3619,13 +3448,11 @@ pub fn resolve_album_art_with_ids(
         }
     }
 
-    // 3. Fail closed when P2P-only metadata / Private Routing is active or P2P already resolved.
+    // The engine's album-art fallback can contact clearnet providers.
     if p2p_only || !out.cover_urls.is_empty() {
         return out;
     }
 
-    // 4. Delegate clearnet album-art cascade (Cover Art Archive, Deezer, iTunes, MusicBrainz)
-    //    to the engine's `/v1/discover/album-art` endpoint.
     if let Some(c) = client
         && let Ok(reply) = c.discover_album_art(artist, album, year, mbid, dz_album, release_keys)
     {
@@ -3659,12 +3486,10 @@ pub fn resolve_album_art_with_ids(
     out
 }
 
-#[allow(dead_code)]
 pub fn resolve_video_poster_url(imdb: &str, client: Option<&ApiClient>, p2p_only: bool) -> Option<String> {
     resolve_video_art_with_options(imdb, client, p2p_only, false).poster_url
 }
 
-#[allow(dead_code)]
 pub fn resolve_video_backdrop_url(imdb: &str, client: Option<&ApiClient>, p2p_only: bool) -> Option<String> {
     resolve_video_art_with_options(imdb, client, p2p_only, true).backdrop_url
 }
@@ -3701,9 +3526,6 @@ pub fn is_allowed_image_url(url: &str) -> bool {
     url_host_matches(url, ALLOWED_IMAGE_HOSTS)
 }
 
-/// Fast pre-flight spelling correction routed through `/v1/discover/spelling`.
-/// Returns `Some(corrected)` only when the engine returns a genuine typo fix
-/// (e.g. `"nivk fuentes"` -> `"nick fuentes"`), failing closed when `p2p_only` is true.
 pub fn fetch_spelling_correction(
     raw_query: &str,
     client: Option<&ApiClient>,
@@ -3723,9 +3545,6 @@ pub fn fetch_spelling_correction(
     crate::search_rank::is_spelling_correction(trimmed, clean).then(|| clean.to_string())
 }
 
-/// Fetches a cropped actor headshot portrait via `/v1/discover/actor-headshot` (engine
-/// resolves a validated `upload.wikimedia.org` URL) and downloads the image bytes under
-/// the active clearnet/P2P-only policy.
 pub fn fetch_actor_headshot_bytes(
     name: &str,
     client: Option<&ApiClient>,
@@ -3780,8 +3599,6 @@ fn curl_get(url: &str, max_time_secs: u32, extra_headers: &[&str], max_bytes: us
     Ok(output.stdout)
 }
 
-/// Fetches an allowlisted HTTPS image using Apple's persistent HTTP/2+HTTP/3 `NSURLSession`
-/// (zero `/usr/bin/curl` subprocess forks, pooled TLS, 1 fast retry on transient failure).
 pub fn fetch_external_image_bytes(url: &str) -> Result<Vec<u8>, String> {
     let clean = normalize_https_url(url);
     if !is_allowed_image_url(&clean) {
@@ -3840,7 +3657,6 @@ fn remove_cache_file(path: &Path) {
     }
 }
 
-/// Reads compact already-downscaled artwork bytes from the SSD cache (`0 B` RAM cost).
 pub fn art_disk_cache_read(key: &str, max_px: u32, preserve_alpha: bool) -> Option<Vec<u8>> {
     if key.is_empty() {
         return None;
@@ -3855,7 +3671,6 @@ pub fn art_disk_cache_read(key: &str, max_px: u32, preserve_alpha: bool) -> Opti
     Some(bytes)
 }
 
-/// Persists compact already-downscaled artwork bytes atomically to SSD and lazily caps disk usage.
 pub fn art_disk_cache_write(key: &str, max_px: u32, preserve_alpha: bool, bytes: &[u8]) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static WRITE_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -3912,7 +3727,6 @@ fn prune_art_disk_cache(dir: &std::path::Path, max_files: usize, target_files: u
     }
 }
 
-/// Standard RFC 4648 base64 encoder used for `POST /v1/meta/cache` artwork write-through.
 pub fn encode_base64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -3937,7 +3751,6 @@ pub fn encode_base64(bytes: &[u8]) -> String {
     out
 }
 
-/// Metadata attached to a downscaled poster or backdrop written through to `POST /v1/meta/cache`.
 #[derive(Clone, Debug, Default)]
 pub struct MetaCardWriteback {
     pub imdb: String,
@@ -3949,7 +3762,6 @@ pub struct MetaCardWriteback {
     pub is_backdrop: bool,
 }
 
-/// Episode or track row attached to a `MetaDetailWriteback` written through to `POST /v1/meta/cache`.
 #[derive(Clone, Debug, Default)]
 pub struct MetaDetailItemWriteback {
     pub label: String,
@@ -3959,8 +3771,6 @@ pub struct MetaDetailItemWriteback {
     pub runtime_min: u16,
 }
 
-/// Full title card + detail written through to `POST /v1/meta/cache` so connected peers can resolve
-/// synopses, cast, directors, and episode lists over P2P without clearnet lookups.
 #[derive(Clone, Debug, Default)]
 pub struct MetaDetailWriteback {
     pub imdb: String,
@@ -4137,11 +3947,6 @@ fn meta_writeback_sender() -> &'static std::sync::mpsc::SyncSender<MetaWriteback
     })
 }
 
-/// Non-blocking fire-and-forget write-through of downscaled poster/backdrop bytes to the local
-/// node's `POST /v1/meta/cache` disk store so connected LAN/WAN peers can fetch them over P2P.
-///
-/// Deduplicated per `(imdb, slot)` for the lifetime of the process and bounded to 64 queued items
-/// on a single background worker thread so rendering latency and idle RAM stay flat.
 pub fn enqueue_meta_art_writeback(
     client: Option<&ApiClient>,
     info: MetaCardWriteback,
@@ -4176,8 +3981,6 @@ pub fn enqueue_meta_art_writeback(
     });
 }
 
-/// Non-blocking fire-and-forget write-through of external title metadata + detail (synopsis, cast,
-/// directors, episode items) to `POST /v1/meta/cache` for P2P sharing.
 pub fn enqueue_meta_detail_writeback(client: Option<&ApiClient>, info: MetaDetailWriteback) {
     let Some(client) = client else {
         return;
@@ -4328,7 +4131,6 @@ pub fn search_creators_typeahead_with_policy(
     results
 }
 
-/// Extracts the primary artist from a credit line by splitting on `,`, `&`, `feat.`, `ft.`, `with`.
 pub fn primary_artist(raw: &str) -> String {
     let s = raw.trim();
     if s.is_empty() {

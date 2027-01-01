@@ -1,10 +1,3 @@
-//! Dedicated 10-foot Desktop TV Receiver binary (`PearTubeReceiver`):
-//! - Full keyboard/D-pad PearTube + MediaStorm client (Home, Library, Discover,
-//!   Unified Search, Title Detail, Play Cascade, Sources/Versions picker,
-//!   Save to PearTube / Home Relay, Provider Settings, Account Pairing & Sync)
-//! - Always-running background Cast Receiver accessible from the Home bar pill
-//!   with strict Cast vs Local/External playback state isolation.
-
 #![forbid(unsafe_code)]
 
 mod qr;
@@ -138,7 +131,7 @@ pub(crate) struct TvReceiverApp {
     pub(crate) vault: VaultStatus,
     pub(crate) account_sync: AccountSyncStatus,
     pub(crate) account_syncing: bool,
-    /// Goes up when the account changes. An answer that was asked before that does not count.
+    // Ignore replies requested under an earlier account.
     accounts_left: u64,
     /// The newest Clear History, as the engine gives it for this device. A new watch entry gets a later time.
     watch_cleared_at: u64,
@@ -237,11 +230,9 @@ pub(crate) struct TvReceiverApp {
     pub(crate) last_reported: Instant,
     pub(crate) last_watch_saved: Instant,
     pub(crate) film_saves: FilmSaves,
-    /// The positions on their way to the account.
     saves: Vec<Task<()>>,
     unsaved: Unsaved,
     switch: AccountSwitch,
-    /// The film that is looked up, to play it.
     opening: Task<()>,
     pub(crate) music: TvMusicPlayer,
     pub(crate) focus: FocusHandle,
@@ -509,7 +500,6 @@ impl TvReceiverApp {
         self.account_syncing = false;
     }
 
-    /// The film that is looked up does not start any more.
     fn drop_lookup(&mut self) {
         self.opening = Task::ready(());
         self.play_busy = false;
@@ -532,7 +522,6 @@ impl TvReceiverApp {
         tv_link(&self.settings, engine_account())
     }
 
-    /// The headline and the explanation, if the account of this TV is not usable.
     pub(crate) fn account_notice(&self) -> Option<(&'static str, &'static str)> {
         self.link.notice_with(other_account_note())
     }
@@ -552,7 +541,6 @@ impl TvReceiverApp {
         self.account_notice().filter(|_| !self.link.can_link()).map(|(_, detail)| detail)
     }
 
-    /// Whether a pairing may start. If not, it says why.
     fn may_link(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(detail) = self.unreadable_account() else { return true };
         self.pair_error = Some(detail.into());
@@ -1777,7 +1765,6 @@ impl TvReceiverApp {
         }
     }
 
-    /// Goes to the place that the person chose.
     fn seek_to(&mut self, to: Duration, cx: &Context<Self>) {
         if let Some(player) = &self.player {
             player.seek(to);
@@ -1797,8 +1784,6 @@ impl TvReceiverApp {
         }
         cx.notify();
     }
-
-    // ---- Provider Settings Handlers ----
 
     pub(crate) fn load_external_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.api_client() else { return };
@@ -1981,8 +1966,6 @@ impl TvReceiverApp {
         let patch = patch_ranking(self.allow_clearnet, &self.max_resolution, self.prefer_cached, self.prefer_hdr, self.exclude_cam);
         self.apply_external_patch(patch, "Ranking & privacy saved.", window, cx);
     }
-
-    // ---- Account Pairing, Vault & Sync Handlers ----
 
     pub(crate) fn start_add_device(&mut self, cx: &mut Context<Self>) {
         if let Some((_, detail)) = self.account_notice() {
@@ -2170,10 +2153,8 @@ impl TvReceiverApp {
         });
     }
 
-    /// Runs `open`, which can open another account, once the account of now has answered every save. If it does not in
-    /// 15 seconds, as long as the engine waits for one save, it stays open and nothing of `open` is done: an invite
-    /// code works once. The same if a save failed, but only once: `again` says so. No film of this TV plays until
-    /// `open` ends. A cast can, it is never saved. Every start of an engine that runs already goes through here.
+    // Finish pending saves before switching accounts. A failed save must not consume a single-use invite.
+    // Casts may continue because they never write local history.
     fn switch_after_saves(
         &mut self,
         again: &'static str,
@@ -2586,8 +2567,6 @@ impl TvReceiverApp {
         })
         .detach();
     }
-
-    // ---- D-Pad & Input Focus Guards ----
 
     fn any_input_focused(&self, window: &Window, cx: &App) -> bool {
         let inputs = [
@@ -3099,8 +3078,6 @@ impl TvReceiverApp {
             },
         }
     }
-
-    // ---- Video Player HUD & Menus ----
 
     fn track_menu(&self, kind: TrackKind, button: Button, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let player = Arc::downgrade(self.player.as_ref()?);

@@ -1,11 +1,4 @@
-//! Pear OTA updates for the Mac app.
-//!
-//! A build made with an upgrade link (`PEARTUBE_UPGRADE_LINK` and the `updater` feature, which
-//! desktop/bundle.sh sets together) runs worklet/updater.js in a second bare-kit worklet beside
-//! the engine. pear-runtime-updater follows the link's drive and stages each newer app bundle
-//! under `<data>/pear-runtime/next`, and the worklet reports what it does as [`Event`]s. A build
-//! without a link has no updater: [`start`] returns [`Status::Off`]. Its Corestore lives in the
-//! app's cache folder (`<store>/pear-runtime/corestore`), which backups skip: peers serve it again.
+//! A separate Bare worklet stages OTA updates beside app data for atomic replacement.
 
 use std::ffi::CString;
 use std::fs;
@@ -19,14 +12,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use futures_channel::mpsc;
 use serde::{Deserialize, Serialize};
 
-/// This build's version: package.json's.
 pub const VERSION: &str = env!("PEARTUBE_VERSION");
 
-/// The app bundle's name, here and in the upgrade drive (`by-arch/<host>/app/<name>`):
-/// package.json's productName.
 pub const BUNDLE_NAME: &str = concat!(env!("PEARTUBE_PRODUCT_NAME"), ".app");
 
-/// The pear:// link of the drive this build updates from. Most builds have none.
 #[cfg(feature = "updater")]
 pub const UPGRADE_LINK: Option<&str> = option_env!("PEARTUBE_UPGRADE_LINK");
 #[cfg(not(feature = "updater"))]
@@ -36,45 +25,30 @@ pub const UPGRADE_LINK: Option<&str> = None;
 /// public DHT.
 const UPGRADE_BOOTSTRAP: Option<&str> = option_env!("PEARTUBE_UPGRADE_BOOTSTRAP");
 
-/// What the updater does for an app.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Plan {
-    /// The build has no upgrade link, or the app does not run from a bundle (`cargo run`).
     Off,
-    /// An update swaps the app bundle for the staged one with a rename beside the app's data,
-    /// which cannot happen here: on a disk image or another volume than the data, or in a
-    /// folder this user cannot write (as /Applications is for a standard user).
+    /// Atomic replacement requires a writable bundle on the same volume as app data.
     MoveToApplications,
-    /// The updater runs with this config.
     Run(Config),
 }
 
 /// The updater's options: worklet/updater-core.js's `startUpdater` options.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Config {
-    /// The app's data folder; the updater stages bundles in `pear-runtime/next`, on the app's
-    /// volume.
     pub dir: PathBuf,
-    /// The updater's Corestore, in the app's cache folder.
     pub store: PathBuf,
-    /// The pear:// link of the drive that publishes the app.
     pub upgrade: String,
-    /// The running app's version.
     pub version: String,
-    /// The running app bundle.
     pub app: PathBuf,
-    /// The bundle's name in the drive.
     pub name: String,
     /// A version that failed to start on this machine, which the updater leaves alone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rejected: Option<String>,
-    /// DHT bootstrap nodes, for test builds on a local testnet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bootstrap: Option<Vec<String>>,
 }
 
-/// Plans the updater for the executable `exe`, which keeps its data in `data_dir` and its
-/// stores in `store_dir`, and updates from `link`.
 pub fn plan(link: Option<&str>, exe: &Path, data_dir: &Path, store_dir: &Path) -> Plan {
     let (Some(upgrade), Some(app)) = (link.filter(|link| !link.is_empty()), bundle_of(exe)) else {
         return Plan::Off;
@@ -94,7 +68,6 @@ pub fn plan(link: Option<&str>, exe: &Path, data_dir: &Path, store_dir: &Path) -
     })
 }
 
-/// The app bundle that `exe` runs from, if any.
 pub fn bundle_of(exe: &Path) -> Option<&Path> {
     exe.ancestors().find(|p| p.extension().is_some_and(|ext| ext == "app"))
 }
@@ -131,8 +104,6 @@ pub fn hold_single_instance(app_dir_name: &str) -> Option<fs::File> {
     }
 }
 
-/// Whether this user can swap `app` for a bundle staged in `data_dir` with one rename: the
-/// bundle and its folder are writable, and on the same volume as the data.
 fn replaceable(app: &Path, data_dir: &Path) -> bool {
     let (Ok(bundle), Ok(data)) = (fs::metadata(app), fs::metadata(data_dir)) else {
         return false;
@@ -140,7 +111,6 @@ fn replaceable(app: &Path, data_dir: &Path) -> bool {
     bundle.dev() == data.dev() && writable(app) && app.parent().is_some_and(writable)
 }
 
-/// Whether this user may write `path`, read-only volumes included (`access(2)`).
 fn writable(path: &Path) -> bool {
     let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
         return false;
@@ -153,13 +123,9 @@ fn writable(path: &Path) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "event", rename_all = "kebab-case")]
 pub enum Event {
-    /// A new version appeared; the updater checks it within `delay` ms.
     UpdateScheduled { delay: u64 },
-    /// The new version is the one that failed to start here, so it is left alone.
     Skipped { version: String },
-    /// Bytes of the new bundle downloaded so far.
     UpdatingProgress { bytes: u64 },
-    /// `app` is the new version's bundle, staged to swap in.
     Updated { version: String, app: PathBuf },
     /// This version is older than the drive's minimum: it cannot update in place.
     MinverRequired { minver: String },
@@ -173,8 +139,7 @@ pub enum Event {
 }
 
 impl Event {
-    /// The event as one line of update.log: its name and its numbers, versions and error code
-    /// when they are well formed, never a path or a message.
+    /// Only log validated event fields. Paths and error messages can expose private data.
     pub fn log_line(&self) -> String {
         match self {
             Event::UpdateScheduled { delay } => format!("update-scheduled delay={delay}ms"),
@@ -225,7 +190,6 @@ fn parse_event(line: &str, next: &Path) -> Event {
     }
 }
 
-/// Whether `path` is below `dir`, with no `.` or `..` on the way.
 #[cfg(feature = "updater")]
 fn is_inside(path: &Path, dir: &Path) -> bool {
     use std::path::Component;
@@ -234,21 +198,15 @@ fn is_inside(path: &Path, dir: &Path) -> bool {
         && path.components().all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
 }
 
-/// The updater of this process.
 pub enum Status {
-    /// The build has no updater, or the app does not run from a bundle.
     Off,
-    /// See [`Plan::MoveToApplications`].
     MoveToApplications,
-    /// The updater runs until [`stop`], and reports on `events`.
     Running { events: mpsc::UnboundedReceiver<Event> },
 }
 
-/// How long the updater may take to close its swarm and store before it is terminated.
 #[cfg(feature = "updater")]
 const CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The running updater worklet. Dropping it closes the updater: see [`Updater::close`].
 pub struct Updater {
     #[cfg(feature = "updater")]
     worklet: std::sync::Arc<bare_kit::Worklet>,
@@ -259,8 +217,7 @@ pub struct Updater {
 
 #[cfg(feature = "updater")]
 impl Updater {
-    /// Asks the updater to close its swarm and store, waits up to [`CLOSE_GRACE`] for the
-    /// worklet to exit, then terminates it. Whether it exited on its own, in time.
+    /// Returns false if the worklet had to be terminated after the grace period.
     pub fn close(&self) -> bool {
         let again = self.closing.swap(true, std::sync::atomic::Ordering::SeqCst);
         if again || self.worklet.exit_code().is_some() {
@@ -299,8 +256,6 @@ fn running() -> std::sync::MutexGuard<'static, Running> {
     RUNNING.lock().unwrap_or_else(|err| err.into_inner())
 }
 
-/// Starts the updater this build plans for the running app, which keeps its data in `data_dir`
-/// and its stores in `store_dir`.
 #[cfg(feature = "updater")]
 pub fn start(data_dir: &Path, store_dir: &Path) -> io::Result<Status> {
     let exe = fs::canonicalize(std::env::current_exe()?)?;
@@ -320,14 +275,11 @@ pub fn start(data_dir: &Path, store_dir: &Path) -> io::Result<Status> {
     })
 }
 
-/// This build has no updater.
 #[cfg(not(feature = "updater"))]
 pub fn start(_data_dir: &Path, _store_dir: &Path) -> io::Result<Status> {
     Ok(Status::Off)
 }
 
-/// Closes the running updater, if any, as the app quits: see [`Updater::close`].
-/// An updater still starting is waited for, then closed.
 pub fn stop() {
     let updater = {
         let mut running = running();
@@ -337,11 +289,9 @@ pub fn stop() {
     drop(updater);
 }
 
-/// worklet/updater.js, packed by build.rs.
 #[cfg(feature = "updater")]
 static BUNDLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/updater.bundle"));
 
-/// Runs worklet/updater.js with `config` in a worklet of its own.
 #[cfg(feature = "updater")]
 pub fn spawn(config: &Config) -> io::Result<(Updater, mpsc::UnboundedReceiver<Event>)> {
     use std::io::BufRead;
@@ -364,7 +314,6 @@ pub fn spawn(config: &Config) -> io::Result<(Updater, mpsc::UnboundedReceiver<Ev
     let next = config.dir.join("pear-runtime").join("next");
     let reader = Arc::clone(&updater.worklet);
     std::thread::Builder::new().name("peartube-updater".into()).spawn(move || {
-        // Lines until the worklet exits.
         for line in io::BufReader::new(&*reader).lines() {
             let event = match line {
                 Ok(line) => parse_event(&line, &next),
@@ -381,8 +330,6 @@ pub fn spawn(config: &Config) -> io::Result<(Updater, mpsc::UnboundedReceiver<Ev
     Ok((updater, rx))
 }
 
-/// Appends `line` to `<data>/pear-runtime/update.log`, which starts over past 64 KiB: what the
-/// updater did, for when an update does not arrive.
 pub fn log(data_dir: &Path, line: &str) -> io::Result<()> {
     let dir = data_dir.join("pear-runtime");
     fs::create_dir_all(&dir)?;
@@ -415,7 +362,6 @@ mod tests {
         dir
     }
 
-    /// Installs an app bundle in `dir`, and returns its executable.
     fn install_app(dir: &Path) -> PathBuf {
         let exe = dir.join("PearTube.app/Contents/MacOS/PearTube");
         fs::create_dir_all(exe.parent().expect("the MacOS folder")).expect("create the bundle");
@@ -518,7 +464,6 @@ mod tests {
     }
 }
 
-/// worklet/updater.js in its worklet, as the app runs it.
 #[cfg(all(test, feature = "updater"))]
 mod worklet_tests {
     use super::tests::temp_dir;
@@ -529,7 +474,6 @@ mod worklet_tests {
     use std::sync::mpsc as std_mpsc;
     use std::time::Duration;
 
-    /// The events, on a channel that can time out.
     fn events_of(mut events: mpsc::UnboundedReceiver<Event>) -> std_mpsc::Receiver<Event> {
         let (tx, rx) = std_mpsc::channel();
         std::thread::spawn(move || {
@@ -548,7 +492,6 @@ mod worklet_tests {
         bootstrap: Vec<String>,
     }
 
-    /// What test/update-drive.mjs published: its first line.
     fn published(stdout: ChildStdout) -> Published {
         let mut line = String::new();
         BufReader::new(stdout).read_line(&mut line).expect("read the fixture's output");

@@ -1,14 +1,5 @@
-//! Where the engine keeps the account, and its one-time move out of `Library/Caches`.
-//!
-//! macOS and cleaners may empty Caches, and these folders hold what nobody can give back: the identity, the vault
-//! and the user's own channel. The move only renames. It never copies, merges or deletes.
-//!
-//! Only the plain case moves: a real folder with an account, to a place that is free. Everything else is opened where
-//! it always was, so the engine finds what it found before. That includes `trackers/`, the layout before #769: the
-//! engine takes an account over from there into `node/` by its own rules, and the next launch moves that `node/`.
-//!
-//! The folders stay out of Time Machine, as they were in Caches: `node/` holds the seed as plain text, and an older
-//! copy put back would write a second history with the same writer key.
+//! Move accounts out of purgeable Caches by rename only. Never merge or replace accounts.
+//! Keep seeds out of Time Machine: restoring an old writer key could fork its history.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -17,14 +8,11 @@ use crate::worker::{ACCOUNT_FILES, AccountStorage, account_storage, storage_with
 
 struct Kind {
     name: &'static str,
-    /// Any of these files makes the folder one to keep.
     files: &'static [&'static str],
-    /// The folders in the old place that the engine may still need there.
     old: &'static [&'static str],
 }
 
 const NODE: Kind = Kind { name: "node", files: ACCOUNT_FILES, old: &["node", "trackers"] };
-/// The key pair that the paired phones know, the user's external sources, and the node that a receiver had here.
 const CAST: Kind = Kind {
     name: "cast",
     files: &["receiver.json", "external-providers.json", "identity.json", "vault.enc"],
@@ -40,19 +28,17 @@ fn is_free(dir: &Path) -> bool {
 }
 
 impl Kind {
-    fn left_in(&self, old_root: &Path) -> Vec<PathBuf> {
-        self.old.iter().map(|name| old_root.join(name)).filter(|dir| !is_free(dir)).collect()
+    fn left_in<'a>(&'a self, old_root: &'a Path) -> impl Iterator<Item = PathBuf> + 'a {
+        self.old.iter().map(move |name| old_root.join(name)).filter(|dir| !is_free(dir))
     }
 
-    /// The new place wins with an account, and also if nobody can tell whether it has one: then nothing opens, which is
-    /// better than an older account without a word. The user reads `Folders::other_account_note`. A link is not a
-    /// plain folder: it may point into Caches, so the old place is used, as on `main`.
+    // An unreadable destination may contain a newer account. Never silently use an older one.
     fn choose(&self, old_root: &Path, new_root: &Path) -> PathBuf {
         let new = new_root.join(self.name);
         if new.is_symlink() {
             return old_root.join(self.name);
         }
-        let stays = storage_with(&new, self.files) == AccountStorage::Absent && !self.left_in(old_root).is_empty();
+        let stays = storage_with(&new, self.files) == AccountStorage::Absent && self.left_in(old_root).next().is_some();
         if stays { old_root.join(self.name) } else { new }
     }
 
@@ -80,7 +66,6 @@ impl Kind {
         rename(&old, &new)
     }
 
-    /// Marks the folder in use, which may be new, before the engine writes into it. Caches needs no mark.
     fn mark(&self, new_root: &Path, exclude: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         let dir = new_root.join(self.name);
@@ -106,17 +91,13 @@ pub fn exclude_from_backup(dir: &Path) -> io::Result<()> {
     if done { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
-/// The folders that this launch uses.
 pub struct Folders {
     pub node: PathBuf,
     pub cast: PathBuf,
-    /// The folder in the old place with an account that this launch passes over.
     other_account: Option<PathBuf>,
 }
 
 impl Folders {
-    /// What the user reads when the engine cannot open `node`, if there is another account. It says nothing about the
-    /// state of `node`: before some failures the engine has written there. The other account is never touched.
     pub fn other_account_note(&self) -> Option<String> {
         let (node, other) = (self.node.display(), self.other_account.as_ref()?.display());
         Some(format!(
@@ -126,8 +107,6 @@ impl Folders {
     }
 }
 
-/// Whether both paths lead to one folder, or `node` leads into `dir`: someone may have linked the new place to the
-/// old one, or into the old `trackers/`.
 fn resolves_into(node: &Path, dir: &Path) -> bool {
     let (Ok(node), Ok(dir)) = (node.canonicalize(), dir.canonicalize()) else { return false };
     node == dir || node.starts_with(dir)
@@ -153,11 +132,7 @@ pub fn account(node: &Path) -> AccountStorage {
     account_storage(node)
 }
 
-/// Moves `node/` and `cast/`, each on its own and with one rename. What does not move is used where it is (`choose`),
-/// and the next launch tries again. Call it once, after the single-instance lock.
-///
-/// Returns the lines for the log, or `None` if an app from before that lock has a store open: then this launch must
-/// not start the engine.
+/// Run after taking the single-instance lock. A store held by an older app blocks startup.
 pub fn prepare(
     old_root: &Path,
     new_root: &Path,
@@ -174,8 +149,7 @@ pub fn prepare(
         let moved = kind.move_plain(old_root, new_root, &rename, &exclude);
         let used = kind.choose(old_root, new_root);
         let in_backups = if used.starts_with(new_root) { kind.mark(new_root, &exclude).err() } else { None };
-        let mut left = kind.left_in(old_root);
-        left.retain(|dir| !resolves_into(&used, dir));
+        let left: Vec<_> = kind.left_in(old_root).filter(|dir| !resolves_into(&used, dir)).collect();
         let note = match moved {
             Err(why) if used.starts_with(old_root) => format!(", which did not move to Application Support: {why}"),
             _ if !left.is_empty() => format!(", left as it is: {left:?}"),
@@ -191,27 +165,19 @@ pub fn prepare(
 #[derive(Debug)]
 pub struct Taken {
     pub copied: bool,
-    /// What was wrong with the other place, if the key came from one of two.
     pub passed_over: Option<NotTaken>,
     pub locks: Vec<std::fs::File>,
 }
 
-/// Why the receiver must not start: the engine would make a new key, or run beside another app with the same one.
 #[derive(Debug, PartialEq)]
 pub enum NotTaken {
     /// The old receiver runs, or a Mac app that casts without an account, with the old receiver's key.
     InUse,
-    /// This file is there, and holds no key.
     Damaged(PathBuf),
-    /// What could not be read or written, and why.
     Failed(String),
 }
 
-/// Up to v0.5.0 the receiver kept its key and pairing secrets in the `cast/` of the Mac app. A receiver without a
-/// `cast/` of its own gets a copy, so the paired phones still find it and are let in. The old file is only read. This
-/// happens once: from then on `cast` is not empty, and what the receiver has there is never replaced.
-///
-/// `app_roots` are the Mac app's folders in Caches and in Application Support.
+/// Import the pre-0.5.1 receiver key only into an empty cast folder, preserving phone pairings.
 pub fn take_receiver(
     app_roots: [&Path; 2],
     cast: &Path,
@@ -309,7 +275,6 @@ fn keep_others_off(app_roots: [&Path; 2]) -> Result<Vec<std::fs::File>, NotTaken
     Ok(locks)
 }
 
-/// Whether another process has a store in `dir`, or in a folder of it, open.
 fn in_use(dir: &Path) -> bool {
     let inner = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path());
     std::iter::once(dir.to_path_buf()).chain(inner).any(|store| locked_by_another(&store.join("corestore/db/LOCK")))
@@ -341,7 +306,6 @@ mod tests {
     const PHRASE: &str =
         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
-    /// Runs code against the engine's own files.
     fn engine(code: &str, input: Value) -> String {
         let read = "const input = JSON.parse((await process.stdin.toArray()).join(''))\n";
         let mut child = std::process::Command::new("node")
@@ -357,7 +321,6 @@ mod tests {
         String::from_utf8(out.stdout).unwrap()
     }
 
-    /// The engine's real take-over (worklet/helpers.js) for each start: its `node/` and the names in its settings.
     fn take_over(starts: &[(PathBuf, &Value)]) {
         let code = "import { adoptLegacyNodeStore } from './worklet/helpers.js'
             console.log = console.info = console.warn = () => {}
@@ -365,16 +328,13 @@ mod tests {
         engine(code, json!(starts));
     }
 
-    /// An identity.json that the engine refuses to open (`a_failed_start_names_the_other_account` runs that).
     const DAMAGED: &str = "{ \"masterSeed\": ";
 
-    /// The account that the engine opens in `node/`.
     fn account_in(node: &Path) -> Option<String> {
         let read = |file: &&str| std::fs::read_to_string(node.join(file)).ok();
         ["identity.json", "vault.enc"].iter().find_map(read).filter(|account| account != DAMAGED)
     }
 
-    /// The same, or else a store without an account.
     fn found_in(node: &Path) -> String {
         let store = || std::fs::read_to_string(node.join("corestore/db/CURRENT")).ok();
         account_in(node).or_else(store).unwrap_or_default()
@@ -386,7 +346,6 @@ mod tests {
 
     struct Roots {
         root: PathBuf,
-        /// Folders without full access, and their mode.
         blocked: Vec<(PathBuf, u32)>,
     }
 
@@ -435,7 +394,6 @@ mod tests {
         fn choose(&self) -> Folders {
             choose(&self.old(), &self.support())
         }
-        /// Every file below a root: what moved, what stayed, and that nothing is lost.
         fn files(&self, root: &str) -> Vec<String> {
             fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) {
                 for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -451,7 +409,6 @@ mod tests {
             out.sort();
             out
         }
-        /// Every account, wherever it is now.
         fn accounts(&self) -> Vec<String> {
             self.set_access(true);
             let is_account = |file: &String| file.ends_with("identity.json") || file.ends_with("vault.enc");
@@ -472,8 +429,6 @@ mod tests {
         }
     }
 
-    /// Writes one state of `node/` and one of `trackers/`. `trackers/linked` has the account of `seed`, which owns
-    /// `channel`.
     fn fill(roots: &mut Roots, at: &str, node: &str, trackers: &str, seed: &str, channel: &str) {
         const OTHER: &str = "abababababababababababababababababababababababababababababababab";
         let place = roots.root.join(at);
@@ -559,12 +514,10 @@ mod tests {
         struct Case<'a> {
             name: String,
             names: &'a Value,
-            /// The state as `main` opens it, and the same state after this launch.
             main: Roots,
             moved: Roots,
             accounts: Vec<String>,
             node: PathBuf,
-            /// The new place has an account, or the old place has nothing.
             new_place: bool,
             /// The engine cannot open the new node/, so nothing opens. If `main` opens an account in Caches, that is the one
             /// intended difference from it: an older app could have written that account after the move.
@@ -739,7 +692,6 @@ mod tests {
 
     #[test]
     fn the_note_names_both_folders_only_if_an_account_is_passed_over() {
-        // Files in Caches, and the folder that the note names.
         let rows: [(&[&str], Option<&str>); 5] = [
             (&[NODE], Some("Caches/node")),
             (&["trackers/channel/identity.json"], Some("Caches/trackers")),
@@ -833,7 +785,6 @@ mod tests {
         const SOURCES: &str = "cast/external-providers.json";
         const CAST_LOG: &str = "cast/diagnostics.log";
         type Files = &'static [&'static str];
-        // Files in Caches and in Application Support, the same after the launch, and the place of the cast/ in use.
         let rows: [(Files, Files, Files, Files, &str); 10] = [
             (&[CAST, NODE], &[], &[], &[CAST, NODE], "Support"),
             (&[CAST], &[NODE], &[], &[CAST, NODE], "Support"),
@@ -932,7 +883,6 @@ mod tests {
         json!({ "name": "PearTube Mac TV", "seed": seed.repeat(32), "pairToken": "aa" }).to_string()
     }
 
-    /// Bytes, times and file numbers of the old place, folders included.
     fn stamps(roots: &Roots) -> Vec<String> {
         use std::os::unix::fs::MetadataExt;
         let mut paths = roots.files("Caches");
@@ -1090,7 +1040,6 @@ mod tests {
         }
     }
 
-    /// What is wrong with the old file does not matter to a receiver that has its own.
     #[test]
     fn a_receiver_with_its_own_key_starts_beside_a_damaged_old_one() {
         for old in [receiver("1f"), "{".into(), String::new()] {

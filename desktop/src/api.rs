@@ -75,6 +75,33 @@ pub async fn run_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'sta
     rx.await.map_err(|_| "Local API request cancelled".to_string())
 }
 
+fn parse_json<T: serde::de::DeserializeOwned>(val: Value, label: &str) -> Result<T, String> {
+    serde_json::from_value(val).map_err(|e| format!("Parse {label}: {e}"))
+}
+
+fn parse_job_reply(val: Value, label: &str) -> Result<AcquireJob, String> {
+    let job_val = val.get("job").cloned().unwrap_or(val);
+    parse_json(job_val, label)
+}
+
+fn display_name_or<'a>(name: &'a str, handle: &'a str, fallback: &'a str) -> &'a str {
+    let n = name.trim();
+    if !n.is_empty() {
+        return n;
+    }
+    let h = handle.trim();
+    if !h.is_empty() {
+        return h;
+    }
+    fallback
+}
+
+fn resolve_relative_art_url(client: &ApiClient, url: &mut String) {
+    if url.starts_with('/') {
+        *url = client.resolve_local_art_url(url);
+    }
+}
+
 /// Client talking to the local peer engine over HRPC (`local_ipc`) or an explicit
 /// HTTP base URL (`new`, used by mock-server tests and remote relays).
 #[derive(Clone, Debug)]
@@ -145,8 +172,7 @@ impl ApiClient {
         timeout: Duration,
         label: &str,
     ) -> Result<T, String> {
-        let val = self.get_with_timeout(path, timeout)?;
-        serde_json::from_value(val).map_err(|e| format!("Parse {label}: {e}"))
+        parse_json(self.get_with_timeout(path, timeout)?, label)
     }
 
     pub(crate) fn post_json<T: serde::de::DeserializeOwned>(
@@ -156,8 +182,7 @@ impl ApiClient {
         timeout: Duration,
         label: &str,
     ) -> Result<T, String> {
-        let val = self.post(path, body, timeout)?;
-        serde_json::from_value(val).map_err(|e| format!("Parse {label}: {e}"))
+        parse_json(self.post(path, body, timeout)?, label)
     }
 
     pub(crate) fn put_json<T: serde::de::DeserializeOwned>(
@@ -166,13 +191,11 @@ impl ApiClient {
         body: &Value,
         label: &str,
     ) -> Result<T, String> {
-        let val = self.put(path, body)?;
-        serde_json::from_value(val).map_err(|e| format!("Parse {label}: {e}"))
+        parse_json(self.put(path, body)?, label)
     }
 
     pub(crate) fn delete_json<T: serde::de::DeserializeOwned>(&self, path: &str, label: &str) -> Result<T, String> {
-        let val = self.delete(path)?;
-        serde_json::from_value(val).map_err(|e| format!("Parse {label}: {e}"))
+        parse_json(self.delete(path)?, label)
     }
 
     fn parse_authority(&self) -> Result<&str, String> {
@@ -338,9 +361,7 @@ impl ApiClient {
         {
             return match res {
                 Ok(val) if val.is_null() => Ok(None),
-                Ok(val) => serde_json::from_value(val)
-                    .map(Some)
-                    .map_err(|e| format!("Parse {label}: {e}")),
+                Ok(val) => parse_json(val, label).map(Some),
                 Err(msg) if msg.contains("not found") || msg.contains("Not found") => Ok(None),
                 Err(msg) => Err(msg),
             };
@@ -353,9 +374,7 @@ impl ApiClient {
         if val.is_null() {
             return Ok(None);
         }
-        serde_json::from_value(val)
-            .map(Some)
-            .map_err(|e| format!("Parse {label}: {e}"))
+        parse_json(val, label).map(Some)
     }
 
     fn get_optional_json<T: serde::de::DeserializeOwned>(&self, path: &str, label: &str) -> Result<Option<T>, String> {
@@ -364,28 +383,23 @@ impl ApiClient {
 
     // ---- P2P Metadata & Artwork endpoints (/v1/meta/*, /v1/art/*) ----
 
-    pub fn meta_card(&self, id: &str) -> Result<Option<MetaCard>, String> {
+    fn meta_card_with_timeout(&self, id: &str, timeout: Duration) -> Result<Option<MetaCard>, String> {
         let clean = id.trim();
         if clean.is_empty() {
             return Ok(None);
         }
         let encoded = percent_encode_component(clean);
-        self.get_optional_json(&format!("/v1/meta/card/{encoded}"), "meta card")
+        self.get_optional_json_timeout(&format!("/v1/meta/card/{encoded}"), "meta card", timeout)
+    }
+
+    pub fn meta_card(&self, id: &str) -> Result<Option<MetaCard>, String> {
+        self.meta_card_with_timeout(id, DEFAULT_TIMEOUT)
     }
 
     /// Low-latency P2P metadata lookup (250 ms cap) for poster prefetching so local disk cache
     /// and LAN peers answer immediately without ever stalling clearnet fallback on slow WAN peers.
     pub fn meta_card_fast(&self, id: &str) -> Result<Option<MetaCard>, String> {
-        let clean = id.trim();
-        if clean.is_empty() {
-            return Ok(None);
-        }
-        let encoded = percent_encode_component(clean);
-        self.get_optional_json_timeout(
-            &format!("/v1/meta/card/{encoded}"),
-            "meta card",
-            Duration::from_millis(250),
-        )
+        self.meta_card_with_timeout(id, Duration::from_millis(250))
     }
 
     pub fn post_meta_cache(&self, payload: &Value) -> Result<Value, String> {
@@ -428,7 +442,7 @@ impl ApiClient {
         let path = format!("/v1/meta/search?kind={enc_kind}&q={enc_q}&limit={lim}");
         let val = self.get(&path)?;
         let hits = val.get("hits").cloned().unwrap_or(Value::Array(Vec::new()));
-        serde_json::from_value(hits).map_err(|e| format!("Parse meta search hits: {e}"))
+        parse_json(hits, "meta search hits")
     }
 
     pub fn meta_sources(&self) -> Result<MetaSourcesState, String> {
@@ -458,11 +472,11 @@ impl ApiClient {
         let encoded = percent_encode_component(&clean);
         let val = self.delete(&format!("/v1/meta/sources/{encoded}"))?;
         if val.get("p2pOnlyMetadata").is_some() || val.get("seedFullMetadata").is_some() {
-            serde_json::from_value(val).map_err(|e| format!("Parse remove meta source reply: {e}"))
+            parse_json(val, "remove meta source reply")
         } else if let Ok(full) = self.meta_sources() {
             Ok(full)
         } else {
-            serde_json::from_value(val).map_err(|e| format!("Parse remove meta source reply: {e}"))
+            parse_json(val, "remove meta source reply")
         }
     }
 
@@ -503,8 +517,7 @@ impl ApiClient {
             obj.insert("music".into(), serde_json::to_value(music).unwrap_or(Value::Null));
         }
         let val = self.post("/v1/acquire", &payload, DEFAULT_TIMEOUT)?;
-        let job_val = val.get("job").cloned().unwrap_or(val);
-        serde_json::from_value(job_val).map_err(|e| format!("Parse acquire reply: {e}"))
+        parse_job_reply(val, "acquire reply")
     }
 
     pub fn list_jobs(&self) -> Result<Vec<AcquireJob>, String> {
@@ -518,14 +531,13 @@ impl ApiClient {
 
     pub fn retry_job(&self, job_id: &str) -> Result<AcquireJob, String> {
         let val = self.post(&format!("/v1/jobs/{job_id}/retry"), &json!({}), DEFAULT_TIMEOUT)?;
-        let job_val = val.get("job").cloned().unwrap_or(val);
-        serde_json::from_value(job_val).map_err(|e| format!("Parse retry reply: {e}"))
+        parse_job_reply(val, "retry reply")
     }
 
     pub fn list_plugins(&self) -> Result<Vec<PluginInfo>, String> {
         let val = self.get("/v1/plugins")?;
         let arr = val.get("plugins").cloned().unwrap_or(Value::Array(Vec::new()));
-        serde_json::from_value(arr).map_err(|e| format!("Parse plugins list: {e}"))
+        parse_json(arr, "plugins list")
     }
 
     pub fn search_sources(&self, query: &str, sources: &[String]) -> Result<SourceSearchResult, String> {
@@ -739,7 +751,7 @@ impl ApiClient {
 
     fn parse_chromecast_devices(val: Value) -> Result<Vec<ChromecastDevice>, String> {
         let list = val.get("devices").cloned().unwrap_or_else(|| Value::Array(Vec::new()));
-        serde_json::from_value(list).map_err(|e| format!("Parse chromecast devices: {e}"))
+        parse_json(list, "chromecast devices")
     }
 
     pub fn chromecast_discover(&self) -> Result<Vec<ChromecastDevice>, String> {
@@ -807,7 +819,7 @@ impl ApiClient {
                 .unwrap_or_else(|| format!("Chromecast error HTTP {}", resp.status));
             return Err(msg);
         }
-        serde_json::from_value(val).map_err(|e| format!("Parse chromecast status: {e}"))
+        parse_json(val, "chromecast status")
     }
 
     pub fn chromecast_control(&self, action: &str, position: Option<f64>) -> Result<ChromecastStatus, String> {
@@ -816,11 +828,8 @@ impl ApiClient {
             payload["position"] = json!(pos);
         }
         let val = self.post("/v1/chromecast/control", &payload, DEFAULT_TIMEOUT)?;
-        if let Some(st) = val.get("status") {
-            serde_json::from_value(st.clone()).map_err(|e| format!("Parse chromecast status: {e}"))
-        } else {
-            serde_json::from_value(val).map_err(|e| format!("Parse chromecast status: {e}"))
-        }
+        let status_val = val.get("status").cloned().unwrap_or(val);
+        parse_json(status_val, "chromecast status")
     }
 
     pub fn chromecast_stop(&self) -> Result<(), String> {
@@ -1322,7 +1331,7 @@ pub struct IdentifyResult {
 
 impl IdentifyResult {
     pub fn from_value(val: Value) -> Result<Self, String> {
-        serde_json::from_value(val).map_err(|e| format!("Parse identify response: {e}"))
+        parse_json(val, "identify response")
     }
 
     pub fn is_page(&self) -> bool {
@@ -1492,20 +1501,6 @@ pub struct AcquireRequest {
     pub music: Option<MusicMeta>,
 }
 
-fn deserialize_string_or_default<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
-}
-
-fn deserialize_u64_or_default<'de, D>(deserializer: D) -> Result<u64, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(deserialize_opt_u64(deserializer)?.unwrap_or(0))
-}
-
 /// Parses a `/v1/jobs` reply tolerantly so one unexpected job never hides the rest.
 pub fn parse_jobs_value(val: &Value) -> Vec<AcquireJob> {
     val.get("jobs")
@@ -1530,15 +1525,15 @@ pub fn parse_mirror_job(val: &Value) -> Option<AcquireJob> {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AcquireJob {
-    #[serde(deserialize_with = "deserialize_string_or_default")]
+    #[serde(deserialize_with = "de_null_default")]
     pub job_id: String,
     pub id: Option<String>,
-    #[serde(deserialize_with = "deserialize_string_or_default")]
+    #[serde(deserialize_with = "de_null_default")]
     pub title: String,
-    #[serde(deserialize_with = "deserialize_string_or_default")]
+    #[serde(deserialize_with = "de_null_default")]
     pub plugin: String,
     pub source: Option<String>,
-    #[serde(deserialize_with = "deserialize_string_or_default")]
+    #[serde(deserialize_with = "de_null_default")]
     pub status: String,
     pub phase: Option<String>,
     pub peer: Option<String>,
@@ -1551,7 +1546,7 @@ pub struct AcquireJob {
     pub queue_place: Option<u64>,
     #[serde(deserialize_with = "deserialize_opt_u64")]
     pub speed: Option<u64>,
-    #[serde(deserialize_with = "deserialize_u64_or_default")]
+    #[serde(deserialize_with = "deserialize_u64_lenient")]
     pub bytes: u64,
     #[serde(deserialize_with = "deserialize_opt_u64")]
     pub total: Option<u64>,
@@ -1647,10 +1642,10 @@ pub struct SoulseekCandidate {
     #[serde(alias = "peer")]
     pub username: String,
     pub filename: String,
-    #[serde(deserialize_with = "deserialize_u64_or_default")]
+    #[serde(deserialize_with = "deserialize_u64_lenient")]
     pub size: u64,
     pub slots: bool,
-    #[serde(deserialize_with = "deserialize_u64_or_default")]
+    #[serde(deserialize_with = "deserialize_u64_lenient")]
     pub queue: u64,
     #[serde(deserialize_with = "deserialize_opt_u64")]
     pub bitrate: Option<u64>,
@@ -1918,25 +1913,22 @@ impl SourceSearchResult {
         }
 
         // Errors: either array of `{ source, message }` or map `{ source: "message" }`.
+        let extract_err = |v: &Value| {
+            v.as_str()
+                .or_else(|| v.get("message").and_then(Value::as_str))
+                .or_else(|| v.get("error").and_then(Value::as_str))
+                .unwrap_or("Search failed")
+                .to_string()
+        };
         if let Some(err_arr) = val.get("errors").and_then(Value::as_array) {
             for item in err_arr {
                 if let Some(src) = item.get("source").and_then(Value::as_str) {
-                    let msg = item
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .or_else(|| item.get("error").and_then(Value::as_str))
-                        .unwrap_or("Search failed");
-                    out.errors.insert(src.to_string(), msg.to_string());
+                    out.errors.insert(src.to_string(), extract_err(item));
                 }
             }
         } else if let Some(err_map) = val.get("errors").and_then(Value::as_object) {
             for (src, v) in err_map {
-                let msg = v
-                    .as_str()
-                    .or_else(|| v.get("message").and_then(Value::as_str))
-                    .or_else(|| v.get("error").and_then(Value::as_str))
-                    .unwrap_or("Search failed");
-                out.errors.insert(src.clone(), msg.to_string());
+                out.errors.insert(src.clone(), extract_err(v));
             }
         }
 
@@ -2113,69 +2105,51 @@ pub struct SoulseekSettings {
 }
 
 impl SoulseekSettings {
+    fn from_map(
+        map: &serde_json::Map<String, Value>,
+        user_key: &str,
+        pass_key: &str,
+        pass_set_key: Option<&str>,
+        share_key: &str,
+        uses_slsk_keys: bool,
+    ) -> Self {
+        let user = read_setting_str(map.get(user_key)).unwrap_or_default();
+        let password_set = map
+            .get(pass_key)
+            .and_then(|v| v.get("set").and_then(Value::as_bool))
+            .or_else(|| pass_set_key.and_then(|k| read_setting_bool(map.get(k))))
+            .unwrap_or_else(|| !read_setting_str(map.get(pass_key)).unwrap_or_default().is_empty());
+        let share = read_setting_bool(map.get(share_key)).unwrap_or(false);
+        SoulseekSettings {
+            user,
+            password_set,
+            share,
+            uses_slsk_keys,
+        }
+    }
+
     pub fn from_value(val: &Value) -> Self {
-        let settings_obj = val.get("settings").and_then(Value::as_object);
-        let top_obj = val.as_object();
+        let has_slsk = |m: &serde_json::Map<String, Value>| {
+            m.contains_key("slskUser") || m.contains_key("slskPass") || m.contains_key("slskShare")
+        };
+        let has_soulseek = |m: &serde_json::Map<String, Value>| {
+            m.contains_key("soulseekUser") || m.contains_key("soulseekPassword") || m.contains_key("soulseekShare")
+        };
 
-        // Check `slskUser` inside `settings` (src/settings.js view shape)
-        if let Some(s) = settings_obj {
-            if s.contains_key("slskUser") || s.contains_key("slskPass") || s.contains_key("slskShare") {
-                let user = read_setting_str(s.get("slskUser")).unwrap_or_default();
-                let password_set = s
-                    .get("slskPass")
-                    .and_then(|v| v.get("set").and_then(Value::as_bool))
-                    .unwrap_or_else(|| !read_setting_str(s.get("slskPass")).unwrap_or_default().is_empty());
-                let share = read_setting_bool(s.get("slskShare")).unwrap_or(false);
-                return SoulseekSettings {
-                    user,
-                    password_set,
-                    share,
-                    uses_slsk_keys: true,
-                };
+        if let Some(s) = val.get("settings").and_then(Value::as_object) {
+            if has_slsk(s) {
+                return Self::from_map(s, "slskUser", "slskPass", None, "slskShare", true);
             }
-            if s.contains_key("soulseekUser") || s.contains_key("soulseekPassword") || s.contains_key("soulseekShare") {
-                let user = read_setting_str(s.get("soulseekUser")).unwrap_or_default();
-                let password_set = s
-                    .get("soulseekPassword")
-                    .and_then(|v| v.get("set").and_then(Value::as_bool))
-                    .or_else(|| read_setting_bool(s.get("soulseekPasswordSet")))
-                    .unwrap_or_else(|| !read_setting_str(s.get("soulseekPassword")).unwrap_or_default().is_empty());
-                let share = read_setting_bool(s.get("soulseekShare")).unwrap_or(false);
-                return SoulseekSettings {
-                    user,
-                    password_set,
-                    share,
-                    uses_slsk_keys: false,
-                };
+            if has_soulseek(s) {
+                return Self::from_map(s, "soulseekUser", "soulseekPassword", Some("soulseekPasswordSet"), "soulseekShare", false);
             }
         }
-
-        // Check flat top-level fields (`{ soulseekUser, soulseekPasswordSet, soulseekShare }` or `slsk*`)
-        if let Some(top) = top_obj {
-            if top.contains_key("slskUser") || top.contains_key("slskPass") || top.contains_key("slskShare") {
-                let user = read_setting_str(top.get("slskUser")).unwrap_or_default();
-                let password_set = read_setting_bool(top.get("slskPassSet"))
-                    .unwrap_or_else(|| !read_setting_str(top.get("slskPass")).unwrap_or_default().is_empty());
-                let share = read_setting_bool(top.get("slskShare")).unwrap_or(false);
-                return SoulseekSettings {
-                    user,
-                    password_set,
-                    share,
-                    uses_slsk_keys: true,
-                };
+        if let Some(top) = val.as_object() {
+            if has_slsk(top) {
+                return Self::from_map(top, "slskUser", "slskPass", Some("slskPassSet"), "slskShare", true);
             }
-            let user = read_setting_str(top.get("soulseekUser")).unwrap_or_default();
-            let password_set = read_setting_bool(top.get("soulseekPasswordSet"))
-                .unwrap_or_else(|| !read_setting_str(top.get("soulseekPassword")).unwrap_or_default().is_empty());
-            let share = read_setting_bool(top.get("soulseekShare")).unwrap_or(false);
-            return SoulseekSettings {
-                user,
-                password_set,
-                share,
-                uses_slsk_keys: false,
-            };
+            return Self::from_map(top, "soulseekUser", "soulseekPassword", Some("soulseekPasswordSet"), "soulseekShare", false);
         }
-
         SoulseekSettings::default()
     }
 }
@@ -2382,13 +2356,7 @@ pub struct DiscoverCreator {
 
 impl DiscoverCreator {
     pub fn display_name(&self) -> &str {
-        if !self.name.trim().is_empty() {
-            self.name.trim()
-        } else if !self.handle.trim().is_empty() {
-            self.handle.trim()
-        } else {
-            self.id.as_str()
-        }
+        display_name_or(&self.name, &self.handle, &self.id)
     }
 
     pub fn source_label(&self) -> &'static str {
@@ -2544,13 +2512,7 @@ pub struct DiscoverWatchCreator {
 
 impl DiscoverWatchCreator {
     pub fn display_name(&self) -> &str {
-        if !self.name.trim().is_empty() {
-            self.name.trim()
-        } else if !self.handle.trim().is_empty() {
-            self.handle.trim()
-        } else {
-            discover_source_label(&self.source)
-        }
+        display_name_or(&self.name, &self.handle, discover_source_label(&self.source))
     }
 }
 
@@ -2607,13 +2569,7 @@ pub struct DiscoverChannelProfile {
 
 impl DiscoverChannelProfile {
     pub fn display_name(&self) -> &str {
-        if !self.name.trim().is_empty() {
-            self.name.trim()
-        } else if !self.handle.trim().is_empty() {
-            self.handle.trim()
-        } else {
-            self.id.as_str()
-        }
+        display_name_or(&self.name, &self.handle, &self.id)
     }
 
     pub fn source_label(&self) -> &'static str {
@@ -2737,14 +2693,7 @@ pub fn record_visited_shelf(list: &mut Vec<VisitedShelf>, peer: &str, tracks: us
 // ---- Display helpers ----
 
 pub fn format_duration(secs: u64) -> String {
-    let h = secs / 3600;
-    let m = (secs % 3600) / 60;
-    let s = secs % 60;
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m}:{s:02}")
-    }
+    crate::playback::clock(Duration::from_secs(secs))
 }
 
 pub fn split_artist_title(raw: &str, fallback_artist: Option<&str>) -> (String, String) {
@@ -3133,45 +3082,31 @@ fn fold_art_text(raw: &str) -> String {
 }
 
 pub(crate) fn strip_album_edition_tags(raw: &str) -> String {
+    const BRACKET_NOISE: &[&str] = &[
+        "soundcloud", "youtube", "rumble", "flac", "mp3", "aac", "opus", "24bit",
+        "remaster", "deluxe", "explicit", "clean", "bonus", "edition", "version",
+    ];
+    const PAREN_NOISE: &[&str] = &[
+        "remaster", "deluxe", "expanded", "explicit", "clean", "bonus", "edition",
+        "anniversary", "special", "standard", "complete", "soundtrack", "original",
+        "soundcloud", "youtube", "rumble",
+    ];
     let mut cur = raw.trim();
     loop {
         let trimmed = cur.trim_end();
-        let next = if let Some(inner_start) = trimmed.rfind('[')
-            && trimmed.ends_with(']')
-            && inner_start > 0
-        {
-            let tag = trimmed[inner_start + 1..trimmed.len() - 1].to_ascii_lowercase();
-            let is_noise = [
-                "soundcloud", "youtube", "rumble", "flac", "mp3", "aac", "opus", "24bit",
-                "remaster", "deluxe", "explicit", "clean", "bonus", "edition", "version",
-            ]
-            .iter()
-            .any(|k| tag.contains(k));
-            if is_noise {
-                Some(trimmed[..inner_start].trim_end())
-            } else {
-                None
-            }
-        } else if let Some(inner_start) = trimmed.rfind('(')
-            && trimmed.ends_with(')')
-            && inner_start > 0
-        {
-            let tag = trimmed[inner_start + 1..trimmed.len() - 1].to_ascii_lowercase();
-            let is_noise = [
-                "remaster", "deluxe", "expanded", "explicit", "clean", "bonus", "edition",
-                "anniversary", "special", "standard", "complete", "soundtrack", "original",
-                "soundcloud", "youtube", "rumble",
-            ]
-            .iter()
-            .any(|k| tag.contains(k));
-            if is_noise {
-                Some(trimmed[..inner_start].trim_end())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let next = [('[' , ']', BRACKET_NOISE), ('(', ')', PAREN_NOISE)]
+            .into_iter()
+            .find_map(|(open, close, keywords)| {
+                let start = trimmed.rfind(open)?;
+                if !trimmed.ends_with(close) || start == 0 {
+                    return None;
+                }
+                let tag = trimmed[start + 1..trimmed.len() - 1].to_ascii_lowercase();
+                keywords
+                    .iter()
+                    .any(|k| tag.contains(k))
+                    .then(|| trimmed[..start].trim_end())
+            });
         match next {
             Some(s) if !s.is_empty() && s.len() < cur.len() => cur = s,
             _ => break,
@@ -3726,40 +3661,12 @@ pub fn resolve_album_art_with_ids(
 
 #[allow(dead_code)]
 pub fn resolve_video_poster_url(imdb: &str, client: Option<&ApiClient>, p2p_only: bool) -> Option<String> {
-    let (tt, canonical) = normalize_imdb_parts(imdb)?;
-    if let Some(c) = client
-        && let Ok(Some(card)) = c.meta_card(&canonical)
-        && let Some(p) = card.poster_url.as_deref().filter(|s| !s.trim().is_empty())
-    {
-        return Some(c.resolve_local_art_url(p));
-    }
-    if p2p_only {
-        None
-    } else {
-        imdb_poster_url(&tt)
-    }
+    resolve_video_art_with_options(imdb, client, p2p_only, false).poster_url
 }
 
 #[allow(dead_code)]
 pub fn resolve_video_backdrop_url(imdb: &str, client: Option<&ApiClient>, p2p_only: bool) -> Option<String> {
-    let (tt, canonical) = normalize_imdb_parts(imdb)?;
-    if let Some(c) = client {
-        if let Ok(Some(card)) = c.meta_card(&canonical)
-            && let Some(bg) = card.backdrop_url.as_deref().filter(|s| !s.trim().is_empty())
-        {
-            return Some(c.resolve_local_art_url(bg));
-        }
-        if let Ok(Some(detail)) = c.meta_detail(&canonical)
-            && let Some(bg) = detail.backdrop_url.as_deref().filter(|s| !s.trim().is_empty())
-        {
-            return Some(c.resolve_local_art_url(bg));
-        }
-    }
-    if p2p_only {
-        None
-    } else {
-        imdb_backdrop_url(&tt)
-    }
+    resolve_video_art_with_options(imdb, client, p2p_only, true).backdrop_url
 }
 
 /// Fetches artwork bytes from local P2P `/v1/art/*` (always permitted), follows local
@@ -4084,6 +3991,39 @@ enum MetaWritebackJob {
     },
 }
 
+fn build_meta_card_fields(
+    id: String,
+    kind: Option<&str>,
+    title: Option<&str>,
+    year: Option<u16>,
+    rating_x10: Option<u16>,
+    genres: &[String],
+    max_genres: Option<usize>,
+) -> serde_json::Map<String, Value> {
+    let mut map = serde_json::Map::new();
+    map.insert("id".into(), Value::String(id));
+    if let Some(kind) = kind.map(str::trim).filter(|s| !s.is_empty()) {
+        map.insert("kind".into(), Value::String(kind.to_string()));
+    }
+    if let Some(title) = title.map(str::trim).filter(|s| !s.is_empty()) {
+        map.insert("title".into(), Value::String(title.to_string()));
+    }
+    if let Some(year) = year.filter(|&y| y > 0) {
+        map.insert("year".into(), Value::from(year));
+    }
+    if let Some(rating) = rating_x10.filter(|&r| r > 0 && r <= 100) {
+        map.insert("ratingX10".into(), Value::from(rating));
+    }
+    if !genres.is_empty() {
+        let limit = max_genres.unwrap_or(genres.len());
+        map.insert(
+            "genres".into(),
+            Value::Array(genres.iter().take(limit).cloned().map(Value::String).collect()),
+        );
+    }
+    map
+}
+
 fn build_meta_detail_cache_payload(info: &MetaDetailWriteback) -> Value {
     let clean_tt = info.imdb.trim().trim_start_matches("imdb:");
     let canonical_id = if info.imdb.trim().starts_with("imdb:") {
@@ -4091,29 +4031,17 @@ fn build_meta_detail_cache_payload(info: &MetaDetailWriteback) -> Value {
     } else {
         format!("imdb:{clean_tt}")
     };
-    let mut map = serde_json::Map::new();
-    map.insert("id".into(), Value::String(canonical_id));
-    if let Some(kind) = info.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        map.insert("kind".into(), Value::String(kind.to_string()));
-    }
-    let title = info.title.trim();
-    if !title.is_empty() {
-        map.insert("title".into(), Value::String(title.to_string()));
-    }
-    if let Some(year) = info.year.filter(|&y| y > 0) {
-        map.insert("year".into(), Value::from(year));
-    }
-    if let Some(rating) = info.rating_x10.filter(|&r| r > 0 && r <= 100) {
-        map.insert("ratingX10".into(), Value::from(rating));
-    }
+    let mut map = build_meta_card_fields(
+        canonical_id,
+        info.kind.as_deref(),
+        Some(info.title.as_str()),
+        info.year,
+        info.rating_x10,
+        &info.genres,
+        Some(16),
+    );
     if let Some(runtime) = info.runtime_min.filter(|&r| r > 0) {
         map.insert("runtimeMin".into(), Value::from(runtime));
-    }
-    if !info.genres.is_empty() {
-        map.insert(
-            "genres".into(),
-            Value::Array(info.genres.iter().take(16).cloned().map(Value::String).collect()),
-        );
     }
     let items: Vec<Value> = info
         .items
@@ -4181,26 +4109,15 @@ fn meta_writeback_sender() -> &'static std::sync::mpsc::SyncSender<MetaWriteback
                                     continue;
                                 }
                             }
-                            let mut map = serde_json::Map::new();
-                            map.insert("id".into(), Value::String(info.imdb.clone()));
-                            if let Some(kind) = info.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                                map.insert("kind".into(), Value::String(kind.to_string()));
-                            }
-                            if let Some(title) = info.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                                map.insert("title".into(), Value::String(title.to_string()));
-                            }
-                            if let Some(year) = info.year.filter(|&y| y > 0) {
-                                map.insert("year".into(), Value::from(year));
-                            }
-                            if let Some(rating) = info.rating_x10.filter(|&r| r > 0 && r <= 100) {
-                                map.insert("ratingX10".into(), Value::from(rating));
-                            }
-                            if !info.genres.is_empty() {
-                                map.insert(
-                                    "genres".into(),
-                                    Value::Array(info.genres.iter().cloned().map(Value::String).collect()),
-                                );
-                            }
+                            let mut map = build_meta_card_fields(
+                                info.imdb,
+                                info.kind.as_deref(),
+                                info.title.as_deref(),
+                                info.year,
+                                info.rating_x10,
+                                &info.genres,
+                                None,
+                            );
                             let field = if info.is_backdrop {
                                 "backdropBase64"
                             } else {
@@ -4398,9 +4315,7 @@ pub fn search_creators_typeahead_with_policy(
 
     let mut results = c.discover_creators_search(trimmed, 6).unwrap_or_default();
     for item in &mut results {
-        if item.avatar_url.starts_with('/') {
-            item.avatar_url = c.resolve_local_art_url(&item.avatar_url);
-        }
+        resolve_relative_art_url(c, &mut item.avatar_url);
     }
     if !results.is_empty()
         && let Ok(mut guard) = cache.lock()
@@ -4432,6 +4347,36 @@ pub fn primary_artist(raw: &str) -> String {
     s[..cut].trim().to_string()
 }
 
+fn push_p2p_album_and_artist(
+    client: &ApiClient,
+    title: String,
+    subtitle: &str,
+    year: u32,
+    poster_url: Option<&str>,
+    genre: String,
+    albums: &mut Vec<SuggestedAlbum>,
+    seen_albums: &mut HashSet<String>,
+    artists: &mut Vec<SuggestedArtist>,
+    seen_artists: &mut HashSet<String>,
+) {
+    let art_url = poster_url
+        .map(|p| client.resolve_local_art_url(p))
+        .unwrap_or_default();
+    let artist = subtitle.trim().to_string();
+    let alb_key = format!("{}::{}", artist.to_ascii_lowercase(), title.to_ascii_lowercase());
+    if !title.is_empty() && seen_albums.insert(alb_key) {
+        albums.push(SuggestedAlbum {
+            title,
+            artist: artist.clone(),
+            year: if year > 0 { year.to_string() } else { String::new() },
+            art_url: art_url.clone(),
+        });
+    }
+    if !artist.is_empty() && seen_artists.insert(artist.to_ascii_lowercase()) {
+        artists.push(SuggestedArtist { name: artist, genre, art_url });
+    }
+}
+
 fn music_discover_from_p2p(
     mood: &str,
     query: &str,
@@ -4445,28 +4390,18 @@ fn music_discover_from_p2p(
     if !query.is_empty() {
         if let Ok(hits) = client.meta_search("album", query, 12) {
             for hit in hits {
-                let art_url = hit
-                    .poster_url
-                    .as_deref()
-                    .map(|p| client.resolve_local_art_url(p))
-                    .unwrap_or_default();
-                let artist = hit.subtitle.trim().to_string();
-                let alb_key = format!("{}::{}", artist.to_ascii_lowercase(), hit.title.to_ascii_lowercase());
-                if !hit.title.is_empty() && seen_albums.insert(alb_key) {
-                    albums.push(SuggestedAlbum {
-                        title: hit.title,
-                        artist: artist.clone(),
-                        year: if hit.year > 0 { hit.year.to_string() } else { String::new() },
-                        art_url: art_url.clone(),
-                    });
-                }
-                if !artist.is_empty() && seen_artists.insert(artist.to_ascii_lowercase()) {
-                    artists.push(SuggestedArtist {
-                        name: artist,
-                        genre: "P2P Catalog".to_string(),
-                        art_url,
-                    });
-                }
+                push_p2p_album_and_artist(
+                    client,
+                    hit.title,
+                    &hit.subtitle,
+                    hit.year,
+                    hit.poster_url.as_deref(),
+                    "P2P Catalog".to_string(),
+                    &mut albums,
+                    &mut seen_albums,
+                    &mut artists,
+                    &mut seen_artists,
+                );
             }
         }
         if let Ok(hits) = client.meta_search("artist", query, 8) {
@@ -4501,29 +4436,19 @@ fn music_discover_from_p2p(
         };
         if let Some(list) = list {
             for card in list.cards {
-                let art_url = card
-                    .poster_url
-                    .as_deref()
-                    .map(|p| client.resolve_local_art_url(p))
-                    .unwrap_or_default();
-                let artist = card.subtitle.trim().to_string();
                 let genre = card.genres.first().cloned().unwrap_or_else(|| "Music".to_string());
-                let alb_key = format!("{}::{}", artist.to_ascii_lowercase(), card.title.to_ascii_lowercase());
-                if !card.title.is_empty() && seen_albums.insert(alb_key) {
-                    albums.push(SuggestedAlbum {
-                        title: card.title,
-                        artist: artist.clone(),
-                        year: if card.year > 0 { card.year.to_string() } else { String::new() },
-                        art_url: art_url.clone(),
-                    });
-                }
-                if !artist.is_empty() && seen_artists.insert(artist.to_ascii_lowercase()) {
-                    artists.push(SuggestedArtist {
-                        name: artist,
-                        genre,
-                        art_url,
-                    });
-                }
+                push_p2p_album_and_artist(
+                    client,
+                    card.title,
+                    &card.subtitle,
+                    card.year,
+                    card.poster_url.as_deref(),
+                    genre,
+                    &mut albums,
+                    &mut seen_albums,
+                    &mut artists,
+                    &mut seen_artists,
+                );
             }
         }
     }
@@ -4605,19 +4530,13 @@ pub fn fetch_music_discover_with_policy(
                 result.query = clean_query.to_string();
             }
             for a in &mut result.artists {
-                if a.art_url.starts_with('/') {
-                    a.art_url = c.resolve_local_art_url(&a.art_url);
-                }
+                resolve_relative_art_url(c, &mut a.art_url);
             }
             for s in &mut result.songs {
-                if s.art_url.starts_with('/') {
-                    s.art_url = c.resolve_local_art_url(&s.art_url);
-                }
+                resolve_relative_art_url(c, &mut s.art_url);
             }
             for al in &mut result.albums {
-                if al.art_url.starts_with('/') {
-                    al.art_url = c.resolve_local_art_url(&al.art_url);
-                }
+                resolve_relative_art_url(c, &mut al.art_url);
             }
             if (!result.artists.is_empty() || !result.songs.is_empty() || !result.albums.is_empty())
                 && let Ok(mut guard) = cache.lock()

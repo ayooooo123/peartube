@@ -190,16 +190,10 @@ enum TvWatchHistoryFilter: String, CaseIterable, Identifiable {
     var label: String { rawValue }
 }
 
-struct TvRecentWatchItem: Identifiable, Codable, Hashable {
+struct TvRecentWatchItem: Identifiable, Codable, Hashable, RecentWatchItemLike {
     var id, kind, title, subtitle, imdbId, mediaType, entryKey, externalUrl, source, backdropUrl, thumbnailUrl: String
     var year, season, episode: Int?
     var positionMs, durationMs, watchedAtMs: Int64
-
-    var progressFraction: Double { durationMs > 0 ? min(1.0, max(0.0, Double(positionMs) / Double(durationMs))) : 0 }
-    var remainingMs: Int64? {
-        guard durationMs > 0, positionMs > 0, positionMs < durationMs - 30_000 else { return nil }
-        return max(60_000, durationMs - positionMs)
-    }
 
     init(
         id: String, kind: String = "catalog", title: String, subtitle: String = "", imdbId: String = "",
@@ -215,37 +209,21 @@ struct TvRecentWatchItem: Identifiable, Codable, Hashable {
 }
 
 enum TvRecentWatchLogic {
-    static let maxItems = 200
+    static let maxItems = SharedRecentWatchLogic.maxItems
     static func normalizeImdbId(_ raw: String) -> String { SharedShelfLogic.normalizeImdbId(raw) }
     static func stripEpisodeSuffix(_ title: String) -> String { SharedShelfLogic.stripEpisodeSuffix(title) }
     static func isResumable(positionMs: Int64, durationMs: Int64) -> Bool { SharedShelfLogic.isResumable(positionMs: positionMs, durationMs: durationMs) }
-
-    static func resumePositionMs(item: TvRecentWatchItem?) -> Int64 {
-        guard let item else { return 0 }
-        return isResumable(positionMs: item.positionMs, durationMs: item.durationMs) ? item.positionMs : 0
-    }
+    static func resumePositionMs(item: TvRecentWatchItem?) -> Int64 { SharedRecentWatchLogic.resumePositionMs(item: item) }
 
     static func resumePositionMs(
         items: [TvRecentWatchItem], id: String = "", imdbId: String = "", season: Int? = nil, episode: Int? = nil,
         entryKey: String = "", externalUrl: String = ""
     ) -> Int64 {
-        let cleanId = id.trimmingCharacters(in: .whitespacesAndNewlines), cleanImdb = normalizeImdbId(imdbId)
-        let cleanEntryKey = entryKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanExtUrl = externalUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        let matched = items.first { item in
-            let epMatch = (season == nil && episode == nil) || (item.season == season && item.episode == episode)
-            if !cleanEntryKey.isEmpty && item.entryKey == cleanEntryKey { return true }
-            if !cleanExtUrl.isEmpty && item.externalUrl.caseInsensitiveCompare(cleanExtUrl) == .orderedSame { return true }
-            if !cleanId.isEmpty && item.id == cleanId && epMatch { return true }
-            if !cleanImdb.isEmpty && normalizeImdbId(item.imdbId) == cleanImdb && epMatch { return true }
-            return false
-        }
-        return resumePositionMs(item: matched)
+        SharedRecentWatchLogic.resumePositionMs(items: items, id: id, imdbId: imdbId, season: season, episode: episode, entryKey: entryKey, externalUrl: externalUrl)
     }
 
     static func latestWatchedForImdb(_ items: [TvRecentWatchItem], imdbId: String) -> TvRecentWatchItem? {
-        let clean = normalizeImdbId(imdbId)
-        return clean.isEmpty ? nil : items.first { normalizeImdbId($0.imdbId) == clean }
+        SharedRecentWatchLogic.latestWatchedForImdb(items, imdbId: imdbId)
     }
 
     static func resolveResumeEpisode(
@@ -258,39 +236,10 @@ enum TvRecentWatchLogic {
     }
 
     static func upsert(existing: [TvRecentWatchItem], incoming: TvRecentWatchItem, maxItems: Int = maxItems) -> [TvRecentWatchItem] {
-        let cleanId = incoming.id.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanId.isEmpty else { return existing }
-        let merged: TvRecentWatchItem
-        if let prev = existing.first(where: { $0.id == cleanId }) {
-            let episodeChanged = (incoming.season != nil || incoming.episode != nil)
-                && (prev.season != nil || prev.episode != nil)
-                && (incoming.season != prev.season || incoming.episode != prev.episode)
-            merged = TvRecentWatchItem(
-                id: cleanId,
-                kind: incoming.kind.isEmpty ? prev.kind : incoming.kind,
-                title: incoming.title.isEmpty ? prev.title : incoming.title,
-                subtitle: incoming.subtitle.isEmpty ? prev.subtitle : incoming.subtitle,
-                imdbId: incoming.imdbId.isEmpty ? prev.imdbId : incoming.imdbId,
-                mediaType: incoming.mediaType.isEmpty ? prev.mediaType : incoming.mediaType,
-                entryKey: incoming.entryKey.isEmpty ? prev.entryKey : incoming.entryKey,
-                externalUrl: incoming.externalUrl.isEmpty ? prev.externalUrl : incoming.externalUrl,
-                source: incoming.source.isEmpty ? prev.source : incoming.source,
-                backdropUrl: incoming.backdropUrl.isEmpty ? prev.backdropUrl : incoming.backdropUrl,
-                thumbnailUrl: incoming.thumbnailUrl.isEmpty ? prev.thumbnailUrl : incoming.thumbnailUrl,
-                year: incoming.year ?? prev.year,
-                season: incoming.season ?? prev.season,
-                episode: incoming.episode ?? prev.episode,
-                positionMs: (episodeChanged || incoming.positionMs > 0) ? incoming.positionMs : prev.positionMs,
-                durationMs: (episodeChanged || incoming.durationMs > 0) ? incoming.durationMs : prev.durationMs,
-                watchedAtMs: incoming.watchedAtMs > 0 ? incoming.watchedAtMs : prev.watchedAtMs
-            )
-        } else {
-            merged = incoming
-        }
-        return Array(([merged] + existing.filter { $0.id != cleanId }).prefix(max(1, maxItems)))
+        SharedRecentWatchLogic.upsert(existing: existing, incoming: incoming, maxItems: maxItems)
     }
 
-    static func remove(existing: [TvRecentWatchItem], id: String) -> [TvRecentWatchItem] { existing.filter { $0.id != id } }
+    static func remove(existing: [TvRecentWatchItem], id: String) -> [TvRecentWatchItem] { SharedRecentWatchLogic.remove(existing: existing, id: id) }
 
     static func filter(items: [TvRecentWatchItem], by filter: TvWatchHistoryFilter) -> [TvRecentWatchItem] {
         switch filter {

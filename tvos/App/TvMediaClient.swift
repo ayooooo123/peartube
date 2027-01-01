@@ -135,14 +135,13 @@ final class TvRelayDiscovery: NSObject, ObservableObject, NetServiceBrowserDeleg
     }
 }
 
-// MARK: - Unified Relay + Cinemeta Media Client
+// MARK: - Relay Media Client
 
 let tvBrowserUserAgent =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 actor TvMediaClient {
     private let session: URLSession
-    private let cinemetaBase = "https://v3-cinemeta.strem.io"
 
     init(configuration config: URLSessionConfiguration = .default) {
         config.timeoutIntervalForRequest = 14
@@ -152,36 +151,70 @@ actor TvMediaClient {
         self.session = URLSession(configuration: config)
     }
 
-    func browseCatalog(relayUrl: String?, type: String, list: String = "top", genre: String = "", query: String = "", skip: Int = 0) async -> [TvCatalogItem] {
-        await catalogAnswer(relayUrl: relayUrl, type: type, list: list, genre: genre, query: query, skip: skip) ?? []
+    func browseCatalog(
+        relayUrl: String?, type: String, list: String = "top", genre: String = "",
+        query: String = "", skip: Int = 0, seed: String = "", scope: String = ""
+    ) async -> [TvCatalogItem] {
+        await fetchRelayCatalog(relayUrl: relayUrl, type: type, list: list, genre: genre, query: query, skip: skip, seed: seed, scope: scope) ?? []
     }
 
     func searchCatalog(relayUrl: String?, query: String) async -> [TvCatalogItem]? {
-        async let movies = catalogAnswer(relayUrl: relayUrl, type: "movie", list: "top", genre: "", query: query, skip: 0)
-        async let series = catalogAnswer(relayUrl: relayUrl, type: "series", list: "top", genre: "", query: query, skip: 0)
+        async let movies = fetchRelayCatalog(relayUrl: relayUrl, type: "movie", list: "top", genre: "", query: query, skip: 0)
+        async let series = fetchRelayCatalog(relayUrl: relayUrl, type: "series", list: "top", genre: "", query: query, skip: 0)
         let answers = await [movies, series].compactMap { $0 }
         return answers.isEmpty ? nil : answers.flatMap { $0 }
     }
 
-    private func catalogAnswer(relayUrl: String?, type: String, list: String, genre: String, query: String, skip: Int) async -> [TvCatalogItem]? {
-        var relayItems: [TvCatalogItem]?
-        if let relay = cleanBase(relayUrl) {
-            relayItems = await fetchRelayCatalog(relay: relay, type: type, list: list, genre: genre, query: query, skip: skip)
-            if let relayItems, !relayItems.isEmpty { return relayItems }
+    func fetchCatalogShelves(
+        relayUrl: String?, surface: String, seed: String = "", offset: Int = 0, limit: Int = 4,
+        shelfId: String = "", skip: Int = 0, exclude: [String] = [],
+        type: String = "", list: String = "", genre: String = ""
+    ) async -> (shelves: [TvCatalogShelf], hasMoreShelves: Bool)? {
+        guard let relay = cleanBase(relayUrl),
+              let url = relayURL(relay, "/v1/catalog/shelves", [
+                  ("surface", surface), ("offset", String(offset)), ("limit", String(limit)),
+                  ("seed", seed), ("shelfId", shelfId), ("skip", skip > 0 ? String(skip) : ""),
+                  ("exclude", exclude.prefix(250).joined(separator: ",")), ("type", type), ("list", list), ("genre", genre)
+              ]),
+              let json = await jsonDict(url: url, timeout: 15),
+              let rawShelves = json["shelves"] as? [[String: Any]] else { return nil }
+        let shelves: [TvCatalogShelf] = rawShelves.compactMap { row in
+            let id = Self.trim(row["id"])
+            guard !id.isEmpty else { return nil }
+            let mediaType = Self.trim(row["type"]).isEmpty ? "movie" : Self.trim(row["type"])
+            let parsed = ((row["items"] as? [[String: Any]]) ?? []).compactMap { Self.parseCatalogItem($0, fallbackType: mediaType, relayUrl: relay) }
+            return TvCatalogShelf(
+                id: id, title: Self.trim(row["title"]), type: mediaType,
+                list: Self.trim(row["list"]).isEmpty ? "top" : Self.trim(row["list"]), genre: Self.trim(row["genre"]),
+                items: parsed, hasMore: (row["hasMore"] as? Bool) ?? (parsed.count >= 20),
+                nextSkip: (row["nextSkip"] as? NSNumber)?.intValue ?? parsed.count
+            )
         }
-        return await fetchCinemetaCatalog(type: type, list: list, genre: genre, query: query, skip: skip) ?? relayItems
+        return (shelves, (json["hasMoreShelves"] as? Bool) ?? false)
     }
 
     func fetchTitleDetail(relayUrl: String?, imdbId: String, type: String) async -> TvCatalogDetail? {
         let cleanImdb = TvArtworkURL.extractImdbId(imdbId) ?? imdbId
-        if let relay = cleanBase(relayUrl), let detail = await fetchRelayDetail(relay: relay, imdbId: cleanImdb, type: type) { return detail }
-        return await fetchCinemetaDetail(imdbId: cleanImdb, type: type)
+        guard let relay = cleanBase(relayUrl),
+              let url = relayURL(relay, "/v1/catalog/title/\(cleanImdb)", [("type", type)]),
+              let json = await jsonDict(url: url, timeout: 10) else { return nil }
+        return Self.parseCatalogDetail(json, fallbackImdb: cleanImdb, fallbackType: type, relayUrl: relay)
     }
 
-    func fetchSimilarCatalog(relayUrl: String?, imdbId: String, type: String, limit: Int = 18) async -> (items: [TvCatalogItem], provisional: Bool)? {
-        let cleanImdb = TvArtworkURL.extractImdbId(imdbId) ?? imdbId
-        guard !cleanImdb.isEmpty, let relay = cleanBase(relayUrl) else { return nil }
-        return await fetchRelaySimilar(relay: relay, imdbId: cleanImdb, type: type, limit: limit)
+    func fetchSimilarCatalog(
+        relayUrl: String?, imdbId: String, type: String, limit: Int = 18,
+        genres: [String] = [], title: String = "", year: Int? = nil, seed: String = ""
+    ) async -> (items: [TvCatalogItem], provisional: Bool)? {
+        let cleanImdb = imdbId == "fallback" ? "fallback" : (TvArtworkURL.extractImdbId(imdbId) ?? imdbId)
+        guard !cleanImdb.isEmpty, let relay = cleanBase(relayUrl),
+              let url = relayURL(relay, "/v1/catalog/similar/\(cleanImdb)", [
+                  ("type", type), ("limit", limit > 0 ? String(limit) : ""),
+                  ("genres", genres.joined(separator: ",")), ("title", title),
+                  ("year", year.flatMap { $0 > 0 ? String($0) : nil } ?? ""), ("seed", seed)
+              ]),
+              let json = await jsonDict(url: url, timeout: 15),
+              let rows = json["items"] as? [[String: Any]] else { return nil }
+        return (rows.compactMap { Self.parseCatalogItem($0, fallbackType: type, relayUrl: relay) }, (json["provisional"] as? Bool) ?? false)
     }
 
     // MARK: Relay Endpoints
@@ -266,57 +299,27 @@ actor TvMediaClient {
         return (resolved, (json["provider"] as? String) ?? "Relay")
     }
 
-    // MARK: Private Relay & Cinemeta Parsers
+    // MARK: Private Relay Parsers
 
-    private func fetchRelayCatalog(relay: String, type: String, list: String, genre: String, query: String, skip: Int) async -> [TvCatalogItem]? {
-        guard var comps = URLComponents(string: "\(relay)/v1/catalog/browse") else { return nil }
-        var items = [URLQueryItem(name: "type", value: type), URLQueryItem(name: "list", value: list)]
-        if !genre.isEmpty { items.append(URLQueryItem(name: "genre", value: genre)) }
-        if !query.isEmpty { items.append(URLQueryItem(name: "q", value: query)) }
-        if skip > 0 { items.append(URLQueryItem(name: "skip", value: String(skip))) }
-        comps.queryItems = items
-        guard let url = comps.url, let json = await jsonDict(url: url, timeout: 10),
+    private func relayURL(_ relay: String, _ path: String, _ query: [(String, String)]) -> URL? {
+        guard var comps = URLComponents(string: "\(relay)\(path)") else { return nil }
+        let items = query.compactMap { $0.1.isEmpty ? nil : URLQueryItem(name: $0.0, value: $0.1) }
+        if !items.isEmpty { comps.queryItems = items }
+        return comps.url
+    }
+
+    private func fetchRelayCatalog(
+        relayUrl: String?, type: String, list: String, genre: String, query: String,
+        skip: Int, seed: String = "", scope: String = ""
+    ) async -> [TvCatalogItem]? {
+        guard let relay = cleanBase(relayUrl),
+              let url = relayURL(relay, "/v1/catalog/browse", [
+                  ("type", type), ("list", list), ("genre", genre), ("q", query),
+                  ("skip", skip > 0 ? String(skip) : ""), ("seed", seed), ("scope", scope)
+              ]),
+              let json = await jsonDict(url: url, timeout: 10),
               let rows = (json["items"] as? [[String: Any]]) ?? (json["metas"] as? [[String: Any]]) else { return nil }
         return rows.compactMap { Self.parseCatalogItem($0, fallbackType: type, relayUrl: relay) }
-    }
-
-    private func fetchRelaySimilar(relay: String, imdbId: String, type: String, limit: Int) async -> (items: [TvCatalogItem], provisional: Bool)? {
-        guard var comps = URLComponents(string: "\(relay)/v1/catalog/similar/\(imdbId)") else { return nil }
-        comps.queryItems = [URLQueryItem(name: "type", value: type)] + (limit > 0 ? [URLQueryItem(name: "limit", value: String(limit))] : [])
-        guard let url = comps.url, let json = await jsonDict(url: url, timeout: 15),
-              let rows = json["items"] as? [[String: Any]] else { return nil }
-        return (rows.compactMap { Self.parseCatalogItem($0, fallbackType: type, relayUrl: relay) }, (json["provisional"] as? Bool) ?? false)
-    }
-
-    private func fetchRelayDetail(relay: String, imdbId: String, type: String) async -> TvCatalogDetail? {
-        guard var comps = URLComponents(string: "\(relay)/v1/catalog/title/\(imdbId)") else { return nil }
-        comps.queryItems = [URLQueryItem(name: "type", value: type)]
-        guard let url = comps.url, let json = await jsonDict(url: url, timeout: 10) else { return nil }
-        return Self.parseCatalogDetail(json, fallbackImdb: imdbId, fallbackType: type, relayUrl: relay)
-    }
-
-    private func fetchCinemetaCatalog(type: String, list: String, genre: String, query: String, skip: Int) async -> [TvCatalogItem]? {
-        let catalogType = type.lowercased() == "series" ? "series" : "movie"
-        let catalogList = list.isEmpty ? "top" : list
-        var extraParts: [String] = []
-        if !query.isEmpty {
-            extraParts.append("search=\(encodePathParam(query))")
-        } else {
-            if !genre.isEmpty { extraParts.append("genre=\(encodePathParam(genre))") }
-            if skip > 0 { extraParts.append("skip=\(skip)") }
-        }
-        let suffix = extraParts.isEmpty ? "" : "/\(extraParts.joined(separator: "&"))"
-        guard let url = URL(string: "\(cinemetaBase)/catalog/\(catalogType)/\(catalogList)\(suffix).json"),
-              let json = await jsonDict(url: url, timeout: 14),
-              let metas = json["metas"] as? [[String: Any]] else { return nil }
-        return metas.compactMap { Self.parseCatalogItem($0, fallbackType: catalogType, relayUrl: nil) }
-    }
-
-    private func fetchCinemetaDetail(imdbId: String, type: String) async -> TvCatalogDetail? {
-        let catalogType = type.lowercased() == "series" ? "series" : "movie"
-        guard let url = URL(string: "\(cinemetaBase)/meta/\(catalogType)/\(imdbId).json"),
-              let meta = (await jsonDict(url: url, timeout: 14))?["meta"] as? [String: Any] else { return nil }
-        return Self.parseCatalogDetail(meta, fallbackImdb: imdbId, fallbackType: catalogType, relayUrl: nil)
     }
 
     // MARK: Shared JSON Parsing & Transport
@@ -391,11 +394,6 @@ actor TvMediaClient {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/")),
               trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://") else { return nil }
         return trimmed
-    }
-
-    private func encodePathParam(_ value: String) -> String {
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
-        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
     }
 
     private func decodeJSON(_ data: Data) -> Any? {

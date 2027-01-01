@@ -360,41 +360,29 @@ enum SharedShelfLogic {
         CatalogShelfSpec(id: "home_animation_movies", title: "Animation & Family", type: "movie", list: "top", genre: "Animation")
     ]
 
-    static let discoverMovieShelfSpecs: [CatalogShelfSpec] = [
-        CatalogShelfSpec(id: "disc_m_top", title: "Trending Movies", type: "movie", list: "top"),
-        CatalogShelfSpec(id: "disc_m_rated", title: "Top Rated Cinema", type: "movie", list: "imdbRating"),
-        CatalogShelfSpec(id: "disc_m_action", title: "Action", type: "movie", list: "top", genre: "Action"),
-        CatalogShelfSpec(id: "disc_m_scifi", title: "Sci-Fi", type: "movie", list: "top", genre: "Sci-Fi"),
-        CatalogShelfSpec(id: "disc_m_thriller", title: "Thriller", type: "movie", list: "top", genre: "Thriller"),
-        CatalogShelfSpec(id: "disc_m_drama", title: "Drama", type: "movie", list: "top", genre: "Drama"),
-        CatalogShelfSpec(id: "disc_m_comedy", title: "Comedy", type: "movie", list: "top", genre: "Comedy"),
-        CatalogShelfSpec(id: "disc_m_horror", title: "Horror", type: "movie", list: "top", genre: "Horror"),
-        CatalogShelfSpec(id: "disc_m_crime", title: "Crime & Noir", type: "movie", list: "top", genre: "Crime"),
-        CatalogShelfSpec(id: "disc_m_mystery", title: "Mystery", type: "movie", list: "top", genre: "Mystery"),
-        CatalogShelfSpec(id: "disc_m_fantasy", title: "Fantasy", type: "movie", list: "top", genre: "Fantasy"),
-        CatalogShelfSpec(id: "disc_m_adventure", title: "Adventure", type: "movie", list: "top", genre: "Adventure"),
-        CatalogShelfSpec(id: "disc_m_bio", title: "Biography", type: "movie", list: "top", genre: "Biography"),
-        CatalogShelfSpec(id: "disc_m_history", title: "History & War", type: "movie", list: "top", genre: "History"),
-        CatalogShelfSpec(id: "disc_m_doc", title: "Documentary", type: "movie", list: "top", genre: "Documentary"),
-        CatalogShelfSpec(id: "disc_m_anim", title: "Animation", type: "movie", list: "top", genre: "Animation")
-    ]
+    private static func genreSpecs(
+        _ prefix: String, _ type: String, _ topTitle: String, _ ratedTitle: String, _ rows: [(String, String, String)]
+    ) -> [CatalogShelfSpec] {
+        [
+            CatalogShelfSpec(id: "\(prefix)_top", title: topTitle, type: type, list: "top"),
+            CatalogShelfSpec(id: "\(prefix)_rated", title: ratedTitle, type: type, list: "imdbRating")
+        ] + rows.map { CatalogShelfSpec(id: "\(prefix)_\($0.0)", title: $0.1, type: type, list: "top", genre: $0.2) }
+    }
 
-    static let discoverSeriesShelfSpecs: [CatalogShelfSpec] = [
-        CatalogShelfSpec(id: "disc_s_top", title: "Trending TV Shows", type: "series", list: "top"),
-        CatalogShelfSpec(id: "disc_s_rated", title: "Highest Rated Series", type: "series", list: "imdbRating"),
-        CatalogShelfSpec(id: "disc_s_drama", title: "Drama", type: "series", list: "top", genre: "Drama"),
-        CatalogShelfSpec(id: "disc_s_scifi", title: "Sci-Fi & Fantasy", type: "series", list: "top", genre: "Sci-Fi"),
-        CatalogShelfSpec(id: "disc_s_crime", title: "Crime & Mystery", type: "series", list: "top", genre: "Crime"),
-        CatalogShelfSpec(id: "disc_s_mystery", title: "Mystery", type: "series", list: "top", genre: "Mystery"),
-        CatalogShelfSpec(id: "disc_s_comedy", title: "Comedy", type: "series", list: "top", genre: "Comedy"),
-        CatalogShelfSpec(id: "disc_s_action", title: "Action & Adventure", type: "series", list: "top", genre: "Action"),
-        CatalogShelfSpec(id: "disc_s_thriller", title: "Thriller", type: "series", list: "top", genre: "Thriller"),
-        CatalogShelfSpec(id: "disc_s_horror", title: "Horror", type: "series", list: "top", genre: "Horror"),
-        CatalogShelfSpec(id: "disc_s_fantasy", title: "Fantasy", type: "series", list: "top", genre: "Fantasy"),
-        CatalogShelfSpec(id: "disc_s_adventure", title: "Adventure", type: "series", list: "top", genre: "Adventure"),
-        CatalogShelfSpec(id: "disc_s_doc", title: "Docuseries", type: "series", list: "top", genre: "Documentary"),
-        CatalogShelfSpec(id: "disc_s_anim", title: "Animation", type: "series", list: "top", genre: "Animation")
-    ]
+    static let discoverMovieShelfSpecs = genreSpecs("disc_m", "movie", "Trending Movies", "Top Rated Cinema", [
+        ("action", "Action", "Action"), ("scifi", "Sci-Fi", "Sci-Fi"), ("thriller", "Thriller", "Thriller"),
+        ("drama", "Drama", "Drama"), ("comedy", "Comedy", "Comedy"), ("horror", "Horror", "Horror"),
+        ("crime", "Crime & Noir", "Crime"), ("mystery", "Mystery", "Mystery"), ("fantasy", "Fantasy", "Fantasy"),
+        ("adventure", "Adventure", "Adventure"), ("bio", "Biography", "Biography"), ("history", "History & War", "History"),
+        ("doc", "Documentary", "Documentary"), ("anim", "Animation", "Animation")
+    ])
+
+    static let discoverSeriesShelfSpecs = genreSpecs("disc_s", "series", "Trending TV Shows", "Highest Rated Series", [
+        ("drama", "Drama", "Drama"), ("scifi", "Sci-Fi & Fantasy", "Sci-Fi"), ("crime", "Crime & Mystery", "Crime"),
+        ("mystery", "Mystery", "Mystery"), ("comedy", "Comedy", "Comedy"), ("action", "Action & Adventure", "Action"),
+        ("thriller", "Thriller", "Thriller"), ("horror", "Horror", "Horror"), ("fantasy", "Fantasy", "Fantasy"),
+        ("adventure", "Adventure", "Adventure"), ("doc", "Docuseries", "Documentary"), ("anim", "Animation", "Animation")
+    ])
 
     static let discoverGenres: [(id: String, label: String)] = [
         ("", "All"), ("Action", "Action"), ("Sci-Fi", "Sci-Fi"), ("Thriller", "Thriller"), ("Drama", "Drama"),
@@ -510,62 +498,48 @@ enum SharedShelfLogic {
         return value
     }
 
+    private static func normGenreKey(_ raw: String) -> String {
+        (extendedCanonicalGenre(for: raw) ?? raw.trimmingCharacters(in: .whitespacesAndNewlines)).lowercased()
+    }
+
     static func rankSimilar<Item: CatalogItemLike>(
-        targetImdbId: String,
-        targetTitle: String,
-        targetType: String,
-        targetGenres: [String],
-        targetYear: Int?,
-        candidates: [Item],
-        sessionSeed: UInt64,
-        limit: Int = 18
+        targetImdbId: String, targetTitle: String, targetType: String, targetGenres: [String],
+        targetYear: Int?, candidates: [Item], sessionSeed: UInt64, limit: Int = 18
     ) -> [Item] {
         guard limit > 0 else { return [] }
         let cleanImdb = normalizeImdbId(targetImdbId)
         let cleanTitle = targetTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let cleanType = targetType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "series" ? "series" : "movie"
-
-        var orderedTargetGenres: [String] = []
-        var targetGenreSet = Set<String>()
-        for raw in targetGenres {
-            let lowered = (extendedCanonicalGenre(for: raw) ?? raw.trimmingCharacters(in: .whitespacesAndNewlines)).lowercased()
-            if !lowered.isEmpty && targetGenreSet.insert(lowered).inserted { orderedTargetGenres.append(lowered) }
-        }
-        let primaryGenre = orderedTargetGenres.first
+        let orderedTarget = targetGenres.map(normGenreKey).filter { !$0.isEmpty }
+        let targetGenreSet = Set(orderedTarget)
+        let primaryGenre = orderedTarget.first
         let jitterAnchor = cleanImdb.isEmpty ? "\(cleanType):\(cleanTitle)" : cleanImdb
 
         var seenKeys = Set<String>()
         var scored: [(item: Item, key: String, score: Double)] = []
         scored.reserveCapacity(candidates.count)
 
-        for candidate in candidates {
-            let candImdb = normalizeImdbId(candidate.imdbId)
-            if !cleanImdb.isEmpty && candImdb == cleanImdb { continue }
-            let candTitle = candidate.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let candType = candidate.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "series" ? "series" : "movie"
-            if !cleanTitle.isEmpty && candType == cleanType && candTitle == cleanTitle { continue }
-
-            let key = normalizedKey(candidate)
+        for cand in candidates {
+            if !cleanImdb.isEmpty && normalizeImdbId(cand.imdbId) == cleanImdb { continue }
+            let candType = cand.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "series" ? "series" : "movie"
+            if !cleanTitle.isEmpty && candType == cleanType && cand.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == cleanTitle { continue }
+            let key = normalizedKey(cand)
             guard seenKeys.insert(key).inserted else { continue }
 
-            let candGenreSet = Set(candidate.genres.compactMap { raw -> String? in
-                let lowered = (extendedCanonicalGenre(for: raw) ?? raw.trimmingCharacters(in: .whitespacesAndNewlines)).lowercased()
-                return lowered.isEmpty ? nil : lowered
-            })
-            let sharedCount = targetGenreSet.intersection(candGenreSet).count
-            let unionCount = targetGenreSet.union(candGenreSet).count
-            var score = (unionCount > 0 ? Double(sharedCount) / Double(unionCount) : 0.0) * 5.0
-            if let primaryGenre, candGenreSet.contains(primaryGenre) { score += 1.5 }
-            if sharedCount >= 2 { score += 1.2 }
-            if let ty = targetYear, let cy = candidate.year {
+            let candGenres = Set(cand.genres.map(normGenreKey).filter { !$0.isEmpty })
+            let shared = targetGenreSet.intersection(candGenres).count
+            let union = targetGenreSet.union(candGenres).count
+            var score = (union > 0 ? Double(shared) / Double(union) : 0.0) * 5.0
+            if let primaryGenre, candGenres.contains(primaryGenre) { score += 1.5 }
+            if shared >= 2 { score += 1.2 }
+            if let ty = targetYear, let cy = cand.year {
                 let diff = abs(ty - cy)
                 score += diff <= 3 ? 1.0 : (diff <= 8 ? 0.6 : (diff <= 15 ? 0.25 : 0))
             }
-            if let rating = parseRating(candidate.rating) { score += min(4.5, max(0.0, rating - 5.5)) * 0.35 }
+            if let rating = parseRating(cand.rating) { score += min(4.5, max(0.0, rating - 5.5)) * 0.35 }
             score += deterministicUnitDouble(sessionSeed: sessionSeed, scopeKey: "similar:\(jitterAnchor):\(key)") * 0.45
-            scored.append((candidate, key, score))
+            scored.append((cand, key, score))
         }
-
         scored.sort { $0.score != $1.score ? $0.score > $1.score : $0.key < $1.key }
         return Array(scored.prefix(limit).map(\.item))
     }
@@ -578,4 +552,91 @@ enum SharedShelfLogic {
         guard let data, !data.isEmpty else { return fallback }
         do { return try JSONDecoder().decode(T.self, from: data) } catch { return fallback }
     }
+}
+
+protocol RecentWatchItemLike {
+    var id: String { get set }
+    var kind: String { get set }
+    var title: String { get set }
+    var subtitle: String { get set }
+    var imdbId: String { get set }
+    var mediaType: String { get set }
+    var entryKey: String { get set }
+    var externalUrl: String { get set }
+    var source: String { get set }
+    var backdropUrl: String { get set }
+    var thumbnailUrl: String { get set }
+    var year: Int? { get set }
+    var season: Int? { get set }
+    var episode: Int? { get set }
+    var positionMs: Int64 { get set }
+    var durationMs: Int64 { get set }
+    var watchedAtMs: Int64 { get set }
+}
+
+extension RecentWatchItemLike {
+    var progressFraction: Double { durationMs > 0 ? min(1.0, max(0.0, Double(positionMs) / Double(durationMs))) : 0 }
+    var remainingMs: Int64? {
+        guard durationMs > 0, positionMs > 0, positionMs < durationMs - 30_000 else { return nil }
+        return max(60_000, durationMs - positionMs)
+    }
+}
+
+enum SharedRecentWatchLogic {
+    static let maxItems = 200
+
+    static func resumePositionMs<Item: RecentWatchItemLike>(item: Item?) -> Int64 {
+        guard let item else { return 0 }
+        return SharedShelfLogic.isResumable(positionMs: item.positionMs, durationMs: item.durationMs) ? item.positionMs : 0
+    }
+
+    static func resumePositionMs<Item: RecentWatchItemLike>(
+        items: [Item], id: String = "", imdbId: String = "", season: Int? = nil, episode: Int? = nil,
+        entryKey: String = "", externalUrl: String = ""
+    ) -> Int64 {
+        let cleanId = id.trimmingCharacters(in: .whitespacesAndNewlines), cleanImdb = SharedShelfLogic.normalizeImdbId(imdbId)
+        let cleanKey = entryKey.trimmingCharacters(in: .whitespacesAndNewlines), cleanUrl = externalUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matched = items.first { item in
+            let epMatch = (season == nil && episode == nil) || (item.season == season && item.episode == episode)
+            if !cleanKey.isEmpty && item.entryKey == cleanKey { return true }
+            if !cleanUrl.isEmpty && item.externalUrl.caseInsensitiveCompare(cleanUrl) == .orderedSame { return true }
+            if !cleanId.isEmpty && item.id == cleanId && epMatch { return true }
+            return !cleanImdb.isEmpty && SharedShelfLogic.normalizeImdbId(item.imdbId) == cleanImdb && epMatch
+        }
+        return resumePositionMs(item: matched)
+    }
+
+    static func latestWatchedForImdb<Item: RecentWatchItemLike>(_ items: [Item], imdbId: String) -> Item? {
+        let clean = SharedShelfLogic.normalizeImdbId(imdbId)
+        return clean.isEmpty ? nil : items.first { SharedShelfLogic.normalizeImdbId($0.imdbId) == clean }
+    }
+
+    static func upsert<Item: RecentWatchItemLike>(
+        existing: [Item], incoming: Item, maxItems: Int = maxItems,
+        resetSubtitleOnEpisodeChange: Bool = false, extraMerge: ((inout Item, Item) -> Void)? = nil
+    ) -> [Item] {
+        let cleanId = incoming.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return existing }
+        var merged = incoming; merged.id = cleanId
+        if let prev = existing.first(where: { $0.id == cleanId }) {
+            let epChanged = (incoming.season != nil || incoming.episode != nil)
+                && (prev.season != nil || prev.episode != nil)
+                && (incoming.season != prev.season || incoming.episode != prev.episode)
+            func pick(_ a: String, _ b: String) -> String { a.isEmpty ? b : a }
+            merged.kind = pick(merged.kind, prev.kind); merged.title = pick(merged.title, prev.title)
+            if !resetSubtitleOnEpisodeChange || !epChanged { merged.subtitle = pick(merged.subtitle, prev.subtitle) }
+            merged.imdbId = pick(merged.imdbId, prev.imdbId); merged.mediaType = pick(merged.mediaType, prev.mediaType)
+            merged.entryKey = pick(merged.entryKey, prev.entryKey); merged.externalUrl = pick(merged.externalUrl, prev.externalUrl)
+            merged.source = pick(merged.source, prev.source); merged.backdropUrl = pick(merged.backdropUrl, prev.backdropUrl)
+            merged.thumbnailUrl = pick(merged.thumbnailUrl, prev.thumbnailUrl)
+            merged.year = merged.year ?? prev.year; merged.season = merged.season ?? prev.season; merged.episode = merged.episode ?? prev.episode
+            if !epChanged && incoming.positionMs <= 0 { merged.positionMs = prev.positionMs }
+            if !epChanged && incoming.durationMs <= 0 { merged.durationMs = prev.durationMs }
+            if incoming.watchedAtMs <= 0 { merged.watchedAtMs = prev.watchedAtMs }
+            extraMerge?(&merged, prev)
+        }
+        return Array(([merged] + existing.filter { $0.id != cleanId }).prefix(max(1, maxItems)))
+    }
+
+    static func remove<Item: RecentWatchItemLike>(existing: [Item], id: String) -> [Item] { existing.filter { $0.id != id } }
 }

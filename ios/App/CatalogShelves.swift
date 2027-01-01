@@ -2,13 +2,15 @@ import Foundation
 
 extension CatalogItem: CatalogItemLike {}
 
-struct CatalogShelf: Identifiable, Hashable {
+struct CatalogShelf: Identifiable, Decodable, Hashable {
     let id, title, type, list, genre: String
     var seedImdb = ""
     var items: [CatalogItem]
     var loadingMore = false
     var hasMore = true
     var nextSkip = 0
+
+    enum CodingKeys: String, CodingKey { case id, title, type, list, genre, seedImdb, items, hasMore, nextSkip }
 
     init(
         id: String, title: String, type: String, list: String, genre: String, items: [CatalogItem],
@@ -17,6 +19,17 @@ struct CatalogShelf: Identifiable, Hashable {
         self.id = id; self.title = title; self.type = type; self.list = list; self.genre = genre
         self.seedImdb = seedImdb; self.items = items; self.loadingMore = loadingMore
         self.hasMore = hasMore; self.nextSkip = nextSkip
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedItems: [CatalogItem] = c.arr(.items)
+        self.init(
+            id: c.str(.id), title: c.str(.title), type: c.str(.type, "movie"),
+            list: c.str(.list, "top"), genre: c.str(.genre), items: decodedItems,
+            hasMore: c.bool(.hasMore, decodedItems.count >= 20),
+            nextSkip: c.int(.nextSkip, decodedItems.count), seedImdb: c.str(.seedImdb)
+        )
     }
 }
 
@@ -49,9 +62,74 @@ enum CatalogShelfLogic {
     }
 }
 
+// MARK: - Engine Catalog Shelves API DTO & Loopback Bindings
+
+struct CatalogShelvesResult: Decodable, Hashable {
+    let note, error: String?
+    let hasMoreShelves: Bool
+    let shelves: [CatalogShelf]
+
+    enum CodingKeys: String, CodingKey { case note, error, hasMoreShelves, shelves }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.note = c.optStr(.note); self.error = c.optStr(.error)
+        self.hasMoreShelves = c.bool(.hasMoreShelves); self.shelves = c.arr(.shelves)
+    }
+}
+
+extension LoopbackApi {
+    func catalogShelves(
+        surface: String = "home", seed: String = "", offset: Int = 0, limit: Int = 5,
+        shelfId: String = "", skip: Int = 0, exclude: [String] = [], watched: [[String: Any]] = [],
+        type: String = "", list: String = "", genre: String = "", title: String = "", seedImdb: String = ""
+    ) async throws -> CatalogShelvesResult {
+        var payload: [String: Any] = ["surface": surface, "offset": offset, "limit": limit, "skip": skip]
+        for (k, v) in [("seed", seed), ("shelfId", shelfId), ("type", type), ("list", list), ("genre", genre), ("title", title), ("seedImdb", seedImdb)] where !v.isEmpty {
+            payload[k] = v
+        }
+        if !exclude.isEmpty { payload["exclude"] = exclude }
+        if !watched.isEmpty { payload["watched"] = watched }
+        return try await postJSON("v1/catalog/shelves", body: payload, timeout: 25)
+    }
+
+    private static func queryItems(_ pairs: [(String, String?)]) -> [URLQueryItem] {
+        pairs.compactMap { k, v in
+            let clean = v?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return clean.isEmpty ? nil : URLQueryItem(name: k, value: clean)
+        }
+    }
+
+    func browseCatalogSeeded(
+        type: String = "movie", list: String = "top", genre: String? = nil, query: String? = nil,
+        skip: Int = 0, seed: String = "", scope: String = ""
+    ) async throws -> CatalogBrowseResult {
+        try await getJSON("v1/catalog/browse", queryItems: Self.queryItems([
+            ("type", type), ("list", list), ("genre", genre), ("q", query),
+            ("skip", skip > 0 ? String(skip) : nil), ("seed", seed), ("scope", scope)
+        ]), timeout: 20)
+    }
+
+    func similarCatalogRanked(
+        imdbId: String, type: String? = nil, skip: Int = 0, limit: Int = 24,
+        genres: [String] = [], title: String = "", year: Int? = nil, seed: String = ""
+    ) async throws -> CatalogBrowseResult {
+        let clean = imdbId == "fallback" ? "fallback" : SharedShelfLogic.normalizeImdbId(imdbId)
+        let normType = type?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let items = Self.queryItems([
+            ("type", normType.map { $0 == "series" ? "series" : "movie" }),
+            ("skip", skip > 0 ? String(skip) : nil),
+            ("limit", (limit > 0 && limit != 24) ? String(limit) : nil),
+            ("genres", genres.isEmpty ? nil : genres.joined(separator: ",")),
+            ("title", title), ("year", year.flatMap { $0 > 0 ? String($0) : nil }), ("seed", seed)
+        ])
+        return try await getJSON("v1/catalog/similar", queryItems: items, percentEncodedTail: percentEncodePathSegment(clean.isEmpty ? "fallback" : clean), timeout: 20)
+    }
+}
+
 // MARK: - Recently Watched (Catalog, Library & External Video History)
 
-struct RecentWatchItem: Identifiable, Codable, Hashable {
+struct RecentWatchItem: Identifiable, Codable, Hashable, RecentWatchItemLike {
     var id, kind, title, subtitle, imdbId, mediaType: String
     var genres: [String]
     var entryKey, externalUrl, source, backdropUrl, thumbnailUrl: String
@@ -63,11 +141,6 @@ struct RecentWatchItem: Identifiable, Codable, Hashable {
     var episodeTag: String? {
         guard let season, let episode, season > 0, episode > 0 else { return nil }
         return String(format: "S%02dE%02d", season, episode)
-    }
-    var progressFraction: Double { durationMs > 0 ? min(1.0, max(0.0, Double(positionMs) / Double(durationMs))) : 0 }
-    var remainingMs: Int64? {
-        guard durationMs > 0, positionMs > 0, positionMs < durationMs - 30_000 else { return nil }
-        return max(60_000, durationMs - positionMs)
     }
 
     enum CodingKeys: String, CodingKey {
@@ -102,74 +175,30 @@ struct RecentWatchItem: Identifiable, Codable, Hashable {
 }
 
 enum RecentWatchLogic {
-    static let maxItems = 200
+    static let maxItems = SharedRecentWatchLogic.maxItems
     static func normalizeImdbId(_ raw: String) -> String { SharedShelfLogic.normalizeImdbId(raw) }
     static func stripEpisodeSuffix(_ title: String) -> String { SharedShelfLogic.stripEpisodeSuffix(title) }
     static func isResumable(positionMs: Int64, durationMs: Int64) -> Bool { SharedShelfLogic.isResumable(positionMs: positionMs, durationMs: durationMs) }
-
-    static func resumePositionMs(item: RecentWatchItem?) -> Int64 {
-        guard let item else { return 0 }
-        return isResumable(positionMs: item.positionMs, durationMs: item.durationMs) ? item.positionMs : 0
-    }
+    static func resumePositionMs(item: RecentWatchItem?) -> Int64 { SharedRecentWatchLogic.resumePositionMs(item: item) }
 
     static func resumePositionMs(
         items: [RecentWatchItem], id: String = "", imdbId: String = "", season: Int? = nil, episode: Int? = nil,
         entryKey: String = "", externalUrl: String = ""
     ) -> Int64 {
-        let cleanId = id.trimmingCharacters(in: .whitespacesAndNewlines), cleanImdb = normalizeImdbId(imdbId)
-        let cleanEntryKey = entryKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanExtUrl = externalUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        let matched = items.first { item in
-            let epMatch = (season == nil && episode == nil) || (item.season == season && item.episode == episode)
-            if !cleanEntryKey.isEmpty && item.entryKey == cleanEntryKey { return true }
-            if !cleanExtUrl.isEmpty && item.externalUrl.caseInsensitiveCompare(cleanExtUrl) == .orderedSame { return true }
-            if !cleanId.isEmpty && item.id == cleanId && epMatch { return true }
-            if !cleanImdb.isEmpty && normalizeImdbId(item.imdbId) == cleanImdb && epMatch { return true }
-            return false
-        }
-        return resumePositionMs(item: matched)
+        SharedRecentWatchLogic.resumePositionMs(items: items, id: id, imdbId: imdbId, season: season, episode: episode, entryKey: entryKey, externalUrl: externalUrl)
     }
 
     static func latestWatchedForImdb(_ items: [RecentWatchItem], imdbId: String) -> RecentWatchItem? {
-        let clean = normalizeImdbId(imdbId)
-        return clean.isEmpty ? nil : items.first { normalizeImdbId($0.imdbId) == clean }
+        SharedRecentWatchLogic.latestWatchedForImdb(items, imdbId: imdbId)
     }
 
     static func upsert(existing: [RecentWatchItem], incoming: RecentWatchItem, maxItems: Int = maxItems) -> [RecentWatchItem] {
-        let cleanId = incoming.id.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanId.isEmpty else { return existing }
-        let merged: RecentWatchItem
-        if let prev = existing.first(where: { $0.id == cleanId }) {
-            let episodeChanged = (incoming.season != nil || incoming.episode != nil)
-                && (prev.season != nil || prev.episode != nil)
-                && (incoming.season != prev.season || incoming.episode != prev.episode)
-            merged = RecentWatchItem(
-                id: cleanId,
-                kind: incoming.kind.isEmpty ? prev.kind : incoming.kind,
-                title: incoming.title.isEmpty ? prev.title : incoming.title,
-                subtitle: (episodeChanged || !incoming.subtitle.isEmpty) ? incoming.subtitle : prev.subtitle,
-                imdbId: incoming.imdbId.isEmpty ? prev.imdbId : incoming.imdbId,
-                mediaType: incoming.mediaType.isEmpty ? prev.mediaType : incoming.mediaType,
-                genres: incoming.genres.isEmpty ? prev.genres : incoming.genres,
-                entryKey: incoming.entryKey.isEmpty ? prev.entryKey : incoming.entryKey,
-                externalUrl: incoming.externalUrl.isEmpty ? prev.externalUrl : incoming.externalUrl,
-                source: incoming.source.isEmpty ? prev.source : incoming.source,
-                backdropUrl: incoming.backdropUrl.isEmpty ? prev.backdropUrl : incoming.backdropUrl,
-                thumbnailUrl: incoming.thumbnailUrl.isEmpty ? prev.thumbnailUrl : incoming.thumbnailUrl,
-                year: incoming.year ?? prev.year,
-                season: incoming.season ?? prev.season,
-                episode: incoming.episode ?? prev.episode,
-                positionMs: (episodeChanged || incoming.positionMs > 0) ? incoming.positionMs : prev.positionMs,
-                durationMs: (episodeChanged || incoming.durationMs > 0) ? incoming.durationMs : prev.durationMs,
-                watchedAtMs: incoming.watchedAtMs > 0 ? incoming.watchedAtMs : prev.watchedAtMs
-            )
-        } else {
-            var copy = incoming; copy.id = cleanId; merged = copy
+        SharedRecentWatchLogic.upsert(existing: existing, incoming: incoming, maxItems: maxItems, resetSubtitleOnEpisodeChange: true) { merged, prev in
+            if merged.genres.isEmpty { merged.genres = prev.genres }
         }
-        return Array(([merged] + existing.filter { $0.id != cleanId }).prefix(max(1, maxItems)))
     }
 
-    static func remove(existing: [RecentWatchItem], id: String) -> [RecentWatchItem] { existing.filter { $0.id != id } }
+    static func remove(existing: [RecentWatchItem], id: String) -> [RecentWatchItem] { SharedRecentWatchLogic.remove(existing: existing, id: id) }
     static func encodeJSON(_ items: [RecentWatchItem]) -> Data? { SharedShelfLogic.encodeJSON(items) }
     static func decodeJSON(_ data: Data?) -> [RecentWatchItem] { SharedShelfLogic.decodeJSON(data, fallback: []) }
 }

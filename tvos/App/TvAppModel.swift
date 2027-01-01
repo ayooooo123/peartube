@@ -466,7 +466,7 @@ final class TvAppModel: ObservableObject {
         Task {
             guard await loadHome(force: true) else { return }
             showToast(
-                relayStatus.connected ? "Connected to PearTube Relay" : (clean.isEmpty ? "Using public catalog mode" : "Relay unreachable — using public catalog"),
+                relayStatus.connected ? "Connected to PearTube Relay" : (clean.isEmpty ? "Relay cleared" : "Relay unreachable"),
                 isError: !relayStatus.connected && !clean.isEmpty
             )
         }
@@ -513,73 +513,88 @@ final class TvAppModel: ObservableObject {
         return relayDiscovery.discoveredRelays.first?.url
     }
 
-    private func fetchCuratedShelves(specs: [TvShelfSpec], apply: @escaping ([TvCatalogShelf]) -> Void) -> Task<Void, Never> {
+    private func fetchCuratedShelves(surface: String, specs: [TvShelfSpec], apply: @escaping ([TvCatalogShelf]) -> Void) -> Task<Void, Never> {
         let relay = effectiveRelayUrl
+        let seed = String(catalogSessionSeed)
         return Task {
-            var collected: [String: [TvCatalogItem]] = [:]
+            var accumulated: [TvCatalogShelf] = []
+            var seenKeys = Set<String>()
+            var offset = 0
+            var usedEngineShelves = false
+
+            while !Task.isCancelled {
+                guard let page = await client.fetchCatalogShelves(
+                    relayUrl: relay, surface: surface, seed: seed, offset: offset, limit: 4, exclude: Array(seenKeys)
+                ) else { break }
+                usedEngineShelves = true
+                for var shelf in page.shelves {
+                    shelf.items = SharedShelfLogic.deduplicateItems(shelf.items, seen: &seenKeys)
+                    if !shelf.items.isEmpty { accumulated.append(shelf) }
+                }
+                apply(accumulated)
+                if !page.hasMoreShelves || page.shelves.isEmpty { return }
+                offset += max(4, page.shelves.count)
+            }
+            if usedEngineShelves || Task.isCancelled { return }
+
+            // Fallback for older LAN relays without /v1/catalog/shelves
             for start in stride(from: 0, to: specs.count, by: 4) {
                 if Task.isCancelled { return }
                 let batch = Array(specs[start..<min(start + 4, specs.count)])
-                let results = await withTaskGroup(of: (String, [TvCatalogItem]).self) { group in
+                let byId = await withTaskGroup(of: (String, [TvCatalogItem]).self) { group in
                     for spec in batch {
-                        group.addTask { [client] in
-                            (spec.id, await client.browseCatalog(relayUrl: relay, type: spec.type, list: spec.list, genre: spec.genre, skip: 0))
-                        }
+                        group.addTask { [client] in (spec.id, await client.browseCatalog(relayUrl: relay, type: spec.type, list: spec.list, genre: spec.genre, skip: 0, seed: seed, scope: "\(spec.id):p0")) }
                     }
-                    var out: [(String, [TvCatalogItem])] = []
-                    for await pair in group { out.append(pair) }
+                    var out: [String: [TvCatalogItem]] = [:]
+                    for await (id, items) in group { out[id] = items }
                     return out
                 }
                 if Task.isCancelled { return }
-                for (id, items) in results {
-                    collected[id] = TvShelfLogic.shuffleForSession(items, sessionSeed: catalogSessionSeed, scopeKey: "\(id):p0")
+                for spec in batch {
+                    let raw = TvShelfLogic.shuffleForSession(byId[spec.id] ?? [], sessionSeed: catalogSessionSeed, scopeKey: "\(spec.id):p0")
+                    let deduped = SharedShelfLogic.deduplicateItems(raw, seen: &seenKeys)
+                    if !deduped.isEmpty {
+                        accumulated.append(TvCatalogShelf(id: spec.id, title: spec.title, type: spec.type, list: spec.list, genre: spec.genre, items: deduped, hasMore: raw.count >= 20, nextSkip: raw.count))
+                    }
                 }
-                let raw = specs.compactMap { spec -> TvCatalogShelf? in
-                    guard let items = collected[spec.id], !items.isEmpty else { return nil }
-                    return TvCatalogShelf(
-                        id: spec.id, title: spec.title, type: spec.type, list: spec.list, genre: spec.genre,
-                        items: items, hasMore: items.count >= 20, nextSkip: items.count
-                    )
-                }
-                apply(TvShelfLogic.deduplicateShelves(raw).filter { !$0.items.isEmpty })
+                if !accumulated.isEmpty { apply(accumulated) }
             }
         }
     }
 
     private func loadMoreInShelves(
-        shelfId: String,
-        isDiscover: Bool,
-        getShelves: @escaping () -> [TvCatalogShelf],
-        setShelves: @escaping ([TvCatalogShelf]) -> Void
+        surface: String, shelfId: String, isDiscover: Bool,
+        getShelves: @escaping () -> [TvCatalogShelf], setShelves: @escaping ([TvCatalogShelf]) -> Void
     ) {
-        if isDiscover {
-            guard !loadingDiscoverShelfIds.contains(shelfId) else { return }
-        } else {
-            guard !loadingHomeShelfIds.contains(shelfId) else { return }
-        }
+        let locked = isDiscover ? loadingDiscoverShelfIds.contains(shelfId) : loadingHomeShelfIds.contains(shelfId)
         var current = getShelves()
-        guard let idx = current.firstIndex(where: { $0.id == shelfId }) else { return }
+        guard !locked, let idx = current.firstIndex(where: { $0.id == shelfId }) else { return }
         let shelf = current[idx]
         guard shelf.hasMore && !shelf.loadingMore else { return }
         if isDiscover { loadingDiscoverShelfIds.insert(shelfId) } else { loadingHomeShelfIds.insert(shelfId) }
         current[idx].loadingMore = true
         setShelves(current)
-        let relay = effectiveRelayUrl
+        let relay = effectiveRelayUrl, seed = String(catalogSessionSeed)
 
         Task {
-            defer {
-                if isDiscover { loadingDiscoverShelfIds.remove(shelfId) } else { loadingHomeShelfIds.remove(shelfId) }
+            defer { if isDiscover { loadingDiscoverShelfIds.remove(shelfId) } else { loadingHomeShelfIds.remove(shelfId) } }
+            let otherIds = Set(getShelves().filter { $0.id != shelfId }.flatMap { $0.items.map(TvShelfLogic.normalizedKey) })
+            let page = await client.fetchCatalogShelves(
+                relayUrl: relay, surface: surface, seed: seed, shelfId: shelfId, skip: shelf.nextSkip,
+                exclude: Array(otherIds), type: shelf.type, list: shelf.list, genre: shelf.genre
+            )?.shelves.first
+            let (incoming, nextSkip, hasMoreHint): ([TvCatalogItem], Int, Bool)
+            if let page {
+                (incoming, nextSkip, hasMoreHint) = (page.items, page.nextSkip, page.hasMore)
+            } else {
+                let raw = await client.browseCatalog(relayUrl: relay, type: shelf.type, list: shelf.list, genre: shelf.genre, skip: shelf.nextSkip)
+                (incoming, nextSkip, hasMoreHint) = (TvShelfLogic.shuffleForSession(raw, sessionSeed: catalogSessionSeed, scopeKey: "\(shelfId):skip:\(shelf.nextSkip)"), shelf.nextSkip + raw.count, !raw.isEmpty)
             }
-            let incoming = await client.browseCatalog(relayUrl: relay, type: shelf.type, list: shelf.list, genre: shelf.genre, skip: shelf.nextSkip)
             var latest = getShelves()
             guard let curIdx = latest.firstIndex(where: { $0.id == shelfId }) else { return }
-            let otherIds = Set(latest.filter { $0.id != shelfId }.flatMap { $0.items.map(TvShelfLogic.normalizedKey) })
-            let shuffled = TvShelfLogic.shuffleForSession(incoming, sessionSeed: catalogSessionSeed, scopeKey: "\(shelfId):skip:\(shelf.nextSkip)")
-            let merged = TvShelfLogic.mergePageItems(existing: latest[curIdx].items, incoming: shuffled, globalExcludedIds: otherIds)
-            latest[curIdx].items = merged
-            latest[curIdx].loadingMore = false
-            latest[curIdx].hasMore = !incoming.isEmpty && merged.count > shelf.items.count
-            latest[curIdx].nextSkip = shelf.nextSkip + incoming.count
+            let merged = TvShelfLogic.mergePageItems(existing: latest[curIdx].items, incoming: incoming, globalExcludedIds: otherIds)
+            latest[curIdx].items = merged; latest[curIdx].loadingMore = false
+            latest[curIdx].hasMore = hasMoreHint && merged.count > shelf.items.count; latest[curIdx].nextSkip = nextSkip
             setShelves(latest)
         }
     }
@@ -587,12 +602,12 @@ final class TvAppModel: ObservableObject {
     private func refreshHomeShelves(force: Bool) async {
         if !force && !homeShelves.isEmpty { return }
         homeRefreshTask?.cancel()
-        homeRefreshTask = fetchCuratedShelves(specs: TvShelfLogic.homeShelfSpecs) { [weak self] in self?.homeShelves = $0 }
+        homeRefreshTask = fetchCuratedShelves(surface: "home", specs: TvShelfLogic.homeShelfSpecs) { [weak self] in self?.homeShelves = $0 }
         await homeRefreshTask?.value
     }
 
     func loadMoreHomeShelf(_ shelfId: String) {
-        loadMoreInShelves(shelfId: shelfId, isDiscover: false, getShelves: { self.homeShelves }, setShelves: { self.homeShelves = $0 })
+        loadMoreInShelves(surface: "home", shelfId: shelfId, isDiscover: false, getShelves: { self.homeShelves }, setShelves: { self.homeShelves = $0 })
     }
 
     var showDiscoverShelves: Bool { discoverGenre.isEmpty && discoverList == "top" }
@@ -613,28 +628,33 @@ final class TvAppModel: ObservableObject {
         let existing = type == "series" ? discoverSeriesShelves : discoverMovieShelves
         if !force && !existing.isEmpty { return }
         discoverRefreshTask?.cancel()
-        let specs = type == "series" ? TvShelfLogic.discoverSeriesShelfSpecs : TvShelfLogic.discoverMovieShelfSpecs
-        discoverRefreshTask = fetchCuratedShelves(specs: specs) { [weak self] deduped in
-            if type == "series" { self?.discoverSeriesShelves = deduped } else { self?.discoverMovieShelves = deduped }
+        let isSeries = type == "series"
+        let specs = isSeries ? TvShelfLogic.discoverSeriesShelfSpecs : TvShelfLogic.discoverMovieShelfSpecs
+        discoverRefreshTask = fetchCuratedShelves(surface: isSeries ? "series" : "movies", specs: specs) { [weak self] deduped in
+            if isSeries { self?.discoverSeriesShelves = deduped } else { self?.discoverMovieShelves = deduped }
         }
         await discoverRefreshTask?.value
     }
 
     func loadMoreDiscoverShelf(type: String, shelfId: String) {
+        let isSeries = type == "series"
         loadMoreInShelves(
+            surface: isSeries ? "series" : "movies",
             shelfId: shelfId,
             isDiscover: true,
-            getShelves: { type == "series" ? self.discoverSeriesShelves : self.discoverMovieShelves },
-            setShelves: { if type == "series" { self.discoverSeriesShelves = $0 } else { self.discoverMovieShelves = $0 } }
+            getShelves: { isSeries ? self.discoverSeriesShelves : self.discoverMovieShelves },
+            setShelves: { if isSeries { self.discoverSeriesShelves = $0 } else { self.discoverMovieShelves = $0 } }
         )
     }
 
     private func fetchMergedPage(
         type: String, list: String, genre: String, skip: Int, scopeKey: String, existing: [TvCatalogItem]
     ) async -> (merged: [TvCatalogItem], incomingCount: Int) {
-        let incoming = await client.browseCatalog(relayUrl: effectiveRelayUrl, type: type, list: list, genre: genre, skip: skip)
-        let shuffled = TvShelfLogic.shuffleForSession(incoming, sessionSeed: catalogSessionSeed, scopeKey: scopeKey)
-        return (TvShelfLogic.mergePageItems(existing: existing, incoming: shuffled), incoming.count)
+        let incoming = await client.browseCatalog(
+            relayUrl: effectiveRelayUrl, type: type, list: list, genre: genre,
+            skip: skip, seed: String(catalogSessionSeed), scope: scopeKey
+        )
+        return (TvShelfLogic.mergePageItems(existing: existing, incoming: incoming), incoming.count)
     }
 
     func refreshDiscoverGrid() async {
@@ -719,37 +739,27 @@ final class TvAppModel: ObservableObject {
         similarLoading = true
         let relay = effectiveRelayUrl
         let normType = type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "series" ? "series" : "movie"
-        let specs = TvSimilarTitlesLogic.buildQuerySpecs(mediaType: normType, genres: genres)
-        let seed = catalogSessionSeed
+        let cleanImdb = TvRecentWatchLogic.normalizeImdbId(imdbId)
+        let seed = String(catalogSessionSeed)
 
         activeSimilarTask = Task { [weak self, client] in
             guard let self else { return }
-            let engine = await client.fetchSimilarCatalog(relayUrl: relay, imdbId: imdbId, type: normType, limit: 18)
-            let pin = TvSimilarTitlesLogic.canPinSimilar(engineProvisional: engine?.provisional)
-            if let engineItems = engine?.items, !engineItems.isEmpty {
-                guard !Task.isCancelled, self.activeDetailRouteKey == routeKey, self.isCurrentDetailRoute(key: routeKey) else { return }
-                if pin { self.storeInCache(engineItems, forKey: routeKey, cache: &self.similarCache, order: &self.similarCacheOrder) }
-                self.similarItems = engineItems
-                self.similarLoading = false
-                return
-            }
-            let batches = await withTaskGroup(of: (Int, [TvCatalogItem]).self) { group in
-                for (idx, spec) in specs.enumerated() {
-                    group.addTask { (idx, await client.browseCatalog(relayUrl: relay, type: spec.type, list: spec.list, genre: spec.genre, skip: 0)) }
-                }
-                var out: [(Int, [TvCatalogItem])] = []
-                for await pair in group { out.append(pair) }
-                return out.sorted { $0.0 < $1.0 }
-            }
-            guard !Task.isCancelled, self.activeDetailRouteKey == routeKey, self.isCurrentDetailRoute(key: routeKey) else { return }
-            let ranked = TvSimilarTitlesLogic.rankSimilar(
-                targetImdbId: imdbId, targetTitle: title, targetType: normType, targetGenres: genres,
-                targetYear: year, candidates: batches.flatMap(\.1), sessionSeed: seed, limit: 18
+            let engine = await client.fetchSimilarCatalog(
+                relayUrl: relay,
+                imdbId: cleanImdb.isEmpty ? "fallback" : cleanImdb,
+                type: normType,
+                limit: 18,
+                genres: genres,
+                title: title,
+                year: year,
+                seed: seed
             )
-            if !ranked.isEmpty && pin {
-                self.storeInCache(ranked, forKey: routeKey, cache: &self.similarCache, order: &self.similarCacheOrder)
+            guard !Task.isCancelled, self.activeDetailRouteKey == routeKey, self.isCurrentDetailRoute(key: routeKey) else { return }
+            let items = engine?.items ?? []
+            if !items.isEmpty && TvSimilarTitlesLogic.canPinSimilar(engineProvisional: engine?.provisional) {
+                self.storeInCache(items, forKey: routeKey, cache: &self.similarCache, order: &self.similarCacheOrder)
             }
-            self.similarItems = ranked
+            self.similarItems = items
             self.similarLoading = false
         }
     }

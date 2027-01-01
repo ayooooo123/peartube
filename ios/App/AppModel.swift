@@ -3052,70 +3052,35 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func waveBatches<T>(for specs: [T], firstWave: Int = 4, nextWave: Int = 3) -> [[T]] {
-        guard !specs.isEmpty else { return [] }
-        let firstEnd = min(firstWave, specs.count)
-        var batches = [Array(specs[0..<firstEnd])]
-        var idx = firstEnd
-        let step = max(1, nextWave)
-        while idx < specs.count {
-            let end = min(idx + step, specs.count)
-            batches.append(Array(specs[idx..<end]))
-            idx = end
-        }
-        return batches
-    }
-
-    private func buildDedupedShelves(from specs: [CatalogShelfSpec], collected: [String: [CatalogItem]], excludedIds: Set<String> = []) -> [CatalogShelf] {
-        let raw = specs.compactMap { spec -> CatalogShelf? in
-            guard let items = collected[spec.id], !items.isEmpty else { return nil }
-            return CatalogShelf(id: spec.id, title: spec.title, type: spec.type, list: spec.list, genre: spec.genre, items: items, hasMore: items.count >= 20, nextSkip: items.count, seedImdb: spec.seedImdb)
-        }
-        return CatalogShelfLogic.deduplicateShelves(raw, excludedIds: excludedIds).filter { !$0.items.isEmpty }
-    }
-
-    private func runShelfWaveFetch(
-        specs: [CatalogShelfSpec],
-        waves: [[CatalogShelfSpec]],
-        excludedIds: Set<String> = [],
-        useSeededFetch: Bool = false,
+    private func fetchEngineShelves(
+        surface: String,
+        waveSize: Int = 4,
+        watched: [[String: Any]] = [],
         onWave: @escaping ([CatalogShelf]) -> Void
     ) async throws -> (error: String?, note: String?) {
         let api = try await ensureLoopback()
-        var collected: [String: [CatalogItem]] = [:]
+        let seed = String(catalogSessionSeed)
+        var accumulated: [CatalogShelf] = []
+        var seenKeys = Set<String>()
         var firstError: String?
         var firstNote: String?
-        let seed = catalogSessionSeed
+        var offset = 0
 
-        for wave in waves {
+        while !Task.isCancelled {
+            let res = try await api.catalogShelves(
+                surface: surface, seed: seed, offset: offset, limit: waveSize,
+                exclude: Array(seenKeys), watched: watched
+            )
             if Task.isCancelled { return (firstError, firstNote) }
-            let results = await withTaskGroup(of: (CatalogShelfSpec, CatalogBrowseResult?).self) { group in
-                for spec in wave {
-                    group.addTask {
-                        do {
-                            let res = useSeededFetch
-                                ? try await Self.fetchShelfPage(api: api, type: spec.type, list: spec.list, genre: spec.genre, seedImdb: spec.seedImdb, skip: 0)
-                                : try await api.browseCatalog(type: spec.type, list: spec.list, genre: spec.genre.isEmpty ? nil : spec.genre, skip: 0)
-                            return (spec, res)
-                        } catch {
-                            return (spec, nil)
-                        }
-                    }
-                }
-                var batch: [(CatalogShelfSpec, CatalogBrowseResult?)] = []
-                for await pair in group { batch.append(pair) }
-                return batch
+            if firstError == nil, let err = res.error, !err.isEmpty { firstError = err }
+            if firstNote == nil, let note = res.note, !note.isEmpty { firstNote = note }
+            for var shelf in res.shelves {
+                shelf.items = SharedShelfLogic.deduplicateItems(shelf.items, seen: &seenKeys)
+                if !shelf.items.isEmpty { accumulated.append(shelf) }
             }
-            if Task.isCancelled { return (firstError, firstNote) }
-            for (spec, res) in results {
-                guard let res else { continue }
-                collected[spec.id] = (useSeededFetch && !spec.seedImdb.isEmpty)
-                    ? res.items
-                    : CatalogShelfLogic.shuffleForSession(res.items, sessionSeed: seed, scopeKey: "\(spec.id):p0")
-                if firstError == nil, let err = res.error, !err.isEmpty { firstError = err }
-                if firstNote == nil, let note = res.note, !note.isEmpty { firstNote = note }
-            }
-            onWave(buildDedupedShelves(from: specs, collected: collected, excludedIds: excludedIds))
+            onWave(accumulated)
+            if !res.hasMoreShelves || res.shelves.isEmpty { break }
+            offset += max(waveSize, res.shelves.count)
         }
         return (firstError, firstNote)
     }
@@ -3128,12 +3093,11 @@ final class AppModel: ObservableObject {
         homeCatalogLoadTask?.cancel()
         catalogBusy = homeCatalogShelves.isEmpty
         catalogError = nil
-        let specs = CatalogShelfLogic.homeShelfSpecs
         let task = Task { [weak self] in
             guard let self else { return }
             defer { self.catalogBusy = false }
             do {
-                let outcome = try await self.runShelfWaveFetch(specs: specs, waves: self.waveBatches(for: specs)) { deduped in
+                let outcome = try await self.fetchEngineShelves(surface: "home", waveSize: 4) { deduped in
                     self.homeCatalogShelves = deduped
                     if let firstMovies = deduped.first(where: { $0.type == "movie" }) { self.catalogMovies = firstMovies.items }
                     if let firstSeries = deduped.first(where: { $0.type == "series" }) { self.catalogSeries = firstSeries.items }
@@ -3153,12 +3117,11 @@ final class AppModel: ObservableObject {
         let isSeries = type.lowercased() == "series"
         if !force && !(isSeries ? watchSeriesShelves : watchMovieShelves).isEmpty { return }
         if isSeries { watchSeriesShelvesTask?.cancel() } else { watchMovieShelvesTask?.cancel() }
-        let specs = isSeries ? CatalogShelfLogic.discoverSeriesShelfSpecs : CatalogShelfLogic.discoverMovieShelfSpecs
 
         let task = Task { [weak self] in
             guard let self else { return }
             do {
-                _ = try await self.runShelfWaveFetch(specs: specs, waves: self.waveBatches(for: specs)) { deduped in
+                _ = try await self.fetchEngineShelves(surface: isSeries ? "series" : "movies", waveSize: 4) { deduped in
                     if isSeries {
                         self.watchSeriesShelves = deduped
                         if self.catalogSeries.isEmpty, let first = deduped.first { self.catalogSeries = first.items }
@@ -3175,17 +3138,6 @@ final class AppModel: ObservableObject {
         await task.value
     }
 
-    private static func fetchShelfPage(api: LoopbackApi, type: String, list: String, genre: String, seedImdb: String, skip: Int) async throws -> CatalogBrowseResult {
-        let cleanSeed = seedImdb.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanSeed.isEmpty {
-            do {
-                let sim = try await api.similarCatalog(imdbId: cleanSeed, type: type, skip: skip)
-                if !sim.items.isEmpty || skip > 0 || genre.isEmpty { return sim }
-            } catch { /* fall back to genre catalog browse */ }
-        }
-        return try await api.browseCatalog(type: type, list: list, genre: genre.isEmpty ? nil : genre, skip: skip)
-    }
-
     func refreshBecauseYouWatchedShelves(force: Bool = false) async {
         let specs = BecauseYouWatchedLogic.buildSpecs(recent: recentWatches, typeFilter: nil, maxShelves: 3)
         guard !specs.isEmpty else {
@@ -3195,12 +3147,18 @@ final class AppModel: ObservableObject {
         }
         if !force && !becauseYouWatchedShelves.isEmpty && becauseYouWatchedShelves.map(\.id) == specs.map(\.id) { return }
         becauseYouWatchedTask?.cancel()
-        let watchedIds = BecauseYouWatchedLogic.watchedImdbIds(recent: recentWatches)
+        let watchedPayload: [[String: Any]] = recentWatches.prefix(24).compactMap { item in
+            let imdb = RecentWatchLogic.normalizeImdbId(item.imdbId)
+            guard !item.isExternalVideo, !imdb.isEmpty else { return nil }
+            var row: [String: Any] = ["imdbId": imdb, "title": item.title, "type": item.mediaType, "genres": item.genres, "updatedAt": item.watchedAtMs]
+            if let y = item.year { row["year"] = y }
+            return row
+        }
 
         let task = Task { [weak self] in
             guard let self else { return }
             do {
-                _ = try await self.runShelfWaveFetch(specs: specs, waves: [specs], excludedIds: watchedIds, useSeededFetch: true) { deduped in
+                _ = try await self.fetchEngineShelves(surface: "recommendations", waveSize: 3, watched: watchedPayload) { deduped in
                     self.becauseYouWatchedShelves = deduped
                 }
             } catch { /* Non-fatal: personalized shelves stay empty when loopback is unavailable. */ }
@@ -3210,8 +3168,8 @@ final class AppModel: ObservableObject {
     }
 
     private func loadMoreInShelf(
+        surface: String,
         shelfId: String,
-        useSeededFetch: Bool = false,
         extraExcluded: @escaping () -> Set<String> = { [] },
         isLocked: @escaping () -> Bool,
         setLocked: @escaping (Bool) -> Void,
@@ -3231,24 +3189,25 @@ final class AppModel: ObservableObject {
             defer { setLocked(false) }
             do {
                 let api = try await self.ensureLoopback()
-                let res = useSeededFetch
-                    ? try await Self.fetchShelfPage(api: api, type: shelf.type, list: shelf.list, genre: shelf.genre, seedImdb: shelf.seedImdb, skip: shelf.nextSkip)
-                    : try await api.browseCatalog(type: shelf.type, list: shelf.list, genre: shelf.genre.isEmpty ? nil : shelf.genre, skip: shelf.nextSkip)
-                var current = getShelves()
-                guard let curIdx = current.firstIndex(where: { $0.id == shelfId }) else { return }
                 var excluded = extraExcluded()
-                for other in current where other.id != shelfId {
+                for other in getShelves() where other.id != shelfId {
                     for item in other.items { excluded.insert(CatalogShelfLogic.normalizedKey(item)) }
                 }
+                let res = try await api.catalogShelves(
+                    surface: surface, seed: String(self.catalogSessionSeed),
+                    shelfId: shelf.id, skip: shelf.nextSkip, exclude: Array(excluded),
+                    type: shelf.type, list: shelf.list, genre: shelf.genre, title: shelf.title, seedImdb: shelf.seedImdb
+                )
+                var current = getShelves()
+                guard let curIdx = current.firstIndex(where: { $0.id == shelfId }) else { return }
+                let page = res.shelves.first
+                let incoming = page?.items ?? []
                 let previousCount = current[curIdx].items.count
-                let incoming = (useSeededFetch && !shelf.seedImdb.isEmpty)
-                    ? res.items
-                    : CatalogShelfLogic.shuffleForSession(res.items, sessionSeed: self.catalogSessionSeed, scopeKey: "\(shelfId):skip:\(shelf.nextSkip)")
                 let merged = CatalogShelfLogic.mergePageItems(existing: current[curIdx].items, incoming: incoming, globalExcludedIds: excluded)
                 current[curIdx].items = merged
                 current[curIdx].loadingMore = false
-                current[curIdx].hasMore = !res.items.isEmpty && merged.count > previousCount
-                current[curIdx].nextSkip = shelf.nextSkip + res.items.count
+                current[curIdx].hasMore = (page?.hasMore ?? !incoming.isEmpty) && merged.count > previousCount
+                current[curIdx].nextSkip = page?.nextSkip ?? (shelf.nextSkip + incoming.count)
                 setShelves(current)
             } catch {
                 var current = getShelves()
@@ -3262,11 +3221,10 @@ final class AppModel: ObservableObject {
 
     func loadMoreHomeCatalogShelf(_ shelfId: String) {
         loadMoreInShelf(
-            shelfId: shelfId,
+            surface: "home", shelfId: shelfId,
             isLocked: { self.loadingHomeCatalogShelfIds.contains(shelfId) },
             setLocked: { if $0 { self.loadingHomeCatalogShelfIds.insert(shelfId) } else { self.loadingHomeCatalogShelfIds.remove(shelfId) } },
-            getShelves: { self.homeCatalogShelves },
-            setShelves: { self.homeCatalogShelves = $0 }
+            getShelves: { self.homeCatalogShelves }, setShelves: { self.homeCatalogShelves = $0 }
         )
     }
 
@@ -3274,7 +3232,7 @@ final class AppModel: ObservableObject {
         let isSeries = type.lowercased() == "series"
         let lockKey = "\(isSeries ? "series" : "movie"):\(shelfId)"
         loadMoreInShelf(
-            shelfId: shelfId,
+            surface: isSeries ? "series" : "movies", shelfId: shelfId,
             isLocked: { self.loadingWatchCatalogShelfIds.contains(lockKey) },
             setLocked: { if $0 { self.loadingWatchCatalogShelfIds.insert(lockKey) } else { self.loadingWatchCatalogShelfIds.remove(lockKey) } },
             getShelves: { isSeries ? self.watchSeriesShelves : self.watchMovieShelves },
@@ -3284,14 +3242,36 @@ final class AppModel: ObservableObject {
 
     func loadMoreBecauseYouWatchedShelf(_ shelfId: String) {
         loadMoreInShelf(
-            shelfId: shelfId,
-            useSeededFetch: true,
+            surface: "recommendations", shelfId: shelfId,
             extraExcluded: { BecauseYouWatchedLogic.watchedImdbIds(recent: self.recentWatches) },
             isLocked: { self.loadingBywShelfIds.contains(shelfId) },
             setLocked: { if $0 { self.loadingBywShelfIds.insert(shelfId) } else { self.loadingBywShelfIds.remove(shelfId) } },
-            getShelves: { self.becauseYouWatchedShelves },
-            setShelves: { self.becauseYouWatchedShelves = $0 }
+            getShelves: { self.becauseYouWatchedShelves }, setShelves: { self.becauseYouWatchedShelves = $0 }
         )
+    }
+
+    private func fetchWatchCatalogGridPage(type: String, genre: String, skip: Int, gen: Int, reset: Bool) -> Task<Void, Never> {
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let api = try await self.ensureLoopback()
+                let res = try await api.browseCatalogSeeded(
+                    type: type, list: "top", genre: genre, skip: skip,
+                    seed: String(self.catalogSessionSeed), scope: "grid:\(type):\(genre):skip:\(skip)"
+                )
+                guard !Task.isCancelled, self.watchCatalogGridGeneration == gen else { return }
+                let prev = reset ? 0 : self.watchCatalogGridItems.count
+                let merged = CatalogShelfLogic.mergePageItems(existing: reset ? [] : self.watchCatalogGridItems, incoming: res.items)
+                self.watchCatalogGridItems = merged
+                self.watchCatalogGridSkip = skip + res.items.count
+                self.watchCatalogGridHasMore = reset ? (res.items.count >= 20) : (!res.items.isEmpty && merged.count > prev)
+                if reset { self.watchCatalogGridBusy = false } else { self.watchCatalogGridLoadingMore = false }
+            } catch {
+                guard !Task.isCancelled, self.watchCatalogGridGeneration == gen else { return }
+                if reset { self.watchCatalogGridBusy = false; self.watchCatalogGridHasMore = false }
+                else { self.watchCatalogGridLoadingMore = false }
+            }
+        }
     }
 
     func setWatchCatalogGenre(type: String, genre: String) {
@@ -3301,51 +3281,20 @@ final class AppModel: ObservableObject {
         watchCatalogGridTask?.cancel(); watchCatalogGridGeneration += 1
         let gen = watchCatalogGridGeneration
         watchCatalogGridItems = []; watchCatalogGridLoadingMore = false; watchCatalogGridHasMore = true; watchCatalogGridSkip = 0
-
         if cleanGenre.isEmpty {
             watchCatalogGridBusy = false
             Task { await loadWatchCatalogShelves(type: cleanType, force: false) }
             return
         }
         watchCatalogGridBusy = true
-        watchCatalogGridTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let api = try await self.ensureLoopback()
-                let res = try await api.browseCatalog(type: cleanType, list: "top", genre: cleanGenre, skip: 0)
-                guard !Task.isCancelled, self.watchCatalogGridGeneration == gen else { return }
-                let shuffled = CatalogShelfLogic.shuffleForSession(res.items, sessionSeed: self.catalogSessionSeed, scopeKey: "grid:\(cleanType):\(cleanGenre):skip:0")
-                self.watchCatalogGridItems = CatalogShelfLogic.mergePageItems(existing: [], incoming: shuffled)
-                self.watchCatalogGridSkip = res.items.count
-                self.watchCatalogGridHasMore = res.items.count >= 20
-                self.watchCatalogGridBusy = false
-            } catch {
-                guard !Task.isCancelled, self.watchCatalogGridGeneration == gen else { return }
-                self.watchCatalogGridBusy = false; self.watchCatalogGridHasMore = false
-            }
-        }
+        watchCatalogGridTask = fetchWatchCatalogGridPage(type: cleanType, genre: cleanGenre, skip: 0, gen: gen, reset: true)
     }
 
     func loadMoreWatchCatalogGrid(type: String) {
         let cleanType = type.lowercased() == "series" ? "series" : "movie"
         guard !watchCatalogGenre.isEmpty, !watchCatalogGridBusy, !watchCatalogGridLoadingMore, watchCatalogGridHasMore else { return }
-        let genre = watchCatalogGenre, skip = watchCatalogGridSkip, gen = watchCatalogGridGeneration
         watchCatalogGridLoadingMore = true
-        Task { [weak self] in
-            guard let self else { return }
-            do {
-                let api = try await self.ensureLoopback()
-                let res = try await api.browseCatalog(type: cleanType, list: "top", genre: genre, skip: skip)
-                guard self.watchCatalogGridGeneration == gen else { return }
-                let prev = self.watchCatalogGridItems.count
-                let shuffled = CatalogShelfLogic.shuffleForSession(res.items, sessionSeed: self.catalogSessionSeed, scopeKey: "grid:\(cleanType):\(genre):skip:\(skip)")
-                let merged = CatalogShelfLogic.mergePageItems(existing: self.watchCatalogGridItems, incoming: shuffled)
-                self.watchCatalogGridItems = merged; self.watchCatalogGridSkip = skip + res.items.count
-                self.watchCatalogGridHasMore = !res.items.isEmpty && merged.count > prev; self.watchCatalogGridLoadingMore = false
-            } catch {
-                if self.watchCatalogGridGeneration == gen { self.watchCatalogGridLoadingMore = false }
-            }
-        }
+        _ = fetchWatchCatalogGridPage(type: cleanType, genre: watchCatalogGenre, skip: watchCatalogGridSkip, gen: watchCatalogGridGeneration, reset: false)
     }
 
     func openCatalogShelfBrowse(_ shelf: CatalogShelf) {
@@ -3384,11 +3333,22 @@ final class AppModel: ObservableObject {
             guard let self else { return }
             do {
                 let api = try await self.ensureLoopback()
-                let res = try await Self.fetchShelfPage(api: api, type: meta.type, list: meta.list, genre: meta.genre, seedImdb: meta.seedImdb, skip: meta.nextSkip)
+                let seed = String(self.catalogSessionSeed)
+                let res: CatalogBrowseResult
+                if !meta.seedImdb.isEmpty {
+                    res = try await api.similarCatalogRanked(
+                        imdbId: meta.seedImdb, type: meta.type, skip: meta.nextSkip,
+                        genres: meta.genre.isEmpty ? [] : [meta.genre], seed: seed
+                    )
+                } else {
+                    res = try await api.browseCatalogSeeded(
+                        type: meta.type, list: meta.list, genre: meta.genre.isEmpty ? nil : meta.genre,
+                        skip: meta.nextSkip, seed: seed, scope: "browse:\(meta.id):\(meta.list):skip:\(meta.nextSkip)"
+                    )
+                }
                 guard !Task.isCancelled, self.shelfBrowseGeneration == gen else { return }
                 let prev = self.shelfBrowseItems.count
-                let incoming = !meta.seedImdb.isEmpty ? res.items : CatalogShelfLogic.shuffleForSession(res.items, sessionSeed: self.catalogSessionSeed, scopeKey: "browse:\(meta.id):\(meta.list):skip:\(meta.nextSkip)")
-                let merged = CatalogShelfLogic.mergePageItems(existing: self.shelfBrowseItems, incoming: incoming)
+                let merged = CatalogShelfLogic.mergePageItems(existing: self.shelfBrowseItems, incoming: res.items)
                 self.shelfBrowseItems = merged; self.shelfBrowseMeta.nextSkip = meta.nextSkip + res.items.count
                 self.shelfBrowseHasMore = !res.items.isEmpty && merged.count > prev
                 self.shelfBrowseBusy = false; self.shelfBrowseLoadingMore = false
@@ -3668,63 +3628,32 @@ final class AppModel: ObservableObject {
         limit: Int = 18
     ) async -> [CatalogItem] {
         guard !settings.privateRouting else { return [] }
-        let normType = mediaType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "series"
-            ? "series"
-            : "movie"
+        let normType = mediaType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "series" ? "series" : "movie"
         let normImdb = RecentWatchLogic.normalizeImdbId(imdbId)
         let cacheKey = "\(normType):\(normImdb)"
         if !normImdb.isEmpty, let cached = similarTitlesCache[cacheKey] {
             return Array(cached.prefix(max(0, limit)))
         }
-        guard let api = try? await ensureLoopback() else { return [] }
-        // Keep a list only after a final engine answer (nil: engine not reached). A provisional
-        // list or a fallback built after a relay failure is shown but asked for again next open.
-        var engineProvisional: Bool?
-        if !normImdb.isEmpty,
-           let sim = try? await api.similarCatalog(imdbId: normImdb, type: normType, limit: max(limit, 18)) {
-            engineProvisional = sim.provisional
-            if !sim.items.isEmpty {
-                if SimilarTitlesLogic.canPinSimilar(hasImdb: true, engineProvisional: sim.provisional) {
-                    storeSimilarTitles(sim.items, forKey: cacheKey)
-                }
-                return Array(sim.items.prefix(max(0, limit)))
+        guard !normImdb.isEmpty || !genres.isEmpty || !title.isEmpty else { return [] }
+        do {
+            let api = try await ensureLoopback()
+            let sim = try await api.similarCatalogRanked(
+                imdbId: normImdb.isEmpty ? "fallback" : normImdb,
+                type: normType,
+                limit: max(limit, 18),
+                genres: genres,
+                title: title,
+                year: year,
+                seed: String(catalogSessionSeed)
+            )
+            if !normImdb.isEmpty && !sim.items.isEmpty &&
+                SimilarTitlesLogic.canPinSimilar(hasImdb: true, engineProvisional: sim.provisional) {
+                storeSimilarTitles(sim.items, forKey: cacheKey)
             }
+            return Array(sim.items.prefix(max(0, limit)))
+        } catch {
+            return []
         }
-        let specs = SimilarTitlesLogic.buildQuerySpecs(mediaType: normType, genres: genres)
-        let batches: [(Int, [CatalogItem])] = await withTaskGroup(of: (Int, [CatalogItem]).self) { group in
-            for (idx, spec) in specs.enumerated() {
-                group.addTask {
-                    let res = try? await api.browseCatalog(
-                        type: spec.type,
-                        list: spec.list,
-                        genre: spec.genre.isEmpty ? nil : spec.genre,
-                        skip: 0
-                    )
-                    return (idx, res?.items ?? [])
-                }
-            }
-            var out: [(Int, [CatalogItem])] = []
-            for await pair in group {
-                out.append(pair)
-            }
-            return out.sorted { $0.0 < $1.0 }
-        }
-        let candidates = batches.flatMap(\.1)
-        let ranked = SimilarTitlesLogic.rankSimilar(
-            targetImdbId: normImdb,
-            targetTitle: title,
-            targetType: normType,
-            targetGenres: genres,
-            targetYear: year,
-            candidates: candidates,
-            sessionSeed: catalogSessionSeed,
-            limit: max(limit, 18)
-        )
-        if !normImdb.isEmpty && !ranked.isEmpty &&
-            SimilarTitlesLogic.canPinSimilar(hasImdb: true, engineProvisional: engineProvisional) {
-            storeSimilarTitles(ranked, forKey: cacheKey)
-        }
-        return Array(ranked.prefix(max(0, limit)))
     }
 
     private func storeSimilarTitles(_ items: [CatalogItem], forKey cacheKey: String) {

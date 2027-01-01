@@ -2098,6 +2098,12 @@ function blockValidLenInRust (idx) {
   return blockStateInRust(idx) & 0x7fffffff
 }
 
+function emitCacheEvict (block) {
+  if (block >= 0 && !closed && !workerPrefetch) {
+    self.postMessage({ type: 'cacheEvict', seq: activeSeq, block })
+  }
+}
+
 function storeChunkInRust (idx, writeOff, u8, complete) {
   if (!wasm || !u8 || u8.byteLength === 0) return -1
   if (wasm.pt_cache_alloc_chunk && wasm.pt_cache_commit_chunk) {
@@ -2105,9 +2111,7 @@ function storeChunkInRust (idx, writeOff, u8, complete) {
     if (!ptr) return -1
     new Uint8Array(wasm.memory.buffer, ptr, u8.byteLength).set(u8)
     const evicted = wasm.pt_cache_commit_chunk(idx >>> 0, (writeOff + u8.byteLength) >>> 0, complete ? 1 : 0) | 0
-    if (evicted >= 0 && !closed && !workerPrefetch) {
-      self.postMessage({ type: 'cacheEvict', seq: activeSeq, block: evicted })
-    }
+    emitCacheEvict(evicted)
     return evicted
   }
   if (complete && writeOff === 0) return storeBlockInRust(idx, u8)
@@ -2130,6 +2134,17 @@ function recordThroughput (bytes, elapsedMs) {
 
 function onFetchHealthy () {
   if (blockRetryCount.size > 0) blockRetryCount.clear()
+}
+
+function applyTailProbe (res, storeBytes = true) {
+  tailProbeStart = res.start
+  if (storeBytes) tailProbeBytes = res.bytes
+  storeTailInRust(res.start, res.bytes)
+}
+
+function resumePumpAndPrefetch () {
+  if (configured && !eof && !bufferedAhead()) schedulePump(0)
+  pumpWorkerPrefetch(prefetchAnchorBlock)
 }
 
 function storeTailInRust (start, u8) {
@@ -2272,8 +2287,7 @@ function startWorkerTailFetch (idx, tailStart, blockEnd) {
       seekPartialComplete = true
     }
     finish()
-    if (configured && !eof && !bufferedAhead()) schedulePump(0)
-    pumpWorkerPrefetch(prefetchAnchorBlock)
+    resumePumpAndPrefetch()
   }).catch(() => {
     finish()
     if (isStopped() || cursor >= blockEnd) return
@@ -2625,8 +2639,7 @@ function startWorkerBlockFetch (idx, isPriority) {
     recordThroughput(fetched, performance.now() - t0)
     onFetchHealthy()
     finish()
-    if (configured && !eof && !bufferedAhead()) schedulePump(0)
-    pumpWorkerPrefetch(prefetchAnchorBlock)
+    resumePumpAndPrefetch()
   }).catch(() => {
     finish()
     if (isStopped()) return
@@ -2703,9 +2716,7 @@ function storeBlockInRust (idx, u8) {
   } else {
     return -1
   }
-  if (evicted >= 0 && !closed && !workerPrefetch) {
-    self.postMessage({ type: 'cacheEvict', seq: activeSeq, block: evicted })
-  }
+  emitCacheEvict(evicted)
   return evicted
 }
 
@@ -2898,11 +2909,7 @@ async function probeStream (url, wasmPromise, startAt = 0) {
       storeHeadInRust(headProbeBytes)
       mkvMeta = parseMkvHeaderMeta(headProbeBytes)
     }
-    if (tailRes) {
-      tailProbeStart = tailRes.start
-      tailProbeBytes = tailRes.bytes
-      storeTailInRust(tailRes.start, tailRes.bytes)
-    }
+    if (tailRes) applyTailProbe(tailRes)
     return
   }
 
@@ -3028,7 +3035,7 @@ async function probeStream (url, wasmPromise, startAt = 0) {
       : { kind: 'read', r: await nextRead }
     if (closed || seq !== activeSeq) {
       clearTimeout(killTimer)
-      try { reader.cancel() } catch (err) { void err }
+      cancelReaderSafe(reader)
       return
     }
     if (outcome.kind === 'ready') {
@@ -3078,12 +3085,12 @@ async function probeStream (url, wasmPromise, startAt = 0) {
   if (!readyToProceed) await readinessPromise
   if (readinessErr) {
     clearTimeout(killTimer)
-    try { reader.cancel() } catch (err) { void err }
+    cancelReaderSafe(reader)
     throw readinessErr
   }
   if (closed || seq !== activeSeq) {
     clearTimeout(killTimer)
-    try { reader.cancel() } catch (err) { void err }
+    cancelReaderSafe(reader)
     return
   }
 
@@ -3098,22 +3105,15 @@ async function probeStream (url, wasmPromise, startAt = 0) {
   if (isMkv && startAt > 0 && !earlyCueStarted) maybeLaunchEarlyMkvStart()
 
   if (earlyStartState && earlyStartState.openGen === myOpenGen && earlyStartState.earlyTailRes) {
-    const et = earlyStartState.earlyTailRes
-    tailProbeStart = et.start
-    tailProbeBytes = et.bytes
-    storeTailInRust(et.start, et.bytes)
+    applyTailProbe(earlyStartState.earlyTailRes)
     deferredTailLoaded = true
   } else if (tailRes) {
-    tailProbeStart = tailRes.start
-    tailProbeBytes = tailRes.bytes
-    storeTailInRust(tailRes.start, tailRes.bytes)
+    applyTailProbe(tailRes)
   } else if (tailPromise) {
     // If tail arrives slightly after the 1200 ms race, still commit it into Rust for instant seeks.
     tailPromise.then(lateTail => {
       if (lateTail && !closed && seq === activeSeq && wasm) {
-        tailProbeStart = lateTail.start
-        if (!configured) tailProbeBytes = lateTail.bytes
-        storeTailInRust(lateTail.start, lateTail.bytes)
+        applyTailProbe(lateTail, !configured)
       }
     }).catch(() => {})
   }
@@ -3278,9 +3278,7 @@ function readAtSync (offset, dstPtr, len) {
       }
       const offInSrc = offset - fetchStart
       if (offInSrc >= src.byteLength) {
-        if (streamingMode && !closed && !storedFullBlock && !workerPrefetch) {
-          self.postMessage({ type: 'cacheEvict', seq: activeSeq, block: bIdx })
-        }
+        if (streamingMode && !storedFullBlock) emitCacheEvict(bIdx)
         return -1
       }
       const take = Math.min(maxLen, src.byteLength - offInSrc)
@@ -3289,17 +3287,13 @@ function readAtSync (offset, dstPtr, len) {
         prefetchAnchorBlock = bIdx
         lastReadOff = offset
       }
-      if (streamingMode && !closed && !storedFullBlock && !workerPrefetch) {
-        self.postMessage({ type: 'cacheEvict', seq: activeSeq, block: bIdx })
-      }
+      if (streamingMode && !storedFullBlock) emitCacheEvict(bIdx)
       return take
     } catch (err) {
-      void err
+      console.debug('readAtSync fallback:', err)
     }
   }
-  if (streamingMode && !closed && !storedFullBlock && !workerPrefetch) {
-    self.postMessage({ type: 'cacheEvict', seq: activeSeq, block: bIdx })
-  }
+  if (streamingMode && !storedFullBlock) emitCacheEvict(bIdx)
   return -1
 }
 
@@ -4333,11 +4327,16 @@ function resetWorkerSession (isClose) {
   mkvMeta = null
 }
 
+function syncUseMseAudio (msg, pushToWasm = false) {
+  useMseAudio = Boolean(useMse && msg.useMseAudio && msg.audioStream >= 0 && wasm?.pt_set_audio_mse)
+  if (pushToWasm) wasm.pt_set_audio_mse?.(useMseAudio ? 1 : 0)
+}
+
 async function preparePlaybackMode (msg, seq, startAt, resetStream) {
   configured = false
   hasVideo = msg.videoStream >= 0
   useMse = Boolean(msg.useMse)
-  useMseAudio = Boolean(useMse && msg.useMseAudio && msg.audioStream >= 0 && wasm?.pt_set_audio_mse)
+  syncUseMseAudio(msg, false)
   closeWebCodecs()
   if (!useMse && hasVideo && Boolean(msg.allowWebCodecs) && !wcConfig && (wcSetupPromise || wcSetupHint)) {
     await (wcSetupPromise || setupWebCodecsIfPossible(wcSetupHint))
@@ -4418,8 +4417,7 @@ async function runStart (msg, isAutoStart = false) {
     return
   }
   if (!isAutoStart) startedSinceOpen = true
-  useMseAudio = Boolean(useMse && msg.useMseAudio && msg.audioStream >= 0 && wasm?.pt_set_audio_mse)
-  wasm.pt_set_audio_mse?.(useMseAudio ? 1 : 0)
+  syncUseMseAudio(msg, true)
   syncMediaBpsToRust()
   headProbeBytes = null
   tailProbeBytes = null
@@ -4624,8 +4622,7 @@ async function handleCmd (msg) {
       }
       lastConfiguredKey = cfgKey
     }
-    useMseAudio = Boolean(useMse && msg.useMseAudio && msg.audioStream >= 0 && wasm?.pt_set_audio_mse)
-    wasm.pt_set_audio_mse?.(useMseAudio ? 1 : 0)
+    syncUseMseAudio(msg, true)
     const hadActive = abortWorkerPrefetch() || pendingAbortFlush
     pendingAbortFlush = false
     const cueRes = await resolveDeferredCuesForSeek(target, seq)

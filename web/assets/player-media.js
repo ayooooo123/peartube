@@ -1,6 +1,7 @@
-// Shared media formatting, chapter boundaries, WebGL/2D video renderer, subtitles & video queue.
+// Shared media formatting, WebGL/2D video renderer, subtitles & video queue.
+export { chapterGaps, chapterList } from './player-chapters.js'
 
-const CODEC_LABELS = {
+export const CODEC_LABELS = {
   h264: 'H.264', hevc: 'HEVC', h265: 'HEVC', av1: 'AV1', vp9: 'VP9', vp8: 'VP8',
   mpeg4: 'MPEG-4', mpeg4video: 'MPEG-4', mpeg2video: 'MPEG-2', vc1: 'VC-1', wmv3: 'WMV3',
   eac3: 'E-AC-3', ac3: 'AC-3', truehd: 'TrueHD', mlp: 'MLP', dts: 'DTS', aac: 'AAC',
@@ -86,39 +87,6 @@ export function formatColorSignal(vc) {
   if (tr === 'pq' || tr === 'smpte2084') return 'HDR10 (PQ)'
   if (tr === 'hlg' || tr === 'arib-std-b67') return 'HLG'
   return pr === 'bt2020' ? 'BT.2020' : 'SDR'
-}
-
-export function chapterList(chapters, durSec) {
-  const raw = []
-  for (const ch of Array.isArray(chapters) ? chapters : []) {
-    if (!ch || typeof ch !== 'object') continue
-    const start = Number(ch.start ?? ch.startSec ?? ch.start_sec)
-    if (!Number.isFinite(start) || start < 0 || (durSec > 0 && start >= durSec)) continue
-    raw.push({ title: String(ch.title || ch.name || '').trim(), start, end: Number(ch.end ?? ch.endSec ?? ch.end_sec) })
-  }
-  raw.sort((a, b) => a.start - b.start)
-  const kept = raw.filter((ch, i) => i === 0 || ch.start > raw[i - 1].start)
-  const out = []
-  for (let i = 0; i < kept.length; i++) {
-    const ch = kept[i]
-    const limit = Math.min(i + 1 < kept.length ? kept[i + 1].start : Infinity, durSec > 0 ? durSec : Infinity)
-    const end = Number.isFinite(ch.end) && ch.end > ch.start ? Math.min(ch.end, limit) : limit
-    if (!(end > ch.start)) continue
-    out.push({ index: out.length, title: ch.title || `Chapter ${out.length + 1}`, start: ch.start, end })
-  }
-  return out
-}
-
-export function chapterGaps(list, durSec) {
-  if (!(durSec > 0) || list.length < 2) return []
-  const at = []
-  for (let i = 0; i < list.length; i++) {
-    const ch = list[i]
-    if (ch.start > 0) at.push(ch.start / durSec)
-    const next = list[i + 1]
-    if (ch.end < durSec && (!next || ch.end < next.start)) at.push(ch.end / durSec)
-  }
-  return at
 }
 
 export function fileExt(nameOrUrl) {

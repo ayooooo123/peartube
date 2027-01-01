@@ -16,9 +16,7 @@
   --warn: #e8b45c;
   --warn-soft: rgba(232, 180, 92, 0.16);
   --bad: #ff7d7d;
-  --bad-soft: rgba(255, 125, 125, 0.16);
   --field-edge: #666c80;
-  --float-edge: rgba(255, 255, 255, 0.12);
   --over-video-edge: rgba(255, 255, 255, 0.2);
   --r-control: 10px;
   --r-card: 14px;

@@ -8,6 +8,7 @@ pub mod catalog;
 pub mod catalog_shelves;
 mod engine_folders;
 pub mod external_api;
+pub mod ipc_routes_gen;
 pub mod ipc_schema {
     include!(concat!(env!("OUT_DIR"), "/peartube_ipc_schema.rs"));
 }

@@ -1701,32 +1701,15 @@ private fun TrackDetailInfoRow(
     value: String,
     valueColor: Color = Ink,
     onClick: (() -> Unit)? = null,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
-            .padding(vertical = 2.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = label,
-            color = Dim,
-            fontSize = 12.5.sp,
-            fontWeight = FontWeight.Medium,
-        )
-        Spacer(Modifier.width(12.dp))
-        Text(
-            text = value,
-            color = valueColor,
-            fontSize = 12.5.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-    }
-}
+) = DetailInfoRow(
+    label = label,
+    value = value,
+    valueColor = valueColor,
+    fontSize = 12.5.sp,
+    maxLines = 1,
+    onClick = onClick,
+    modifier = Modifier.padding(vertical = 2.dp),
+)
 
 @Composable
 private fun TrackSheetActionRow(

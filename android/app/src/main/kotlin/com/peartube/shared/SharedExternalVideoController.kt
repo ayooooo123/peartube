@@ -1,8 +1,11 @@
 package com.peartube.shared
 
 import com.peartube.app.DiscoverChannelResult
+import com.peartube.app.DiscoverCreator
 import com.peartube.app.DiscoverWatchResult
+import com.peartube.app.ExternalImageCache
 import com.peartube.app.LoopbackApi
+import com.peartube.app.VideoQualityOption
 import com.peartube.app.VideoStoryboard
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -13,6 +16,65 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
+
+private val ACQUIRE_SEASON_EP_RE = Regex(":s\\d{2}e\\d{2,3}$", RegexOption.IGNORE_CASE)
+private val ACQUIRE_PROTOCOL_ID_RE = Regex("^[a-z0-9]+:[a-z0-9]+(?::s\\d{2}e\\d{2,3})?$")
+private val ACQUIRE_PROTOCOL_BASE_RE = Regex("^[a-z0-9]+:[a-z0-9]+$")
+private val ACQUIRE_YT_VID_RE = Regex("(?:[?&]v=|youtu\\.be/|youtube\\.com/(?:shorts|live|embed)/)([A-Za-z0-9_-]{11})")
+
+/** Extracts an 11-character YouTube video ID from watch, shorts, live, embed, or youtu.be URLs. */
+fun extractYouTubeVideoId(url: String): String? =
+    ACQUIRE_YT_VID_RE.find(url)?.groupValues?.getOrNull(1)?.takeIf { it.length == 11 }
+
+/** Normalizes a discover/external video or audio acquire ID shared by phone and TV. */
+fun normalizeDiscoverAcquireId(
+    rawId: String, title: String, artistOrCreator: String, url: String, audioOnly: Boolean,
+): String {
+    val cleanId = rawId.trim()
+    val lowerId = cleanId.lowercase(Locale.ROOT)
+    val ytVid = ACQUIRE_YT_VID_RE.find(url)?.groupValues?.getOrNull(1)
+    val isYouTube = !ytVid.isNullOrBlank() || url.contains("youtube.com", ignoreCase = true) ||
+        url.contains("youtu.be/", ignoreCase = true) || lowerId.startsWith("yt:")
+    val artistNorm = artistOrCreator.trim().lowercase(Locale.ROOT)
+    val titleNorm = title.trim().lowercase(Locale.ROOT)
+    if (!audioOnly) {
+        if (ACQUIRE_PROTOCOL_ID_RE.matches(cleanId) && !lowerId.startsWith("yt:")) return cleanId
+        val seed = ytVid?.let { "yt-video:$it" } ?: url.trim().ifBlank { "$artistNorm|$titleNorm" }
+        return "clip:${ExternalImageCache.sha256Hex(seed).take(20)}"
+    }
+    if (ACQUIRE_PROTOCOL_ID_RE.matches(cleanId) && ACQUIRE_SEASON_EP_RE.containsMatchIn(cleanId)) return cleanId
+    if (isYouTube) return "yt:${ExternalImageCache.sha256Hex("$artistNorm|$titleNorm|${ytVid.orEmpty()}").take(20)}:s01e01"
+    if (ACQUIRE_PROTOCOL_BASE_RE.matches(cleanId)) return "$cleanId:s01e01"
+    return "album:${ExternalImageCache.sha256Hex("$artistNorm|$titleNorm|${url.trim()}").take(20)}:s01e01"
+}
+
+/** Picks the requested, selected, or first usable video quality option from a watch result. */
+fun pickVideoQualityOption(watch: DiscoverWatchResult, requestedQualityId: String?): VideoQualityOption? {
+    val usable = watch.qualities.filter { it.streamUrl.isNotBlank() }
+    if (usable.isEmpty()) return null
+    val req = requestedQualityId?.trim().orEmpty()
+    val sel = watch.selectedQuality.trim()
+    return (if (req.isNotEmpty()) usable.firstOrNull { it.id.equals(req, ignoreCase = true) } else null)
+        ?: (if (sel.isNotEmpty()) usable.firstOrNull { it.id.equals(sel, ignoreCase = true) } else null)
+        ?: usable.firstOrNull()
+}
+
+/** Matches a followed Discover creator by ID, URL, handle, or (source, name) across phone and TV. */
+fun findFollowedCreator(
+    creators: List<DiscoverCreator>, id: String = "", url: String = "", handle: String = "", source: String = "", name: String = "",
+): DiscoverCreator? {
+    val cleanId = id.trim()
+    val normUrl = url.trim().lowercase(Locale.ROOT)
+    val normHandle = handle.trim().removePrefix("@").lowercase(Locale.ROOT)
+    val normSource = source.trim().lowercase(Locale.ROOT)
+    val normName = name.trim().lowercase(Locale.ROOT)
+    return creators.firstOrNull { c ->
+        (cleanId.isNotEmpty() && c.id == cleanId) ||
+            (normUrl.isNotEmpty() && c.url.trim().lowercase(Locale.ROOT) == normUrl) ||
+            (normHandle.isNotEmpty() && c.handle.trim().removePrefix("@").lowercase(Locale.ROOT) == normHandle) ||
+            (normSource.isNotEmpty() && normName.isNotEmpty() && c.source.equals(normSource, ignoreCase = true) && c.name.trim().lowercase(Locale.ROOT) == normName)
+    }
+}
 
 /** Shared external video watch + creator channel loading controller for phone (`AppModel`) and TV (`TvModel`). */
 class SharedExternalVideoController(

@@ -607,31 +607,15 @@ fun SoulseekBrowserScreen(
 }
 
 @Composable
-private fun SoulseekFilterChip(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    Box(
-        modifier = Modifier
-            .clip(PillShape)
-            .background(if (selected) Brand.copy(alpha = 0.16f) else CardElevated)
-            .then(
-                if (selected) Modifier.border(StrokeHairline, Brand.copy(alpha = 0.7f), PillShape) else Modifier
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 7.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = label,
-            color = if (selected) Ink else Dim,
-            fontSize = 12.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            maxLines = 1,
-        )
-    }
-}
+private fun SoulseekFilterChip(label: String, selected: Boolean, onClick: () -> Unit) =
+    FilterPillChip(
+        label = label,
+        selected = selected,
+        onClick = onClick,
+        selectedBg = Brand.copy(alpha = 0.16f),
+        selectedBorderColor = Brand.copy(alpha = 0.7f),
+        selectedBorderWidth = StrokeHairline,
+    )
 
 @Composable
 private fun SoulseekActiveDownloadsCard(

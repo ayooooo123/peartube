@@ -134,11 +134,9 @@ private fun findFollowedCreator(
     url: String,
     source: String,
     name: String,
-): com.peartube.app.DiscoverCreator? = followedCreators.firstOrNull { fc ->
-    (id.isNotBlank() && fc.id == id) ||
-        (url.isNotBlank() && fc.url.equals(url, ignoreCase = true)) ||
-        (source.isNotBlank() && fc.source == source && fc.name.equals(name, ignoreCase = true))
-}
+): com.peartube.app.DiscoverCreator? = com.peartube.shared.findFollowedCreator(
+    creators = followedCreators, id = id, url = url, source = source, name = name,
+)
 
 @Composable
 private fun rememberLibraryAndActiveIds(

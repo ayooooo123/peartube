@@ -52,6 +52,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -316,6 +317,8 @@ internal fun NetflixEpisodeCard(
     onQueue: () -> Unit,
     onSources: () -> Unit,
     modifier: Modifier = Modifier,
+    spoilerMasked: Boolean = false,
+    onRevealSpoiler: (() -> Unit)? = null,
 ) {
     var expandSynopsis by remember(ep.id) { mutableStateOf(false) }
     val thumbBitmap = rememberExternalBitmap(ep.thumbnail)
@@ -350,7 +353,7 @@ internal fun NetflixEpisodeCard(
                         contentDescription = ep.title,
                         contentScale = ContentScale.Crop,
                         alpha = if (thumbBitmap != null) 1f else 0.55f,
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier.fillMaxSize().then(if (spoilerMasked) Modifier.blur(16.dp) else Modifier),
                     )
                 }
                 Box(
@@ -374,7 +377,7 @@ internal fun NetflixEpisodeCard(
                     bg = Bg.copy(alpha = 0.78f),
                     modifier = Modifier.align(Alignment.BottomStart).padding(6.dp),
                 )
-                if (ep.inLibrary) {
+                if (ep.inLibrary && !spoilerMasked) {
                     Box(Modifier.align(Alignment.TopEnd).padding(6.dp).size(8.dp).clip(CircleShape).background(Accent))
                 }
             }
@@ -389,12 +392,12 @@ internal fun NetflixEpisodeCard(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (metaLine.isNotBlank() || ep.inLibrary) {
+                if (metaLine.isNotBlank() || (ep.inLibrary && !spoilerMasked)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         if (metaLine.isNotBlank()) {
                             Text(metaLine, color = Dim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
-                        if (ep.inLibrary) {
+                        if (ep.inLibrary && !spoilerMasked) {
                             Text(
                                 text = if (metaLine.isNotBlank()) "· Saved" else "Saved",
                                 color = Accent,
@@ -436,15 +439,25 @@ internal fun NetflixEpisodeCard(
         }
 
         if (ep.overview.isNotBlank()) {
-            Text(
-                text = ep.overview,
-                color = Dim,
-                fontSize = 13.sp,
-                lineHeight = 18.5.sp,
-                maxLines = if (expandSynopsis) Int.MAX_VALUE else 3,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.clickable { expandSynopsis = !expandSynopsis },
-            )
+            if (spoilerMasked) {
+                Text(
+                    text = "Spoiler hidden · Tap to reveal synopsis",
+                    color = Dim.copy(alpha = 0.72f),
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.clickable { onRevealSpoiler?.invoke() },
+                )
+            } else {
+                Text(
+                    text = ep.overview,
+                    color = Dim,
+                    fontSize = 13.sp,
+                    lineHeight = 18.5.sp,
+                    maxLines = if (expandSynopsis) Int.MAX_VALUE else 3,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.clickable { expandSynopsis = !expandSynopsis },
+                )
+            }
         }
     }
 }
@@ -561,18 +574,9 @@ internal fun findFollowedCreator(
     handle: String,
     source: String,
     name: String,
-): DiscoverCreator? {
-    val normUrl = url.trim().lowercase(Locale.ROOT)
-    val normHandle = handle.trim().removePrefix("@").lowercase(Locale.ROOT)
-    val normSource = source.trim().lowercase(Locale.ROOT)
-    val normName = name.trim().lowercase(Locale.ROOT)
-    return creators.firstOrNull { c ->
-        (id.isNotBlank() && c.id == id) ||
-            (normUrl.isNotEmpty() && c.url.trim().lowercase(Locale.ROOT) == normUrl) ||
-            (normHandle.isNotEmpty() && c.handle.trim().removePrefix("@").lowercase(Locale.ROOT) == normHandle) ||
-            (normName.isNotEmpty() && c.source.lowercase(Locale.ROOT) == normSource && c.name.trim().lowercase(Locale.ROOT) == normName)
-    }
-}
+): DiscoverCreator? = com.peartube.shared.findFollowedCreator(
+    creators = creators, id = id, url = url, handle = handle, source = source, name = name,
+)
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
@@ -2642,31 +2646,16 @@ private fun RelayHitCard(
 }
 
 @Composable
-private fun SearchSourcePill(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    Box(
-        modifier = Modifier
-            .cardSurface(PillShape)
-            .then(
-                if (selected) Modifier.border(0.75.dp, Brand.copy(alpha = 0.65f), PillShape)
-                else Modifier,
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = 13.dp, vertical = 7.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = label,
-            color = if (selected) Ink else Dim,
-            fontSize = 12.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            maxLines = 1,
-        )
-    }
-}
+private fun SearchSourcePill(label: String, selected: Boolean, onClick: () -> Unit) =
+    FilterPillChip(
+        label = label,
+        selected = selected,
+        onClick = onClick,
+        selectedBg = CardBg,
+        unselectedBg = CardBg,
+        selectedBorderColor = Brand.copy(alpha = 0.65f),
+        horizontalPadding = 13.dp,
+    )
 
 @Composable
 fun ShelfDetailScreen(

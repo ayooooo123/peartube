@@ -630,54 +630,14 @@ private fun ScreeningRoomEpisodeCard(
     onSources: () -> Unit,
 ) {
     var revealSpoiler by remember(ep.id, spoilerShield) { mutableStateOf(false) }
-    val masked = spoilerShield && !revealSpoiler
-    if (!masked) {
-        NetflixEpisodeCard(ep, showRuntime, fallbackBackdrop, onPlay, onQueue, onSources)
-        return
-    }
-    val thumbBitmap = rememberExternalBitmap(ep.thumbnail)
-    val airDate = remember(ep.released) { formatEpisodeAirDate(ep.released) }
-    val metaLine = remember(airDate, showRuntime) { listOf(showRuntime, airDate).filter { it.isNotBlank() }.joinToString(" · ") }
-    Column(
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onPlay).padding(vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-            Box(
-                modifier = Modifier.width(146.dp).height(82.dp).clip(RoundedCornerShape(10.dp)).background(CardElevated)
-                    .semantics { contentDescription = "Play ${ep.codeLabel}" },
-                contentAlignment = Alignment.Center,
-            ) {
-                (thumbBitmap ?: fallbackBackdrop)?.let { still ->
-                    Image(still, ep.title, contentScale = ContentScale.Crop, alpha = if (thumbBitmap != null) 1f else 0.50f, modifier = Modifier.fillMaxSize().blur(16.dp))
-                }
-                Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.0f to Color.Transparent, 0.55f to Bg.copy(alpha = 0.25f), 1.0f to Bg.copy(alpha = 0.72f))))
-                Box(Modifier.size(34.dp).clip(CircleShape).background(Bg.copy(alpha = 0.62f)).border(1.dp, Pearl.copy(alpha = 0.85f), CircleShape), contentAlignment = Alignment.Center) {
-                    Icon(PlayIcon, null, tint = Pearl, modifier = Modifier.size(18.dp))
-                }
-                DurationOverlayTag(ep.codeLabel, monospace = true, bg = Bg.copy(alpha = 0.80f), modifier = Modifier.align(Alignment.BottomStart).padding(6.dp))
-            }
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("${ep.episode}. ${ep.title.ifBlank { "Episode ${ep.episode}" }}", color = Ink, fontSize = 14.5.sp, lineHeight = 19.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                if (metaLine.isNotBlank()) Text(metaLine, color = Dim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Row(modifier = Modifier.padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Box(Modifier.clip(PillShape).background(CardBg).tactilePress(onClick = onSources).padding(horizontal = 10.dp, vertical = 5.dp)) {
-                        Text("Sources", color = Ink.copy(alpha = 0.88f), fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
-                    }
-                    Box(Modifier.size(30.dp).clip(CircleShape).background(CardBg).semantics { contentDescription = "Queue ${ep.codeLabel}" }.tactilePress(onClick = onQueue), contentAlignment = Alignment.Center) {
-                        Icon(QueueMusicIcon, null, tint = Dim, modifier = Modifier.size(15.dp))
-                    }
-                }
-            }
-        }
-        if (ep.overview.isNotBlank()) {
-            Text(
-                text = "Spoiler hidden · Tap to reveal synopsis",
-                color = Dim.copy(alpha = 0.72f),
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.Medium,
-                modifier = Modifier.clickable { revealSpoiler = true },
-            )
-        }
-    }
+    NetflixEpisodeCard(
+        ep = ep,
+        showRuntime = showRuntime,
+        fallbackBackdrop = fallbackBackdrop,
+        onPlay = onPlay,
+        onQueue = onQueue,
+        onSources = onSources,
+        spoilerMasked = spoilerShield && !revealSpoiler,
+        onRevealSpoiler = { revealSpoiler = true },
+    )
 }

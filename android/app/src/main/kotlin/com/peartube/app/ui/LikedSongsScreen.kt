@@ -842,31 +842,16 @@ fun LikedSongsContent(
 }
 
 @Composable
-private fun LikedFacetPill(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    Box(
-        modifier = Modifier
-            .heightIn(min = 32.dp)
-            .clip(PillShape)
-            .background(if (selected) Pearl else CardElevated)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 4.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = label,
-            color = if (selected) PearlInk else Dim,
-            fontSize = 12.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            maxLines = 1,
-            softWrap = false,
-            overflow = TextOverflow.Ellipsis,
-        )
-    }
-}
+private fun LikedFacetPill(label: String, selected: Boolean, onClick: () -> Unit) =
+    FilterPillChip(
+        label = label,
+        selected = selected,
+        onClick = onClick,
+        selectedBg = Pearl,
+        selectedTextColor = PearlInk,
+        verticalPadding = 4.dp,
+        minHeight = 32.dp,
+    )
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable

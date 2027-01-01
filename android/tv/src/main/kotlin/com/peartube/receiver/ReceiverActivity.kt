@@ -87,9 +87,8 @@ import androidx.lifecycle.lifecycleScope
 import com.peartube.app.MediaSegments
 import com.peartube.app.NOTICE_BANNER_AUTO_DISMISS_MS
 import com.peartube.app.SkipPrompt
-import com.peartube.app.detectSkipCreditsOrNextPrompt
-import com.peartube.app.detectSkipIntroPrompt
 import com.peartube.app.StoryboardFrameSource
+import com.peartube.shared.detectVisibleSkipPrompt
 import com.peartube.app.chapterEndMs
 import com.peartube.app.chapterSegments
 import com.peartube.app.chapterSnapTarget
@@ -676,36 +675,6 @@ internal inline fun BufferingStallTracker.canSamplePlayback(active: Boolean, awa
     reset()
     awaitActive()
     return false
-}
-
-private fun detectVisibleSkipPrompt(
-    positionMs: Long,
-    durationMs: Long?,
-    chapters: List<Chapter>,
-    isEpisode: Boolean,
-    isDiscoverVideo: Boolean,
-    hasNext: Boolean,
-    nextTitle: String,
-    segments: MediaSegments?,
-    dismissedKeys: Set<String>,
-): SkipPrompt? {
-    val credits = detectSkipCreditsOrNextPrompt(
-        positionMs = positionMs,
-        durationMs = durationMs,
-        chapters = chapters,
-        isEpisode = isEpisode,
-        isExternalVideo = isDiscoverVideo,
-        hasNext = hasNext,
-        nextTitle = nextTitle,
-        segments = segments,
-    )?.takeIf { it.key !in dismissedKeys }
-    return credits ?: detectSkipIntroPrompt(
-        positionMs = positionMs,
-        durationMs = durationMs,
-        chapters = chapters,
-        isEpisode = isEpisode,
-        segments = segments,
-    )?.takeIf { it.key !in dismissedKeys }
 }
 
 @Composable

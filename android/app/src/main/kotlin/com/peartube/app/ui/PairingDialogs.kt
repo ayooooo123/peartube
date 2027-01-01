@@ -218,6 +218,20 @@ fun AddDeviceSheet(
 }
 
 @Composable
+private fun IncomingRequestDetails(request: PairPendingRequest, promptText: String) {
+    Text(text = promptText, color = Dim, fontSize = 13.sp, lineHeight = 18.sp)
+    SasCodeBanner(code = request.sasCode)
+    if (request.channelWriterKey.isNotBlank()) {
+        Text(
+            text = "Device key ${request.channelWriterKey.take(12)}…",
+            color = Dim,
+            fontSize = 12.sp,
+            fontFamily = FontFamily.Monospace,
+        )
+    }
+}
+
+@Composable
 private fun IncomingRequestCard(
     request: PairPendingRequest,
     busy: Boolean,
@@ -233,38 +247,13 @@ private fun IncomingRequestCard(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text(
-            text = "Approve ${request.deviceName}?",
-            color = Ink,
-            fontSize = 18.sp,
-            fontWeight = FontWeight.SemiBold,
+        Text(text = "Approve ${request.deviceName}?", color = Ink, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+        IncomingRequestDetails(
+            request = request,
+            promptText = "Check that this 4-digit code matches the code shown on ${request.deviceName}.",
         )
-        Text(
-            text = "Check that this 4-digit code matches the code shown on ${request.deviceName}.",
-            color = Dim,
-            fontSize = 13.sp,
-            lineHeight = 18.sp,
-        )
-        SasCodeBanner(code = request.sasCode)
-        if (request.channelWriterKey.isNotBlank()) {
-            Text(
-                text = "Device key ${request.channelWriterKey.take(12)}…",
-                color = Dim,
-                fontSize = 12.sp,
-                fontFamily = FontFamily.Monospace,
-            )
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            QuietActionButton(
-                text = "Deny",
-                enabled = !busy,
-                containerColor = CardBg,
-                onClick = onDeny,
-                modifier = Modifier.weight(1f),
-            )
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            QuietActionButton(text = "Deny", enabled = !busy, containerColor = CardBg, onClick = onDeny, modifier = Modifier.weight(1f))
             PrimaryBrandButton(
                 text = if (busy) "Approving…" else "Approve",
                 icon = CheckIcon,
@@ -476,21 +465,10 @@ fun IncomingPairApprovalDialog(
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(
-                    text = "Confirm that the 4-digit check code below matches the one shown on ${request.deviceName}.",
-                    color = Dim,
-                    fontSize = 13.sp,
-                    lineHeight = 18.sp,
+                IncomingRequestDetails(
+                    request = request,
+                    promptText = "Confirm that the 4-digit check code below matches the one shown on ${request.deviceName}.",
                 )
-                SasCodeBanner(code = request.sasCode)
-                if (request.channelWriterKey.isNotBlank()) {
-                    Text(
-                        text = "Device key ${request.channelWriterKey.take(12)}…",
-                        color = Dim,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                }
             }
         },
         confirmButton = {

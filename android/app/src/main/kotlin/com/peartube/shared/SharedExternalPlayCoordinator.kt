@@ -1,19 +1,27 @@
 package com.peartube.shared
 
 import com.peartube.app.DebridProviderType
+import com.peartube.app.DiscoverWatchResult
 import com.peartube.app.Entry
 import com.peartube.app.ExternalCandidate
 import com.peartube.app.ExternalImageCache
 import com.peartube.app.ExternalPlayResult
+import com.peartube.app.ExternalSearchResult
 import com.peartube.app.ExternalStreamingConfig
 import com.peartube.app.ExternalTestResult
 import com.peartube.app.LibraryTile
 import com.peartube.app.LoopbackApi
 import com.peartube.app.MAX_STREAM_FALLBACK_CANDIDATES
+import com.peartube.app.MediaSegments
+import com.peartube.app.SkipPrompt
 import com.peartube.app.StreamRecoveryAction
+import com.peartube.app.VideoQualityOption
+import com.peartube.app.detectSkipCreditsOrNextPrompt
+import com.peartube.app.detectSkipIntroPrompt
 import com.peartube.app.getCatalogTitle
 import com.peartube.app.getExternalConfig
 import com.peartube.app.nextStreamRecoveryAction
+import com.peartube.app.player.Chapter
 import com.peartube.app.resolveExternalCandidate
 import com.peartube.app.saveExternalStream
 import com.peartube.app.searchExternalStreams
@@ -21,6 +29,7 @@ import com.peartube.app.testExternalTarget
 import com.peartube.app.updateExternalConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -333,5 +342,171 @@ suspend fun upgradeSeriesQueueFromCatalog(
     if (SharedVideoQueueLogic.canUpgradeQueueWithCatalogSeries(queueFlow.value, cleanImdb, merged.size)) {
         queueFlow.value = SharedVideoQueueLogic.start(merged, startIndex = startIdx, shuffle = false, label = resolvedTitle)
         onUpgraded()
+    }
+}
+
+data class PreparedDiscoverVideoSelection(
+    val entry: Entry,
+    val session: ActiveExternalPlayback,
+    val activeQualityId: String,
+    val streamUrl: String,
+    val canonicalId: String,
+    val cleanTitle: String,
+    val sourceTag: String,
+)
+
+/** Shared resolver turning a [DiscoverWatchResult] into a playable [Entry] + [ActiveExternalPlayback]. */
+fun prepareDiscoverVideoSelection(
+    baseApiUrl: String, watch: DiscoverWatchResult, requestedQualityId: String?, defaultSourceTag: String,
+    homeRelayConfigured: Boolean, saved: Boolean, includeQualityVariants: Boolean = true, includeCaptions: Boolean = true,
+): PreparedDiscoverVideoSelection? {
+    val base = baseApiUrl.trim().trimEnd('/')
+    if (base.isEmpty()) return null
+    val requested = requestedQualityId?.trim().orEmpty().ifBlank { watch.selectedQuality.trim() }
+    val cleanTitle = watch.title.ifBlank { "External video" }
+    val sourceTag = watch.source.ifBlank { defaultSourceTag }
+    fun synthEntry(keySuffix: String, idVal: String, url: String) = Entry(
+        key = "discover-watch:$keySuffix", id = idVal, title = cleanTitle, size = 0L, sha256 = "",
+        local = false, streamUrl = url, source = sourceTag, sourceKind = "external", baseTitle = cleanTitle,
+    )
+    val variants = if (includeQualityVariants) {
+        val prelimId = watch.acquireId.ifBlank { watch.id }.ifBlank { "ext:${ExternalImageCache.sha256Hex(watch.webpageUrl).take(12)}" }
+        watch.qualities.mapNotNull { q ->
+            SharedVideoQueueLogic.resolveLoopbackStreamUrl(base, q.streamUrl).takeIf { it.isNotEmpty() }
+                ?.let { url -> q to synthEntry("${watch.id}:${q.id}", prelimId, url) }
+        }
+    } else {
+        emptyList()
+    }
+    val pickedOpt = pickVideoQualityOption(watch, requested)
+    val pickedPair = if (includeQualityVariants) {
+        variants.firstOrNull { (q, _) -> requested.isNotEmpty() && q.id.equals(requested, ignoreCase = true) }
+            ?: variants.firstOrNull { (q, _) -> watch.selectedQuality.isNotBlank() && q.id.equals(watch.selectedQuality, ignoreCase = true) }
+            ?: variants.firstOrNull()
+    } else null
+    val resolvedUrl = pickedPair?.second?.streamUrl
+        ?: SharedVideoQueueLogic.resolveLoopbackStreamUrl(base, pickedOpt?.streamUrl?.takeIf { it.isNotBlank() } ?: watch.streamUrl)
+    if (resolvedUrl.isEmpty()) return null
+    val canonicalId = watch.acquireId.ifBlank { watch.id }.ifBlank { "ext:${ExternalImageCache.sha256Hex(watch.webpageUrl.ifBlank { resolvedUrl }).take(12)}" }
+    val activeQualityId = pickedPair?.first?.id ?: pickedOpt?.id?.takeIf { it.isNotBlank() } ?: requested.ifBlank { watch.selectedQuality }
+    val selectedEntry = pickedPair?.second ?: synthEntry("${watch.id.ifBlank { canonicalId }}:${activeQualityId.ifBlank { "default" }}", canonicalId, resolvedUrl)
+    val captions = if (includeCaptions) {
+        watch.subtitles.mapNotNull { track -> SharedVideoQueueLogic.resolveLoopbackStreamUrl(base, track.url).takeIf { it.isNotEmpty() }?.let { track.copy(url = it) } }
+    } else emptyList()
+    val session = ActiveExternalPlayback(
+        token = "", id = canonicalId, title = cleanTitle, provider = sourceTag,
+        canSaveToPearTube = watch.webpageUrl.isNotBlank(), homeRelayConfigured = homeRelayConfigured, saved = saved,
+        discoverUrl = watch.webpageUrl, discoverSource = sourceTag, discoverCreatorName = watch.creator.displayName,
+        qualityVariants = variants, selectedQualityId = activeQualityId, discoverChapters = watch.chapters,
+        discoverStoryboard = watch.storyboard, discoverCaptions = captions, discoverWatch = watch,
+    )
+    return PreparedDiscoverVideoSelection(selectedEntry, session, activeQualityId, resolvedUrl, canonicalId, cleanTitle, sourceTag)
+}
+
+/** Shared active external stream save runner for phone (`AppModel`) and TV (`TvModel`). */
+suspend fun saveActiveExternalStreamToTarget(
+    loopbackApi: LoopbackApi, active: ActiveExternalPlayback, explicitTarget: String?,
+    discoverUrlOverride: String? = null, idOverride: String? = null,
+    onSaved: (savedTarget: String, savedTitle: String, destination: String) -> Unit, onError: (String) -> Unit,
+) {
+    val isLocalTorrent = active.provider.equals("bittorrent", ignoreCase = true)
+    val resolvedTarget = explicitTarget ?: if (active.homeRelayConfigured && !isLocalTorrent) "relay" else "local"
+    loopbackApi.saveExternalStream(
+        token = active.token, url = discoverUrlOverride, id = idOverride ?: active.id,
+        title = active.title, year = active.year, target = resolvedTarget,
+    ).onSuccess { saved ->
+        onSaved(saved.target, saved.title.ifBlank { active.title }, if (saved.target == "relay") "Home Relay" else "PearTube")
+    }.onFailure { err -> onError(err.message ?: "Could not save stream.") }
+}
+
+/** Entries published by the local device's own channel (shared by phone and TV). */
+fun localOwnPublishedEntries(entries: List<Entry>, ownChannel: String): List<Entry> =
+    entries.filter { it.local && (ownChannel.isEmpty() || it.source == ownChannel || !it.key.startsWith("channel:")) }
+
+/** Shared skip-credits / skip-intro prompt selector for phone (`PlayScreen`) and TV (`ReceiverActivity`). */
+fun detectVisibleSkipPrompt(
+    positionMs: Long,
+    durationMs: Long?,
+    chapters: List<Chapter>,
+    isEpisode: Boolean,
+    isDiscoverVideo: Boolean,
+    hasNext: Boolean,
+    nextTitle: String,
+    segments: MediaSegments? = null,
+    dismissedKeys: Set<String> = emptySet(),
+): SkipPrompt? {
+    val credits = detectSkipCreditsOrNextPrompt(
+        positionMs = positionMs, durationMs = durationMs, chapters = chapters,
+        isEpisode = isEpisode, isExternalVideo = isDiscoverVideo,
+        hasNext = hasNext, nextTitle = nextTitle, segments = segments,
+    )?.takeIf { it.key !in dismissedKeys }
+    return credits ?: detectSkipIntroPrompt(
+        positionMs = positionMs, durationMs = durationMs, chapters = chapters,
+        isEpisode = isEpisode, segments = segments,
+    )?.takeIf { it.key !in dismissedKeys }
+}
+
+/** Shared external sources picker search/refresh/close controller for phone (`AppModel`) and TV (`TvModel`). */
+class SharedExternalSourcesController(
+    private val scope: CoroutineScope,
+    private val loopbackApi: LoopbackApi,
+    private val stateFlow: MutableStateFlow<ExternalSearchState>,
+    private val failureFallback: String = "Could not search streams.",
+    private val onAfterSearchSuccess: (suspend (target: ExternalSourcesTarget, result: ExternalSearchResult) -> Unit)? = null,
+) {
+    var activeSearchJob: Job? = null
+        private set
+
+    fun open(
+        id: String = "", imdbId: String = "", type: String = "movie", title: String = "", year: Int? = null,
+        season: Int? = null, episode: Int? = null, query: String = "", replacePlaybackSessionId: Long? = null,
+        replaceQueueItem: VideoQueueItem? = null, onOpened: (() -> Unit)? = null,
+    ) {
+        val target = ExternalSourcesTarget(
+            id = id.trim(), imdbId = imdbId.trim(), type = type.trim().lowercase(Locale.ROOT).ifBlank { "movie" },
+            title = title.trim(), year = year, season = season, episode = episode, query = query.trim(),
+            replacePlaybackSessionId = replacePlaybackSessionId, replaceQueueItem = replaceQueueItem,
+        )
+        stateFlow.value = ExternalSearchState(target = target, busy = true)
+        onOpened?.invoke()
+        runSearch(target)
+    }
+
+    fun refresh() {
+        val target = stateFlow.value.target ?: return
+        stateFlow.value = stateFlow.value.copy(busy = true, stillLooking = false, error = null)
+        runSearch(target)
+    }
+
+    fun close(onClosed: (() -> Unit)? = null) {
+        activeSearchJob?.cancel()
+        activeSearchJob = null
+        stateFlow.value = ExternalSearchState()
+        onClosed?.invoke()
+    }
+
+    fun suspendSearchForEnginePause(): Job? {
+        val state = stateFlow.value
+        if (!state.busy && !state.stillLooking) return null
+        val cut = activeSearchJob?.also { it.cancel() }
+        stateFlow.value = state.copy(busy = true, stillLooking = false)
+        return cut
+    }
+
+    fun runSearch(target: ExternalSourcesTarget) {
+        activeSearchJob?.cancel()
+        activeSearchJob = scope.launch {
+            val res = loopbackApi.searchExternalStreams(
+                id = target.id, imdbId = target.imdbId, type = target.type, title = target.title,
+                year = target.year, season = target.season, episode = target.episode, query = target.query,
+            )
+            if (stateFlow.value.target != target) return@launch
+            res.onSuccess { sr ->
+                if (onAfterSearchSuccess != null) onAfterSearchSuccess.invoke(target, sr)
+                else stateFlow.value = stateFlow.value.copy(busy = false, result = sr, error = null)
+            }.onFailure { err ->
+                stateFlow.value = stateFlow.value.copy(busy = false, error = err.message ?: failureFallback)
+            }
+        }
     }
 }

@@ -1400,35 +1400,8 @@ private fun SongDetails(track: TrackItem, details: TrackAudioDetails) {
 }
 
 @Composable
-private fun TrackInfoRow(
-    label: String,
-    value: String,
-    valueColor: Color = Ink,
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = label,
-            color = Dim,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Medium,
-        )
-        Spacer(Modifier.width(12.dp))
-        Text(
-            text = value,
-            color = valueColor,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.SemiBold,
-            textAlign = TextAlign.End,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false),
-        )
-    }
-}
+private fun TrackInfoRow(label: String, value: String, valueColor: Color = Ink) =
+    DetailInfoRow(label = label, value = value, valueColor = valueColor)
 
 @Composable
 private fun NowPlayingStageArtwork(

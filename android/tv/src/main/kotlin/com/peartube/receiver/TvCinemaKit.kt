@@ -73,6 +73,7 @@ import com.peartube.player.tv.TvNowPlayingButton
 import com.peartube.shared.CatalogShelf
 import com.peartube.shared.CatalogShelfLogic
 import com.peartube.shared.CatalogShelfSpec
+import com.peartube.shared.SharedVideoQueueLogic
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import org.json.JSONArray
@@ -127,16 +128,11 @@ enum class TvWatchHistoryFilter(val label: String) {
 
 object TvRecentWatchLogic {
     const val MAX_ITEMS = 200
-    private val TRAILING_EPISODE_RE = Regex(
-        """\s*(?:[·\-]\s*)?(?:S\d{1,2}\s*E\d{1,3}|\d{1,2}x\d{1,3})\b.*$""",
-        RegexOption.IGNORE_CASE,
-    )
 
     fun normalizeImdbId(raw: String): String =
         raw.trim().removePrefix("imdb:").substringBefore(':').trim().lowercase(Locale.ROOT)
 
-    fun stripEpisodeSuffix(title: String): String =
-        title.trim().replace(TRAILING_EPISODE_RE, "").trim().ifBlank { title.trim() }
+    fun stripEpisodeSuffix(title: String): String = SharedVideoQueueLogic.stripEpisodeSuffix(title)
 
     fun isResumable(positionMs: Long, durationMs: Long): Boolean {
         if (positionMs < 5_000L) return false

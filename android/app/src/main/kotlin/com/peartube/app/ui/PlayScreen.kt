@@ -155,9 +155,8 @@ import com.peartube.app.VideoDisplayMode
 import com.peartube.app.VideoQueueItem
 import com.peartube.app.VideoQueueState
 import com.peartube.app.clampMiniPlayerPosition
-import com.peartube.app.detectSkipCreditsOrNextPrompt
-import com.peartube.app.detectSkipIntroPrompt
 import com.peartube.app.fitVideoRectInSlot
+import com.peartube.shared.detectVisibleSkipPrompt
 import com.peartube.app.miniCornerOffset
 import com.peartube.app.normalizePlaybackChapters
 import com.peartube.app.plural
@@ -808,21 +807,16 @@ fun VideoSessionHost(
         ) {
             null
         } else {
-            val credits = detectSkipCreditsOrNextPrompt(
+            detectVisibleSkipPrompt(
                 positionMs = shown,
                 durationMs = state.durationMs,
                 chapters = normalizedChapters,
                 isEpisode = isEpisodePlayback,
-                isExternalVideo = isDiscoverPlayback,
+                isDiscoverVideo = isDiscoverPlayback,
                 hasNext = nextQueuedItem != null,
                 nextTitle = nextQueuedItem?.title.orEmpty(),
-            )?.takeIf { it.key !in dismissedSkipKeys }
-            credits ?: detectSkipIntroPrompt(
-                positionMs = shown,
-                durationMs = state.durationMs,
-                chapters = normalizedChapters,
-                isEpisode = isEpisodePlayback,
-            )?.takeIf { it.key !in dismissedSkipKeys }
+                dismissedKeys = dismissedSkipKeys,
+            )
         }
     }
 

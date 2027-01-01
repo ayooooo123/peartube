@@ -5,6 +5,8 @@ import android.content.ClipboardManager
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -13,6 +15,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -43,9 +47,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -480,5 +487,82 @@ fun SectionHeader(
                 Text(actionLabel, color = Dim, fontSize = 13.sp, fontWeight = FontWeight.Medium)
             }
         }
+    }
+}
+
+/** Shared key-value metadata row used by detail, track-info, and provenance sheets. */
+@Composable
+internal fun DetailInfoRow(
+    label: String,
+    value: String,
+    valueColor: Color = Ink,
+    fontSize: TextUnit = 13.sp,
+    maxLines: Int = 2,
+    tabularNums: Boolean = false,
+    onClick: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(text = label, color = Dim, fontSize = fontSize, fontWeight = FontWeight.Medium)
+        Spacer(Modifier.width(12.dp))
+        Text(
+            text = value,
+            color = valueColor,
+            style = if (tabularNums) {
+                TextStyle(fontSize = fontSize, fontWeight = FontWeight.SemiBold, fontFeatureSettings = "tnum")
+            } else {
+                TextStyle(fontSize = fontSize, fontWeight = FontWeight.SemiBold)
+            },
+            textAlign = TextAlign.End,
+            maxLines = maxLines,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+    }
+}
+
+/** Shared selectable filter/facet pill chip with borderless resting surface. */
+@Composable
+internal fun FilterPillChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    selectedBg: Color = CardBg,
+    unselectedBg: Color = CardElevated,
+    selectedTextColor: Color = Ink,
+    selectedBorderColor: Color? = null,
+    selectedBorderWidth: Dp = 0.75.dp,
+    fontSize: TextUnit = 12.sp,
+    horizontalPadding: Dp = 12.dp,
+    verticalPadding: Dp = 7.dp,
+    minHeight: Dp? = null,
+    fixedHeight: Dp? = null,
+) {
+    Box(
+        modifier = modifier
+            .then(if (fixedHeight != null) Modifier.height(fixedHeight) else if (minHeight != null) Modifier.heightIn(min = minHeight) else Modifier)
+            .clip(PillShape)
+            .background(if (selected) selectedBg else unselectedBg)
+            .then(if (selected && selectedBorderColor != null) Modifier.border(selectedBorderWidth, selectedBorderColor, PillShape) else Modifier)
+            .clickable(onClick = onClick)
+            .padding(horizontal = horizontalPadding, vertical = verticalPadding),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = if (selected) selectedTextColor else Dim,
+            fontSize = fontSize,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }

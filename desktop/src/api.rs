@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
+#[cfg(not(target_os = "macos"))]
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -2770,9 +2771,9 @@ pub fn split_artist_title(raw: &str, fallback_artist: Option<&str>) -> (String, 
     (artist, title)
 }
 
-// ---- External HTTPS discovery helpers (macOS curl + afplay, zero unsafe_code) ----
+// ---- Engine-routed discovery & local artwork helpers (zero unsafe_code) ----
 
-const YT_CONSENT_COOKIE: &str = "CONSENT=YES+cb.20210328-17-p0.en+FX+417";
+#[cfg(not(target_os = "macos"))]
 const BROWSER_UA: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -2803,52 +2804,192 @@ const ALLOWED_IMAGE_HOSTS: &[&str] = &[
     "scdn.co",
     "lastfm.freetls.fastly.net",
     "musicbrainz.org",
+    "upload.wikimedia.org",
 ];
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct CreatorSuggestion {
+    #[serde(default, deserialize_with = "de_null_default")]
     pub source: String,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub name: String,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub handle: String,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub subtitle: String,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub url: String,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub avatar_url: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct SuggestedArtist {
+    #[serde(default, deserialize_with = "de_null_default")]
     pub name: String,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub genre: String,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub art_url: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct SuggestedSong {
+    #[serde(default, deserialize_with = "de_null_default")]
     pub id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub title: String,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub artist: String,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub album: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
     pub duration_secs: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub art_url: String,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub preview_url: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct SuggestedAlbum {
+    #[serde(default, deserialize_with = "de_null_default")]
     pub title: String,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub artist: String,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub year: String,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub art_url: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct MusicDiscoverResult {
+    #[serde(default, deserialize_with = "de_null_default")]
     pub mood: String,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub query: String,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub artists: Vec<SuggestedArtist>,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub songs: Vec<SuggestedSong>,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub albums: Vec<SuggestedAlbum>,
     pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct EngineAlbumArtResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    cover_urls: Vec<String>,
+    art_url: Option<String>,
+    thumb_hash: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct EngineCreatorsSearchResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    results: Vec<CreatorSuggestion>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct EngineSpellingResponse {
+    corrected: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct EngineActorHeadshotResponse {
+    url: Option<String>,
+}
+
+impl ApiClient {
+    fn discover_album_art(
+        &self,
+        artist: &str,
+        album: &str,
+        year: Option<&str>,
+        mbid: Option<&str>,
+        dz_album: Option<&str>,
+        release_keys: &[String],
+    ) -> Result<EngineAlbumArtResponse, String> {
+        let payload = json!({
+            "artist": artist,
+            "album": album,
+            "year": year.unwrap_or(""),
+            "mbid": mbid.unwrap_or(""),
+            "dzAlbum": dz_album.unwrap_or(""),
+            "releaseKeys": release_keys,
+        });
+        self.post_json(
+            "/v1/discover/album-art",
+            &payload,
+            DEFAULT_TIMEOUT,
+            "discover album art reply",
+        )
+    }
+
+    fn discover_music(
+        &self,
+        mood: &str,
+        query: &str,
+        seed_artists: &[String],
+    ) -> Result<MusicDiscoverResult, String> {
+        let payload = json!({
+            "mood": mood,
+            "query": query,
+            "seedArtists": seed_artists,
+            "skipLocalMeta": true,
+        });
+        self.post_json(
+            "/v1/discover/music",
+            &payload,
+            DEFAULT_TIMEOUT,
+            "discover music reply",
+        )
+    }
+
+    fn discover_creators_search(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<CreatorSuggestion>, String> {
+        let path = format!(
+            "/v1/discover/creators/search?q={}&limit={limit}",
+            percent_encode_component(query)
+        );
+        let reply: EngineCreatorsSearchResponse =
+            self.get_json(&path, "discover creators search reply")?;
+        Ok(reply.results)
+    }
+
+    fn discover_spelling(&self, query: &str) -> Result<Option<String>, String> {
+        let path = format!(
+            "/v1/discover/spelling?q={}",
+            percent_encode_component(query)
+        );
+        let reply: EngineSpellingResponse =
+            self.get_json_with_timeout(&path, Duration::from_secs(3), "discover spelling reply")?;
+        Ok(reply.corrected)
+    }
+
+    fn discover_actor_headshot(&self, name: &str) -> Result<Option<String>, String> {
+        let path = format!(
+            "/v1/discover/actor-headshot?name={}",
+            percent_encode_component(name)
+        );
+        let reply: EngineActorHeadshotResponse =
+            self.get_json_with_timeout(&path, Duration::from_secs(6), "discover actor headshot reply")?;
+        Ok(reply.url)
+    }
 }
 
 fn url_host_matches(url: &str, allowed_suffixes: &[&str]) -> bool {
@@ -3374,12 +3515,42 @@ fn fetch_loopback_range(url: &str, start: usize, end_inclusive: usize) -> Option
         let len = (end_inclusive.saturating_sub(start) + 1).min(4 * 1024 * 1024) as u64;
         return crate::media_source::read_p2p_range(entry_key, start as u64, len);
     }
-    if !(trimmed.starts_with("http://127.0.0.1:") || trimmed.starts_with("http://localhost:")) {
+    let rest = trimmed.strip_prefix("http://")?;
+    let (authority, path_tail) = rest.split_once('/').unwrap_or((rest, ""));
+    if !(authority.starts_with("127.0.0.1:") || authority.starts_with("localhost:")) {
         return None;
     }
-    let range_hdr = format!("Range: bytes={start}-{end_inclusive}");
+    let addr = authority.to_socket_addrs().ok()?.next()?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
+    stream.set_write_timeout(Some(Duration::from_secs(3))).ok()?;
+    let req = format!(
+        "GET /{path_tail} HTTP/1.1\r\nHost: {authority}\r\nRange: bytes={start}-{end_inclusive}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    stream.flush().ok()?;
     let max_bytes = (end_inclusive.saturating_sub(start) + 1).min(4 * 1024 * 1024);
-    curl_get(trimmed, 3, &[&range_hdr], max_bytes).ok()
+    let mut raw = Vec::with_capacity(max_bytes.min(65_536) + 512);
+    let mut buf = [0u8; 8192];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if raw.len() + n > max_bytes + 65_536 {
+                    return None;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    let resp = parse_http_response(&raw).ok()?;
+    if matches!(resp.status, 200 | 206) && resp.body.len() <= max_bytes {
+        Some(resp.body)
+    } else {
+        None
+    }
 }
 
 /// Reads embedded cover art (FLAC PICTURE, MP3 ID3v2 APIC, or M4A covr) from a local loopback stream URL.
@@ -3399,301 +3570,9 @@ pub fn extract_embedded_cover_from_local_url(stream_url: &str) -> Option<Vec<u8>
     }
 }
 
-fn parse_four_digit_year(raw: Option<&str>) -> Option<i32> {
-    let s = raw?.trim();
-    let prefix = s.get(..4)?;
-    if prefix.bytes().all(|b| b.is_ascii_digit()) {
-        prefix.parse::<i32>().ok()
-    } else {
-        None
-    }
-}
-
-fn year_score_adjustment(target_year: Option<i32>, cand_year: Option<i32>) -> i32 {
-    let (Some(ty), Some(cy)) = (target_year, cand_year) else {
-        return 0;
-    };
-    let diff = (ty - cy).abs();
-    if diff == 0 {
-        20
-    } else if diff == 1 {
-        10
-    } else if diff >= 4 {
-        -15
-    } else {
-        0
-    }
-}
-
-fn is_compilation_title(folded: &str) -> bool {
-    folded.contains("greatest hits")
-        || folded.contains("best of")
-        || folded.contains("anthology")
-        || folded.contains("compilation")
-        || folded.contains("soundtrack")
-        || folded.contains("motion picture")
-        || folded.contains("original score")
-}
-
-pub fn pick_best_itunes_album_art(val: &Value, artist: &str, album: &str) -> Option<String> {
-    pick_best_itunes_album_art_with_year(val, artist, album, None)
-}
-
-fn score_album_art_match(
-    title: &str,
-    art: &str,
-    target_album: &str,
-    target_artist: &str,
-    wants_inst: bool,
-) -> (i32, String) {
-    let f_title = fold_art_text(title);
-    let f_art = fold_art_text(art);
-    let mut score = 0i32;
-    if !target_album.is_empty() {
-        if f_title == target_album {
-            score += 80;
-        } else if f_title.contains(target_album) || target_album.contains(&f_title) {
-            score += 45;
-        } else {
-            score -= 60;
-        }
-    }
-    if !target_artist.is_empty() {
-        if f_art == target_artist {
-            score += 60;
-        } else if f_art.contains(target_artist) || target_artist.contains(&f_art) {
-            score += 35;
-        } else if f_art == "various artists" && !target_album.is_empty() && f_title == target_album {
-            score += 20;
-        } else {
-            score -= 60;
-        }
-    }
-    if !wants_inst
-        && (f_title.contains("instrumental")
-            || f_title.contains("karaoke")
-            || f_title.contains("tribute")
-            || f_title.contains("in the style of")
-            || f_art.contains("karaoke"))
-    {
-        score -= 70;
-    }
-    (score, f_title)
-}
-
-pub fn pick_best_itunes_album_art_with_year(
-    val: &Value,
-    artist: &str,
-    album: &str,
-    year: Option<&str>,
-) -> Option<String> {
-    let arr = val.get("results").and_then(Value::as_array)?;
-    let target_album = fold_art_text(album);
-    let target_artist = fold_art_text(artist);
-    let target_year = parse_four_digit_year(year);
-    let wants_single = target_album.contains("single");
-    let wants_remix = target_album.contains("remix") || target_album.contains("b sides");
-    let wants_inst = target_album.contains("instrumental") || target_album.contains("karaoke");
-    let wants_comp = is_compilation_title(&target_album);
-    let wants_live = target_album.contains("live") || target_album.contains("unplugged");
-    let mut best_score = i32::MIN;
-    let mut best_url: Option<String> = None;
-
-    for item in arr {
-        let col = item.get("collectionName").and_then(Value::as_str).unwrap_or("").trim();
-        let art = item.get("artistName").and_then(Value::as_str).unwrap_or("").trim();
-        let raw_art = item
-            .get("artworkUrl100")
-            .or_else(|| item.get("artworkUrl60"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let upsized = upsize_itunes_art(raw_art);
-        if upsized.is_empty() || !is_allowed_image_url(&upsized) {
-            continue;
-        }
-        let (mut score, f_col) = score_album_art_match(col, art, &target_album, &target_artist, wants_inst);
-        score += year_score_adjustment(
-            target_year,
-            parse_four_digit_year(item.get("releaseDate").and_then(Value::as_str)),
-        );
-        let col_lower = col.to_ascii_lowercase();
-        if !wants_single && (col_lower.ends_with(" - single") || col_lower.ends_with(" - ep")) {
-            score -= 25;
-        }
-        if !wants_comp && is_compilation_title(&f_col) {
-            score -= 35;
-        }
-        if !wants_live && (f_col.contains("live at") || f_col.contains("live in") || f_col.contains("unplugged")) {
-            score -= 25;
-        }
-        if !wants_remix && (f_col.contains("remix") || f_col.contains("b sides") || f_col.contains("drumless")) {
-            score -= 30;
-        }
-        if !wants_inst && f_col.contains("cover") {
-            score -= 70;
-        }
-        if score > best_score && score >= 50 {
-            best_score = score;
-            best_url = Some(upsized);
-        }
-    }
-    best_url
-}
-
-fn pick_best_itunes_song_art(val: &Value, artist: &str, album_or_track: &str) -> Option<String> {
-    let arr = val.get("results").and_then(Value::as_array)?;
-    let target_title = fold_art_text(album_or_track);
-    let target_artist = fold_art_text(artist);
-    let mut best_score = i32::MIN;
-    let mut best_url: Option<String> = None;
-
-    for item in arr {
-        let track = item.get("trackName").and_then(Value::as_str).unwrap_or("").trim();
-        let col = item.get("collectionName").and_then(Value::as_str).unwrap_or("").trim();
-        let art = item.get("artistName").and_then(Value::as_str).unwrap_or("").trim();
-        let raw_art = item
-            .get("artworkUrl100")
-            .or_else(|| item.get("artworkUrl60"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let upsized = upsize_itunes_art(raw_art);
-        if upsized.is_empty() || !is_allowed_image_url(&upsized) {
-            continue;
-        }
-        let score = score_track_art_match(track, col, art, &target_title, &target_artist, -70, false);
-        if score > best_score && score >= 50 {
-            best_score = score;
-            best_url = Some(upsized);
-        }
-    }
-    best_url
-}
-
-fn score_track_art_match(
-    track: &str,
-    col: &str,
-    art: &str,
-    target_title: &str,
-    target_artist: &str,
-    junk_penalty: i32,
-    strict_junk: bool,
-) -> i32 {
-    let f_track = fold_art_text(track);
-    let f_col = fold_art_text(col);
-    let f_art = fold_art_text(art);
-    let mut score = 0i32;
-    if !target_title.is_empty() {
-        if f_col == target_title || f_track == target_title {
-            score += 75;
-        } else if f_col.contains(target_title)
-            || target_title.contains(&f_col)
-            || f_track.contains(target_title)
-            || target_title.contains(&f_track)
-        {
-            score += 45;
-        } else {
-            score -= 50;
-        }
-    }
-    if !target_artist.is_empty() {
-        if f_art == target_artist {
-            score += 60;
-        } else if f_art.contains(target_artist) || target_artist.contains(&f_art) {
-            score += 35;
-        } else {
-            score -= 60;
-        }
-    }
-    let is_junk = f_col.contains("karaoke")
-        || f_col.contains("tribute")
-        || f_track.contains("karaoke")
-        || (strict_junk && (f_col.contains("lullaby") || f_art.contains("karaoke")));
-    if is_junk {
-        score += junk_penalty;
-    }
-    score
-}
-
-pub fn pick_best_deezer_album_art(val: &Value, artist: &str, album: &str) -> Option<String> {
-    let arr = val.get("data").and_then(Value::as_array)?;
-    let target_album = fold_art_text(album);
-    let target_artist = fold_art_text(artist);
-    let wants_inst = target_album.contains("instrumental") || target_album.contains("karaoke");
-    let mut best_score = i32::MIN;
-    let mut best_url: Option<String> = None;
-
-    for item in arr {
-        let title = item.get("title").and_then(Value::as_str).unwrap_or("").trim();
-        let art = item
-            .get("artist")
-            .and_then(|a| a.get("name"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        let raw_cover = item
-            .get("cover_big")
-            .or_else(|| item.get("cover_xl"))
-            .or_else(|| item.get("cover_medium"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let cover = normalize_https_url(raw_cover);
-        if cover.is_empty() || !is_allowed_image_url(&cover) {
-            continue;
-        }
-        let (score, _) = score_album_art_match(title, art, &target_album, &target_artist, wants_inst);
-        if score > best_score && score >= 50 {
-            best_score = score;
-            best_url = Some(cover);
-        }
-    }
-    best_url
-}
-
-pub fn pick_best_deezer_track_art(val: &Value, artist: &str, album_or_track: &str) -> Option<String> {
-    let arr = val.get("data").and_then(Value::as_array)?;
-    let target_title = fold_art_text(album_or_track);
-    let target_artist = fold_art_text(artist);
-    let mut best_score = i32::MIN;
-    let mut best_url: Option<String> = None;
-
-    for item in arr {
-        let track = item.get("title").and_then(Value::as_str).unwrap_or("").trim();
-        let alb_obj = item.get("album");
-        let col = alb_obj
-            .and_then(|a| a.get("title"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        let art = item
-            .get("artist")
-            .and_then(|a| a.get("name"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        let raw_cover = alb_obj
-            .and_then(|a| {
-                a.get("cover_big")
-                    .or_else(|| a.get("cover_xl"))
-                    .or_else(|| a.get("cover_medium"))
-            })
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let cover = normalize_https_url(raw_cover);
-        if cover.is_empty() || !is_allowed_image_url(&cover) {
-            continue;
-        }
-        let score = score_track_art_match(track, col, art, &target_title, &target_artist, -80, true);
-        if score > best_score && score >= 50 {
-            best_score = score;
-            best_url = Some(cover);
-        }
-    }
-    best_url
-}
-
-/// Resolves music album cover art locally and P2P-first (embedded FLAC picture -> `/v1/meta/card`
-/// & `/v1/meta/search`), falling back to Cover Art Archive (for `mb:` releases) and iTunes Search
-/// ONLY when `!p2p_only`. Fails closed with zero clearnet traffic when `p2p_only` is true.
+/// Resolves music album cover art locally and P2P-first (embedded FLAC/ID3/MP4 cover -> `/v1/meta/card`
+/// & `/v1/meta/search`), falling back to the engine's `/v1/discover/album-art` cascade ONLY when
+/// `!p2p_only`. Fails closed with zero clearnet traffic when `p2p_only` is true.
 pub fn resolve_album_art(
     artist: &str,
     album: &str,
@@ -3805,142 +3684,38 @@ pub fn resolve_album_art_with_ids(
         }
     }
 
-    // 3. Fail closed when P2P-only metadata / Private Routing is active.
+    // 3. Fail closed when P2P-only metadata / Private Routing is active or P2P already resolved.
     if p2p_only || !out.cover_urls.is_empty() {
         return out;
     }
 
-    // 4a. Canonical clearnet IDs first (100% exact, zero fuzzy search):
-    //     MusicBrainz Cover Art Archive (`/release/` and `/release-group/`) + Deezer `/album/<id>`.
-    if let Some((_, hyphenated)) = mb_pair.as_ref() {
-        out.cover_urls
-            .push(format!("https://coverartarchive.org/release/{hyphenated}/front-500"));
-        out.cover_urls
-            .push(format!("https://coverartarchive.org/release-group/{hyphenated}/front-500"));
-    }
-    if let Some(dz_id) = dz_album.map(str::trim).filter(|s| !s.is_empty() && s.len() <= 15 && s.bytes().all(|b| b.is_ascii_digit())) {
-        let dz_url = format!("https://api.deezer.com/album/{dz_id}");
-        if let Ok(bytes) = curl_get(&dz_url, 6, &["Accept: application/json"], 1024 * 1024)
-            && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+    // 4. Delegate clearnet album-art cascade (Cover Art Archive, Deezer, iTunes, MusicBrainz)
+    //    to the engine's `/v1/discover/album-art` endpoint.
+    if let Some(c) = client
+        && let Ok(reply) = c.discover_album_art(artist, album, year, mbid, dz_album, release_keys)
+    {
+        if out.thumb_hash.is_none()
+            && let Some(th) = reply.thumb_hash.filter(|s| !s.trim().is_empty())
         {
-            let cover = val
-                .get("cover_big")
-                .or_else(|| val.get("cover_xl"))
-                .or_else(|| val.get("cover_medium"))
-                .and_then(Value::as_str)
-                .map(normalize_https_url)
-                .unwrap_or_default();
-            if !cover.is_empty() && is_allowed_image_url(&cover) {
-                out.cover_urls.push(cover);
-                return out;
-            }
+            out.thumb_hash = Some(th);
         }
-    }
-
-    if term.len() >= 2 {
-        let fetch_json = |url: &str, max_bytes: usize| -> Option<Value> {
-            let bytes = curl_get(url, 6, &["Accept: application/json"], max_bytes).ok()?;
-            // ast-grep-ignore: rs-state-file-outside-loader -- External catalog HTTP JSON response
-            serde_json::from_slice(&bytes).ok()
-        };
-        let encoded = percent_encode_component(&term);
-        let itunes_probes = [
-            (format!("https://itunes.apple.com/search?term={encoded}&media=music&entity=album&limit=8"), true),
-            (format!("https://itunes.apple.com/search?term={encoded}&media=music&entity=song&limit=6"), false),
-        ];
-        for (url, is_album) in &itunes_probes {
-            if let Some(val) = fetch_json(url, 2 * 1024 * 1024)
-                && let Some(art_url) = if *is_album {
-                    pick_best_itunes_album_art_with_year(&val, &clean_artist, clean_album, year)
-                } else {
-                    pick_best_itunes_song_art(&val, &clean_artist, clean_album)
-                }
-            {
-                out.cover_urls.push(art_url);
-                return out;
-            }
+        let mut urls = reply.cover_urls;
+        if urls.is_empty()
+            && let Some(u) = reply.art_url.filter(|s| !s.trim().is_empty())
+        {
+            urls.push(u);
         }
-        for (url, is_album) in [
-            (format!("https://api.deezer.com/search/album?q={encoded}&limit=6"), true),
-            (format!("https://api.deezer.com/search/track?q={encoded}&limit=6"), false),
-        ] {
-            if let Some(val) = fetch_json(&url, 2 * 1024 * 1024)
-                && let Some(art_url) = if is_album {
-                    pick_best_deezer_album_art(&val, &clean_artist, clean_album)
-                } else {
-                    pick_best_deezer_track_art(&val, &clean_artist, clean_album)
-                }
-            {
-                out.cover_urls.push(art_url);
-                return out;
+        for raw in urls {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
             }
-        }
-        if !clean_artist.is_empty() && clean_album.len() >= 4 {
-            let alb_encoded = percent_encode_component(clean_album);
-            for (url, is_album) in [
-                (format!("https://itunes.apple.com/search?term={alb_encoded}&media=music&entity=song&limit=8"), false),
-                (format!("https://itunes.apple.com/search?term={alb_encoded}&media=music&entity=album&limit=6"), true),
-            ] {
-                if let Some(val) = fetch_json(&url, 2 * 1024 * 1024)
-                    && let Some(art_url) = if is_album {
-                        pick_best_itunes_album_art_with_year(&val, &clean_artist, clean_album, year)
-                    } else {
-                        pick_best_itunes_song_art(&val, &clean_artist, clean_album)
-                    }
-                {
-                    out.cover_urls.push(art_url);
-                    return out;
-                }
-            }
-        }
-        if out.cover_urls.is_empty() && !clean_album.is_empty() {
-            let mb_query = if clean_artist.is_empty() {
-                format!("releasegroup:\"{clean_album}\"")
+            if trimmed.starts_with('/') {
+                out.cover_urls.push(c.resolve_local_art_url(trimmed));
             } else {
-                format!("releasegroup:\"{clean_album}\" AND artist:\"{clean_artist}\"")
-            };
-            let mb_url = format!(
-                "https://musicbrainz.org/ws/2/release-group/?query={}&fmt=json&limit=5",
-                percent_encode_component(&mb_query)
-            );
-            if let Some(val) = fetch_json(&mb_url, 1024 * 1024)
-                && let Some(rgs) = val.get("release-groups").and_then(Value::as_array)
-            {
-                let target_alb = fold_art_text(clean_album);
-                let target_art = fold_art_text(&clean_artist);
-                for rg in rgs {
-                    let score = rg.get("score").and_then(Value::as_u64).unwrap_or(0);
-                    let rg_id = rg.get("id").and_then(Value::as_str).unwrap_or("").trim();
-                    if score < 70 || rg_id.len() != 36 {
-                        continue;
-                    }
-                    let rg_title = fold_art_text(rg.get("title").and_then(Value::as_str).unwrap_or(""));
-                    if !target_alb.is_empty()
-                        && rg_title != target_alb
-                        && !rg_title.contains(&target_alb)
-                        && !target_alb.contains(&rg_title)
-                    {
-                        continue;
-                    }
-                    let rg_art = rg
-                        .get("artist-credit")
-                        .and_then(Value::as_array)
-                        .and_then(|a| a.first())
-                        .and_then(|c| c.get("name"))
-                        .and_then(Value::as_str)
-                        .map(fold_art_text)
-                        .unwrap_or_default();
-                    if !target_art.is_empty()
-                        && !rg_art.is_empty()
-                        && rg_art != target_art
-                        && !rg_art.contains(&target_art)
-                        && !target_art.contains(&rg_art)
-                    {
-                        continue;
-                    }
-                    out.cover_urls
-                        .push(format!("https://coverartarchive.org/release-group/{rg_id}/front-500"));
-                    break;
+                let norm = normalize_https_url(trimmed);
+                if is_allowed_image_url(&norm) {
+                    out.cover_urls.push(norm);
                 }
             }
         }
@@ -4019,65 +3794,53 @@ pub fn is_allowed_image_url(url: &str) -> bool {
     url_host_matches(url, ALLOWED_IMAGE_HOSTS)
 }
 
-/// Fast pre-flight spelling correction via public YouTube/Google Suggest autocomplete.
-/// Returns `Some(corrected)` only when the top suggestion is a genuine typo fix
-/// (e.g. `"nivk fuentes"` -> `"nick fuentes"`), never a longer query completion.
-pub fn fetch_spelling_correction(raw_query: &str) -> Option<String> {
+/// Fast pre-flight spelling correction routed through `/v1/discover/spelling`.
+/// Returns `Some(corrected)` only when the engine returns a genuine typo fix
+/// (e.g. `"nivk fuentes"` -> `"nick fuentes"`), failing closed when `p2p_only` is true.
+pub fn fetch_spelling_correction(
+    raw_query: &str,
+    client: Option<&ApiClient>,
+    p2p_only: bool,
+) -> Option<String> {
     let trimmed = raw_query.trim();
-    if trimmed.len() < 4
+    if p2p_only
+        || trimmed.len() < 4
         || trimmed.len() > 80
         || trimmed.starts_with('@')
         || trimmed.contains("://")
     {
         return None;
     }
-    let encoded = percent_encode_component(trimmed);
-    let url = format!(
-        "https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&q={encoded}"
-    );
-    let bytes = curl_get(&url, 1, &["Accept: application/json"], 64 * 1024).ok()?;
-    // ast-grep-ignore: rs-state-file-outside-loader -- External HTTP JSON autocomplete response
-    let val: Value = serde_json::from_slice(&bytes).ok()?;
-    let suggestions = val.get(1)?.as_array()?;
-    for cand in suggestions.iter().take(4).filter_map(Value::as_str) {
-        let clean = cand.trim();
-        if crate::search_rank::is_spelling_correction(trimmed, clean) {
-            return Some(clean.to_string());
-        }
-    }
-    None
+    let cand = client?.discover_spelling(trimmed).ok().flatten()?;
+    let clean = cand.trim();
+    crate::search_rank::is_spelling_correction(trimmed, clean).then(|| clean.to_string())
 }
 
-/// Fetches a real cropped actor headshot portrait from Wikipedia's public REST summary API
-/// (no API key required). Validates that the thumbnail URL points to `upload.wikimedia.org`.
-pub fn fetch_actor_headshot_bytes(name: &str) -> Result<Vec<u8>, String> {
+/// Fetches a cropped actor headshot portrait via `/v1/discover/actor-headshot` (engine
+/// resolves a validated `upload.wikimedia.org` URL) and downloads the image bytes under
+/// the active clearnet/P2P-only policy.
+pub fn fetch_actor_headshot_bytes(
+    name: &str,
+    client: Option<&ApiClient>,
+    p2p_only: bool,
+) -> Result<Vec<u8>, String> {
+    if p2p_only {
+        return Err("Clearnet actor headshots disabled in P2P-only metadata mode".into());
+    }
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed.len() > 100 {
         return Err("Invalid actor name".into());
     }
-    let slug = trimmed.replace(' ', "_");
-    let encoded = percent_encode_component(&slug);
-    let summary_url = format!("https://en.wikipedia.org/api/rest_v1/page/summary/{encoded}");
-    let summary_bytes = curl_get(
-        &summary_url,
-        4,
-        &[
-            "Accept: application/json",
-            &format!("Api-User-Agent: {BROWSER_UA}"),
-        ],
-        128 * 1024,
-    )?;
-    let val: Value = serde_json::from_slice(&summary_bytes).map_err(|e| format!("Wikipedia JSON: {e}"))?;
-    let thumb_url = val
-        .get("thumbnail")
-        .and_then(|t| t.get("source"))
-        .and_then(Value::as_str)
-        .map(str::trim)
+    let c = client.ok_or_else(|| "Local peer API unavailable for actor headshot".to_string())?;
+    let thumb_url = c
+        .discover_actor_headshot(trimmed)?
+        .map(|u| u.trim().to_string())
         .filter(|u| url_host_matches(u, &["upload.wikimedia.org"]))
         .ok_or_else(|| "No actor headshot available".to_string())?;
-    curl_get(thumb_url, 6, &["Accept: image/*"], 1536 * 1024)
+    fetch_art_bytes(&thumb_url, Some(c), p2p_only)
 }
 
+#[cfg(not(target_os = "macos"))]
 fn curl_get(url: &str, max_time_secs: u32, extra_headers: &[&str], max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut cmd = Command::new("/usr/bin/curl");
     cmd.arg("-fsSL")
@@ -4607,335 +4370,25 @@ fn normalize_https_url(raw: &str) -> String {
     }
 }
 
-/// Extracts the `ytInitialData` JSON object embedded in a YouTube HTML page.
-pub fn extract_yt_initial_data(html: &str) -> Option<Value> {
-    let markers = [
-        "var ytInitialData = ",
-        "window[\"ytInitialData\"] = ",
-        "window['ytInitialData'] = ",
-        "ytInitialData = ",
-    ];
-    for marker in markers {
-        if let Some(pos) = html.find(marker) {
-            let tail = &html[pos + marker.len()..];
-            let trimmed = tail.trim_start();
-            if let Some(json_slice) = extract_balanced_json_object(trimmed)
-                && let Ok(val) = serde_json::from_str::<Value>(json_slice)
-            {
-                return Some(val);
-            }
-        }
-    }
-    None
-}
-
-fn extract_balanced_json_object(s: &str) -> Option<&str> {
-    let bytes = s.as_bytes();
-    if bytes.first().copied() != Some(b'{') {
-        return None;
-    }
-    let mut depth = 0usize;
-    let mut in_str = false;
-    let mut escaped = false;
-    for (idx, &b) in bytes.iter().enumerate() {
-        if in_str {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-        } else {
-            match b {
-                b'"' => in_str = true,
-                b'{' => depth += 1,
-                b'}' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        return Some(&s[..=idx]);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    None
-}
-
-fn yt_text(val: &Value) -> Option<String> {
-    if let Some(s) = val.as_str() {
-        let t = s.trim();
-        return (!t.is_empty()).then(|| t.to_string());
-    }
-    if let Some(s) = val.get("simpleText").and_then(Value::as_str) {
-        let t = s.trim();
-        return (!t.is_empty()).then(|| t.to_string());
-    }
-    if let Some(runs) = val.get("runs").and_then(Value::as_array) {
-        let joined: String = runs
-            .iter()
-            .filter_map(|r| r.get("text").and_then(Value::as_str))
-            .collect();
-        let t = joined.trim();
-        return (!t.is_empty()).then(|| t.to_string());
-    }
-    None
-}
-
-fn best_yt_thumbnail(thumbs: &Value) -> String {
-    let arr = thumbs
-        .as_array()
-        .or_else(|| thumbs.get("thumbnails").and_then(Value::as_array))
-        .or_else(|| thumbs.get("sources").and_then(Value::as_array));
-    arr.and_then(|list| list.last())
-        .and_then(|item| item.get("url").and_then(Value::as_str))
-        .map(normalize_https_url)
-        .unwrap_or_default()
-}
-
-pub fn parse_yt_handle_page(data: &Value, fallback_handle: &str) -> Option<CreatorSuggestion> {
-    let meta = data.get("metadata")?.get("channelMetadataRenderer")?;
-    let name = meta.get("title").and_then(Value::as_str)?.trim().to_string();
-    if name.is_empty() {
-        return None;
-    }
-    let url = meta
-        .get("vanityChannelUrl")
-        .and_then(Value::as_str)
-        .or_else(|| meta.get("channelUrl").and_then(Value::as_str))
-        .map(normalize_https_url)
-        .unwrap_or_else(|| format!("https://www.youtube.com/@{fallback_handle}"));
-
-    let mut avatar_url = meta
-        .get("avatar")
-        .map(best_yt_thumbnail)
-        .unwrap_or_default();
-
-    let mut handle = url
-        .split('/')
-        .rfind(|seg| seg.starts_with('@'))
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("@{fallback_handle}"));
-    let mut subscribers = String::new();
-
-    if let Some(ph) = data
-        .get("header")
-        .and_then(|h| h.get("pageHeaderRenderer"))
-        .and_then(|p| p.get("content"))
-        .and_then(|c| c.get("pageHeaderViewModel"))
-    {
-        if avatar_url.is_empty()
-            && let Some(src) = ph
-                .get("image")
-                .and_then(|i| i.get("decoratedAvatarViewModel"))
-                .and_then(|a| a.get("avatar"))
-                .and_then(|a| a.get("avatarViewModel"))
-                .and_then(|a| a.get("image"))
-        {
-            avatar_url = best_yt_thumbnail(src);
-        }
-        if let Some(rows) = ph
-            .get("metadata")
-            .and_then(|m| m.get("contentMetadataViewModel"))
-            .and_then(|m| m.get("metadataRows"))
-            .and_then(Value::as_array)
-        {
-            for row in rows {
-                if let Some(parts) = row.get("metadataParts").and_then(Value::as_array) {
-                    for part in parts {
-                        if let Some(txt) = part
-                            .get("text")
-                            .and_then(|t| t.get("content"))
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                        {
-                            if txt.starts_with('@') {
-                                handle = txt.to_string();
-                            } else if txt.to_ascii_lowercase().contains("subscriber") && subscribers.is_empty() {
-                                subscribers = txt.to_string();
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let subtitle = match (handle.is_empty(), subscribers.is_empty()) {
-        (false, false) => format!("{handle} · {subscribers}"),
-        (false, true) => handle.clone(),
-        (true, false) => subscribers,
-        (true, true) => "YouTube channel".to_string(),
-    };
-
-    Some(CreatorSuggestion {
-        source: "youtube".to_string(),
-        name,
-        handle,
-        subtitle,
-        url,
-        avatar_url,
-    })
-}
-
-fn collect_channel_renderers<'a>(val: &'a Value, out: &mut Vec<&'a Value>, limit: usize) {
-    if out.len() >= limit {
-        return;
-    }
-    match val {
-        Value::Object(map) => {
-            if let Some(cr) = map.get("channelRenderer") {
-                out.push(cr);
-                if out.len() >= limit {
-                    return;
-                }
-            }
-            for v in map.values() {
-                collect_channel_renderers(v, out, limit);
-                if out.len() >= limit {
-                    return;
-                }
-            }
-        }
-        Value::Array(arr) => {
-            for v in arr {
-                collect_channel_renderers(v, out, limit);
-                if out.len() >= limit {
-                    return;
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-pub fn parse_yt_channel_search_results(data: &Value, limit: usize) -> Vec<CreatorSuggestion> {
-    let mut renderers = Vec::new();
-    collect_channel_renderers(data, &mut renderers, limit.saturating_mul(2).max(limit));
-
-    let mut out = Vec::new();
-    for cr in renderers {
-        if out.len() >= limit {
-            break;
-        }
-        let Some(name) = cr.get("title").and_then(yt_text) else {
-            continue;
-        };
-        let canonical = cr
-            .get("navigationEndpoint")
-            .and_then(|n| n.get("browseEndpoint"))
-            .and_then(|b| b.get("canonicalBaseUrl"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        let channel_id = cr
-            .get("channelId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        let url = if !canonical.is_empty() {
-            if canonical.starts_with("http") {
-                normalize_https_url(canonical)
-            } else {
-                format!("https://www.youtube.com{canonical}")
-            }
-        } else if !channel_id.is_empty() {
-            format!("https://www.youtube.com/channel/{channel_id}")
-        } else {
-            continue;
-        };
-
-        let stripped = canonical.trim_start_matches('/');
-        let mut handle = if stripped.starts_with('@') {
-            stripped.to_string()
-        } else {
-            String::new()
-        };
-        let mut subscribers = String::new();
-        for field in ["subscriberCountText", "videoCountText"] {
-            if let Some(txt) = cr.get(field).and_then(yt_text) {
-                if txt.starts_with('@') {
-                    if handle.is_empty() {
-                        handle = txt;
-                    }
-                } else if txt.to_ascii_lowercase().contains("subscriber") && subscribers.is_empty() {
-                    subscribers = txt;
-                }
-            }
-        }
-        let subtitle = match (handle.is_empty(), subscribers.is_empty()) {
-            (false, false) => format!("{handle} · {subscribers}"),
-            (false, true) => handle.clone(),
-            (true, false) => subscribers,
-            (true, true) => "YouTube channel".to_string(),
-        };
-        let avatar_url = cr.get("thumbnail").map(best_yt_thumbnail).unwrap_or_default();
-
-        out.push(CreatorSuggestion {
-            source: "youtube".to_string(),
-            name,
-            handle,
-            subtitle,
-            url,
-            avatar_url,
-        });
-    }
-    out
-}
-
-fn is_handle_like(query: &str) -> Option<String> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
-        return None;
-    }
-    let clean = trimmed.strip_prefix('@').unwrap_or(trimmed);
-    if clean.len() >= 2
-        && clean.len() <= 64
-        && clean
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-    {
-        Some(clean.to_string())
-    } else {
-        None
-    }
-}
-
-fn creator_dedup_key(c: &CreatorSuggestion) -> String {
-    if !c.handle.is_empty() {
-        c.handle.to_ascii_lowercase()
-    } else if !c.url.is_empty() {
-        c.url.trim_end_matches('/').to_ascii_lowercase()
-    } else {
-        c.name.to_ascii_lowercase()
-    }
-}
-
-/// P2P-aware wrapper for creator typeahead: fails closed (zero clearnet YouTube calls)
-/// when `p2p_only` / Private Routing is enabled.
+/// Engine-routed creator typeahead (`/v1/discover/creators/search`); fails closed
+/// (zero clearnet requests) when `p2p_only` / Private Routing is enabled.
 pub fn search_creators_typeahead_with_policy(
     query: &str,
-    _client: Option<&ApiClient>,
+    client: Option<&ApiClient>,
     p2p_only: bool,
 ) -> Vec<CreatorSuggestion> {
-    if p2p_only {
-        return Vec::new();
-    }
-    search_creators_typeahead(query)
-}
-
-/// Live YouTube channel typeahead: checks exact `@handle` plus YouTube channel search (`sp=EgIQAg%3D%3D`).
-pub fn search_creators_typeahead(query: &str) -> Vec<CreatorSuggestion> {
     let trimmed = query.trim();
-    if trimmed.chars().count() < 2 {
+    if p2p_only || trimmed.chars().count() < 2 {
         return Vec::new();
     }
+    let Some(c) = client else {
+        return Vec::new();
+    };
 
     type CreatorCache = Mutex<HashMap<String, (Instant, Vec<CreatorSuggestion>)>>;
     static CACHE: OnceLock<CreatorCache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let cache_key = trimmed.to_ascii_lowercase();
+    let cache_key = format!("{}::{}", c.base_url, trimmed.to_ascii_lowercase());
     if let Ok(guard) = cache.lock()
         && let Some((ts, cached)) = guard.get(&cache_key)
         && ts.elapsed() < Duration::from_secs(120)
@@ -4943,69 +4396,21 @@ pub fn search_creators_typeahead(query: &str) -> Vec<CreatorSuggestion> {
         return cached.clone();
     }
 
-    let handle_candidate = is_handle_like(trimmed);
-    let search_q = trimmed.strip_prefix('@').unwrap_or(trimmed).to_string();
-    let yt_headers = [
-        format!("Cookie: {YT_CONSENT_COOKIE}"),
-        "Accept-Language: en-US,en;q=0.9".to_string(),
-    ];
-    let header_refs: [&str; 2] = [yt_headers[0].as_str(), yt_headers[1].as_str()];
-
-    let (exact_hit, search_hits) = std::thread::scope(|s| {
-        let handle_job = handle_candidate.as_deref().map(|h| {
-            let url = format!("https://www.youtube.com/@{}", percent_encode_component(h));
-            let h_owned = h.to_string();
-            s.spawn(move || {
-                let bytes = curl_get(&url, 5, &header_refs, 4 * 1024 * 1024).ok()?;
-                let html = String::from_utf8_lossy(&bytes);
-                let data = extract_yt_initial_data(&html)?;
-                parse_yt_handle_page(&data, &h_owned)
-            })
-        });
-
-        let search_url = format!(
-            "https://www.youtube.com/results?search_query={}&sp=EgIQAg%3D%3D",
-            percent_encode_component(&search_q)
-        );
-        let search_job = s.spawn(move || {
-            let Ok(bytes) = curl_get(&search_url, 5, &header_refs, 4 * 1024 * 1024) else {
-                return Vec::new();
-            };
-            let html = String::from_utf8_lossy(&bytes);
-            let Some(data) = extract_yt_initial_data(&html) else {
-                return Vec::new();
-            };
-            parse_yt_channel_search_results(&data, 6)
-        });
-
-        let exact = handle_job.and_then(|j| j.join().ok().flatten());
-        let search = search_job.join().ok().unwrap_or_default();
-        (exact, search)
-    });
-
-    let mut seen_keys = HashSet::new();
-    let mut seen_urls = HashSet::new();
-    let mut combined = Vec::new();
-    for item in exact_hit.into_iter().chain(search_hits) {
-        let dk = creator_dedup_key(&item);
-        let uk = item.url.trim_end_matches('/').to_ascii_lowercase();
-        if seen_keys.insert(dk) && (uk.is_empty() || seen_urls.insert(uk)) {
-            combined.push(item);
-            if combined.len() >= 6 {
-                break;
-            }
+    let mut results = c.discover_creators_search(trimmed, 6).unwrap_or_default();
+    for item in &mut results {
+        if item.avatar_url.starts_with('/') {
+            item.avatar_url = c.resolve_local_art_url(&item.avatar_url);
         }
     }
-
-    if !combined.is_empty()
+    if !results.is_empty()
         && let Ok(mut guard) = cache.lock()
     {
         if guard.len() >= 64 {
             guard.clear();
         }
-        guard.insert(cache_key, (Instant::now(), combined.clone()));
+        guard.insert(cache_key, (Instant::now(), results.clone()));
     }
-    combined
+    results
 }
 
 /// Extracts the primary artist from a credit line by splitting on `,`, `&`, `feat.`, `ft.`, `with`.
@@ -5025,265 +4430,6 @@ pub fn primary_artist(raw: &str) -> String {
         }
     }
     s[..cut].trim().to_string()
-}
-
-pub fn upsize_itunes_art(raw: &str) -> String {
-    let url = normalize_https_url(raw);
-    url.replace("/100x100bb", "/600x600bb")
-        .replace("/60x60bb", "/600x600bb")
-}
-
-fn mood_seed_artists(mood: &str) -> &'static [&'static str] {
-    match mood {
-        "jazz" => &["Miles Davis", "John Coltrane", "Bill Evans", "Herbie Hancock", "Kamasi Washington"],
-        "electronic" => &["Aphex Twin", "Boards of Canada", "Four Tet", "Floating Points", "Daft Punk"],
-        "indie" => &["Radiohead", "Tame Impala", "Beach House", "Khruangbin", "Bon Iver"],
-        "hiphop" => &["MF DOOM", "Nujabes", "J Dilla", "Kendrick Lamar", "A Tribe Called Quest"],
-        "ambient" => &["Brian Eno", "Nils Frahm", "Max Richter", "Ryuichi Sakamoto", "Stars of the Lid"],
-        "soul" => &["Marvin Gaye", "Erykah Badu", "D'Angelo", "Sade", "Anderson .Paak"],
-        "rock" => &["Pink Floyd", "Fleetwood Mac", "Talking Heads", "King Crimson", "The Smiths"],
-        _ => &["Radiohead", "Miles Davis", "Daft Punk", "Khruangbin", "Bonobo"],
-    }
-}
-
-#[derive(Clone, Debug)]
-struct ItunesTrackRow {
-    id: String,
-    title: String,
-    artist: String,
-    primary_artist: String,
-    album: String,
-    genre: String,
-    year: String,
-    duration_secs: u64,
-    art_url: String,
-    preview_url: String,
-}
-
-fn parse_itunes_rows(val: &Value) -> Vec<ItunesTrackRow> {
-    let Some(arr) = val.get("results").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let mut rows = Vec::with_capacity(arr.len());
-    for item in arr {
-        let title = item
-            .get("trackName")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string();
-        let artist = item
-            .get("artistName")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string();
-        if title.is_empty() || artist.is_empty() {
-            continue;
-        }
-        let album = item
-            .get("collectionName")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string();
-        let genre = item
-            .get("primaryGenreName")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("Music")
-            .to_string();
-        let year = item
-            .get("releaseDate")
-            .and_then(Value::as_str)
-            .and_then(|d| d.get(..4))
-            .filter(|y| y.bytes().all(|b| b.is_ascii_digit()))
-            .unwrap_or("")
-            .to_string();
-        let id = item
-            .get("trackId")
-            .and_then(|v| v.as_u64().map(|n| n.to_string()).or_else(|| v.as_str().map(String::from)))
-            .unwrap_or_else(|| format!("{artist}-{title}"));
-        let duration_secs = item
-            .get("trackTimeMillis")
-            .and_then(Value::as_u64)
-            .map(|ms| (ms + 500) / 1000)
-            .unwrap_or(0);
-        let art_url = item
-            .get("artworkUrl100")
-            .or_else(|| item.get("artworkUrl60"))
-            .and_then(Value::as_str)
-            .map(upsize_itunes_art)
-            .unwrap_or_default();
-        let preview_url = item
-            .get("previewUrl")
-            .and_then(Value::as_str)
-            .map(normalize_https_url)
-            .unwrap_or_default();
-
-        rows.push(ItunesTrackRow {
-            id,
-            title,
-            primary_artist: primary_artist(&artist),
-            artist,
-            album,
-            genre,
-            year,
-            duration_secs,
-            art_url,
-            preview_url,
-        });
-    }
-    rows
-}
-
-fn assemble_music_discover(mood: &str, query: &str, buckets: Vec<Vec<ItunesTrackRow>>) -> MusicDiscoverResult {
-    // Round-robin interleave so multi-seed moods stay diverse across artists.
-    let max_len = buckets.iter().map(Vec::len).max().unwrap_or(0);
-    let mut interleaved = Vec::new();
-    for i in 0..max_len {
-        for b in &buckets {
-            if let Some(row) = b.get(i) {
-                interleaved.push(row);
-            }
-        }
-    }
-
-    let mut artists = Vec::new();
-    let mut seen_artists = HashSet::new();
-    let mut songs = Vec::new();
-    let mut seen_songs = HashSet::new();
-    let mut albums = Vec::new();
-    let mut seen_albums = HashSet::new();
-
-    for row in &interleaved {
-        let pa = if row.primary_artist.is_empty() {
-            row.artist.clone()
-        } else {
-            row.primary_artist.clone()
-        };
-        let pa_key = pa.to_ascii_lowercase();
-        if artists.len() < 8 && !pa_key.is_empty() && seen_artists.insert(pa_key) {
-            artists.push(SuggestedArtist {
-                name: pa.clone(),
-                genre: row.genre.clone(),
-                art_url: row.art_url.clone(),
-            });
-        }
-
-        let song_key = format!("{}::{}", row.artist.to_ascii_lowercase(), row.title.to_ascii_lowercase());
-        if songs.len() < 12 && seen_songs.insert(song_key) {
-            songs.push(SuggestedSong {
-                id: row.id.clone(),
-                title: row.title.clone(),
-                artist: row.artist.clone(),
-                album: row.album.clone(),
-                duration_secs: row.duration_secs,
-                art_url: row.art_url.clone(),
-                preview_url: row.preview_url.clone(),
-            });
-        }
-
-        if !row.album.is_empty() && albums.len() < 8 {
-            let alb_key = format!("{}::{}", pa.to_ascii_lowercase(), row.album.to_ascii_lowercase());
-            if seen_albums.insert(alb_key) {
-                albums.push(SuggestedAlbum {
-                    title: row.album.clone(),
-                    artist: pa,
-                    year: row.year.clone(),
-                    art_url: row.art_url.clone(),
-                });
-            }
-        }
-    }
-
-    MusicDiscoverResult {
-        mood: mood.to_string(),
-        query: query.to_string(),
-        artists,
-        songs,
-        albums,
-        error: None,
-    }
-}
-
-fn fetch_itunes_search(term: &str, artist_term: bool, limit: usize) -> Result<Vec<ItunesTrackRow>, String> {
-    let encoded = percent_encode_component(term);
-    let attr = if artist_term { "&attribute=artistTerm" } else { "" };
-    let url = format!(
-        "https://itunes.apple.com/search?term={encoded}&media=music&entity=song{attr}&limit={limit}"
-    );
-    match curl_get(&url, 5, &["Accept: application/json"], 4 * 1024 * 1024)
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("Parse iTunes response: {e}")))
-        .map(|val| parse_itunes_rows(&val))
-    {
-        Ok(rows) if !rows.is_empty() => Ok(rows),
-        other => {
-            if let Ok(dz_rows) = fetch_deezer_discover_search(term, limit)
-                && !dz_rows.is_empty()
-            {
-                return Ok(dz_rows);
-            }
-            other
-        }
-    }
-}
-
-fn fetch_deezer_discover_search(term: &str, limit: usize) -> Result<Vec<ItunesTrackRow>, String> {
-    let encoded = percent_encode_component(term);
-    let url = format!("https://api.deezer.com/search/track?q={encoded}&limit={limit}");
-    let bytes = curl_get(&url, 6, &["Accept: application/json"], 2 * 1024 * 1024)?;
-    let val: Value = serde_json::from_slice(&bytes).map_err(|e| format!("Parse Deezer response: {e}"))?;
-    let Some(arr) = val.get("data").and_then(Value::as_array) else {
-        return Ok(Vec::new());
-    };
-    let mut rows = Vec::with_capacity(arr.len());
-    for item in arr {
-        let title = item.get("title").and_then(Value::as_str).unwrap_or("").trim().to_string();
-        let artist = item
-            .pointer("/artist/name")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if title.is_empty() || artist.is_empty() {
-            continue;
-        }
-        let album = item
-            .pointer("/album/title")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let raw_cover = item
-            .pointer("/album/cover_big")
-            .or_else(|| item.pointer("/album/cover_xl"))
-            .or_else(|| item.pointer("/album/cover_medium"))
-            .or_else(|| item.pointer("/artist/picture_big"))
-            .and_then(Value::as_str)
-            .map(normalize_https_url)
-            .filter(|u| is_allowed_image_url(u))
-            .unwrap_or_default();
-        let id = item
-            .get("id")
-            .and_then(Value::as_u64)
-            .map(|n| format!("dz:{n}"))
-            .unwrap_or_else(|| format!("{artist}-{title}"));
-        let duration_secs = item.get("duration").and_then(Value::as_u64).unwrap_or(0);
-        rows.push(ItunesTrackRow {
-            id,
-            title,
-            primary_artist: primary_artist(&artist),
-            artist,
-            album,
-            genre: "Music".to_string(),
-            year: String::new(),
-            duration_secs,
-            art_url: raw_cover,
-            preview_url: String::new(),
-        });
-    }
-    Ok(rows)
 }
 
 fn music_discover_from_p2p(
@@ -5395,8 +4541,9 @@ fn music_discover_from_p2p(
     })
 }
 
-/// P2P-first music discovery: checks subscribed local P2P metadata channels before falling back
-/// to clearnet iTunes Search. Fails closed (zero clearnet requests) when `p2p_only` is true.
+/// P2P-first music discovery: checks subscribed local P2P metadata channels before delegating
+/// to the engine's `/v1/discover/music` endpoint. Fails closed (zero clearnet requests) when
+/// `p2p_only` is true.
 pub fn fetch_music_discover_with_policy(
     mood: &str,
     query: &str,
@@ -5421,13 +4568,14 @@ pub fn fetch_music_discover_with_policy(
             error: Some("Clearnet music discovery is disabled in P2P-only / Private Routing mode.".into()),
         };
     }
-    fetch_music_discover(clean_mood, clean_query, seed_artists)
-}
-
-/// Live Apple iTunes Search API music discovery with mood seeds, library artist seeds, or freeform query.
-pub fn fetch_music_discover(mood: &str, query: &str, seed_artists: &[String]) -> MusicDiscoverResult {
-    let clean_mood = if mood.trim().is_empty() { "featured" } else { mood.trim() };
-    let clean_query = query.trim();
+    let Some(c) = client else {
+        return MusicDiscoverResult {
+            mood: clean_mood.to_string(),
+            query: clean_query.to_string(),
+            error: Some("Local peer API unavailable for music discovery.".into()),
+            ..Default::default()
+        };
+    };
 
     static CACHE: OnceLock<Mutex<HashMap<String, (Instant, MusicDiscoverResult)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -5436,7 +4584,11 @@ pub fn fetch_music_discover(mood: &str, query: &str, seed_artists: &[String]) ->
     } else {
         String::new()
     };
-    let cache_key = format!("{clean_mood}::{}::{seeds_sig}", clean_query.to_ascii_lowercase());
+    let cache_key = format!(
+        "{}::{clean_mood}::{}::{seeds_sig}",
+        c.base_url,
+        clean_query.to_ascii_lowercase()
+    );
     if let Ok(guard) = cache.lock()
         && let Some((ts, cached)) = guard.get(&cache_key)
         && ts.elapsed() < Duration::from_secs(300)
@@ -5444,52 +4596,46 @@ pub fn fetch_music_discover(mood: &str, query: &str, seed_artists: &[String]) ->
         return cached.clone();
     }
 
-    let queries: Vec<(String, bool, usize)> = if !clean_query.is_empty() {
-        vec![(clean_query.to_string(), false, 36)]
-    } else if clean_mood == "library" && !seed_artists.is_empty() {
-        let mut uniq = HashSet::new();
-        seed_artists
-            .iter()
-            .map(|a| primary_artist(a))
-            .filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case("Unknown artist"))
-            .filter(|a| uniq.insert(a.to_ascii_lowercase()))
-            .take(5)
-            .map(|a| (a, true, 10))
-            .collect()
-    } else {
-        mood_seed_artists(clean_mood)
-            .iter()
-            .map(|&a| (a.to_string(), true, 10))
-            .collect()
-    };
-
-    let (buckets, last_err): (Vec<Vec<ItunesTrackRow>>, Option<String>) = std::thread::scope(|s| {
-        let handles: Vec<_> = queries
-            .into_iter()
-            .map(|(term, is_artist, limit)| s.spawn(move || fetch_itunes_search(&term, is_artist, limit)))
-            .collect();
-        let mut ok_buckets = Vec::new();
-        let mut err_msg = None;
-        for h in handles {
-            match h.join() {
-                Ok(Ok(rows)) => ok_buckets.push(rows),
-                Ok(Err(e)) => err_msg = Some(e),
-                Err(_) => err_msg = Some("Music discovery request interrupted".into()),
+    match c.discover_music(clean_mood, clean_query, seed_artists) {
+        Ok(mut result) => {
+            if result.mood.is_empty() {
+                result.mood = clean_mood.to_string();
             }
+            if result.query.is_empty() && !clean_query.is_empty() {
+                result.query = clean_query.to_string();
+            }
+            for a in &mut result.artists {
+                if a.art_url.starts_with('/') {
+                    a.art_url = c.resolve_local_art_url(&a.art_url);
+                }
+            }
+            for s in &mut result.songs {
+                if s.art_url.starts_with('/') {
+                    s.art_url = c.resolve_local_art_url(&s.art_url);
+                }
+            }
+            for al in &mut result.albums {
+                if al.art_url.starts_with('/') {
+                    al.art_url = c.resolve_local_art_url(&al.art_url);
+                }
+            }
+            if (!result.artists.is_empty() || !result.songs.is_empty() || !result.albums.is_empty())
+                && let Ok(mut guard) = cache.lock()
+            {
+                if guard.len() >= 48 {
+                    guard.clear();
+                }
+                guard.insert(cache_key, (Instant::now(), result.clone()));
+            }
+            result
         }
-        (ok_buckets, err_msg)
-    });
-
-    let mut result = assemble_music_discover(clean_mood, clean_query, buckets);
-    if result.artists.is_empty() && result.songs.is_empty() && result.albums.is_empty() {
-        result.error = last_err;
-    } else if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= 48 {
-            guard.clear();
-        }
-        guard.insert(cache_key, (Instant::now(), result.clone()));
+        Err(err) => MusicDiscoverResult {
+            mood: clean_mood.to_string(),
+            query: clean_query.to_string(),
+            error: Some(err),
+            ..Default::default()
+        },
     }
-    result
 }
 
 #[cfg(test)]
@@ -6288,94 +5434,142 @@ mod tests {
     }
 
     #[test]
-    fn youtube_initial_data_handle_and_channel_search_parsing() {
-        let html = r#"<html><script>var ytInitialData = {"metadata":{"channelMetadataRenderer":{"title":"Veritasium","vanityChannelUrl":"http://www.youtube.com/@veritasium","avatar":{"thumbnails":[{"url":"https://yt3.ggpht.com/avatar=s176"}]}}},"header":{"pageHeaderRenderer":{"content":{"pageHeaderViewModel":{"metadata":{"contentMetadataViewModel":{"metadataRows":[{"metadataParts":[{"text":{"content":"@veritasium"}}]},{"metadataParts":[{"text":{"content":"16.4M subscribers"}}]}]}}}}}}};</script></html>"#;
-        let data = extract_yt_initial_data(html).expect("ytInitialData");
-        let exact = parse_yt_handle_page(&data, "veritasium").expect("handle page");
-        assert_eq!(exact.name, "Veritasium");
-        assert_eq!(exact.handle, "@veritasium");
-        assert_eq!(exact.subtitle, "@veritasium · 16.4M subscribers");
-        assert_eq!(exact.url, "https://www.youtube.com/@veritasium");
-        assert_eq!(exact.avatar_url, "https://yt3.ggpht.com/avatar=s176");
-
-        let search_json = json!({
-            "contents": {
-                "twoColumnSearchResultsRenderer": {
-                    "primaryContents": {
-                        "sectionListRenderer": {
-                            "contents": [{
-                                "itemSectionRenderer": {
-                                    "contents": [{
-                                        "channelRenderer": {
-                                            "channelId": "UC123",
-                                            "title": { "simpleText": "3Blue1Brown" },
-                                            "navigationEndpoint": { "browseEndpoint": { "canonicalBaseUrl": "/@3blue1brown" } },
-                                            "subscriberCountText": { "simpleText": "@3blue1brown" },
-                                            "videoCountText": { "simpleText": "6.8M subscribers" },
-                                            "thumbnail": { "thumbnails": [{ "url": "//yt3.ggpht.com/3b1b=s176" }] }
-                                        }
-                                    }]
-                                }
-                            }]
-                        }
-                    }
-                }
-            }
-        });
-        let hits = parse_yt_channel_search_results(&search_json, 6);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].name, "3Blue1Brown");
-        assert_eq!(hits[0].handle, "@3blue1brown");
-        assert_eq!(hits[0].subtitle, "@3blue1brown · 6.8M subscribers");
-        assert_eq!(hits[0].url, "https://www.youtube.com/@3blue1brown");
-        assert_eq!(hits[0].avatar_url, "https://yt3.ggpht.com/3b1b=s176");
-    }
-
-    #[test]
-    fn music_discover_dedupes_primary_artists_and_upsizes_artwork() {
+    fn primary_artist_splits_featured_credits() {
         assert_eq!(primary_artist("Miles Davis & John Coltrane"), "Miles Davis");
         assert_eq!(primary_artist("Nujabes feat. Cise Starr"), "Nujabes");
         assert_eq!(primary_artist("Daft Punk, Pharrell Williams"), "Daft Punk");
+        assert!(is_allowed_image_url("https://upload.wikimedia.org/wikipedia/commons/a/ab/Actor.jpg"));
+    }
+
+    #[test]
+    fn engine_routed_discovery_and_art_endpoints_roundtrip_and_respect_p2p_only() {
+        let poster_hash = "7777777777777777777777777777777777777777777777777777777777777777";
+        let (base_url, server) = spawn_mock_meta_server(vec![
+            // 1. resolve_album_art misses local P2P meta, then delegates to POST /v1/discover/album-art
+            (
+                "GET".into(),
+                "/v1/meta/search?kind=album&q=Daft%20Punk%20Discovery&limit=6".into(),
+                200,
+                "application/json",
+                br#"{"hits":[]}"#.to_vec(),
+            ),
+            (
+                "POST".into(),
+                "/v1/discover/album-art".into(),
+                200,
+                "application/json",
+                serde_json::json!({
+                    "coverUrls": [format!("/v1/art/{poster_hash}"), "https://is1-ssl.mzstatic.com/image/thumb/orig2001/600x600bb.jpg"],
+                    "artUrl": format!("/v1/art/{poster_hash}"),
+                    "thumbHash": "AAEC",
+                    "source": "clearnet"
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+            // 2. fetch_music_discover_with_policy misses P2P meta lists, then delegates to POST /v1/discover/music
+            ("GET".into(), "/v1/meta/list/album/jazz".into(), 404, "application/json", br#"{"error":"not found"}"#.to_vec()),
+            ("GET".into(), "/v1/meta/list/album/featured".into(), 404, "application/json", br#"{"error":"not found"}"#.to_vec()),
+            (
+                "POST".into(),
+                "/v1/discover/music".into(),
+                200,
+                "application/json",
+                serde_json::json!({
+                    "mood": "jazz",
+                    "query": "",
+                    "artists": [{ "name": "Miles Davis", "genre": "Jazz", "artUrl": format!("/v1/art/{poster_hash}") }],
+                    "songs": [{ "id": "101", "title": "So What", "artist": "Miles Davis", "album": "Kind of Blue", "durationSecs": 562, "artUrl": "https://is1-ssl.mzstatic.com/image/thumb/kob/600x600bb.jpg", "previewUrl": "" }],
+                    "albums": [{ "title": "Kind of Blue", "artist": "Miles Davis", "year": "1959", "artUrl": format!("/v1/art/{poster_hash}") }]
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+            // 3. search_creators_typeahead_with_policy delegates to GET /v1/discover/creators/search
+            (
+                "GET".into(),
+                "/v1/discover/creators/search?q=veritasium&limit=6".into(),
+                200,
+                "application/json",
+                serde_json::json!({
+                    "results": [{
+                        "source": "youtube",
+                        "name": "Veritasium",
+                        "handle": "@veritasium",
+                        "subtitle": "@veritasium · 16.4M subscribers",
+                        "url": "https://www.youtube.com/@veritasium",
+                        "avatarUrl": "/v1/discover/thumb/abc"
+                    }]
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+            // 4. fetch_spelling_correction delegates to GET /v1/discover/spelling
+            (
+                "GET".into(),
+                "/v1/discover/spelling?q=interstelar".into(),
+                200,
+                "application/json",
+                serde_json::json!({ "query": "interstelar", "corrected": "interstellar" })
+                    .to_string()
+                    .into_bytes(),
+            ),
+            // 5. fetch_actor_headshot_bytes delegates to GET /v1/discover/actor-headshot (null -> error without clearnet download)
+            (
+                "GET".into(),
+                "/v1/discover/actor-headshot?name=Keanu%20Reeves".into(),
+                200,
+                "application/json",
+                serde_json::json!({ "name": "Keanu Reeves", "url": null })
+                    .to_string()
+                    .into_bytes(),
+            ),
+        ]);
+        let client = ApiClient::new(&base_url);
+
+        // Fail-closed checks in p2p_only mode issue zero engine requests.
+        assert_eq!(fetch_spelling_correction("interstelar", Some(&client), true), None);
+        assert!(fetch_actor_headshot_bytes("Keanu Reeves", Some(&client), true).is_err());
+
+        let art = resolve_album_art_with_year(
+            "Daft Punk",
+            "Discovery",
+            Some("2001"),
+            &[],
+            None,
+            Some(&client),
+            false,
+        );
+        assert_eq!(art.thumb_hash.as_deref(), Some("AAEC"));
         assert_eq!(
-            upsize_itunes_art("https://is1-ssl.mzstatic.com/image/thumb/a/100x100bb.jpg"),
-            "https://is1-ssl.mzstatic.com/image/thumb/a/600x600bb.jpg"
+            art.cover_urls,
+            vec![
+                format!("{base_url}/v1/art/{poster_hash}"),
+                "https://is1-ssl.mzstatic.com/image/thumb/orig2001/600x600bb.jpg".to_string(),
+            ]
         );
 
-        let payload = json!({
-            "results": [
-                {
-                    "trackId": 101,
-                    "trackName": "So What",
-                    "artistName": "Miles Davis & John Coltrane",
-                    "collectionName": "Kind of Blue",
-                    "primaryGenreName": "Jazz",
-                    "releaseDate": "1959-08-17T07:00:00Z",
-                    "trackTimeMillis": 562000,
-                    "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/kob/100x100bb.jpg",
-                    "previewUrl": "https://audio-ssl.itunes.apple.com/preview1.m4a"
-                },
-                {
-                    "trackId": 102,
-                    "trackName": "Blue in Green",
-                    "artistName": "Miles Davis",
-                    "collectionName": "Kind of Blue",
-                    "primaryGenreName": "Jazz",
-                    "releaseDate": "1959-08-17T07:00:00Z",
-                    "trackTimeMillis": 337000,
-                    "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/kob/100x100bb.jpg",
-                    "previewUrl": "https://audio-ssl.itunes.apple.com/preview2.m4a"
-                }
-            ]
-        });
-        let rows = parse_itunes_rows(&payload);
-        let assembled = assemble_music_discover("jazz", "", vec![rows]);
-        assert_eq!(assembled.artists.len(), 1);
-        assert_eq!(assembled.artists[0].name, "Miles Davis");
-        assert_eq!(assembled.artists[0].art_url, "https://is1-ssl.mzstatic.com/image/thumb/kob/600x600bb.jpg");
-        assert_eq!(assembled.songs.len(), 2);
-        assert_eq!(assembled.songs[0].duration_secs, 562);
-        assert_eq!(assembled.albums.len(), 1);
-        assert_eq!(assembled.albums[0].year, "1959");
+        let music = fetch_music_discover_with_policy("jazz", "", &[], Some(&client), false);
+        assert_eq!(music.artists.len(), 1);
+        assert_eq!(music.artists[0].art_url, format!("{base_url}/v1/art/{poster_hash}"));
+        assert_eq!(music.songs.len(), 1);
+        assert_eq!(music.songs[0].duration_secs, 562);
+        assert_eq!(music.albums.len(), 1);
+        assert_eq!(music.albums[0].year, "1959");
+
+        let creators = search_creators_typeahead_with_policy("veritasium", Some(&client), false);
+        assert_eq!(creators.len(), 1);
+        assert_eq!(creators[0].name, "Veritasium");
+        assert_eq!(creators[0].avatar_url, format!("{base_url}/v1/discover/thumb/abc"));
+
+        assert_eq!(
+            fetch_spelling_correction("interstelar", Some(&client), false).as_deref(),
+            Some("interstellar")
+        );
+        assert!(fetch_actor_headshot_bytes("Keanu Reeves", Some(&client), false).is_err());
+
+        let seen = server.join().expect("mock server thread");
+        assert_eq!(seen.len(), 8);
     }
 
     type MockRecordedRequests = Vec<(String, String, String)>;
@@ -6886,48 +6080,6 @@ mod tests {
     }
 
     #[test]
-    fn pick_best_itunes_album_art_prefers_studio_album_and_upsizes() {
-        let body = serde_json::json!({
-            "results": [
-                {
-                    "artistName": "Tribute Band",
-                    "collectionName": "Toxicity (Karaoke Tribute)",
-                    "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/karaoke/100x100bb.jpg"
-                },
-                {
-                    "artistName": "System Of A Down",
-                    "collectionName": "Toxicity",
-                    "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/toxicity/100x100bb.jpg"
-                }
-            ]
-        });
-        assert_eq!(
-            pick_best_itunes_album_art(&body, "System Of A Down", "Toxicity").as_deref(),
-            Some("https://is1-ssl.mzstatic.com/image/thumb/toxicity/600x600bb.jpg")
-        );
-        let wrong_only = serde_json::json!({
-            "results": [{
-                "artistName": "Other Artist",
-                "collectionName": "Unrelated Album",
-                "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/other/100x100bb.jpg"
-            }]
-        });
-        assert_eq!(pick_best_itunes_album_art(&wrong_only, "Frank Ocean", "Blonde"), None);
-
-        let compilation = serde_json::json!({
-            "results": [{
-                "artistName": "Various Artists",
-                "collectionName": "X Games: After Party",
-                "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/xgames/100x100bb.jpg"
-            }]
-        });
-        assert_eq!(
-            pick_best_itunes_album_art(&compilation, "Serj Tankian", "X Games: After Party").as_deref(),
-            Some("https://is1-ssl.mzstatic.com/image/thumb/xgames/600x600bb.jpg")
-        );
-    }
-
-    #[test]
     fn parse_flac_picture_bytes_extracts_front_cover() {
         let img_payload = b"\x89PNG\r\n\x1a\nFAKEPNGDATA";
         let mime = b"image/png";
@@ -6991,53 +6143,6 @@ mod tests {
     }
 
     #[test]
-    fn pick_best_deezer_album_and_track_art_rejects_karaoke_and_matches_studio() {
-        let albums = serde_json::json!({
-            "data": [
-                {
-                    "title": "Mezmerize (Karaoke Tribute)",
-                    "artist": { "name": "ProSource Karaoke" },
-                    "cover_big": "https://cdn-images.dzcdn.net/images/cover/bad/500x500-000000-80-0-0.jpg"
-                },
-                {
-                    "title": "Mezmerize",
-                    "artist": { "name": "System of a Down" },
-                    "cover_big": "https://cdn-images.dzcdn.net/images/cover/4954f43cc6033ddfa0fa3ee5514a26ca/500x500-000000-80-0-0.jpg"
-                }
-            ]
-        });
-        assert_eq!(
-            pick_best_deezer_album_art(&albums, "System Of A Down", "Mezmerize").as_deref(),
-            Some("https://cdn-images.dzcdn.net/images/cover/4954f43cc6033ddfa0fa3ee5514a26ca/500x500-000000-80-0-0.jpg")
-        );
-
-        let tracks = serde_json::json!({
-            "data": [
-                {
-                    "title": "B.Y.O.B.",
-                    "artist": { "name": "Twinkle Twinkle Little Rock Star" },
-                    "album": {
-                        "title": "Lullaby Versions of System of a Down",
-                        "cover_big": "https://cdn-images.dzcdn.net/images/cover/bad2/500x500-000000-80-0-0.jpg"
-                    }
-                },
-                {
-                    "title": "B.Y.O.B.",
-                    "artist": { "name": "System of A Down" },
-                    "album": {
-                        "title": "Mezmerize",
-                        "cover_big": "https://cdn-images.dzcdn.net/images/cover/4954f43cc6033ddfa0fa3ee5514a26ca/500x500-000000-80-0-0.jpg"
-                    }
-                }
-            ]
-        });
-        assert_eq!(
-            pick_best_deezer_track_art(&tracks, "System Of A Down", "B.Y.O.B.").as_deref(),
-            Some("https://cdn-images.dzcdn.net/images/cover/4954f43cc6033ddfa0fa3ee5514a26ca/500x500-000000-80-0-0.jpg")
-        );
-    }
-
-    #[test]
     fn parse_embedded_cover_bytes_extracts_id3_apic_and_mp4_covr() {
         // 1. Synthetic ID3v2.3 with APIC front cover (type 3)
         let jpeg_payload = b"\xff\xd8\xff\xe0FAKEJPEGDATA123456";
@@ -7087,30 +6192,6 @@ mod tests {
         let mut m4a = mk_box(b"ftyp", b"M4A \x00\x00\x00\x00");
         m4a.extend_from_slice(&moov);
         assert_eq!(parse_embedded_cover_bytes(&m4a), Ok(Some(jpeg_payload.to_vec())));
-    }
-
-    #[test]
-    fn pick_best_itunes_album_art_with_year_disambiguates_same_title_releases() {
-        let body = serde_json::json!({
-            "results": [
-                {
-                    "artistName": "Daft Punk",
-                    "collectionName": "Discovery",
-                    "releaseDate": "2022-02-22T08:00:00Z",
-                    "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/reissue2022/100x100bb.jpg"
-                },
-                {
-                    "artistName": "Daft Punk",
-                    "collectionName": "Discovery",
-                    "releaseDate": "2001-03-12T08:00:00Z",
-                    "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/orig2001/100x100bb.jpg"
-                }
-            ]
-        });
-        assert_eq!(
-            pick_best_itunes_album_art_with_year(&body, "Daft Punk", "Discovery", Some("2001")).as_deref(),
-            Some("https://is1-ssl.mzstatic.com/image/thumb/orig2001/600x600bb.jpg")
-        );
     }
 
     #[test]

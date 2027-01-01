@@ -788,12 +788,16 @@ impl PearTube {
             return;
         }
         cx.notify();
+        let client = self.api_client();
+        let p2p_only = self.is_p2p_only_metadata();
         let probe_q = q.clone();
         cx.spawn(async move |this, cx| {
-            let corrected = run_blocking(move || crate::api::fetch_spelling_correction(&probe_q))
-                .await
-                .ok()
-                .flatten();
+            let corrected = run_blocking(move || {
+                crate::api::fetch_spelling_correction(&probe_q, client.as_ref(), p2p_only)
+            })
+            .await
+            .ok()
+            .flatten();
             let _ = this.update(cx, |this, cx| {
                 if this.search_spell_seq != seq {
                     return;

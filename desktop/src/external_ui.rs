@@ -2227,14 +2227,16 @@ impl PearTube {
                 targets.push((trimmed.to_string(), key));
             }
         }
+        let client = self.api_client();
+        let p2p_only = self.is_p2p_only_metadata();
         self.spawn_thumb_prefetch(
             targets,
             6,
             6,
             true,
             false,
-            |(name, key), svg| {
-                let img = crate::api::fetch_actor_headshot_bytes(name)
+            move |(name, key), svg| {
+                let img = crate::api::fetch_actor_headshot_bytes(name, client.as_ref(), p2p_only)
                     .ok()
                     .and_then(|bytes| crate::app::decode_art_image(bytes, crate::app::ART_MAX_COVER_PX, false, svg));
                 (key.clone(), img)

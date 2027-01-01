@@ -1,20 +1,9 @@
-//! Zero-dependency lossless FLAC-in-ISOBMFF (fMP4) muxer for native browser MSE audio.
-//!
-//! Packs decoded stereo `f32` PCM into RFC 9639 verbatim 16-bit FLAC frames wrapped in
-//! standard `fLaC` / `dfLa` ISO BMFF init and `moof` / `mdat` media segments so MSE
-//! `<video>` owns A/V sync, 24p video cadence, and the OS audio hardware ring buffer.
+//! FLAC in fragmented MP4 for browser MSE audio.
 
 pub(crate) const FLAC_MIN_BLOCK_SAMPLES: usize = 16;
 const FLAC_MAX_FRAME_SAMPLES: usize = 4096;
 
-fn wrap_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
-    let total = (8 + payload.len()) as u32;
-    let mut out = Vec::with_capacity(8 + payload.len());
-    out.extend_from_slice(&total.to_be_bytes());
-    out.extend_from_slice(fourcc);
-    out.extend_from_slice(payload);
-    out
-}
+use crate::mse::wrap_box;
 
 /// CRC-8 with generator polynomial `0x07` (x^8 + x^2 + x + 1) per RFC 9639 §9.1.8.
 fn flac_crc8(data: &[u8]) -> u8 {
@@ -32,7 +21,6 @@ fn flac_crc8(data: &[u8]) -> u8 {
     crc
 }
 
-/// Precomputed 256-entry CRC-16 lookup table for polynomial `0x8005` (RFC 9639 §9.3).
 const FLAC_CRC16_TABLE: [u16; 256] = {
     let mut table = [0u16; 256];
     let mut i = 0usize;
@@ -184,8 +172,6 @@ fn sample_rate_code(sample_rate: u32) -> (u8, Option<u16>) {
     }
 }
 
-/// Builds an ISO BMFF init segment (`ftyp` + `moov`) for `audio/mp4; codecs="flac"`
-/// with timescale equal to `sample_rate` for sample-exact media timestamps.
 pub(crate) fn build_flac_fmp4_init(sample_rate: u32, channels: u16, bits_per_sample: u16) -> Vec<u8> {
     let rate = sample_rate.clamp(8_000, 655_350);
     let ch = channels.clamp(1, 8);
@@ -341,7 +327,6 @@ fn encode_single_flac_frame_16bit_stereo_into(
     out.resize(l_start + n * 2, 0);
     f32_to_i16be(&left[..n], &mut out[l_start..l_start + n * 2]);
 
-    // Subframe 1 (Right): VERBATIM, big-endian signed 16-bit PCM.
     out.push(0x02);
     let r_start = out.len();
     out.resize(r_start + n * 2, 0);
@@ -355,10 +340,6 @@ fn encode_single_flac_frame_16bit_stereo_into(
     );
 }
 
-/// Encodes stereo planar `f32` samples into one or more lossless FLAC frames and writes a single
-/// fMP4 `moof` + `mdat` media segment directly into `out` (1 buffer, zero intermediate allocs).
-///
-/// Requires at least `FLAC_MIN_BLOCK_SAMPLES` (16) samples.
 pub(crate) fn build_flac_fmp4_segment_into(
     seq: u32,
     base_decode_sample: u64,
@@ -373,7 +354,6 @@ pub(crate) fn build_flac_fmp4_segment_into(
     }
     let (sr_code, sr_extra) = sample_rate_code(sample_rate);
 
-    // Pass 1 (integer-only, 0 allocs): exact frame count and mdat payload length.
     let mut sample_count = 0usize;
     let mut payload_bytes = 0usize;
     let mut off = 0usize;
@@ -421,7 +401,6 @@ pub(crate) fn build_flac_fmp4_segment_into(
     out.extend_from_slice(&(sample_count as u32).to_be_bytes());
     out.extend_from_slice(&data_offset.to_be_bytes());
 
-    // Pass 2: write exact (duration, frame_size) entries into `trun`.
     off = 0;
     while off < total {
         let take = next_flac_frame_samples(total - off);
@@ -431,7 +410,6 @@ pub(crate) fn build_flac_fmp4_segment_into(
         off += take;
     }
 
-    // Pass 3: write `mdat` header and encode FLAC frames directly into `out`.
     out.extend_from_slice(&mdat_size.to_be_bytes());
     out.extend_from_slice(b"mdat");
     off = 0;
@@ -454,10 +432,6 @@ pub(crate) fn build_flac_fmp4_segment_into(
     Some((start_secs, end_secs, total as u32))
 }
 
-/// Encodes stereo planar `f32` samples into one or more lossless FLAC frames and wraps them
-/// into a single fMP4 `moof` + `mdat` media segment starting at `base_decode_sample`.
-///
-/// Requires at least `FLAC_MIN_BLOCK_SAMPLES` (16) samples.
 #[cfg(test)]
 pub(crate) fn build_flac_fmp4_segment(
     seq: u32,
@@ -526,7 +500,6 @@ mod tests {
             seg[moof_len + 3],
         ]) as usize;
         assert_eq!(moof_len + mdat_len, seg.len());
-        // First FLAC frame inside mdat starts with 0xFF 0xF9 sync.
         assert_eq!(&seg[moof_len + 8..moof_len + 10], &[0xFF, 0xF9]);
     }
 
@@ -552,7 +525,6 @@ mod tests {
             assert_eq!(flac_crc16(slice), ref_crc16(slice));
         }
 
-        // Verify f32 -> i16be edge cases: extremes, clamping, NaN -> 0, ties-to-even.
         let samples = [-2.0f32, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
         let mut out_be = vec![0u8; samples.len() * 2];
         f32_to_i16be_scalar(&samples, &mut out_be);
@@ -562,7 +534,6 @@ mod tests {
             .collect();
         assert_eq!(decoded, vec![-32767, -32767, -16384, 0, 16384, 32767, 32767, 0, 32767, -32767]);
 
-        // Single pooled buffer reuse across 500 ms (24,000 samples @ 48 kHz = 6 FLAC frames).
         let left: Vec<f32> = (0..24_000).map(|i| (i as f32 * 0.01).sin() * 0.8).collect();
         let right: Vec<f32> = (0..24_000).map(|i| (i as f32 * 0.01).cos() * 0.8).collect();
         let mut pool = Vec::with_capacity(128 * 1024);
@@ -573,7 +544,6 @@ mod tests {
         assert!((e0 - 0.5).abs() < 1e-9);
         assert_eq!(pool.as_ptr(), orig_ptr, "must encode into pooled Vec without reallocating");
 
-        // Verify every frame inside `mdat` matches `trun` size and has a valid CRC-16.
         let moof_len = u32::from_be_bytes(pool[0..4].try_into().unwrap()) as usize;
         let trun_pos = pool[..moof_len].windows(4).position(|w| w == b"trun").unwrap();
         let frame_count = u32::from_be_bytes(pool[trun_pos + 8..trun_pos + 12].try_into().unwrap()) as usize;

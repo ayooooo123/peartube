@@ -1,0 +1,692 @@
+{
+  "version": 1,
+  "enums": {
+    "debridProviders": [
+      { "id": "realdebrid", "label": "Real-Debrid" },
+      { "id": "torbox", "label": "TorBox" },
+      { "id": "alldebrid", "label": "AllDebrid" },
+      { "id": "premiumize", "label": "Premiumize" },
+      { "id": "debridlink", "label": "Debrid-Link" },
+      { "id": "torrin", "label": "Torrin" }
+    ],
+    "indexerTypes": [
+      {
+        "id": "stremio",
+        "label": "Stremio",
+        "swiftLabel": "Stremio Addon",
+        "placeholder": "https://torrentio.strem.fun/manifest.json",
+        "swiftPlaceholder": "https://torrentio.strem.fun/...",
+        "needsApiKey": false
+      },
+      {
+        "id": "torznab",
+        "label": "Torznab",
+        "placeholder": "http://192.168.1.10:9696/1/api",
+        "swiftPlaceholder": "http://prowlarr:9696/1/api",
+        "needsApiKey": true
+      },
+      {
+        "id": "newznab",
+        "label": "Newznab",
+        "placeholder": "https://api.nzbgeek.info/api",
+        "needsApiKey": true
+      },
+      {
+        "id": "zilean",
+        "label": "Zilean",
+        "placeholder": "https://zilean.example.com",
+        "needsApiKey": false
+      },
+      {
+        "id": "nyaa",
+        "label": "Nyaa",
+        "placeholder": "https://nyaa.si",
+        "needsApiKey": false
+      }
+    ],
+    "usenetBridgeTypes": [
+      { "id": "nzbdav", "label": "NZBDav" },
+      { "id": "altmount", "label": "AltMount" },
+      { "id": "sabnzbd", "label": "SABnzbd" }
+    ],
+    "maxResolutions": ["2160p", "1080p", "720p", "480p"]
+  },
+  "types": [
+    {
+      "id": "DebridProviderConfig",
+      "names": { "kt": "ExternalDebridConfig", "swift": "DebridProviderConfig", "rs": "DebridProviderView" },
+      "kt": {
+        "displayName": "name.ifBlank { extDebridLabel(type) }",
+        "patch": {
+          "secret": { "key": "apiKey", "clearKey": "clearKey", "param": "apiKey", "clearParam": "clearKey", "hasField": "hasApiKey" }
+        }
+      },
+      "swift": {
+        "mode": "custom",
+        "conformances": ["Identifiable", "Decodable", "Hashable"],
+        "computed": ["var kindLabel: String { DebridProviderKind(rawValue: type.lowercased())?.label ?? type }"],
+        "payload": { "secret": { "key": "apiKey", "param": "apiKeyOverride", "hasField": "hasApiKey" } }
+      },
+      "fields": [
+        { "wire": "id", "type": "string", "default": "", "kt": { "patchOmitBlank": true }, "swift": { "uuidDefault": true } },
+        { "wire": "type", "type": "string", "default": "", "kt": { "required": true, "lower": true, "patchLower": true }, "swift": { "required": true }, "rs": { "name": "provider_type" } },
+        { "wire": "name", "type": "string", "default": "", "kt": { "patchOmitBlank": true, "patchTrim": true }, "swift": { "initFallback": "DebridProviderKind(rawValue: type)?.label ?? type", "decodeFallback": "type" } },
+        { "wire": "enabled", "type": "bool", "default": { "kt": true, "swift": true, "rs": false } },
+        { "wire": "priority", "type": "int", "default": 0 },
+        { "wire": "baseUrl", "type": "string", "default": "", "kt": { "patchOmitBlank": true, "patchTrim": true } },
+        { "wire": "autoClearQueue", "type": "bool", "default": false },
+        { "wire": "hasApiKey", "type": "bool", "default": false, "kt": { "patchSkip": true }, "swift": { "payloadSkip": true } },
+        { "wire": "apiKeyPreview", "type": "string", "default": "", "kt": { "patchSkip": true }, "swift": { "payloadSkip": true } }
+      ]
+    },
+    {
+      "id": "IndexerConfig",
+      "names": { "kt": "ExternalIndexerConfig", "swift": "IndexerConfig", "rs": "IndexerView" },
+      "kt": {
+        "displayName": "name.ifBlank { extIndexerLabel(type) }",
+        "patch": {
+          "secret": { "key": "apiKey", "clearKey": "clearKey", "param": "apiKey", "clearParam": "clearKey", "hasField": "hasApiKey" }
+        }
+      },
+      "swift": {
+        "mode": "custom",
+        "conformances": ["Identifiable", "Decodable", "Hashable"],
+        "computed": ["var kindLabel: String { IndexerKind(rawValue: type.lowercased())?.label ?? type }"],
+        "payload": { "secret": { "key": "apiKey", "param": "apiKeyOverride", "hasField": "hasApiKey" } }
+      },
+      "fields": [
+        { "wire": "id", "type": "string", "default": "", "kt": { "patchOmitBlank": true }, "swift": { "uuidDefault": true } },
+        { "wire": "type", "type": "string", "default": "", "kt": { "required": true, "lower": true, "patchLower": true }, "swift": { "required": true }, "rs": { "name": "indexer_type" } },
+        { "wire": "preset", "type": "string", "default": "", "kt": { "lower": true, "patchOmitBlank": true, "patchLower": true } },
+        { "wire": "name", "type": "string", "default": "", "kt": { "patchOmitBlank": true, "patchTrim": true }, "swift": { "initFallback": "IndexerKind(rawValue: type)?.label ?? type", "decodeFallback": "type" } },
+        { "wire": "enabled", "type": "bool", "default": { "kt": true, "swift": true, "rs": false } },
+        { "wire": "priority", "type": "int", "default": 0 },
+        { "wire": "url", "type": "string", "default": "", "kt": { "patchOmitBlank": true, "patchTrim": true } },
+        { "wire": "categories", "type": "string", "default": "", "kt": { "patchOmitBlank": true, "patchTrim": true } },
+        { "wire": "hasApiKey", "type": "bool", "default": false, "kt": { "patchSkip": true }, "swift": { "payloadSkip": true } },
+        { "wire": "apiKeyPreview", "type": "string", "default": "", "kt": { "patchSkip": true }, "swift": { "payloadSkip": true } }
+      ]
+    },
+    {
+      "id": "UsenetServerConfig",
+      "names": { "kt": "ExternalUsenetServerConfig", "swift": "UsenetServerConfig", "rs": "UsenetServerView" },
+      "kt": {
+        "displayName": "name.ifBlank { host }",
+        "patch": {
+          "secret": { "key": "password", "clearKey": "clearPassword", "param": "password", "clearParam": "clearPassword", "hasField": "hasPassword", "trim": false }
+        }
+      },
+      "swift": {
+        "mode": "custom",
+        "conformances": ["Identifiable", "Decodable", "Hashable"],
+        "payload": { "secret": { "key": "password", "param": "passwordOverride", "hasField": "hasPassword" } }
+      },
+      "fields": [
+        { "wire": "id", "type": "string", "default": "", "kt": { "patchOmitBlank": true }, "swift": { "uuidDefault": true } },
+        { "wire": "name", "type": "string", "default": "", "kt": { "patchOmitBlank": true, "patchTrim": true }, "swift": { "initFallback": "host", "decodeFallback": "host" } },
+        { "wire": "enabled", "type": "bool", "default": { "kt": true, "swift": true, "rs": false } },
+        { "wire": "host", "type": "string", "default": "", "kt": { "patchTrim": true } },
+        { "wire": "port", "type": "u16", "default": { "kt": 563, "swift": 563, "rs": 0 }, "kt": { "fromExpr": "json.optInt(\"port\", if (json.optBoolean(\"tls\", true)) 563 else 119)" }, "swift": { "decodeExpr": "c.int(.port, _tls ? 563 : 119)" } },
+        { "wire": "tls", "type": "bool", "default": { "kt": true, "swift": true, "rs": false }, "swift": { "decodeVar": "_tls" } },
+        { "wire": "username", "type": "string", "default": "", "kt": { "patchOmitBlank": true, "patchTrim": true } },
+        { "wire": "connections", "type": "u32", "default": { "kt": 4, "swift": 4, "rs": 0 }, "kt": { "clamp": [1, 32], "patchClamp": [1, 32] } },
+        { "wire": "hasPassword", "type": "bool", "default": false, "kt": { "patchSkip": true }, "swift": { "payloadSkip": true } }
+      ]
+    },
+    {
+      "id": "UsenetBridgeConfig",
+      "names": { "kt": "ExternalUsenetBridgeConfig", "swift": "UsenetBridgeConfig", "rs": "UsenetBridgeView" },
+      "kt": {
+        "nullableJson": true,
+        "patch": {
+          "secret": { "key": "apiKey", "clearKey": "clearKey", "param": "apiKey", "clearParam": "clearKey", "hasField": "hasApiKey" }
+        }
+      },
+      "swift": {
+        "mode": "flex",
+        "conformances": ["Decodable", "Hashable", "DefaultInitializable"],
+        "payload": { "secret": { "key": "apiKey", "param": "apiKeyOverride", "hasField": "hasApiKey" } }
+      },
+      "fields": [
+        { "wire": "enabled", "type": "bool", "default": false },
+        { "wire": "type", "type": "string", "default": { "kt": "nzbdav", "swift": "nzbdav", "rs": "" }, "kt": { "lower": true, "blankFallback": "nzbdav", "patchLower": true, "patchBlankFallback": "nzbdav" }, "swift": { "flex": "DNzbdav" }, "rs": { "name": "bridge_type" } },
+        { "wire": "url", "type": "string", "default": "", "kt": { "patchTrim": true } },
+        { "wire": "hasApiKey", "type": "bool", "default": false, "kt": { "patchSkip": true }, "swift": { "payloadSkip": true } },
+        { "wire": "apiKeyPreview", "type": "string", "default": "", "kt": { "patchSkip": true }, "swift": { "payloadSkip": true }, "rs": { "allowDeadCode": true } }
+      ]
+    },
+    {
+      "id": "UsenetConfig",
+      "names": { "kt": "ExternalUsenetConfig", "swift": "UsenetConfig", "rs": "UsenetConfigView" },
+      "kt": { "nullableJson": true },
+      "swift": { "mode": "flex", "conformances": ["Decodable", "Hashable", "DefaultInitializable"] },
+      "fields": [
+        { "wire": "servers", "type": "[UsenetServerConfig]", "default": [] },
+        { "wire": "bridge", "type": "UsenetBridgeConfig", "default": {} }
+      ]
+    },
+    {
+      "id": "TorrentConfig",
+      "names": { "kt": "ExternalTorrentConfig", "swift": "TorrentEngineConfig", "rs": "TorrentConfigView" },
+      "kt": { "nullableJson": true, "clamped": true, "patch": { "useClamped": true } },
+      "swift": {
+        "mode": "flex",
+        "conformances": ["Decodable", "Hashable", "DefaultInitializable"],
+        "payload": {}
+      },
+      "rs": { "derives": ["PartialEq"] },
+      "fields": [
+        { "wire": "enabled", "type": "bool", "default": true },
+        { "wire": "engineUrl", "type": "string", "default": "", "kt": { "clampTrim": true } },
+        { "wire": "cacheMaxMb", "type": "u32", "default": { "kt": 512, "swift": 512, "rs": 2048 }, "kt": { "clamp": [64, 32768] }, "swift": { "flex": "D512" } },
+        { "wire": "maxConnections", "type": "u32", "default": 64, "kt": { "clamp": [8, 256] }, "swift": { "flex": "D64" } },
+        { "wire": "seedingEnabled", "type": "bool", "default": false },
+        { "wire": "maxUploadKbps", "type": "u32", "default": 0, "kt": { "clamp": [0, 1000000] } },
+        { "wire": "seedRatioLimit", "type": "f64", "default": 1.0, "kt": { "finite": true, "clamp": [0.0, 100.0] }, "swift": { "flex": "DOneD" } },
+        { "wire": "dhtEnabled", "type": "bool", "default": true }
+      ]
+    },
+    {
+      "id": "HomeRelayConfig",
+      "names": { "kt": "ExternalHomeRelayConfig", "swift": "HomeRelayConfig", "rs": "HomeRelayConfigView" },
+      "kt": {
+        "nullableJson": true,
+        "patch": {
+          "secret": { "key": "apiToken", "clearKey": "clearToken", "param": "apiToken", "clearParam": "clearToken", "hasField": "hasApiToken" }
+        }
+      },
+      "swift": {
+        "mode": "flex",
+        "conformances": ["Decodable", "Hashable", "DefaultInitializable"],
+        "payload": { "secret": { "key": "apiToken", "param": "apiTokenOverride", "hasField": "hasApiToken" } }
+      },
+      "fields": [
+        { "wire": "enabled", "type": "bool", "default": false },
+        { "wire": "url", "type": "string", "default": "", "kt": { "patchTrim": true } },
+        { "wire": "hasApiToken", "type": "bool", "default": false, "kt": { "patchSkip": true }, "swift": { "payloadSkip": true } },
+        { "wire": "apiTokenPreview", "type": "string", "default": "", "kt": { "patchSkip": true }, "swift": { "payloadSkip": true } }
+      ]
+    },
+    {
+      "id": "RankingConfig",
+      "names": { "kt": "ExternalRankingConfig", "swift": "ExternalRankingConfig", "rs": "RankingConfigView" },
+      "kt": { "nullableJson": true, "patch": {} },
+      "swift": {
+        "mode": "flex",
+        "conformances": ["Decodable", "Hashable", "DefaultInitializable"],
+        "payload": {}
+      },
+      "fields": [
+        { "wire": "maxResolution", "type": "string", "default": "2160p", "kt": { "blankFallback": "2160p", "patchBlankFallback": "2160p" }, "swift": { "flex": "D2160p" } },
+        { "wire": "preferCached", "type": "bool", "default": true },
+        { "wire": "preferHdr", "type": "bool", "default": true },
+        { "wire": "preferRemux", "type": "bool", "default": false, "rs": { "allowDeadCode": true } },
+        { "wire": "maxSizeGb", "type": "f64", "default": 0.0, "kt": { "finite": true }, "rs": { "allowDeadCode": true } },
+        { "wire": "minSizeMb", "type": "f64", "default": 0.0, "kt": { "finite": true }, "rs": { "allowDeadCode": true } },
+        { "wire": "excludeCam", "type": "bool", "default": true },
+        { "wire": "exclude3d", "type": "bool", "default": true, "rs": { "name": "exclude_3d", "allowDeadCode": true } },
+        { "wire": "preferredTerms", "type": "[string]", "default": [], "rs": { "allowDeadCode": true } },
+        { "wire": "excludedTerms", "type": "[string]", "default": [], "rs": { "allowDeadCode": true } }
+      ]
+    },
+    {
+      "id": "TorrentCapability",
+      "names": { "kt": "ExternalTorrentCapability", "swift": "TorrentCapability", "rs": "TorrentStatusView" },
+      "kt": { "nullableJson": true },
+      "swift": { "mode": "custom", "conformances": ["Decodable", "Hashable", "DefaultInitializable"], "emptyInit": true },
+      "rs": { "derives": ["PartialEq", "Eq"] },
+      "fields": [
+        { "wire": "available", "type": "bool", "default": false, "swift": { "decodeVar": "_avail" } },
+        { "wire": "mode", "type": "string", "default": { "kt": "", "swift": "disabled", "rs": "" }, "kt": { "fromExpr": "extCleanString(json, \"mode\").ifBlank { if (json.optBoolean(\"enabled\", false)) \"embedded\" else \"disabled\" }" }, "swift": { "decodeExpr": "c.str(.mode, _avail ? \"embedded\" : \"disabled\")" } },
+        { "wire": "enabled", "type": "bool", "default": false, "rs": { "allowDeadCode": true } },
+        { "wire": "engineUrl", "type": "string", "default": "", "rs": { "allowDeadCode": true } },
+        { "wire": "activeTorrents", "type": "u64", "default": 0, "kt": { "type": "Int", "min": 0 }, "swift": { "type": "Int" } },
+        { "wire": "cacheBytes", "type": "u64", "default": 0, "kt": { "min": 0 }, "swift": { "type": "Double" } },
+        { "wire": "cacheMaxBytes", "type": "u64", "default": 0, "kt": { "min": 0 }, "swift": { "type": "Double" } },
+        { "wire": "seedingEnabled", "type": "bool", "default": false }
+      ]
+    },
+    {
+      "id": "ExternalCapabilities",
+      "names": { "kt": "ExternalCapabilities", "swift": "ExternalCapabilities", "rs": "ExternalCapabilities" },
+      "kt": { "nullableJson": true },
+      "swift": { "mode": "custom", "conformances": ["Decodable", "Hashable", "DefaultInitializable"], "emptyInit": true },
+      "fields": [
+        { "wire": "debridCount", "type": "usize", "default": 0 },
+        { "wire": "indexerCount", "type": "usize", "default": 0 },
+        { "wire": "usenetReady", "type": "bool", "default": false },
+        { "wire": "torrent", "type": "TorrentCapability", "default": {}, "kt": { "fromVar": "_torrentCap" }, "swift": { "decodeVar": "_tv" } },
+        { "wire": "torrentAvailable", "type": "bool", "default": false, "kt": { "fromExpr": "if (json.has(\"torrentAvailable\") && !json.isNull(\"torrentAvailable\")) json.optBoolean(\"torrentAvailable\", _torrentCap.available) else _torrentCap.available" }, "swift": { "initOpt": "torrent.available", "decodeExpr": "c.bool(.torrentAvailable, _tv.available)" } },
+        { "wire": "torrentMode", "type": "string", "default": { "kt": "", "swift": "disabled", "rs": "" }, "kt": { "fromExpr": "extCleanString(json, \"torrentMode\").ifBlank { _torrentCap.mode }" }, "swift": { "initOpt": "torrent.mode", "decodeExpr": "c.str(.torrentMode, _tv.mode)" } },
+        { "wire": "p2pMagnetIndex", "type": "bool", "default": false },
+        { "wire": "homeRelayConfigured", "type": "bool", "default": false },
+        { "wire": "ready", "type": "bool", "default": false }
+      ]
+    },
+    {
+      "id": "ExternalConfig",
+      "names": { "kt": "ExternalStreamingConfig", "swift": "ExternalStreamingConfig", "rs": "ExternalConfig" },
+      "swift": { "mode": "flex", "conformances": ["Decodable", "Hashable"] },
+      "fields": [
+        { "wire": "version", "type": "u32", "default": { "kt": 1, "swift": 1, "rs": 0 }, "swift": { "flex": "DOne" }, "rs": { "allowDeadCode": true } },
+        { "wire": "allowExternalOverClearnet", "type": "bool", "default": false },
+        { "wire": "shareMagnetIndex", "type": "bool", "default": true },
+        { "wire": "hasTmdbApiKey", "type": "bool", "default": false, "rs": { "allowDeadCode": true } },
+        { "wire": "tmdbApiKeyPreview", "type": "string", "default": "", "rs": { "allowDeadCode": true } },
+        { "wire": "debrid", "type": "[DebridProviderConfig]", "default": [] },
+        { "wire": "indexers", "type": "[IndexerConfig]", "default": [] },
+        { "wire": "usenet", "type": "UsenetConfig", "default": {} },
+        { "wire": "torrent", "type": "TorrentConfig", "default": {} },
+        { "wire": "homeRelay", "type": "HomeRelayConfig", "default": {} },
+        { "wire": "ranking", "type": "RankingConfig", "default": {} },
+        { "wire": "updatedAt", "type": "u64", "default": 0, "kt": { "min": 0 }, "swift": { "type": "Double", "flex": "DZeroD" }, "rs": { "allowDeadCode": true } },
+        { "wire": "capabilities", "type": "ExternalCapabilities", "default": {} }
+      ]
+    },
+    {
+      "id": "ExternalTestResult",
+      "names": { "kt": "ExternalTestResult", "swift": "ExternalTestResult", "rs": "ExternalTestResult" },
+      "swift": { "mode": "custom", "conformances": ["Decodable", "Hashable"], "extraCodingKeys": ["error", "message"] },
+      "fields": [
+        { "wire": "ok", "type": "bool", "default": false, "kt": { "required": true, "fromVar": "_ok", "fromExpr": "json.optBoolean(\"ok\", true)" }, "swift": { "required": true } },
+        { "wire": "detail", "type": "string", "default": "", "kt": { "fromExpr": "extCleanString(json, \"detail\").ifBlank { extCleanString(json, \"message\") }.ifBlank { extCleanString(json, \"error\") }.ifBlank { if (_ok) \"Connection succeeded\" else \"Connection failed\" }" }, "swift": { "required": true, "decodeExpr": "c.optStr(.detail) ?? c.optStr(.message) ?? c.str(.error)" } }
+      ]
+    },
+    {
+      "id": "ExternalScorePart",
+      "names": { "kt": "ExternalScorePart" },
+      "fields": [
+        { "wire": "label", "type": "string", "default": "", "kt": { "required": true } },
+        { "wire": "points", "type": "int", "default": 0, "kt": { "required": true } }
+      ]
+    },
+    {
+      "id": "ExternalIndexerError",
+      "names": { "kt": "ExternalIndexerError", "swift": "ExternalIndexerError", "rs": "IndexerSearchError" },
+      "swift": {
+        "mode": "custom",
+        "conformances": ["Identifiable", "Decodable", "Hashable"],
+        "extraCodingKeys": ["name", "error"],
+        "computed": ["var id: String { \"\\(indexer)|\\(type)|\\(message)\" }"],
+        "singleStringFallback": { "indexer": "\"Indexer\"", "type": "\"\"", "message": "plain" }
+      },
+      "fields": [
+        { "wire": "indexer", "type": "string", "default": "", "kt": { "fallbackKeys": ["name", "source"] }, "swift": { "decodeExpr": "c.optStr(.indexer) ?? c.optStr(.name) ?? \"Indexer\"" } },
+        { "wire": "type", "type": "string", "default": "", "targets": ["swift", "rs"], "rs": { "name": "indexer_type", "allowDeadCode": true } },
+        { "wire": "error", "type": "string", "default": "", "kt": { "name": "message", "fallbackKeys": ["message"] }, "swift": { "name": "message", "codingKey": "message", "decodeExpr": "c.optStr(.error) ?? c.str(.message)" } }
+      ]
+    },
+    {
+      "id": "ExternalCandidate",
+      "names": { "kt": "ExternalCandidate", "swift": "ExternalStreamCandidate", "rs": "ExternalCandidate" },
+      "kt": {
+        "fromPreamble": [
+          "val parsed = json.optJSONObject(\"parsed\")",
+          "val mergedCached = (extStringList(json.optJSONArray(\"cachedProviders\")) + extStringList(json.optJSONArray(\"cachedBy\"))).distinct()",
+          "val resolvedRejected = json.optBoolean(\"rejected\", false)",
+          "val resolvedResolution = extCleanString(json, \"resolution\").ifBlank { extCleanString(parsed, \"resolution\") }"
+        ],
+        "computed": [
+          "val displayTitle: String get() = title.ifBlank { filename }.ifBlank { \"Release\" }",
+          "val isP2pMagnet: Boolean get() = sourceKind.equals(\"p2p-magnet\", ignoreCase = true) || indexers.any { it.equals(\"PearTube P2P\", ignoreCase = true) }"
+        ]
+      },
+      "swift": {
+        "mode": "custom",
+        "conformances": ["Identifiable", "Decodable", "Hashable"],
+        "decodePreamble": [
+          "let _rawTitle = c.str(.title)",
+          "let _rawId = c.flexStr(.id) ?? \"\"",
+          "let _rej = c.bool(.rejected)"
+        ]
+      },
+      "fields": [
+        { "wire": "id", "type": "string", "default": "", "kt": { "required": true }, "swift": { "decodeExpr": "_rawId.isEmpty ? _rawTitle : _rawId" } },
+        { "wire": "title", "type": "string", "default": "", "kt": { "required": true }, "swift": { "decodeExpr": "_rawTitle.isEmpty ? \"Release\" : _rawTitle" } },
+        { "wire": "filename", "type": "string", "default": "", "rs": { "allowDeadCode": true } },
+        { "wire": "kind", "type": "string", "default": { "kt": "magnet", "swift": "magnet", "rs": "" }, "kt": { "lower": true, "blankFallback": "magnet" } },
+        { "wire": "infoHash", "type": "string", "default": "" },
+        { "wire": "fileIdx", "type": "u32?", "default": null, "kt": { "fromExpr": "extOptInt(json, \"fileIdx\")?.takeIf { it >= 0 }" }, "rs": { "deserializer": "deserialize_optional_file_idx" } },
+        { "wire": "sizeBytes", "type": "u64", "default": 0, "kt": { "min": 0 }, "swift": { "type": "Double" } },
+        { "wire": "seeders", "type": "u64", "default": 0, "kt": { "type": "Int", "min": 0 }, "swift": { "type": "Int" } },
+        { "wire": "relays", "type": "u32", "default": 0, "kt": { "min": 0 } },
+        { "wire": "sourceKind", "type": "string", "default": "" },
+        { "wire": "providerType", "type": "string", "default": "" },
+        { "wire": "playable", "type": "bool", "default": { "kt": true, "swift": true, "rs": null }, "kt": { "fromExpr": "if (json.has(\"playable\") && !json.isNull(\"playable\")) json.optBoolean(\"playable\", !resolvedRejected) else !resolvedRejected" }, "swift": { "initOpt": "!rejected", "decodeExpr": "c.bool(.playable, !_rej)" }, "rs": { "type": "bool?" } },
+        { "wire": "cached", "type": "bool", "default": false },
+        { "wire": "cachedProviders", "type": "[string]", "default": [], "kt": { "fromExpr": "mergedCached" } },
+        { "wire": "cachedBy", "type": "[string]", "default": [], "targets": ["kt"], "kt": { "fromExpr": "mergedCached" } },
+        { "wire": "providerHint", "type": "string", "default": "", "targets": ["swift"] },
+        { "wire": "indexers", "type": "[string]", "default": [] },
+        { "wire": "trackers", "type": "[string]", "default": [] },
+        { "wire": "badges", "type": "[string]", "default": [], "kt": { "fromExpr": "extStringList(json.optJSONArray(\"badges\")).ifEmpty { extStringList(parsed?.optJSONArray(\"badges\")) }" } },
+        { "wire": "score", "type": "i64", "default": 0, "kt": { "type": "Int" }, "swift": { "type": "Double" }, "rs": { "allowDeadCode": true } },
+        { "wire": "rejected", "type": "bool", "default": false, "kt": { "fromExpr": "resolvedRejected" }, "swift": { "decodeExpr": "_rej" } },
+        { "wire": "rejectedReason", "type": "string", "default": "" },
+        { "wire": "scoreBreakdown", "type": "[ExternalScorePart]", "default": [], "targets": ["kt"] },
+        { "wire": "resolution", "type": "string", "default": "", "kt": { "fromExpr": "resolvedResolution" } },
+        { "wire": "quality", "type": "string", "default": "", "kt": { "fromExpr": "extCleanString(json, \"quality\").ifBlank { resolvedResolution }" } },
+        { "wire": "imdbId", "type": "string", "default": "", "targets": ["rs"] },
+        { "wire": "hdr", "type": "string", "default": "", "targets": ["kt"], "kt": { "fromExpr": "extCleanString(parsed, \"hdr\")" } },
+        { "wire": "source", "type": "string", "default": "", "targets": ["kt"], "kt": { "fromExpr": "extCleanString(parsed, \"source\")" } },
+        { "wire": "codec", "type": "string", "default": "", "targets": ["kt"], "kt": { "fromExpr": "extCleanString(parsed, \"codec\")" } },
+        { "wire": "audio", "type": "string", "default": "", "targets": ["kt"], "kt": { "fromExpr": "extCleanString(parsed, \"audio\")" } },
+        { "wire": "channels", "type": "string", "default": "", "targets": ["kt"], "kt": { "fromExpr": "extCleanString(parsed, \"channels\")" } }
+      ]
+    },
+    {
+      "id": "ExternalGlobalHit",
+      "names": { "kt": "ExternalGlobalHit", "swift": "ExternalGlobalHit", "rs": "ExternalGlobalMatch" },
+      "swift": {
+        "mode": "flex",
+        "conformances": ["Identifiable", "Decodable", "Hashable"],
+        "computed": ["var id: String { !key.isEmpty ? key : (!magnetUrl.isEmpty ? magnetUrl : \"\\(mediaID):\\(title)\") }"]
+      },
+      "fields": [
+        { "wire": "key", "type": "string", "default": "" },
+        { "wire": "id", "type": "string", "default": "", "swift": { "name": "mediaID" } },
+        { "wire": "title", "type": "string", "default": "" },
+        { "wire": "magnetUrl", "type": "string", "default": "" },
+        { "wire": "size", "type": "u64", "default": 0, "kt": { "min": 0 }, "swift": { "type": "Double", "flex": "DZeroD" } },
+        { "wire": "relays", "type": "u32", "default": { "kt": 1, "swift": 0, "rs": 0 }, "kt": { "min": 0 } },
+        { "wire": "source", "type": "string", "default": "", "targets": ["kt"], "kt": { "fallbackKeys": ["peer"] } }
+      ]
+    },
+    {
+      "id": "ExternalSearchCounts",
+      "names": { "kt": "ExternalSearchCounts", "swift": "ExternalSearchCounts", "rs": "ExternalSearchCounts" },
+      "kt": { "nullableJson": true },
+      "swift": { "mode": "flex", "conformances": ["Decodable", "Hashable"] },
+      "rs": { "derives": ["PartialEq", "Eq"] },
+      "fields": [
+        { "wire": "peartube", "type": "usize", "default": 0, "kt": { "min": 0 } },
+        { "wire": "p2pMagnets", "type": "usize", "default": 0, "kt": { "min": 0 } },
+        { "wire": "externalIndexers", "type": "usize", "default": 0, "kt": { "min": 0 } }
+      ]
+    },
+    {
+      "id": "ExternalPearTubeHit",
+      "names": { "swift": "ExternalMediaEntryPayload", "rs": "ExternalPearTubeHit" },
+      "swift": { "mode": "flex", "conformances": ["Decodable", "Hashable"] },
+      "rs": { "alias": "ExternalLibraryEntry" },
+      "fields": [
+        { "wire": "key", "type": "string", "default": "" },
+        { "wire": "id", "type": "string", "default": "", "swift": { "name": "mediaID" } },
+        { "wire": "title", "type": "string", "default": "" },
+        { "wire": "size", "type": "u64", "default": 0, "swift": { "type": "Double", "flex": "DZeroD" } },
+        { "wire": "sha256", "type": "string", "default": "" },
+        { "wire": "local", "type": "bool", "default": false },
+        { "wire": "cachedBytes", "type": "u64", "default": 0, "swift": { "type": "Double", "flex": "DZeroD" } },
+        { "wire": "private", "type": "bool", "default": false, "swift": { "name": "isPrivate" }, "rs": { "name": "is_private" } },
+        { "wire": "epoch", "type": "u64", "default": 0, "targets": ["rs"] },
+        { "wire": "locked", "type": "bool", "default": false },
+        { "wire": "streamUrl", "type": "string", "default": "" },
+        { "wire": "downloadUrl", "type": "string?", "default": { "swift": "", "rs": null }, "swift": { "type": "String" } },
+        { "wire": "magnetUrl", "type": "string", "default": "" },
+        { "wire": "source", "type": "string", "default": "" },
+        { "wire": "sourceKind", "type": "string", "default": "", "targets": ["rs"] },
+        { "wire": "relays", "type": "u32", "default": 0, "targets": ["rs"] },
+        { "wire": "season", "type": "u32?", "default": null },
+        { "wire": "episode", "type": "u32?", "default": null },
+        { "wire": "seriesKey", "type": "string", "default": "" },
+        { "wire": "baseTitle", "type": "string", "default": "" },
+        { "wire": "year", "type": "string?", "default": null },
+        { "wire": "music", "type": "MusicMeta?", "default": null, "targets": ["swift"], "swift": { "raw": true } }
+      ]
+    },
+    {
+      "id": "ExternalPearTubeHits",
+      "names": { "kt": "ExternalPearTubeHits", "swift": "ExternalPearTubeHits", "rs": "ExternalPearTubeMatches" },
+      "kt": {
+        "nullableJson": true,
+        "needsBaseUrl": true,
+        "computed": [
+          "val isEmpty: Boolean get() = library.isEmpty() && global.isEmpty()",
+          "val totalCount: Int get() = library.size + global.size"
+        ]
+      },
+      "swift": { "mode": "struct", "conformances": ["Hashable"] },
+      "fields": [
+        { "wire": "library", "type": "[Entry]", "default": [], "kt": { "fromExpr": "json.extMapObjArray(\"library\") { extParseSafeEntry(it, baseUrl) }" }, "rs": { "type": "[ExternalLibraryEntry]" } },
+        { "wire": "global", "type": "[ExternalGlobalHit]", "default": [] }
+      ]
+    },
+    {
+      "id": "ExternalSearchRequest",
+      "kind": "request",
+      "names": { "swift": "ExternalSearchRequest", "rs": "ExternalSearchRequest" },
+      "swift": { "mode": "struct", "conformances": ["Hashable"], "payload": { "omitEmpty": true, "order": ["type", "id", "imdbId", "title", "year", "season", "episode", "query"] } },
+      "fields": [
+        { "wire": "query", "type": "string?", "default": null },
+        { "wire": "id", "type": "string?", "default": null },
+        { "wire": "imdbId", "type": "string?", "default": null },
+        { "wire": "type", "type": "string?", "default": null, "rs": { "name": "media_type" } },
+        { "wire": "season", "type": "u32?", "default": null },
+        { "wire": "episode", "type": "u32?", "default": null },
+        { "wire": "title", "type": "string?", "default": null },
+        { "wire": "year", "type": "u32?", "default": null },
+        { "wire": "preferExternal", "type": "bool?", "default": null, "targets": ["rs"] },
+        { "wire": "candidateId", "type": "string?", "default": null, "targets": ["rs"] }
+      ]
+    },
+    {
+      "id": "ExternalSaveRequest",
+      "kind": "request",
+      "names": { "swift": "ExternalSaveRequest", "rs": "ExternalSaveRequest" },
+      "swift": { "mode": "struct", "conformances": ["Hashable"], "payload": { "omitEmpty": true } },
+      "fields": [
+        { "wire": "token", "type": "string?", "default": null },
+        { "wire": "streamToken", "type": "string?", "default": null },
+        { "wire": "candidateId", "type": "string?", "default": null },
+        { "wire": "id", "type": "string?", "default": null },
+        { "wire": "title", "type": "string?", "default": null },
+        { "wire": "year", "type": "u32?", "default": null },
+        { "wire": "season", "type": "u32?", "default": null, "targets": ["rs"] },
+        { "wire": "episode", "type": "u32?", "default": null, "targets": ["rs"] },
+        { "wire": "target", "type": "string?", "default": null }
+      ]
+    },
+    {
+      "id": "ExternalSearchResult",
+      "names": { "kt": "ExternalSearchResult", "swift": "ExternalSearchResult", "rs": "ExternalSearchResult" },
+      "kt": { "needsBaseUrl": true, "customFrom": "searchResult" },
+      "swift": { "mode": "customExt", "conformances": ["Hashable"] },
+      "fields": [
+        { "wire": "id", "type": "string", "default": "", "rs": { "allowDeadCode": true } },
+        { "wire": "imdbId", "type": "string", "default": "", "rs": { "allowDeadCode": true } },
+        { "wire": "type", "type": "string", "default": { "kt": "movie", "swift": "", "rs": "" }, "rs": { "name": "media_type", "allowDeadCode": true } },
+        { "wire": "season", "type": "u32?", "default": null, "rs": { "allowDeadCode": true } },
+        { "wire": "episode", "type": "u32?", "default": null, "rs": { "allowDeadCode": true } },
+        { "wire": "query", "type": "string", "default": "" },
+        { "wire": "peartube", "type": "ExternalPearTubeHits", "default": {} },
+        { "wire": "peartubeHits", "type": "[ExternalPearTubeHit]", "default": [], "targets": ["swift", "rs"], "swift": { "rawType": "[ExternalPearTubeHit]", "initOpt": "Self.synthesizeHits(from: peartube)" } },
+        { "wire": "candidates", "type": "[ExternalCandidate]", "default": [] },
+        { "wire": "counts", "type": "ExternalSearchCounts", "default": {}, "swift": { "initOpt": "Self.synthesizeCounts(peartube: peartube, hits: self.peartubeHits, candidates: candidates)" } },
+        { "wire": "errors", "type": "[ExternalIndexerError]", "default": [] },
+        { "wire": "warnings", "type": "[string]", "default": [] },
+        { "wire": "homeRelayConfigured", "type": "bool", "default": false }
+      ]
+    },
+    {
+      "id": "ExternalPlayResult",
+      "names": { "kt": "ExternalPlayResult", "swift": "ExternalPlayResult", "rs": "ExternalPlayResult" },
+      "kt": {
+        "needsBaseUrl": true,
+        "customFrom": "playResult",
+        "computed": [
+          "val isPearTube: Boolean get() = mode.equals(\"peartube\", ignoreCase = true) || kind.equals(\"peartube\", ignoreCase = true)",
+          "val isExternal: Boolean get() = !isPearTube && (mode.equals(\"external\", ignoreCase = true) || kind.equals(\"stream\", ignoreCase = true))",
+          "val playbackUrl: String get() = extDirectHttpUrlOrBlank(directUrl).ifBlank { streamUrl.trim() }"
+        ]
+      },
+      "swift": {
+        "mode": "customExt",
+        "conformances": ["Hashable"],
+        "computed": [
+          "var isPearTube: Bool { mode.lowercased() == \"peartube\" || kind.lowercased() == \"peartube\" }",
+          "var effectiveToken: String { token.isEmpty ? streamToken : token }",
+          "var effectiveCanSave: Bool { canSaveToPearTube || canSave }"
+        ]
+      },
+      "fields": [
+        { "wire": "mode", "type": "string", "default": "", "kt": { "required": true }, "swift": { "required": true } },
+        { "wire": "kind", "type": "string", "default": "", "swift": { "initOpt": "mode.lowercased() == \"peartube\" ? \"peartube\" : \"stream\"" } },
+        { "wire": "source", "type": "string", "default": "", "swift": { "required": true }, "rs": { "type": "string?", "allowDeadCode": true } },
+        { "wire": "entry", "type": "Entry?", "default": null, "swift": { "required": true }, "rs": { "type": "ExternalLibraryEntry?" } },
+        { "wire": "token", "type": "string", "default": "", "swift": { "required": true }, "rs": { "type": "string?" } },
+        { "wire": "streamToken", "type": "string", "default": "", "swift": { "initOpt": "token" }, "rs": { "type": "string?" } },
+        { "wire": "streamUrl", "type": "string", "default": "", "swift": { "required": true } },
+        { "wire": "directUrl", "type": "string", "default": "" },
+        { "wire": "filename", "type": "string", "default": "", "swift": { "required": true }, "rs": { "type": "string?" } },
+        { "wire": "sizeBytes", "type": "u64", "default": 0, "swift": { "type": "Double", "required": true } },
+        { "wire": "provider", "type": "string", "default": "", "swift": { "required": true }, "rs": { "type": "string?" } },
+        { "wire": "candidate", "type": "ExternalCandidate?", "default": null, "swift": { "required": true } },
+        { "wire": "candidates", "type": "[ExternalCandidate]", "default": [], "swift": { "required": true }, "rs": { "allowDeadCode": true } },
+        { "wire": "errors", "type": "[ExternalIndexerError]", "default": [], "swift": { "required": true }, "rs": { "allowDeadCode": true } },
+        { "wire": "canSaveToPearTube", "type": "bool", "default": false, "swift": { "required": true }, "rs": { "name": "can_save_to_peartube" } },
+        { "wire": "canSave", "type": "bool", "default": false, "swift": { "initOpt": "canSaveToPearTube" } },
+        { "wire": "cached", "type": "bool", "default": false },
+        { "wire": "homeRelayConfigured", "type": "bool", "default": false, "swift": { "required": true } }
+      ]
+    },
+    {
+      "id": "ExternalRefreshResult",
+      "names": { "kt": "ExternalRefreshResult" },
+      "kt": {
+        "needsBaseUrl": true,
+        "computed": ["val playbackUrl: String get() = extDirectHttpUrlOrBlank(directUrl).ifBlank { streamUrl.trim() }"]
+      },
+      "fields": [
+        { "wire": "ok", "type": "bool", "default": false },
+        { "wire": "refreshed", "type": "bool", "default": false },
+        { "wire": "token", "type": "string", "default": "" },
+        { "wire": "streamUrl", "type": "string", "default": "", "kt": { "resolveUrl": true } },
+        { "wire": "directUrl", "type": "string", "default": "", "kt": { "fromExpr": "extDirectHttpUrlOrBlank(extCleanString(json, \"directUrl\"))" } },
+        { "wire": "provider", "type": "string", "default": "" }
+      ]
+    },
+    {
+      "id": "ExternalSaveResult",
+      "names": { "kt": "ExternalSaveResult", "swift": "ExternalSaveResult", "rs": "ExternalSaveResult" },
+      "swift": { "mode": "flex", "conformances": ["Decodable", "Hashable"] },
+      "fields": [
+        { "wire": "target", "type": "string", "default": { "kt": "local", "swift": "local", "rs": "" }, "kt": { "blankFallback": "local" }, "swift": { "flex": "DLocal" } },
+        { "wire": "id", "type": "string", "default": "", "rs": { "allowDeadCode": true } },
+        { "wire": "title", "type": "string", "default": "" },
+        { "wire": "job", "type": "AcquireJob?", "default": null, "kt": { "fromExpr": "json.optJSONObject(\"job\")?.let(AcquireJob::from)" }, "swift": { "raw": true }, "rs": { "type": "json", "allowDeadCode": true } }
+      ]
+    },
+    {
+      "id": "CatalogBrowseItem",
+      "names": { "kt": "CatalogBrowseItem", "swift": "CatalogItem", "rs": "CatalogBrowseItem" },
+      "kt": {
+        "needsBaseUrl": true,
+        "computed": [
+          "val isSeries: Boolean get() = type.equals(\"series\", ignoreCase = true)",
+          "fun toCinemaDiscoverItem(): CinemaDiscoverItem = CinemaDiscoverItem(imdbId = imdbId, kind = if (isSeries) \"series\" else \"movie\", title = title, year = year?.toString().orEmpty(), rating = rating, runtime = runtime, genres = genres, description = description, posterUrl = poster, backdropUrl = backdrop, cast = emptyList())"
+        ]
+      },
+      "swift": {
+        "mode": "custom",
+        "conformances": ["Identifiable", "Decodable", "Hashable"],
+        "computed": [
+          "var isSeries: Bool { type.lowercased() == \"series\" }",
+          "var subtitleText: String { [year.map(String.init), rating.isEmpty ? nil : \"★ \\(rating)\", runtime.isEmpty ? nil : runtime].compactMap { $0 }.joined(separator: \" · \") }"
+        ]
+      },
+      "fields": [
+        { "wire": "imdbId", "type": "string", "default": "", "kt": { "required": true, "fromVar": "_imdbId" }, "swift": { "required": true, "decodeVar": "_tt" } },
+        { "wire": "id", "type": "string", "default": "", "kt": { "required": true, "fromExpr": "extCleanString(json, \"id\").ifBlank { if (_imdbId.isNotBlank()) \"imdb:$_imdbId\" else \"\" }" }, "swift": { "initFallback": "\"imdb:\\(imdbId)\"" }, "rs": { "allowDeadCode": true } },
+        { "wire": "type", "type": "string", "default": { "kt": "movie", "swift": "movie", "rs": "" }, "kt": { "lower": true, "blankFallback": "movie" }, "rs": { "name": "media_type" } },
+        { "wire": "title", "type": "string", "default": "", "kt": { "required": true, "fromExpr": "extCleanString(json, \"title\").ifBlank { _imdbId }" }, "swift": { "required": true, "decodeExpr": "c.str(.title, _tt)" } },
+        { "wire": "year", "type": "u32?", "default": null },
+        { "wire": "rating", "type": "string", "default": "", "swift": { "flexStr": true } },
+        { "wire": "runtime", "type": "string", "default": "", "rs": { "allowDeadCode": true } },
+        { "wire": "genres", "type": "[string]", "default": [], "rs": { "allowDeadCode": true } },
+        { "wire": "description", "type": "string", "default": "", "rs": { "allowDeadCode": true } },
+        { "wire": "poster", "type": "string", "default": "", "kt": { "resolveUrl": true } },
+        { "wire": "backdrop", "type": "string", "default": "", "kt": { "resolveUrl": true }, "rs": { "allowDeadCode": true } },
+        { "wire": "inLibrary", "type": "bool", "default": false },
+        { "wire": "savedLocally", "type": "bool", "default": false },
+        { "wire": "libraryCopies", "type": "usize", "default": 0, "kt": { "min": 0 }, "rs": { "allowDeadCode": true } }
+      ]
+    },
+    {
+      "id": "CatalogBrowseResult",
+      "names": { "kt": "CatalogBrowseResult", "swift": "CatalogBrowseResult", "rs": "CatalogBrowseResult" },
+      "kt": { "needsBaseUrl": true },
+      "swift": { "mode": "flex", "conformances": ["Decodable", "Hashable"] },
+      "fields": [
+        { "wire": "items", "type": "[CatalogBrowseItem]", "default": [] },
+        { "wire": "source", "type": "string", "default": "", "rs": { "allowDeadCode": true } },
+        { "wire": "note", "type": "string?", "default": null, "kt": { "fromExpr": "extCleanString(json, \"note\").takeIf { it.isNotEmpty() }" } },
+        { "wire": "error", "type": "string?", "default": null, "kt": { "fromExpr": "extCleanString(json, \"error\").takeIf { it.isNotEmpty() }" } },
+        { "wire": "provisional", "type": "bool", "default": false, "targets": ["kt", "swift"] }
+      ]
+    },
+    {
+      "id": "CatalogEpisode",
+      "names": { "kt": "CatalogEpisode", "swift": "CatalogEpisode", "rs": "CatalogEpisode" },
+      "kt": {
+        "needsBaseUrl": true,
+        "computed": ["val codeLabel: String get() = \"S%02dE%02d\".format(Locale.ROOT, season, episode)"]
+      },
+      "swift": {
+        "mode": "custom",
+        "conformances": ["Identifiable", "Decodable", "Hashable"],
+        "computed": ["var code: String { String(format: \"S%02dE%02d\", season, episode) }"]
+      },
+      "fields": [
+        { "wire": "id", "type": "string", "default": "", "kt": { "required": true }, "swift": { "required": true, "decodeExpr": "c.str(.id).isEmpty ? \"s\\(_s)e\\(_e)\" : c.str(.id)" }, "rs": { "allowDeadCode": true } },
+        { "wire": "season", "type": "u32", "default": { "kt": 1, "swift": 0, "rs": 0 }, "kt": { "required": true, "fromVar": "_season", "fromExpr": "json.optInt(\"season\", 1)" }, "swift": { "required": true, "decodeVar": "_s" } },
+        { "wire": "episode", "type": "u32", "default": { "kt": 1, "swift": 0, "rs": 0 }, "kt": { "required": true, "fromVar": "_episode", "fromExpr": "json.optInt(\"episode\", 1)" }, "swift": { "required": true, "decodeVar": "_e" } },
+        { "wire": "title", "type": "string", "default": "", "kt": { "required": true, "fromExpr": "extCleanString(json, \"title\").ifBlank { \"Episode $_episode\" }" }, "swift": { "required": true, "decodeExpr": "c.str(.title, \"Episode \\(_e)\")" } },
+        { "wire": "overview", "type": "string", "default": "" },
+        { "wire": "released", "type": "string", "default": "", "rs": { "allowDeadCode": true } },
+        { "wire": "thumbnail", "type": "string", "default": "", "kt": { "resolveUrl": true }, "rs": { "allowDeadCode": true } },
+        { "wire": "inLibrary", "type": "bool", "default": false },
+        { "wire": "rating", "type": "string", "default": "", "targets": ["kt"] }
+      ]
+    },
+    {
+      "id": "CatalogTitleDetail",
+      "names": { "kt": "CatalogTitleDetail", "swift": "CatalogTitleDetail", "rs": "CatalogTitleDetail" },
+      "kt": {
+        "needsBaseUrl": true,
+        "computed": ["val isSeries: Boolean get() = type.equals(\"series\", ignoreCase = true)"]
+      },
+      "swift": {
+        "mode": "custom",
+        "noMemberwiseInit": true,
+        "conformances": ["Identifiable", "Decodable", "Hashable"],
+        "computed": ["var isSeries: Bool { type.lowercased() == \"series\" || !episodes.isEmpty }"]
+      },
+      "fields": [
+        { "wire": "imdbId", "type": "string", "default": "", "kt": { "required": true, "fromVar": "_imdbId" }, "swift": { "decodeVar": "_tt" } },
+        { "wire": "id", "type": "string", "default": "", "kt": { "required": true, "fromExpr": "extCleanString(json, \"id\").ifBlank { if (_imdbId.isNotBlank()) \"imdb:$_imdbId\" else \"\" }" }, "swift": { "decodeExpr": "c.str(.id).isEmpty ? \"imdb:\\(_tt)\" : c.str(.id)" }, "rs": { "allowDeadCode": true } },
+        { "wire": "type", "type": "string", "default": { "kt": "movie", "swift": "movie", "rs": "" }, "kt": { "lower": true, "blankFallback": "movie" }, "rs": { "name": "media_type" } },
+        { "wire": "title", "type": "string", "default": "", "kt": { "required": true, "fromExpr": "extCleanString(json, \"title\").ifBlank { _imdbId }" }, "swift": { "decodeExpr": "c.str(.title, _tt)" } },
+        { "wire": "year", "type": "u32?", "default": null },
+        { "wire": "rating", "type": "string", "default": "", "swift": { "flexStr": true } },
+        { "wire": "runtime", "type": "string", "default": "" },
+        { "wire": "genres", "type": "[string]", "default": [] },
+        { "wire": "description", "type": "string", "default": "" },
+        { "wire": "cast", "type": "[string]", "default": [] },
+        { "wire": "director", "type": "[string]", "default": [], "rs": { "allowDeadCode": true } },
+        { "wire": "poster", "type": "string", "default": "", "kt": { "fromExpr": "titleArtUrl(extResolveLoopbackUrl(baseUrl, extCleanString(json, \"poster\")), \"poster\", _imdbId)" } },
+        { "wire": "backdrop", "type": "string", "default": "", "kt": { "fromExpr": "titleArtUrl(extResolveLoopbackUrl(baseUrl, extCleanString(json, \"backdrop\")), \"backdrop\", _imdbId)" }, "rs": { "allowDeadCode": true } },
+        { "wire": "source", "type": "string", "default": "", "rs": { "allowDeadCode": true } },
+        { "wire": "inLibrary", "type": "bool", "default": false },
+        { "wire": "savedLocally", "type": "bool", "default": false },
+        { "wire": "libraryCopies", "type": "usize", "default": 0, "kt": { "min": 0 }, "rs": { "allowDeadCode": true } },
+        { "wire": "episodes", "type": "[CatalogEpisode]", "default": [] },
+        { "wire": "writer", "type": "[string]", "default": [], "targets": ["kt"] },
+        { "wire": "awards", "type": "string", "default": "", "targets": ["kt"] },
+        { "wire": "country", "type": "string", "default": "", "targets": ["kt"] },
+        { "wire": "status", "type": "string", "default": "", "targets": ["kt"] },
+        { "wire": "releaseInfo", "type": "string", "default": "", "targets": ["kt"] },
+        { "wire": "trailers", "type": "[string]", "default": [], "targets": ["kt"] }
+      ]
+    }
+  ]
+}

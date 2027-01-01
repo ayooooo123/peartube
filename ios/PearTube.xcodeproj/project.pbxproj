@@ -11,6 +11,7 @@
 		022914D6C31A4F8265BC7723 /* PearTubeShare.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 4B490916BF6B0001DCB06865 /* PearTubeShare.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		082500538F16A4CAC19A2B70 /* AccountMergePlanTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD4F5FDE97E83DED99CB0236 /* AccountMergePlanTests.swift */; };
 		084310E92CDAD1EBF3210F8D /* GeneratedIpcRoutes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1CBD4342D340292F59805F3D /* GeneratedIpcRoutes.swift */; };
+		084310EA2CDAD1EBF3210F8E /* GeneratedExternalDtos.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1CBD4343D340292F59805F3E /* GeneratedExternalDtos.swift */; };
 		08ADDC35BD0D705A6822F5D0 /* Sleeves.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4230C4A66C096F26968EB031 /* Sleeves.swift */; };
 		0A7CB006C08989F44B14AD12 /* CatalogShelves.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8971FB8810906E38F412C05E /* CatalogShelves.swift */; };
 		0B522A22E564B3F24E58EDC9 /* NativePlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = EE630C60C7D0BE89C70C3CA9 /* NativePlayer.swift */; };
@@ -119,6 +120,7 @@
 		16D644CA99F7D0DB427E8787 /* ExternalStreamingScreens.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExternalStreamingScreens.swift; sourceTree = "<group>"; };
 		1CADB987189272EBD0B66D6B /* Bonjour.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Bonjour.swift; sourceTree = "<group>"; };
 		1CBD4342D340292F59805F3D /* GeneratedIpcRoutes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GeneratedIpcRoutes.swift; sourceTree = "<group>"; };
+		1CBD4343D340292F59805F3E /* GeneratedExternalDtos.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GeneratedExternalDtos.swift; sourceTree = "<group>"; };
 		1DCC35DCF065A82CDC3EF163 /* ExternalStreamingApi.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExternalStreamingApi.swift; sourceTree = "<group>"; };
 		1EC70E0249F86081923DA268 /* WorkerRPC.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkerRPC.swift; sourceTree = "<group>"; };
 		205946E4675FE005E815805A /* WorkerRestartTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkerRestartTests.swift; sourceTree = "<group>"; };
@@ -230,6 +232,7 @@
 				BE916CEDD6C04113BF7A9AD5 /* DiscoverSearchScreens.swift */,
 				1DCC35DCF065A82CDC3EF163 /* ExternalStreamingApi.swift */,
 				16D644CA99F7D0DB427E8787 /* ExternalStreamingScreens.swift */,
+				1CBD4343D340292F59805F3E /* GeneratedExternalDtos.swift */,
 				1CBD4342D340292F59805F3D /* GeneratedIpcRoutes.swift */,
 				3A561F148DA5E1A337866E2C /* GeneratedTokens.swift */,
 				653EFE46C4A72034816BE162 /* HardwarePrimitives.swift */,
@@ -563,6 +566,7 @@
 				BB48DADD89A58ED73F6EBAD5 /* DiscoverSearchScreens.swift in Sources */,
 				A3B9AF189B94E5149F9592AF /* ExternalStreamingApi.swift in Sources */,
 				98691A44B4B83B1E95BD6CC0 /* ExternalStreamingScreens.swift in Sources */,
+				084310EA2CDAD1EBF3210F8E /* GeneratedExternalDtos.swift in Sources */,
 				084310E92CDAD1EBF3210F8D /* GeneratedIpcRoutes.swift in Sources */,
 				B0D943C9C90FF34D4212AE94 /* GeneratedTokens.swift in Sources */,
 				C80823F68FEFB3999D1E105C /* HardwarePrimitives.swift in Sources */,

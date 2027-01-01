@@ -1,12 +1,3 @@
-// Formal Mirror Plugin Host for PearTube relays:
-//   - Integrates the durable HTTP/debrid acquirer (`jobs.json`) as the core `http-acquire` plugin
-//   - Automatically backfills all previously saved tracker blobs into this relay's single-writer Channel (`channel-backfill`)
-//   - Mirrors local media folders (`watch-dir`, e.g. `/data/import` on Unraid) without re-ingesting unchanged files
-//   - Mirrors remote JSON manifests or peer relay `/v1/entries` catalogs (`feed-mirror`)
-//   - Greedy P2P Hyperblobs block replication (`p2p-replicate`) to stuff a replica disk full without duplicating catalog ops
-//   - Recruits existing HiveRelays (`hiverelay-seed`) via HTTP `/seed-core` and P2P `hiverelay-seed` DHT as supplemental seeders
-//   - Checks that held public files are media before global search offers them (`media-check`)
-//   - Dynamically loads custom user plugins dropped into `/data/plugins/*.mjs` or `*.js`
 import {
   closeSync,
   constants as fsConstants,
@@ -24,12 +15,12 @@ import {
   unlinkSync,
   writeFileSync
 } from 'node:fs'
-import { basename, dirname, extname, join, resolve, sep } from 'node:path'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 import { createHash } from 'node:crypto'
 import b4a from 'b4a'
 import { createLazyBackoff } from './node/runtime-guards.js'
-import { ID, MAX_TITLE, MEDIA_FILE, mediaFormat, parseUri } from './protocol.js'
-import { albumKey } from './tags.js'
+import { ID, MEDIA_FILE, mediaFormat, parseUri } from './protocol.js'
+import { albumFor, inferMediaMeta } from './mirror-media.js'
 import { createHiverelaySeeder } from './hiverelay.js'
 import { createTrafficGate } from './traffic.js'
 import { readJsonState, writeJsonState } from './state-file.js'
@@ -37,7 +28,7 @@ import { announceWithin } from './announce-within.js'
 import { logger } from '#logger'
 import { send } from './art.js'
 import { createSoulseekPlugin } from './providers/soulseek.js'
-import { ALBUM_PIN, MIRRORED_LIST, RELEASE_ID, readHeadTags } from './providers/staging.js'
+import { ALBUM_PIN, MIRRORED_LIST, readHeadTags } from './providers/staging.js'
 import { createYoutubePlugin } from './providers/youtube.js'
 import { createSoundcloudPlugin } from './providers/soundcloud.js'
 import { createRumblePlugin } from './providers/rumble.js'
@@ -72,142 +63,7 @@ async function fetchJson(url, headers = {}) {
   return JSON.parse(res.body)
 }
 
-// Infers a canonical PearTube ID (`imdb:tt...:s01e02`, `mb:<release>:s01e03`, `album:<hash>:s01e03`,
-// `imdb:tt...`, or `clip:<slug>`) from a filename, its own tags, or a sidecar.
-//
-// Music comes first when the file carries tags: an album's identity is the release, not the file name, and a folder of
-// "01 - Intro.flac" files names nothing. The album is decided once per folder (`albumIdentity`) and handed in, because
-// a compilation names a different artist on every track and a folder where only some rips carry a MusicBrainz id must
-// still be one album. `title` is the album on every track, the way an episode's title is its show's name: the clients
-// name a group from its first row, so a track's own name travels in `music` instead.
-function inferMediaMeta(filePath, sidecar = null, tags = null, album = null) {
-  const stem = basename(filePath, extname(filePath))
-  if (sidecar && typeof sidecar.id === 'string' && ID.test(sidecar.id.toLowerCase())) {
-    return {
-      id: sidecar.id.toLowerCase(),
-      title: String(sidecar.title || stem).slice(0, MAX_TITLE)
-    }
-  }
-  // A file in an album folder joins that album even when its own tags are missing or partial: its track number is
-  // its own, else the leading number in its name ("03 - ..."), else the caller passes the position it sits at. A
-  // folder of untagged rips is exactly the case tags exist to rescue, so it must not fall through to `clip:`; nor
-  // must a lone untagged track in a folder pinned to its album (a single-track mirror).
-  // No release means no album identity (no tag in the folder names one): `album.release` would print as "undefined".
-  if (album?.release && (tags || album.tracks > 1 || album.pinned)) {
-    const fromName = /^(\d{1,3})\b/.exec(stem)
-    const track =
-      clamp(tags?.track, 1, 999) ||
-      clamp(fromName && Number(fromName[1]), 1, 999) ||
-      clamp(album.position, 1, 999)
-    if (track) {
-      const disc = clamp(tags?.disc, 1, 99) || 1
-      const se = `s${String(disc).padStart(2, '0')}e${String(track).padStart(2, '0')}`
-      const named = tags?.title || (/^\d{1,3}\s*[-._ ]+\s*(.+)$/.exec(stem) || [])[1] || stem
-      return {
-        id: `${album.release}:${se}`,
-        title: album.title,
-        music: {
-          title: named,
-          artist: tags?.artist || tags?.albumArtist || album.artist || undefined
-        }
-      }
-    }
-  }
-  const imdb = stem.match(/\b(tt\d{6,10})\b/i)
-  const ep = stem.match(/\bs(\d{2})e(\d{2,3})\b/i)
-  if (imdb) {
-    const cleanTitle = stem
-      .replace(/\btt\d{6,10}\b/gi, '')
-      .replace(ep ? /\bs\d{2}e\d{2,3}\b/gi : /(?!)/, '')
-      .replace(/[._-]+/g, ' ')
-      .trim()
-    const suffix = ep ? `:s${ep[1]}e${ep[2]}` : ''
-    return { id: `imdb:${imdb[1].toLowerCase()}${suffix}`, title: cleanTitle || stem }
-  }
-  const slug = stem.toLowerCase().replace(/[^a-z0-9]+/g, '')
-  const suffix =
-    slug.length >= 4
-      ? slug.slice(0, 24)
-      : createHash('sha256').update(stem).digest('hex').slice(0, 12)
-  return { id: `clip:${suffix}`, title: stem.replace(/[._]+/g, ' ').trim() || stem }
-}
-
-// The id suffix is `s<disc>e<track>`: two digits each, three for a track, so an out-of-range or unparseable number
-// would produce an id `decodeOp` rejects and abort the whole scan. Clamp instead, and let `null` mean "not stated".
-const clamp = (v, lo, hi) => (Number.isSafeInteger(v) && v >= lo ? Math.min(v, hi) : null)
-
-// One album's identity, from every tagged file in its folder rather than from any single one of them.
-//
-// The release id wins when the folder agrees on one: it is what makes two rips of the same album land on the same
-// tracks, and it survives a rename. The convention tags only some files of a folder, so one id from any file that has
-// it is taken. Without one, the album's names and year are hashed; the year is the first four digits only, since a
-// reissue and a full date would otherwise split one album, and `albumKey` folds case, punctuation and accents so a
-// differently-typed folder still agrees.
-function albumIdentity(files) {
-  let mbid = null
-  let discogs = null
-  const names = new Map()
-  // Every tagged file names the album, numbered or not (a vinyl rip tags no track numbers); only a numbered one, or
-  // a file already announced under a release, vouches for a release id.
-  for (const t of files) {
-    if (!t) continue
-    if (!mbid && t.track && t.mbid) mbid = t.mbid
-    if (!discogs && t.track && t.discogs) discogs = t.discogs
-    if (t.album) {
-      const artist = t.albumArtist || t.artist || ''
-      const key = albumKey({ albumArtist: artist, album: t.album, year: t.year })
-      names.set(key, (names.get(key) || 0) + 1)
-    }
-  }
-  // The most common album across the folder: a bonus track or a guest credit does not rename the release.
-  const best = [...names.entries()].sort((a, b) => b[1] - a[1])[0]?.[0]
-  if (!best && !mbid && !discogs) return null
-  const named = [...files].find(
-    (t) =>
-      t &&
-      t.album &&
-      albumKey({ albumArtist: t.albumArtist || t.artist || '', album: t.album, year: t.year }) ===
-        best
-  )
-  let release
-  if (mbid) release = `mb:${mbid}`
-  else if (discogs) release = `discogs:r${discogs}`
-  else release = `album:${createHash('sha256').update(best).digest('hex').slice(0, 20)}`
-  const title = [named?.albumArtist || named?.artist, named?.album]
-    .filter(Boolean)
-    .join(' · ')
-    .slice(0, MAX_TITLE)
-  // A track with no number of its own takes the place it sorts at, so a folder of untagged rips is still one album.
-  return {
-    release,
-    title: title || basename(named?.file || '') || 'Untitled album',
-    tracks: files.filter(Boolean).length
-  }
-}
-
-function readAlbumPin(folder) {
-  try {
-    const pin = readJsonState(join(folder, ALBUM_PIN), {
-      onMissing: () => null,
-      quarantine: false,
-      validate: (val) => val !== null && typeof val === 'object' && !Array.isArray(val)
-    })
-    if (typeof pin?.release !== 'string' || !RELEASE_ID.test(pin.release)) return null
-    return {
-      release: pin.release,
-      title: typeof pin.title === 'string' ? pin.title.slice(0, MAX_TITLE) : '',
-      artist: typeof pin.artist === 'string' ? pin.artist.slice(0, MAX_TITLE) : ''
-    }
-  } catch (err) {
-    logger.debug('mirror album pin read failed:', err?.message || err)
-    return null
-  }
-}
-
-// The stat of the file at `full` when it holds the bytes with `sha256` and the name still leads to that file,
-// unchanged, after the read; else null. The bytes come from one open file. A name that leads to a FIFO or a device
-// must not hold the read or the stop: the open does not wait where the system allows it, and only a regular file is
-// read.
+// After a late write, verify the same file and bytes still occupy the path before recording it.
 async function landedFile(full, sha256) {
   const fd = openSync(full, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0))
   let stream = null
@@ -222,7 +78,6 @@ async function landedFile(full, sha256) {
       now && ['ino', 'dev', 'size', 'mtimeMs', 'ctimeMs'].every((k) => now[k] === read[k])
     return same && hash.digest('hex') === sha256 ? read : null
   } finally {
-    // The stream closes the file once it ends or fails; with no stream, the file is closed here.
     if (stream) stream.destroy()
     else closeSync(fd)
   }
@@ -244,8 +99,6 @@ function writableDir(dir) {
   }
 }
 
-// Whether `full` is still the file a ledger `row` recorded: a plain file of its size, mtime and sha256, in a folder
-// that a link does not redirect out of `root`.
 async function isRecordedFile(full, row, root) {
   // The folder first: a missing file behind a redirected folder must not count as gone.
   const real = realpathSync(dirname(full))
@@ -258,7 +111,6 @@ async function isRecordedFile(full, row, root) {
   return hash.digest('hex') === row.sha256 && sameFile(lstatSync(full), st)
 }
 
-// Whether the stat `now` of a path is the file of the earlier stat `then`, unchanged.
 function sameFile(now, then) {
   return (
     now.isFile() &&
@@ -284,7 +136,6 @@ export async function createMirrorHost({
   replicateStallMs = 20_000,
   replicateMbps = 0,
   hiverelay = null,
-  // Global search is on (src/search.js): check held files with `media-check`.
   mediaCheck = false,
   slskUser = '',
   slskPass = '',
@@ -293,19 +144,14 @@ export async function createMirrorHost({
   slskShare = false,
   slskShareMaxFiles = 2000,
   soulseekOpts = null,
-  // `{ info, download }`: the relay's `ubitInfo` and `downloadPage`. Without them the page sources are unavailable.
   youtube = null,
   soundcloud = null,
   rumble = null,
   pluginsDir = join(storage, 'plugins'),
   pollIntervalMs = 60_000,
-  // How long a provider's finished save waits for another import to finish before it gives up with nothing placed.
   importWaitMs = 120_000,
-  // How long an imported file waits for its channel write before the import moves on (`announceWithin`).
   announceTimeoutMs = 60_000,
   onchange = null,
-  // Called with the host before the startup backfill and folder import, so a caller can close it while they run.
-  // A host that is closed inside this call starts neither.
   onstarting = null
 }) {
   const plugins = new Map()
@@ -357,15 +203,12 @@ export async function createMirrorHost({
             (e.local || !sha256)
         )
       },
-      // `existing`: the announce of a public copy another followed channel already publishes; the job copies that
-      // core from peers and falls back to `source` (src/acquire.js `copyExisting`).
       enqueue({ id, title, source, channel = mirrorChannel, existing = null }) {
         if (!acquirer) throw new Error('HTTP acquirer unavailable on this peer')
         const job = acquirer.add({ id, title, source, channel, plugin: pluginName, existing })
         onchange?.()
         return job
       },
-      // A write that runs past the limit rejects with `late`: the op once that write lands, or null if it fails.
       async ingestStream({ id, title, stream, private: isPrivate = false, music = null }) {
         const op = await node.put({ id, title, private: Boolean(isPrivate), music }, stream)
         const write = Promise.resolve().then(() => node.append(op))
@@ -514,10 +357,7 @@ export async function createMirrorHost({
     }
   })
 
-  // Album folders are one level deep, so the walk cannot follow a directory into itself and cannot loop. `withFileTypes`
-  // reports a directory by its own type, not by what a symlink points at, so a symlinked folder is skipped instead of
-  // publishing files from outside the import folder. Dot and `@` names are skipped, which keeps macOS `._01.flac` and
-  // Synology's `@eaDir` out; both would otherwise match MEDIA_FILE and land as clips.
+  // One level only. Do not follow symlinked folders or import system metadata as clips.
   const SKIP_NAME = /^[.@]/
   const cmpName = (a, b) => {
     if (a.name < b.name) return -1
@@ -566,38 +406,6 @@ export async function createMirrorHost({
     }
   }
 
-  // One album's identity per folder, decided from every file in it that has tags, before the first track is read.
-  // Files already imported contribute the id they were stored with, so adding a track to an album that is already on
-  // the channel does not renumber its neighbours when the new file's tags read differently. A folder pinned to a
-  // release (`.peartube-album.json`, written by a mirror that was told which album it fills) takes that release
-  // over anything its files' tags say.
-  async function albumFor(group, root, ledgerKeyOf) {
-    const tags = []
-    for (const f of group) {
-      const prev = watchLedger[ledgerKeyOf(f)]
-      const hit = prev?.id?.match(
-        /^(mb:[0-9a-f]{32}|discogs:r\d{1,12}|album:[0-9a-f]{20}):s\d{2}e\d{2,3}$/
-      )
-      if (hit)
-        tags.push({
-          track: 1,
-          mbid: hit[1].startsWith('mb:') ? hit[1].slice(3) : null,
-          discogs: hit[1].startsWith('discogs:r') ? hit[1].slice('discogs:r'.length) : null
-        })
-      else tags.push(readHeadTags(f.full))
-    }
-    const identity = albumIdentity(tags.map((t, i) => (t ? { ...t, file: group[i].full } : null)))
-    const pinned = readAlbumPin(join(root, group[0].dir))
-    if (!pinned) return identity
-    return {
-      release: pinned.release,
-      title: pinned.title || identity?.title || group[0].dir,
-      artist: pinned.artist,
-      tracks: group.length,
-      pinned: true
-    }
-  }
-
   const stagingDir = join(storage, 'staging')
   let scanningWatchDir = false
   // Ledger keys of files whose channel write ran past its limit and still runs: no scan puts them a second time.
@@ -607,13 +415,19 @@ export async function createMirrorHost({
     if (scanningWatchDir) return { scanned: 0, ingested: 0, busy: true, items: [] }
     scanningWatchDir = true
     try {
-      const files = listMedia(resolve(dir))
-      // Nested folders are albums, so each is identified once; root files are handled one at a time as before.
+      const root = resolve(dir)
+      const files = listMedia(root)
       const albums = new Map()
-      for (const f of files) if (f.dir && !albums.has(f.dir)) albums.set(f.dir, [])
-      for (const f of files) if (f.dir) albums.get(f.dir).push(f)
-      // A file already recorded under its base name (every import before this change) keeps that key, so an existing
-      // mirror-watch.json is not invalidated and nothing already imported is ingested a second time.
+      for (const file of files) {
+        if (!file.dir) continue
+        let album = albums.get(file.dir)
+        if (!album) {
+          album = []
+          albums.set(file.dir, album)
+        }
+        file.position = album.push(file)
+      }
+      // Older ledgers keyed root files by basename.
       const ledgerKey = (f) => prefix + f.rel
       const unchanged = (f) => {
         if (lateWrites.has(ledgerKey(f))) return true
@@ -621,12 +435,11 @@ export async function createMirrorHost({
           watchLedger[ledgerKey(f)] || (f.dir || prefix ? null : watchLedger[basename(f.rel)])
         return Boolean(prev && prev.size === f.st.size && prev.mtimeMs === Math.trunc(f.st.mtimeMs))
       }
-      // An album is identified only when it has a file to import: reading every imported album's tags on each 60 s
-      // poll read 1 MiB per file, synchronously, for nothing.
+      // Avoid synchronous tag reads for unchanged albums.
       const identities = new Map()
       for (const [name, group] of albums)
         if (!group.every(unchanged))
-          identities.set(name, await albumFor(group, resolve(dir), ledgerKey))
+          identities.set(name, await albumFor(group, root, ledgerKey, watchLedger))
       let scanned = 0
       const ingested = []
       const failed = []
@@ -647,17 +460,13 @@ export async function createMirrorHost({
         } catch (err) {
           logger.debug('mirror sidecar read failed:', err?.message || err)
         }
-        // One bad file must not stop the album or the scan.
         try {
           const tags = album ? readHeadTags(full) : null
-          // A file with no track number of its own takes the place it holds in the folder, so a folder of untagged
-          // rips still numbers its tracks 1..n instead of every one of them landing on track 1.
-          const position = album ? albums.get(album).findIndex((f) => f.rel === rel) + 1 : 0
           const meta = inferMediaMeta(
             full,
             sidecar,
             tags,
-            album ? { ...identities.get(album), position } : null
+            album ? { ...identities.get(album), position: f.position } : null
           )
           const op = await ctx.ingestStream({
             id: meta.id,
@@ -676,13 +485,9 @@ export async function createMirrorHost({
             sha256: op.sha256
           })
         } catch (err) {
-          // A write past its limit is recorded once it lands; one that fails leaves the file for the next scan.
           if (err?.late) {
             lateWrites.add(key)
-            // `written` settles once the ledger is up to date. A write that lands is recorded only while the file
-            // still holds the bytes that landed (`landedFile`), as the file was read: a file put under the name
-            // meanwhile is not recorded, so the next scan adds it, and a file whose mtime alone changed is not written
-            // again.
+            // Only acknowledge late writes after recording the file that still matches the written bytes.
             const written = err.late
               .then(async (op) => {
                 try {
@@ -698,7 +503,6 @@ export async function createMirrorHost({
           } else failed.push({ file: basename(rel), rel, error: err?.message || String(err) })
         }
       }
-      // `late`: files whose channel write still runs (not failed); `written` settles with the op once it lands, or null.
       return { scanned, ingested: ingested.length, failed, items: ingested, late }
     } finally {
       scanningWatchDir = false
@@ -717,15 +521,7 @@ export async function createMirrorHost({
     saveWatchLedger()
   }
 
-  // A provider's finished files and their import as one step. `place` (synchronous) moves the files into the import
-  // folder only once no other scan holds it, and the scan starts in the same tick, so no other scan sees a
-  // half-placed album. While it waits nothing is placed: a save that is cancelled, or that gives up after `waitMs`
-  // (a first import of a large folder can run for hours), leaves nothing behind.
-  // `awaitLate`: wait for writes that ran past their limit (after the folder is free again), so a slow write is
-  // reported as imported once it lands, not as failed. A caller that tracks `late` itself passes false. A write that
-  // never lands must not hold this save, the saves queued behind it, or a stop: the wait ends after `waitMs` more, or
-  // at a cancel or a close. A write that still runs then stays in `late`: no scan puts its file again (`lateWrites`),
-  // and the ledger records it once it lands.
+  // Placement and scan start in one turn under the folder lock. Await late writes only after unlock.
   async function placeAndScan(
     dir,
     ctx,
@@ -823,9 +619,7 @@ export async function createMirrorHost({
     let enqueued = 0
     let skipped = 0
     const jobs = []
-    // The same file claimed by a followed channel (same sha256): the copy job copies that core rather than
-    // downloading, and hashes it against this feed's digest before announcing it. `has` above answers only for
-    // copies this relay wrote or has a job for, never for another channel's claim.
+    // Prefer a followed public copy over fetching the same bytes from the feed.
     let bySha = null
     const copyOf = async (sha256) => {
       if (!bySha) {
@@ -955,7 +749,6 @@ export async function createMirrorHost({
     while (!closed && peersBusy()) await sleep(500)
   }
 
-  // Double-buffered 16 MiB linear windows stay sequential on spinning platters while the pacer spaces them out.
   async function downloadReplicaSlice(
     core,
     slice,
@@ -1035,7 +828,6 @@ export async function createMirrorHost({
           } else {
             const quietMs = Date.now() - lastProgressAt
             if (quietMs >= stallMs) return { ok: false, reason: 'stalled' }
-            // Nothing arrives from the peers this node has: the caller may look for others. Called on every check until a block arrives.
             if (quietMs >= REPLICA_LOOKUP_AFTER_MS) onQuiet?.()
           }
         }
@@ -1127,11 +919,7 @@ export async function createMirrorHost({
     let skippedDead = 0
     let inflightMissingBytes = 0
     const pending = []
-    // One core at a time. The node keeps 24 film cores open and closes the oldest (`blobCore`), so a pass
-    // that opened its whole library first held a closed session for every core but the newest 24: a closed
-    // session reports length 0, and once Hypercore lets that core's peer go, a download through it gets no
-    // block. Each core is opened once here and its slices are counted while that session is open; the worker
-    // takes the core again at the slice's turn.
+    // Finish counting each core before opening the next; opening more can evict idle cores.
     const byCore = new Map()
     for (const s of slices) {
       const list = byCore.get(s.blobs)
@@ -1153,7 +941,6 @@ export async function createMirrorHost({
           continue
         }
         doneBytes += scaledSliceBytes(have, s.blockLength, s.size)
-        // A slice whose length this node knows, or that a connected peer has, goes before one that nothing vouches for.
         s.known =
           core.length >= s.blockOffset + s.blockLength ||
           Boolean(core.peers?.some((p) => (p.remoteLength || 0) > s.blockOffset))
@@ -1176,7 +963,6 @@ export async function createMirrorHost({
     const lookedUp = new Map() // core key -> slices of this pass that look it up now
     const workerCount = Math.max(1, Math.min(replicateConcurrency, pending.length))
     async function worker() {
-      // Switching replication off stops every worker at its next slice.
       while (!closed && replicateEnabled) {
         const s = pending[idx++]
         if (!s) break
@@ -1213,9 +999,7 @@ export async function createMirrorHost({
         repState.activeTitles = [...activeTitles]
         let reportedDelta = 0
         let looked = false
-        // Peers of this node's own channels serve a core they hold, with no topic. A slice that gets nothing
-        // from them is looked up by its core's topic, so a holder outside those channels is found. A slice
-        // that a connected peer serves is never looked up.
+        // Only join the public topic when existing channel peers cannot serve a slice.
         const lookUp = () => {
           if (looked) return
           looked = true
@@ -1269,7 +1053,6 @@ export async function createMirrorHost({
           activeTitles.delete(label)
           repState.activeSlices = activeTitles.size
           repState.activeTitles = [...activeTitles]
-          // The lookup ends with the slice. What this node announces is not touched.
           if (looked) {
             const left = lookedUp.get(s.blobs) - 1
             if (left > 0) lookedUp.set(s.blobs, left)
@@ -1349,9 +1132,6 @@ export async function createMirrorHost({
     })
   )
 
-  // Global search offers only files whose first bytes are media (src/search.js). Each held public file is read once,
-  // its first block from local disk, and the verdict kept in media-checked.json, keyed by `<blobs>:<blockOffset>` (the
-  // bytes at a pointer never change). It reads 2 files a second at most, and one every 5 s while viewers are served.
   const mediaCheckedFile = join(storage, 'media-checked.json')
   const mediaChecked = new Map()
   try {
@@ -1452,9 +1232,6 @@ export async function createMirrorHost({
     }
   })
 
-  // Soulseek mirrors land in the import folder the relay already sweeps, so a mirrored album sits beside (and joins)
-  // the albums imported from there, under the same ledger keys. A read-only import folder (a `:ro` Docker mount)
-  // cannot take them; they go to `<storage>/staging`, which `watch-dir` sweeps too under the `staging:` prefix.
   const slskStaging = watchDir && writableDir(watchDir) ? resolve(watchDir) : stagingDir
   let slskStagingLabel = 'import folder'
   if (slskStaging === stagingDir) {
@@ -1610,7 +1387,6 @@ export async function createMirrorHost({
     }))
   }
 
-  // Live settings: followed feeds and replication take effect without a restart. The import folder is fixed at start.
   function configure({
     feeds: nextFeeds,
     replicate: rep,
@@ -1651,16 +1427,8 @@ export async function createMirrorHost({
     onchange?.()
   }
 
-  // A restart, a shutdown signal, or a plugin's stop can call close() on the same host.
-  // A call made while a plugin's stop is in its synchronous part, by that stop or by code that it
-  // calls, gets a second promise, so that the stop does not wait for itself: the promise resolves
-  // with undefined once the stops of the plugins that made no such call have settled, and it never
-  // rejects, so failures reach only the callers of the shared promise.
-  // Every other call gets the one shared promise, as before: it waits for every stop, stops the
-  // traffic gate once, then throws the single failure as it is or an AggregateError. Every stop
-  // still runs once and all stops start in the first call.
-  // Limit: a close() call that a stop makes after its first await gets the shared promise, because
-  // the host cannot tell it from another caller. Such a stop waits for itself.
+  // A synchronous stop can reenter close() but must not await itself.
+  // After its first await, the host cannot distinguish it from an independent caller.
   function close() {
     if (stopCaller) {
       closeCallers.add(stopCaller)
@@ -1698,18 +1466,10 @@ export async function createMirrorHost({
     if (errors.length) throw new AggregateError(errors, `${errors.length} plugins failed to stop`)
   }
 
-  // Whether the file at `<blobs>:<blockOffset>` has been checked and is media (src/search.js offers only those).
   const isMedia = (key) => mediaChecked.get(key) === true
 
-  // After the owner removed announces (POST /v1/entries/remove): each `{ id, sha256 }` this relay imported from a
-  // folder loses its file and its mirror-watch.json row when this relay mirrored that file, so the next scan has
-  // nothing to import again. Mirrored means: it sits in `<storage>/staging`, or its album folder's MIRRORED_LIST
-  // names it. Only a folder with no list goes by its ALBUM_PIN (only a mirror writes one; mirrors made before
-  // MIRRORED_LIST existed have the pin and no list): a list decides even when it is empty, and a list that cannot be
-  // read keeps every file. A file the owner put in the import folder stays, and so does its row: the
-  // row matches the untouched file, which keeps the scan from importing it again until the file changes. An album
-  // folder left with no files is removed with its pin. Scans wait while this runs. Returns `id/sha256` ->
-  // 'deleted' | 'kept' for each file it found.
+  // An explicit mirror list, even empty, overrides a legacy album pin.
+  // Unreadable lists never authorize deletion.
   function mirroredHere(full, root) {
     const folder = dirname(full)
     if (resolve(folder) === resolve(root)) return false

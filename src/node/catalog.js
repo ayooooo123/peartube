@@ -11,6 +11,7 @@ import {
   str
 } from '../protocol.js'
 import { applied } from './channel.js'
+import { indexLibrary, matchesTitle, titleRows } from './library-index.js'
 
 export function isStreamableAnnounce(entry) {
   if (!entry || entry.type !== 'announce') return false
@@ -35,7 +36,7 @@ export function createCatalog(ctx) {
   const MAX_WATCHES = 32
 
   // Every catalog record the node knows, one per file (id + hash), with its raw announce as `entry`.
-  async function collect(id = null, { source: filterSource = null } = {}) {
+  async function collect(id = null, { source: filterSource = null, titles = null } = {}) {
     if (filterSource && ctx.sources.extraSources.has(filterSource)) {
       await ctx.sources.wakeSource(filterSource, { touch: true })
     }
@@ -63,13 +64,9 @@ export function createCatalog(ctx) {
       if (activeRefresh.length > 0) await Promise.all(activeRefresh)
     }
 
-    // `collect(id)` uses a direct B-tree range read on awake views (and O(1) `byId` on hibernated
-    // or genesis-boot caches). `collect(null)` reads the already-fresh incremental in-memory index
-    // populated by `refreshPrimaryCache()` / `refreshSourceCache()` without walking views twice.
-    const raw = []
-    const pushRaw = new Map()
+    const raw = new Map()
     const addRaw = (rec) => {
-      if (!pushRaw.has(rec.key)) pushRaw.set(rec.key, rec)
+      if (!raw.has(rec.key)) raw.set(rec.key, rec)
     }
     const readViewRange = async (view, viaKey, prefix) => {
       const range = { gte: b4a.from(`${id}/`), lt: b4a.from(`${id}/\xff`) }
@@ -95,7 +92,9 @@ export function createCatalog(ctx) {
       if (id) {
         await readViewRange(ctx.channel.channel.view, ctx.channel.primaryKey, null)
       } else {
+        // The primary cache is replaced on every scan, including co-writer updates.
         for (const { sub, entry } of ctx.channel.primaryCache.entries) {
+          if (titles && !matchesTitle(entry, titles)) continue
           addRaw({ key: sub, entry, source: ctx.channel.primaryKey, sourceKind: 'channel' })
         }
       }
@@ -107,14 +106,14 @@ export function createCatalog(ctx) {
         continue
       }
       const list = id ? s.byId.get(id) || [] : s.entries
-      for (const { sub, entry } of list) {
+      for (const { sub, entry } of titles ? titleRows(list, titles) : list) {
         addRaw({ key: `channel:${s.key}/${sub}`, entry, source: s.key, sourceKind: 'channel' })
       }
     }
-    raw.push(...pushRaw.values())
     for (const [key, item] of ephemeralWatches) {
+      if (titles && !matchesTitle(item.entry, titles)) continue
       if ((!id || item.entry.id === id) && (!filterSource || filterSource === 'direct'))
-        raw.push({ key, ...item })
+        addRaw({ key, ...item })
     }
 
     // Batch-probe unindexed candidate discovery keys straight out of RocksDB in one `getInfos` pass,
@@ -122,7 +121,7 @@ export function createCatalog(ctx) {
     const openToProbe = []
     const diskToProbe = []
     const seenBlobs = new Set()
-    for (const r of raw) {
+    for (const r of raw.values()) {
       if (!isStreamableAnnounce(r.entry)) continue
       const h = r.entry.blobs
       if (seenBlobs.has(h) || ctx.blobs.ownedBlobs.has(h)) continue
@@ -179,15 +178,10 @@ export function createCatalog(ctx) {
       }
     }
 
-    // Deduplicate across channels/writers synchronously for the 99.9% uncached/per-video fast path,
-    // only awaiting legacy shared-slot slice counts when actually present on disk.
     const files = new Map()
-    // The same bytes in separate cores (two uploads of one file), public ones only: the blob server can read any of
-    // them for the others (`setAlternates`).
-    const copies = new Map() // `sha256:size` -> Map<blobsHex, { blobs, blob }>
-    // Per title (`id/sha256`), the bytes held here of each copy. Every copy of a title held here is the title's: after
-    // a failover the node holds bytes of both copies, and the listing keeps one of them.
-    const heldCopies = new Map() // `id/sha256` -> Map<`blobsHex/blockOffset`, bytes>
+    // Library badges need the same winning announce but not alternate ranges or disk accounting.
+    const copies = titles ? null : new Map()
+    const heldCopies = titles ? null : new Map()
     const range = (entry) => `${entry.blobs}/${entry.blob.blockOffset}/${entry.blob.blockLength}`
     const rank = (r) => {
       const p = r.key.split('/')
@@ -205,7 +199,7 @@ export function createCatalog(ctx) {
       for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return x[i] > y[i]
       return false
     }
-    for (const { key, entry, source, sourceKind } of raw) {
+    for (const { key, entry, source, sourceKind } of raw.values()) {
       if (!isStreamableAnnounce(entry)) continue
       // An explicit flag, never the title, keeps fixture media out of every listing on a normal node.
       if (entry.synthetic === true && !ctx.opts?.includeSynthetic) continue
@@ -251,6 +245,8 @@ export function createCatalog(ctx) {
         sourceKind
       }
       const fk = `${rec.id}/${rec.sha256}`
+      if (!files.has(fk) || better(rec, files.get(fk))) files.set(fk, rec)
+      if (titles) continue
       if (cached > 0) {
         const copy = range(entry)
         if (!heldCopies.has(fk)) heldCopies.set(fk, new Map())
@@ -259,7 +255,6 @@ export function createCatalog(ctx) {
         if (!held.has(copy) || held.get(copy).bytes < bytes)
           held.set(copy, { bytes, usage, key: entry.blobs })
       }
-      if (!files.has(fk) || better(rec, files.get(fk))) files.set(fk, rec)
       if (!isPrivateEntry && !entry.epoch && str(entry.sha256, HEX64)) {
         const ck = `${entry.sha256}:${entry.size}`
         if (!copies.has(ck)) copies.set(ck, new Map())
@@ -268,6 +263,7 @@ export function createCatalog(ctx) {
           group.set(entry.blobs, { blobs: entry.blobs, blob: entry.blob })
       }
     }
+    if (titles) return [...files.values()]
     for (const group of copies.values()) {
       if (group.size > 1) ctx.blobs.setAlternates([...group.values()])
     }
@@ -302,6 +298,10 @@ export function createCatalog(ctx) {
     }
 
     return [...files.values()]
+  }
+
+  async function libraryIndex(imdbIds) {
+    return indexLibrary(await collect(null, { titles: new Set(imdbIds) }))
   }
 
   async function search(id = null, { source = null, query = null, limit = 0, offset = 0 } = {}) {
@@ -545,6 +545,7 @@ export function createCatalog(ctx) {
   return {
     ephemeralWatches,
     search,
+    libraryIndex,
     publicEntries,
     discoveredSources,
     findEntry,

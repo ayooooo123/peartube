@@ -397,6 +397,7 @@ async function openNode(
       return () => ctx.net.connListeners.delete(fn)
     },
     search: ctx.catalog.search,
+    libraryIndex: ctx.catalog.libraryIndex,
     // Global search (src/search.js): ask relays this node does not follow, and, on a relay, answer them.
     // A relay that lists fixture media marks those links; only a node that opts in keeps them.
     searchGlobal: async (query) => {

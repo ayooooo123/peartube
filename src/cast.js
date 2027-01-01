@@ -1,8 +1,4 @@
-// PearTube Cast & TV Receiver stack (peartube-cast/v2). A receiver is a node with a player: senders find it by mDNS or
-// by its key, connect to it as to any peer, and pair with and control it on a channel of that one connection
-// (src/cast-control.js). The film reaches it over the same connection and the swarm. Pairing secrets stay outside
-// Corestore, so they never reach replicating strangers.
-import { createServer } from 'node:http'
+import { createReceiverServer } from './cast-server.js'
 import { mkdirSync, rmSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { isIPv4 } from 'node:net'
@@ -10,7 +6,6 @@ import os from 'node:os'
 import hypercoreCrypto from 'hypercore-crypto'
 import Corestore from 'corestore'
 import HyperDHT from 'hyperdht'
-import ByteStream from 'hypercore-byte-stream'
 import b4a from 'b4a'
 import {
   HEX64,
@@ -60,25 +55,15 @@ import { logger } from '#logger'
 
 const CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
 const CAST_SERVICE_TYPE = 'peartube-cast'
-// Senders and receivers on one LAN join this LAN-only topic, so LAN discovery links their nodes (src/lan.js connects
-// only peers that share a topic) before a cast needs the link.
+// LAN discovery connects peers only when they share a topic.
 const CAST_LAN_TOPIC = hypercoreCrypto.hash(b4a.from('peartube-cast/v2'))
-// The mDNS TXT `v` of a receiver this version can cast to. Senders list any other as not current and never dial it.
+// Ignore incompatible receiver advertisements when dialing.
 const CAST_TXT_VERSION = '3'
 const MAX_LINK = 2048 // the most of a load's link the wire carries (`commandToWire`, src/cast-control.js)
-const CORS = {
-  'access-control-allow-origin': '*',
-  'access-control-allow-methods': 'GET, HEAD, POST, DELETE, OPTIONS',
-  'access-control-allow-headers': 'content-type, authorization, range',
-  'access-control-expose-headers': 'content-length, content-range, accept-ranges'
-}
 const LOW_DISK_CACHE_BYTES = 2 * 1024 * 1024 * 1024
 const LOW_DISK_STREAM_BYTES = 1536 * 1024 * 1024
-// The receiver's read-ahead, in seconds of the stream it plays: the full window while the disk has room for it,
-// down to the floor as free space runs out, never planning to use the last STREAM_RESERVE_BYTES.
 const MIN_READ_AHEAD_SECONDS = 20
-// A load the TV shows no sign of playing for this long ends: no state report from its player and no read of its film.
-// The TV's players and the desktop's video player report at least every 1.2 s, paused too.
+// Paused players still report state; silence means the load was abandoned.
 const LOAD_IDLE_MS = 120_000
 
 export { openStorageFolder as openReceiverStorage }
@@ -128,8 +113,7 @@ export async function resolvePeerStorage(candidate, fallback) {
   return ok ? candidate : fallback
 }
 
-// A cast load's watch link, cut to what the wire carries. The title gives way first, a whole character at a time, so
-// the channel and its kind stay; relay peer hints go only when the link is still too long without a title.
+// Truncate whole title characters before dropping peer hints to meet the wire limit.
 function castWatchLink(raw, source, peers) {
   let link = formatWatchUri(raw, source, 'channel', peers)
   let over = link.length - MAX_LINK
@@ -158,9 +142,7 @@ function generatePairCode() {
   return out
 }
 
-// What a cast load link carries, for the sender's log: its kind, the first 8 hex digits of its media key and the names
-// of its query parameters, with the number of peer hints. Never a value: a key, a source or a peer is a capability, and
-// a stream URL can name a host.
+// Log only parameter names: values can contain capabilities.
 export function describeCastLink(link) {
   const s = String(link || '')
   if (/^https?:\/\//i.test(s)) return 'http stream'
@@ -176,7 +158,6 @@ function randomHex(bytes = 16) {
   return b4a.toString(hypercoreCrypto.randomBytes(bytes), 'hex')
 }
 
-// The content type of the loopback stream. PearTube's player probes the bytes, so this is only a hint.
 function guessMediaMime(entry) {
   const s = `${entry?.title || ''} ${entry?.id || ''}`.toLowerCase()
   if (s.includes('.webm')) return 'video/webm'
@@ -208,52 +189,6 @@ export function idleCastState() {
   }
 }
 
-// Tracks live sockets on an HTTP server so shutting down never hangs waiting on open SSE leashes.
-function attachSocketTracker(srv) {
-  const sockets = new Set()
-  srv.on('connection', (sock) => {
-    sockets.add(sock)
-    sock.once('close', () => sockets.delete(sock))
-  })
-  srv.closeAllAndStop = () =>
-    new Promise((resolve) => {
-      for (const s of sockets) s.destroy()
-      sockets.clear()
-      try {
-        srv.close(() => resolve())
-      } catch (err) {
-        logger.debug('cast http server close failed:', err?.message || err)
-        resolve()
-      }
-    })
-  return srv
-}
-
-function listenHttp(srv, port, host = '0.0.0.0', anyPort = true) {
-  return new Promise((resolve, reject) => {
-    const tryBind = (p) => {
-      const onError = (err) => {
-        srv.removeListener('listening', onListen)
-        if (anyPort && p !== 0) tryBind(0)
-        else reject(err)
-      }
-      const onListen = () => {
-        srv.removeListener('error', onError)
-        resolve(srv.address()?.port || p)
-      }
-      srv.once('error', onError)
-      srv.once('listening', onListen)
-      srv.listen(p, host)
-    }
-    tryBind(port)
-  })
-}
-
-function writeJsonAtomic(file, data) {
-  writeJsonState(file, data, { mode: 0o600 })
-}
-
-// A receiver's saved identity: its name, the seed of the key senders pair with, and its pairing secrets.
 function loadIdentity(storage, name = '') {
   openStorageFolder(storage)
   const file = join(storage, 'receiver.json')
@@ -272,26 +207,19 @@ function loadIdentity(storage, name = '') {
       pairToken: randomHex(16),
       pairCode: generatePairCode()
     }
-    writeJsonAtomic(file, identity)
+    writeJsonState(file, identity, { mode: 0o600 })
   } else if (name && identity.name !== cleanName(name)) {
     identity.name = cleanName(name)
-    writeJsonAtomic(file, identity)
+    writeJsonState(file, identity, { mode: 0o600 })
   }
   return identity
 }
 
-// The key a receiver's node runs under. A host opens that node with it, so the key senders paired with stays the
-// same after a restart.
 export function receiverKeyPair(storage) {
   return HyperDHT.keyPair(b4a.from(loadIdentity(storage).seed, 'hex'))
 }
 
-// The instance name of one advertisement: the start of the display name, the start of the device id, and a nonce no
-// advertisement had before (adNonce in src/lan.js). A DNS label holds 63 bytes, and a packet with a longer one cannot
-// be decoded: 16 UTF-16 units are 48 bytes at most. A cut inside a character leaves half a surrogate pair, which has
-// no UTF-8 form: the label on the wire is then not the name the receiver holds (V8 sends U+FFFD for the half), and
-// the receiver does not answer to the name senders read. So the half goes too. Senders show the full name from the
-// TXT record.
+// Keep the UTF-8 label within 63 bytes and never split a surrogate pair.
 export function instanceName(name, deviceId, nonce) {
   return `${name.slice(0, 16).replace(/[\uD800-\uDBFF]$/, '')} (${deviceId.slice(0, 6)}-${nonce})`
 }
@@ -320,172 +248,8 @@ async function countCachedBlobBytes(core, blob, totalSize) {
   return val
 }
 
-function parseHttpRange(rangeHeader, totalSize) {
-  if (
-    !rangeHeader ||
-    typeof rangeHeader !== 'string' ||
-    !rangeHeader.startsWith('bytes=') ||
-    totalSize <= 0
-  ) {
-    return { partial: false, start: 0, end: Math.max(0, totalSize - 1) }
-  }
-  const spec = rangeHeader.slice(6).split(',')[0].trim()
-  const dash = spec.indexOf('-')
-  if (dash === -1) return { invalid: true }
-  const left = spec.slice(0, dash).trim()
-  const right = spec.slice(dash + 1).trim()
-  let start = 0
-  let end = totalSize - 1
-  if (left === '') {
-    const suffix = Number(right)
-    if (!Number.isSafeInteger(suffix) || suffix <= 0) return { invalid: true }
-    start = Math.max(0, totalSize - suffix)
-  } else {
-    start = Number(left)
-    end = right === '' ? totalSize - 1 : Math.min(totalSize - 1, Number(right))
-  }
-  if (
-    !Number.isSafeInteger(start) ||
-    !Number.isSafeInteger(end) ||
-    start < 0 ||
-    start >= totalSize ||
-    start > end
-  ) {
-    return { invalid: true }
-  }
-  return { partial: true, start, end }
-}
-
-// A reader past its first HOLD_AFTER_BYTES is the player streaming, not probing a header or an index. It gets no more
-// bytes while fewer than HOLD_LOW_SECONDS of the film lie downloaded ahead of it (HOLD_SECONDS when it has just
-// started or seeked), until HOLD_SECONDS do or HOLD_MAX_MS passes. The player then waits once, through one
-// "Buffering…", instead of resuming with a second in hand and stalling again moments later: on the Pi a fresh stretch
-// stalled for 1-2 s at 16, 82 and 93 s while the read-ahead was still building.
-const HOLD_AFTER_BYTES = 2 * 1024 * 1024
-const HOLD_SECONDS = 10
-const HOLD_LOW_SECONDS = 2
-const HOLD_MAX_MS = 20_000
-async function holdIfThin(media, reader) {
-  const { core, blob } = media
-  const bs = Math.ceil(blob.byteLength / blob.blockLength)
-  const rate = media.avgRate || DEFAULT_STREAM_BYTES_PER_SEC
-  const at = Math.min(
-    blob.blockOffset + blob.blockLength,
-    blob.blockOffset + Math.floor(reader.pos / bs)
-  )
-  const blocksFor = (seconds) =>
-    Math.min(blob.blockOffset + blob.blockLength - at, Math.ceil((rate * seconds) / bs))
-  const buffered = async (seconds) => {
-    const n = blocksFor(seconds)
-    return n <= 0 || (await core.count(at, at + n)) === n
-  }
-  const cushioned = reader.cushioned
-  reader.cushioned = true
-  if (await buffered(cushioned ? HOLD_LOW_SECONDS : HOLD_SECONDS)) return
-  const deadline = Date.now() + HOLD_MAX_MS
-  while (!reader.closed && Date.now() < deadline && !(await buffered(HOLD_SECONDS))) {
-    await new Promise((resolve) => setTimeout(resolve, 250))
-  }
-}
-
-// Serves the receiver's own player straight from the video core, with no prefetch of its own. The stock blob server
-// downloads from the read position to the end of the file on every request (the player asks for `bytes=N-`), so a
-// 77 GB film filled a Pi's SD card; the receiver's read-ahead (`steerReadAhead`) keeps one sliding window instead.
-// Each open response is a reader whose position the window follows.
-function serveWindowedStream(media, req, res, onReader, trackRead) {
-  const total = media.blob.byteLength
-  const parsed = parseHttpRange(req.headers.range, total)
-  if (parsed.invalid) {
-    res.writeHead(416, { ...CORS, 'content-range': `bytes */${total}` })
-    res.end()
-    return
-  }
-  const { partial, start, end } = parsed
-  const headers = {
-    ...CORS,
-    'accept-ranges': 'bytes',
-    'content-type': media.mime || 'video/mp4',
-    'content-length': String(end - start + 1)
-  }
-  if (partial) headers['content-range'] = `bytes ${start}-${end}/${total}`
-  res.writeHead(partial ? 206 : 200, headers)
-  if (req.method === 'HEAD') {
-    res.end()
-    return
-  }
-  const reader = {
-    pos: start,
-    sent: 0,
-    at: Date.now(),
-    checkedAt: 0,
-    holding: false,
-    drained: true,
-    cushioned: false,
-    closed: false
-  }
-  // ByteStream closes the core it reads when it ends, so each reader gets its own session of the media's core.
-  const rs = new ByteStream(media.core.session(), media.blob, {
-    start,
-    length: end - start + 1,
-    prefetch: false
-  })
-  // The node counts this read, so a clear or a blob garbage pass does not compete with the film for the disk.
-  const untrack = trackRead?.(media.coreKeyHex)
-  const finish = () => {
-    reader.closed = true
-    media.readers.delete(reader)
-    untrack?.()
-    rs.destroy()
-  }
-  const resume = () => {
-    if (!reader.holding && reader.drained) rs.resume()
-  }
-  media.readers.add(reader)
-  media.lastReaderAt = reader.at
-  rs.on('data', (chunk) => {
-    reader.pos += chunk.byteLength
-    reader.sent += chunk.byteLength
-    reader.at = Date.now()
-    media.servedBytes += chunk.byteLength
-    if (!res.write(chunk)) {
-      reader.drained = false
-      rs.pause()
-    }
-    if (reader.sent >= HOLD_AFTER_BYTES && !reader.holding && reader.at - reader.checkedAt >= 500) {
-      reader.checkedAt = reader.at
-      reader.holding = true
-      rs.pause()
-      holdIfThin(media, reader)
-        .catch(logQuiet('cast holdIfThin failed:'))
-        .finally(() => {
-          reader.holding = false
-          resume()
-        })
-    }
-  })
-  res.on('drain', () => {
-    reader.drained = true
-    resume()
-  })
-  rs.once('end', () => {
-    media.readers.delete(reader)
-    untrack?.()
-    res.end()
-  })
-  rs.once('error', () => {
-    finish()
-    res.destroy()
-  })
-  res.once('close', finish)
-  onReader()
-}
-
-// A TV receiver on `node`, the node the host opened for it (with `receiverKeyPair`, so pairings last). It advertises
-// itself over mDNS, answers senders on the cast channel of their connection to that node, downloads what they cast
-// over the swarm, and serves it to its own player on a loopback port.
 export async function createReceiver({
   storage,
-  // Where the node keeps the films it plays, when that is another disk than `storage`.
   peerStorage = null,
   name = os.hostname?.() || 'PearTube TV',
   port = RECEIVER_PORT,
@@ -496,7 +260,6 @@ export async function createReceiver({
   openAuth = false,
   onCommand = null,
   onChange = null,
-  // How long a load lasts that the TV shows no sign of playing.
   loadIdleMs = LOAD_IDLE_MS
 }) {
   if (!node) throw new Error('A receiver needs a node')
@@ -533,10 +296,7 @@ export async function createReceiver({
     }
   }
 
-  // One sliding download window ahead of the player, sized in seconds of the stream (its average bitrate, or the
-  // player's recent read rate up to twice that) and shrunk by the free disk. Every EVICT_EVERY_MS, watched blocks more
-  // than BEHIND_SECONDS (at least 64 MiB) behind the earliest reader are cleared, so the cache stays about one window
-  // plus that margin and each pass clears only ~15 s of the stream: never a disk-sized clear on an SD card.
+  // Bound read-ahead by disk space and trim behind the earliest reader.
   async function steerReadAhead(media) {
     const { core, blob } = media
     if (!core?.opened || core.closing || !blob?.blockLength) return
@@ -545,7 +305,6 @@ export async function createReceiver({
     const lead =
       readers.filter((r) => r.sent >= 2 * 1024 * 1024).sort((a, b) => b.at - a.at)[0] ||
       readers[readers.length - 1]
-    // A player reading the blocks over the media session is no HTTP reader: the node knows the byte it last read.
     const direct = lead ? undefined : node.streamProgress?.().get(media.coreKeyHex)
     let leadByte = 0
     if (lead) leadByte = lead.pos
@@ -563,8 +322,6 @@ export async function createReceiver({
     const fullEnd = Math.min(last, first + Math.ceil((rate * READ_AHEAD_SECONDS) / bs))
     const cachedAhead = (await core.count(first, fullEnd)) * bs
     const free = freeDiskBytes(peerRoot)
-    // The floor keeps a jitter buffer when the reserve is already used, but never more than the disk can hold above
-    // STREAM_FLOOR_BYTES: below that the window shrinks to the block being read and the player reads on demand.
     const wanted = Math.max(
       rate * MIN_READ_AHEAD_SECONDS,
       Math.min(rate * READ_AHEAD_SECONDS, free - STREAM_RESERVE_BYTES + cachedAhead)
@@ -588,13 +345,7 @@ export async function createReceiver({
       win?.range.destroy()
       media.window = { range, start: first, end }
     }
-    // Trimming waits until the disk needs the space: each pass is block clears plus a compaction on the storage
-    // thread, and on the Pi's SSD with 960 GB free that every-15 s burst only competed with playback. Under the
-    // reserve it runs every 3 s and keeps only 64 MiB behind, so the disk never fills mid-film. It also waits while
-    // the player starts or seeks (buffering, or a reader opened in the last 20 s) unless the disk is nearly full:
-    // after a seek everything before the new spot counts as watched, and clearing hundreds of MB then held up the
-    // new reads (the Pi went 10 s without receiving a byte). Each pass clears at most twice what the stream plays
-    // between passes, so a backlog drains over several passes.
+    // Clears compete with reads, especially just after a seek. Defer them unless space is tight.
     const plan = evictPlan(free, rate)
     const settling =
       (media === activeMedia && state.buffering) ||
@@ -624,7 +375,6 @@ export async function createReceiver({
     steering = true
     try {
       const now = Date.now()
-      // A player reading the film, over HTTP or the media session, plays the load.
       if (activeMedia) {
         const read = `${activeMedia.servedBytes}:${node.streamProgress?.().get(activeMedia.coreKeyHex)}`
         if (read !== activeMedia.lastRead) loadSeenAt = now
@@ -651,8 +401,7 @@ export async function createReceiver({
   const readAheadTimer = setInterval(steerStreams, 1000)
   readAheadTimer.unref?.()
 
-  // Cast channels senders have open, those sent each state change, and, for those whose last push the connection
-  // took with a false ("wait for drain"), their 'drain' listener and whether a newer state is waiting.
+  // Coalesce state updates while a subscriber waits for drain.
   const controls = new Set()
   const subscribers = new Set()
   const draining = new Map() // control -> { ondrain, behind }
@@ -683,10 +432,8 @@ export async function createReceiver({
     return cachedFreeBytes
   }
 
-  // What this device's own screen shows: who the receiver is, how to pair with it, and what it plays.
   function info() {
     const uri = pairingUri()
-    // Hold the rendered QR SVG hot in memory so playback state ticks never re-run Reed-Solomon math on QuickJS.
     if (uri !== cachedQrUri) {
       cachedQrUri = uri
       cachedQrSvg = qrSvg(uri)
@@ -759,8 +506,6 @@ export async function createReceiver({
     return state
   }
 
-  // Ends what the current load reads: the peers its link names as holders (with their busy-relay retries) and its
-  // read-ahead. Every place that ends or replaces the load calls this.
   function endLoad() {
     for (const leave of holders) leave()
     holders = []
@@ -850,9 +595,6 @@ export async function createReceiver({
       window: null
     }
     rememberStream(activeMedia)
-    // A player on the media session reads this node's own key for the film (`mediaKey`) like any library entry; one
-    // that only speaks HTTP reads the windowed route (bounded read-ahead), not the node's blob server, which would
-    // download to the end of the film.
     return {
       load,
       entry,
@@ -912,7 +654,6 @@ export async function createReceiver({
     }
 
     if (action === 'stop') {
-      // Keep seededBlobs downloading & seeding in Corestore so this TV remains a normal swarm peer.
       loads++
       endLoad()
       await dispatchCommand({ seq: ++commandSeq, action: 'stop' })
@@ -954,34 +695,8 @@ export async function createReceiver({
     return updateState(nextPatch)
   }
 
-  // The receiver's own player reads the film here. The port answers this device only.
-  const httpSrv = attachSocketTracker(
-    createServer((req, res) => {
-      const p = new URL(req.url || '/', 'http://127.0.0.1').pathname
-      const streamMatch =
-        (req.method === 'GET' || req.method === 'HEAD') &&
-        p.match(/^\/cast\/v1\/p2p\/([0-9a-f]{32})$/)
-      const media = streamMatch && streams.get(streamMatch[1])
-      if (media) return serveWindowedStream(media, req, res, steerStreams, node.trackRead)
-      // Playback telemetry for a tool on this device (android/capture-network.mjs through `adb forward`).
-      if (req.method === 'GET' && p === '/cast/v1/info') {
-        res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(
-          JSON.stringify({
-            deviceId: identity.deviceId,
-            name: identity.name,
-            routes: node.status().routes,
-            state
-          })
-        )
-        return
-      }
-      res.writeHead(404, CORS)
-      res.end()
-    })
-  )
-
-  actualPort = await listenHttp(httpSrv, port, '127.0.0.1')
+  const httpSrv = createReceiverServer({ streams, steerStreams, node, identity, getState: () => state })
+  actualPort = await httpSrv.listen(port)
 
   function failedPairings(onLan, peerHex) {
     const now = Date.now()
@@ -995,9 +710,7 @@ export async function createReceiver({
       throw new Error('Too many pairing attempts; wait 15 seconds')
     return { kind, peer }
   }
-  // Pairing and remote control: the only way in besides this device's own screen. Any peer that connects to the node
-  // can send these, so each request is checked. An open receiver is open to the room it is in (LAN links), not to
-  // every peer on the internet.
+  // Open pairing applies to LAN connections only.
   function trustedOn(control) {
     const onLan = node.isLanConnection(control.conn)
     return { onLan, trusted: openAuth && onLan }
@@ -1023,8 +736,7 @@ export async function createReceiver({
         pairFailures.peers.set(peerHex, peer)
         throw new Error('Invalid TV pairing code')
       }
-      // An open receiver takes any LAN link without a code, so it hands that peer no permanent token: a saved one
-      // would keep working from anywhere after the room is left.
+      // Never give a trusted LAN guest a token that would also work remotely.
       return pairedToWire({
         deviceId: identity.deviceId,
         name: identity.name,
@@ -1062,8 +774,6 @@ export async function createReceiver({
   const stopServing = node.onConnection(serve)
   for (const conn of node.peerConnections()) serve(conn)
 
-  // The advertisement names the node's LAN endpoint, the address a sender dials. It is renewed when that changes, each
-  // time under a name never used before (see adNonce in src/lan.js): senders know a receiver by TXT `id` and `name`.
   let adSig = ''
 
   async function refreshMdns() {
@@ -1144,9 +854,6 @@ export async function createReceiver({
     state: () => state,
     reportState(patch) {
       if (!patch || typeof patch !== 'object') return state
-      // The player stopped (idle) or could not start (failed). A report that names its load by `seq` ends only that
-      // load: it frees the peers read for it and stops reading ahead, and a report for an older load changes nothing.
-      // One without `seq`, from an older player, acts as before.
       const ends = Boolean(patch.idle || patch.failed)
       if (patch.seq != null && Number(patch.seq) !== loadSeq) return state
       loadSeenAt = Date.now()
@@ -1185,7 +892,6 @@ export async function createReceiver({
             : state.droppedFrames || 0,
         error
       })
-      // Playback finished, yet our Corestore keeps seeding the cached video P2P to the swarm!
       if (ended) activeMedia = null
       return next
     },
@@ -1211,13 +917,11 @@ export async function createReceiver({
       for (const stop of unserve.values()) stop()
       unserve.clear()
       for (const control of [...controls]) control.close()
-      await httpSrv.closeAllAndStop()
+      await httpSrv.close()
     }
   }
 }
 
-// The sender's side: finds receivers by mDNS, keeps the ones it paired with, and casts to one over this device's
-// node. It also runs this device's own receiver, when the device is a TV.
 export function createCastController({
   storage,
   getNode,
@@ -1256,7 +960,7 @@ export function createCastController({
   const getOrEnsureNode = async () => getNode() || (ensureNode ? await ensureNode() : null)
 
   function persistSaved() {
-    writeJsonAtomic(savedFile, [...saved.values()])
+    writeJsonState(savedFile, [...saved.values()], { mode: 0o600 })
   }
 
   async function refreshBrowse(host) {
@@ -1292,7 +996,6 @@ export function createCastController({
               publicKey: HEX64.test(String(txt.pk || '').toLowerCase())
                 ? String(txt.pk).toLowerCase()
                 : '',
-              // Where the receiver's node answers on this LAN.
               lan: lanPort > 0 ? { host: addr, port: lanPort } : null,
               auth: txt.auth === 'open' ? 'open' : 'code',
               // A receiver on another PearTube version advertises another `v`, refuses this one's channel, and is
@@ -1315,20 +1018,22 @@ export function createCastController({
     }
   }
 
-  const pairedWith = (disc) =>
-    saved.get(disc.id) ||
-    [...saved.values()].find((s) => s.publicKey && s.publicKey === disc.publicKey) ||
-    null
-  // The id a discovered receiver is listed under: its saved pairing's (matched by id or by key, since a receiver can
-  // advertise another id than the one pairing saved), else its own. The list and the dial resolve it the same way.
-  const listedId = (disc) => pairedWith(disc)?.id || disc.id
+  // A receiver may advertise a different id from its saved pairing.
+  function pairedWith(disc) {
+    const exact = saved.get(disc.id)
+    if (exact) return exact
+    for (const pair of saved.values()) {
+      if (pair.publicKey && pair.publicKey === disc.publicKey) return pair
+    }
+    return null
+  }
 
   function listReceivers() {
     const merged = new Map()
     const put = (id, row) => merged.set(id, { id, online: true, p2p: true, ...row })
     for (const d of discovered.values()) {
       const pair = pairedWith(d)
-      put(listedId(d), {
+      put(pair?.id || d.id, {
         name: d.name || pair?.name || 'PearTube TV',
         host: d.host,
         publicKey: pair?.publicKey || d.publicKey,
@@ -1355,10 +1060,15 @@ export function createCastController({
 
   // What is known about a receiver: what pairing saved and what mDNS shows now. The saved key wins: mDNS is unsigned.
   function receiverTarget(receiverId) {
-    const disc =
-      discovered.get(receiverId) ||
-      [...discovered.values()].find((d) => listedId(d) === receiverId) ||
-      null
+    let disc = discovered.get(receiverId)
+    if (!disc) {
+      for (const candidate of discovered.values()) {
+        if ((pairedWith(candidate)?.id || candidate.id) === receiverId) {
+          disc = candidate
+          break
+        }
+      }
+    }
     const pair = saved.get(receiverId) || (disc && pairedWith(disc))
     return {
       publicKey: pair?.publicKey || disc?.publicKey || '',
@@ -1370,14 +1080,10 @@ export function createCastController({
     }
   }
 
-  // Each channel to a receiver joins its peer under an owner of its own, so the end of one never leaves a peer that
-  // another channel, a pairing or a newer cast, still uses.
+  // Peer ownership is per channel: ending one cast must not release a newer one.
   let holds = 0
 
-  // Connects this device's node to the receiver's node, on the LAN when mDNS showed its address, opens the cast
-  // channel on that connection (src/cast-control.js) and passes it to `use`. The channel and the peer join outlive
-  // `use` only when it calls `keep`, which returns the function that ends both; any failure, timeout or replacement
-  // before that ends them here.
+  // Only keep() transfers ownership of the channel and peer join to the caller.
   async function withReceiver({ publicKey, lan = null, current = true }, handlers, use) {
     if (!HEX64.test(publicKey))
       throw new Error('This receiver has no key: pair it again with its link or code')
@@ -1408,8 +1114,6 @@ export function createCastController({
     }
   }
 
-  // Pairs with a receiver: by its link, which carries the token, or by the 6-character code on its screen. `address`
-  // is a receiver's 64-hex key as a user typed it.
   async function pairReceiver({
     id = '',
     code = '',
@@ -1468,8 +1172,7 @@ export function createCastController({
     return { removed }
   }
 
-  // Each cast or attach owns the session only while no newer cast, attach or stop came after it: those take
-  // seconds, and one that finishes after it was replaced must not install its connection.
+  // A newer cast, attach or stop invalidates outstanding session opens.
   let attempt = 0
   // A newer Play or Stop retires a film still resolving, before it can touch the relay.
   let playIntent = 0
@@ -1483,8 +1186,6 @@ export function createCastController({
     session?.release()
   }
 
-  // Opens the control channel for a cast or an attach, subscribes, sends `wire` and makes the session the active one
-  // unless a newer cast, attach or stop replaced it. The session shows state pushes once it is active.
   function openSession(receiverId, target, checkBeforeSend, wire, timeoutMs) {
     const session = {
       receiverId,
@@ -1637,9 +1338,6 @@ export function createCastController({
     if (!key) throw new Error('Entry key or watch URI required to cast')
     const raw = await node.findEntry(key)
     if (!raw) throw new Error(`Entry not found: ${key}`)
-    // A search across all sources, so every copy of the file stays in its failover group. The search lists one key per
-    // file, and another channel's key can win over this one (a followed channel's, for an opened watch link); the link
-    // still names this key's own channel, where the TV finds the file.
     const list = await node.search(raw.id)
     const item = list.find((e) => e.key === key) || {
       key,
@@ -1725,8 +1423,6 @@ export function createCastController({
     )
   }
 
-  // Reconnects as a remote control to a TV receiver that is already playing on its own. While a TV is slow to answer,
-  // the app may ask again from several places; those asks share the one in flight, so none replaces it before it opens.
   function castAttach({ receiverId }, checkWorker) {
     const inFlight = opening.get(receiverId)
     if (inFlight?.attempt === attempt) return inFlight.done
@@ -1865,7 +1561,6 @@ export function createCastController({
 
   return {
     setLanHost: async (host) => {
-      // Looking for TVs on this LAN is when this device's node should become reachable to them.
       getNode()?.joinLanTopic('cast', CAST_LAN_TOPIC)
       await refreshBrowse(host)
       await localReceiver?.setHost(host)

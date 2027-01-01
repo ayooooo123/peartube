@@ -19,7 +19,7 @@ import { sbBufferedAhead } from '../web/assets/player-session.js'
 import { createNetworkViz } from '../web/assets/ui-network-viz.js'
 import { createExternalStreaming } from '../web/assets/ui-external-streaming.js'
 import { createCastRemote } from '../web/assets/ui-cast-remote.js'
-
+import { createTitleSuggestions } from '../web/assets/ui-title-suggestions.js'
 const assetUrl = rel => {
   try {
     return new URL(rel, import.meta.url)
@@ -70,7 +70,6 @@ const ASSET_VER = (() => {
   return lock ? '?v=' + lock.slice(0, 12) + h.toString(16).padStart(8, '0') : ''
 })()
 
-// Single-page dashboard for relays & local client daemons; textContent guards every peer string.
 export const page = `<!doctype html>
 <html lang="en">
 <head>
@@ -205,7 +204,6 @@ export const page = `<!doctype html>
   .room-ctl { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; min-height: 34px; margin-bottom: 24px; }
   .room-ctl > .count { margin-left: auto; color: var(--dim); font-size: 13px; font-variant-numeric: tabular-nums; }
   .kinds { display: flex; gap: 8px; flex-wrap: wrap; margin-right: auto; }
-  /* Albums, artists or tracks: one of the three, and always one. */
   .seg { display: inline-flex; gap: 2px; padding: 3px; border: 0; border-radius: var(--r-pill); background: var(--wash); }
   .seg-btn { min-height: 30px; padding: 0 13px; border: 0; border-radius: var(--r-pill); background: transparent; color: var(--dim); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease); }
   .seg-btn:hover { color: var(--text); }
@@ -231,10 +229,7 @@ export const page = `<!doctype html>
   .ft-name { min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .ft-of { flex: 0 1 50%; min-width: 0; margin-left: auto; color: var(--dim); font-size: 13px; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .src-in > .btn { margin-left: auto; }
-  /* ==== end Places ==== */
   main { max-width: 1440px; margin: 0 auto; padding: 24px 28px 96px; }
-  /* Until the library answers, the page shows only its note: the rooms reveal themselves in their final place,
-     so nothing the reader can see moves when the data lands. */
   .boot { max-width: 1440px; margin: 0 auto; color: var(--dim); font-size: 15px; }
   body:not(.loaded) [data-panel] { visibility: hidden; }
   h2 { font-size: 20px; font-weight: 700; letter-spacing: -0.015em; margin: 40px 0 16px; display: flex; align-items: baseline; gap: 10px; }
@@ -259,7 +254,6 @@ export const page = `<!doctype html>
   .btn.quiet { background: transparent; border-color: transparent; color: var(--dim); }
   .btn.quiet:hover:not(:disabled) { color: var(--text); background: var(--wash); border-color: transparent; }
   .btn:disabled { opacity: .45; cursor: default; }
-  /* A press shows at once, before the click lands. */
   .btn:active:not(:disabled), .np-btn:active:not(:disabled), .seg-btn:active, .chip:active:not([aria-disabled='true']), .track-play:active, .person:active, .brand:active svg, .np-art:active, .album-open:active .sleeve { transform: scale(.96); }
   .tabs a:active, .row-all:active, .page-by:active, .track-of:active, .np-title:active, .np-sub a:active, .music-link:active, .np-action:active { opacity: .7; }
   .chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 14px; }
@@ -268,7 +262,6 @@ export const page = `<!doctype html>
   .chip[aria-expanded='true'] { background: var(--wash-hover); color: var(--text); }
   .panel { margin-top: 14px; padding-top: 14px; }
   .list { display: flex; flex-direction: column; gap: 6px; }
-  /* Jobs are ephemeral: keep them from pushing the library below the fold. */
   #jobs { max-height: 268px; overflow-y: auto; scrollbar-width: thin; padding-right: 4px; }
   .item.job { padding: 10px 14px; }
   .item.job .name { font-size: 14px; }
@@ -296,7 +289,6 @@ export const page = `<!doctype html>
   .tile-progress { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; border-radius: 0; background: rgba(255,255,255,.22); overflow: hidden; }
   .tile-progress > span { display: block; height: 100%; background: var(--brand); }
   .more { grid-column: 1 / -1; display: flex; justify-content: center; padding: 12px; }
-  /* ==== Keep playing: the newest unfinished thing large, the others beside it ==== */
   #keepWrap { margin-bottom: 40px; }
   .keep { display: grid; grid-template-columns: minmax(0, 620px) minmax(0, 1fr); gap: 24px; align-items: start; }
   .keep.alone { grid-template-columns: minmax(0, 620px); }
@@ -318,7 +310,6 @@ export const page = `<!doctype html>
   .keep-row .keep-art.square { width: 72px; }
   .keep-row .sleeve-mono { font-size: 24px; }
   .keep-row .grow { display: flex; flex-direction: column; gap: 2px; }
-  /* ==== A page of its own: one album, one artist, one title. The art stays in view beside what it is about. ==== */
   .page-bar { display: flex; margin: 0 0 10px -8px; }
   .page { display: grid; grid-template-columns: 300px minmax(0, 860px); column-gap: 32px; align-items: start; }
   .page-art { grid-column: 1; grid-row: 1 / span 4; position: sticky; top: 88px; }
@@ -354,7 +345,6 @@ export const page = `<!doctype html>
   a.tile { color: inherit; text-decoration: none; }
   #ytSave { width: min(760px, calc(100% - 24px)); max-height: calc(100% - 48px); padding: 0; border: 0; border-radius: var(--r-panel); background: var(--card-fill); color: var(--text); box-shadow: 0 40px 90px rgba(0,0,0,.5); }
   #ytSave::backdrop { background: color-mix(in srgb, #05060a 72%, transparent); backdrop-filter: blur(6px); }
-  /* The TVs dialog and the other sheets: a lifted surface over a dimmed, blurred page, with no edge. */
   dialog.sheet { width: min(440px, calc(100% - 24px)); max-height: calc(100% - 48px); padding: 0; border: 0; border-radius: 20px; background: var(--card-fill); color: var(--text); box-shadow: 0 32px 80px rgba(0,0,0,.68); }
   dialog.sheet::backdrop { background: color-mix(in srgb, #05060a 76%, transparent); backdrop-filter: blur(8px); }
   .sheet-body { position: relative; padding: 22px; }
@@ -512,7 +502,6 @@ export const page = `<!doctype html>
   .cand { display: flex; align-items: center; gap: 10px; padding: 8px; border: 1px solid transparent; border-radius: 10px; background: var(--raised); cursor: pointer; font-weight: 500; }
   .cand:has(input:checked) { border-color: var(--brand); background: var(--raised); }
   .cand .poster { width: 32px; height: 48px; font-size: 14px; }
-  /* A menu is a modal dialog beside its control (placeMenu); on a narrow screen it is a sheet at the bottom. */
   html.has-overlay { overflow: hidden; }
   dialog.menu { position: fixed; inset: auto; margin: 0; width: 260px; max-width: calc(100vw - 16px); max-height: calc(100dvh - 16px); overflow-y: auto; overscroll-behavior: contain; padding: 6px; background: var(--card-fill); color: var(--text); border: 1px solid var(--float-edge); border-radius: var(--r-card); box-shadow: 0 18px 50px rgb(0 0 0 / .45); }
   dialog.menu::backdrop { background: transparent; }
@@ -531,7 +520,6 @@ export const page = `<!doctype html>
   .toast-close:hover { opacity: 1; background: color-mix(in srgb, currentColor 14%, transparent); }
   .toast-close svg { width: 13px; height: 13px; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; fill: none; }
   .vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-  /* The browser cinema HUD borrows the Mac player's over-picture chrome and quiet violet controls. */
   #playerModal { --p-bg:#08090c; --p-surface:#101218; --p-text:#f2f4f8; --p-dim:#98a0b3;
     position: fixed; inset: 0; background: var(--p-bg); color: var(--p-text); z-index: 100; display: none; flex-direction: column; overflow: hidden; }
   #playerModal.open { display: flex; }
@@ -573,7 +561,6 @@ export const page = `<!doctype html>
   .p-bar .row { justify-content: space-between; }
   .p-bar .row .row { justify-content: flex-start; }
   #pSeek { width: 100%; accent-color: var(--brand); padding: 0; cursor: pointer; }
-  /* Chapters: gaps cut the seek bar at chapter starts; Now card, filmstrip, and See all sheet sit above it. */
   .p-seek-wrap { position: relative; }
   .p-seek-segs { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
   .p-seek-segs span { position: absolute; top: 50%; width: 2px; height: 5px; margin: -2.5px 0 0 -1px; background: rgba(0,0,0,.62); border-radius: 1px; }
@@ -726,7 +713,6 @@ export const page = `<!doctype html>
     .p-ch-card { flex-basis: 120px; }
     #playerModal.mini { right: 12px; bottom: calc(12px + var(--nav-h)); }
   }
-  /* ==== Music: sleeves, the album grid, artists and track rows ==== */
   .sleeve { position: relative; flex: none; width: 64px; height: 64px; border-radius: 8px; display: flex; align-items: center; justify-content: center; overflow: hidden; color: rgba(255,255,255,.95); box-shadow: var(--frame-optical); }
   .sleeve-mono { font-weight: 800; font-size: 24px; letter-spacing: -0.03em; line-height: 1; text-shadow: 0 2px 12px rgba(0,0,0,.28); }
   .sleeve-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
@@ -742,7 +728,6 @@ export const page = `<!doctype html>
   .album-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
   .album-name { font-weight: 600; font-size: 14px; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .album-artist { color: var(--dim); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  /* Law 1: bare optical framing with no resting corner play badges over artwork. */
   .artist-card { display: flex; flex-direction: column; gap: 2px; min-width: 0; color: inherit; text-decoration: none; }
   .stack { position: relative; display: block; width: 100%; aspect-ratio: 1; margin-bottom: 8px; }
   .stack .sleeve { position: absolute; width: 84%; height: 84%; border-radius: var(--r-card); transition: transform var(--t-base) var(--ease); }
@@ -769,7 +754,6 @@ export const page = `<!doctype html>
   .rows.tracks .track-play.on .i-pause { display: block; }
   .rows.tracks .row-item:hover .track-play, .rows.tracks .row-item.now .track-play { color: var(--text); background: transparent; }
   .rows.tracks .row-item.now .track-play { color: var(--ring); }
-  /* A track away from its album: the name is the button, and the play sign stands quietly in front of it. */
   .rows.tracks.flat .row-item { display: grid; grid-template-columns: minmax(0, 2.2fr) minmax(0, 1fr) minmax(0, 1.2fr) 36px auto; gap: 12px; align-items: center; padding: 0 8px; }
   .rows.tracks .track-play.flat { width: auto; height: auto; min-height: 42px; justify-content: flex-start; gap: 10px; padding: 0; color: var(--text); font-size: 14.5px; }
   .rows.tracks .track-play.flat svg { flex: none; }
@@ -788,8 +772,6 @@ export const page = `<!doctype html>
   .track-dl svg, .track-del svg { width: 18px; height: 18px; }
   .row-item:hover .track-dl, .track-dl:focus-visible, .row-item:hover .track-del, .track-del:focus-visible, .track-del.armed { opacity: 1; }
   .track-dl:hover, .track-del:hover { color: var(--text); background: var(--surface); }
-  /* Home shows one line of each room: the tiles that do not fit are left out, not wrapped or cut. These rules
-     come after every grid they narrow, and name both classes, so neither order nor weight can undo them. */
   .grid.row-grid, .album-grid.row-grid { grid-template-columns: repeat(7, minmax(0, 1fr)); }
   .row-grid > :nth-child(n+8) { display: none; }
   .wide-grid.row-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
@@ -810,7 +792,6 @@ export const page = `<!doctype html>
     .wide-grid.row-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .wide-grid.row-grid > :nth-child(n+3) { display: none; }
   }
-  /* ==== Sources: Soulseek and YouTube search, save and progress ==== */
   .slsk-port { margin-top: 12px; font-size: 13px; color: var(--dim); line-height: 1.45; overflow-wrap: anywhere; }
   .slsk-port.alert { background: var(--raised); border-left: 4px solid var(--warn); border-radius: 8px; padding: 10px 12px; color: var(--text); }
   .slsk-port code { font-size: 12.5px; background: var(--surface); padding: 1px 5px; border-radius: 4px; }
@@ -1336,7 +1317,6 @@ export const page = `<!doctype html>
   @media (pointer: coarse) and (min-width: 701px) and (max-width: 860px) {
     .find-box { flex: 1 1 0; min-width: 96px; }
   }
-  /* ==== end Socratic Craft ==== */
 </style>
 </head>
 <body>
@@ -1386,7 +1366,6 @@ export const page = `<!doctype html>
     <div class="msg err" id="authMsg" role="alert"></div>
   </form>
 
-  <!-- ==== Home: paired Listen/Watch quick start, what is not finished, pinned Liked Songs, The Porch, then a row of music and a row of video ==== -->
   <section id="tab-home" data-panel="home">
     <div id="homeHero" hidden></div>
     <section id="keepWrap" hidden>
@@ -1399,7 +1378,6 @@ export const page = `<!doctype html>
     <div id="homeCurated"></div>
   </section>
 
-  <!-- ==== Listen: the music room ==== -->
   <section id="tab-listen" data-panel="listen" hidden>
     <div class="view-head" id="listenCtl" hidden>
       <h2 class="view-title">Listen</h2>
@@ -1421,7 +1399,6 @@ export const page = `<!doctype html>
     <div class="shelf" id="albums"></div>
   </section>
 
-  <!-- ==== Watch: the video room ==== -->
   <section id="tab-watch" data-panel="watch" hidden>
     <div class="view-head" id="watchHead" hidden>
       <h2 class="view-title" id="watchTitle">Watch</h2>
@@ -1435,17 +1412,14 @@ export const page = `<!doctype html>
     <div id="watchCurated"></div>
   </section>
 
-  <!-- ==== One album, one artist, one title: a page of its own, under the room it belongs to ==== -->
   <section id="detail" data-panel="detail" aria-labelledby="detailTitle" hidden>
     <div class="page-bar"><button class="btn quiet" id="detailClose" type="button">Back</button></div>
     <div id="detailBody"></div>
   </section>
 
-  <!-- ==== Search: one field in the top bar; the library first, then what is outside it ==== -->
   <section id="tab-search" data-panel="search" hidden>
     <div id="findLib"></div>
     <h2>Not in your library</h2>
-    <!-- ==== Sources: one search over Soulseek, YouTube and other relays ==== -->
     <form id="srcForm" class="card">
       <div class="src-in" id="srcIn"><span class="label" id="srcInLabel">Search in</span><div class="chips" id="srcChips" role="group" aria-labelledby="srcInLabel"></div><button class="btn primary" type="submit" id="srcBtn">Search</button></div>
       <span class="hint" id="srcHint">Finds albums on peers and mirrors them here.</span>
@@ -1476,12 +1450,8 @@ export const page = `<!doctype html>
         <button class="btn quiet" type="button" id="ytPickClear">Clear</button>
       </div>
     </form>
-    <!-- ==== end Sources ==== -->
   </section>
 
-  <!-- ==== Discover: quiet craft unification — no competing search field at rest, borderless topic rail,
-       on-demand creator follow disclosure, Movies and shows, visited shelves, and library artists. Nothing asks a
-       third-party source until the user clicks a topic, catalog chip, or has followed creators. ==== -->
   <section id="tab-discover" data-panel="discover" hidden>
     <div class="disc-top">
       <h2 class="page-title">Discover</h2>
@@ -1530,7 +1500,6 @@ export const page = `<!doctype html>
     <div class="card slsk-browse" id="slskBrowse"></div>
   </section>
 
-  <!-- ==== Similar titles: full-width infinite-scroll grid ==== -->
   <section id="tab-similar" data-panel="similar" aria-labelledby="similarHeading" hidden>
     <div class="page-bar"><button class="btn quiet" id="similarBack" type="button">Back</button></div>
     <div class="similar-page-head">
@@ -1547,7 +1516,6 @@ export const page = `<!doctype html>
     </div>
   </section>
 
-  <!-- ==== Add to library: links, pages, folders, catalogs and channels ==== -->
   <section id="tab-add" data-panel="add" hidden>
     <h2 class="page-title">Add to library</h2>
     <div class="card">
@@ -1903,7 +1871,6 @@ export const page = `<!doctype html>
 <script>
 const $ = id => document.getElementById(id)
 const el = (t, c, txt) => { const e = document.createElement(t); if (t === 'button') e.type = 'button'; if (c) e.className = c; if (txt != null) e.textContent = txt; return e }
-// Builds an element: h('button', { class: 'btn', onclick }, 'Label', child, ...). Strings always land as text.
 function h (tag, attrs, ...kids) {
   const e = document.createElement(tag)
   if (tag === 'button') e.type = 'button'
@@ -1928,7 +1895,6 @@ function duration (s) {
 
 let token = localStorage.getItem('peartube.token') || ''
 let needsToken = false
-// The token header every owner route needs; a 401 shows the sign-in form. api() and the streamed search share them.
 function authHeaders (json) {
   const headers = {}
   if (json) headers['content-type'] = 'application/json'
@@ -1941,8 +1907,6 @@ function signInFirst (sent) {
   if (needsToken) $('authForm').hidden = false
   return new Error('Sign in with the access token first.')
 }
-// Every call goes through here: the token rides along, a 401 asks for it, errors come back as messages.
-// silence: give up after this many milliseconds without a new byte, for a read that others wait for. A slow one goes on.
 async function api (path, { method, body, silence } = {}) {
   const cut = silence ? new AbortController() : null, sent = token
   let timer = 0
@@ -2033,12 +1997,10 @@ function copyText (text) {
 }
 const copyBtn = (label, text, fk) => h('button', { class: 'btn', 'data-fk': fk || null, disabled: !text, title: text || 'Nothing to copy yet.', onclick: () => copyText(text) }, label)
 
-// Holds the lists still while a finger is down, so an update never moves a button mid-press. Source groups that
-// answered during the press wait in srcHeld and are drawn when it ends.
+// Do not replace the element between pointerdown and click.
 let pressing = false, refreshQueued = false, player = null, playerEntry = null, lastResumeSave = 0
 let playerOpener = null, playerSeq = 0, playerState = 0
 let srcHeld = null // null, or { names: Set of source groups whose answer is waiting for the press to end, said: the status line for it }
-// Where the mouse rests (never a finger, which leaves): what a redraw above it must not move.
 let srcPointer = null
 addEventListener('pointerdown', () => { pressing = true })
 addEventListener('pointermove', ev => { srcPointer = ev.pointerType === 'mouse' ? [ev.clientX, ev.clientY] : null }, { passive: true })
@@ -2054,12 +2016,9 @@ for (const evName of ['pointerup', 'pointercancel', 'blur']) {
 
 const S = { status: {}, sources: { sources: [], discovered: [], published: [] }, entries: [], jobs: [], plugins: [], cast: null, chromecast: { devices: [], status: null, failClosed: null }, settings: null, identity: null, metaSources: null }
 const plugin = name => S.plugins.find(p => p.name === name) || {}
-// The sources this page can search, in the order their groups are drawn: the one that can hold the better
-// copy first. Display names only; the ids stay off screen.
 const SOURCES = [['soulseek', 'Soulseek'], ['youtube', 'YouTube'], ['soundcloud', 'SoundCloud'], ['rumble', 'Rumble']]
 const SOURCE_NAMES = new Set(SOURCES.map(s => s[0]))
 const sourceLabel = name => (SOURCES.find(s => s[0] === name) || [name, 'This source'])[1]
-// A copy saved from YouTube or SoundCloud is lossy at about 128 kbps, and its id says where it came from.
 const YT_CODEC = 'AAC 128 kbps'
 const YT_LABEL = 'YouTube · ' + YT_CODEC
 const SC_LABEL = 'SoundCloud · 128 kbps'
@@ -2068,14 +2027,9 @@ const isSc = e => String((e && e.id) || '').startsWith('sc:')
 const setting = key => S.settings && S.settings.settings[key]
 const sval = key => setting(key) ? setting(key).value : undefined
 
-// ---- Places. The address names the place: the rooms (Home, Listen, Watch, Discover), the page of one album, artist
-// or title, a person's shelf, Search, Add to library and the relay's own pages. An old link keeps working: #library is
-// Home, #music is Listen, #find is Search, and #tv opens the TVs dialog over the room this browser was in last. With
-// no place in the address the page opens the room this browser was in last, and Home on a first visit.
 const PLACES = { home: 'Home', listen: 'Listen', watch: 'Watch', discover: 'Discover', album: 'Album', artist: 'Artist', title: 'Title', similar: 'Similar', shelf: 'Shelf', search: 'Search', add: 'Add to library', playing: 'Music player', channels: 'Channels', sharing: 'Sharing', settings: 'Settings' }
 const OLD_PLACES = { library: 'home', music: 'listen', find: 'search', network: 'sharing' }
 const ROOMS = ['home', 'listen', 'watch', 'discover']
-// A page of its own belongs to a room: the room stays lit in the bar, and leaving the page returns to it.
 const DETAIL_ROOM = { album: 'listen', artist: 'listen', title: 'watch' }
 const PAGE_ROOM = { shelf: 'discover', playing: 'listen', similar: 'watch' }
 const ROOM_KEY = 'peartube-room'
@@ -2098,8 +2052,6 @@ function readPlace () {
   if (Object.hasOwn(PLACES, name)) return { name, arg }
   return { name: lastRoom(), arg: '', tvs: named === 'tv' }
 }
-// A place opens at its top, and Back or Forward returns to where the reader was. Each history entry gets a number
-// the first time it is shown; the last scroll position seen under that number is kept while the page lives.
 const scrollAt = new Map()
 const placeBase = Date.now()
 let placeSeq = 0
@@ -2121,7 +2073,6 @@ function enterPlace () {
   placeId = id
   return back ? scrollAt.get(id) : 0
 }
-// Go to a place and do something there once it is drawn (scroll to a card, focus a field).
 let afterPlace = null
 function goPlace (hash, then) {
   if (location.hash === hash) { if (then) then(); return }
@@ -2147,7 +2098,6 @@ function showTab () {
   if (tab === 'title' && history.state?.savedWatch == null) {
     history.replaceState({ ...history.state, savedWatch: cameFrom === 'watch' && watchSaved }, '')
   }
-  // #tv (the TV page before the TVs became a dialog) names the room it shows, so Back and a reload come back to it.
   if (place.tvs) history.replaceState(history.state, '', '#' + tab)
   const room = DETAIL_ROOM[tab] || PAGE_ROOM[tab] || tab
   if (ROOMS.includes(room)) { try { localStorage.setItem(ROOM_KEY, room) } catch {} }
@@ -2157,8 +2107,6 @@ function showTab () {
   $('placeName').textContent = PLACES[tab]
   document.body.classList.toggle('at-search', tab === 'search')
   showFindWords(place.arg)
-  // A page says how well the files it lists stream here, and asks again every 3 s while it is open. Leaving it
-  // stops the asking: nothing polls a page nobody is looking at.
   if (DETAIL_ROOM[tab]) { if (!infoTimer) infoTimer = setInterval(pollInfo, 3000) }
   else { clearInterval(infoTimer); infoTimer = 0; infoShown.clear(); infoWatched.clear(); detailRenderSig = ''; detailPlaceKey = '' }
   if (tab === 'settings') renderSettings()
@@ -2175,8 +2123,7 @@ function showTab () {
   if (then) then()
   if (place.tvs) openTvs()
 }
-// Back to a long page: its rows may still be drawing, so the position is asked for again until the page is tall
-// enough or a second has passed.
+// Back navigation may restore scroll before the rows arrive.
 function scrollBack (top) {
   scrollTo(0, top)
   if (!top || Math.abs(scrollY - top) < 2) return
@@ -2192,7 +2139,6 @@ function scrollBack (top) {
 }
 addEventListener('hashchange', showTab)
 
-// ---- Overlays (<dialog> modal stack with outside-click, Esc, Back, dirty-form confirm, focus restore)
 let overlay = null, overlayPress = null, overlayBacking = null, overlayDownOutside = false
 const shownEl = el => !!el && el.isConnected && el.getClientRects().length > 0 && !el.disabled
 const outsideBox = (el, e) => { const r = el.getBoundingClientRect(); return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom }
@@ -2304,15 +2250,12 @@ function openMenu (opener, label, items) {
   return openOverlay(h('dialog', { class: 'menu', 'data-temp': '1', 'aria-label': label }, items, h('hr'), h('button', { class: 'mi', 'data-close': true }, 'Close')), { opener })
 }
 
-// ---- More: the relay's own pages fold into a menu when the bar has no room for them in a row.
 $('moreBtn').onclick = ev => openMenu(ev.currentTarget, 'This relay', [
   ...[...$('ownerNav').querySelectorAll('a')].map(a => h('a', { class: 'mi', href: a.getAttribute('href'), 'aria-current': a.getAttribute('aria-current') }, a.textContent)),
   h('hr'),
   h('button', { class: 'mi', 'data-stay': true, onclick: e => { $('themeToggle').click(); e.currentTarget.textContent = themeLabel(document.documentElement.dataset.theme || 'system') } }, themeLabel(document.documentElement.dataset.theme || 'system'))
 ])
 
-// ---- Loading
-// The page names its loading or offline state where nothing else can move it.
 function paintBoot () {
   const b = $('bootNote')
   if (!b) return
@@ -2331,7 +2274,6 @@ async function refresh () {
     const [st, src, ent, jb, pl, set, ident, , pr, ext] = await Promise.all([
       api('/v1/status'), api('/v1/sources'), api('/v1/entries'), api('/v1/jobs'),
       api('/v1/plugins').catch(() => ({ plugins: [] })),
-      // Another tab, a reopen or the relay itself can change settings; reload them once this page may see them.
       S.settings ? api('/v1/settings').catch(() => S.settings) : null,
       S.settings ? api('/v1/identity').catch(() => S.identity) : null,
       S.settings ? readVault() : null,
@@ -2364,10 +2306,8 @@ function refreshSettingsView () {
   if (shown === settingsShown || $('settingsBody').contains(document.activeElement)) return
   renderSettings()
 }
-// ---- The vault's state. Several requests can answer with it at once (the 4-second poll, a relay event, a button);
-// the one asked last wins, so a slow old answer cannot undo a lock. Discover is told of every lock and unlock.
+// Discard vault replies from before the latest lock, even after another unlock.
 let vaultAsked = 0, vaultTold = 0
-// Counts the reasons to look at the vault, and the first word on it: see askEmptyAgain.
 let vaultNews = 0
 // Counts the locks: what was asked for before one must not name anyone after it.
 let vaultLocks = 0
@@ -2383,7 +2323,6 @@ async function askVault (path, opts, key) {
   setVault(key ? r[key] : r, asked)
   return r
 }
-// All readers share the read on its way. After its answer comes a pause: vaultCheck() then waits for the end of it.
 const VAULT_PAUSE_MS = 1000
 let vaultRead = null, vaultPause = 0, vaultOwed = false
 function readVault () {
@@ -2424,8 +2363,6 @@ function askEmptyAgain (news) {
   if (emptyAsked || news === vaultNews || !S.vault || !S.vault.configured || S.vault.locked) return false
   return (emptyAsked = true)
 }
-// Looks for a lock on its own when a full refresh() waits or did not run: at a relay event, behind the player, and
-// when a hidden tab comes back.
 function vaultCheck () {
   if (!S.vault || !S.vault.configured) return
   vaultNews++
@@ -2478,12 +2415,9 @@ function render () {
   renderCastBar()
 }
 
-// ---- Header: only what needs the reader now. Peer counts and rates are on the Sharing page.
 function renderPills () {
   const pills = []
   if (S.offline) pills.push(h('span', { class: 'pill warn' }, 'The relay cannot be reached'))
-  // An album being added runs for minutes; the header says so on every tab, and a press goes to its progress. A
-  // percentage only when every running job knows its total (a YouTube save never does).
   const adding = S.jobs.filter(srcActive)
   if (!S.offline && adding.length) {
     const total = adding.every(j => j.total > 0) ? adding.reduce((n, j) => n + j.total, 0) : 0
@@ -2502,7 +2436,6 @@ function renderPills () {
   $('pills').replaceChildren(...pills)
 }
 const MIRROR_ACTIVE = new Set(['queued', 'running', 'transferring', 'announcing'])
-// When an album lands or fails, say so on whichever tab is open. The first load only learns what is already there.
 const jobWas = new Map()
 function noticeJobs (first) {
   for (const j of S.jobs) {
@@ -2516,7 +2449,6 @@ function noticeJobs (first) {
   }
 }
 
-// ---- Library: add flow
 for (const chip of document.querySelectorAll('[data-opens]')) {
   chip.onclick = () => {
     for (const other of document.querySelectorAll('[data-opens]')) {
@@ -2671,9 +2603,6 @@ $('copyForm').onsubmit = async ev => {
   }, 'addMsg')
 }
 
-// ---- Library: jobs and entries
-// Copying: the file is already in a followed channel, so the relay takes that copy from peers instead of downloading.
-// Albums from music sources have their own card under Find music (srcJobItem); this list is everything else.
 const JOB_TEXT = { queued: 'Waiting', copying: 'Copying from peers', running: 'Downloading', announcing: 'Publishing', done: 'Added', failed: 'Failed', cancelled: 'Cancelled' }
 function jobItem (j) {
   const active = j.status === 'queued' || j.status === 'copying' || j.status === 'running' || j.status === 'announcing'
@@ -2700,22 +2629,11 @@ function renderJobs () {
   $('jobs').replaceChildren(...jobs.map(jobItem))
 }
 
-// ---- Library: one tile per title (the relay already returns one entry per file). Episodes group under their show,
-// numbered from the id, since their titles are usually just the show's name.
-// A replica that has every block holds the file as fully as its owner does.
 const saved = e => e.local || e.cachedBytes >= e.size
-// What this relay holds of one file: an owned file reports its whole size, a mirrored or pinned one what is on disk,
-// plus the other copies of that file the listing folded into the entry (copyBytes: a film that failed over to a
-// second publisher's copy holds bytes of both).
+// Failover can leave bytes on multiple cores for one title.
 const heldBytes = e => Math.min(Number(e.cachedBytes) || 0, Number(e.size) || 0) + (Number(e.copyBytes) || 0)
-// A row holds its own file and the other copies merged into it (an album track saved from two releases).
 const rowHeldBytes = i => heldBytes(i.e) + (i.alts || []).reduce((n, a) => n + heldBytes(a), 0)
-// "Saved here" keeps every title with any of its bytes on this relay, in any copy of any row: a series with one
-// saved episode and a film still downloading both stay. Kept adds up those same bytes, so the filter lists
-// everything the total counts, and whatever no title points to (a removed title's core, blocks outside any file) is
-// named apart instead of hiding inside it.
 const heldHere = t => t.items.some(i => rowHeldBytes(i) > 0)
-// Rows not wholly saved that still hold bytes here in some copy: the tile reads "Partly saved", not "On the network".
 const partlyHere = rows => rows.some(i => !saved(i.e) && rowHeldBytes(i) > 0)
 function keptBytes (st, entries) {
   const total = (Number(st.blobBytes) || 0) + (Number(st.pinnedBytes) || 0) + (Number(st.cachedBytes) || 0)
@@ -2739,8 +2657,7 @@ function sourceName (key) {
   if (!s || s.writable) return ''
   return s.alias || (s.kind === 'channel' ? 'Channel ' : 'Tracker ') + short(s.key)
 }
-// Grouping every entry is the most expensive thing this page does, and Home, both rooms, Find, the music bar and
-// every page ask for it many times in one frame. The answer stands until a refresh replaces the entries themselves.
+// Reuse grouping across views until the entries array is replaced.
 let tilesFrom = null
 let tilesCache = []
 function libraryTiles () {
@@ -2753,9 +2670,6 @@ function buildTiles () {
   const tiles = new Map()
   for (const e of S.entries) {
     const m = e.id.match(/^imdb:(tt[0-9]+)(?::s([0-9]+)e([0-9]+))?$/)
-    // An imdb: id is a film or an episode. Anything else with a season and an episode is a track of an album
-    // (mb:, discogs: and album: ids carry disc and track in that suffix), and is grouped by its series key so an
-    // album is one tile with one row per track instead of one loose video per file.
     const music = !m && e.season != null
     const kind = !m ? (music ? 'album' : 'video') : m[2] ? 'show' : 'movie'
     const key = kind === 'video' ? 'v:' + e.id + '/' + e.sha256 : music ? 'album:' + e.seriesKey : kind + ':' + m[1]
@@ -2772,13 +2686,7 @@ function buildTiles () {
   for (const t of mergeAlbums(tiles)) tiles.set(t.key, t)
   return [...tiles.values()].sort((a, b) => (a.album || a.title).localeCompare(b.album || b.title) || a.title.localeCompare(b.title))
 }
-// An album is its artist and its name, not its release id: a peer that tagged by release group and another that
-// tagged by release announce the same album under two ids, and both land here as one tile. A track held twice is one
-// row, playing the copy saved here (or the larger one). The album's name is what most of its tracks' titles say, so
-// one badly tagged track ("Untitled album") neither renames the album nor splits it off.
-// Case, width and punctuation fold away; so do the accents of Latin and Greek letters. A mark stays where its
-// script uses it as a letter: Cyrillic й and ё, and the marks of Indic, Arabic and other scripts. Turkish has two
-// i's; both fold to i, and a Greek final sigma folds to σ.
+// Merge by artist and album across release IDs. Fold accents only on Latin and Greek letters.
 const ACCENT_BASE = /[A-Za-z\\u00C0-\\u024F\\u1E00-\\u1EFF\\u2C60-\\u2C7F\\uA720-\\uA7FF\\u0370-\\u03FF\\u1F00-\\u1FFF]/
 const fold = s => String(s || '').toLowerCase().normalize('NFKD')
   .replace(/(.)[\\u0300-\\u036F]+/gu, (all, base) => ACCENT_BASE.test(base) ? base : all)
@@ -2839,8 +2747,7 @@ function mergeAlbums (tiles) {
       album,
       // A YouTube copy beside a release is one more copy, not one more release.
       releases: parts.filter(p => !p.items.every(i => isYt(i.e))).length,
-      // Every announce this tile folded, across all its releases: a delete must reach the sibling release ids, not just
-      // the one that happened to sort first, or the tile regroups from the survivors and the album reappears.
+      // Delete every merged release or the tile will reappear.
       keys: parts.flatMap(p => p.items.map(i => i.e.key)),
       items: rows,
       saved: rows.filter(i => saved(i.e)).length,
@@ -2848,9 +2755,7 @@ function mergeAlbums (tiles) {
       seed: sleeveHash(fold(artist) + '\\n' + fold(album))
     }
   })
-  // One artist's albums sit side by side, so each takes its own sixth of the colour wheel: its hash picks a sixth,
-  // and a sibling already there moves it to the next free one. Taken in hash order, an album keeps its colour unless
-  // a newcomer lands on its sixth first, which is rare; up to six albums per artist never share a hue.
+  // Resolve hue collisions deterministically within each artist.
   const byArtist = new Map()
   for (const t of albums) {
     const k = fold(t.artist)
@@ -2876,8 +2781,6 @@ function tileLine (t) {
   }
   if (t.kind === 'album') {
     const discs = new Set(t.items.map(i => i.season)).size
-    // Size, not length: a length is known only once every track's header is read, and a shelf where some cards
-    // say minutes and others megabytes reads as noise. The album's own page says both.
     return [(discs > 1 ? plural(discs, 'disc', 'discs') + ' · ' : '') + plural(n, 'track', 'tracks'), size(t.items.reduce((sum, i) => sum + (i.e.size || 0), 0))].join(' · ')
   }
   const e = t.items[0].e
@@ -2889,13 +2792,6 @@ function tileState (t) {
   return ['On the network', '']
 }
 
-// ---- Music library
-// An album's picture is the one its own files carry: a FLAC PICTURE block, read from the bytes this relay already
-// holds (never a third party: Cover Art Archive from this page would tell it what the relay holds, and /v1/poster
-// serves IMDb ids only). Until one is found, and for albums that carry none, the album wears a sleeve made from its
-// name: a hue (spread across the artist's albums by mergeAlbums), and from a hash of artist and album a second hue,
-// a lightness, an angle and one of three cuts (a sweep, a record, a split), with the album's initials on top. The
-// same album is the same sleeve on every reload, and albums by one artist are told apart at a glance.
 function sleeveHash (s) {
   let x = 2166136261
   for (let i = 0; i < s.length; i++) x = Math.imul(x ^ s.charCodeAt(i), 16777619)
@@ -2931,7 +2827,6 @@ function albumArt (t, cls) {
   albumCover(t).then(src => { if (src) box.append(h('img', { class: 'sleeve-img', alt: '', src })) })
   return box
 }
-// Try four public files that this relay holds. A missing cover is not a reason to open a private or remote file.
 const covers = new Map() // tile key -> Promise of an object URL or null
 function albumCover (t) {
   if (!covers.has(t.key)) {
@@ -2945,8 +2840,7 @@ function albumCover (t) {
   }
   return covers.get(t.key)
 }
-// Walks a FLAC file's metadata blocks (after an ID3 tag, if one leads) through 16 KB range reads, and returns the
-// PICTURE block's image as an object URL.
+// FLAC metadata lengths are 24-bit big-endian.
 async function flacPicture (e) {
   const url = resolveStreamUrl(e.streamUrl)
   const read = async (at, n) => {
@@ -2991,7 +2885,6 @@ async function flacPicture (e) {
   if (!/^image[/](jpeg|png|webp|gif)$/.test(mime) || p + 4 + length > pick.length) return null
   return URL.createObjectURL(new Blob([pick.subarray(p + 4, p + 4 + length)], { type: mime }))
 }
-// The album's running time, once every track's header has been read (its page reads them all); 0 until then.
 function albumSecs (t) {
   let secs = 0
   for (const i of t.items) {
@@ -3001,27 +2894,18 @@ function albumSecs (t) {
   }
   return secs
 }
-// What a copy of the album is: "FLAC 24-bit 44.1 kHz". The full verdict (bitrate, "lossless container") is the
-// album page's; this is the one fact a listener sorts a shelf by. The shelf reads one track's header per album,
-// and once a page has read them all it says what most tracks are.
 function shortQuality (d) {
   const a = d && d.media && (d.media.audio || [])[0]
   if (!a) return ''
   return [a.codec, a.depth ? a.depth + '-bit' : '', a.rate ? (a.rate / 1000) + ' kHz' : ''].filter(Boolean).join(' ')
 }
-// What a copy is, for a card, an album's page and a track's line: a YouTube or SoundCloud copy is named by where it came from.
 const copyQuality = (e, d) => isYt(e) ? YT_LABEL : isSc(e) ? SC_LABEL : shortQuality(d)
-// An album that holds a YouTube copy beside another one (rows playing it, or kept as a second copy of a row).
 const hasYt = t => t.items.some(i => isYt(i.e) || (i.alts || []).some(isYt))
 const allYt = t => t.items.every(i => isYt(i.e) && !(i.alts || []).some(a => !isYt(a)))
 function toggleAlbum (t) {
   if (tileOf(queue[queueIndex])?.key === t.key && canToggleMusic()) musicToggle('selection')
   else startQueue(albumTracks(t), null, t.title)
 }
-// One card: the album's own cover, its name and who made it. The same card stands in the Listen grid, in a Home
-// row and in Find. What a copy is made of belongs on the album's page, not on sixty cards: a shelf that read one
-// file header per album asked the relay for sixty headers to draw a wall of small print nobody reads.
-// ---- Liked Songs: canonicalSongId strips featured artist credits so the same song matches across copies & albums.
 const LIKED_KEY = 'peartube.likedSongs.v1'
 const ICON_HEART = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.4l-1.35-1.23C5.85 14.82 2.75 12 2.75 8.5 2.75 5.65 4.98 3.5 7.8 3.5c1.6 0 3.14.75 4.2 1.94C13.06 4.25 14.6 3.5 16.2 3.5c2.82 0 5.05 2.15 5.05 5 0 3.5-3.1 6.32-7.9 10.68L12 20.4z"/></svg>'
 const likedMap = new Map()
@@ -3162,8 +3046,6 @@ function albumCard (t) {
         h('span', { class: 'album-name' }, t.album),
         h('span', { class: 'album-artist' }, t.artist || 'Unknown artist'))))
 }
-// An artist wears the sleeves of up to three of their albums, stacked. Nothing in the system holds a picture of a
-// person, and this page never asks a stranger for one.
 function artistCard (a) {
   return h('a', { class: 'artist-card', href: '#artist/' + encodeURIComponent(a.name) },
     h('span', { class: 'stack' }, a.albums.slice(0, 3).map((t, n) => albumArt(t, 'l' + n))),
@@ -3183,8 +3065,6 @@ function artistList (albums) {
 }
 const albumTracksList = albums => albums.flatMap(t => t.items.map(i => ({ t, i })))
   .sort((a, b) => trackName(a.i.e).localeCompare(trackName(b.i.e)))
-// Continue watching: where this browser stopped, remembered locally. No protocol change,
-// no relay state; a different browser starts its own list.
 const WATCH_KEY = 'peartube-watch'
 let watchStore = {}
 try { watchStore = JSON.parse(localStorage.getItem(WATCH_KEY) || '{}') || {} } catch {}
@@ -3212,14 +3092,12 @@ function resumeTiles (tiles) {
   }
   return out.sort((a, b) => b.w.t - a.w.t).slice(0, 6)
 }
-// Time left, in words: "1 h 36 min left", "31 min left". A clock reading 1:36:12 is a position, not a length.
 function timeLeft (secs) {
   const m = Math.max(1, Math.round(Math.max(0, secs) / 60))
   const hrs = Math.floor(m / 60)
   const mins = m % 60
   return (hrs ? hrs + ' h' + (mins ? ' ' + mins + ' min' : '') : mins + ' min') + ' left'
 }
-// A wide picture for a title: the backdrop IMDb has for it, or a generated geometric card when it has none.
 function wideArt (t) {
   const fallback = generatedPoster(t.title, 'wide', t.kind)
   if (!t.imdb) return h('span', { class: 'wide-art' }, fallback)
@@ -3233,8 +3111,6 @@ function wideArt (t) {
 function progressBar (pct) {
   return pct ? h('span', { class: 'tile-progress' }, h('span', { style: 'width:' + Math.round(pct * 100) + '%' })) : null
 }
-// A clip has no poster, and a half-watched title is found by its picture sooner than by its name: both are wide
-// tiles, with what is left of them drawn on the picture.
 function wideTile (t, line, pct, onclick) {
   return h('button', { class: 'tile wide', 'data-tile': t.key, onclick },
     h('span', { class: 'tile-art' }, wideArt(t), progressBar(pct)),
@@ -3246,7 +3122,6 @@ let libShown = 60
 let libSignature = ''
 let watchSaved = false
 const KINDS = [['all', 'All', ''], ['movie', 'Movies', 'movies'], ['show', 'Series', 'series'], ['video', 'Clips', 'clips']]
-// One poster of the video grid: what it is, where it comes from, and whether a copy is saved here.
 function videoTile (t) {
   const [state, tone] = tileState(t)
   return h('a', { class: 'tile', 'data-tile': t.key, href: '#title/' + encodeURIComponent(t.key) },
@@ -3255,17 +3130,12 @@ function videoTile (t) {
     h('span', { class: 'tile-meta' }, [tileLine(t), sourceName(t.items[0].e.source)].filter(Boolean).join(' · ')),
     h('span', { class: 'tile-meta' + (tone ? ' ' + tone : '') }, state))
 }
-// What an empty place says: why it is empty, then the way to fill it.
 function emptyNote (text) {
   if (S.offline) return h('div', { class: 'empty' }, 'Cannot reach the relay.')
   if (!S.loaded && !needsToken) return h('div', { class: 'empty' }, 'Loading the library…')
   return h('div', { class: 'empty' }, text, h('div', { class: 'empty-acts' }, h('a', { class: 'btn primary', href: '#add' }, 'Add to library')))
 }
 
-// ---- Home: what is not finished first, then the start of each room. One line of each; the room holds the rest.
-// Keep playing holds video and music in one list, newest first. A video counts while it is between a fiftieth and
-// nineteen twentieths watched; the music counts while a queue is loaded and not finished. Newest means when a
-// person last moved one of them on, never when this page restored it.
 const KEEP_MAX = 4
 const HOME_ALBUMS = 8
 const HOME_VIDEOS = 8
@@ -3372,7 +3242,6 @@ function heroTitleEl (imdb, title, isLong) {
   wrap.appendChild(logo)
   return wrap
 }
-// ==== Curated Zero-Duplicate Discovery Shelves (backed by /v1/catalog/shelves with local fallback) ====
 const CURATED_SHELVES = [
   ['home_trending_movies', 'Trending Movies', 'movie', 'top', ''], ['home_trending_series', 'Trending TV Shows', 'series', 'top', ''],
   ['home_scifi_movies', 'Sci-Fi & Future Cinema', 'movie', 'top', 'Sci-Fi'], ['home_drama_series', 'Acclaimed Drama Series', 'series', 'imdbRating', 'Drama'],
@@ -4054,7 +3923,6 @@ function renderHome (force) {
   const videos = tiles.filter(t => t.kind !== 'album')
   const keep = keepPlaying(videos)
   const porch = buildPorchSlots(tiles)
-  // With no movie and no series the video row is the clips, so a library of clips does not leave Home bare.
   const films = videos.filter(t => t.kind !== 'video')
   const row = (films.length ? films : videos).slice(0, HOME_VIDEOS)
   const first = albums.slice(0, HOME_ALBUMS)
@@ -4080,7 +3948,6 @@ function renderHome (force) {
   renderCuratedShelvesInto($('homeCurated'), '', true)
 }
 
-// ---- Watch: the video room.
 const libKind = () => (KINDS.find(k => k[2] && k[2] === placeArg) || KINDS[0])[0]
 // Selection and queues use held rows. Leave the original tile intact for
 // availability, version counts and the partial-save badge.
@@ -4189,7 +4056,6 @@ $('watchSaved').onclick = () => {
   renderLibrary(true)
 }
 
-// ---- Listen: the music room. Albums, artists, tracks or liked songs, with Shuffle all and a sortable Tracks table.
 const LISTEN_VIEWS = [['albums', 'Albums', ''], ['artists', 'Artists', 'artists'], ['tracks', 'Tracks', 'tracks']]
 const listenView = () => placeArg === 'liked' ? 'liked' : (LISTEN_VIEWS.find(v => v[2] && v[2] === placeArg) || LISTEN_VIEWS[0])[0]
 const TRACKS_PAGE = 200
@@ -4276,7 +4142,6 @@ function renderTracksTable (rows, label) {
   if (ordered.length > tracksShown) parts.push(h('div', { class: 'more' }, h('button', { class: 'btn', onclick: () => { tracksShown += TRACKS_PAGE; renderMusic(true) } }, 'Show more')))
   return parts
 }
-// What Shuffle all plays: every playable track the page lists, after Saved here and the track filter.
 let shufflePool = []
 $('shuffleAll').prepend(heroIcon('shuffle'))
 $('shuffleAll').onclick = () => startShuffled(shufflePool, 'Library')
@@ -4393,7 +4258,6 @@ function renderMusic (force) {
   const filteredTracks = view === 'tracks' ? filterTrackList(tracks) : tracks
   const filteredLiked = view === 'liked' ? filterTrackList(likedPairs) : likedPairs
   shufflePool = filteredTracks.map(p => p.i.e).filter(canQueue)
-  // The copy count is in it too: removing one copy of a track leaves the rows alone but changes what the page says.
   const signature = [view, listenSaved, trackWords, tracksShown, shufflePool.length, trackSort.key, trackSort.up, likedMap.size, npState, S.offline, S.loaded, needsToken,
     ...(listenSaved ? tracks.map(p => p.i.e.key) : []),
     ...all.map(t => t.key + tileState(t)[0] + t.items.length + '/' + (t.keys || []).length)].join('|')
@@ -4440,10 +4304,8 @@ $('trackFilter').addEventListener('input', () => {
   renderMusic(true)
 })
 
-// ---- Add to library: the add box and what is being added now.
 function renderAdd () {
   renderJobs()
-  // The scan is offered only on a relay whose host set an import folder.
   const watching = Boolean(plugin('watch-dir').watching)
   $('folderChip').hidden = !watching
   if (!watching && !$('folderForm').hidden) {
@@ -4452,9 +4314,6 @@ function renderAdd () {
   }
 }
 
-// ---- Search: one field, in the top bar, for everything. Typing narrows the library at once and asks nobody. Enter
-// (or Search) also asks outside the library: the sources that are on, and other relays. The words are part of the
-// address (#search/blue train), so Back returns to them and a reload keeps them.
 const FIND_SHOWN = 12
 // library-rank:begin  src/search-rank.js, so the library ranks as global search does
 const { rankedFirst, catalogRanked } = (${rankKit})()
@@ -4464,7 +4323,6 @@ const findWords = () => $('srcInput').value.trim()
 function showFindWords (words) {
   const box = $('srcInput')
   if (tab !== 'search') { box.value = ''; return }
-  // A bare #search returns to the last search outside, so its results never stand under an empty field.
   if (!words && srcRun) {
     words = srcRun.query
     history.replaceState(history.state, '', '#search/' + encodeURIComponent(words))
@@ -4478,13 +4336,9 @@ $('srcInput').addEventListener('input', () => {
   history.replaceState(history.state, '', to)
   if (tab === 'search') renderFind()
 })
-// Every word must be in the text, in any order; case, width, punctuation and the accents of Latin and Greek
-// letters do not count. A mark that is a letter (Cyrillic й and ё) still counts. fold() keeps each mark with its
-// letter, so a word with an accent inside it stays one word.
 function findIn (words) {
   const need = fold(words).split(' ').filter(Boolean)
   const has = text => { const t = fold(text); return need.length > 0 && need.every(w => t.includes(w)) }
-  // A track is found by its own name, alone or beside its artist or album: one of the words must be in the name.
   has.track = (name, of) => { const n = fold(name); return need.some(w => n.includes(w)) && has(name + ' ' + of) }
   return has
 }
@@ -4513,7 +4367,6 @@ function renderFind (force) {
   }
   const tiles = libraryTiles()
   const has = findIn(words)
-  // Best match first, so the cap cuts noise and never the title asked for: the series Weeds before "In the Weeds".
   const top = (list, titleOf) => rankedFirst(list, words, titleOf, FIND_SHOWN)
   const albums = top(tiles.filter(t => t.kind === 'album' && has(t.title)), t => t.title)
   const tracks = top(tiles.filter(t => t.kind === 'album').flatMap(t => t.items.filter(i => has.track(trackName(i.e), t.title)).map(i => ({ t, e: i.e }))), r => trackName(r.e))
@@ -4543,10 +4396,6 @@ function renderFind (force) {
   paintRows()
 }
 
-// ---- Other relays (POST /v1/search/global): asked beside the sources, with the same words, while its chip is on.
-// Answers that arrive later come with an update event, which asks the same query again for 60 s. A result plays
-// from the relay that holds it; nothing is saved here. The relay takes new words from one address every 3 s and
-// refuses them before that, so new words wait their turn here: the reader sees "Asking relays…", never the refusal.
 const RELAYS = 'relays'
 const relaysCan = () => !S.status.privateRouting
 const relaysOn = () => relaysCan() && !sourcesOff().includes(RELAYS)
@@ -4571,7 +4420,6 @@ function sendGlobal (ask, again) {
   if (key !== globalNew.key) globalNew = { key, at: Date.now() }
   askGlobal().catch(err => {
     if (ask !== globalAsk) return
-    // Another tab, or this page before a reload, asked other words just before: these go once the relay takes them.
     if (err.status === 429 && !again) {
       ask.sent = false
       globalTimer = setTimeout(sendGlobal, RELAYS_PACE, ask, true)
@@ -4638,10 +4486,6 @@ function relaysChip () {
   } }, on ? '✓ ' : '', 'Other relays')
 }
 
-// ==== Sources: one search over Soulseek and YouTube, browse a peer's folders, save, port and job legibility ====
-// POST /v1/search/sources (streamed: each source's part as it finishes), /v1/providers/soulseek/{browse,mirror} and
-// /v1/providers/youtube/mirror. Peer paths use backslashes; they are shown with slashes. A Soulseek row is the
-// matching files of one peer folder; Browse lists that peer's whole share by folder. A YouTube row is one video.
 const slskPath = s => String(s || '').split('\\\\').join('/')
 const slskDir = f => slskPath(f).split('/').slice(0, -1).join('/')
 const slskLeaf = (path, n) => path.split('/').filter(s => s && !s.startsWith('@@')).slice(-(n || 1)).join(' / ')
@@ -4674,7 +4518,6 @@ function slskFolders (files) {
   return [...groups.values()]
 }
 const slskQuality = g => g.rates.length > 1 ? g.rates[0] + ' (mixed)' : g.rates[0]
-// The most common file type of a folder, as a word: "FLAC", "MP3".
 function slskFormat (g) {
   const n = new Map()
   for (const f of g.files) {
@@ -4705,8 +4548,6 @@ function slskMirrorBtn (g, pick, label, msgId, name) {
   return b
 }
 
-// ---- Chips: which sources a search asks. The user's "off" choices are kept, so a source that becomes usable later
-// (Soulseek after setup) arrives on, and an explicit no sticks across reloads.
 const SRC_OFF_KEY = 'peartube.sourcesOff'
 function sourcesOff () {
   try { const v = JSON.parse(localStorage.getItem(SRC_OFF_KEY) || '[]'); return Array.isArray(v) ? v : [] } catch { return [] }
@@ -4723,7 +4564,6 @@ const SRC_UNAVAILABLE = {
   soundcloud: 'SoundCloud search needs the relay, not this device.',
   rumble: 'Rumble search needs the relay, not this device.'
 }
-// on | off | setup | unavailable, from /v1/plugins and the remembered off-set; null when the relay has no such source.
 function sourceState (name) {
   const p = plugin(name)
   if (!p.name) {
@@ -4762,8 +4602,6 @@ function sourceChip (name) {
   return h('button', { class: 'chip', 'data-src': name, 'aria-pressed': String(on), 'aria-label': 'Search ' + label + (warn ? ', ' + warn.toLowerCase() : ''), onclick: () => toggleSource(name) },
     on ? '✓ ' : '', warn ? [h('span', { class: 'warn-ic', 'aria-hidden': 'true' }, '⚠'), ' '] : null, label, warn ? [' · ', h('span', { class: 'st' }, warn)] : null)
 }
-// Turning a source on while results are shown searches it alone for the same words; turning it off drops its group
-// at once, and its answer is ignored if it lands later.
 function toggleSource (name) {
   const off = sourceState(name).state === 'on'
   setSourceOff(name, off)
@@ -4779,7 +4617,6 @@ function renderSourceChips () {
   const box = $('srcChips')
   const focused = box.contains(document.activeElement) ? document.activeElement.dataset.src : ''
   box.replaceChildren(...here.map(sourceChip), relaysChip())
-  // Redrawn every second while a mirror runs: focus comes back without scrolling, or the page jumps to the chips.
   if (focused) { const again = box.querySelector('[data-src="' + focused + '"]'); if (again) again.focus({ preventScroll: true }) }
   const on = sourcesOn()
   const usable = here.filter(n => ['on', 'off'].includes(sourceState(n).state))
@@ -4798,9 +4635,6 @@ function renderSourceChips () {
   $('srcNote').replaceChildren(...notes.map(t => h('div', null, t)))
 }
 
-// ---- One search, answered per source as each finishes. Groups keep a fixed order (the better-copy source first)
-// and fill their slot when their answer lands, so nothing moves under the finger when the slow one arrives. The
-// status line says the start, each arrival and failures; the ticking seconds stay out of it.
 let srcRun = null // { query, groups: Map(name -> group), ctrls, said }
 let srcAsks = 0
 let srcTimer = 0
@@ -4884,13 +4718,11 @@ function srcArrival (name, g) {
   if (name === 'soundcloud') return label + ': ' + plural(g.results.length, 'track', 'tracks') + '.'
   return label + ': ' + slskCount(g.results, ', ') + ' from ' + plural(new Set(g.results.map(r => r.username)).size, 'peer', 'peers') + '.'
 }
-// A folder where one file matched is a track, not an album, so the count names both.
 function slskCount (results, sep) {
   const folders = slskFolders(results)
   const one = folders.filter(f => f.files.length === 1).length
   return [folders.length - one ? plural(folders.length - one, 'album', 'albums') : '', one ? plural(one, 'track', 'tracks') : ''].filter(Boolean).join(sep) || plural(0, 'album', 'albums')
 }
-// One timer for every pending group: it rewrites only the hidden-from-readers seconds in the headers.
 function srcTick () {
   if (srcTimer) return
   srcTimer = setInterval(() => {
@@ -4913,14 +4745,7 @@ $('srcForm').onsubmit = ev => {
   searchRelays(query)
 }
 
-// ---- Groups: one section per source in SOURCES order; only the named ones are redrawn, so a row being pressed in
-// one group is not rebuilt when the other answers. An answer that lands while a press is in progress waits for it to
-// end, status line included. The slower group sits on top, so its rows would push the faster one's down under the
-// pointer or the finger: whatever the reader is on (the row under the mouse, else the first result row on screen,
-// else the first heading or line on screen) is measured before anything an answer changes (groups, the YouTube
-// note, the summary, the status line, the selection bar) and the page is scrolled by however far it moved. A result
-// row, not the heading above it: the YouTube note between them grows when peers answer. A pointer resting on the form
-// above the groups keeps the form still instead.
+// Keep the result under the pointer stationary when another source inserts rows above it.
 function srcRedraw (only, said) {
   if (!pressing) return renderSrcGroups(only, said)
   srcHeld = srcHeld || { names: new Set(), said: null }
@@ -4950,7 +4775,6 @@ function srcAnchor (skip) {
   if (!el) el = rows.find(r => r.classList.contains('item') && seen(r)) || rows.find(seen) || tail.find(r => r.classList.contains('item') && seen(r)) || tail.find(seen) || null
   return el && { el, top: el.getBoundingClientRect().top }
 }
-// said: [run, line, bad] for the status line, written inside the same measured update as the groups.
 function renderSrcGroups (only, said) {
   const run = srcRun
   const names = run ? SOURCES.map(s => s[0]).filter(n => run.groups.has(n)) : []
@@ -4981,7 +4805,6 @@ function renderSrcSummary () {
   const parts = sourcesHere().map(n => {
     const g = run.groups.get(n)
     const label = sourceLabel(n)
-    // A source with no group was not asked: say why, and lead to the fix when there is one.
     if (!g) {
       const st = sourceState(n).state
       if (st === 'setup') return h('span', null, label + ' not set up: ', h('a', { href: '#settings', onclick: ev => { ev.preventDefault(); openSourceSetup() } }, 'set up in Settings'))
@@ -4999,7 +4822,6 @@ function focusSrcHead (name) {
   head.focus({ preventScroll: true })
 }
 const SRC_GLYPH = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4.6l2 2h8.4A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>'
-// The relay's own reason, without repeating the source's name in front of it.
 const srcReason = (name, err) => String(err.message || '').replace(new RegExp('^' + sourceLabel(name) + ' search failed: ', 'i'), '')
 const SRC_MEDIA_META = {
   youtube: { noun: ['video', 'videos'], listId: 'ytResults', rowFn: r => ytRow(r) },
@@ -5040,7 +4862,6 @@ function fillSrcGroup (name, sec) {
   sec.replaceChildren(...kids)
 }
 
-// ---- Soulseek group: one row per peer folder. What the copy is on the first line, whether it will come on the second.
 const slskSorts = { quality: (a, b) => b.score - a.score || b.bytes - a.bytes, size: (a, b) => b.bytes - a.bytes }
 function renderSlskResults (part) {
   const groups = slskFolders(part.results)
@@ -5067,7 +4888,6 @@ function renderSlskResults (part) {
           slskMirrorBtn(g, () => g.files, g.files.length === 1 ? 'Save track' : 'Save album', 'srcMsg', (g.files.length === 1 ? 'Save track ' + slskLeaf(slskPath(g.files[0].filename)) : 'Save album ' + g.title) + ' from ' + g.username)))
     }))]
 }
-// The FLAC-like format peers offered for this search, if any: the reason to look above before saving a lossy copy.
 function peersLossless () {
   const g = srcRun && srcRun.groups.get('soulseek')
   if (!g || g.state !== 'done') return ''
@@ -5075,7 +4895,6 @@ function peersLossless () {
   for (const f of slskFolders(g.results)) { const x = slskFormat(f); if (LOSSLESS_FORMATS.has(x)) n.set(x, (n.get(x) || 0) + 1) }
   return [...n].sort((a, b) => b[1] - a[1]).map(x => x[0])[0] || ''
 }
-// The YouTube group's advice follows the Soulseek group's state, so a lossy save is a choice made knowing the rest.
 function renderYtNote () {
   const box = $('ytNote')
   if (!box) return
@@ -5221,7 +5040,6 @@ function ytThumbBox (r, small) {
   else if (url === undefined && r.thumbnail && key) { if (ytThumbIO) ytThumbIO.observe(box); else ytThumbAsk(r.thumbnail, key) }
   return box
 }
-// Rows about to be redrawn stop being watched, so the observer never holds boxes that left the page.
 function ytThumbsLetGo (root) {
   if (ytThumbIO) for (const box of root.querySelectorAll('.yt-thumb')) ytThumbIO.unobserve(box)
 }
@@ -5244,7 +5062,6 @@ function ytThumbPump () {
       .finally(() => { ytThumbBusy--; ytThumbPump() })
   }
 }
-// A new search lets go of the last one's pictures, except those of picked items, which the save dialog shows.
 function ytThumbsPrune () {
   ytThumbWait.length = 0
   for (const [vid, url] of ytThumbs) {
@@ -5254,138 +5071,10 @@ function ytThumbsPrune () {
   }
 }
 
-// ---- Save dialog: the videos become the tracks of an album the owner names. Suggestions come from the titles and
-// are only ever prefilled into fields the owner can change; the relay never guesses them.
 let ytSave = null // { tracks: [{ r, title }], opener, done }
-// A title is the uploader's, not the album's: brackets about the upload, words trailing it ("Lyrics", "HQ",
-// "- Full Album"), decorations (combining underlines, surrounding quotes) all go, so none of it reaches the library.
-const YT_BRACKET = /[([][^()[\\]]*\\b(official|video|audio|lyrics?|visuali[sz]er|hd|hq|4k|remaster(ed)?|full\\s+album|black\\s+screen)\\b[^()[\\]]*[)\\]]/gi
-const YT_YEAR = /[([]\\s*((19|20)[0-9]{2})\\s*[)\\]]/g
-const YT_TAIL = /(\\s*[-–—|~:•]\\s*|\\s+)(full\\s+album|official\\s+(music\\s+)?(video|audio)|lyrics?(\\s+video)?|hd|hq|4k)$/i
-// Upload noise wherever it stands, unbracketed too ("Time 1080p BEST QUALITY"): resolutions and frame rates,
-// quality boasts, "official video", "lyric video", "full album", remasters. Whole phrases only, so "HDMI", "Lyrical",
-// "Official Secrets" or "Remasters" stay.
-const YT_NOISE = /\\b(?:(?:best|high|highest|top|super|ultra|max(?:imum)?|great)\\s+(?:sound\\s+|audio\\s+)?quality|(?:hq|hd|hi[- ]?res|4k|8k|uhd|fhd|full\\s+hd|ultra\\s+hd|[0-9]{3,4}p(?:\\s?(?:60|50|30)(?:\\s?fps)?)?|[0-9]{2,3}\\s?fps|[0-9]{3}\\s?kbps)(?:\\s+(?:audio|sound|version|quality))?|official\\s+(?:music\\s+|lyrics?\\s+|hd\\s+|4k\\s+)?(?:video|audio|visuali[sz]er|clip|m\\/v)|official\\s+lyrics?|lyrics?\\s+video|with\\s+lyrics|full\\s+(?:album|ep|lp)|(?:(?:19|20)[0-9]{2}\\s+)?(?:digitally\\s+)?remaster(?:ed)?(?:\\s+(?:19|20)[0-9]{2})?(?:\\s+version)?|m\\/v)\\b/gi
-const YT_MARKS = /[\\u0300-\\u036f\\u1ab0-\\u1aff\\u1dc0-\\u1dff\\u20d0-\\u20ff\\ufe20-\\ufe2f]/g
-const ytUnquote = s => { const m = s.match(/^["“”„«‹'‘’]\\s*(.+?)\\s*["“”»›'‘’]$/); return m ? m[1] : s }
-function ytClean (title) {
-  // NFC first, so an accent that has its own letter (é) stays and only decoration left over is dropped.
-  let s = String(title || '').normalize('NFC').replace(YT_MARKS, '')
-  const year = (s.match(/[([]\\s*((19|20)[0-9]{2})\\s*[)\\]]/) || [])[1] || ''
-  s = s.replace(YT_BRACKET, ' ').replace(YT_YEAR, ' ').replace(YT_NOISE, ' ')
-  // What the noise leaves behind: empty or padded brackets, doubled or leading separators.
-  s = s.replace(/[([]\\s*[)\\]]/g, ' ').replace(/([([])\\s+/g, '$1').replace(/\\s+([)\\]])/g, '$1')
-    .replace(/\\s*([-–—|~:•])(?:\\s*[-–—|~:•])+\\s*/g, ' $1 ').replace(/^\\s*[-–—|~:•]+\\s*/, '').replace(/\\s+/g, ' ').trim()
-  for (let was = ''; was !== s;) { was = s; s = s.replace(YT_TAIL, '').replace(/\\s*[-–—|~:•]$/, '').trim() }
-  return { text: ytUnquote(s), year }
-}
-const ytCleanTitle = s => ytClean(s).text
-const ytSplit = s => { const m = s.match(/^(.+?)\\s+[-–—]\\s+(.+)$/); return m ? [m[1].trim(), ytUnquote(m[2].trim())] : [null, s] }
-// The left of " - " is an artist only with evidence: an artist in the library (whose spelling wins), the searched
-// words or their initials ("SOAD"), a left side other videos of the search share, or a right side that is what was
-// searched for. A left side that is another video's song ("Soldier Side" of "Soldier Side - Intro") is never one.
-// Without evidence the field stays empty: better than a wrong one.
-const ytTitleCase = s => s === s.toLowerCase() ? s.replace(/(^|\\s)\\S/g, c => c.toUpperCase()) : s
-function ytEvidence (queries, pool) {
-  const known = new Map()
-  for (const q of queries) if (fold(q)) known.set(fold(q), { name: q.trim(), lib: false })
-  for (const t of libraryTiles()) if (t.kind === 'album' && fold(t.artist)) known.set(fold(t.artist), { name: t.artist, lib: true })
-  const lefts = new Map()
-  const rights = new Set()
-  for (const r of new Map(pool.map(r => [r.videoId, r])).values()) {
-    const [left, right] = ytSplit(ytCleanTitle(r.title))
-    if (!left) continue
-    lefts.set(fold(left), (lefts.get(fold(left)) || 0) + 1)
-    rights.add(fold(right))
-  }
-  return { known, lefts, rights, queries: queries.map(fold) }
-}
-function ytArtistOf (left, right, ev) {
-  const f = fold(left)
-  if (!f) return null
-  const hit = ev.known.get(f)
-  if (hit && hit.lib) return hit.name
-  if (ev.rights.has(f)) return null
-  if (hit) return left
-  if (ev.queries.some(q => q.startsWith(f + ' '))) return left
-  if (!f.includes(' ') && f.length >= 3) {
-    for (const [k, v] of ev.known) {
-      const words = k.split(' ')
-      for (let n = 3; n <= words.length; n++) {
-        if (words.slice(0, n).map(w => w[0]).join('') !== f) continue
-        if (v.lib) { if (n === words.length) return v.name; continue }
-        const lib = ev.known.get(words.slice(0, n).join(' '))
-        if (lib && lib.lib) return lib.name
-        const typed = v.name.split(/\\s+/)
-        if (typed.length === words.length) return ytTitleCase(typed.slice(0, n).join(' '))
-      }
-    }
-  }
-  if ((ev.lefts.get(f) || 0) >= 2) return left
-  const r = fold(right)
-  if (r && ev.queries.some(q => q === r || q.endsWith(' ' + r))) return left
-  return null
-}
-// "System Of A Down Hypnotize", with no separator: an artist at its start when the library has it, or other videos
-// of the search put it before their " - " (never one they use as a song name).
-function ytPrefix (s, ev) {
-  const words = s.split(' ')
-  for (let n = words.length - 1; n >= 1; n--) {
-    const lead = words.slice(0, n).join(' ')
-    const f = fold(lead)
-    const hit = ev.known.get(f)
-    const rest = ytUnquote(words.slice(n).join(' '))
-    if (hit && hit.lib) return [hit.name, rest]
-    if (ev.lefts.get(f) && !ev.rights.has(f)) return [lead, rest]
-  }
-  return null
-}
-// The album in the library that holds a song of this name, and the name as the library spells it: where one saved
-// song belongs. Without a known artist the name must be unique and longer than one word ("Intro" is on many albums).
-function ytLibraryTrack (title, artist) {
-  const f = fold(title)
-  if (!f) return null
-  const named = t => t.items.map(i => i.e).find(e => fold(trackName(e)) === f) || t.items.flatMap(i => i.alts).find(e => fold(trackName(e)) === f)
-  const hits = libraryTiles().filter(t => t.kind === 'album' && (!artist || fold(t.artist) === fold(artist)) && named(t))
-  if (!artist && (hits.length !== 1 || !f.includes(' '))) return null
-  const tile = hits.sort((a, b) => allYt(a) - allYt(b))[0]
-  return tile ? { tile, name: trackName(named(tile)) } : null
-}
-function ytSuggest (rows, queries, pool) {
-  const ev = ytEvidence(queries, [...rows, ...(pool || [])]), known = ev.known, clean = rows.map(r => ytClean(r.title))
-  const read = clean.map(c => {
-    const [left, right] = ytSplit(c.text), a = left && ytArtistOf(left, right, ev)
-    return a ? [a, right] : left ? [null, fold(left) === fold(right) ? right : c.text, true] : ytPrefix(c.text, ev) || [null, c.text]
-  })
-  const count = new Map()
-  for (const [a] of read) if (a) count.set(fold(a), (count.get(fold(a)) || 0) + 1)
-  const top = [...count].sort((x, y) => y[1] - x[1])[0]
-  let artist = top && top[1] * 2 >= rows.length ? read.find(p => p[0] && fold(p[0]) === top[0])[0] : ''
-  let titles = read.map((p, i) => p[0] && artist && fold(p[0]) === fold(artist) ? p[1] : p[0] ? clean[i].text : p[1])
-  if (!artist) {
-    const ch = rows.map(r => r.channel).find(Boolean)
-    if (ch) artist = ch.replace(/\\s+-\\s+Topic$/i, '').replace(/(VEVO|\\s+Official)$/i, '').trim()
-  }
-  let album = '', year = '', hint = ''
-  if (rows.length === 1 && ytFull(rows[0])) {
-    album = artist || !read[0][2] ? titles[0] : ''
-    year = clean[0].year || (rows[0].title.match(/\\b(19|20)[0-9]{2}\\b/) || [''])[0]
-  } else if (rows.length === 1) {
-    const libArtist = artist || ([...known.values()].find(k => k.lib && queries.some(q => fold(q) === fold(k.name) || fold(q).startsWith(fold(k.name) + ' '))) || {}).name || ''
-    const lib = ytLibraryTrack(titles[0], libArtist)
-    if (lib) { artist = lib.tile.artist; album = lib.tile.album; titles = [lib.name]; hint = 'Artist and album match this song in your library. Check them.' }
-    else { album = titles[0]; year = clean[0].year }
-  }
-  titles = titles.map(t => t || '')
-  if (!hint) {
-    const single = rows.length === 1 && !ytFull(rows[0])
-    const names = [artist && 'artist', album && !single && 'album', year && 'year'].filter(Boolean)
-    const said = names.length > 1 ? names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1] : names[0] || ''
-    const from = said ? said[0].toUpperCase() + said.slice(1) + ' from the video ' + (rows.length > 1 ? 'titles' : 'title') : ''
-    hint = single ? (from ? from + '; album is the song name.' : 'Album is the song name, as for a single.') : from ? from + '. Check ' + (names.length > 1 ? 'them.' : 'it.') : ''
-  }
-  return { artist, album, year, titles, hint }
-}
+const { ytCleanTitle, ytSuggest } = (${createTitleSuggestions})({
+  fold, libraryTiles, trackName: entry => trackName(entry), allYt, ytFull
+})
 function openYtSave (rows, opener, provider = 'youtube') {
   if (!rows.length) return
   const isScSave = provider === 'soundcloud'
@@ -5520,9 +5209,7 @@ $('ytSaveForm').onsubmit = async ev => {
   toast('Saving “' + (body.tracks.length === 1 ? body.tracks[0].title : album) + '” from ' + (isScSave ? 'SoundCloud' : 'YouTube'))
   document.querySelector('[data-job="' + r.job.jobId + '"] .name')?.focus()
 }
-// Cancel (data-cancel) and Close (data-close) are the overlay rules' own: Close asks about typed text, Cancel does not.
 const closeYtSave = () => overlay && overlay.el === $('ytSave') ? closeOverlay('ui') : Promise.resolve()
-// Esc, Cancel and Close give focus back to the control that opened the dialog (or its redrawn twin).
 $('ytSave').addEventListener('close', () => {
   if (!ytSave || ytSave.done) return
   const o = ytSave.opener
@@ -5531,10 +5218,6 @@ $('ytSave').addEventListener('close', () => {
   if (back) back.focus()
 })
 
-// Browse: a peer's shared files open as a page of their own (#shelf/<user>, under Discover), so Back returns to the
-// search and Discover lists the shelf to open again. The relay caches a peer's list for a few minutes, so reopening is
-// instant; the first fetch can take seconds (up to 30), so it shows a ticking spinner, and a peer that does not answer
-// is said plainly.
 let shelfFocus = null // { username, dir }: the folder that a Browse press came from, opened first on the shelf
 function openSlskBrowse (username, focusDir) {
   shelfFocus = { username, dir: focusDir || '' }
@@ -5544,7 +5227,6 @@ function showShelf (username) {
   if (!username) { location.replace('#discover'); return }
   const focus = shelfFocus && shelfFocus.username === username ? shelfFocus.dir : null
   shelfFocus = null
-  // Back or Forward to a shelf that is loaded, or still loading, shows it as it was.
   if (focus === null && slskView && slskView.username === username && !slskView.error) return renderSlskBrowse()
   loadShelf(username, focus || '', false)
 }
@@ -5632,9 +5314,6 @@ function slskFolderItem (g) {
     files)
 }
 
-// ---- Discover: follow creators across YouTube, SoundCloud, and Rumble, browse topics on demand, and jump back to
-// visited Soulseek shelves or library artists. Nothing asks a third-party source until the user clicks a topic or has
-// followed creators. Every creator avatar and item thumbnail is fetched from the relay with authHeaders() into a blob URL.
 const SHELVES_KEY = 'peartube-shelves'
 function visitedShelves () {
   try {
@@ -5793,7 +5472,6 @@ function discErrorText (err) {
   return who ? who + ' (' + msg + ')' : msg
 }
 
-// Forgets the followed creators, their feed and every picture, and drops the requests on their way.
 function dropDiscover () {
   discState.turn++
   discState.feedSeq++
@@ -5832,7 +5510,6 @@ const DISC_LOCKED = 'The vault is locked. Unlock it in Channels to see and follo
 const DISC_UNKNOWN = 'The relay has not said yet if the vault is locked. The page asks again every few seconds.'
 const discUnknown = () => needsToken ? 'Sign in with the access token to see and follow creators.' : DISC_UNKNOWN
 const discIds = list => JSON.stringify((list || []).map(c => c.id))
-// Follows or unfollows. Null when the vault turned meanwhile: the answer is then not to be painted.
 async function changeFollows (path, opts) {
   const locks = vaultLocks
   if (!vaultKnown()) await readVault()
@@ -6188,7 +5865,6 @@ function discoverOpened () {
 }
 let discoverShown = ''
 function renderDiscover () {
-  // Beside the list, not after it: the first drawing waits for both.
   if (!vaultKnown() && !needsToken && !vaultRead && !vaultPause) readVault()
   if (!discState.loaded && !discState.loadingCreators && !discState.unavailable) loadDiscoverInitial()
   renderDiscoverV2(false)
@@ -6212,16 +5888,10 @@ $('discAsk').onclick = () => {
   goPlace('#search', () => $('srcInput').focus())
 }
 
-// ---- Progress: one card per album being added from a source, redrawn every second from /v1/jobs while any is
-// active. A queue place is the peer saying yes, later, so it reads as a place in line, never as a stall; only a minute
-// of silence with no place is a warning. A YouTube save has no size until it is done, so it counts tracks, never a
-// percentage. A failure shows the relay's own reason, plus the port fix when this session has evidence peers cannot
-// reach the relay (inbound failures and no transfer yet), or a plain line for YouTube's known refusals.
 function srcActive (j) { return SOURCE_NAMES.has(j.plugin) && MIRROR_ACTIVE.has(j.status) }
 const slskFor = ms => ms < 90_000 ? Math.round(ms / 1000) + ' s' : Math.round(ms / 60_000) + ' min'
 const slskPct = j => j.total ? Math.min(j.status === 'done' ? 100 : 99, Math.floor((j.bytes || 0) / j.total * 100)) : null
 const isPageSource = j => j.plugin === 'youtube' || j.plugin === 'soundcloud' || j.plugin === 'rumble'
-// What a job is doing: a sentence for its card and a word or two for the button that started it.
 const jobState = j => isPageSource(j) ? ytJobState(j) : slskJobState(j)
 function commonJobState (j) {
   if (j.status === 'failed') return { tone: 'bad', text: 'Failed', short: 'Failed' }
@@ -6251,7 +5921,6 @@ function slskJobState (j) {
     : j.idleMs > 60_000 ? { tone: 'warn', text: 'No answer from ' + j.peer + ' for ' + slskFor(j.idleMs), short: 'No answer' }
     : { tone: '', text: 'Asking ' + j.peer + ' to send', short: 'Asking' })
 }
-// The amount line: bytes of the whole album, the speed while bytes move, and how long nothing has changed.
 function slskAmount (j) {
   const got = j.total ? size(j.bytes || 0) + ' of ' + size(j.total) : j.bytes ? size(j.bytes) + ' so far' : ''
   const quiet = j.idleMs > 15_000 ? slskFor(j.idleMs) : ''
@@ -6261,12 +5930,9 @@ function slskAmount (j) {
   return [got, note].filter(Boolean).join(' · ')
 }
 const slskPortFix = n => ['Publish port ' + n + ' (', h('code', null, '-p ' + n + ':' + n), ') and forward it on your router.']
-// The album or video a finished job added: by the files it saved, else by the release or entry id.
 const jobAlbumEntry = j => (j.sha256s && j.sha256s.length ? S.entries.find(e => j.sha256s.includes(e.sha256)) : null) ||
   (isPageSource(j) && j.id ? S.entries.find(e => e.seriesKey === j.id || e.id === j.id) : null) || null
-// Progress a reader can trust: bytes of a known total (Soulseek), else tracks done of tracks asked (page sources).
 function jobProgress (j) {
-  // Waiting for another import: everything is downloaded but nothing is in the library yet, so no amount is shown.
   if (j.status === 'announcing' && j.phase === 'waiting') return h('div', { class: 'bar-track indef wait', role: 'progressbar', 'aria-valuetext': 'Waiting' }, h('div'))
   if (!isPageSource(j)) {
     return h('div', { class: 'bar-track' + (j.status === 'transferring' || j.status === 'announcing' ? '' : ' wait') }, h('div', { style: 'width:' + (j.status === 'announcing' ? 100 : slskPct(j) || 0) + '%' }))
@@ -6283,9 +5949,6 @@ function jobProgress (j) {
   if (n > 30) return h('div', { class: 'bar-track', ...aria }, h('div', { style: 'width:' + Math.round(doneN / n * 100) + '%' }))
   return h('div', { class: 'bar-steps', ...aria }, Array.from({ length: n }, (_, i) => h('i', { class: i < doneN ? 'done' : i === doneN && j.status === 'transferring' ? 'now' : '' })))
 }
-// What went wrong, as a sentence the owner can act on, from YouTube's or the relay's own words (kept as detail).
-// Whole words and phrases only: "age" inside "storage" or "webpage" is no age gate. The order matters: YouTube says
-// "Video unavailable" before a country block too.
 const YT_FAIL_HINTS = [
   [/refusing downloads|\\bbot check\\b|not a bot/i, 'YouTube blocks saves from this relay’s network. Try later, or from another network.'],
   [/\\bcountry\\b|not available in your|geo[- ]?restrict/i, 'This video is blocked where the relay is. Pick another upload.'],
@@ -6295,15 +5958,12 @@ const YT_FAIL_HINTS = [
   [/\\bstalled\\b|timed out|\\btimeout\\b|ETIMEDOUT/i, 'YouTube stopped sending. Try again.']
 ]
 const ytFailHint = error => ((YT_FAIL_HINTS.find(([re]) => re.test(String(error || ''))) || [])[1]) || ''
-// The provider's or relay's own words, one press away under the sentence.
 const ytWhy = (lines, fk) => h('details', { class: 'meta why' }, h('summary', { 'data-fk': fk || null }, 'Details'), lines.map(t => h('div', { class: 'wrap' }, t)))
 function ytSayFail (id, error) {
   const hint = ytFailHint(error)
   say(id, hint || error, true)
   if (hint) $(id).append(ytWhy([error]))
 }
-// The song a one-track save is of, from its file name ("04 - Revenga.m4a"): such a card names the song, not just
-// the album it went into.
 const ytJobSong = j => (j.plugin === 'youtube' || j.plugin === 'soundcloud' || (j.plugin === 'rumble' && j.audio)) && j.fileCount === 1 && j.file ? j.file.replace(/^[0-9]+ - /, '').replace(/[.][a-z0-9]{2,4}$/i, '') : ''
 function srcJobItem (j) {
   const yt = isPageSource(j)
@@ -6338,8 +5998,6 @@ function srcJobItem (j) {
       // Once a job's own import runs there is nothing left to cancel, so no button offers it.
       active && j.status === 'announcing' && j.phase !== 'waiting' ? null : btn(active ? 'Cancel' : 'Dismiss', e => act(e.currentTarget, async () => { await api('/v1/jobs/' + j.jobId, { method: 'DELETE' }); refresh() }))))
 }
-// A button that started a job follows it; "s:" Soulseek, "y:" YouTube, "c:" SoundCloud, "r:" Rumble. A job that
-// failed, was cancelled, or left the list (dismissed, or trimmed by the relay) gives the button back.
 function srcSyncButton (b) {
   const key = b.dataset.srcKey
   const started = key.startsWith('y:') ? ytStarted : key.startsWith('c:') ? scStarted : key.startsWith('r:') ? rmbStarted : slskStarted
@@ -6359,15 +6017,12 @@ function srcSyncButton (b) {
 }
 function renderSrcJobs () {
   const box = $('srcJobs')
-  // Focus survives the once-a-second redraw: a card's button, or the name a new save moved focus to. It comes back
-  // without scrolling: a plain focus() pulled the page back to the card every second while the owner scrolled away.
   const at = box.contains(document.activeElement) ? document.activeElement : null
   const fk = at ? at.dataset.fk || (at.classList.contains('name') ? 'name:' + at.closest('[data-job]').dataset.job : '') : ''
   const recent = Date.now() - 3600_000
   const jobs = S.jobs.filter(j => SOURCE_NAMES.has(j.plugin) && (j.status !== 'done' || j.created > recent))
     .sort((a, b) => MIRROR_ACTIVE.has(b.status) - MIRROR_ACTIVE.has(a.status) || b.created - a.created).slice(0, 5)
   box.hidden = !jobs.length
-  // Opened details stay open too.
   const opened = new Set([...box.querySelectorAll('details[open]')].map(d => d.closest('[data-job]').dataset.job))
   box.replaceChildren(...jobs.map(srcJobItem))
   for (const d of box.querySelectorAll('details')) d.open = opened.has(d.closest('[data-job]').dataset.job)
@@ -6379,8 +6034,6 @@ function renderMirrors () {
   renderPills()
   if (tab === 'search') renderSourcesStatus()
 }
-// Cheap and independent of the full refresh, which holds still while a film plays. When the last mirror ends, one
-// full refresh loads the new album's tracks so its card can open it.
 let slskPolling = false
 async function pollMirrors () {
   if (slskPolling) return
@@ -6420,10 +6073,7 @@ function renderSourcesStatus () {
   $('slskPort').replaceChildren(...(note ? note.kids : []))
   renderSrcJobs()
 }
-// ==== end Sources ====
 
-// ---- Library: a title, an album and an artist are places of their own. This opens one from anywhere — a tile, the
-// music bar, a finished job — without the caller having to know which kind it is.
 let detailArg = null
 let detailSeason = null
 function openDetail (key, season = null) {
@@ -6432,7 +6082,6 @@ function openDetail (key, season = null) {
   detailSeason = season
   goPlace((t && t.kind === 'album' ? '#album/' : '#title/') + encodeURIComponent(key))
 }
-// Play on a TV: this browser, the TVs, and the way to pair one, from a film's page, its file rows and the player.
 function castButton (e) {
   if (!S.cast && !S.chromecast) return null
   return h('button', { class: 'btn', 'aria-haspopup': 'dialog', onclick: ev => tvMenu(ev.currentTarget, e) }, 'Play on a TV')
@@ -6583,10 +6232,6 @@ function downloadBtn (e, quiet, nameOverride) {
   if (!e || !e.streamUrl) return null
   return h('a', { class: 'btn' + (quiet ? ' quiet' : ''), 'data-download': true, href: downloadHref(e, nameOverride), download: '' }, 'Download')
 }
-// ---- Delete (DeleteAndSingleMirror)
-// Two presses: the first arms the button ("Confirm", and what goes said beside it) for 5 s, the second deletes. The
-// owner only, and only this channel's entries: another channel's are its owner's to remove. The toast says whether
-// the file left the disk too (a mirrored file does; one in the import folder stays).
 const ownEntry = e => Boolean(S.settings && e && e.source === S.status.channel)
 const ICON_TRASH = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M10 11v6M14 11v6M9 7l1-3h4l1 3M7 7l1 13h8l1-13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
 function removedText (r) {
@@ -6621,7 +6266,6 @@ function armDelete (b, idle, ask, run) {
       return
     }
     reset()
-    // A delete chosen in a menu closes the menu first, since the page under it changes.
     if (overlay && overlay.el.classList.contains('menu') && overlay.el.contains(b)) closeOverlay('ui').then(() => act(b, run))
     else act(b, run)
   }
@@ -6633,8 +6277,6 @@ function deleteBtn (e, quiet) {
   const b = h('button', { class: 'btn' + (quiet ? ' quiet' : '') })
   return armDelete(b, () => { b.textContent = 'Delete' }, null, () => removeEntries({ key: e.key }))
 }
-// A row that holds a YouTube copy beside another one: its trash says which copy it removes (the one that plays), and
-// the YouTube copy gets a control of its own, so the lossy copy can go without the better one.
 const trackMixed = i => (i.alts || []).some(a => isYt(a) !== isYt(i.e))
 function trackDeleteLabel (i) {
   const e = i.e
@@ -6656,7 +6298,6 @@ function trackYtDeleteBtn (i) {
   const b = h('button', { class: 'track-alt-del', 'aria-label': 'Remove YouTube copy of ' + trackName(i.e) })
   return armDelete(b, () => { b.textContent = 'Remove YouTube copy' }, null, () => removeEntries({ keys: copies.map(a => a.key) }))
 }
-// One press for the whole album: every track this channel holds under its release, in one request.
 function albumDeleteBtn (t) {
   const own = t.items.filter(i => ownEntry(i.e))
   if (!own.length) return null
@@ -6670,7 +6311,6 @@ function albumDeleteBtn (t) {
   })
   return [b, ask]
 }
-// ---- end Delete
 function fileRow (label, e, withHealth, labelText, onPlayOverride) {
   const text = labelText || (typeof label === 'string' ? label : '')
   const from = sourceName(e.source)
@@ -6691,17 +6331,10 @@ function fileRow (label, e, withHealth, labelText, onPlayOverride) {
   shown ? infoPanel(e) : null)
 }
 
-// ---- Music
-// A track is a track, not one of a film's versions: the row shows the number it is addressed by (its disc and track
-// from the id's ':sNNeMM' suffix) and the name the announce carries in 'music.title'. The announce title is the album
-// on every track, so without 'music' an album's rows would all read the same.
 const trackName = e => (e.music && e.music.title) || (e.id.split(':').pop() || '').toUpperCase() || e.title || 'Track'
 const trackNo = e => e.season != null && e.episode != null
   ? (e.season > 1 ? e.season + '-' : '') + String(e.episode).padStart(2, '0')
   : ''
-// What a track is, in the terms a listener judges a copy by: the sample rate and depth of a lossless file, or the
-// bitrate of a lossy one, plus the bitrate the file's own size works out to. The header is read once per file and
-// cached; until it arrives the cell is empty rather than a guess.
 function qualityOf (e, d) {
   if (isYt(e)) return YT_LABEL + ' · lossy copy'
   if (isSc(e)) return SC_LABEL + ' · lossy copy'
@@ -6717,10 +6350,6 @@ function qualityOf (e, d) {
   const br = bitrate(e.size, secs)
   return [a && a.codec, base, containerLossless ? 'lossless container' : br, containerLossless ? br + ' file' : ''].filter(Boolean).join(' · ')
 }
-// A row's second line says only what sets the track apart: an artist who is not the album's, a copy that is not
-// what the rest of the album is (one 16-bit track on a 24-bit album, a YouTube copy on a FLAC album), not saved here
-// yet, or held twice. On a clean album every row is one line. The tooltip keeps the full verdict. The album page
-// gives the common codec, depth and rate once, above the track list.
 function trackMeta (i, d, albumArtist, common) {
   const e = i.e
   const artist = e.music && e.music.artist
@@ -6728,7 +6357,6 @@ function trackMeta (i, d, albumArtist, common) {
   const ytAlso = !isYt(e) && i.alts.some(isYt)
   return [artist && artist !== albumArtist ? artist : '', q !== common ? q : '', saved(e) ? '' : where(e), ytAlso ? 'Also from YouTube' : i.copies > 1 ? i.copies + ' copies' : ''].filter(Boolean).join(' · ')
 }
-// What most of an album's tracks are, among the headers read so far.
 function commonQuality (t) {
   const n = new Map()
   for (const i of t.items) {
@@ -6739,9 +6367,7 @@ function commonQuality (t) {
 }
 const trackSecs = d => (d && d.media && d.media.duration) || 0
 const ICON_DOWNLOAD = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 19h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
-// A row is one pointer target, and that target is a real button; the row's own controls sit above it.
 const rowHit = (label, go) => h('button', { class: 'row-hit', type: 'button', tabindex: '-1', 'aria-label': label, onclick: ev => { ev.stopPropagation(); go() } })
-// The whole row plays its track; the number turns into play or pause on the row being hovered or playing.
 function trackRow (i, t, common) {
   const e = i.e
   const d = infoData.get(e.key)
@@ -6769,8 +6395,6 @@ function albumVerdict (t) {
   const common = commonQuality(t)
   return common === YT_LABEL ? 'From ' + YT_LABEL : common
 }
-// Under the verdict, only when an album mixes a YouTube copy with another: which one plays, and what exists only
-// on YouTube.
 function albumAlso (t) {
   if (!hasYt(t) || allYt(t)) return ''
   const known = t.items.flatMap(i => [i.e, ...i.alts]).find(e => !isYt(e) && shortQuality(infoData.get(e.key)))
@@ -6784,9 +6408,7 @@ function albumAlso (t) {
   if (only) lines.push(plural(only, 'track', 'tracks') + ' only from ' + YT_LABEL + '.')
   return lines.join(' ')
 }
-// Headers land one by one after the page opens; each redraws the lines that depend on them, never the rows. Those that
-// land in one frame share one repaint. A page redrawn before that frame was built from the same headers, so the old
-// page's repaint is dropped.
+// Headers land one by one; coalesce row updates into one repaint per frame.
 let albumPaint = null
 function queueAlbumPaint (am, t) {
   if (!albumPaint) {
@@ -6830,10 +6452,7 @@ function paintAlbumPage (t) {
   }
 }
 
-// ---- Music: one queue, one audio element, one bar along the bottom of every tab
-// The queue is what plays next, in the order the queue panel shows. Starting one replaces it; shuffling only reorders
-// it, so the panel never lies about what comes next. The queue, the spot in it and the volume are kept in this
-// browser, so a reload comes back to the same track, paused where it was.
+// ---- Music: one queue, one audio element
 const ICON_PLAY = '<svg class="i-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13a1 1 0 0 0 1.5.86l10.2-6.5a1 1 0 0 0 0-1.72L9.5 4.64A1 1 0 0 0 8 5.5z"/></svg>'
 const ICON_PAUSE = '<svg class="i-pause" viewBox="0 0 24 24" aria-hidden="true"><rect x="6.5" y="5" width="4" height="14" rx="1.2"/><rect x="13.5" y="5" width="4" height="14" rx="1.2"/></svg>'
 const MUSIC_KEY = 'peartube-music'
@@ -6859,7 +6478,6 @@ let lastMusicSave = 0
 let musicRestored = false
 let playedSince = false // sound has come out since this queue was last saved: a pause after that is a person's
 const albumName = title => String(title || '').split(' · ').pop()
-// Pausing the current audio never starts a file, even if refresh evicted a later song.
 const canToggleMusic = () => (audioEl && !audioEl.paused) || canResumeMusic()
 // The unfiltered row can name the original even after playback switched to
 // its held copy. Only keys folded into that same catalog row can match.
@@ -7070,7 +6688,6 @@ function restoreMusic () {
   heldForVideo = m.video === true; queueShuffled = m.shuffled === true; npState = m.finished ? 'done' : 'paused'
   musicAudio(); setMediaSession(cur); paintBar()
 }
-// All controls write through the same transport. The list redraws only when its order or current index changes.
 const musicHref = (place, value) => '#' + place + '/' + encodeURIComponent(value)
 const musicText = (node, value) => { if (node.textContent !== value) node.textContent = value }
 function musicArt (id, t, e) {
@@ -7218,8 +6835,6 @@ function paintRows () {
     }
   }
 }
-// Use the same commands and the same labels for the dock, full player and media keys. Only fixed icon paths go
-// through innerHTML. Names from files and channels always go through textContent or h().
 const transportIcon = {
   Play: ICON_PLAY + ICON_PAUSE,
   Prev: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h3v14H5zm14 0v14l-10-7z"/></svg>',
@@ -7392,10 +7007,6 @@ addEventListener('keydown', ev => {
 // arrived, or its song had left) holds nothing, and must not erase the queue that a reload still has to bring back.
 addEventListener('pagehide', () => { if (queue.length) saveMusic(true) })
 
-// ---- Library: what a file holds and how well it streams here now (GET /v1/entries/info), redrawn every 3 s while
-// a page is open. Episodes and versions open theirs with File info; a single file shows it at once, and each
-// version of a film carries its verdict on its row. The relay reads a header only for files it holds or has open;
-// for any other, Check sources asks the network on purpose, which tells peers the title is wanted, as Play does.
 const infoData = new Map() // entry key -> last reply, or { error }
 const infoEntries = new Map() // entry key -> the entry it describes
 const infoBusy = new Set()
@@ -7410,7 +7021,6 @@ function bitrate (bytes, secs) {
   const kbps = secs > 0 ? bytes * 8 / secs / 1000 : 0
   return !kbps ? '' : kbps >= 1000 ? (kbps / 1000).toFixed(1) + ' Mbps' : Math.round(kbps) + ' kbps'
 }
-// Download speed over the file's own bitrate: 1.5 or more keeps ahead of playback.
 function headroom (e, d) {
   const secs = d.media && d.media.duration
   return d.health && d.health.rateBps > 0 && secs > 0 ? d.health.rateBps / (e.size / secs) : 0
@@ -7518,14 +7128,9 @@ function pollInfo () {
   if (document.hidden) return
   for (const key of infoWatched) loadInfo(key)
 }
-// ---- A title, an album and an artist are places of their own (#title/…, #album/…, #artist/…), drawn into one
-// region under the top bar. Leaving one returns to the room it came from, so Back lands on the same grid in the
-// same place.
-// What a page says when what it was about has gone. It carries the region's label, so the page keeps a name.
 const goneNote = what => h('div', { class: 'empty', id: 'detailTitle' }, !S.loaded && !needsToken ? 'Loading the library…' : 'This ' + what + ' is no longer in the library.')
 const playIcons = () => { const ic = h('span', { class: 'btn-ic' }); ic.innerHTML = ICON_PLAY + ICON_PAUSE; return ic }
 const playIcon = () => { const ic = h('span', { class: 'btn-ic' }); ic.innerHTML = ICON_PLAY; return ic }
-// What a page can do beyond its two main actions, in a menu. Real actions only: with none, there is no button.
 function moreMenu (label, items) {
   const real = items.flat().filter(Boolean)
   if (!real.length) return null
@@ -7605,7 +7210,6 @@ function renderDetail (force = false) {
   }
 }
 
-// ---- Calm Provenance Truth Line (Wave 1 #1): zero background probes; reads local metadata and already-cached infoData only.
 function provenanceData (t, selected) {
   const items = t.items || [], bytes = selected ? selected.size : items.reduce((sum, i) => sum + (i.e.size || 0), 0), sizeText = bytes ? size(bytes) : ''
   const from = sourceName(selected ? selected.source : items[0]?.e.source)
@@ -7655,8 +7259,6 @@ function provenanceBlock (t, selected) {
     h('span', { class: 'prov-text' }, data.summary), h('span', { class: 'prov-chev', 'aria-hidden': 'true' }, '▾'))
   return h('div', { class: 'prov-wrap', 'data-prov': t.key, 'data-entry': selected?.key }, btn, panel)
 }
-// ---- An album: its cover stays in view beside the tracks, and what the album is sits above them. What it holds
-// is one line of facts; how it sounds and where it is sit under it, quieter.
 const albumTracks = t => t.items.map(i => i.e).filter(canQueue)
 function albumFacts (t) {
   const secs = albumSecs(t)
@@ -7704,8 +7306,6 @@ function renderAlbumPage (box, t) {
       more.length ? h('div', { class: 'album-grid' }, more.sort((a, b) => a.album.localeCompare(b.album)).map(albumCard)) : null)))
 }
 
-// ---- An artist: their albums, then their tracks. Nothing in the system holds a picture of a person, so the work
-// itself is the page.
 const ARTIST_TRACKS = 8
 let artistAll = false
 function renderArtistPage (box, name) {
@@ -7736,8 +7336,6 @@ function renderArtistPage (box, name) {
         ? h('div', { class: 'more' }, h('button', { class: 'btn', onclick: () => { artistAll = true; renderDetail(true) } }, 'Show all ' + pairs.length))
         : null)))
 }
-// One track away from its album: its name, who plays it and which album it is on. No length and no file header,
-// because a list of every track would read a header for each one.
 function songRow (t, i) {
   const e = i.e
   const by = (e.music && e.music.artist) || t.artist || ''
@@ -7754,8 +7352,6 @@ function songRow (t, i) {
     moreMenu('More', queueOptions([e], t.title)))
 }
 
-// ---- A title: what it is, how to start it, and the files under it. A film lists its versions, a series its
-// episodes a season at a time, a clip just itself.
 const pad2 = n => String(n).padStart(2, '0')
 const epCode = i => 'S' + pad2(i.season) + 'E' + pad2(i.episode)
 const epWords = i => 'S' + i.season + ' E' + i.episode
@@ -7765,8 +7361,6 @@ function resLabel (v) {
   for (const tier of RES_TIERS) if (v.width >= tier[0]) return tier[1]
   return v.height ? v.height + 'p' : ''
 }
-// A version is chosen by its picture and its sound, not by a number. The number stands in until a header is read;
-// nothing here asks for one, the row's own health check is what reads it.
 function versionLabel (e, n) {
   const m = (infoData.get(e.key) || {}).media || {}
   const v = (m.video || [])[0]
@@ -7774,7 +7368,6 @@ function versionLabel (e, n) {
   const sound = a ? [langName(a.language), CHANNELS[a.channels] || '', a.codec].filter(Boolean).join(' ') : ''
   return [resLabel(v), v && v.hdr ? v.hdr : '', sound].filter(Boolean).join(' · ') || 'Version ' + n
 }
-// Where a title is: the file left part way, else the one after the last finished, else the first.
 function nextUp (t) {
   let part = null
   let done = -1
@@ -7921,7 +7514,6 @@ function titleBody (t) {
   }
   return [infoPanel(t.items[0].e)]
 }
-// An episode row names the number and then the file, unless the file only repeats the series.
 function epLabel (i, t) {
   const title = i.e.title || ''
   const extra = title && fold(title) !== fold(t.title) && fold(title) !== fold(epCode(i)) ? title : ''
@@ -7944,7 +7536,6 @@ addEventListener('keydown', ev => {
   }
 })
 
-// ---- Channels
 $('followForm').onsubmit = async ev => {
   ev.preventDefault()
   const val = $('followInput').value.trim()
@@ -8078,7 +7669,6 @@ function copying (key) {
   const only = sval('replicateSources') || []
   return !only.length || only.includes(key)
 }
-// Keeping a copy of one source: replicate everything, or only the listed sources.
 async function keepCopy (key, on) {
   const followed = (S.sources.sources || []).filter(s => !s.writable).map(s => s.key)
   const only = sval('replicateSources') || []
@@ -8094,8 +7684,6 @@ function envNote (key) {
   const s = setting(key)
   return s && s.source === 'env' ? 'From ' + s.env : ''
 }
-// A switch sends its change and stays in reach: the redraw that follows gives focus back (its data-fk names it), and a
-// press while the change is in flight waits for it instead of racing it.
 function switchRow (label, checked, onchange, { disabled = false, note = '', fk = '' } = {}) {
   const input = h('input', { id: fk ? 'sw-' + fk : null, 'data-fk': fk || null, type: 'checkbox', role: 'switch', checked: Boolean(checked), 'aria-busy': 'false', title: disabled ? 'Off with private routing.' : null })
   let busy = false
@@ -8107,7 +7695,6 @@ function switchRow (label, checked, onchange, { disabled = false, note = '', fk 
       busy = false
       input.setAttribute('aria-busy', 'false')
       render()
-      // The row is drawn again around its switch: a keyboard or pointer user keeps the same switch under their hands.
       const twin = fk && document.querySelector('[data-fk="' + fk + '"]')
       if (twin && (!document.activeElement || document.activeElement === document.body)) twin.focus({ preventScroll: true })
     }
@@ -8200,7 +7787,6 @@ function renderChannels () {
     h('button', { class: 'btn', onclick: e => act(e.currentTarget, async () => { await api('/v1/sources', { body: { key: d.key, kind: 'channel', alias: d.title } }); refresh() }) }, 'Follow'))))
 }
 
-// ---- Network visualizations (Globe, Swarm, Flow) & P2P statistics v1 ("Connections, not locations")
 const { recordNetSample, renderNetPill, renderNetworkViz, stopNetScene, netSvg } = (${createNetworkViz})({
   $, h, getStatus: () => S.status || {}, getEntries: () => S.entries, getPlaceArg: () => placeArg,
   plural, rate, size, keptBytes, keptText
@@ -8273,7 +7859,6 @@ $('hiveForm').onsubmit = async ev => {
   }, 'hiveMsg')
 }
 
-// ---- TVs: one dialog from the TV icon in the top bar (and #tv). It names a TV, never its network address.
 const tvsOpen = () => Boolean(overlay && overlay.el === $('tvsDlg'))
 const {
   tvList, ccList, fmtEndsAtClock, tvState, openTvs, wireCastControls,
@@ -8284,7 +7869,6 @@ const {
 })
 wireCastControls()
 
-// ---- Settings
 const GROUPS = [
   { title: 'Network', hint: 'How this relay is reached and who it talks to.', items: [
     { key: 'lan', label: 'Find peers on this network', hint: 'mDNS discovery on the LAN; needs both on the same Wi-Fi.' },
@@ -8303,7 +7887,6 @@ const GROUPS = [
     { key: 'acquireConcurrency', label: 'Concurrent downloads', hint: 'Each page download runs a ubit process; higher costs CPU.', ph: '4' },
     { key: 'cinemetaUrl', label: 'Title lookup service', hint: 'Matches titles to IMDb ids; supplies posters and backdrops.', ph: 'https://v3-cinemeta.strem.io' },
     { key: 'feeds', label: 'Mirrored catalogs (feeds)', hint: 'JSON list of titles and sources; another relay’s /v1/entries works.', ph: 'https://example.org/catalog.json' },
-    // Only on relays with videos in the old format (or with the switch already on), like the Storage card.
     { key: 'rechunk', label: 'Convert old-format videos at every start', hint: 'Moves videos from the old shared storage into their own files.', when: () => plugin('blob-rechunk').running || plugin('blob-rechunk').remaining > 0 || sval('rechunk') }
   ] },
   { title: 'Sharing', hint: 'What it keeps for others.', items: [
@@ -8357,7 +7940,6 @@ async function saveSettings (patch, card = null) {
   return r
 }
 
-// Reopens the node, jobs, plugins and cast stack in the relay's process; the page stays connected.
 async function restartRelay () {
   toast('Restarting…')
   try {
@@ -8418,7 +8000,6 @@ function readField (input) {
   return input.value.trim()
 }
 
-// A card is a form: Enter in any of its fields saves it, as Save changes does.
 function settingsCard (g) {
   const draft = new Map()
   const card = h('form', { class: 'card', novalidate: true }, h('h3', null, g.title), g.hint ? h('div', { class: 'hint', style: 'margin:-2px 0 6px' }, g.hint) : null, g.items.filter(item => !item.when || item.when()).map(item => settingRow(item, draft)))
@@ -8527,7 +8108,6 @@ function metaSettingsCard () {
     addMsg)
 }
 
-// ==== External Streaming Providers, Indexers & Unified Play Cascade ====
 const {
   getExtCfg, setExtCfg, runAction, loadExternalConfig, playExternalTitle,
   openExternalSources, searchExternalCatalog, paintExternalSettings,
@@ -8541,9 +8121,6 @@ const {
   refresh, getState: () => S, isNeedsToken: () => needsToken, getTab: () => tab, getPlayerEntry: () => playerEntry
 })
 
-// ==== Unified Video Playback Queue (Sequential, Shuffle & Manual Up Next) ====
-// The same file can appear twice, once from Saved here and once from Find.
-// Keep the choice on the occurrence, not the file or the current page.
 function videoEntry (entry, title, sub, savedOnly = savedWatchView()) {
   return { kind: 'entry', entry, savedOnly, title: title || entry.title || entry.id, sub: sub || '', id: entry.id }
 }
@@ -8888,7 +8465,6 @@ $('authForm').onsubmit = async ev => {
 
 showTab()
 paintBoot()
-// Settings need the token: ask for it first instead of probing with a request that fails.
 refresh().then(() => {
   if (S.status.tokenRequired && !token) {
     needsToken = true
@@ -8950,7 +8526,6 @@ function resolveStreamUrl (rawUrl) {
   }
 }
 
-// GPU BT.709 / BT.601 / BT.2020 YUV420P WebGL renderer shared with web/demo via web/assets/player-media.js.
 const { initGlContext, drawVideoFrameOn } = (${glCoreKit})()
 let yuvGl = null
 function getYuvGl () {
@@ -8968,7 +8543,6 @@ function getYuvGl () {
 ${DOVI_P5_SRC}
 
 ${audioOutTime}
-// One shared WASM Worker, compiled when a Play button is about to be used, so playback opens without a compile wait.
 const ASSET_VER = ${JSON.stringify(ASSET_VER)}
 let sharedWorker = null
 let workerWarm = false
@@ -9000,7 +8574,6 @@ function showStatus (text, isErr = false, persistent = false) {
     }, 4500)
   }
 }
-// Stage texts that only describe a wait; the first frame or the 'playing' event after it clears them.
 function isResumeClearedStatus (text) {
   return text === 'Buffering…' || text === 'Loading full codec pack…'
 }
@@ -9045,8 +8618,6 @@ function getWorker () {
   }
   return sharedWorker
 }
-// Warm the WASM engine immediately on boot so worker + WASM grab the first HTTP/1.1 sockets
-// before library posters load, and compile before Play is clicked.
 if (typeof Worker === 'function') {
   try { getWorker() } catch {}
 }
@@ -9159,7 +8730,6 @@ function setMiniPlayer (mini) {
   if (typeof syncPlayerBarHeight === 'function') syncPlayerBarHeight()
 }
 
-// Pure Web Audio unlock and sample-rate policy helpers shared via web/assets/player-core.js.
 ${createAudioContext}
 ${trySwitchAudioContext}
 ${createAudioResampler}
@@ -9216,10 +8786,7 @@ function ensureAudioGenGain (p) {
   return gg
 }
 
-// Schedule a proactive 10 ms fade-out ending 2 ms before the tail of the audio queue so
-// any sudden network stall ducks cleanly on the OS audio thread instead of clicking at a
-// non-zero sample. Normal back-to-back chunks cancel and extend the guard transparently
-// while preserving any in-progress recovery/fade-in ramp.
+// Fade before the last scheduled sample; a contiguous chunk cancels the fade.
 function armAudioUnderrunGuard (p, nowCtx, endCtx, startCtx) {
   const gg = ensureAudioGenGain(p)
   if (!gg || gg === p.gainNode || !gg.gain || typeof gg.gain.linearRampToValueAtTime !== 'function') return
@@ -9641,7 +9208,6 @@ function openPlayer (entry, at = 0, savedOnly = false) {
   }
   closePlayer({ keepEntry: true, keepQueue: true, keepAudio: true, transitioning: true })
   playerOpener = opener
-  // One sound at a time: a film or a clip pauses the album, which stays on its bar to resume after.
   if (audioEl && !audioEl.paused) {
     heldForVideo = true
     npAnnounce = ''
@@ -9652,8 +9218,6 @@ function openPlayer (entry, at = 0, savedOnly = false) {
   playerEntry = entry
   const streamUrl = resolveStreamUrl(entry.streamUrl)
   const worker = getWorker()
-  // Dispatch open immediately before synchronous AudioContext / DOM setup so the Worker
-  // initial Range fetch overlaps with cold CoreAudio initialization.
   const seq = ++openCounter
   const extMatch = (entry.streamUrl || '').split('?')[0].split('.').pop() || ''
   const MS = window.MediaSource || window.ManagedMediaSource
@@ -11019,7 +10583,6 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     }
   }
 
-  // Executes the block prefetch plan (block..endBlock, evictBefore, maxInFlight) computed by Rust's pt_ctrl_prefetch_plan.
   function pumpPrefetch (p) {
     if (!p || player !== p || !p.worker || !p.streamUrl || !streamBlockBytes) return
     if (effectiveHidden()) return
@@ -11460,7 +11023,6 @@ $('pVol').oninput = () => {
   ensureAudioRunning(player)
 }
 addEventListener('popstate', e => { if (player && !$('playerModal').classList.contains('mini') && !(e.state && e.state.player === playerState)) closePlayer({ keepEntry: true }) })
-// The player covers the page like a dialog: Tab walks its controls and comes round, never the page behind.
 addEventListener('keydown', ev => {
   if (ev.key !== 'Tab' || !player || overlay) return
   const m = $('playerModal')
@@ -11489,9 +11051,7 @@ addEventListener('keydown', ev => {
   else if (ev.key === 'f' || ev.key === 'F') { ev.preventDefault(); $('pFsBtn').click() }
   else if (ev.key === 'm' || ev.key === 'M') { ev.preventDefault(); $('pMuteBtn').click() }
 })
-// A hidden tab has no picture to show, but the player keeps its timeline (the Worker owns decode and
-// the clock). On return, make the browser's video element play again if it paused it in the
-// background; the GL path restarts its render loop from the first clock message of the next frame.
+// The worker clock keeps running in the background even if the browser pauses video.
 function resyncOnReturn (fromHidden = false) {
   if (!player) return
   const p = player
@@ -11539,7 +11099,6 @@ addEventListener('focus', () => {
 })
 
 
-// Theme follows the device until someone picks dark or light; the choice sticks per browser.
 const THEME_KEY = 'peartube-theme'
 const THEME_ORDER = ['system', 'dark', 'light']
 const themeLabel = mode => mode === 'system' ? 'Theme: follow this device' : 'Theme: ' + mode

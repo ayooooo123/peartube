@@ -1,7 +1,3 @@
-// Dedicated Web Worker driving peartube-media's SIMD128 Rust/OxideAV WebAssembly engine:
-//   - The page fetches 2 MiB blocks ahead into a 64 MiB ring; only an uncached read falls back to sync XHR
-//   - Zero-allocation OffscreenCanvas WebGL2/WebGL1 YUV420 + RGBA + WebCodecs GPU renderer inside the Worker
-//   - Recycled Transferable ArrayBuffer pools for zero steady-state GC churn
 let wasm = null
 let wasmTier = 'full'
 let wasmLite = null
@@ -82,7 +78,6 @@ let lastMseCtrlPostAt = 0
 let lastPostedNetBps = 0
 let lastPostedSrttMs = 0
 
-// Speaker-locked monotonic clock interpolated smoothly at Worker VSync rate
 let clockPlaying = false
 let pageHidden = false
 let ABI = null
@@ -92,8 +87,6 @@ const freeVideoPool = []
 const freeAudioPool = []
 const freeMsePool = []
 
-// 2 MiB block cache bytes, head probe, partial sync window, LRU eviction, and read-ahead yield
-// are owned inside WASM linear memory by Rust's `StreamCache` (`pt_cache_*` in `web/src/controller.rs`).
 const STREAM_BLOCK = 2 * 1024 * 1024
 const PROBE_FAST_BYTES = 256 * 1024
 const TAIL_PROBE_BYTES = 256 * 1024
@@ -180,7 +173,6 @@ const netEst = {
     if (streamLen <= 0) return 0
     const dur = mediaDurationSec > 0 ? mediaDurationSec : (mkvMeta?.duration > 0 ? mkvMeta.duration : 0)
     if (dur > 0) return streamLen / dur
-    // Conservative 2-hour movie baseline before container duration is parsed.
     return streamLen / 7200
   },
   effectiveLinkBps () {
@@ -212,7 +204,6 @@ const netEst = {
   },
   prewarmBlocks () {
     const bps = this.mediaBytesPerSec()
-    // Prewarm ~0.6 s of media ahead of hover target, bounded to 2..3 blocks (4..6 MiB).
     const blocks = Math.ceil((bps * 0.6) / STREAM_BLOCK)
     return Math.max(2, Math.min(3, blocks || 2))
   }
@@ -273,8 +264,6 @@ function abortEarlyStart () {
   abortSafe(es.targetCtl)
 }
 
-// Inspect top-level ISO BMFF box headers in the initial chunk(s):
-// returns moov end offset (>0) if moov precedes mdat, 0 if trailing-moov/non-MP4, or -1 if incomplete.
 function detectMp4FrontMoovEnd (parts, totalLen) {
   if (!parts || totalLen < 16) return -1
   const scanLen = Math.min(totalLen, 4096)
@@ -425,7 +414,6 @@ function launchSeekPrewarmAt (clusterOff) {
   if (seekPrewarm && clusterOff >= seekPrewarm.start && clusterOff < seekPrewarm.end - 64 * 1024) return
   if (isRangeCachedInRust(clusterOff, Math.min(streamLen, clusterOff + 256 * 1024))) return
   abortSeekPrewarm(true)
-  // Yield excess far-lookahead sockets so hover prewarm lands in <250 ms on LAN without starving playback.
   if (mseBufferedAheadSec >= 4.0) {
     for (const [k, ent] of workerInFlight.entries()) {
       if (ent.idx > prefetchAnchorBlock + 1 && !ent.isTail) {
@@ -957,17 +945,20 @@ function parseCuePointsFromSlice (u8, segDataOff, tsScaleNs, videoTrackNum, maxF
     }
   }
   if (syncOff < 0) return []
-  const matched = []
-  const all = []
+  const cues = []
+  let haveMatch = false
   let cur = syncOff
   while (cur < u8.byteLength) {
     const p = tryParseCuePointAt(u8, cur, segDataOff, tsScaleNs, videoTrackNum, maxFileOff, maxDuration)
     if (!p) break
-    all.push(p.cue)
-    if (p.matched) matched.push(p.cue)
+    if (p.matched && !haveMatch) {
+      cues.length = 0
+      haveMatch = true
+    }
+    if (p.matched || !haveMatch) cues.push(p.cue)
     cur = p.next
   }
-  return matched.length > 0 ? matched : all
+  return cues
 }
 
 function resetBinaryCueCache () {
@@ -1011,8 +1002,7 @@ async function runAsyncSubBackfill (seq, subStream, curTime, offset, len) {
     const bytes = new Uint8Array(ab)
     let added = 0
     if (bytes.byteLength > 512 * 1024) {
-      // Keep multi-MiB OOB backfill slices in JS memory (GC'd immediately) instead of pt_alloc,
-      // preventing permanent +16-32 MiB WASM linear memory growth on 4K PGS subtitle toggle.
+      // Large subtitle probes must not permanently grow WASM linear memory.
       activeSubBackfillSlice = { base: Math.floor(offset), bytes }
       try {
         added = wasm.pt_backfill_sub_range(subStream, curTime, Math.floor(offset), 0, bytes.byteLength) | 0
@@ -1066,16 +1056,19 @@ function mergeBinaryCueCache (newCues, rangeStart, rangeEnd) {
   const minTime = newCues[0].timeSecs
   const maxTime = newCues[newCues.length - 1].timeSecs
   cache.ranges.push({ start: rangeStart, end: rangeEnd, minTime, maxTime })
-  const seen = new Set(cache.cues.map(c => c.timeSecs + ':' + c.clusterOff))
-  for (let i = 0; i < newCues.length; i++) {
-    const c = newCues[i]
-    const k = c.timeSecs + ':' + c.clusterOff
-    if (!seen.has(k)) {
-      seen.add(k)
-      cache.cues.push(c)
-    }
+  const { cues } = cache
+  const previousLength = cues.length
+  const seen = new Set()
+  for (const cue of cues) seen.add(cue.timeSecs + ':' + cue.clusterOff)
+  for (const cue of newCues) {
+    const key = cue.timeSecs + ':' + cue.clusterOff
+    if (seen.has(key)) continue
+    seen.add(key)
+    cues.push(cue)
   }
-  cache.cues.sort((a, b) => a.timeSecs - b.timeSecs || a.clusterOff - b.clusterOff)
+  if (cues.length !== previousLength) {
+    cues.sort((a, b) => a.timeSecs - b.timeSecs || a.clusterOff - b.clusterOff)
+  }
 }
 
 function lookupCachedCue (targetSecs) {
@@ -1344,7 +1337,6 @@ function estimateMkvFirstBlockEnd (parts, clusterOff, totalLen) {
     }
     return null
   }
-  // Skip Cluster ID (4 bytes) + Cluster size VINT
   const cSz = readVint(4)
   if (!cSz) return -1
   let cur = cSz.next
@@ -1997,7 +1989,6 @@ function startStripedWorkerBlockFetch (idx) {
     if (aborted && !wd.wasTimedOut()) return
     const retries = (blockRetryCount.get(idx) || 0) + 1
     blockRetryCount.set(idx, retries)
-    // Fall back to a single resumable Range fetch after 2 striped retries so brownouts aren't amplified across 4 sockets.
     const delay = netEst.retryDelayMs(retries)
     setTimeout(() => {
       if (closed || seq !== activeSeq || gen !== fetchGen) return
@@ -2198,7 +2189,6 @@ function isOffsetCoveredByActiveTail (off) {
 function workerDesiredConcurrency (firstIncomplete, anchor) {
   const mediaBps = netEst.mediaBytesPerSec()
   const sockBps = ewmaBytesPerSec > 0 ? ewmaBytesPerSec : netEst.socketBps
-  // Scale concurrency from physical demand (media bitrate) vs measured per-socket throughput.
   const highDemand = mediaBps >= 3_000_000
   if (workerInFlight.has('tail:' + anchor) || isBlockCoveredByActiveTail(anchor) || hasActiveTailInFlight()) {
     return (highDemand || (playerPrimed && mseBufferedAheadSec < 6.0)) ? 4 : 3
@@ -2697,7 +2687,6 @@ function pumpWorkerPrefetch (anchorBlock) {
   }
   if (firstIncomplete < 0) return
   const maxConc = workerDesiredConcurrency(firstIncomplete, anchor)
-  // Always ensure the highest-priority incomplete block is launched first.
   for (let idx = firstIncomplete; idx < endBlock; idx++) {
     if (workerInFlight.size >= maxConc) break
     if (seekPartialComplete && idx >= seekPartialBlock && idx <= seekPartialEndBlock) continue
@@ -3074,8 +3063,6 @@ async function probeStream (url, wasmPromise, startAt = 0) {
       const moovEnd = detectMp4FrontMoovEnd(headParts, headPartsLen)
       if (moovEnd >= 0 || done) mp4Checked = true
       if (moovEnd > 0) {
-        // Front-moov MP4: skip tail probe and stream the full moov + 8 KiB BufIo margin in one
-        // continuous read (up to 12 MiB) so pt_open parses from RAM with zero serial sync XHRs.
         initReadiness(true)
         if (moovEnd <= MP4_FRONT_MOOV_STREAM_MAX) {
           const target = Math.min(streamLen, moovEnd + 8192)
@@ -3126,7 +3113,6 @@ async function probeStream (url, wasmPromise, startAt = 0) {
   } else if (tailRes) {
     applyTailProbe(tailRes)
   } else if (tailPromise) {
-    // If tail arrives slightly after the 1200 ms race, still commit it into Rust for instant seeks.
     tailPromise.then(lateTail => {
       if (lateTail && !closed && seq === activeSeq && wasm) {
         applyTailProbe(lateTail, !configured)
@@ -3142,8 +3128,6 @@ async function probeStream (url, wasmPromise, startAt = 0) {
 
   clearTimeout(killTimer)
   const written = commitProbePartsAcrossBlocks(headParts, headDone)
-  // When cold-starting mid-stream (startAt > 0), stop reading block 0/Cluster 0 immediately so
-  // zero bytes and zero HTTP sockets are wasted ahead of the target seek cluster.
   if (startAt > 0) {
     if (!headDone) {
       cancelReaderSafe(reader)
@@ -3224,7 +3208,6 @@ function readAtSync (offset, dstPtr, len) {
   const blockEnd = Math.min(streamLen, blockStart + STREAM_BLOCK)
   const wantFullBlock = !inSeekProbe && streamingMode && bOff <= 262144
   const fetchStart = wantFullBlock ? blockStart : offset
-  // Swallow up to 4 MiB in one range read near the tail so multi-megabyte MKV Cues and trailing MP4 moovs don't stall behind 6-8 serial 512 KiB sync XHRs.
   const nearTail = offset >= Math.max(0, streamLen - 8 * 1024 * 1024)
   const probeSpan = nearTail ? 4 * 1024 * 1024 : 1024 * 1024
   const seekSpan = SEEK_PROBE_SPAN
@@ -3346,8 +3329,6 @@ function packForTracks (payload, videoStream) {
   return ''
 }
 
-// Pick the next WASM module for a needsFull result. The engine names the pack in
-// `payload.upgrade` when it knows one; otherwise map the selected video track.
 function upgradePackFor (payload, videoStream) {
   const hint = typeof payload?.upgrade === 'string' ? payload.upgrade : ''
   let pack = hint === 'full' ? '' : hint
@@ -3634,7 +3615,7 @@ function enqueueWebCodecsPacket (ptr, len, pts, dur, isKey) {
   const counted = pts + 0.025 >= wcMinPts
   const active = wcDecoder ? (counted ? wcInFlight + wcDecoder.decodeQueueSize : wcDecoder.decodeQueueSize) : MAX_WC_ACTIVE
   if (wcPacketQueue.length === 0 && wcDecoder && wcDecoder.state === 'configured' && active < MAX_WC_ACTIVE) {
-    // Zero-copy direct handoff: EncodedVideoChunk copies from WASM linear memory synchronously in C++.
+    // EncodedVideoChunk copies synchronously, so the WASM view need not be cloned.
     try {
       wcDecoder.decode(new self.EncodedVideoChunk({
         type: isKey ? 'key' : 'delta',
@@ -3858,8 +3839,7 @@ function shouldYieldForNextBlock () {
   if (flags & 2) postReadBlock(flags >>> 2, false)
   return (flags & 1) !== 0
 }
-// Nobody calls the pump when the page goes quiet, so a small worker timer re-checks the decaying
-// buffers and keeps decoding. It self-arms while playback runs and dies with the player.
+// The page stops scheduling pumps when hidden; keep the worker draining.
 function armWatchdog () {
   if (watchdog !== null) return
   watchdog = setTimeout(() => {
@@ -4086,7 +4066,6 @@ function pump () {
       return
     }
     if (code === ABI.step.yield) {
-      // Slice budget spent skipping pre-seek TrueHD packets or hidden frames; yield to event loop and pump again.
       break
     }
     if (code < 0) {
@@ -4223,8 +4202,6 @@ function isMseTypeAllowed (mseType, autoStart) {
   })
 }
 
-// Which hardware paths the opened tracks have: MSE (the page's codec list, plus the exact type when the worker has
-// MediaSource) and WebCodecs. With MSE the WebCodecs probe runs in the background so MSE starts at once.
 async function probeVideoPaths (payload, autoStart) {
   wcSetupHint = payload.webCodecs || null
   wcSetupPromise = null
@@ -4416,7 +4393,6 @@ async function runStart (msg, isAutoStart = false) {
   const startAt = Math.max(0, Number(msg.time) || 0)
   if (!await preparePlaybackMode(msg, seq, startAt, startAt > 0)) return
   if (msg.fullPack && wasmTier === 'lite' && !startedSinceOpen) {
-    // Load-time engine moves to full pack before first frame when the page's exact MSE check finds no HW path.
     self.postMessage({ type: 'stage', seq: activeSeq, status: 'Loading full codec pack…' })
     await upgradeToFullWasm(upgradePackFor(null, msg.videoStream))
     if (closed || seq < latestQueuedSeq) return
@@ -4771,7 +4747,6 @@ function kickPrefetchAfterSeek (seekOff = -1) {
   return nextAnchor
 }
 
-// The page's clock report: `clock` sets the play state, `consumed` also returns the queue credit it played out.
 function applyClock (msg) {
   const isConsumed = msg.cmd === 'consumed'
   const vSec = isConsumed ? (Number(msg.videoSec) || 0) : 0
@@ -4937,7 +4912,6 @@ self.onmessage = ev => {
     abortSubBackfill()
     abortWorkerPrefetch()
   }
-  // Fast lock-free buffer & GPU surface recycling bypasses the async command queue
   if (msg.cmd === 'releaseHwFrame') {
     if (msg.seq === activeSeq) wcInFlight = Math.max(0, wcInFlight - 1)
     feedWebCodecs()

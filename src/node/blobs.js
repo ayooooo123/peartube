@@ -61,15 +61,10 @@ async function purgeOrClose(core, label) {
 async function sha256StateApi() {
   return typeof sodium?.crypto_hash_sha256_init === 'function' ? sodium : null
 }
-// How often the running state is checkpointed to the job: the gap re-read on resume is at most this plus one write batch.
 const HASH_CHECKPOINT = 64 * 1024 * 1024
-// A film read this lately counts as the one that plays.
 const RECENT_MS = 10 * 60 * 1000
 
-// Whether the peers of an open core have told it their ranges, so a count of whole peers is a verdict. Each
-// peer that discovery found (`found`, public keys) has opened the core's channel, each peer has sent its sync
-// (Hypercore sends a peer's first ranges in the same batch), and no peer is longer than the local core, which
-// would mean the length that whole peers are counted against is still being fetched.
+// Hypercore batches initial ranges with sync. A longer peer means local length is still stale.
 export function rangesKnown(core, found) {
   const peers = core.peers
   return (
@@ -81,16 +76,12 @@ export function rangesKnown(core, found) {
 export async function createBlobs(ctx) {
   const { storage, worklet: isWorklet } = ctx.opts
 
-  // Legacy shared slots stay readable & migratable in place; every new video gets its own 512 KiB-piece Hypercore closed at rest.
   const blobSlots = []
   const blobCores = new Map()
   const ownedBlobs = new Map() // blobsHex -> { length, byteLength }
   const ownedByDiscovery = new Map() // discoveryKeyHex -> blobsHex
   const cachedBlobs = new Map() // blobsHex -> { length, byteLength, blocks, slices }
-  // Cache ceiling. Clients own watch history; the peer only knows what it
-  // served, so recency comes from this node's own touch points and is persisted
-  // beside settings.json. Everything is measured against the same estimate
-  // `status()` reports, because Hypercore never shrinks `byteLength` on clear.
+  // Use local read recency; Hypercore byteLength does not shrink on clear.
   const cacheLruPath = join(storage, 'cache-lru.json')
   const lastUsedAt = new Map() // blobsHex -> ms
   try {
@@ -277,15 +268,10 @@ export async function createBlobs(ctx) {
     })
     return lruHydrationPass
   }
-  // Media cores on disk that no ledger names (a republished entry's old core, a cache-lru.json that predates them,
-  // a source no longer followed) are still volunteer cache: adopt them so the budget counts them and evicts them
-  // first (they have no recency). Never a named core (every write today, including a resumable upload, is named
-  // `video:…`), a core this node owns or holds, a known channel/system core, a search/meta core, or small-block
-  // (log/index) data.
-  // A sparse channel view can miss an owned file. Never infer that a writable core is disposable.
+  // Unlisted read-only media still counts toward the cache budget.
+  // Sparse views can miss owned files; never reclaim a writable core by inference.
   const ORPHAN_MIN_AVG_BLOCK = 32 * 1024
   let orphanScanDone = false
-  // Why the last scan adopted or skipped each core, for Inspect Storage.
   let orphanScanStats = null
   async function adoptOrphanCores({ force = false } = {}) {
     if (orphanScanDone && !force) return 0
@@ -480,8 +466,7 @@ export async function createBlobs(ctx) {
     if (adopted > 0) ctx.update()
     return adopted
   }
-  // Copies this node keeps for its own channel (a mirror that took another channel's core instead of downloading
-  // the file again): never cleared as cache. Private, beside settings.json.
+  // Saved channel copies are not volunteer cache.
   const kept = createKeptCopies(storage, { freshLocked: ctx.storage.freshLocked })
   function commitKeptChange(hex, on) {
     try {
@@ -493,8 +478,7 @@ export async function createBlobs(ctx) {
     if (on && kept.isLost()) settleKept()
   }
 
-  // Copies that unfinished saves took or were about to list. Null when the saved jobs cannot be read: which copies
-  // they hold is then unknown.
+  // Unreadable jobs mean ownership is unknown, not empty.
   function jobCopies() {
     let jobs
     try {
@@ -515,9 +499,7 @@ export async function createBlobs(ctx) {
       .filter((hex) => HEX64.test(hex) && !isOwnedBlob(hex))
   }
 
-  // Resolves to true once the list of saved copies is known. Until then nothing may be cleared. Only a save keeps a
-  // copy (src/acquire-copy.js): it is in jobs.json before that, and in this device's own channel log after it. That a
-  // file is whole proves nothing: a film streamed to its end is whole too.
+  // Only a complete reconstruction can authorize deletion.
   let settlingKept = null
   function settleKept() {
     if (!kept.isLost()) return Promise.resolve(true)
@@ -530,11 +512,7 @@ export async function createBlobs(ctx) {
       if (!before) return false
       const { copies, complete } = await listedByThisDevice(ctx)
       if (ctx.life.closing) return false
-      // Only a provably complete reconstruction settles the list: every log read whole, no log without its channel
-      // name, no IO error. A complete scan that names nothing is an empty answer, not an unknown one - empty is
-      // never collapsed into unknown, or a streaming-only store could never free anything. An unfinished save adds
-      // the copies it holds, but never stands in for a complete scan. Anything less stays unknown, and unknown never
-      // authorises a delete.
+      // A partial view cannot prove a copy is disposable.
       const held = jobCopies()
       if (!complete || !held) return false
       // settle adds to the live set, including holds acquired during the scan.
@@ -586,9 +564,7 @@ export async function createBlobs(ctx) {
       }
     })
   }
-  // Downloads the user asked for (Tier 1): kept whole on this device until the user removes them. They sit outside
-  // the cache budget and `clearCache`, and an unfinished one resumes on every boot. Keyed by catalog entry key and
-  // stored with enough of the entry to resume without the catalog. Private, beside settings.json.
+  // Pins survive cache clears and must resume even before the catalog is available.
   const pinsPath = join(storage, 'pins.json')
   const pins = new Map() // entryKey -> { key, id, title, blobs, blob, size, channel, at }
   const pinnedByBlob = new Map() // blobsHex -> Set<entryKey>
@@ -689,7 +665,6 @@ export async function createBlobs(ctx) {
         })
     }
   }
-  // Resolves true once the pinned range is whole here, false when it should be retried later.
   async function runPinDownload(p, job) {
     const { blockOffset, blockLength } = p.blob
     if (blockLength <= 0) return true
@@ -797,7 +772,6 @@ export async function createBlobs(ctx) {
     return { pinned: true }
   }
   const isPinnedKey = (key) => pins.has(key)
-  // Bytes of a file this node holds now, without asking any peer.
   async function heldBytes(entry) {
     return isOwnedBlob(entry.blobs)
       ? entry.size
@@ -844,7 +818,6 @@ export async function createBlobs(ctx) {
       queuePinDownload(p.key)
     }
   }
-  // Total bytes of pinned and kept copies held here now: the "saved on device" side of the ledger.
   function heldTotalBytes() {
     let total = 0
     for (const hex of new Set([...kept, ...pinnedByBlob.keys()])) {
@@ -869,8 +842,6 @@ export async function createBlobs(ctx) {
   let ceilingTimer = null
   let cacheBootTimer = null
   let closingPromise = null
-  // What the filesystem can spare above a reserve. Negative when the disk is already inside the reserve (downloads
-  // filled it): the ceiling then shrinks the cache to give the space back, even below the budget.
   const CACHE_DISK_RESERVE = 2 * 1024 * 1024 * 1024
   function cacheFloorBytes() {
     return freeDiskBytes(storage) - CACHE_DISK_RESERVE
@@ -901,9 +872,6 @@ export async function createBlobs(ctx) {
     mediaTimer.unref?.()
   }
 
-  // The cache rules for films that play inside the app, once a second and also while they are paused: an open film is
-  // trimmed as a cast is (src/stream-trim.js), and a film whose player closed is plain cache 40 s later, so that a second
-  // Play still finds it.
   function mediaTender(mgr) {
     const closed = new Map() // hex -> when its last reader left, null while there is one
     let plain = new Set() // the closed films that are plain cache now
@@ -943,8 +911,7 @@ export async function createBlobs(ctx) {
       }
     }
   }
-  // Readers outside the blob server and the media sessions (the cast receiver's HTTP route) count here, so the cache
-  // ceiling, clears and the blob garbage pass see every film being read.
+  // Cast reads bypass the blob server but must still exclude a core from eviction.
   const openReads = new Map() // hex -> open reads
   function trackRead(hex) {
     openReads.set(hex, (openReads.get(hex) || 0) + 1)
@@ -957,18 +924,21 @@ export async function createBlobs(ctx) {
       else openReads.delete(hex)
     }
   }
-  // Two players of one core, in the app, over the blob server or as a cast, can be far apart: nothing is trimmed then.
-  // All HTTP requests of one route are one player; a handle that never read is none.
-  const isShared = (hex) =>
-    [
-      ...(mediaSessions?.films?.() || [])
-        .filter((film) => film.lastByte !== undefined || film.activeReads.size)
-        .map((film) => film.hex),
-      ...openReads.keys(),
-      ...(server?.streamingHexes?.() || [])
-    ].filter((h) => h === hex).length > 1
+  // Multiple routes may be at different playheads. Count all requests on one HTTP route once.
+  function isShared(hex) {
+    let readers = openReads.has(hex) ? 1 : 0
+    for (const film of mediaSessions?.films?.() || []) {
+      if (film.hex !== hex || (film.lastByte === undefined && !film.activeReads.size)) continue
+      if (++readers > 1) return true
+    }
+    for (const key of server?.streamingHexes?.() || []) {
+      if (key === hex && ++readers > 1) return true
+    }
+    return false
+  }
   const openFilms = (hex) => (mediaSessions?.films?.() || []).filter((film) => film.hex === hex)
-  const playingFilm = (hex) => openFilms(hex).find((film) => film.position !== undefined)
+  const playingFilm = (hex) =>
+    mediaSessions?.films?.()?.find((film) => film.hex === hex && film.position !== undefined)
   const allStreamingHexes = () => {
     const out = new Set(openReads.keys())
     for (const h of server?.streamingHexes?.() || []) out.add(h)
@@ -1139,8 +1109,7 @@ export async function createBlobs(ctx) {
   }
   await hydrateOwned()
 
-  // Bounded Range blob server on its own store session (its close() closes the store it is given).
-  // resolve() wakes the video core with our inflightRange and flags owned cores inactive so they never linger.
+  // Serve ranges on a separate session so reader teardown cannot close the writer.
   let lastHttpViewAt = 0
   const weakOwned = new Map() // blobsHex -> weak Hypercore session
   const httpOwned = new Map() // blobsHex -> { core, timer }
@@ -1164,7 +1133,6 @@ export async function createBlobs(ctx) {
     return server ? server.getLink(b4a.from(entry.blobs, 'hex'), { blob: entry.blob }) : ''
   }
 
-  // Local block counts per core, kept beside Hypercore from its public count() and download/append events.
   const blockCounts = new WeakMap() // core -> { blocks, slices: Map<'offset:len', blocks>, ready }
   async function syncBlockCounter(core) {
     const c = blockCounts.get(core)
@@ -1174,9 +1142,7 @@ export async function createBlobs(ctx) {
   }
   const localBlocks = (core) => blockCounts.get(core)?.blocks || 0
 
-  // Multi-cursor 16 MiB parallel read-ahead across libuv workers for human viewers (skipped for bulkPeers so HiveRelays never thrash array disks).
   const bulkPeers = new Set()
-  // Peers that have sent this node verified blocks. Only their `peartube/bulk-busy` claims count (src/traffic.js).
   const sourcePeers = new Set() // peer key hex, forgotten with the peer's last connection
   const servedBy = new WeakSet() // Hypercore peers already recorded
   const warmCursors = new WeakMap()
@@ -1394,8 +1360,6 @@ export async function createBlobs(ctx) {
     return withHexGate(hex, () => openBlobCoreUnlocked(hex, opts))
   }
 
-  // Bounded head (4 MiB) + tail (1 MiB moov/cues) prefetcher so playback starts immediately.
-  // Music queue lookahead passes `{ full: true }` for tracks <= 64 MiB so the next 2-3 songs are cached whole.
   const MAX_FULL_WARM_BYTES = 64 * 1024 * 1024
   const warmRanges = new Map()
   function warm(entry, { full = false } = {}) {
@@ -1761,12 +1725,7 @@ export async function createBlobs(ctx) {
     })
   }
 
-  // Drains spent blocks behind the playhead so tiny TV disks swallow 100 GB remuxes without choking on ENOSPC.
-  // `playheadByte` is the earliest position the player is reading within the blob; the caller (the TV receiver)
-  // knows it. It clears the spent stretch in 32 MiB steps (a single movie-sized clear gags the playback session
-  // mutex), oldest first, up to `maxBytes` per call, then reclaims the space once. Where the last call stopped is
-  // remembered, so a pass over a 77 GB film doesn't count its way up from the first block every time; one count
-  // checks that nothing below it was downloaded again.
+  // Clear in bounded steps behind the earliest reader. Recheck the old prefix after a rewind.
   const evictedTo = new WeakMap()
   async function evictBehind(
     blobsHex,
@@ -1893,22 +1852,21 @@ export async function createBlobs(ctx) {
     return false
   }
 
-  const isClearBlocked = (hex, keepBlobsHex = null) =>
-    ctx.life.closing ||
-    isOwnedBlob(hex) ||
-    isHeld(hex) ||
-    pendingKeep.has(hex) ||
-    hex === keepBlobsHex
-
-  async function withClearableCore(
+  async function clearBlobHex(
     hex,
-    { checkActive = false, keepBlobsHex = null, maxTouchSeq = 0 } = {},
-    clearFn
+    { checkActive = false, keepBlobsHex = null, maxTouchSeq = 0, clear = clearEntireCore } = {}
   ) {
-    if (!hex || kept.isLost() || isClearBlocked(hex, keepBlobsHex)) return 0
+    if (!hex || kept.isLost()) return 0
+    const protectedCopy = () =>
+      ctx.life.closing ||
+      isOwnedBlob(hex) ||
+      isHeld(hex) ||
+      pendingKeep.has(hex) ||
+      hex === keepBlobsHex
+    if (protectedCopy()) return 0
     return withHexGate(hex, async () => {
       const blocked = () =>
-        isClearBlocked(hex, keepBlobsHex) ||
+        protectedCopy() ||
         (maxTouchSeq && (lastTouchedSeq.get(hex) || 0) > maxTouchSeq) ||
         (checkActive && isBlobActive(hex))
       if (ctx.storage.coreStorage.closed || blocked()) return 0
@@ -1940,8 +1898,8 @@ export async function createBlobs(ctx) {
           })
       try {
         if (!core.opened) await core.ready()
-        if (core.writable || isClearBlocked(hex, keepBlobsHex)) return 0
-        return await clearFn(core, isSlot)
+        if (core.writable || protectedCopy()) return 0
+        return await clear(core, hex, isSlot, protectedCopy)
       } catch (err) {
         if (err?.code === 'STORAGE_EMPTY') {
           pruneStaleCacheEntry(hex)
@@ -1954,39 +1912,32 @@ export async function createBlobs(ctx) {
     })
   }
 
-  function clearBlobHex(hex, opts = {}) {
-    return withClearableCore(hex, opts, async (core, isSlot) => {
-      if (core.length === 0) {
-        pruneStaleCacheEntry(hex)
-        return 0
+  async function clearEntireCore(core, hex, isSlot, protectedCopy) {
+    if (core.length === 0) {
+      pruneStaleCacheEntry(hex)
+      return 0
+    }
+    const blocks = isSlot
+      ? (await ensureBlockCounter(core, hex).ready, localBlocks(core))
+      : await core.count(0, core.length)
+    if (protectedCopy()) return 0
+    let clearedBytes = 0
+    if (blocks > 0) {
+      clearedBytes = Math.min(core.byteLength, Math.round((blocks / core.length) * core.byteLength))
+      clearingHex.add(hex)
+      try {
+        if (!(await clearDownloadedSpans(core, protectedCopy))) return 0
+      } finally {
+        clearingHex.delete(hex)
       }
-      const blocks = isSlot
-        ? (await ensureBlockCounter(core, hex).ready, localBlocks(core))
-        : await core.count(0, core.length)
-      if (isClearBlocked(hex)) return 0
-      let clearedBytes = 0
-      if (blocks > 0) {
-        clearedBytes = Math.min(
-          core.byteLength,
-          Math.round((blocks / core.length) * core.byteLength)
-        )
-        clearingHex.add(hex)
-        try {
-          if (!(await clearDownloadedSpans(core, () => isClearBlocked(hex)))) return 0
-        } finally {
-          clearingHex.delete(hex)
-        }
-        if (isSlot) await syncBlockCounter(core)
-      }
-      recordCached(hex, core.length, core.byteLength, 0)
-      if (!isHeld(hex) && !pendingKeep.has(hex) && lastUsedAt.delete(hex)) scheduleLruFlush()
-      return clearedBytes
-    })
+      if (isSlot) await syncBlockCounter(core)
+    }
+    recordCached(hex, core.length, core.byteLength, 0)
+    if (!isHeld(hex) && !pendingKeep.has(hex) && lastUsedAt.delete(hex)) scheduleLruFlush()
+    return clearedBytes
   }
 
-  // The one estimate the ceiling and `status()` share: open cores through their
-  // block counter, closed ones through the ledger, both normalised by length
-  // because Hypercore never shrinks `byteLength` when blocks are cleared.
+  // Use the same block estimate for status and eviction, including closed cores.
   function cachedTotalBytes() {
     let total = 0
     for (const [k, c] of blobCores) {
@@ -2023,7 +1974,6 @@ export async function createBlobs(ctx) {
     ceilingTimer.unref?.()
   }
 
-  // A film in `closed` was read recently, but its player is gone.
   async function enforceCacheCeiling({ keepHex = null, closed = null } = {}) {
     if (ceilingPass) return ceilingPass
     ceilingPass = (async () => {
@@ -2047,35 +1997,32 @@ export async function createBlobs(ctx) {
         logger.warn(KEPT_UNKNOWN)
         return { evicted: 0, cachedBytes: total }
       }
-      // Evict to 90 % of the budget: without hysteresis one film's trickle
-      // would trigger a pass every couple of seconds.
+      // Hysteresis avoids scheduling an eviction for every new block.
       const target = Math.floor(limit * 0.9)
       const streaming = allStreamingHexes()
-      // The film being watched is the freshest one we served. If the caller did
-      // not name it, recency is the only honest signal, and a film that has
-      // actually been read must never be cleared from the head mid-playback.
-      const freshest = [...lastUsedAt.entries()]
-        .filter(([hex]) => blobCores.has(hex) && !closed?.has(hex))
-        // Two films can be opened in one millisecond: the order of their opens decides, not the clock.
-        .sort(
-          (a, b) => (lastTouchedSeq.get(b[0]) || 0) - (lastTouchedSeq.get(a[0]) || 0) || b[1] - a[1]
-        )[0]?.[0]
-      // An explicit keepHex comes from playback start and is protected
-      // outright; without one, only an open, recently-served film is protected
-      // so a growth pass mid-playback cannot clear it while cold-boot idle cores
-      // remain eligible for ceiling eviction.
-      const recent = freshest && Date.now() - (lastUsedAt.get(freshest) || 0) < RECENT_MS
-      const playing = keepHex || (recent ? freshest : null)
-      const victims = [...new Set([...blobCores.keys(), ...cachedBlobs.keys()])]
-        .filter(
-          (hex) =>
-            hex && !isOwnedBlob(hex) && !isHeld(hex) && hex !== playing && !streaming.has(hex)
-        )
+      // If the caller did not identify playback, protect the most recently touched open core.
+      let playing = keepHex
+      if (!playing) {
+        let newestSeq = -1
+        let newestAt = 0
+        for (const [hex, at] of lastUsedAt) {
+          if (!blobCores.has(hex) || closed?.has(hex)) continue
+          const seq = lastTouchedSeq.get(hex) || 0
+          if (seq < newestSeq || (seq === newestSeq && at <= newestAt)) continue
+          newestSeq = seq
+          newestAt = at
+          playing = hex
+        }
+        if (Date.now() - newestAt >= RECENT_MS) playing = null
+      }
+      const candidates = new Set(blobCores.keys())
+      for (const hex of cachedBlobs.keys()) candidates.add(hex)
+      const victims = [...candidates]
         .filter((hex) => {
+          if (!hex || hex === playing || streaming.has(hex) || isOwnedBlob(hex) || isHeld(hex))
+            return false
           for (const tag of warmRanges.keys()) if (tag.startsWith(`${hex}:`)) return false
-          const open = blobCores.get(hex)
-          if (open?.peers?.some((p) => p.inflight > 0)) return false
-          return true
+          return !blobCores.get(hex)?.peers?.some((p) => p.inflight > 0)
         })
         .sort((a, b) => (lastUsedAt.get(a) || 0) - (lastUsedAt.get(b) || 0))
       const passTouchSeq = touchSeq
@@ -2095,9 +2042,7 @@ export async function createBlobs(ctx) {
           if (!slotSet.has(hex)) ctx.net.leaveContent(hex)
         }
       }
-      // One film can be larger than the whole budget. Keep a window around its
-      // playhead — the part the viewer can still rewind into — and drop the
-      // rest behind it, instead of clearing a film mid-playback.
+      // A film can exceed the entire budget. Trim behind the rewind window, never through the playhead.
       if (total > target && playing && !isOwnedBlob(playing) && !isHeld(playing)) {
         const core = blobCores.get(playing)
         if (core?.opened && core.length > 16) {
@@ -2167,81 +2112,72 @@ export async function createBlobs(ctx) {
 
   async function clearCache(key = null, { keepBlobsHex = null } = {}) {
     if (!(await settleKept())) throw new Error(KEPT_UNKNOWN)
+    const entry = key ? await ctx.catalog.findEntry(key) : null
+    let targets
     if (key) {
-      const entry = await ctx.catalog.findEntry(key)
       if (!entry?.blobs || !entry?.blob || isOwnedBlob(entry.blobs) || isHeld(entry.blobs))
         return { clearedBytes: 0, reclaimedBytes: 0 }
       await abortAllStreams(entry.blobs)
       const tag = `${entry.blobs}:${entry.blob.blockOffset}`
       destroyWarmRanges((t) => t === tag)
-      let clearedRange = null
-      const clearedBytes = await withClearableCore(entry.blobs, {}, async (core, isSlot) => {
-        const bytes = await entryCachedBytes(core, entry)
-        if (
-          bytes > 0 &&
-          !isClearBlocked(entry.blobs) &&
-          entry.blob.blockLength > 0 &&
-          core.length > entry.blob.blockOffset
-        ) {
-          const startBlock = entry.blob.blockOffset
-          const endBlock = Math.min(core.length, startBlock + entry.blob.blockLength)
-          clearingHex.add(entry.blobs)
-          try {
-            await core.clear(startBlock, endBlock)
-          } finally {
-            clearingHex.delete(entry.blobs)
-          }
-          clearedRange = { startBlock, endBlock }
-          if (isSlot) await syncBlockCounter(core)
-          const rem = core.length > 0 ? await core.count(0, core.length) : 0
-          recordCached(entry.blobs, core.length, core.byteLength, rem)
-          return bytes
-        }
-        return 0
+      targets = [entry.blobs]
+    } else {
+      await abortAllStreams(null, { exceptHex: keepBlobsHex })
+      destroyWarmRanges((tag) => !(keepBlobsHex && tag.startsWith(`${keepBlobsHex}:`)))
+      await ctx.catalog?.search?.('').catch(quiet('blobs clearCache catalog walk'))
+      await hydrateCachedLru().catch((err) => {
+        logger.warn('blobs LRU hydration failed:', err?.message || err)
       })
-      let reclaimedBytes = 0
-      if (clearedBytes > 0) {
-        reclaimedBytes = (
-          await compactClearedRange(
-            entry.blobs,
-            clearedRange?.startBlock ?? 0,
-            clearedRange?.endBlock ?? null
-          )
-        ).reclaimedBytes
-        ctx.update()
-      }
-      return { clearedBytes, reclaimedBytes }
+      await adoptOrphanCores({ force: true }).catch((err) => {
+        logger.warn('blobs orphan adoption failed:', err?.message || err)
+      })
+      targets = new Set([...blobCores.keys(), ...cachedBlobs.keys(), ...lastUsedAt.keys()])
     }
-    await abortAllStreams(null, { exceptHex: keepBlobsHex })
-    destroyWarmRanges((tag) => !(keepBlobsHex && tag.startsWith(`${keepBlobsHex}:`)))
-    await ctx.catalog?.search?.('').catch(quiet('blobs clearCache catalog walk'))
-    await hydrateCachedLru().catch((err) => {
-      logger.warn('blobs LRU hydration failed:', err?.message || err)
-    })
-    await adoptOrphanCores({ force: true }).catch((err) => {
-      logger.warn('blobs orphan adoption failed:', err?.message || err)
-    })
+
     let clearedBytes = 0
-    const allCachedHex = [
-      ...new Set([...blobCores.keys(), ...cachedBlobs.keys(), ...lastUsedAt.keys()])
-    ]
-    for (const hex of allCachedHex) {
-      if (hex === keepBlobsHex || isHeld(hex)) continue
-      clearedBytes += await clearBlobHex(hex).catch(quietVal('blobs clearCache hex', 0))
+    let clearedRange
+    const options = entry ? { clear: clearSlice } : undefined
+    for (const hex of targets) {
+      if (!entry && (hex === keepBlobsHex || isHeld(hex))) continue
+      const clearing = clearBlobHex(hex, options)
+      if (entry) clearedBytes = await clearing
+      else clearedBytes += await clearing.catch(quietVal('blobs clearCache hex', 0))
     }
-    const { reclaimedBytes } = await gcStorage({ full: true })
-    const metaReclaimed = ctx.meta?.clearCaches?.() || 0
-    ctx.update()
-    return { clearedBytes, reclaimedBytes: reclaimedBytes + metaReclaimed }
+    if (!entry) {
+      const { reclaimedBytes } = await gcStorage({ full: true })
+      const metaReclaimed = ctx.meta?.clearCaches?.() || 0
+      ctx.update()
+      return { clearedBytes, reclaimedBytes: reclaimedBytes + metaReclaimed }
+    }
+    let reclaimedBytes = 0
+    if (clearedRange) {
+      const { startBlock, endBlock } = clearedRange
+      reclaimedBytes = (await compactClearedRange(entry.blobs, startBlock, endBlock)).reclaimedBytes
+      ctx.update()
+    }
+    return { clearedBytes, reclaimedBytes }
+
+    async function clearSlice(core, hex, isSlot, protectedCopy) {
+      const bytes = await entryCachedBytes(core, entry)
+      const { blockOffset: startBlock, blockLength } = entry.blob
+      if (!(bytes > 0 && !protectedCopy() && blockLength > 0 && core.length > startBlock)) return 0
+      const endBlock = Math.min(core.length, startBlock + blockLength)
+      clearingHex.add(hex)
+      try {
+        await core.clear(startBlock, endBlock)
+      } finally {
+        clearingHex.delete(hex)
+      }
+      if (isSlot) await syncBlockCounter(core)
+      const rem = core.length > 0 ? await core.count(0, core.length) : 0
+      recordCached(hex, core.length, core.byteLength, rem)
+      clearedRange = { startBlock, endBlock }
+      return bytes
+    }
   }
 
-  // Mints a dedicated 512 KiB-piece Hypercore per video (`blockOffset: 0`) and closes the write session at rest so Corestore wakes it lazily on demand.
-  // The write session is inactive: an owned core never downloads, so peers see it as an uploader from the first
-  // block. Otherwise it reports "downloading" for Hypercore's 20-40 s linger after the write, and a peer whose
-  // channel closes when Corestore collects the at-rest core does not reopen it.
-  // A named `store` keeps a half-written core across a restart so the next attempt appends instead of re-downloading a
-  // 60 GB remux; an unnamed one is one-shot (watch-dir, plugins) and is purged when its write fails. `source` may be a
-  // factory: it receives the byte offset already on disk and returns the stream from there.
+  // Inactive writers avoid Hypercore's download linger. Named writes can resume on restart;
+  // failed one-shot writes must be purged.
   async function put(meta, source, onData = null) {
     const {
       id,
@@ -2493,7 +2429,6 @@ export async function createBlobs(ctx) {
     return formatPublishedOp(op)
   }
 
-  // One-shot zero-copy import of any pre-unification single-writer Hyperbee entries into the unified Channel.
   async function syncLocalChannel() {
     const legacyNs = ctx.storage.store.namespace('channel')
     const probe = legacyNs.get({ name: 'bee', active: false })
@@ -2541,7 +2476,6 @@ export async function createBlobs(ctx) {
     return { backfilled, total: total + backfilled }
   }
 
-  // Splits legacy variable-block AND multi-entry shared `blobSlots` spans into dedicated 512 KiB-piece per-video Hypercores.
   async function rechunkLegacyBlobs({
     id = null,
     foreground = false,
@@ -2844,7 +2778,6 @@ export async function createBlobs(ctx) {
     await hydrateCachedLru().catch((err) => {
       logger.warn('blobs boot LRU hydration failed:', err?.message || err)
     })
-    // Pinned downloads resume once the catalog has had a moment to load, so a republished entry is followed.
     if (pins.size > 0 && !pinBootTimer) {
       pinBootTimer = setTimeout(() => {
         resumePins().catch((err) => logger.warn('blobs pin resume failed:', err?.message || err))
@@ -2853,8 +2786,7 @@ export async function createBlobs(ctx) {
     }
   }
 
-  // Download speed per video core over the last 10 s, from Hypercore's documented `download` events, and how many
-  // peers it came from. Memory only: never stored, never sent to anyone.
+  // Ten-second, memory-only download window per core.
   const meters = new Map() // blobsHex -> { at: second, buckets: bytes per second (ring of 10), peers: Map<peer, second> }
   function roll(m, now) {
     for (let s = Math.max(m.at + 1, now - 9); s <= now; s++) m.buckets[s % 10] = 0
@@ -2873,16 +2805,15 @@ export async function createBlobs(ctx) {
     m.buckets[now % 10] += byteLength > 0 ? byteLength : 0
     if (from) m.peers.set(from, now)
   }
-  function readMeter(hex) {
+  function readMeter(hex, health) {
     const m = meters.get(hex)
-    if (!m) return { rateBps: 0, sources: 0 }
+    if (!m) return
     roll(m, Math.floor(Date.now() / 1000))
-    return { rateBps: Math.round(m.buckets.reduce((a, b) => a + b, 0) / 10), sources: m.peers.size }
+    health.rateBps = Math.round(m.buckets.reduce((a, b) => a + b, 0) / 10)
+    health.sources = m.peers.size
   }
 
-  // Cores whose announces claim the same file (same sha256 and size) in separate swarms. The catalog names them
-  // while it lists (`setAlternates`), keyed by `blobs:blockOffset`; only public files have them. The sha256 is only
-  // a publisher's claim (`decodeOp` checks its shape, nothing more), so it only nominates; `sameBytes` decides.
+  // A public SHA-256 claim only nominates alternates. Only sameBytes can authorize a switch.
   const alternates = new Map() // tag -> group (including self, capped at 8)
   const tagOf = (hex, blob) =>
     hex && blob && Number.isSafeInteger(blob.blockOffset) ? `${hex}:${blob.blockOffset}` : ''
@@ -2896,9 +2827,7 @@ export async function createBlobs(ctx) {
       alternates.set(tag, capped)
     }
   }
-  // A read whose own core has no peer within PEER_WAIT_MS moves to another copy whose bytes are proven equal, and
-  // stays there while that copy keeps a peer. Another copy's swarm is joined only then, so a node tells no one about
-  // the other copies until its own one fails.
+  // Do not reveal interest in alternate swarms until the listed copy fails.
   const PEER_WAIT_MS = 5000
   const VERIFY_MS = 10_000
   const failovers = new Map() // tag -> { blobs, blob } serving in place of the file's own core
@@ -2929,11 +2858,7 @@ export async function createBlobs(ctx) {
       core.on('close', onClose)
     })
   }
-  // Both files are whole cores (one video per core), and their Merkle tree hashes match. A tree hash covers every
-  // block's bytes and position and no key, so equal hashes mean the same bytes in the same blocks, and Hypercore
-  // checks every block the other copy sends against its tree. The listed core's hash comes only from what this node
-  // already holds (its signed length and last block): with neither, nothing can be proven and nothing is swapped.
-  // Answers true (same bytes), false (proven different) or null (cannot tell now).
+  // Only whole cores with equal tree hashes prove identical bytes and block boundaries. Null means unknown.
   async function sameBytes(core, blob, alt, altBlob) {
     const whole = (c, b) => b.blockOffset === 0 && c.length > 0 && b.blockLength === c.length
     if (!whole(core, blob) || !(await core.has(core.length - 1))) return null
@@ -2994,63 +2919,45 @@ export async function createBlobs(ctx) {
     return null
   }
 
-  // How well a file can stream here now, read only from what this node already has open: no lookup, no announce, no
-  // message to any peer. A core no one opened (no viewer, no player, no peer's request) reports `open: false`.
-  // Hypercore documents `core.peers` but not its peers' fields, so `remoteContiguousLength` (a peer with every
-  // block) is read the way `status()` reads `inflight`. The catalog trusts `wholePeers` only with `rangesKnown`.
-  // When another copy is serving (`usingOtherCopy`), the numbers are that copy's. On a legacy shared slot they
-  // count the whole slot.
+  // Read only open state. Counts describe the serving copy and are conclusive only with rangesKnown.
   function entryHealth(entry) {
-    if (!entry?.blobs || !entry?.blob) {
-      return {
-        open: false,
-        shared: false,
-        otherCopies: 0,
-        usingOtherCopy: false,
-        peers: 0,
-        wholePeers: 0,
-        lanPeers: 0,
-        rateBps: 0,
-        sources: 0
-      }
-    }
-    const tag = tagOf(entry.blobs, entry.blob)
-    const serving = failovers.get(tag)?.blobs || entry.blobs
-    const core =
-      blobCores.get(serving) ||
-      weakOwned.get(serving) ||
-      httpOwned.get(serving)?.core ||
-      blobSlots.find((s) => s.key === serving)?.core
-    const base = {
+    const valid = entry?.blobs && entry.blob
+    const tag = valid ? tagOf(entry.blobs, entry.blob) : ''
+    const serving = valid ? failovers.get(tag)?.blobs || entry.blobs : null
+    const health = {
       open: false,
-      shared: slotSet.has(serving),
-      otherCopies: Math.max(
-        0,
-        alternates.get(tag)?.filter((b) => b.blobs !== entry.blobs).length || 0
-      ),
-      usingOtherCopy: serving !== entry.blobs,
+      shared: valid ? slotSet.has(serving) : false,
+      otherCopies: 0,
+      usingOtherCopy: valid ? serving !== entry.blobs : false,
       peers: 0,
       wholePeers: 0,
       lanPeers: 0,
       rateBps: 0,
       sources: 0
     }
-    if (!core?.opened || core.closing || core.closed) return base
-    const peers = core.peers
-    return {
-      ...base,
-      open: true,
-      peers: peers.length,
-      wholePeers: peers.filter((p) => core.length > 0 && p.remoteContiguousLength >= core.length)
-        .length,
-      // All read the serving core's own topic: after a failover, the lookup and the peers are the other copy's.
-      discoverySettled: ctx.net.isDiscoverySettled(serving),
-      discovering: ctx.net.isLookingUp(serving),
-      lookupStartedAt: ctx.net.lookupStartedAt(serving),
-      rangesKnown: rangesKnown(core, ctx.net.discoveredPeers(serving)),
-      lanPeers: peers.filter((p) => ctx.net.hasLanPeer(p.remotePublicKey)).length,
-      ...readMeter(serving)
+    if (!valid) return health
+    const copies = alternates.get(tag)
+    if (copies) {
+      for (const copy of copies) if (copy.blobs !== entry.blobs) health.otherCopies++
     }
+    const core =
+      blobCores.get(serving) ||
+      weakOwned.get(serving) ||
+      httpOwned.get(serving)?.core ||
+      blobSlots.find((s) => s.key === serving)?.core
+    if (!core?.opened || core.closing || core.closed) return health
+    health.open = true
+    health.peers = core.peers.length
+    for (const peer of core.peers) {
+      if (core.length > 0 && peer.remoteContiguousLength >= core.length) health.wholePeers++
+      if (ctx.net.hasLanPeer(peer.remotePublicKey)) health.lanPeers++
+    }
+    health.discoverySettled = ctx.net.isDiscoverySettled(serving)
+    health.discovering = ctx.net.isLookingUp(serving)
+    health.lookupStartedAt = ctx.net.lookupStartedAt(serving)
+    health.rangesKnown = rangesKnown(core, ctx.net.discoveredPeers(serving))
+    readMeter(serving, health)
+    return health
   }
 
   function close() {

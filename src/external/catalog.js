@@ -1,6 +1,4 @@
-// Unified movie & series catalog discovery and metadata details.
-// Checks PearTube P2P metadata mesh (`node.meta`) first, then Cinemeta (zero-key default)
-// and optional TMDB enrichment, strictly honoring `p2pOnlyMetadata` and `privateRouting`.
+import { indexLibrary } from '../node/library-index.js'
 import { logger } from '#logger'
 import { CINEMETA_URL } from '../art.js'
 import { httpFetch, httpJson } from './http-client.js'
@@ -131,19 +129,15 @@ const logCatch = (label, fallback) => (err) => {
   return fallback
 }
 
-function libraryIndex(entries) {
-  const byImdb = new Map()
-  for (const e of entries || []) {
-    const m = /^imdb:(tt\d{5,10})(?::s(\d{2})e(\d{2}))?/i.exec(String(e?.id || ''))
-    if (!m) continue
-    const tt = m[1]
-    const bucket = byImdb.get(tt) || { count: 0, saved: false, episodes: new Set() }
-    bucket.count += 1
-    if (e.local || (e.size > 0 && e.cachedBytes >= e.size)) bucket.saved = true
-    if (m[2] && m[3]) bucket.episodes.add(`s${m[2]}e${m[3]}`)
-    byImdb.set(tt, bucket)
+async function libraryFor(node, imdbIds) {
+  if (!node || !imdbIds.length) return new Map()
+  try {
+    if (node.libraryIndex) return await node.libraryIndex(imdbIds)
+    return indexLibrary(await node.search(null))
+  } catch (err) {
+    logger.debug('catalog library lookup failed:', err?.message || err)
+    return new Map()
   }
-  return byImdb
 }
 
 export function createCatalogService({
@@ -256,9 +250,7 @@ export function createCatalogService({
   }
 
   async function annotate(items) {
-    const node = getNode?.()
-    const entries = node ? await node.search(null).catch(logCatch('catalog annotate search', [])) : []
-    const idx = libraryIndex(entries)
+    const idx = await libraryFor(getNode?.(), items.map((item) => item.imdbId))
     return items.map((item) => {
       const hit = idx.get(item.imdbId)
       return {
@@ -358,8 +350,7 @@ export function createCatalogService({
       .trim()
     if (!IMDB_RE.test(imdbId)) throw Object.assign(new Error('Invalid IMDb id'), { status: 400 })
     const node = getNode?.()
-    const entries = node ? await node.search(null).catch(logCatch('catalog titleDetail search', [])) : []
-    const idx = libraryIndex(entries)
+    const idx = await libraryFor(node, [imdbId])
     const libHit = idx.get(imdbId)
 
     let meta = null

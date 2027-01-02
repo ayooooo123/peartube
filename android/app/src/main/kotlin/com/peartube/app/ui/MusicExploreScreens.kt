@@ -1725,7 +1725,7 @@ fun TrackDetailActionSheet(
                 if (canOpenArtist) {
                     HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                     TrackSheetActionRow(
-                        icon = SparklesIcon,
+                        icon = MusicNoteIcon,
                         label = "Go to Artist",
                         subtitle = effectiveArtist.takeIf { it.isNotBlank() },
                         onClick = ::openArtist,

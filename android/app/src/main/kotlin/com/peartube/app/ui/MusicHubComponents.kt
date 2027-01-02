@@ -31,7 +31,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -651,7 +650,7 @@ internal fun GlobalRadioHeroCard(
     val isRadioActive = musicState.hasQueue && musicState.sourceLabel == GLOBAL_RADIO_SOURCE_LABEL
     val curTrack = if (isRadioActive) musicState.currentTrack else null
     val activeSubtitle = when {
-        loading -> "Finding new songs for your taste…"
+        loading -> "Finding new songs"
         privateRouting -> "Uses your saved library while Private routing is on"
         curTrack != null -> {
             val reason = curTrack.externalStreamSource?.takeIf { it.isNotBlank() }
@@ -660,23 +659,12 @@ internal fun GlobalRadioHeroCard(
         else -> subtitle.ifBlank { "Endless new songs matched to your taste" }
     }
 
-    val surfaceBrush = Brush.horizontalGradient(
-        colors = listOf(
-            Brand.copy(alpha = if (isRadioActive) 0.24f else 0.17f),
-            CardElevated,
-            CardBg,
-        ),
-    )
+    val playing = isRadioActive && musicState.playing
 
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .clip(CardShape)
-            .background(surfaceBrush)
-            .then(
-                if (isRadioActive) Modifier.border(StrokeHairline, BrandHover.copy(alpha = 0.55f), CardShape)
-                else Modifier,
-            )
+            .cardSurface()
             .clickable(enabled = !loading) {
                 if (isRadioActive) onTogglePlayPause() else onPlayRadio()
             }
@@ -684,67 +672,29 @@ internal fun GlobalRadioHeroCard(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Box(
-            modifier = Modifier
-                .size(46.dp)
-                .clip(CircleShape)
-                .background(Brand.copy(alpha = 0.22f))
-                .border(1.dp, BrandHover.copy(alpha = 0.45f), CircleShape),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (loading) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(20.dp),
-                    color = Pearl,
-                    strokeWidth = 2.dp,
-                )
-            } else {
-                Icon(
-                    imageVector = SparklesIcon,
-                    contentDescription = null,
-                    tint = Pearl,
-                    modifier = Modifier.size(22.dp),
-                )
-            }
+        if (loading) {
+            CircularProgressIndicator(modifier = Modifier.size(24.dp), color = Pearl, strokeWidth = 2.dp)
+        } else {
+            Icon(
+                imageVector = RadioIcon,
+                contentDescription = if (playing) "Playing" else null,
+                tint = if (playing) Accent else Ink,
+                modifier = Modifier.size(24.dp),
+            )
         }
 
         Column(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
-            ) {
-                Text(
-                    text = "Global Radio",
-                    color = Ink,
-                    fontSize = 15.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                )
-                Box(
-                    modifier = Modifier
-                        .clip(PillShape)
-                        .background(
-                            if (isRadioActive && musicState.playing) {
-                                Accent.copy(alpha = 0.20f)
-                            } else {
-                                Brand.copy(alpha = 0.22f)
-                            },
-                        )
-                        .padding(horizontal = 7.dp, vertical = 2.dp),
-                ) {
-                    Text(
-                        text = if (isRadioActive && musicState.playing) "ON AIR" else "FOR YOU",
-                        color = if (isRadioActive && musicState.playing) Accent else BrandHover,
-                        fontSize = 9.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.6.sp,
-                        maxLines = 1,
-                    )
-                }
-            }
+            Text(
+                text = GLOBAL_RADIO_SOURCE_LABEL,
+                color = Ink,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             Text(
                 text = activeSubtitle,
                 color = Dim,
@@ -761,8 +711,8 @@ internal fun GlobalRadioHeroCard(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(38.dp)
-                        .cardSurface(CircleShape)
+                        .size(44.dp)
+                        .clip(CircleShape)
                         .clickable(enabled = !loading, onClick = onShuffleFreshMix),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -775,7 +725,7 @@ internal fun GlobalRadioHeroCard(
                 }
                 Box(
                     modifier = Modifier
-                        .size(42.dp)
+                        .size(44.dp)
                         .clip(CircleShape)
                         .background(Pearl)
                         .clickable(enabled = !loading, onClick = onTogglePlayPause),
@@ -790,30 +740,13 @@ internal fun GlobalRadioHeroCard(
                 }
             }
         } else {
-            Row(
-                modifier = Modifier
-                    .height(40.dp)
-                    .clip(PillShape)
-                    .background(Pearl)
-                    .clickable(enabled = !loading, onClick = onPlayRadio)
-                    .padding(horizontal = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Icon(
-                    imageVector = ShuffleIcon,
-                    contentDescription = null,
-                    tint = PearlInk,
-                    modifier = Modifier.size(16.dp),
-                )
-                Text(
-                    text = if (loading) "Tuning…" else "Play",
-                    color = PearlInk,
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                )
-            }
+            HeroPrimaryButton(
+                text = if (loading) "Tuning…" else "Play",
+                icon = ShuffleIcon,
+                shape = PillShape,
+                enabled = !loading,
+                onClick = onPlayRadio,
+            )
         }
     }
 }
